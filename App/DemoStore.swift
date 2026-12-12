@@ -266,12 +266,18 @@ struct ApplicationMessageProjection: Codable, Equatable {
     var paymentState: PaymentUpdate? = nil
     var paymentRole: String? = nil
     var paymentCard: PaymentCardProjection? = nil
+    var miniProgram: MiniProgramLaunchInfo? = nil
+    var miniProgramCoverPacket: Data? = nil
 
     func validates(body: String) -> Bool {
         guard (1...UInt32(Int32.max)).contains(subtype) else { return false }
         if let paymentCard, !paymentCard.isValid { return false }
         if let expansionPacket {
             guard placeholder, subtype == 40, !expansionPacket.isEmpty, expansionPacket.count <= 32 * 1024 else { return false }
+        }
+        if let miniProgramCoverPacket {
+            guard !placeholder, [33, 36].contains(subtype),
+                  !miniProgramCoverPacket.isEmpty, miniProgramCoverPacket.count <= 32 * 1024 else { return false }
         }
         if let paymentKey {
             guard !placeholder, [2000, 2001].contains(subtype), PaymentUpdate.validKey(paymentKey),
@@ -372,6 +378,38 @@ struct ChatMessage: Codable, Identifiable, Equatable {
 
     var isUnsupportedApplicationMessage: Bool { applicationMessage?.placeholder == true }
 
+    func resolvedMiniProgramLaunch(
+        chatPeerId: String,
+        isGroup: Bool,
+        accountUsername: String?,
+        accountDisplayName: String?
+    ) -> MiniProgramLaunchInfo? {
+        if let mp = applicationMessage?.miniProgram {
+            var copy = mp
+            if (copy.chatPeerId ?? "").isEmpty { copy.chatPeerId = chatPeerId }
+            if (copy.accountUsername ?? "").isEmpty { copy.accountUsername = accountUsername }
+            if (copy.accountDisplayName ?? "").isEmpty { copy.accountDisplayName = accountDisplayName }
+            return copy
+        }
+        guard let rich = forwardRich, [33, 36].contains(rich.kind) else { return nil }
+        let appId = rich.identity["appid"] ?? ""
+        let username = rich.identity["username"]
+        let pagePath = rich.identity["pagepath"]
+        guard !appId.isEmpty || !(username ?? "").isEmpty else { return nil }
+        return MiniProgramLaunchInfo(
+            appId: appId,
+            username: username,
+            pagePath: pagePath,
+            scene: isGroup ? MiniProgramScene.groupChatCard.rawValue : MiniProgramScene.singleChatCard.rawValue,
+            title: rich.fields["title"],
+            sourceDisplayName: rich.fields["sourcedisplayname"],
+            description: rich.fields["des"],
+            chatPeerId: chatPeerId,
+            accountUsername: accountUsername,
+            accountDisplayName: accountDisplayName
+        )
+    }
+
     var validRichCard: Bool {
         guard let info = forwardRich else { return true }
         guard info.valid, !isSystemNotice, callHistory == nil, embeddedQuote == nil, quoteServerID == nil, !hasStaticCard,
@@ -460,7 +498,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var nonQuoteAttachmentBytes: Int {
         [attachedImage?.protectedPacket, attachedFile?.protectedPacket, attachedVideo?.protectedPacket,
          attachedVoice?.protectedPacket, attachedForward?.protectedPacket,
-         attachedLink?.channelsPacket, applicationMessage?.expansionPacket].compactMap { $0?.count }.reduce(0, +) + (attachedSticker?.packetBytes ?? 0) + (attachedForward?.shareRecord?.utf8.count ?? 0) + (forwardRich?.evidenceBytes ?? 0)
+         attachedLink?.channelsPacket, applicationMessage?.expansionPacket, applicationMessage?.miniProgramCoverPacket].compactMap { $0?.count }.reduce(0, +) + (attachedSticker?.packetBytes ?? 0) + (attachedForward?.shareRecord?.utf8.count ?? 0) + (forwardRich?.evidenceBytes ?? 0)
     }
 
     var date: Date { Date(timeIntervalSince1970: timestamp) }
@@ -2549,6 +2587,10 @@ final class DemoStore {
         return threads + identities.subtracting(known).map(describe)
     }
 
+    func isSelfAccount(_ id: String) -> Bool {
+        !boundAccount.isEmpty && id.caseInsensitiveCompare(boundAccount) == .orderedSame
+    }
+
     func isKnownIdentity(_ id: String) -> Bool {
         if id == Chat.fileTransferID { return fileTransferConversation != nil }
         if snapshot.directory?.identities.contains(id) == true || snapshot.directory?.createdRooms?.contains(id) == true ||
@@ -2763,7 +2805,7 @@ final class DemoStore {
               !isGroupDeparturePending(id) else { return false }
         if let separator = id.firstIndex(of: "@") {
             let suffix = id[id.index(after: separator)...]
-            guard separator != id.startIndex, ["openim", "chatroom", "im.chatroom", "qy_g"].contains(suffix) else { return false }
+            guard separator != id.startIndex, ["openim", "chatroom", "im.chatroom", "qy_g", "app"].contains(suffix) else { return false }
         }
         let family = ConversationCategory.peerFamily(id)
         return family != 0 && family != 1
@@ -2798,8 +2840,8 @@ final class DemoStore {
         if let peer = singleOnly.sorted().first(where: eligible) { return [peer] }
         let candidates = knownPeers.sorted().lazy.filter(eligible)
         guard let first = candidates.first else { return [] }
-        guard !first.hasSuffix("@openim") else { return [first] }
-        let second = candidates.dropFirst().first { !$0.hasSuffix("@openim") }
+        guard !first.hasSuffix("@openim"), !first.hasSuffix("@app") else { return [first] }
+        let second = candidates.dropFirst().first { !$0.hasSuffix("@openim") && !$0.hasSuffix("@app") }
         return [first] + (second.map { [$0] } ?? [])
     }
 
@@ -2838,6 +2880,7 @@ final class DemoStore {
                 previous.source = row.source ?? previous.source
                 previous.contactCreateTime = row.contactCreateTime ?? previous.contactCreateTime
                 previous.friendPrivacy = row.friendPrivacy ?? previous.friendPrivacy
+                previous.avatarDigest = row.avatarDigest ?? previous.avatarDigest
                 updated = previous
             } else {
                 if updated.businessKind == nil {
@@ -2882,6 +2925,9 @@ final class DemoStore {
                 if updated.source == nil {
                     updated.source = previous?.source
                 }
+                if updated.avatarDigest == nil {
+                    updated.avatarDigest = previous?.avatarDigest
+                }
                 if updated.contactCreateTime == nil {
                     updated.contactCreateTime = previous?.contactCreateTime
                 }
@@ -2915,7 +2961,7 @@ final class DemoStore {
 
     @discardableResult
     func rememberContact(_ contact: ContactProfile, requested: String) -> Bool {
-        guard source == nil, isKnownIdentity(requested), contact.id == requested else { return false }
+        guard source == nil, (isKnownIdentity(requested) || isSelfAccount(requested)), contact.id == requested else { return false }
         return edit { state in
             var directory = state.directory ?? .init()
             var updated = contact
@@ -2936,6 +2982,7 @@ final class DemoStore {
                 if updated.source == nil { updated.source = previous.source }
                 if updated.contactCreateTime == nil { updated.contactCreateTime = previous.contactCreateTime }
                 if updated.friendPrivacy == nil { updated.friendPrivacy = previous.friendPrivacy }
+                if updated.avatarDigest == nil { updated.avatarDigest = previous.avatarDigest }
             }
             directory.contacts[requested] = updated
             state.directory = directory
@@ -2974,6 +3021,7 @@ final class DemoStore {
                     if updated.openIMAppId == nil { updated.openIMAppId = previous.openIMAppId }
                     if updated.sex == nil { updated.sex = previous.sex }
                     if updated.customInfo == nil { updated.customInfo = previous.customInfo }
+                    if updated.avatarDigest == nil { updated.avatarDigest = previous.avatarDigest }
                 }
                 directory.contacts[row.id] = updated
             }
@@ -3037,6 +3085,7 @@ final class DemoStore {
                 if updated.source == nil { updated.source = previous.source }
                 if updated.contactCreateTime == nil { updated.contactCreateTime = previous.contactCreateTime }
                 if updated.friendPrivacy == nil { updated.friendPrivacy = previous.friendPrivacy }
+                if updated.avatarDigest == nil { updated.avatarDigest = previous.avatarDigest }
             }
             directory.contacts[requested] = updated
             state.directory = directory
@@ -4040,7 +4089,7 @@ final class DemoStore {
         return result
     }
 
-    private func knownConversationIDs() -> Set<String> {
+    func knownConversationIDs() -> Set<String> {
         if usesIndexedHistory { return overview()?.threads ?? [] }
         prepareConversationIndex()
         return Set(conversationIndex?.rows.keys.map { $0 } ?? [])
@@ -4522,7 +4571,7 @@ final class DemoStore {
     func profileForMember(_ id: String, in room: String) -> Chat? {
         guard !isGroupDeparted(room), !isGroupDeparturePending(room), let roster = roster(for: room), roster.complete,
               roster.members.contains(where: { $0.id == boundAccount }),
-              id != boundAccount, !isContactRemoved(id), contactRemovalAttempt(for: id) == nil,
+              !isContactRemoved(id), contactRemovalAttempt(for: id) == nil,
               ConversationCategory.classify(id, business: snapshot.directory?.contacts[id]?.businessKind) == .direct,
               let member = roster.members.first(where: { $0.id == id }) else { return nil }
         return Chat(id: id, title: member.displayName, symbol: "person.fill", tint: 0, group: false)
@@ -4531,7 +4580,7 @@ final class DemoStore {
     func profileForIncomingAvatar(_ message: ChatMessage, in chat: Chat) -> Chat? {
         guard message.threadID == chat.id, !message.outgoing, !message.isSystemNotice else { return nil }
         if chat.group {
-            guard let sender = message.groupSenderID else { return nil }
+            guard let sender = message.groupSenderID, sender != boundAccount else { return nil }
             return profileForMember(sender, in: chat.id)
         }
         guard chat.id != boundAccount, !chat.isFileTransfer, !isContactRemoved(chat.id),

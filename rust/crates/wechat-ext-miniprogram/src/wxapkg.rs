@@ -1,0 +1,459 @@
+//! `.wxapkg` binary container parser, builder, `app-config.json` model, and asset MIME lookup.
+
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::crypto::decrypt_wxapkg_if_needed;
+
+const FIRST_MARK: u8 = 0xBE;
+const LAST_MARK: u8 = 0xED;
+const HEADER_LEN: usize = 14;
+const MAX_ENTRY_COUNT: usize = 65_535;
+const MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_bar_title_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_bar_background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_bar_text_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_text_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_pull_down_refresh: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_swipe_back: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_button: Option<bool>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PageConfigEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowConfig>,
+    #[serde(default)]
+    pub using_components: BTreeMap<String, String>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowConfig>,
+    #[serde(default)]
+    pub using_components: BTreeMap<String, String>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TabBarItem {
+    #[serde(default)]
+    pub page_path: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_icon_data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_icon_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TabBarConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    #[serde(default)]
+    pub list: Vec<TabBarItem>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SubPackageEntry {
+    #[serde(default)]
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub pages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent: Option<bool>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_page_path: Option<String>,
+    #[serde(default)]
+    pub pages: Vec<String>,
+    #[serde(default)]
+    pub page: BTreeMap<String, PageConfigEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global: Option<GlobalConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_bar: Option<TabBarConfig>,
+    #[serde(default, alias = "subpackages")]
+    pub sub_packages: Vec<SubPackageEntry>,
+    #[serde(default)]
+    pub plugins: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub darkmode: Option<bool>,
+    #[serde(default)]
+    pub navigate_to_mini_program_app_id_list: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowConfig>,
+    #[serde(default)]
+    pub preload_rule: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy_code_loading: Option<String>,
+    #[serde(default)]
+    pub permission: serde_json::Value,
+    #[serde(default)]
+    pub required_background_modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resizable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<serde_json::Value>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Parse `/app-config.json` resiliently so an unexpected field type on one key
+/// never wipes `tabBar`, `pages`, `subPackages`, or `entryPagePath`.
+pub fn parse_app_config(bytes: &[u8]) -> AppConfig {
+    if let Ok(cfg) = serde_json::from_slice::<AppConfig>(bytes) {
+        return cfg;
+    }
+    let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_slice::<serde_json::Value>(bytes)
+    else {
+        return AppConfig::default();
+    };
+    fn take_typed<T: serde::de::DeserializeOwned + Default>(
+        obj: &mut serde_json::Map<String, serde_json::Value>,
+        keys: &[&str],
+    ) -> T {
+        for key in keys {
+            if let Some(val) = obj.remove(*key) {
+                if let Ok(parsed) = serde_json::from_value::<T>(val) {
+                    return parsed;
+                }
+            }
+        }
+        T::default()
+    }
+    let entry_page_path = take_typed(&mut obj, &["entryPagePath"]);
+    let pages = take_typed(&mut obj, &["pages"]);
+    let page = take_typed(&mut obj, &["page"]);
+    let global = take_typed(&mut obj, &["global"]);
+    let tab_bar = take_typed(&mut obj, &["tabBar"]);
+    let sub_packages = take_typed(&mut obj, &["subPackages", "subpackages"]);
+    let plugins = take_typed(&mut obj, &["plugins"]);
+    let style = take_typed(&mut obj, &["style"]);
+    let darkmode = take_typed(&mut obj, &["darkmode"]);
+    let navigate_to_mini_program_app_id_list =
+        take_typed(&mut obj, &["navigateToMiniProgramAppIdList"]);
+    let window = take_typed(&mut obj, &["window"]);
+    let preload_rule = take_typed(&mut obj, &["preloadRule"]);
+    let lazy_code_loading = take_typed(&mut obj, &["lazyCodeLoading"]);
+    let permission = take_typed(&mut obj, &["permission"]);
+    let required_background_modes = take_typed(&mut obj, &["requiredBackgroundModes"]);
+    let resizable = take_typed(&mut obj, &["resizable"]);
+    let renderer = obj.remove("renderer");
+    let extra = obj.into_iter().collect();
+    AppConfig {
+        entry_page_path,
+        pages,
+        page,
+        global,
+        tab_bar,
+        sub_packages,
+        plugins,
+        style,
+        darkmode,
+        navigate_to_mini_program_app_id_list,
+        window,
+        preload_rule,
+        lazy_code_loading,
+        permission,
+        required_background_modes,
+        resizable,
+        renderer,
+        extra,
+    }
+}
+
+impl AppConfig {
+    pub fn normalized_entry_page(&self) -> String {
+        if let Some(entry) = self.entry_page_path.as_deref() {
+            let trimmed = normalize_route(entry);
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        self.pages
+            .first()
+            .map(|p| normalize_route(p))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "pages/index/index".to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MiniProgramPackage {
+    pub app_id: String,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub config: AppConfig,
+}
+
+impl MiniProgramPackage {
+    pub fn from_raw_wxapkg(raw: &[u8], app_id: &str) -> Result<Self> {
+        let plain = decrypt_wxapkg_if_needed(raw, app_id)?;
+        Self::from_plain_wxapkg(&plain, app_id)
+    }
+
+    pub fn from_plain_wxapkg(data: &[u8], app_id: &str) -> Result<Self> {
+        ensure!(
+            data.len() <= MAX_PACKAGE_BYTES,
+            ".wxapkg exceeds size limit"
+        );
+        ensure!(data.len() >= HEADER_LEN + 4, ".wxapkg too small");
+        ensure!(data[0] == FIRST_MARK, "Invalid .wxapkg first mark");
+        ensure!(data[13] == LAST_MARK, "Invalid .wxapkg last mark");
+
+        let info_len = u32::from_be_bytes([data[5], data[6], data[7], data[8]]) as usize;
+        let body_len = u32::from_be_bytes([data[9], data[10], data[11], data[12]]) as usize;
+        ensure!(
+            HEADER_LEN + info_len + body_len <= data.len(),
+            ".wxapkg header lengths exceed file size"
+        );
+
+        let file_count = u32::from_be_bytes([data[14], data[15], data[16], data[17]]) as usize;
+        ensure!(
+            file_count <= MAX_ENTRY_COUNT,
+            ".wxapkg file count too large"
+        );
+
+        let mut cursor = 18usize;
+        let table_end = HEADER_LEN + info_len;
+        let mut files = BTreeMap::new();
+
+        for _ in 0..file_count {
+            ensure!(
+                cursor + 4 <= table_end,
+                "Truncated .wxapkg entry name length"
+            );
+            let name_len = u32::from_be_bytes([
+                data[cursor],
+                data[cursor + 1],
+                data[cursor + 2],
+                data[cursor + 3],
+            ]) as usize;
+            cursor += 4;
+            ensure!(
+                cursor + name_len + 8 <= table_end,
+                "Truncated .wxapkg entry metadata"
+            );
+            let name_raw = std::str::from_utf8(&data[cursor..cursor + name_len])
+                .context("Invalid UTF-8 path in .wxapkg")?;
+            cursor += name_len;
+            let offset = u32::from_be_bytes([
+                data[cursor],
+                data[cursor + 1],
+                data[cursor + 2],
+                data[cursor + 3],
+            ]) as usize;
+            let length = u32::from_be_bytes([
+                data[cursor + 4],
+                data[cursor + 5],
+                data[cursor + 6],
+                data[cursor + 7],
+            ]) as usize;
+            cursor += 8;
+
+            ensure!(
+                offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= data.len()),
+                "Out-of-bounds .wxapkg entry `{name_raw}`"
+            );
+            let normalized = normalize_asset_path(name_raw);
+            files.insert(normalized, data[offset..offset + length].to_vec());
+        }
+
+        let config = files
+            .get("/app-config.json")
+            .map(|bytes| parse_app_config(bytes))
+            .unwrap_or_default();
+
+        Ok(Self {
+            app_id: app_id.to_string(),
+            files,
+            config,
+        })
+    }
+
+    pub fn merge_subpackage(&mut self, sub: MiniProgramPackage) {
+        for (k, v) in sub.config.page {
+            self.config.page.entry(k).or_insert(v);
+        }
+        for (path, bytes) in sub.files {
+            if path == "/app-config.json" {
+                continue;
+            }
+            self.files.insert(path, bytes);
+        }
+    }
+
+    /// Merge a downloaded plugin `.wxapkg` (`__PLUGINCODE__`) under `/__plugins__/<provider>/`.
+    pub fn merge_plugin(&mut self, provider: &str, plugin: MiniProgramPackage) {
+        let provider = provider.trim().trim_matches('/');
+        if provider.is_empty() {
+            return;
+        }
+        for (path, bytes) in plugin.files {
+            let trimmed = path.trim_start_matches('/');
+            let prefixed = if trimmed.starts_with("__plugins__/") {
+                format!("/{trimmed}")
+            } else {
+                format!("/__plugins__/{provider}/{trimmed}")
+            };
+            self.files.insert(prefixed, bytes);
+        }
+    }
+
+    pub fn get_file(&self, path: &str) -> Option<&[u8]> {
+        let key = normalize_asset_path(path);
+        self.files.get(&key).map(Vec::as_slice)
+    }
+
+    pub fn get_text(&self, path: &str) -> Option<String> {
+        self.get_file(path)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+    }
+
+    /// Build a valid plaintext `.wxapkg` container from `(path, bytes)` entries.
+    pub fn build_plain_wxapkg(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+        let mut table = Vec::new();
+        table.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+
+        let mut normalized_entries = Vec::with_capacity(entries.len());
+        let mut index_bytes_len = 4usize;
+        for (path, content) in entries {
+            let norm = normalize_asset_path(path);
+            index_bytes_len += 4 + norm.len() + 8;
+            normalized_entries.push((norm, *content));
+        }
+
+        let data_start = HEADER_LEN + index_bytes_len;
+        let mut body = Vec::new();
+        for (norm, content) in &normalized_entries {
+            let offset = data_start + body.len();
+            let length = content.len();
+            table.extend_from_slice(&(norm.len() as u32).to_be_bytes());
+            table.extend_from_slice(norm.as_bytes());
+            table.extend_from_slice(&(offset as u32).to_be_bytes());
+            table.extend_from_slice(&(length as u32).to_be_bytes());
+            body.extend_from_slice(content);
+        }
+
+        let mut out = Vec::with_capacity(HEADER_LEN + table.len() + body.len());
+        out.push(FIRST_MARK);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(table.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.push(LAST_MARK);
+        out.extend_from_slice(&table);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+}
+
+pub fn normalize_asset_path(path: &str) -> String {
+    let trimmed = path.split(['?', '#']).next().unwrap_or(path).trim();
+    let stripped = trimmed.trim_start_matches("./").trim_start_matches('/');
+    if stripped.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{stripped}")
+    }
+}
+
+pub fn normalize_route(route: &str) -> String {
+    let path_only = route.split(['?', '#']).next().unwrap_or(route).trim();
+    let no_lead = path_only.trim_start_matches("./").trim_start_matches('/');
+    no_lead.strip_suffix(".html").unwrap_or(no_lead).to_string()
+}
+
+pub fn mime_type_for_path(path: &str) -> &'static str {
+    let lower = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if lower.ends_with(".css") || lower.ends_with(".wxss") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".woff") {
+        "font/woff"
+    } else if lower.ends_with(".ttf") {
+        "font/ttf"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else {
+        "application/octet-stream"
+    }
+}

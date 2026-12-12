@@ -366,13 +366,15 @@ private struct RootView: View {
         showingMessages: Bool = false, @ViewBuilder content: (DemoStore, NativeWorkspace?) -> Content
     ) -> some View {
         if let native {
-            if let inbox = showingMessages ? native.messageInboxForDisplay : liveInbox {
+            if let inbox = native.messageInboxForDisplay ?? (showingMessages ? nil : liveInbox) {
                 NavigationStack { content(inbox, native) }
                     .id(ObjectIdentifier(inbox))
-            } else if showingMessages && native.messagesReconnecting {
+            } else if native.hasRetainedAuthorization && accountEntry != .inboxUnavailable {
                 NavigationStack {
                     List { EmptyView() }
-                        .navigationTitle(AppLanguage.text("正在重连"))
+                        .navigationTitle(native.directNetworkAvailable == false
+                            ? AppLanguage.text("离线")
+                            : AppLanguage.text("正在重连"))
                 }
             } else {
                 NavigationStack {
@@ -484,6 +486,17 @@ private struct RootView: View {
         selectedWorkspaceTab = .messages
     }
 
+    @ViewBuilder
+    private var settingsToolsSection: some View {
+        Section("工具") {
+            NavigationLink {
+                MiniProgramDirectoryPanel(workspace: native)
+            } label: {
+                Label("小程序", systemImage: "app.dashed")
+            }
+        }
+    }
+
     private var workspaceTabs: some View {
         TabView(selection: $selectedWorkspaceTab) {
             accountTab(title: "消息", symbol: "bubble.left.and.bubble.right", showingMessages: true) { inbox, workspace in
@@ -532,6 +545,7 @@ private struct RootView: View {
                             }
                         }
                     }
+                    settingsToolsSection
                     Section("账号与连接") {
                         if let native {
                             NavigationLink {
@@ -1038,7 +1052,9 @@ private struct ConversationInbox: View {
         }
         .listStyle(.plain)
         .navigationTitle(MessageInboxTitle.text(unread: store.unreadCount,
-                                                reconnecting: workspace?.messagesReconnecting == true))
+                                                reconnecting: workspace?.messagesReconnecting == true,
+                                                offline: workspace?.directNetworkAvailable == false &&
+                                                    workspace?.hasRetainedAuthorization == true))
         .toolbar {
             if let workspace {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1688,11 +1704,13 @@ struct Avatar: View {
 
     var body: some View {
         let isSelf = workspace.map { !$0.account.isEmpty && chat.id.caseInsensitiveCompare($0.account) == .orderedSame } ?? false
-        let identity = "\(workspace?.account ?? "")|\(room ?? "")|\(chat.id)"
-        let displayImage: UIImage? = isSelf ? nil : ((loaded?.identity == identity ? loaded?.image : nil)
-            ?? store.flatMap { workspace?.cachedAvatarInMemory(peer: chat.id, room: room, store: $0) })
+        let isKnownContact = room != nil && (store?.canMessageIdentity(chat.id) == true)
+        let effectiveRoom: String? = (isSelf || isKnownContact) ? nil : room
+        let identity = "\(workspace?.account ?? "")|\(effectiveRoom ?? "")|\(chat.id)"
+        let displayImage: UIImage? = (loaded?.identity == identity ? loaded?.image : nil)
+            ?? store.flatMap { workspace?.cachedAvatarInMemory(peer: chat.id, room: effectiveRoom, store: $0) }
         let shape = RoundedRectangle(cornerRadius: size * 0.29)
-        let taskKey = (!isSelf && displayImage == nil)
+        let taskKey = displayImage == nil
             ? "\(identity)|\(workspace?.avatarEpoch.uuidString ?? "off")"
             : ""
         return Group {
@@ -1712,15 +1730,15 @@ struct Avatar: View {
                 guard !Task.isCancelled, !taskKey.isEmpty else { return }
                 if loaded?.identity != identity { loaded = nil }
                 if loaded == nil, let store, let workspace {
-                    if let cached = workspace.cachedAvatarInMemory(peer: chat.id, room: room, store: store) {
+                    if let cached = workspace.cachedAvatarInMemory(peer: chat.id, room: effectiveRoom, store: store) {
                         loaded = (identity, cached)
-                    } else if let disk = await workspace.loadDiskCachedAvatar(peer: chat.id, room: room, store: store) {
+                    } else if let disk = await workspace.loadDiskCachedAvatar(peer: chat.id, room: effectiveRoom, store: store) {
                         guard !Task.isCancelled else { return }
                         loaded = (identity, disk)
                     }
                 }
                 guard let store, let workspace,
-                      let request = workspace.avatarRequest(peer: chat.id, room: room, store: store) else { return }
+                      let request = workspace.avatarRequest(peer: chat.id, room: effectiveRoom, store: store) else { return }
                 if loaded == nil, let image = workspace.cachedAvatar(request, store: store) {
                     loaded = (identity, image)
                 }

@@ -658,6 +658,15 @@ pub struct MomentShare {
     /// Optional item identifier (`mid`, `listenId`, `categoryId`, `objectId`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
+    /// Optional Mini Program original username (`gh_xxx@app`) for `mini_program` shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mini_program_username: Option<String>,
+    /// Optional Mini Program entry page path for `mini_program` shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mini_program_page_path: Option<String>,
+    /// Optional Mini Program version number for `mini_program` shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mini_program_version: Option<u32>,
 }
 
 fn leaf(node: roxmltree::Node<'_, '_>, name: &str, maximum: usize) -> Option<String> {
@@ -782,7 +791,9 @@ fn share_http_url(value: &str) -> Option<String> {
     }
     let url = url::Url::parse(trimmed).ok()?;
     if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none_or(|h| h.is_empty() || h.contains('%'))
+        || url
+            .host_str()
+            .is_none_or(|h| h.is_empty() || h.contains('%'))
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port() == Some(0)
@@ -797,15 +808,13 @@ fn first_media_node<'a, 'input>(
     content: roxmltree::Node<'a, 'input>,
 ) -> Option<roxmltree::Node<'a, 'input>> {
     unique_child(content, "mediaList").and_then(|list| {
-        list.children()
-            .find(|n| n.is_element() && n.tag_name().namespace().is_none() && n.has_tag_name("media"))
+        list.children().find(|n| {
+            n.is_element() && n.tag_name().namespace().is_none() && n.has_tag_name("media")
+        })
     })
 }
 
-fn first_node_url(
-    nodes: &[Option<roxmltree::Node<'_, '_>>],
-    tags: &[&str],
-) -> Option<String> {
+fn first_node_url(nodes: &[Option<roxmltree::Node<'_, '_>>], tags: &[&str]) -> Option<String> {
     for node in nodes.iter().flatten() {
         for tag in tags {
             if let Some(val) = leaf(*node, tag, 8192).and_then(|s| share_http_url(&s)) {
@@ -833,10 +842,7 @@ fn all_media_nodes<'a, 'input>(
     out
 }
 
-fn first_media_tag_url(
-    nodes: &[roxmltree::Node<'_, '_>],
-    tags: &[&str],
-) -> Option<String> {
+fn first_media_tag_url(nodes: &[roxmltree::Node<'_, '_>], tags: &[&str]) -> Option<String> {
     for node in nodes {
         for tag in tags {
             if let Some(val) = leaf(*node, tag, 8192).and_then(|s| share_http_url(&s)) {
@@ -865,9 +871,11 @@ struct DecodedListenItem {
 fn looks_like_audio_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let path_part = lower.split(['?', '#']).next().unwrap_or(&lower);
-    [".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav", ".opus", ".m3u8"]
-        .iter()
-        .any(|ext| path_part.ends_with(ext))
+    [
+        ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav", ".opus", ".m3u8",
+    ]
+    .iter()
+    .any(|ext| path_part.ends_with(ext))
         || [
             "ws.stream.qqmusic.qq.com",
             "dl.stream.qqmusic.qq.com",
@@ -962,8 +970,7 @@ fn parse_listen_music_info(bytes: &[u8], out: &mut DecodedListenItem) -> bool {
     }
     let utf8 = |raw: &[u8], max: usize| -> Option<String> {
         let s = std::str::from_utf8(raw).ok()?.trim();
-        (!s.is_empty() && s.len() <= max && !s.chars().any(char::is_control))
-            .then(|| s.to_owned())
+        (!s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)).then(|| s.to_owned())
     };
     let mut matched = false;
     for field in fields {
@@ -1013,10 +1020,10 @@ fn parse_listen_music_info(bytes: &[u8], out: &mut DecodedListenItem) -> bool {
             (15, wechat_protocol::protobuf::Value::Varint(v)) => {
                 if let Ok(d) = u32::try_from(*v) {
                     if d > 0 && d <= 86_400_000 {
-                        out.duration_ms = out
-                            .duration_ms
-                            .take()
-                            .or(Some(if d < 10_000 { d * 1000 } else { d }));
+                        out.duration_ms =
+                            out.duration_ms
+                                .take()
+                                .or(Some(if d < 10_000 { d * 1000 } else { d }));
                         matched = true;
                     }
                 }
@@ -1070,8 +1077,7 @@ fn decode_listen_item_base64(encoded: &str) -> Option<DecodedListenItem> {
     let mut out = DecodedListenItem::default();
     let utf8 = |raw: &[u8], max: usize| -> Option<String> {
         let s = std::str::from_utf8(raw).ok()?.trim();
-        (!s.is_empty() && s.len() <= max && !s.chars().any(char::is_control))
-            .then(|| s.to_owned())
+        (!s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)).then(|| s.to_owned())
     };
     for field in fields {
         match (field.number, &field.value) {
@@ -1131,8 +1137,7 @@ pub(super) fn share(doc: &roxmltree::Document<'_>) -> Option<MomentShare> {
         .and_then(|n| leaf(n, "appName", 256))
         .or_else(|| leaf(root, "sourceNickName", 1024));
     let app_id = app_info_node.and_then(|n| leaf(n, "id", 128));
-    let content_url =
-        leaf(content, "contentUrl", 8192).or_else(|| leaf(content, "url", 8192));
+    let content_url = leaf(content, "contentUrl", 8192).or_else(|| leaf(content, "url", 8192));
     let base_web_url = content_url.as_deref().and_then(share_http_url);
     let media_cover_url = first_node_url(
         &[first_media, Some(content)],
@@ -1156,6 +1161,9 @@ pub(super) fn share(doc: &roxmltree::Document<'_>) -> Option<MomentShare> {
             duration_ms: None,
             content_style,
             item_id: None,
+            mini_program_username: None,
+            mini_program_page_path: None,
+            mini_program_version: None,
         }
     };
 
@@ -1372,7 +1380,13 @@ pub(super) fn share(doc: &roxmltree::Document<'_>) -> Option<MomentShare> {
             .or_else(|| {
                 first_media_tag_url(
                     &media_nodes,
-                    &["url", "dataUrl", "dataurl", "music_data_url", "streamdataurl"],
+                    &[
+                        "url",
+                        "dataUrl",
+                        "dataurl",
+                        "music_data_url",
+                        "streamdataurl",
+                    ],
                 )
             })
             .or_else(|| first_node_url(&[Some(content)], &["dataurl", "music_data_url"]));
@@ -1408,7 +1422,10 @@ pub(super) fn share(doc: &roxmltree::Document<'_>) -> Option<MomentShare> {
         s.app_id = app_id
             .clone()
             .or_else(|| music_share.and_then(|m| leaf(m, "appIdForSourceDisplay", 128)))
-            .or_else(|| music_info.and_then(|m| leaf(m, "appId", 128).or_else(|| leaf(m, "music_appid", 128))));
+            .or_else(|| {
+                music_info
+                    .and_then(|m| leaf(m, "appId", 128).or_else(|| leaf(m, "music_appid", 128)))
+            });
         s.duration_ms = music_share
             .and_then(|m| leaf(m, "musicDuration", 16))
             .or_else(|| music_info.and_then(|m| leaf(m, "duration", 16)))
@@ -1459,8 +1476,7 @@ pub(super) fn share(doc: &roxmltree::Document<'_>) -> Option<MomentShare> {
                 )
             })
             .or_else(|| {
-                first_media_tag_url(&media_nodes, &["url"])
-                    .filter(|u| !looks_like_cover_url(u))
+                first_media_tag_url(&media_nodes, &["url"]).filter(|u| !looks_like_cover_url(u))
             });
         s.low_audio_url = first_media_tag_url(
             &media_nodes,
@@ -1559,6 +1575,8 @@ pub(super) fn share(doc: &roxmltree::Document<'_>) -> Option<MomentShare> {
                 || leaf(weapp, "pagePath", 512).is_some())
     }) {
         let app_user = leaf(weapp, "appUserName", 256);
+        let page_path = leaf(weapp, "pagePath", 512);
+        let version = leaf(weapp, "version", 32).and_then(|v| v.parse::<u32>().ok());
         let mut s = make(
             "mini_program",
             leaf(content, "title", 4096).unwrap_or_default(),
@@ -1567,10 +1585,12 @@ pub(super) fn share(doc: &roxmltree::Document<'_>) -> Option<MomentShare> {
                 .or_else(|| app_user.clone())
                 .unwrap_or_default(),
         );
-        s.subtitle =
-            leaf(content, "description", 1024).or_else(|| leaf(weapp, "pagePath", 512));
+        s.subtitle = leaf(content, "description", 1024).or_else(|| page_path.clone());
         s.web_url = base_web_url;
-        s.app_id = app_user;
+        s.app_id = leaf(weapp, "appId", 128).or_else(|| app_user.clone());
+        s.mini_program_username = app_user;
+        s.mini_program_page_path = page_path;
+        s.mini_program_version = version;
         return Some(s);
     }
     if let Some(lite) = unique_child(root, "liteApp").filter(|&lite| {
@@ -1585,8 +1605,7 @@ pub(super) fn share(doc: &roxmltree::Document<'_>) -> Option<MomentShare> {
             leaf(content, "title", 4096).unwrap_or_default(),
             app_name.clone().unwrap_or_default(),
         );
-        s.subtitle =
-            leaf(content, "description", 1024).or_else(|| leaf(lite, "path", 512));
+        s.subtitle = leaf(content, "description", 1024).or_else(|| leaf(lite, "path", 512));
         s.web_url = base_web_url;
         s.app_id = leaf(lite, "appId", 128).or_else(|| leaf(lite, "liteAppId", 128));
         return Some(s);

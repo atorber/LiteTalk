@@ -1,4 +1,5 @@
 import ChatCore
+import CryptoKit
 import WeChatTransport
 import CoreGraphics
 import Foundation
@@ -9,6 +10,7 @@ import AVKit
 import ImageIO
 import UIKit
 import UserNotifications
+import WebKit
 #endif
 
 struct GroupActionError: Error, LocalizedError {
@@ -24,16 +26,17 @@ extension NativeWorkspace {
         let epoch = avatarEpoch
         guard avatarConfigured, !cleaningLocalStorage, phase == .connected, inbox === store, appInForeground, canAccessPairingData,
               receptionGeneration != 0, !peer.isEmpty, peer.utf8.count <= 128,
-              peer.caseInsensitiveCompare(account) != .orderedSame, !store.isContactRemoved(peer),
+              !store.isContactRemoved(peer),
               store.contactRemovalAttempt(for: peer) == nil else { return nil }
+        let isSelf = !account.isEmpty && peer.caseInsensitiveCompare(account) == .orderedSame
         let family = ConversationCategory.peerFamily(peer)
-        guard family == 3 || family == 4 || (room == nil && family == 2 && peer.hasSuffix("@chatroom")) else { return nil }
+        guard family == 3 || family == 4 || (room == nil && ((family == 2 && peer.hasSuffix("@chatroom")) || (family == 5 && peer.hasSuffix("@app")))) else { return nil }
         if let room {
             guard room.hasSuffix("@chatroom"), store.knownGroupChat(room) != nil,
                   let roster = store.roster(for: room), roster.complete,
                   roster.members.contains(where: { $0.id == account }),
                   roster.members.contains(where: { $0.id == peer }) else { return nil }
-        } else {
+        } else if !isSelf {
             guard store.canMessageIdentity(peer) else { return nil }
         }
         return .init(key: .init(peer: peer, room: room), epoch: epoch)
@@ -59,16 +62,14 @@ extension NativeWorkspace {
     func cachedAvatarInMemory(peer: String, room: String?, store: DemoStore) -> UIImage? {
         guard !cleaningLocalStorage, !account.isEmpty,
               (inbox === store || messageInboxForDisplay === store),
-              !peer.isEmpty, peer.utf8.count <= 128,
-              peer.caseInsensitiveCompare(account) != .orderedSame else { return nil }
+              !peer.isEmpty, peer.utf8.count <= 128 else { return nil }
         return avatarCache.get(ContactAvatarKey(peer: peer, room: room), at: .now)?.value
     }
 
     func loadDiskCachedAvatar(peer: String, room: String?, store: DemoStore) async -> UIImage? {
         guard !cleaningLocalStorage, !account.isEmpty,
               (inbox === store || messageInboxForDisplay === store),
-              !peer.isEmpty, peer.utf8.count <= 128,
-              peer.caseInsensitiveCompare(account) != .orderedSame else { return nil }
+              !peer.isEmpty, peer.utf8.count <= 128 else { return nil }
         let key = ContactAvatarKey(peer: peer, room: room)
         if let hit = avatarCache.get(key, at: .now)?.value { return hit }
         guard let diskCache = avatarDiskCache else { return nil }
@@ -86,8 +87,7 @@ extension NativeWorkspace {
     func cachedAvatarForDisplay(peer: String, room: String?, store: DemoStore) -> UIImage? {
         guard !cleaningLocalStorage, !account.isEmpty,
               (inbox === store || messageInboxForDisplay === store),
-              !peer.isEmpty, peer.utf8.count <= 128,
-              peer.caseInsensitiveCompare(account) != .orderedSame else { return nil }
+              !peer.isEmpty, peer.utf8.count <= 128 else { return nil }
         let key = ContactAvatarKey(peer: peer, room: room)
         if let hit = avatarCache.get(key, at: .now) { return hit.value }
         guard let stored = avatarDiskCache?.read(key), let decoded = decodeAvatar(stored.pixels) else { return nil }
@@ -172,6 +172,17 @@ extension NativeWorkspace {
         func currentCover() -> Bool {
             !Task.isCancelled && permits() && channelsCoverRequest(key, in: store) == cover
         }
+        let diskSlot = AccountMediaCache.Slot(account: account, key: key, variant: "channels-cover", packet: cover.evidence)
+        if let cached = channelsCoverCache.get(cover, at: .now)?.value { return cached }
+        if let diskBytes = await AccountMediaCache.shared.load(diskSlot, format: "channels-cover", maximum: 4 * 1024 * 1024),
+           let decoded = UIImage(data: diskBytes),
+           decoded.size.width > 0, decoded.size.height > 0,
+           decoded.size.width <= 512, decoded.size.height <= 512 {
+            guard currentCover() else { return .unavailable }
+            let outcome: ChannelsCoverRead<UIImage> = .ready(decoded)
+            channelsCoverCache.put(outcome, for: cover, at: .now, lifetime: .seconds(900))
+            return outcome
+        }
         let deadline = ContinuousClock.now + .seconds(8)
         while currentCover() {
             if let cached = channelsCoverCache.get(cover, at: .now)?.value { return cached }
@@ -198,6 +209,8 @@ extension NativeWorkspace {
         if reply?.kind == "channels_cover", let received = reply?.channelsCover, received.matches(key),
            let decoded = UIImage(data: received.pixels), decoded.size.width > 0, decoded.size.height > 0,
            decoded.size.width <= 512, decoded.size.height <= 512 {
+            await AccountMediaCache.shared.save(diskSlot, data: received.pixels, format: "channels-cover")
+            guard currentCover() else { return .unavailable }
             outcome = .ready(decoded)
             lifetime = .seconds(900)
         } else if ChannelsCoverRetryPolicy.isTemporary(error: reply?.error, missingReply: reply == nil) {
@@ -421,6 +434,26 @@ extension NativeWorkspace {
         } catch { return .needsReview }
     }
 
+    #if os(iOS)
+    @discardableResult
+    func invalidateAvatarIfDigestChanged(
+        peer: String,
+        previousDigest: String?,
+        newDigest: String?,
+        bumpEpoch: Bool = true
+    ) -> Bool {
+        guard let newDigest, !newDigest.isEmpty,
+              let previousDigest, !previousDigest.isEmpty,
+              previousDigest != newDigest else { return false }
+        avatarDiskCache?.invalidate(.init(peer: peer, room: nil))
+        avatarCache.invalidate { $0.peer == peer }
+        if bumpEpoch {
+            avatarEpoch = UUID()
+        }
+        return true
+    }
+    #endif
+
     func refreshDirectory() async {
         guard let owner = link, let inbox, inbox.directoryStatus != .loading else { return }
         let request = lease, generation = receptionGeneration
@@ -438,6 +471,10 @@ extension NativeWorkspace {
         for peer in inbox.contactsReappearingInDirectory().prefix(4) {
             guard receiving(owner, request, generation), !workingContactEdit else { return }
             _ = try? await loadContactRemoval(peer)
+        }
+        receptionWake?.signal()
+        if inbox.snapshot.directory?.contacts[account] == nil, receiving(owner, request, generation) {
+            _ = await refreshContact(account)
         }
     }
 
@@ -544,7 +581,33 @@ extension NativeWorkspace {
                 return
             }
             let rows = reply.directoryNames ?? []
-            _ = inbox.rememberOpenIMContacts(rows)
+            var priorDigests: [String: String] = [:]
+            for row in rows {
+                if let digest = inbox.snapshot.directory?.contacts[row.id]?.avatarDigest {
+                    priorDigests[row.id] = digest
+                }
+            }
+            let remembered = inbox.rememberOpenIMContacts(rows)
+            #if os(iOS)
+            if remembered {
+                var invalidated = false
+                for row in rows {
+                    if invalidateAvatarIfDigestChanged(
+                        peer: row.id,
+                        previousDigest: priorDigests[row.id],
+                        newDigest: row.avatarDigest,
+                        bumpEpoch: false
+                    ) {
+                        invalidated = true
+                    }
+                }
+                if invalidated {
+                    avatarEpoch = UUID()
+                }
+            }
+            #else
+            _ = remembered
+            #endif
             openIMSyncError = nil
             if !force && rows.isEmpty && openIMContactsSyncedLease == request {
                 openIMContactsSyncedLease = nil
@@ -954,8 +1017,9 @@ extension NativeWorkspace {
     }
 
     func refreshContact(_ peer: String) async -> Bool {
+        let isSelf = !account.isEmpty && peer.caseInsensitiveCompare(account) == .orderedSame
         guard phase == .connected, peer != Chat.fileTransferID, let owner = link,
-              let inbox, inbox.isKnownIdentity(peer) else { return false }
+              let inbox, (inbox.isKnownIdentity(peer) || isSelf) else { return false }
         let request = lease
         do {
             let reply = try await owner.call(["action": "contact", "peer": peer])
@@ -998,10 +1062,16 @@ extension NativeWorkspace {
                   reply.kind == "roster", let roster = reply.roster else {
                 return false
             }
+            let previousMembers = Set(inbox.roster(for: room)?.members.map(\.id) ?? [])
             guard inbox.rememberRoster(roster, requested: room) else { return false }
             #if os(iOS)
-            avatarCache.invalidate { $0.room == room || $0.peer == room }
-            avatarEpoch = UUID()
+            let nextMembers = Set(roster.members.map(\.id))
+            let removed = previousMembers.subtracting(nextMembers)
+            if previousMembers != nextMembers {
+                avatarDiskCache?.invalidate(.init(peer: room, room: nil))
+                avatarCache.invalidate { $0.peer == room || ($0.room == room && removed.contains($0.peer)) }
+                avatarEpoch = UUID()
+            }
             #endif
             return true
         } catch { return false }
@@ -1138,5 +1208,501 @@ extension NativeWorkspace {
               acceptsRead(reply, owner: owner, request: request),
               reply.kind == "web_a8key" else { return nil }
         return reply.webA8Key
+    }
+
+    func miniProgramCacheDirectoryURL(create: Bool = false) -> URL? {
+        guard let caches = try? FileManager.default.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: create
+        ) else { return nil }
+        let digest = SHA256.hash(data: Data(account.utf8))
+        let accountFolder = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        let dir = caches.appendingPathComponent("MiniProgramCache", isDirectory: true)
+            .appendingPathComponent(accountFolder, isDirectory: true)
+        if create {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            } catch {
+                return nil
+            }
+        }
+        return dir
+    }
+
+    func miniProgramCacheDirectoryPath() -> String? {
+        miniProgramCacheDirectoryURL(create: true)?.path
+    }
+
+    func miniProgramMediaCacheDirectoryURL() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("MiniProgramCache", isDirectory: true)
+            .appendingPathComponent("media", isDirectory: true)
+    }
+
+    func miniProgramDataDirectoryURL() -> URL? {
+        MiniProgramKVStore.accountRootDirectory(accountUsername: account)
+    }
+
+    func clearMiniProgramCache() async -> Bool {
+        let fm = FileManager.default
+        var discoveredAppIds = Set<String>()
+        var ok = true
+        if let root = miniProgramCacheDirectoryURL(create: false), fm.fileExists(atPath: root.path) {
+            let packagesDir = root.appendingPathComponent("packages", isDirectory: true)
+            if let pkgNames = try? fm.contentsOfDirectory(atPath: packagesDir.path) {
+                for name in pkgNames where name.hasPrefix("wx") {
+                    discoveredAppIds.insert(name)
+                }
+            }
+            let attrsDir = root.appendingPathComponent("attrs", isDirectory: true)
+            if let attrFiles = try? fm.contentsOfDirectory(atPath: attrsDir.path) {
+                for file in attrFiles where file.hasPrefix("wx") && file.hasSuffix(".json") {
+                    discoveredAppIds.insert(String(file.dropLast(".json".count)))
+                }
+            }
+            do {
+                try fm.removeItem(at: root)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            } catch {
+                ok = false
+            }
+        }
+        if let dataRoot = miniProgramDataDirectoryURL(), fm.fileExists(atPath: dataRoot.path) {
+            if let appDirs = try? fm.contentsOfDirectory(atPath: dataRoot.path) {
+                for name in appDirs where name.hasPrefix("wx") {
+                    discoveredAppIds.insert(name)
+                }
+            }
+            do {
+                try fm.removeItem(at: dataRoot)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            } catch {
+                ok = false
+            }
+        }
+        if let mediaDir = miniProgramMediaCacheDirectoryURL(), fm.fileExists(atPath: mediaDir.path) {
+            do {
+                try fm.removeItem(at: mediaDir)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            } catch {
+                ok = false
+            }
+        }
+        miniProgramMetadataCache.removeAll()
+        miniProgramMetadataInFlight.removeAll()
+        miniProgramCoverCache.removeAll()
+        miniProgramCoverInFlight.removeAll()
+        if miniProgramUsageCache?.account == account {
+            miniProgramUsageCache = nil
+        }
+        #if canImport(SwiftUI) && canImport(WebKit)
+        MiniProgramPublicLibStore.shared.clear()
+        #endif
+        #if os(iOS)
+        if #available(iOS 17.0, *) {
+            for appId in discoveredAppIds {
+                let uuid = MiniProgramPolicy.dataStoreUUID(account: account, appId: appId)
+                try? await WKWebsiteDataStore.remove(forIdentifier: uuid)
+            }
+        }
+        #endif
+        return ok
+    }
+
+    func launchMiniProgram(_ launch: MiniProgramLaunchInfo) async throws -> MiniProgramSessionHandle {
+        guard !Task.isCancelled, phase == .connected, appInForeground, let owner = link,
+              receptionGeneration != 0 else {
+            throw NSError(domain: "MiniProgram", code: -1, userInfo: [NSLocalizedDescriptionKey: "当前未连接微信会话"])
+        }
+        let request = lease, generation = receptionGeneration
+        guard receiving(owner, request, generation) else {
+            throw NSError(domain: "MiniProgram", code: -2, userInfo: [NSLocalizedDescriptionKey: "会话状态已变更"])
+        }
+        var enriched = launch
+        if enriched.accountUsername == nil || enriched.accountUsername?.isEmpty == true {
+            enriched.accountUsername = account
+        }
+        if enriched.accountDisplayName == nil || enriched.accountDisplayName?.isEmpty == true {
+            enriched.accountDisplayName = accountDisplayName
+        }
+        let launchData = try JSONEncoder().encode(enriched)
+        let launchObj = try JSONSerialization.jsonObject(with: launchData)
+        var payload: [String: Any] = [
+            "action": "miniprogram_launch",
+            "generation": generation,
+            "launch": launchObj
+        ]
+        if let cacheDir = miniProgramCacheDirectoryPath() {
+            payload["cache_dir"] = cacheDir
+        }
+        let reply = try await owner.call(payload)
+        if reply.kind == "miniprogram_launch_error" {
+            throw NSError(domain: "MiniProgram", code: -4,
+                          userInfo: [NSLocalizedDescriptionKey: reply.error ?? "小程序启动失败"])
+        }
+        guard receiving(owner, request, generation),
+              acceptsRead(reply, owner: owner, request: request),
+              reply.kind == "miniprogram_launch",
+              let sessionId = reply.sessionId,
+              let bootUrl = reply.bootUrl,
+              let launchInfo = reply.launchInfo,
+              let metadata = reply.metadata,
+              let appConfig = reply.appConfig else {
+            throw NSError(domain: "MiniProgram", code: -3, userInfo: [NSLocalizedDescriptionKey: reply.error ?? "小程序启动失败"])
+        }
+        recordMiniProgramLaunch(launch: launchInfo, metadata: metadata)
+        return MiniProgramSessionHandle(
+            sessionId: sessionId,
+            bootUrl: bootUrl,
+            launchInfo: launchInfo,
+            metadata: metadata,
+            appConfig: appConfig
+        )
+    }
+
+    func makeMiniProgramAssetLoader() -> MiniProgramAssetLoader {
+        let owner = link
+        let generation = receptionGeneration
+        return { sessionId, path in
+            guard !Task.isCancelled, let owner, generation != 0 else { return nil }
+            let reply = try await owner.callForwarded([
+                "action": "miniprogram_asset",
+                "generation": generation,
+                "session_id": sessionId,
+                "path": path
+            ])
+            guard reply.kind == "miniprogram_asset",
+                  let mime = reply.mime,
+                  let bodyBase64 = reply.bodyBase64 else { return nil }
+            return MiniProgramAssetPayload(mime: mime, bodyBase64: bodyBase64)
+        }
+    }
+
+    func readMiniProgramAsset(sessionId: String, path: String) async throws -> MiniProgramAssetPayload? {
+        guard !Task.isCancelled, phase == .connected, let owner = link,
+              receptionGeneration != 0 else { return nil }
+        let generation = receptionGeneration
+        let reply = try await owner.callForwarded([
+            "action": "miniprogram_asset",
+            "generation": generation,
+            "session_id": sessionId,
+            "path": path
+        ])
+        guard reply.kind == "miniprogram_asset",
+              let mime = reply.mime,
+              let bodyBase64 = reply.bodyBase64 else { return nil }
+        return MiniProgramAssetPayload(mime: mime, bodyBase64: bodyBase64)
+    }
+
+    func invokeMiniProgramBridge(sessionId: String, method: String, paramsJSON: String) async -> MiniProgramBridgeResult {
+        guard !Task.isCancelled, phase == .connected, let owner = link,
+              receptionGeneration != 0 else {
+            return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"bridge:fail offline"}"#, error: "offline")
+        }
+        let generation = receptionGeneration
+        let paramsObj = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) ?? [:]
+        do {
+            let reply = try await owner.call([
+                "action": "miniprogram_bridge",
+                "generation": generation,
+                "session_id": sessionId,
+                "method": method,
+                "params": paramsObj
+            ])
+            if reply.kind == "miniprogram_bridge" {
+                return MiniProgramBridgeResult(
+                    ok: reply.ok ?? false,
+                    resultJSON: reply.result?.jsonString ?? "{}",
+                    error: reply.error
+                )
+            }
+            return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"bridge:fail"}"#, error: reply.error)
+        } catch {
+            return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"bridge:fail"}"#, error: error.localizedDescription)
+        }
+    }
+
+    static func sortRecentMiniPrograms(_ items: [MiniProgramUsageItem]) -> [MiniProgramUsageItem] {
+        var deduped: [MiniProgramUsageItem] = []
+        for item in items {
+            if let idx = deduped.firstIndex(where: {
+                $0.versionType == item.versionType && (
+                    (!item.username.isEmpty && $0.username == item.username)
+                        || (!item.appId.isEmpty && $0.appId == item.appId)
+                )
+            }) {
+                var existing = deduped[idx]
+                if item.updateTime > existing.updateTime { existing.updateTime = item.updateTime }
+                if existing.appId.isEmpty && !item.appId.isEmpty { existing.appId = item.appId }
+                if existing.username.isEmpty && !item.username.isEmpty { existing.username = item.username }
+                if existing.nickname.isEmpty && !item.nickname.isEmpty { existing.nickname = item.nickname }
+                if existing.iconUrl.isEmpty && !item.iconUrl.isEmpty { existing.iconUrl = item.iconUrl }
+                if item.appVersion > existing.appVersion { existing.appVersion = item.appVersion }
+                existing.isStar = existing.isStar || item.isStar
+                deduped[idx] = existing
+            } else {
+                deduped.append(item)
+            }
+        }
+        return deduped.sorted { a, b in
+            if a.updateTime != b.updateTime {
+                return a.updateTime > b.updateTime
+            }
+            return false
+        }
+    }
+
+    func recordMiniProgramLaunch(launch: MiniProgramLaunchInfo, metadata: MiniProgramMetadata) {
+        guard !launch.isBuiltInDemo, !account.isEmpty else { return }
+        let username = metadata.username.isEmpty ? (launch.username ?? "") : metadata.username
+        let appId = metadata.appId.isEmpty ? launch.appId : metadata.appId
+        guard !username.isEmpty || !appId.isEmpty else { return }
+
+        if !appId.isEmpty { miniProgramMetadataCache[appId] = metadata }
+        if !username.isEmpty { miniProgramMetadataCache[username] = metadata }
+
+        let now = UInt32(max(0, Date().timeIntervalSince1970))
+        let existingStar = (miniProgramUsageCache?.account == account)
+            ? (miniProgramUsageCache?.starred.contains {
+                $0.versionType == launch.versionType && (
+                    (!username.isEmpty && $0.username == username)
+                        || (!appId.isEmpty && $0.appId == appId)
+                )
+            } ?? false)
+            : false
+        let item = MiniProgramUsageItem(
+            username: username,
+            appId: appId,
+            updateTime: now,
+            versionType: launch.versionType,
+            appVersion: metadata.appVersion == 0 ? (launch.version ?? 0) : metadata.appVersion,
+            isStar: existingStar,
+            nickname: metadata.nickname.isEmpty ? (launch.title ?? "") : metadata.nickname,
+            iconUrl: metadata.iconUrl.isEmpty ? (launch.iconUrl ?? "") : metadata.iconUrl
+        )
+        miniProgramLocalLaunchTimes["\(account)|\(item.id)"] = now
+
+        let currentStarred = (miniProgramUsageCache?.account == account) ? (miniProgramUsageCache?.starred ?? []) : []
+        var currentRecent = (miniProgramUsageCache?.account == account) ? (miniProgramUsageCache?.recent ?? []) : []
+        currentRecent.insert(item, at: 0)
+        miniProgramUsageCache = (account, currentStarred, Self.sortRecentMiniPrograms(currentRecent))
+    }
+
+    func cachedMiniProgramUsageList() -> (starred: [MiniProgramUsageItem], recent: [MiniProgramUsageItem])? {
+        guard let cached = miniProgramUsageCache, cached.account == account else { return nil }
+        return (cached.starred, Self.sortRecentMiniPrograms(cached.recent))
+    }
+
+    func fetchMiniProgramUsageList(historyCount: UInt32 = 30) async -> (starred: [MiniProgramUsageItem], recent: [MiniProgramUsageItem]) {
+        guard !Task.isCancelled, phase == .connected, appInForeground, let owner = link,
+              receptionGeneration != 0 else { return ([], []) }
+        let generation = receptionGeneration
+        var payload: [String: Any] = [
+            "action": "miniprogram_usage_list",
+            "generation": generation,
+            "history_count": historyCount
+        ]
+        if let cacheDir = miniProgramCacheDirectoryPath() {
+            payload["cache_dir"] = cacheDir
+        }
+        guard let reply = try? await owner.call(payload),
+              reply.kind == "miniprogram_usage_list" else { return ([], []) }
+        let now = UInt32(max(0, Date().timeIntervalSince1970))
+        let mergeInMemory: (MiniProgramUsageItem) -> MiniProgramUsageItem = { item in
+            var copy = item
+            let cached = (!copy.appId.isEmpty ? self.miniProgramMetadataCache[copy.appId] : nil)
+                ?? (!copy.username.isEmpty ? self.miniProgramMetadataCache[copy.username] : nil)
+            if let cached {
+                if copy.appId.isEmpty && !cached.appId.isEmpty { copy.appId = cached.appId }
+                if copy.nickname.isEmpty && !cached.nickname.isEmpty { copy.nickname = cached.nickname }
+                if copy.iconUrl.isEmpty && !cached.iconUrl.isEmpty { copy.iconUrl = cached.iconUrl }
+            }
+            if let localTs = self.miniProgramLocalLaunchTimes["\(self.account)|\(copy.id)"],
+               now >= localTs, now - localTs <= 180 {
+                copy.updateTime = max(copy.updateTime, localTs)
+            }
+            return copy
+        }
+        let starred = (reply.starred ?? []).map(mergeInMemory)
+        var recent = (reply.recent ?? []).map(mergeInMemory)
+        if let prev = miniProgramUsageCache, prev.account == account {
+            for cachedItem in prev.recent {
+                if let localTs = miniProgramLocalLaunchTimes["\(account)|\(cachedItem.id)"],
+                   now >= localTs, now - localTs <= 180,
+                   !recent.contains(where: {
+                       $0.versionType == cachedItem.versionType && (
+                           (!cachedItem.username.isEmpty && $0.username == cachedItem.username)
+                               || (!cachedItem.appId.isEmpty && $0.appId == cachedItem.appId)
+                       )
+                   }) {
+                    recent.append(cachedItem)
+                }
+            }
+        }
+        recent = Self.sortRecentMiniPrograms(recent)
+        for item in starred + recent where !item.nickname.isEmpty || !item.iconUrl.isEmpty {
+            let meta = MiniProgramMetadata(
+                appId: item.appId,
+                username: item.username,
+                nickname: item.nickname,
+                iconUrl: item.iconUrl,
+                appVersion: item.appVersion
+            )
+            if !item.appId.isEmpty { miniProgramMetadataCache[item.appId] = meta }
+            if !item.username.isEmpty { miniProgramMetadataCache[item.username] = meta }
+        }
+        miniProgramUsageCache = (account, starred, recent)
+        return (starred, recent)
+    }
+
+    func fetchMiniProgramMetadataBatch(_ keys: [(appId: String, username: String)]) async -> [MiniProgramMetadata] {
+        guard !keys.isEmpty, !Task.isCancelled, phase == .connected, appInForeground,
+              let owner = link, receptionGeneration != 0 else { return [] }
+        let generation = receptionGeneration
+        let reqItems: [[String: String]] = keys.prefix(24).compactMap { pair in
+            let aid = pair.appId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let user = pair.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !aid.isEmpty || !user.isEmpty else { return nil }
+            var obj: [String: String] = [:]
+            if !aid.isEmpty { obj["app_id"] = aid }
+            if !user.isEmpty { obj["username"] = user }
+            return obj
+        }
+        guard !reqItems.isEmpty else { return [] }
+        var payload: [String: Any] = [
+            "action": "miniprogram_attr_batch",
+            "generation": generation,
+            "items": reqItems
+        ]
+        if let cacheDir = miniProgramCacheDirectoryPath() {
+            payload["cache_dir"] = cacheDir
+        }
+        guard let reply = try? await owner.call(payload),
+              reply.kind == "miniprogram_attr_batch",
+              let resolved = reply.items else { return [] }
+        for meta in resolved {
+            if !meta.appId.isEmpty { miniProgramMetadataCache[meta.appId] = meta }
+            if !meta.username.isEmpty { miniProgramMetadataCache[meta.username] = meta }
+        }
+        return resolved
+    }
+
+    func lookupMiniProgramMetadata(appId: String?, username: String?) async -> MiniProgramMetadata? {
+        let aid = appId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let user = username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let key = !aid.isEmpty ? aid : user
+        guard !key.isEmpty else { return nil }
+        if let cached = miniProgramMetadataCache[key] {
+            return cached
+        }
+        if !user.isEmpty, let cached = miniProgramMetadataCache[user] {
+            return cached
+        }
+        guard !miniProgramMetadataInFlight.contains(key),
+              !Task.isCancelled, phase == .connected, appInForeground, let owner = link,
+              receptionGeneration != 0 else { return nil }
+        let generation = receptionGeneration
+        miniProgramMetadataInFlight.insert(key)
+        defer { miniProgramMetadataInFlight.remove(key) }
+        var payload: [String: Any] = [
+            "action": "miniprogram_attr_lookup",
+            "generation": generation
+        ]
+        if !aid.isEmpty { payload["app_id"] = aid }
+        if !user.isEmpty { payload["username"] = user }
+        if let cacheDir = miniProgramCacheDirectoryPath() {
+            payload["cache_dir"] = cacheDir
+        }
+        guard let reply = try? await owner.call(payload),
+              reply.kind == "miniprogram_attr",
+              let meta = reply.metadata else { return nil }
+        if !meta.appId.isEmpty { miniProgramMetadataCache[meta.appId] = meta }
+        if !meta.username.isEmpty { miniProgramMetadataCache[meta.username] = meta }
+        miniProgramMetadataCache[key] = meta
+        return meta
+    }
+
+    func searchMiniPrograms(
+        query: String,
+        offset: UInt32 = 0,
+        searchId: String = "",
+        sessionId: String = ""
+    ) async -> (items: [MiniProgramSearchItem], searchId: String, nextOffset: UInt32, hasMore: Bool, error: String?) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ([], "", 0, false, nil)
+        }
+        guard !Task.isCancelled, phase == .connected, appInForeground, let owner = link,
+              receptionGeneration != 0 else {
+            return ([], searchId, offset, false, "当前未连接微信")
+        }
+        let generation = receptionGeneration
+        var payload: [String: Any] = [
+            "action": "miniprogram_search",
+            "generation": generation,
+            "query": trimmed,
+            "offset": offset,
+            "search_id": searchId,
+            "session_id": sessionId
+        ]
+        if let cacheDir = miniProgramCacheDirectoryPath() {
+            payload["cache_dir"] = cacheDir
+        }
+        do {
+            let reply = try await owner.call(payload)
+            guard reply.kind == "miniprogram_search" else {
+                return ([], searchId, offset, false, reply.error ?? "搜索失败")
+            }
+            let results = reply.searchResults ?? []
+            for item in results where !item.nickname.isEmpty || !item.iconUrl.isEmpty {
+                let meta = MiniProgramMetadata(
+                    appId: item.appId,
+                    username: item.username,
+                    nickname: item.nickname,
+                    iconUrl: item.iconUrl,
+                    signature: item.description,
+                    appVersion: item.appVersion
+                )
+                if !item.appId.isEmpty { miniProgramMetadataCache[item.appId] = meta }
+                if !item.username.isEmpty { miniProgramMetadataCache[item.username] = meta }
+            }
+            return (
+                results,
+                reply.searchId ?? searchId,
+                reply.nextOffset ?? (offset + UInt32(results.count)),
+                reply.hasMore ?? false,
+                nil
+            )
+        } catch {
+            return ([], searchId, offset, false, error.localizedDescription)
+        }
+    }
+
+    func loadMiniProgramCoverImage(key: MessageKey, packet: Data) async -> Data? {
+        let cacheKey = "\(key.threadID):\(key.serverOrLocalID)"
+        if let cached = miniProgramCoverCache[cacheKey] {
+            return cached
+        }
+        guard !miniProgramCoverInFlight.contains(cacheKey),
+              !Task.isCancelled, phase == .connected, appInForeground, let owner = link else {
+            return nil
+        }
+        miniProgramCoverInFlight.insert(cacheKey)
+        defer { miniProgramCoverInFlight.remove(cacheKey) }
+        let media: [String: Any] = [
+            "thread": key.threadID,
+            "id": key.serverOrLocalID,
+            "packet": packet.base64EncodedString()
+        ]
+        guard let reply = try? await owner.picturePreview([
+            "media": media,
+            "variant": "thumbnail"
+        ]), reply.kind == "image", let data = reply.imagePreview else {
+            return nil
+        }
+        miniProgramCoverCache[cacheKey] = data
+        return data
     }
 }

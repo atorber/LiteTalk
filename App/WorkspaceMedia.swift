@@ -97,11 +97,28 @@ extension NativeWorkspace {
         } catch { return false }
     }
 
+    func clearWebAndNetworkCache() async -> Bool {
+        URLCache.shared.removeAllCachedResponses()
+        #if os(iOS)
+        MusicArtworkCache.shared.clear()
+        #endif
+        #if canImport(WebKit)
+        await WeChatWebPolicy.clearAccountWebsiteData(for: account)
+        #endif
+        return true
+    }
+
     func clearLocalCache(_ category: DownloadCacheCategory, in store: DemoStore) async -> Bool {
         guard canManageLocalStorage(in: store), !cleaningLocalStorage, !syncing else { return false }
         cleaningLocalStorage = true
         defer { cleaningLocalStorage = false; receptionWake?.signal() }
         switch category {
+        case .channels:
+            #if os(iOS)
+            channelsCoverCache.invalidate { _ in true }
+            avatarEpoch = UUID()
+            #endif
+            return await clearAutomaticMedia(in: store, category: .channels)
         case .avatars:
             #if os(iOS)
             avatarCache.invalidate { _ in true }
@@ -117,6 +134,10 @@ extension NativeWorkspace {
             #else
             return false
             #endif
+        case .miniPrograms:
+            return await clearMiniProgramCache()
+        case .web:
+            return await clearWebAndNetworkCache()
         default:
             return await clearAutomaticMedia(in: store, category: category)
         }
@@ -185,6 +206,8 @@ extension NativeWorkspace {
         let media: LocalStorageFootprint?
         let stickers: LocalStorageFootprint?
         let avatars: LocalStorageFootprint?
+        let miniPrograms: LocalStorageFootprint?
+        let webCache: LocalStorageFootprint?
         let abandoned: LocalStorageFootprint?
         let packs: LocalStorageFootprint?
         let mediaByCategory: [DownloadCacheCategory: UInt64]
@@ -201,24 +224,55 @@ extension NativeWorkspace {
         #else
         let avatarRoot: URL? = nil
         #endif
-        let stickerRoot = try? VerifiedStickerCache.appCache(account: owner).root
+        let stickerCache = try? VerifiedStickerCache.appCache(account: owner)
+        let stickerRoots = [stickerCache?.root, stickerCache?.legacyRoot].compactMap { $0 }
         let packRoot = try? StickerPackCache.appCache(account: owner).root
         let mediaRoot = await AccountMediaCache.shared.storageDirectory(account: owner)
+        let persistentMediaRoot = await AccountMediaCache.shared.persistentStorageDirectory(account: owner)
+        let mediaRoots = [mediaRoot, persistentMediaRoot].compactMap { $0 }
         let categories = await AccountMediaCache.shared.categoryBytes(account: owner)
         let keptRoot = await AccountMediaCache.shared.keptStorageDirectory(account: owner)
         let cacheLimit = await AccountMediaCache.shared.cacheLimit(account: owner)
+        let miniProgramRoots = [
+            miniProgramCacheDirectoryURL(create: false),
+            miniProgramMediaCacheDirectoryURL(),
+            miniProgramDataDirectoryURL()
+        ].compactMap { $0 }
+        let urlCacheRoot = Bundle.main.bundleIdentifier.flatMap { bundleID in
+            try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
+                                         appropriateFor: nil, create: false)
+                .appendingPathComponent(bundleID, isDirectory: true)
+        }
+        let urlCacheDiskBytes = Int64(URLCache.shared.currentDiskUsage)
         guard !Task.isCancelled, lease == request, canManageLocalStorage(in: store) else { return nil }
         let scan = Task.detached(priority: .utility) {
+            func mergeFootprints(_ roots: [URL]) -> LocalStorageFootprint? {
+                var total = LocalStorageFootprint()
+                var any = false
+                for root in roots {
+                    if let footprint = LocalStorageFootprint.read(at: root) {
+                        total.merge(footprint)
+                        any = true
+                    }
+                }
+                return any ? total : nil
+            }
             #if os(iOS)
             let scratch: LocalStorageFootprint? = LocalMediaStorage.abandonedUsage()
             #else
             let scratch: LocalStorageFootprint? = nil
             #endif
+            var webCache = urlCacheRoot.flatMap { LocalStorageFootprint.read(at: $0) }
+            if urlCacheDiskBytes > 0 && (webCache?.logicalBytes ?? 0) == 0 {
+                webCache = LocalStorageFootprint.estimated(bytes: urlCacheDiskBytes)
+            }
             return LocalStorageUsage(inbox: database?.footprint(),
                                      migrationCopy: database?.retainedLegacyFootprint(),
-                                     media: mediaRoot.flatMap { LocalStorageFootprint.read(at: $0) },
-                                     stickers: stickerRoot.flatMap { LocalStorageFootprint.read(at: $0) },
+                                     media: mergeFootprints(mediaRoots),
+                                     stickers: mergeFootprints(stickerRoots),
                                      avatars: avatarRoot.flatMap { LocalStorageFootprint.read(at: $0) },
+                                     miniPrograms: mergeFootprints(miniProgramRoots),
+                                     webCache: webCache,
                                      abandoned: scratch, packs: packRoot.flatMap { LocalStorageFootprint.read(at: $0) },
                                      mediaByCategory: categories,
                                      kept: keptRoot.flatMap { LocalStorageFootprint.read(at: $0) }, cacheLimit: cacheLimit)
@@ -250,6 +304,8 @@ extension NativeWorkspace {
         case .busy: issues.append("表情包正在处理")
         case .unavailable, .incomplete: issues.append("表情包")
         }
+        if !(await clearMiniProgramCache()) { issues.append("小程序缓存") }
+        if !(await clearWebAndNetworkCache()) { issues.append("网页与网络缓存") }
         manualDownloadJournal.clearCompleted()
         return issues
     }

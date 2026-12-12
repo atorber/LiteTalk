@@ -1635,19 +1635,22 @@ enum SentMediaSource: Sendable {
 }
 
 enum DownloadCacheCategory: String, CaseIterable, Codable, Sendable, Identifiable {
-    case pictures, videos, files, voice, stickers, forwarded, uncategorized, avatars, temporary
+    case pictures, videos, channels, files, voice, stickers, forwarded, uncategorized, avatars, miniPrograms, web, temporary
 
     var id: Self { self }
     var title: String {
         switch self {
         case .pictures: AppLanguage.text("图片")
         case .videos: AppLanguage.text("视频")
+        case .channels: AppLanguage.text("视频号")
         case .files: AppLanguage.text("文件")
         case .voice: AppLanguage.text("语音")
         case .stickers: AppLanguage.text("表情")
         case .forwarded: AppLanguage.text("合并转发媒体")
         case .uncategorized: AppLanguage.text("旧版未分类缓存")
         case .avatars: AppLanguage.text("头像")
+        case .miniPrograms: AppLanguage.text("小程序缓存")
+        case .web: AppLanguage.text("网页与网络缓存")
         case .temporary: AppLanguage.text("遗留临时文件")
         }
     }
@@ -1660,15 +1663,18 @@ enum DownloadCacheCategory: String, CaseIterable, Codable, Sendable, Identifiabl
         case .files: 1 << 0
         case .voice: 1 << 8
         case .stickers: (1 << 9) | (1 << 10)
-        case .forwarded, .uncategorized, .avatars, .temporary: 0
+        case .channels, .forwarded, .uncategorized, .avatars, .miniPrograms, .web, .temporary: 0
         }
     }
 
     static func fromVariant(_ variant: String) -> Self {
         let name = variant.hasPrefix("quote-") ? String(variant.dropFirst(6)) : variant
+        if name.hasPrefix("channels-") { return .channels }
         if name.hasPrefix("forwarded-") { return .forwarded }
+        if name.hasPrefix("comment-emoji") { return .stickers }
+        if name.hasPrefix("comment-") { return .pictures }
         if name.hasPrefix("picture") || name == "sent-picture" { return .pictures }
-        if name.hasPrefix("video") || name == "channels-video" || name.hasPrefix("sent-video") { return .videos }
+        if name.hasPrefix("video") || name.hasPrefix("sent-video") { return .videos }
         if name.hasPrefix("voice") || name == "sent-voice" { return .voice }
         if name.hasPrefix("sticker") || name == "sent-sticker" { return .stickers }
         return name == "file" || name == "sent-file" ? .files : .uncategorized
@@ -1676,11 +1682,12 @@ enum DownloadCacheCategory: String, CaseIterable, Codable, Sendable, Identifiabl
 
     static func legacyFormat(_ format: String) -> Self {
         switch format {
-        case "jpg", "png", "webp", "gif", "wxgf", "picture": .pictures
-        case "video", "mp4", "mov": .videos
+        case "jpg", "png", "webp", "gif", "wxgf", "picture", "moments-jpeg": .pictures
+        case "video", "mp4", "mov", "moments-mp4": .videos
+        case "channels-mp4", "channels-cover": .channels
         case "file": .files
         case "voice": .voice
-        case "sticker": .stickers
+        case "sticker", "moments-sticker": .stickers
         default: .uncategorized
         }
     }
@@ -2293,19 +2300,54 @@ enum LocalMediaStorage {
         }
     }()
 
+    private static func dynamicTemporaryEntries() -> [(url: URL, isDirectory: Bool)] {
+        let fm = FileManager.default
+        let filePrefixes = ["forwarded-", "wx_save_vid_", "wx_doc_", "wx_share_", "XiaoeMei-Export-"]
+        let entries = (try? fm.contentsOfDirectory(
+            at: fm.temporaryDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        )) ?? []
+        return entries.compactMap { url in
+            let name = url.lastPathComponent
+            guard let meta = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  meta.isSymbolicLink != true else { return nil }
+            if meta.isDirectory == true {
+                if name == "XMEPrivatePlayback-v1" ||
+                    (name.hasPrefix("xiaomei-batch-export-") && UUID(uuidString: String(name.dropFirst("xiaomei-batch-export-".count))) != nil) {
+                    return (url, true)
+                }
+            } else if meta.isRegularFile == true, filePrefixes.contains(where: { name.hasPrefix($0) }) {
+                return (url, false)
+            }
+            return nil
+        }
+    }
+
+    private static func allTemporaryEntries() -> [(url: URL, isDirectory: Bool)] {
+        var seen = Set<URL>()
+        var result: [(url: URL, isDirectory: Bool)] = []
+        for entry in abandoned.map({ ($0, true) }) + dynamicTemporaryEntries() {
+            let standardized = entry.url.standardizedFileURL
+            if seen.insert(standardized).inserted {
+                result.append(entry)
+            }
+        }
+        return result
+    }
+
     static func captureAbandoned() { _ = abandoned }
     static func abandonedUsage() -> LocalStorageFootprint {
         var result = LocalStorageFootprint()
         let deadline = ContinuousClock.now + .milliseconds(350)
-        for root in abandoned {
+        for item in allTemporaryEntries() {
             let remaining = ContinuousClock.now.duration(to: deadline)
             guard !Task.isCancelled, remaining > .zero else { result.merge(nil); break }
-            result.merge(LocalStorageFootprint.read(at: root, timeLimit: remaining))
+            result.merge(LocalStorageFootprint.read(at: item.url, directory: item.isDirectory, timeLimit: remaining))
         }
         return result
     }
     static func clearAbandoned() -> Bool {
-        abandoned.map { removeRoot($0) }.allSatisfy { $0 }
+        return allTemporaryEntries().map { removeRoot($0.url) }.allSatisfy { $0 }
     }
     #endif
 }

@@ -1200,6 +1200,18 @@ pub struct NativeSession {
     avatar_room: Option<crate::avatars::RoomProof>,
     direct_cdn: Option<Arc<AtomicBool>>,
     openim_corp_cache: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), String>>>,
+    miniprogram_sessions: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, wechat_ext_miniprogram::MiniProgramSession>,
+        >,
+    >,
+    miniprogram_cache_dir: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    wxa_peer_meta: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, wechat_ext_miniprogram::MiniProgramMetadata>,
+        >,
+    >,
+    h5_auth_cache: Arc<std::sync::Mutex<Option<wechat_ext_miniprogram::H5AuthSession>>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1325,6 +1337,12 @@ impl NativeSession {
             avatar_room: None,
             direct_cdn: None,
             openim_corp_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            miniprogram_sessions: Arc::new(tokio::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            miniprogram_cache_dir: Arc::new(std::sync::Mutex::new(None)),
+            wxa_peer_meta: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            h5_auth_cache: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -1362,6 +1380,10 @@ impl NativeSession {
             outgoing_calls: HashSet::new(),
             avatar_room: None,
             openim_corp_cache: self.openim_corp_cache.clone(),
+            miniprogram_sessions: self.miniprogram_sessions.clone(),
+            miniprogram_cache_dir: self.miniprogram_cache_dir.clone(),
+            wxa_peer_meta: self.wxa_peer_meta.clone(),
+            h5_auth_cache: self.h5_auth_cache.clone(),
         })
     }
 
@@ -2828,25 +2850,66 @@ impl NativeSession {
                 .client
                 .channels_page_guarded(&post, fence.clone())
                 .await?;
-            let ticket = self.client.channels_ticket_guarded(fence.clone()).await?;
-            let material = self
-                .client
-                .channels_media_guarded(&post, &ticket, &page, fence.clone())
-                .await?;
-            drop((page, ticket));
-            let video = wechat_protocol::media::fetch_channels_video_async(
-                &material,
-                crate::channels_playback::MAX_BYTES,
-                self.transport.http.as_ref(),
-                |bytes, _| {
+            let upstream = match self.client.channels_ticket_guarded(fence.clone()).await {
+                Ok(ticket) => {
+                    self.client
+                        .channels_media_guarded(&post, &ticket, &page, fence.clone())
+                        .await
+                }
+                Err(err) => Err(err),
+            };
+            drop(page);
+            match upstream {
+                Ok(material) => {
+                    let video = wechat_protocol::media::fetch_channels_video_async(
+                        &material,
+                        crate::channels_playback::MAX_BYTES,
+                        self.transport.http.as_ref(),
+                        |bytes, _| {
+                            fence()?;
+                            progress.store(bytes, Ordering::Release);
+                            Ok(())
+                        },
+                    )
+                    .await?;
                     fence()?;
-                    progress.store(bytes, Ordering::Release);
-                    Ok(())
-                },
-            )
-            .await?;
-            fence()?;
-            Ok::<_, anyhow::Error>(video.bytes)
+                    Ok::<_, anyhow::Error>(video.bytes)
+                }
+                Err(err) => {
+                    let text = format!("{err:#}");
+                    if text.contains("channels_route_unsupported")
+                        || text.contains("channels_unsupported_media")
+                        || text.contains("channels_detail_unreadable")
+                        || text.contains("channels_post_unavailable")
+                        || text.contains("channels_media_too_large")
+                    {
+                        let lenient =
+                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
+                                &self.rpc,
+                                &post,
+                                crate::channels_playback::MAX_BYTES,
+                                &fence,
+                            )
+                            .await?;
+                        let bytes =
+                            wechat_ext_compat::channels_ext::fetch_lenient_channels_video_async(
+                                &lenient,
+                                crate::channels_playback::MAX_BYTES,
+                                self.transport.http.as_ref(),
+                                |bytes, _| {
+                                    fence()?;
+                                    progress.store(bytes, Ordering::Release);
+                                    Ok(())
+                                },
+                            )
+                            .await?;
+                        fence()?;
+                        Ok(bytes)
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
         };
         let fetched = tokio::select! {
             biased;
@@ -2860,6 +2923,159 @@ impl NativeSession {
         };
         fence().map_err(|_| SessionError::Terminal)?;
         crate::channels_playback::verified(fetched).ok_or(SessionError::MediaUnavailable)
+    }
+
+    pub(crate) async fn download_channels_to_sink(
+        &self,
+        thread: &str,
+        server_id: &str,
+        packet: &[u8],
+        sink: &mut crate::attachment_sink::AttachmentSink,
+        allowed: Arc<AtomicBool>,
+        transfer: Arc<AtomicBool>,
+        progress: Arc<AtomicU64>,
+    ) -> Result<(u64, String), SessionError> {
+        self.ensure_identity()?;
+        if !allowed.load(Ordering::Acquire) || !transfer.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let post =
+            crate::channels_playback::post_for(packet, &self.expected_account, thread, server_id)
+                .ok_or(SessionError::InvalidPage)?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let fence = move || {
+            anyhow::ensure!(
+                lease.current()
+                    && allowed.load(Ordering::Acquire)
+                    && transfer.load(Ordering::Acquire),
+                "Channels scope ended"
+            );
+            Ok(())
+        };
+        let watch = fence.clone();
+        let resolve = async {
+            let page = self
+                .client
+                .channels_page_guarded(&post, fence.clone())
+                .await?;
+            let upstream = match self.client.channels_ticket_guarded(fence.clone()).await {
+                Ok(ticket) => {
+                    self.client
+                        .channels_media_guarded(&post, &ticket, &page, fence.clone())
+                        .await
+                }
+                Err(err) => Err(err),
+            };
+            drop(page);
+            match upstream {
+                Ok(material) => {
+                    let (raw_url, token) = material.transport();
+                    let advertised = material.file_size.or(material.cdn_file_size);
+                    if advertised.is_some_and(|sz| sz > crate::channels_playback::MAX_BYTES as u64)
+                    {
+                        let lenient =
+                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
+                                &self.rpc,
+                                &post,
+                                crate::channels_playback::MAX_BYTES,
+                                &fence,
+                            )
+                            .await?;
+                        Ok::<_, anyhow::Error>((lenient.url, lenient.decode_key, lenient.file_size))
+                    } else if let Ok(url) =
+                        wechat_ext_compat::channels_ext::normalize_channels_video_url(
+                            raw_url, token,
+                        )
+                    {
+                        Ok((url, material.decode_key(), advertised))
+                    } else {
+                        let lenient =
+                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
+                                &self.rpc,
+                                &post,
+                                crate::channels_playback::MAX_BYTES,
+                                &fence,
+                            )
+                            .await?;
+                        Ok((lenient.url, lenient.decode_key, lenient.file_size))
+                    }
+                }
+                Err(err) => {
+                    let text = format!("{err:#}");
+                    if text.contains("channels_route_unsupported")
+                        || text.contains("channels_unsupported_media")
+                        || text.contains("channels_detail_unreadable")
+                        || text.contains("channels_post_unavailable")
+                        || text.contains("channels_media_too_large")
+                    {
+                        let lenient =
+                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
+                                &self.rpc,
+                                &post,
+                                crate::channels_playback::MAX_BYTES,
+                                &fence,
+                            )
+                            .await?;
+                        Ok((lenient.url, lenient.decode_key, lenient.file_size))
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        };
+        let (url, decode_key, advertised) = tokio::select! {
+            biased;
+            _ = async {
+                while watch().is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
+            } => return Err(SessionError::Terminal),
+            result = tokio::time::timeout(std::time::Duration::from_secs(60), resolve) =>
+                result.map_err(|_| SessionError::TransportUnavailable)?.map_err(classify)?,
+        };
+        let std_file = sink
+            .clone_std_file_for_streaming()
+            .await
+            .map_err(|_| SessionError::MediaStorage)?;
+        let stream_fut = wechat_ext_compat::channels_ext::stream_channels_video_to_file_async(
+            &url,
+            decode_key,
+            advertised,
+            crate::channels_playback::MAX_BYTES,
+            self.transport.http.as_ref(),
+            std_file,
+            |bytes, _| {
+                fence()?;
+                progress.store(bytes, Ordering::Release);
+                Ok(())
+            },
+        );
+        let outcome = tokio::select! {
+            biased;
+            _ = async {
+                while watch().is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
+            } => Err(SessionError::Terminal),
+            result = tokio::time::timeout(std::time::Duration::from_secs(300), stream_fut) =>
+                result.map_err(|_| SessionError::TransportUnavailable)?.map_err(classify),
+        };
+        let (length, sha) = match outcome {
+            Ok(receipt) if watch().is_ok() => receipt,
+            Ok(_) => {
+                sink.discard().await;
+                return Err(SessionError::Terminal);
+            }
+            Err(err) => {
+                sink.discard().await;
+                return Err(err);
+            }
+        };
+        if sink.confirm_streamed(length).await.is_err() {
+            sink.discard().await;
+            return Err(SessionError::MediaStorage);
+        }
+        Ok((length, sha))
     }
 
     pub(crate) async fn download_video(
@@ -4465,10 +4681,9 @@ impl NativeSession {
             Ok(())
         };
         if let Some((group_id, group_count)) = media_group {
-            let Ok(ext_xml) = crate::message_projection::format_ext_common_info_group_xml(
-                group_id,
-                group_count,
-            ) else {
+            let Ok(ext_xml) =
+                crate::message_projection::format_ext_common_info_group_xml(group_id, group_count)
+            else {
                 return TextOutcome::NotSubmitted;
             };
             let recipient = intent.recipient.to_owned();
@@ -4802,10 +5017,9 @@ impl NativeSession {
         }
         let client_id = intent.client_id.to_string();
         if let Some((group_id, group_count)) = media_group {
-            let Ok(ext_xml) = crate::message_projection::format_ext_common_info_group_xml(
-                group_id,
-                group_count,
-            ) else {
+            let Ok(ext_xml) =
+                crate::message_projection::format_ext_common_info_group_xml(group_id, group_count)
+            else {
                 return TextOutcome::NotSubmitted;
             };
             let recipient = intent.recipient.to_owned();
@@ -4848,8 +5062,12 @@ impl NativeSession {
         } else {
             match tokio::time::timeout(
                 Duration::from_secs(20),
-                self.client
-                    .send_image_guarded(intent.recipient, &client_id, &upload, check(active)),
+                self.client.send_image_guarded(
+                    intent.recipient,
+                    &client_id,
+                    &upload,
+                    check(active),
+                ),
             )
             .await
             {
@@ -4869,9 +5087,10 @@ impl NativeSession {
                 let Ok(raw) = STANDARD.decode(encoded.as_bytes()) else {
                     return serde_json::Value::Null;
                 };
-                let Some(info) =
-                    crate::message_projection::media_group_from_packet(&raw, &self.expected_account)
-                else {
+                let Some(info) = crate::message_projection::media_group_from_packet(
+                    &raw,
+                    &self.expected_account,
+                ) else {
                     return serde_json::Value::Null;
                 };
                 serde_json::json!({
@@ -6528,6 +6747,26 @@ impl NativeSession {
         directory::conversation_contacts(result, &peers).ok_or(SessionError::InvalidPage)
     }
 
+    async fn lookup_wxa_peer_meta(
+        &self,
+        peer: &str,
+    ) -> Result<wechat_ext_miniprogram::MiniProgramMetadata, SessionError> {
+        if let Ok(guard) = self.wxa_peer_meta.lock() {
+            if let Some(cached) = guard.get(peer) {
+                return Ok(cached.clone());
+            }
+        }
+        let meta = wechat_ext_miniprogram::rpc_wxa_attr_sync(&self.rpc, Some(peer), None, 1001)
+            .await
+            .map_err(classify)?;
+        if !meta.nickname.is_empty() || !meta.icon_url.is_empty() {
+            if let Ok(mut guard) = self.wxa_peer_meta.lock() {
+                guard.insert(peer.to_owned(), meta.clone());
+            }
+        }
+        Ok(meta)
+    }
+
     pub(crate) async fn directory_names(
         &self,
         peers: Vec<String>,
@@ -6546,6 +6785,15 @@ impl NativeSession {
             return Err(SessionError::Terminal);
         }
         let before = current.clone();
+        if let Some(peer) = peers.first().filter(|peer| peer.ends_with("@app")) {
+            let meta = self.lookup_wxa_peer_meta(peer).await?;
+            if !current() {
+                return Err(SessionError::Terminal);
+            }
+            return Ok(serde_json::json!([directory::wxa_contact_view(
+                peer, &meta
+            )]));
+        }
         if let Some(peer) = peers.first().filter(|peer| peer.ends_with("@openim")) {
             let raw = self
                 .client
@@ -6666,6 +6914,972 @@ impl NativeSession {
         }))
     }
 
+    fn resolve_miniprogram_cache(
+        &self,
+        cache_dir: Option<&str>,
+    ) -> Option<wechat_ext_miniprogram::MiniProgramDiskCache> {
+        let mut guard = self.miniprogram_cache_dir.lock().ok()?;
+        if let Some(dir) = cache_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            let path = std::path::PathBuf::from(dir);
+            *guard = Some(path.clone());
+            return Some(wechat_ext_miniprogram::MiniProgramDiskCache::new(path));
+        }
+        guard
+            .as_ref()
+            .cloned()
+            .map(wechat_ext_miniprogram::MiniProgramDiskCache::new)
+    }
+
+    pub(crate) async fn miniprogram_launch(
+        &self,
+        mut launch: wechat_ext_miniprogram::MiniProgramLaunchContext,
+        cache_dir: Option<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        if launch.account_username.is_none() {
+            launch.account_username = Some(self.moments_account().to_string());
+        }
+        let disk_cache = self.resolve_miniprogram_cache(cache_dir.as_deref());
+        let session_id = format!(
+            "mp_{}_{}",
+            if launch.app_id.is_empty() {
+                launch.username.as_deref().unwrap_or("app")
+            } else {
+                &launch.app_id
+            },
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let session_res = wechat_ext_miniprogram::MiniProgramSession::launch_remote_cached(
+            session_id.clone(),
+            &self.rpc,
+            launch,
+            disk_cache.as_ref(),
+        )
+        .await;
+        let (session, launched_from_cache) = match session_res {
+            Ok(s) => s,
+            Err(e) => {
+                if is_session_rejected(&e) || wechat_ext_rpc::is_session_rejected_any(&e) {
+                    return Err(SessionError::ServiceRequiresApproval);
+                }
+                return Ok(serde_json::json!({
+                    "kind": "miniprogram_launch_error",
+                    "account": self.moments_account(),
+                    "error": format!("{e:#}"),
+                }));
+            }
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        if launched_from_cache {
+            if let Some(bg_cache) = disk_cache.clone() {
+                let bg_rpc = self.rpc.clone();
+                let bg_launch = session.launch.clone();
+                let running_ver = session.metadata.app_version;
+                tokio::spawn(async move {
+                    let _ = wechat_ext_miniprogram::background_check_and_update(
+                        bg_rpc,
+                        bg_cache,
+                        bg_launch,
+                        running_ver,
+                    )
+                    .await;
+                });
+            }
+        }
+        let app_id = session.launch.app_id.clone();
+        if !session.launch.is_built_in_demo {
+            let usage_user = if !session.metadata.username.is_empty() {
+                session.metadata.username.clone()
+            } else {
+                session.launch.username.clone().unwrap_or_default()
+            };
+            if !usage_user.is_empty() {
+                let bg_rpc = self.rpc.clone();
+                let ver_type = session.launch.version_type;
+                let launch_scene = session.launch.scene;
+                tokio::spawn(async move {
+                    let _ = wechat_ext_miniprogram::rpc_update_wxa_usage_record(
+                        &bg_rpc,
+                        &usage_user,
+                        ver_type,
+                        1,
+                        launch_scene,
+                        false,
+                    )
+                    .await;
+                });
+            }
+        }
+        let reply = serde_json::json!({
+            "kind": "miniprogram_launch",
+            "account": self.moments_account(),
+            "sessionId": session_id,
+            "bootUrl": format!("wxapp://{app_id}/__boot__.html"),
+            "launchInfo": session.launch,
+            "metadata": session.metadata,
+            "appConfig": session.package.config,
+        });
+        let mut guard = self.miniprogram_sessions.lock().await;
+        if guard.len() >= 16 {
+            if let Some(evict_id) = guard.keys().find(|k| *k != &session_id).cloned() {
+                guard.remove(&evict_id);
+            }
+        }
+        guard.insert(session_id, session);
+        Ok(reply)
+    }
+
+    pub(crate) fn miniprogram_sessions_handle(
+        &self,
+    ) -> Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, wechat_ext_miniprogram::MiniProgramSession>,
+        >,
+    > {
+        self.miniprogram_sessions.clone()
+    }
+
+    pub(crate) async fn miniprogram_asset(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<serde_json::Value, SessionError> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        self.ensure_identity()?;
+        let guard = self.miniprogram_sessions.lock().await;
+        let session = guard.get(session_id).ok_or(SessionError::InvalidPage)?;
+        let Some((mime, bytes)) = session.read_asset(path) else {
+            return Err(SessionError::MediaUnavailable);
+        };
+        Ok(serde_json::json!({
+            "kind": "miniprogram_asset",
+            "mime": mime,
+            "bodyBase64": STANDARD.encode(bytes),
+        }))
+    }
+
+    pub(crate) async fn miniprogram_bridge(
+        &self,
+        session_id: &str,
+        method: &str,
+        params: &serde_json::Value,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        if session_id.is_empty() && matches!(method, "updateUsageRecord" | "clearCache") {
+            let res = if method == "clearCache" {
+                let clear_all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(cache) = self.resolve_miniprogram_cache(None) {
+                    let app_id = params.get("appId").and_then(|v| v.as_str()).unwrap_or("");
+                    let op = if clear_all || app_id.is_empty() {
+                        cache.clear_all()
+                    } else {
+                        cache.clear_app(app_id)
+                    };
+                    match op {
+                        Ok(()) => wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                            serde_json::json!({ "errMsg": "clearCache:ok" }),
+                        ),
+                        Err(e) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                            "clearCache:fail {e}"
+                        )),
+                    }
+                } else {
+                    wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                        serde_json::json!({ "errMsg": "clearCache:ok" }),
+                    )
+                }
+            } else {
+                let username = params
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let version_type = params
+                    .get("versionType")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let record_type = params
+                    .get("recordType")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2) as u32;
+                let is_delete = params
+                    .get("isDelete")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if username.is_empty() {
+                    wechat_ext_miniprogram::BridgeInvokeResult::err(
+                        "updateUsageRecord:fail missing username",
+                    )
+                } else {
+                    match wechat_ext_miniprogram::rpc_update_wxa_usage_record(
+                        &self.rpc,
+                        username,
+                        version_type,
+                        record_type,
+                        wechat_ext_miniprogram::scene::DISCOVERY_RECENT,
+                        is_delete,
+                    )
+                    .await
+                    {
+                        Ok((0, _)) => wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                            serde_json::json!({ "errMsg": "updateUsageRecord:ok" }),
+                        ),
+                        Ok((c, m)) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                            "updateUsageRecord:fail ({c}) {m}"
+                        )),
+                        Err(e) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                            "updateUsageRecord:fail {e}"
+                        )),
+                    }
+                }
+            };
+            return Ok(serde_json::json!({
+                "kind": "miniprogram_bridge",
+                "ok": res.ok,
+                "result": res.result,
+                "error": res.error,
+            }));
+        }
+        let (launch, metadata) = {
+            let guard = self.miniprogram_sessions.lock().await;
+            let session = guard.get(session_id).ok_or(SessionError::InvalidPage)?;
+            (session.launch.clone(), session.metadata.clone())
+        };
+        let res = if method == "loadSubPackage" {
+            if launch.is_built_in_demo {
+                wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                    serde_json::json!({ "errMsg": "loadSubPackage:ok" }),
+                )
+            } else {
+                let raw_root = params
+                    .get("moduleName")
+                    .or_else(|| params.get("root"))
+                    .or_else(|| params.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .trim();
+                let trimmed_root = raw_root.trim_matches('/');
+                if trimmed_root.is_empty()
+                    || trimmed_root == "__APP__"
+                    || trimmed_root == "__COMMON__"
+                {
+                    wechat_ext_miniprogram::BridgeInvokeResult::ok(serde_json::json!({
+                        "errMsg": "loadSubPackage:ok",
+                        "root": "",
+                        "moduleName": "__APP__",
+                        "viewScripts": [],
+                        "serviceScripts": [],
+                        "pageConfigs": {},
+                    }))
+                } else {
+                    let resolved_root = {
+                        let guard = self.miniprogram_sessions.lock().await;
+                        guard
+                            .get(session_id)
+                            .and_then(|session| {
+                                session.package.config.sub_packages.iter().find_map(|sp| {
+                                    let sp_name = sp
+                                        .extra
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.trim().trim_matches('/'));
+                                    if sp_name == Some(trimmed_root) {
+                                        let r = sp.root.trim().trim_matches('/');
+                                        if !r.is_empty() {
+                                            return Some(r.to_string());
+                                        }
+                                    }
+                                    None
+                                })
+                            })
+                            .unwrap_or_else(|| trimmed_root.to_string())
+                    };
+                    let root = resolved_root.as_str();
+                    let disk_cache = self.resolve_miniprogram_cache(None);
+                    let pkg_version = launch
+                        .version
+                        .filter(|&v| v > 0)
+                        .unwrap_or(metadata.app_version);
+                    match wechat_ext_miniprogram::fetch_subpackage_cached(
+                        &self.rpc,
+                        &launch,
+                        &metadata,
+                        pkg_version,
+                        root,
+                        disk_cache.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(sub) => {
+                            let page_configs = sub.config.page.clone();
+                            let mut loaded_plugins = Vec::new();
+                            if let Some(sub_plugins) = sub.config.plugins.as_object() {
+                                for pval in sub_plugins.values() {
+                                    if let Some(provider) =
+                                        pval.get("provider").and_then(|v| v.as_str())
+                                    {
+                                        if let Some(meta_plug) =
+                                            metadata.plugins.iter().find(|p| p.provider == provider)
+                                        {
+                                            if let Ok(plug_pkg) =
+                                                wechat_ext_miniprogram::fetch_plugin_package_cached(
+                                                    &self.rpc,
+                                                    &launch,
+                                                    meta_plug,
+                                                    disk_cache.as_ref(),
+                                                )
+                                                .await
+                                            {
+                                                loaded_plugins
+                                                    .push((provider.to_string(), plug_pkg));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let (view_scripts, service_scripts) = {
+                                let mut guard = self.miniprogram_sessions.lock().await;
+                                if let Some(session) = guard.get_mut(session_id) {
+                                    session.package.merge_subpackage(sub);
+                                    for (provider, plug_pkg) in loaded_plugins {
+                                        session.package.merge_plugin(&provider, plug_pkg);
+                                    }
+                                    wechat_ext_miniprogram::runtime::collect_subpackage_script_groups(
+                                        &session.package,
+                                        root,
+                                    )
+                                } else {
+                                    (Vec::new(), Vec::new())
+                                }
+                            };
+                            let module_name = if root.is_empty() {
+                                "__APP__".to_string()
+                            } else {
+                                format!("/{root}/")
+                            };
+                            wechat_ext_miniprogram::BridgeInvokeResult::ok(serde_json::json!({
+                                "errMsg": "loadSubPackage:ok",
+                                "root": root,
+                                "moduleName": module_name,
+                                "viewScripts": view_scripts,
+                                "serviceScripts": service_scripts,
+                                "pageConfigs": page_configs,
+                            }))
+                        }
+                        Err(e) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                            "loadSubPackage:fail {e:#}"
+                        )),
+                    }
+                }
+            }
+        } else if method == "getPhoneNumberPrepare" {
+            let is_realtime =
+                params.get("openType").and_then(|v| v.as_str()) == Some("getRealtimePhoneNumber");
+            match wechat_ext_miniprogram::prepare_phone_auth_for_open_type(
+                &launch,
+                &metadata,
+                Some(&self.rpc),
+                is_realtime,
+            )
+            .await
+            {
+                Ok((ui_json, pending)) => {
+                    let mut guard = self.miniprogram_sessions.lock().await;
+                    if let Some(session) = guard.get_mut(session_id) {
+                        session.pending_phone_auth = Some(pending);
+                    }
+                    wechat_ext_miniprogram::BridgeInvokeResult::ok(ui_json)
+                }
+                Err(err_res) => err_res,
+            }
+        } else if method == "getPhoneNumberConfirm" {
+            let token = params.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            let allow = params
+                .get("allow")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let pending = {
+                let mut guard = self.miniprogram_sessions.lock().await;
+                guard.get_mut(session_id).and_then(|s| {
+                    let taken = s.pending_phone_auth.take()?;
+                    if token.is_empty() || taken.token() == token {
+                        Some(taken)
+                    } else {
+                        s.pending_phone_auth = Some(taken);
+                        None
+                    }
+                })
+            };
+            match pending {
+                Some(p) => {
+                    wechat_ext_miniprogram::confirm_phone_auth(&launch, Some(&self.rpc), p, allow)
+                        .await
+                }
+                None => wechat_ext_miniprogram::BridgeInvokeResult::err(
+                    "getPhoneNumber:fail no pending authorization",
+                ),
+            }
+        } else if method == "clearCache" {
+            let clear_all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(cache) = self.resolve_miniprogram_cache(None) {
+                let res = if clear_all {
+                    cache.clear_all()
+                } else {
+                    cache.clear_app(&launch.app_id)
+                };
+                match res {
+                    Ok(()) => wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                        serde_json::json!({ "errMsg": "clearCache:ok" }),
+                    ),
+                    Err(e) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                        "clearCache:fail {e}"
+                    )),
+                }
+            } else {
+                wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                    serde_json::json!({ "errMsg": "clearCache:ok" }),
+                )
+            }
+        } else if method == "updateUsageRecord" {
+            let username = params
+                .get("username")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or(launch.username.as_deref())
+                .unwrap_or("");
+            let version_type = params
+                .get("versionType")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(launch.version_type);
+            let record_type = params
+                .get("recordType")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(2);
+            let is_delete = params
+                .get("isDelete")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if username.is_empty() {
+                wechat_ext_miniprogram::BridgeInvokeResult::err(
+                    "updateUsageRecord:fail missing username",
+                )
+            } else {
+                match wechat_ext_miniprogram::rpc_update_wxa_usage_record(
+                    &self.rpc,
+                    username,
+                    version_type,
+                    record_type,
+                    launch.scene,
+                    is_delete,
+                )
+                .await
+                {
+                    Ok((0, _)) => wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                        serde_json::json!({ "errMsg": "updateUsageRecord:ok" }),
+                    ),
+                    Ok((c, m)) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                        "updateUsageRecord:fail ({c}) {m}"
+                    )),
+                    Err(e) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                        "updateUsageRecord:fail {e}"
+                    )),
+                }
+            }
+        } else if method == "checkShortLink" {
+            let short_link = params
+                .get("shortLink")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if short_link.is_empty() {
+                wechat_ext_miniprogram::BridgeInvokeResult::err(
+                    "checkShortLink:fail missing shortLink",
+                )
+            } else {
+                match wechat_ext_miniprogram::rpc_check_short_link(
+                    &self.rpc,
+                    short_link,
+                    launch.scene,
+                    0,
+                )
+                .await
+                {
+                    Ok(res) if res.errcode == 0 => {
+                        wechat_ext_miniprogram::BridgeInvokeResult::ok(serde_json::json!({
+                            "appId": res.app_id,
+                            "path": res.path,
+                            "nickname": res.nickname,
+                            "iconUrl": res.icon_url,
+                            "appVersion": res.app_version,
+                            "versionType": res.version_type,
+                            "errMsg": "checkShortLink:ok",
+                        }))
+                    }
+                    Ok(res) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                        "checkShortLink:fail ({}) {}",
+                        res.errcode, res.errmsg
+                    )),
+                    Err(e) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                        "checkShortLink:fail {e}"
+                    )),
+                }
+            }
+        } else if method == "checkUpdate" {
+            if let Some(bg_cache) = self.resolve_miniprogram_cache(None) {
+                let running_ver = launch.version.unwrap_or(metadata.app_version);
+                match wechat_ext_miniprogram::background_check_and_update(
+                    self.rpc.clone(),
+                    bg_cache,
+                    launch.clone(),
+                    running_ver,
+                )
+                .await
+                {
+                    Some(new_ver) => wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                        serde_json::json!({ "hasUpdate": true, "version": new_ver, "errMsg": "checkUpdate:ok" }),
+                    ),
+                    None => wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                        serde_json::json!({ "hasUpdate": false, "version": running_ver, "errMsg": "checkUpdate:ok" }),
+                    ),
+                }
+            } else {
+                wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                    serde_json::json!({ "hasUpdate": false, "errMsg": "checkUpdate:ok" }),
+                )
+            }
+        } else if method == "checkJsApiInfo" {
+            let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let apis: Vec<String> = params
+                .get("jsApiList")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match wechat_ext_miniprogram::rpc_jsapi_preverify(
+                &self.rpc,
+                &launch.app_id,
+                url,
+                &apis,
+                launch.scene,
+            )
+            .await
+            {
+                Ok(res) => wechat_ext_miniprogram::BridgeInvokeResult::ok(serde_json::json!({
+                    "verifyOk": res.verify_ok,
+                    "errcode": res.errcode,
+                    "errmsg": res.errmsg,
+                    "errMsg": "checkJsApiInfo:ok",
+                })),
+                Err(e) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                    "checkJsApiInfo:fail {e}"
+                )),
+            }
+        } else if method == "loadPlugin" {
+            let plugin_id = params
+                .get("pluginId")
+                .or_else(|| params.get("provider"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let plugin_ver = params.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if plugin_id.is_empty() || launch.is_built_in_demo {
+                wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                    serde_json::json!({ "errMsg": "loadPlugin:ok", "pluginId": plugin_id }),
+                )
+            } else {
+                let bg_cache = self.resolve_miniprogram_cache(None);
+                let plugin_info = metadata
+                    .plugins
+                    .iter()
+                    .find(|p| p.provider.trim() == plugin_id)
+                    .cloned()
+                    .unwrap_or(wechat_ext_miniprogram::WxaPluginInfo {
+                        provider: plugin_id.to_string(),
+                        inner_version: plugin_ver.max(1),
+                        md5: String::new(),
+                        prefix_path: format!("__plugin__/{plugin_id}"),
+                    });
+                match wechat_ext_miniprogram::fetch_plugin_package_cached(
+                    &self.rpc,
+                    &launch,
+                    &plugin_info,
+                    bg_cache.as_ref(),
+                )
+                .await
+                {
+                    Ok(plugin_pkg) => {
+                        let prefix = format!("/__plugin__/{plugin_id}");
+                        let mut guard = self.miniprogram_sessions.lock().await;
+                        if let Some(session) = guard.get_mut(session_id) {
+                            for (k, v) in plugin_pkg.files {
+                                let rel = k.trim_start_matches('/');
+                                session.package.files.insert(format!("{prefix}/{rel}"), v);
+                            }
+                        }
+                        wechat_ext_miniprogram::BridgeInvokeResult::ok(serde_json::json!({
+                            "errMsg": "loadPlugin:ok",
+                            "pluginId": plugin_id
+                        }))
+                    }
+                    Err(e) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                        "loadPlugin:fail {e:#}"
+                    )),
+                }
+            }
+        } else {
+            wechat_ext_miniprogram::invoke_stateless_bridge(
+                &launch,
+                &metadata,
+                Some(&self.rpc),
+                method,
+                params,
+            )
+            .await
+            .unwrap_or_else(|| {
+                wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                    "{method}:fail unsupported bridge method"
+                ))
+            })
+        };
+        Ok(serde_json::json!({
+            "kind": "miniprogram_bridge",
+            "ok": res.ok,
+            "result": res.result,
+            "error": res.error,
+        }))
+    }
+
+    pub(crate) async fn miniprogram_usage_list(
+        &self,
+        history_count: u32,
+        cache_dir: Option<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let disk_cache = self.resolve_miniprogram_cache(cache_dir.as_deref());
+        let mut list =
+            wechat_ext_miniprogram::rpc_get_wxa_usage_record(&self.rpc, history_count.clamp(1, 50))
+                .await
+                .map_err(classify)?;
+
+        // Enrich usage items immediately from cached WxaAttr without blocking on per-item RPCs;
+        // missing names/icons are backfilled progressively by the UI via `miniprogram_attr_batch`.
+        if let Some(ref cache) = disk_cache {
+            for item in list.starred.iter_mut().chain(list.recent.iter_mut()) {
+                if let Some(attr) = cache.load_attr(
+                    (!item.app_id.is_empty()).then_some(item.app_id.as_str()),
+                    (!item.username.is_empty()).then_some(item.username.as_str()),
+                ) {
+                    if item.app_id.is_empty() && !attr.metadata.app_id.is_empty() {
+                        item.app_id = attr.metadata.app_id.clone();
+                    }
+                    if item.nickname.is_empty() && !attr.metadata.nickname.is_empty() {
+                        item.nickname = attr.metadata.nickname.clone();
+                    }
+                    if item.icon_url.is_empty() && !attr.metadata.icon_url.is_empty() {
+                        item.icon_url = attr.metadata.icon_url.clone();
+                    }
+                }
+            }
+        }
+
+        Ok(serde_json::json!({
+            "kind": "miniprogram_usage_list",
+            "account": self.moments_account(),
+            "starred": list.starred,
+            "recent": list.recent,
+        }))
+    }
+
+    pub(crate) async fn miniprogram_attr_batch(
+        &self,
+        items: Vec<(Option<String>, Option<String>)>,
+        cache_dir: Option<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let disk_cache = self.resolve_miniprogram_cache(cache_dir.as_deref());
+        let mut deduped: Vec<(Option<String>, Option<String>)> = Vec::new();
+        for (raw_aid, raw_user) in items {
+            let aid = raw_aid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let user = raw_user
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if aid.is_none() && user.is_none() {
+                continue;
+            }
+            let key = (aid, user);
+            if !deduped.contains(&key) {
+                deduped.push(key);
+                if deduped.len() >= 24 {
+                    break;
+                }
+            }
+        }
+
+        let mut results: Vec<wechat_ext_miniprogram::MiniProgramMetadata> = Vec::new();
+        let mut pending: Vec<(Option<String>, Option<String>)> = Vec::new();
+        for (aid, user) in deduped {
+            if let Some(ref cache) = disk_cache {
+                if let Some(cached) = cache.load_attr(aid.as_deref(), user.as_deref()) {
+                    let m = &cached.metadata;
+                    if !m.app_id.is_empty() && !m.nickname.is_empty() && !m.icon_url.is_empty() {
+                        results.push(cached.metadata);
+                        continue;
+                    }
+                }
+            }
+            pending.push((aid, user));
+        }
+
+        if !pending.is_empty() {
+            let batch_req: Vec<wechat_ext_miniprogram::BatchWxaAttrSyncReqItem> = pending
+                .iter()
+                .map(
+                    |(aid, user)| wechat_ext_miniprogram::BatchWxaAttrSyncReqItem {
+                        username: user.clone(),
+                        app_id: aid.clone(),
+                        last_attr_version: None,
+                    },
+                )
+                .collect();
+            if let Ok(batch_metas) =
+                wechat_ext_miniprogram::rpc_batch_wxa_attr_sync(&self.rpc, &batch_req).await
+            {
+                for meta in batch_metas {
+                    if !meta.app_id.is_empty() || !meta.username.is_empty() {
+                        if let Some(ref cache) = disk_cache {
+                            let _ = cache.save_attr(&meta);
+                        }
+                        results.push(meta);
+                    }
+                }
+            }
+            pending.retain(|(aid, user)| {
+                !results.iter().any(|m| {
+                    aid.as_deref()
+                        .is_some_and(|a| !a.is_empty() && m.app_id == a)
+                        || user
+                            .as_deref()
+                            .is_some_and(|u| !u.is_empty() && m.username == u)
+                })
+            });
+        }
+
+        if !pending.is_empty() {
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (aid, user) in pending {
+                if !current() {
+                    break;
+                }
+                let rpc = self.rpc.clone();
+                let sem = Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok()?;
+                    let mut meta = wechat_ext_miniprogram::rpc_wxa_attr_sync(
+                        &rpc,
+                        user.as_deref(),
+                        aid.as_deref(),
+                        wechat_ext_miniprogram::scene::DISCOVERY_RECENT,
+                    )
+                    .await
+                    .ok()?;
+                    if meta.username.is_empty() {
+                        if let Some(u) = user {
+                            meta.username = u;
+                        }
+                    }
+                    if meta.app_id.is_empty() {
+                        if let Some(a) = aid {
+                            meta.app_id = a;
+                        }
+                    }
+                    Some(meta)
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if !current() {
+                    join_set.abort_all();
+                    break;
+                }
+                if let Ok(Some(meta)) = joined {
+                    if let Some(ref cache) = disk_cache {
+                        let _ = cache.save_attr(&meta);
+                    }
+                    results.push(meta);
+                }
+            }
+        }
+
+        Ok(serde_json::json!({
+            "kind": "miniprogram_attr_batch",
+            "account": self.moments_account(),
+            "items": results,
+        }))
+    }
+
+    pub(crate) async fn miniprogram_attr_lookup(
+        &self,
+        app_id: Option<String>,
+        username: Option<String>,
+        cache_dir: Option<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let aid = app_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let user = username.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if aid.is_none() && user.is_none() {
+            return Err(SessionError::InvalidPage);
+        }
+        let disk_cache = self.resolve_miniprogram_cache(cache_dir.as_deref());
+        if let Some(ref cache) = disk_cache {
+            if let Some(cached) = cache.load_attr(aid, user) {
+                let m = &cached.metadata;
+                if !m.app_id.is_empty() && !m.nickname.is_empty() && !m.icon_url.is_empty() {
+                    return Ok(serde_json::json!({
+                        "kind": "miniprogram_attr",
+                        "account": self.moments_account(),
+                        "metadata": cached.metadata,
+                    }));
+                }
+            }
+        }
+        let mut meta = wechat_ext_miniprogram::rpc_wxa_attr_sync(
+            &self.rpc,
+            user,
+            aid,
+            wechat_ext_miniprogram::scene::SINGLE_CHAT_CARD,
+        )
+        .await
+        .map_err(classify)?;
+        if meta.username.is_empty() {
+            if let Some(u) = user {
+                meta.username = u.to_string();
+            }
+        }
+        if meta.app_id.is_empty() {
+            if let Some(a) = aid {
+                meta.app_id = a.to_string();
+            }
+        }
+        if let Some(ref cache) = disk_cache {
+            let _ = cache.save_attr(&meta);
+        }
+        Ok(serde_json::json!({
+            "kind": "miniprogram_attr",
+            "account": self.moments_account(),
+            "metadata": meta,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn miniprogram_search(
+        &self,
+        query: String,
+        offset: u32,
+        search_id: String,
+        session_id: String,
+        cache_dir: Option<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        if !(lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)) {
+            return Err(SessionError::Terminal);
+        }
+        let disk_cache_dir = self
+            .resolve_miniprogram_cache(cache_dir.as_deref())
+            .map(|c| c.root().to_path_buf());
+        match wechat_ext_miniprogram::search_miniprograms(
+            &self.rpc,
+            &self.h5_auth_cache,
+            &query,
+            offset,
+            &search_id,
+            &session_id,
+            disk_cache_dir.as_deref(),
+        )
+        .await
+        {
+            Ok(page) => Ok(serde_json::json!({
+                "kind": "miniprogram_search",
+                "account": self.moments_account(),
+                "search_results": page.items,
+                "search_id": page.search_id,
+                "next_offset": page.next_offset,
+                "has_more": page.has_more,
+            })),
+            Err(error) => {
+                if is_session_rejected(&error) || wechat_ext_rpc::is_session_rejected_any(&error) {
+                    Err(SessionError::Rejected)
+                } else {
+                    Ok(serde_json::json!({
+                        "kind": "error",
+                        "error": format!("{error}"),
+                    }))
+                }
+            }
+        }
+    }
+
     pub(crate) async fn avatar_preview(
         &mut self,
         peer: &str,
@@ -6722,7 +7936,15 @@ impl NativeSession {
             return Err(SessionError::Terminal);
         }
         let before = current.clone();
-        let source = if peer.ends_with("@openim") {
+        let source = if peer.ends_with("@app") {
+            let meta = self.lookup_wxa_peer_meta(peer).await?;
+            let raw = meta.icon_url.trim().to_owned();
+            if let Some(rest) = raw.strip_prefix("http://") {
+                Some(format!("https://{rest}"))
+            } else {
+                Some(raw)
+            }
+        } else if peer.ends_with("@openim") {
             let raw = self
                 .client
                 .lookup_openim_contact_raw_guarded(peer, room, None, move || {
@@ -6749,21 +7971,64 @@ impl NativeSession {
         }
         .filter(|url| !url.is_empty() && url.len() <= 4096)
         .ok_or(SessionError::MediaUnavailable)?;
-        let parsed = wechat_protocol::media::validate_avatar_url(&source)
-            .map_err(|_| SessionError::MediaUnavailable)?;
-        if parsed.scheme() != "https" {
-            return Err(SessionError::NotApproved);
+        let parsed_avatar = wechat_protocol::media::validate_avatar_url(&source).ok();
+        let fallback_url = if parsed_avatar.is_none() && peer.ends_with("@app") {
+            url::Url::parse(&source).ok().filter(|u| {
+                u.scheme() == "https"
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.port().is_none()
+                    && u.fragment().is_none()
+                    && u.host_str().is_some_and(|h| {
+                        h.ends_with(".qlogo.cn")
+                            || h.ends_with(".qpic.cn")
+                            || wechat_ext_compat::media_ext::AVATAR_HOSTS.contains(&h)
+                    })
+            })
+        } else {
+            None
+        };
+        if let Some(parsed) = &parsed_avatar {
+            if parsed.scheme() != "https" {
+                return Err(SessionError::NotApproved);
+            }
+        } else if fallback_url.is_none() {
+            return Err(SessionError::MediaUnavailable);
         }
         if !current() {
             return Err(SessionError::Terminal);
         }
         let cancellable = current.clone();
-        let bytes = tokio::select! {
-            result = wechat_protocol::media::download_advertised_avatar_async(&source, self.transport.http.as_ref()) =>
-                result.map_err(|_| SessionError::MediaUnavailable)?,
-            () = async move {
-                while cancellable() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; }
-            } => return Err(SessionError::Terminal),
+        let bytes = if parsed_avatar.is_some() {
+            tokio::select! {
+                result = wechat_protocol::media::download_advertised_avatar_async(&source, self.transport.http.as_ref()) =>
+                    result.map_err(|_| SessionError::MediaUnavailable)?,
+                () = async move {
+                    while cancellable() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; }
+                } => return Err(SessionError::Terminal),
+            }
+        } else {
+            let url = fallback_url.ok_or(SessionError::MediaUnavailable)?;
+            let req = wechat_protocol::transport::HttpRequest {
+                method: wechat_protocol::transport::HttpMethod::Get,
+                url,
+                headers: vec![("Accept-Encoding".into(), "identity".into())],
+                body: Vec::new(),
+                timeout: std::time::Duration::from_secs(20),
+                max_response_bytes: crate::avatars::MAX_SOURCE,
+            };
+            tokio::select! {
+                result = self.transport.http.send(req) => {
+                    let resp = result.map_err(|_| SessionError::MediaUnavailable)?;
+                    if resp.status != 200 || resp.body.is_empty() {
+                        return Err(SessionError::MediaUnavailable);
+                    }
+                    resp.body
+                }
+                () = async move {
+                    while cancellable() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; }
+                } => return Err(SessionError::Terminal),
+            }
         };
         if !current() {
             return Err(SessionError::Terminal);
@@ -6784,6 +8049,11 @@ impl NativeSession {
         self.ensure_identity()?;
         if !valid_account(peer) || peer.chars().any(char::is_whitespace) {
             return Err(SessionError::InvalidConfiguration);
+        }
+        if peer.ends_with("@app") {
+            let meta = self.lookup_wxa_peer_meta(peer).await?;
+            self.ensure_identity()?;
+            return Ok(directory::wxa_contact_view(peer, &meta));
         }
         if peer.ends_with("@openim") {
             let lease = self.client.account_lease().map_err(classify)?;

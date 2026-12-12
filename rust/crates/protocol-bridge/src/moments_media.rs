@@ -73,6 +73,7 @@ pub(crate) struct Job {
     channels: Option<(
         wechat_protocol::ChannelsPost,
         wechat_protocol::NativeClient,
+        Arc<wechat_ext_rpc::ExtensionRpcSession>,
         wechat_protocol::transport::ProtocolTransport,
     )>,
     comment_emoji: Option<(
@@ -102,13 +103,14 @@ impl Job {
     pub fn channels(
         post: wechat_protocol::ChannelsPost,
         client: wechat_protocol::NativeClient,
+        rpc: Arc<wechat_ext_rpc::ExtensionRpcSession>,
         transport: wechat_protocol::transport::ProtocolTransport,
         lease: wechat_protocol::AccountLease,
         profile: HttpProfile,
     ) -> Self {
         Self {
             source: None,
-            channels: Some((post, client, transport)),
+            channels: Some((post, client, rpc, transport)),
             comment_emoji: None,
             preview: false,
             lease,
@@ -156,29 +158,94 @@ impl Job {
             MAX_BYTES
         };
         let fetch = async {
-            if let Some((post, client, transport)) = &self.channels {
+            if let Some((post, client, rpc, transport)) = &self.channels {
                 let fence_current = current.clone();
                 let fence = move || {
                     anyhow::ensure!(fence_current(), "Moments Channels scope ended");
                     Ok(())
                 };
-                let page = client.channels_page_guarded(post, fence.clone()).await?;
-                let ticket = client.channels_ticket_guarded(fence.clone()).await?;
-                let material = client
-                    .channels_media_guarded(post, &ticket, &page, fence.clone())
-                    .await?;
-                drop((page, ticket));
-                let video = wechat_protocol::media::fetch_channels_video_async(
-                    &material,
-                    MAX_BYTES,
-                    transport.http.as_ref(),
-                    |_, _| fence(),
-                )
-                .await?;
-                fence()?;
-                Ok::<_, anyhow::Error>(video.bytes)
+                let page = client
+                    .channels_page_guarded(post, fence.clone())
+                    .await
+                    .map_err(|_| Failure::new("media_channels", "resolve"))?;
+                let upstream_material = match client.channels_ticket_guarded(fence.clone()).await {
+                    Ok(ticket) => {
+                        match client
+                            .channels_media_guarded(post, &ticket, &page, fence.clone())
+                            .await
+                        {
+                            Ok(material) => Ok(material),
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+                drop(page);
+                match upstream_material {
+                    Ok(material) => {
+                        match wechat_protocol::media::fetch_channels_video_async(
+                            &material,
+                            crate::channels_playback::MAX_BYTES,
+                            transport.http.as_ref(),
+                            |_, _| fence(),
+                        )
+                        .await
+                        {
+                            Ok(video) => {
+                                fence().map_err(|_| Failure::from(SessionError::Terminal))?;
+                                Ok::<_, Failure>(video.bytes)
+                            }
+                            Err(err) if is_lenient_channels_fallback_error(&err) => {
+                                let lenient =
+                                    wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
+                                        rpc,
+                                        post,
+                                        crate::channels_playback::MAX_BYTES,
+                                        &fence,
+                                    )
+                                    .await
+                                    .map_err(classify_channels_resolve_error)?;
+                                let bytes =
+                                    wechat_ext_compat::channels_ext::fetch_lenient_channels_video_async(
+                                        &lenient,
+                                        crate::channels_playback::MAX_BYTES,
+                                        transport.http.as_ref(),
+                                        |_, _| fence(),
+                                    )
+                                    .await
+                                    .map_err(classify_channels_download_error)?;
+                                fence().map_err(|_| Failure::from(SessionError::Terminal))?;
+                                Ok(bytes)
+                            }
+                            Err(err) => Err(classify_channels_download_error(err)),
+                        }
+                    }
+                    Err(err) if is_lenient_channels_fallback_error(&err) => {
+                        let lenient =
+                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
+                                rpc,
+                                post,
+                                crate::channels_playback::MAX_BYTES,
+                                &fence,
+                            )
+                            .await
+                            .map_err(classify_channels_resolve_error)?;
+                        let bytes =
+                            wechat_ext_compat::channels_ext::fetch_lenient_channels_video_async(
+                                &lenient,
+                                crate::channels_playback::MAX_BYTES,
+                                transport.http.as_ref(),
+                                |_, _| fence(),
+                            )
+                            .await
+                            .map_err(classify_channels_download_error)?;
+                        fence().map_err(|_| Failure::from(SessionError::Terminal))?;
+                        Ok(bytes)
+                    }
+                    Err(err) => Err(classify_channels_resolve_error(err)),
+                }
             } else {
-                anyhow::bail!("Missing Channels capability")
+                Err(Failure::new("media_channels", "resolve"))
             }
         };
         if let Some((emoji, client, http)) = &self.comment_emoji {
@@ -197,7 +264,6 @@ impl Job {
                 tokio::time::timeout(std::time::Duration::from_secs(90), fetch)
                     .await
                     .map_err(|_| Failure::new("media_transport", "body"))?
-                    .map_err(|_| Failure::new("media_channels", "resolve"))
             } else if let Some(source) = &self.source {
                 crate::native_transport::moments_get(source, cap, &self.profile).await
             } else {
@@ -225,10 +291,212 @@ impl Job {
         }
         Ok(output)
     }
+
+    pub async fn run_to_sink(
+        &self,
+        sink: &mut crate::attachment_sink::AttachmentSink,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+        transfer: Arc<AtomicBool>,
+    ) -> Result<(u64, String, &'static str), Failure> {
+        if let Some((post, client, rpc, transport)) = &self.channels {
+            let lease = self.lease.clone();
+            let current = move || {
+                lease.current()
+                    && allowed.load(Ordering::Acquire)
+                    && scope.load(Ordering::Acquire)
+                    && transfer.load(Ordering::Acquire)
+            };
+            if !current() {
+                return Err(SessionError::Terminal.into());
+            }
+            let fence_current = current.clone();
+            let fence = move || {
+                anyhow::ensure!(fence_current(), "Moments Channels scope ended");
+                Ok(())
+            };
+            let resolve = async {
+                let page = client
+                    .channels_page_guarded(post, fence.clone())
+                    .await
+                    .map_err(|_| Failure::new("media_channels", "resolve"))?;
+                let upstream_material = match client.channels_ticket_guarded(fence.clone()).await {
+                    Ok(ticket) => {
+                        client
+                            .channels_media_guarded(post, &ticket, &page, fence.clone())
+                            .await
+                    }
+                    Err(err) => Err(err),
+                };
+                drop(page);
+                match upstream_material {
+                    Ok(material) => {
+                        let (raw_url, token) = material.transport();
+                        match wechat_ext_compat::channels_ext::normalize_channels_video_url(
+                            raw_url, token,
+                        ) {
+                            Ok(url) => {
+                                let advertised = material.file_size.or(material.cdn_file_size);
+                                if advertised.is_some_and(|sz| {
+                                    sz > crate::channels_playback::MAX_BYTES as u64
+                                }) {
+                                    let lenient =
+                                        wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
+                                            rpc,
+                                            post,
+                                            crate::channels_playback::MAX_BYTES,
+                                            &fence,
+                                        )
+                                        .await
+                                        .map_err(classify_channels_resolve_error)?;
+                                    Ok((lenient.url, lenient.decode_key, lenient.file_size))
+                                } else {
+                                    Ok((url, material.decode_key(), advertised))
+                                }
+                            }
+                            Err(_) => {
+                                let lenient =
+                                    wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
+                                        rpc,
+                                        post,
+                                        crate::channels_playback::MAX_BYTES,
+                                        &fence,
+                                    )
+                                    .await
+                                    .map_err(classify_channels_resolve_error)?;
+                                Ok((lenient.url, lenient.decode_key, lenient.file_size))
+                            }
+                        }
+                    }
+                    Err(err) if is_lenient_channels_fallback_error(&err) => {
+                        let lenient =
+                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
+                                rpc,
+                                post,
+                                crate::channels_playback::MAX_BYTES,
+                                &fence,
+                            )
+                            .await
+                            .map_err(classify_channels_resolve_error)?;
+                        Ok((lenient.url, lenient.decode_key, lenient.file_size))
+                    }
+                    Err(err) => Err(classify_channels_resolve_error(err)),
+                }
+            };
+            let (url, decode_key, advertised) = tokio::select! {
+                res = tokio::time::timeout(std::time::Duration::from_secs(60), resolve) => {
+                    res.map_err(|_| Failure::new("media_channels", "resolve"))??
+                }
+                () = async { while current() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; } } => {
+                    return Err(SessionError::Terminal.into());
+                }
+            };
+            let std_file = sink
+                .clone_std_file_for_streaming()
+                .await
+                .map_err(|_| Failure::from(SessionError::MediaStorage))?;
+            let stream_fut = wechat_ext_compat::channels_ext::stream_channels_video_to_file_async(
+                &url,
+                decode_key,
+                advertised,
+                crate::channels_playback::MAX_BYTES,
+                transport.http.as_ref(),
+                std_file,
+                |_, _| fence(),
+            );
+            let outcome = tokio::select! {
+                res = tokio::time::timeout(std::time::Duration::from_secs(300), stream_fut) => {
+                    match res {
+                        Ok(Ok(receipt)) => Ok(receipt),
+                        Ok(Err(err)) => Err(classify_channels_download_error(err)),
+                        Err(_) => Err(Failure::new("media_transport", "body")),
+                    }
+                }
+                () = async { while current() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; } } => {
+                    Err(SessionError::Terminal.into())
+                }
+            };
+            let (length, sha) = match outcome {
+                Ok(receipt) if current() => receipt,
+                Ok(_) => {
+                    sink.discard().await;
+                    return Err(SessionError::Terminal.into());
+                }
+                Err(err) => {
+                    sink.discard().await;
+                    return Err(err);
+                }
+            };
+            if sink.confirm_streamed(length).await.is_err() {
+                sink.discard().await;
+                return Err(Failure::from(SessionError::MediaStorage));
+            }
+            return Ok((length, sha, "video"));
+        }
+
+        let (bytes, kind) = self
+            .run(allowed.clone(), scope.clone(), transfer.clone())
+            .await?;
+        let receipt = crate::channels_playback::stage_verified(&bytes, sink, || {
+            self.lease.current()
+                && allowed.load(Ordering::Acquire)
+                && scope.load(Ordering::Acquire)
+                && transfer.load(Ordering::Acquire)
+        })
+        .await;
+        if !(self.lease.current()
+            && allowed.load(Ordering::Acquire)
+            && scope.load(Ordering::Acquire)
+            && transfer.load(Ordering::Acquire))
+        {
+            sink.discard().await;
+            return Err(SessionError::Terminal.into());
+        }
+        let (length, sha) = receipt.map_err(|_| Failure::from(SessionError::MediaStorage))?;
+        Ok((length, sha, kind))
+    }
 }
 
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_SOURCE: usize = 12 * 1024 * 1024;
+
+fn is_lenient_channels_fallback_error(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("channels_route_unsupported")
+        || text.contains("channels_unsupported_media")
+        || text.contains("channels_detail_unreadable")
+        || text.contains("channels_post_unavailable")
+        || text.contains("channels_media_too_large")
+}
+
+fn classify_channels_resolve_error(error: anyhow::Error) -> Failure {
+    let text = format!("{error:#}");
+    if text.contains("channels_media_too_large") {
+        Failure::new("media_limit", "limit")
+    } else if text.contains("Moments Channels scope ended") {
+        Failure::from(SessionError::Terminal)
+    } else {
+        Failure::new("media_channels", "resolve")
+    }
+}
+
+fn classify_channels_download_error(error: anyhow::Error) -> Failure {
+    let text = format!("{error:#}");
+    if text.contains("Moments Channels scope ended") {
+        Failure::from(SessionError::Terminal)
+    } else if text.contains("channels_media_too_large") {
+        Failure::new("media_limit", "limit")
+    } else if error
+        .downcast_ref::<crate::native_transport::EndpointError>()
+        .is_some()
+        || text.contains("DestinationNotAllowed")
+        || text.contains("channels_video_endpoint_not_allowed")
+    {
+        Failure::new("not_approved", "route")
+    } else {
+        Failure::new("media_transport", "http")
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -429,8 +697,7 @@ async fn fetch_comment_emoji(
         return Err(SessionError::Terminal.into());
     }
 
-    let valid_md5 =
-        emoji.md5.len() == 32 && emoji.md5.bytes().all(|b| b.is_ascii_hexdigit());
+    let valid_md5 = emoji.md5.len() == 32 && emoji.md5.bytes().all(|b| b.is_ascii_hexdigit());
     if valid_md5 {
         if let Ok(req) = wechat_protocol::custom_stickers::custom_sticker_metadata_request(
             std::slice::from_ref(&emoji.md5),
@@ -497,7 +764,12 @@ async fn fetch_comment_emoji(
 /// unverified remote locator or externally-referencing asset reaches Swift.
 pub(crate) fn display(bytes: Vec<u8>, preview: bool) -> Option<(Vec<u8>, &'static str)> {
     use image::{ImageDecoder, ImageFormat};
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+    let max_bytes = if preview {
+        MAX_BYTES
+    } else {
+        crate::channels_playback::MAX_BYTES
+    };
+    if bytes.is_empty() || bytes.len() > max_bytes {
         return None;
     }
     let image = if let Ok(
@@ -701,7 +973,9 @@ mod tests {
 
     #[test]
     fn comment_emoji_aes_decrypt_supports_zero_iv_and_ecb() {
-        use aes::cipher::{block_padding::Pkcs7, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit};
+        use aes::cipher::{
+            block_padding::Pkcs7, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
+        };
 
         let img = image::DynamicImage::new_rgb8(16, 16);
         let mut png = Cursor::new(Vec::new());

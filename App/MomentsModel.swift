@@ -1,3 +1,4 @@
+import ChatCore
 import CryptoKit
 import Foundation
 
@@ -248,6 +249,9 @@ struct MomentShare: Codable {
     var durationMS: UInt32? = nil
     var contentStyle: UInt32? = nil
     var itemID: String? = nil
+    var miniProgramUsername: String? = nil
+    var miniProgramPagePath: String? = nil
+    var miniProgramVersion: UInt32? = nil
 
     enum CodingKeys: String, CodingKey {
         case kind, title, source, subtitle, album
@@ -261,6 +265,9 @@ struct MomentShare: Codable {
         case durationMS = "duration_ms"
         case contentStyle = "content_style"
         case itemID = "item_id"
+        case miniProgramUsername = "mini_program_username"
+        case miniProgramPagePath = "mini_program_page_path"
+        case miniProgramVersion = "mini_program_version"
     }
 
     var destination: URL? {
@@ -287,6 +294,26 @@ struct MomentShare: Codable {
 
     var isMusicStyle: Bool {
         kind == "music" || kind == "ting_listen"
+    }
+
+    func asMiniProgramLaunch(accountUsername: String?, accountDisplayName: String?) -> MiniProgramLaunchInfo? {
+        guard kind == "mini_program" else { return nil }
+        let user = miniProgramUsername ?? ((appID ?? "").hasPrefix("gh_") ? appID : nil)
+        let resolvedAppId = (appID ?? "").hasPrefix("gh_") ? "" : (appID ?? "")
+        return MiniProgramLaunchInfo(
+            appId: resolvedAppId,
+            username: user,
+            pagePath: miniProgramPagePath,
+            scene: MiniProgramScene.momentsCard.rawValue,
+            version: miniProgramVersion,
+            title: title.isEmpty ? fallbackTitle : title,
+            sourceDisplayName: sourceLabel,
+            description: subtitle,
+            coverUrl: coverURL,
+            webUrl: openableURL?.absoluteString,
+            accountUsername: accountUsername,
+            accountDisplayName: accountDisplayName
+        )
     }
 
     var asMusicLinkCard: LinkCard {

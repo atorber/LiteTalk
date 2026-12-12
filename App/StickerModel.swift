@@ -102,7 +102,7 @@ struct VerifiedStickerCache: Sendable {
     static let maxAge: TimeInterval = 14 * 24 * 3600
 
     let root: URL
-    private let legacyRoot: URL?
+    let legacyRoot: URL?
 
     init(root: URL, legacyRoot: URL? = nil) {
         self.root = root

@@ -2,7 +2,7 @@
 //! its approved transport see post identifiers, playback credentials or URLs.
 use wechat_protocol::{wire, ChannelsPost};
 
-pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = wechat_protocol::media::MAX_VIDEO_DOWNLOAD_BYTES;
 pub(crate) const MAX_PACKET: usize = 24 * 1024;
 pub(crate) const MAX_COVER_SOURCE: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_COVER: usize = 192 * 1024;

@@ -217,9 +217,15 @@ struct DirectoryDetail: View {
                 ContentUnavailableView(AppLanguage.text("账户已断开"), systemImage: "lock", description: Text(AppLanguage.text("重新连接后可查看资料。")))
             } else {
                 let profile = store.snapshot.directory?.contacts[chat.id]
+                let isSelf = workspace.map { !$0.account.isEmpty && chat.id.caseInsensitiveCompare($0.account) == .orderedSame } ?? false
                 let contactLabels = store.labels(forContact: chat.id)
-                let isOrdinaryPeer = !chat.group && workspace.map { chat.id != $0.account } ?? false && ContactRemarkSnapshot.validPeer(chat.id)
-                let mutualGroups = chat.group ? [] : store.mutualGroups(with: chat.id)
+                let isOrdinaryPeer = !chat.group && !isSelf && ContactRemarkSnapshot.validPeer(chat.id)
+                let mutualGroups = (chat.group || isSelf) ? [] : store.mutualGroups(with: chat.id)
+                let headerTitle: String = {
+                    if isSelf, let nick = profile?.nickname, !nick.isEmpty { return nick }
+                    if isSelf, let ownNick = workspace?.accountDisplayName, !ownNick.isEmpty { return ownNick }
+                    return store.currentTitle(chat)
+                }()
 
                 List {
                     Section {
@@ -227,7 +233,7 @@ struct DirectoryDetail: View {
                             Avatar(chat: chat, size: 64, store: store, workspace: workspace)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
-                                    Text(store.currentTitle(chat)).font(.headline)
+                                    Text(headerTitle).font(.headline)
                                     if !chat.group, let sex = profile?.sex, sex == 1 || sex == 2 {
                                         Image(systemName: "person.fill")
                                             .font(.subheadline)
@@ -405,21 +411,21 @@ struct DirectoryDetail: View {
                             }
                         }
 
-                        if let workspace, isOrdinaryPeer, !chat.id.contains("@"), profile?.businessKind == nil {
+                        if let workspace, (isOrdinaryPeer || isSelf), !chat.id.contains("@"), profile?.businessKind == nil {
                             Section {
                                 NavigationLink {
-                                    UserMomentsPanel(workspace: workspace, username: chat.id, displayTitle: store.currentTitle(chat))
+                                    UserMomentsPanel(workspace: workspace, username: chat.id, displayTitle: headerTitle)
                                 } label: {
                                     Label(AppLanguage.text("朋友圈"), systemImage: "photo.on.rectangle.angled")
                                 }
                             }
                         }
 
-                        if isOrdinaryPeer || !mutualGroups.isEmpty || profile?.signature != nil || profile?.sourceDescription != nil || profile?.contactCreateTimeText != nil {
+                        if (!isSelf && (isOrdinaryPeer || !mutualGroups.isEmpty)) || profile?.signature != nil || profile?.sourceDescription != nil || profile?.contactCreateTimeText != nil {
                             Section(AppLanguage.text("更多信息")) {
-                                if isOrdinaryPeer || !mutualGroups.isEmpty {
+                                if !isSelf && (isOrdinaryPeer || !mutualGroups.isEmpty) {
                                     NavigationLink {
-                                        MutualGroupsPanel(peerName: store.currentTitle(chat), groups: mutualGroups, store: store, workspace: workspace)
+                                        MutualGroupsPanel(peerName: headerTitle, groups: mutualGroups, store: store, workspace: workspace)
                                     } label: {
                                         LabeledContent(AppLanguage.text("共同群聊"), value: "\(mutualGroups.count)个")
                                     }
@@ -438,6 +444,7 @@ struct DirectoryDetail: View {
                             }
                         }
 
+                        if !isSelf {
                         Section {
                             let dialTarget = workspace?.voiceDialSelection(for: chat, in: store)
                             HStack(spacing: 0) {
@@ -491,6 +498,7 @@ struct DirectoryDetail: View {
                                 }
                             }
                         }
+                        }
 
                         Section {
                             if let workspace, store.isCachedOrdinaryContact(chat.id) {
@@ -530,7 +538,7 @@ struct DirectoryDetail: View {
                                     }
                                 } label: {
                                     if fetching { ProgressView(AppLanguage.text("正在更新")) }
-                                    else { Label(AppLanguage.text("更新联系人资料"), systemImage: "arrow.clockwise") }
+                                    else { Label(isSelf ? AppLanguage.text("更新个人资料") : AppLanguage.text("更新联系人资料"), systemImage: "arrow.clockwise") }
                                 }
                                 .disabled(fetching)
                                 if failed { Text(AppLanguage.text("暂时无法更新，已保留原资料")).font(.footnote).foregroundStyle(.secondary) }
@@ -608,18 +616,34 @@ struct DirectoryDetail: View {
                     }
                 }
                 .task(id: chat.id) {
-                    guard let workspace, !chat.group else { return }
+                    guard let workspace else { return }
+                    if chat.group {
+                        if chat.id.hasSuffix("@chatroom") {
+                            let roster = store.roster(for: chat.id)
+                            let dirty = store.snapshot.directory?.rosterRefreshVersions?[chat.id] != nil
+                            if roster == nil || roster?.complete == false || dirty {
+                                _ = await workspace.refreshRoster(chat.id)
+                            }
+                        }
+                        return
+                    }
                     let current = store.snapshot.directory?.contacts[chat.id]
-                    let needsRefresh = chat.id.hasSuffix("@openim")
-                        ? (current?.corpName == nil || current?.customInfo == nil)
-                        : (current?.source == nil || current?.contactCreateTime == nil || (current?.sex == nil && current?.province == nil && current?.signature == nil && current?.friendPrivacy == nil))
+                    let isSelfAccount = !workspace.account.isEmpty && chat.id.caseInsensitiveCompare(workspace.account) == .orderedSame
+                    let needsRefresh: Bool
+                    if isSelfAccount {
+                        needsRefresh = current == nil || (current?.alias == nil && current?.signature == nil && current?.province == nil && current?.sex == nil)
+                    } else if chat.id.hasSuffix("@openim") {
+                        needsRefresh = (current?.corpName == nil || current?.customInfo == nil)
+                    } else {
+                        needsRefresh = (current?.source == nil || current?.contactCreateTime == nil || (current?.sex == nil && current?.province == nil && current?.signature == nil && current?.friendPrivacy == nil))
+                    }
                     if needsRefresh {
                         _ = await workspace.refreshContact(chat.id)
                     }
                 }
             }
         }
-        .navigationTitle(chat.group ? AppLanguage.text("群聊详情") : AppLanguage.text("联系人"))
+        .navigationTitle(chat.group ? AppLanguage.text("群聊详情") : (workspace.map { !$0.account.isEmpty && chat.id.caseInsensitiveCompare($0.account) == .orderedSame } ?? false ? AppLanguage.text("个人资料") : AppLanguage.text("联系人")))
         .navigationBarTitleDisplayMode(.inline)
     }
 }

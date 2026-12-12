@@ -100,6 +100,27 @@ public enum WeChatWebPolicy {
                            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 
+    #if canImport(WebKit)
+    @MainActor
+    public static func clearAccountWebsiteData(for account: String) async {
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        if #available(iOS 17.0, macOS 14.0, *) {
+            let uuid = accountDataStoreUUID(for: account)
+            let store = WKWebsiteDataStore(forIdentifier: uuid)
+            await store.removeData(ofTypes: types, modifiedSince: .distantPast)
+            try? await WKWebsiteDataStore.remove(forIdentifier: uuid)
+        }
+        await WKWebsiteDataStore.default().removeData(
+            ofTypes: [
+                WKWebsiteDataTypeDiskCache,
+                WKWebsiteDataTypeMemoryCache,
+                WKWebsiteDataTypeOfflineWebApplicationCache,
+            ],
+            modifiedSince: .distantPast
+        )
+    }
+    #endif
+
     public static func defaultUserAgent(language: String = "zh_CN") -> String {
         #if os(iOS)
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.7(0x13080712) UnifiedPCMac NetType/WIFI Language/\(language)"

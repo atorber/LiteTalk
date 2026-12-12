@@ -122,7 +122,8 @@ enum ChatClipboard {
 
 
 enum MessageInboxTitle {
-    static func text(unread: Int, reconnecting: Bool) -> String {
+    static func text(unread: Int, reconnecting: Bool, offline: Bool = false) -> String {
+        if offline { return AppLanguage.text("离线") }
         if reconnecting { return AppLanguage.text("正在重连") }
         guard unread > 0 else { return AppLanguage.text("消息") }
         return AppLanguage.text("messages.title.unread", defaultValue: "消息（\(unread)）")

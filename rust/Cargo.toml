@@ -6,6 +6,7 @@ members = [
     "crates/wechat-ext-payments",
     "crates/wechat-ext-favorites",
     "crates/wechat-ext-compat",
+    "crates/wechat-ext-miniprogram",
     "crates/protocol-bridge",
 ]
 

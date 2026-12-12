@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+hex.workspace = true
+url.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 wechat-protocol.workspace = true
 

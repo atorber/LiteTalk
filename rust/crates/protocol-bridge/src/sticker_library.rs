@@ -1481,14 +1481,7 @@ impl Library {
             if let Some(media) = stickers::with_legacy_http_scope(
                 fence,
                 true,
-                try_download_pack_fallback(
-                    client,
-                    product_id,
-                    &item.id,
-                    &http,
-                    &permit,
-                    None,
-                ),
+                try_download_pack_fallback(client, product_id, &item.id, &http, &permit, None),
             )
             .await?
             {
@@ -1541,8 +1534,7 @@ impl PreparedLibraryAsset {
             .map_err(|_| stickers::ReadError::Cancelled)?;
         let permit = Arc::new(permit);
         let fence_permit = permit.clone();
-        let fence: stickers::StickerReadFence =
-            Arc::new(move || lease.current() && fence_permit());
+        let fence: stickers::StickerReadFence = Arc::new(move || lease.current() && fence_permit());
         let current = || fence();
         if !current() {
             return Err(stickers::ReadError::Cancelled);
@@ -1568,7 +1560,11 @@ impl PreparedLibraryAsset {
                     }
                     if !valid_library_sticker_bytes(&media) {
                         if let Some(t) = trace {
-                            t.result(4, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                            t.result(
+                                4,
+                                stickers::TraceStage::Format,
+                                stickers::TraceCause::Unsupported,
+                            );
                         }
                         return Err(stickers::ReadError::Format);
                     }
@@ -1582,7 +1578,9 @@ impl PreparedLibraryAsset {
                     };
                     let (media, _) = tokio::time::timeout(
                         Duration::from_secs(23),
-                        fetch_ios_sticker_original_async(&url, &id, &traced, |_, _| fresh(&current)),
+                        fetch_ios_sticker_original_async(&url, &id, &traced, |_, _| {
+                            fresh(&current)
+                        }),
                     )
                     .await
                     .map_err(|_| stickers::ReadError::Timeout)?
@@ -1592,7 +1590,11 @@ impl PreparedLibraryAsset {
                     }
                     if !valid_library_sticker_bytes(&media) {
                         if let Some(t) = trace {
-                            t.result(1, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                            t.result(
+                                1,
+                                stickers::TraceStage::Format,
+                                stickers::TraceCause::Unsupported,
+                            );
                         }
                         return Err(stickers::ReadError::Format);
                     }
@@ -1601,14 +1603,8 @@ impl PreparedLibraryAsset {
                 PreparedLibraryAssetKind::Saved { id, cached_source } => {
                     let mut combined = stickers::ReadError::NoSource;
                     if let Some(source) = cached_source.as_ref() {
-                        match try_download_saved_source_traced(
-                            source,
-                            &id,
-                            &http,
-                            &current,
-                            trace,
-                        )
-                        .await
+                        match try_download_saved_source_traced(source, &id, &http, &current, trace)
+                            .await
                         {
                             Ok(media) => return Ok(media),
                             Err(stickers::ReadError::Cancelled) => {
@@ -1653,14 +1649,8 @@ impl PreparedLibraryAsset {
                         None
                     };
                     if let Some(ref source) = fresh_source {
-                        match try_download_saved_source_traced(
-                            source,
-                            &id,
-                            &http,
-                            &current,
-                            trace,
-                        )
-                        .await
+                        match try_download_saved_source_traced(source, &id, &http, &current, trace)
+                            .await
                         {
                             Ok(media) => return Ok(media),
                             Err(stickers::ReadError::Cancelled) => {
@@ -1675,12 +1665,7 @@ impl PreparedLibraryAsset {
                         .or_else(|| cached_source.as_ref().and_then(|s| s.product_id.as_deref()))
                     {
                         if let Ok(Some(media)) = try_download_pack_fallback(
-                            &client,
-                            product_id,
-                            &id,
-                            &http,
-                            &current,
-                            trace,
+                            &client, product_id, &id, &http, &current, trace,
                         )
                         .await
                         {
@@ -1689,7 +1674,11 @@ impl PreparedLibraryAsset {
                     }
                     if combined == stickers::ReadError::NoSource {
                         if let Some(t) = trace {
-                            t.result(1, stickers::TraceStage::Request, stickers::TraceCause::NoSource);
+                            t.result(
+                                1,
+                                stickers::TraceStage::Request,
+                                stickers::TraceCause::NoSource,
+                            );
                         }
                     }
                     Err(combined)
@@ -1714,7 +1703,9 @@ fn classify_fetch_error(err: &anyhow::Error) -> stickers::ReadError {
     let msg = err.to_string();
     if msg.contains("Authorization") || msg.contains("ended") || msg.contains("Cancelled") {
         stickers::ReadError::Cancelled
-    } else if msg.contains("sticker_source_not_allowed") || msg.contains("sticker_source_dns_not_public") {
+    } else if msg.contains("sticker_source_not_allowed")
+        || msg.contains("sticker_source_dns_not_public")
+    {
         stickers::ReadError::AddressNotApproved
     } else if msg.contains("media_integrity_failed")
         || msg.contains("sticker_response_too_large")
@@ -1737,8 +1728,11 @@ async fn try_download_pack_fallback(
     trace: Option<&stickers::ReadTrace>,
 ) -> Result<Option<Vec<u8>>> {
     fresh(permit)?;
-    let Ok(Ok(detail)) =
-        tokio::time::timeout(Duration::from_secs(15), client.sticker_pack_detail(product_id)).await
+    let Ok(Ok(detail)) = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.sticker_pack_detail(product_id),
+    )
+    .await
     else {
         return Ok(None);
     };
@@ -1834,7 +1828,11 @@ async fn try_download_saved_source_traced(
                         return Ok(media);
                     }
                     if let Some(t) = trace {
-                        t.result(2, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                        t.result(
+                            2,
+                            stickers::TraceStage::Format,
+                            stickers::TraceCause::Unsupported,
+                        );
                     }
                     failure = failure.combine(stickers::ReadError::Format);
                 }
@@ -1865,7 +1863,11 @@ async fn try_download_saved_source_traced(
                         return Ok(media);
                     }
                     if let Some(t) = trace {
-                        t.result(2, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                        t.result(
+                            2,
+                            stickers::TraceStage::Format,
+                            stickers::TraceCause::Unsupported,
+                        );
                     }
                     failure = failure.combine(stickers::ReadError::Format);
                 }
@@ -1896,7 +1898,11 @@ async fn try_download_saved_source_traced(
                         return Ok(media);
                     }
                     if let Some(t) = trace {
-                        t.result(4, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                        t.result(
+                            4,
+                            stickers::TraceStage::Format,
+                            stickers::TraceCause::Unsupported,
+                        );
                     }
                     failure = failure.combine(stickers::ReadError::Format);
                 }
@@ -2359,7 +2365,9 @@ mod tests {
 
     #[test]
     fn saved_source_decrypts_encrypted_extern_wxgf_and_extracts_product_id() {
-        use aes::cipher::{block_padding::Pkcs7, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit};
+        use aes::cipher::{
+            block_padding::Pkcs7, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
+        };
         use wechat_protocol::transport::{HttpMethod, HttpRequest, HttpResponse, TransportFuture};
 
         let wxgf = include_bytes!("../../../../Fixtures/static.wxgf").to_vec();

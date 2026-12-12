@@ -64,7 +64,9 @@ private enum GroupManagementChecks {
         precondition(store.rememberGroupManagement(base, requested: room))
         precondition(store.profileForIncomingAvatar(groupMessage, in: groupChat)?.title == peer.displayName)
         precondition(store.profileForIncomingAvatar(groupMessage, in: directChat) == nil)
-        precondition(store.profileForMember(owner.id, in: room) == nil && store.profileForMember("unlisted", in: room) == nil)
+        precondition(store.profileForMember(owner.id, in: room)?.id == owner.id && store.profileForMember("unlisted", in: room) == nil)
+        let ownGroupMessage = ChatMessage(id: "51b", threadID: room, body: "自己", outgoing: false, timestamp: 1, groupSenderID: owner.id)
+        precondition(store.profileForIncomingAvatar(ownGroupMessage, in: groupChat) == nil)
         let direct = ChatMessage(id: "52", threadID: peer.id, body: "消息", outgoing: false, timestamp: 1)
         precondition(store.profileForIncomingAvatar(direct, in: directChat)?.id == peer.id)
         var notice = direct

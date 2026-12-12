@@ -18,6 +18,7 @@ struct GroupManagementPanel: View {
     @State private var savingPreference = false
     @State private var memberQuery = ""
     @State private var membersExpanded = false
+    @State private var selectedMember: Chat?
     @State private var busy = false
     @State private var notice: String?
 
@@ -43,12 +44,7 @@ struct GroupManagementPanel: View {
                 List {
                     Section {
                         HStack(spacing: 14) {
-                            Image(systemName: "person.2.fill")
-                                .font(.title2)
-                                .foregroundStyle(.tint)
-                                .frame(width: 50, height: 50)
-                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-                                .accessibilityHidden(true)
+                            Avatar(chat: chat, size: 50, store: store, workspace: workspace)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(snapshot?.title ?? store.currentTitle(chat)).font(.headline)
                                 Text(left ? AppLanguage.text("已退出群聊") : (snapshot.map { AppLanguage.text("group.members.count", defaultValue: "\($0.roster.members.count) 位群成员") } ?? AppLanguage.text("尚未核对群资料")))
@@ -159,6 +155,9 @@ struct GroupManagementPanel: View {
         .navigationTitle("群管理")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
+        .navigationDestination(item: $selectedMember) { memberChat in
+            DirectoryDetail(chat: memberChat, store: store, workspace: workspace)
+        }
         .sheet(item: $editing) { kind in
             if let snapshot, kind != .clearAnnouncement || canClearAnnouncement {
                 GroupEditSheet(kind: kind, snapshot: snapshot, store: store, own: workspace.account) { change in
@@ -181,13 +180,13 @@ struct GroupManagementPanel: View {
             remarkEditorSheet
         }
         .onChange(of: scene) { _, phase in
-            if phase != .active { editing = nil; snapshot = nil; workspace.forgetGroupManagementSelection() }
+            if phase != .active { editing = nil; selectedMember = nil; snapshot = nil; workspace.forgetGroupManagementSelection() }
         }
         .onChange(of: canClearAnnouncement) { _, current in
             if !current && editing == .clearAnnouncement { editing = nil }
         }
         .onChange(of: available) { _, connected in
-            if !connected { editing = nil; snapshot = nil }
+            if !connected { editing = nil; selectedMember = nil; snapshot = nil }
         }
         .onDisappear { workspace.forgetGroupManagementSelection() }
     }
@@ -257,8 +256,8 @@ struct GroupManagementPanel: View {
                 ForEach(visibleMembers) { member in
                     let memberChat = store.profileForMember(member.id, in: chat.id)
                         ?? Chat(id: member.id, title: member.displayName, symbol: "person.fill", tint: 0, group: false)
-                    NavigationLink {
-                        DirectoryDetail(chat: memberChat, store: store, workspace: workspace)
+                    Button {
+                        selectedMember = memberChat
                     } label: {
                         VStack(spacing: 5) {
                             ZStack(alignment: .bottomTrailing) {
@@ -279,6 +278,7 @@ struct GroupManagementPanel: View {
                                 .truncationMode(.tail)
                         }
                         .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }

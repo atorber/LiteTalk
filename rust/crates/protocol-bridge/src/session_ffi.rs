@@ -51,6 +51,8 @@ fn decode_control(bytes: &[u8]) -> Option<Request> {
             "send_saved_record_forward" if bytes.len() <= 1024 * 1024 => (),
             "contact_changes" if bytes.len() <= MAX_CONTACT_REQUEST => (),
             "sync_openim_contacts" if bytes.len() <= MAX_CONTACT_REQUEST => (),
+            "miniprogram_launch" if bytes.len() <= 4 * 1024 * 1024 => (),
+            "miniprogram_bridge" if bytes.len() <= 512 * 1024 => (),
             _ => return None,
         }
     }
@@ -69,7 +71,7 @@ fn decode_control(bytes: &[u8]) -> Option<Request> {
 }
 
 const MAX_CONTACT_REQUEST: usize = 112 * 1024;
-const MAX_REPLY: usize = 2 * 1024 * 1024;
+const MAX_REPLY: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -606,6 +608,15 @@ struct VideoLookupInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct MiniProgramAttrBatchItem {
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VideoSubmissionInput {
     operation: String,
     account: String,
@@ -727,6 +738,66 @@ enum Request {
         platform: Option<String>,
         #[serde(default)]
         language: Option<String>,
+    },
+    #[serde(rename = "miniprogram_launch")]
+    MiniProgramLaunch {
+        generation: u64,
+        launch: wechat_ext_miniprogram::MiniProgramLaunchContext,
+        #[serde(default)]
+        cache_dir: Option<String>,
+    },
+    #[serde(rename = "miniprogram_asset")]
+    MiniProgramAsset {
+        generation: u64,
+        session_id: String,
+        path: String,
+    },
+    #[serde(rename = "miniprogram_bridge")]
+    MiniProgramBridge {
+        generation: u64,
+        session_id: String,
+        method: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    #[serde(rename = "miniprogram_usage_list")]
+    MiniProgramUsageList {
+        generation: u64,
+        #[serde(default)]
+        history_count: Option<u32>,
+        #[serde(default)]
+        cache_dir: Option<String>,
+    },
+    #[serde(rename = "miniprogram_attr_lookup")]
+    MiniProgramAttrLookup {
+        generation: u64,
+        #[serde(default)]
+        app_id: Option<String>,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        cache_dir: Option<String>,
+    },
+    #[serde(rename = "miniprogram_attr_batch")]
+    MiniProgramAttrBatch {
+        generation: u64,
+        #[serde(default)]
+        items: Vec<MiniProgramAttrBatchItem>,
+        #[serde(default)]
+        cache_dir: Option<String>,
+    },
+    #[serde(rename = "miniprogram_search")]
+    MiniProgramSearch {
+        generation: u64,
+        query: String,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        search_id: String,
+        #[serde(default)]
+        session_id: String,
+        #[serde(default)]
+        cache_dir: Option<String>,
     },
     SendPat {
         generation: u64,
@@ -965,6 +1036,7 @@ enum Request {
     EditGroup {
         intent: crate::group_management::Intent,
     },
+    #[serde(rename = "group_qrcode")]
     GroupQrCode {
         generation: u64,
         room: String,
@@ -1148,6 +1220,15 @@ pub struct XMNativeSession {
     direct_cdn: bool,
     channels_covers: ChannelsCoverHttp,
     forwarded_cdn: Mutex<Option<(std::time::Instant, wechat_protocol::media::CdnConfig)>>,
+    miniprogram_sessions: Mutex<
+        Option<
+            Arc<
+                tokio::sync::Mutex<
+                    std::collections::HashMap<String, wechat_ext_miniprogram::MiniProgramSession>,
+                >,
+            >,
+        >,
+    >,
     foreground: Foreground,
 }
 
@@ -1301,6 +1382,7 @@ impl XMNativeSession {
             direct_cdn: false,
             channels_covers: ChannelsCoverHttp::default(),
             forwarded_cdn: Mutex::new(None),
+            miniprogram_sessions: Mutex::new(None),
             foreground: Foreground::default(),
         })
     }
@@ -2302,23 +2384,22 @@ impl XMNativeSession {
             return problem("invalid_request");
         };
         let outcome = self.runtime.block_on(async {
-            let verified = media_session
-                .download_channels(
+            let receipt = media_session
+                .download_channels_to_sink(
                     &input.thread,
                     &input.server_id,
                     &packet,
+                    &mut sink,
                     self.allowed.clone(),
                     transfer.0.clone(),
                     transfer.1.clone(),
                 )
                 .await?;
-            let receipt =
-                crate::channels_playback::stage_verified(&verified, &mut sink, current).await;
             if !current() {
                 sink.discard().await;
                 return Err(SessionError::Terminal);
             }
-            receipt.map_err(|_| SessionError::MediaUnavailable)
+            Ok(receipt)
         });
         self.read_result(
             outcome.map(|(length, sha)| json!({"byteCount":length,"sha256":sha})),
@@ -2439,6 +2520,51 @@ impl XMNativeSession {
                     Err(error) => session_problem(error),
                 }
             }
+            Request::MiniProgramAsset {
+                generation,
+                session_id,
+                path,
+            } => {
+                if self.foreground.permit(generation).is_none() || !self.is_allowed() {
+                    return problem("cancelled");
+                }
+                let normalized = path.trim();
+                let public_lib = if normalized.starts_with("/__publiclib__/")
+                    || normalized.starts_with("__publiclib__/")
+                {
+                    wechat_ext_miniprogram::read_public_lib_file(normalized)
+                } else {
+                    None
+                };
+                if let Some((mime, bytes)) = public_lib {
+                    return json!({
+                        "kind": "miniprogram_asset",
+                        "mime": mime,
+                        "bodyBase64": STANDARD.encode(bytes),
+                    });
+                }
+                let sessions_handle = self
+                    .miniprogram_sessions
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                let Some(sessions_arc) = sessions_handle else {
+                    return problem("invalid_state");
+                };
+                let guard = sessions_arc.blocking_lock();
+                let Some(session) = guard.get(&session_id) else {
+                    return problem("invalid_page");
+                };
+                if let Some((mime, bytes)) = session.read_asset(&path) {
+                    json!({
+                        "kind": "miniprogram_asset",
+                        "mime": mime,
+                        "bodyBase64": STANDARD.encode(bytes),
+                    })
+                } else {
+                    problem("not_found")
+                }
+            }
             _ => problem("invalid_request"),
         }
     }
@@ -2498,6 +2624,11 @@ impl XMNativeSession {
                     | Request::MomentsForget { .. }
                     | Request::ContactLabels { .. }
                     | Request::WebA8Key { .. }
+                    | Request::MiniProgramLaunch { .. }
+                    | Request::MiniProgramAsset { .. }
+                    | Request::MiniProgramBridge { .. }
+                    | Request::MiniProgramUsageList { .. }
+                    | Request::MiniProgramAttrLookup { .. }
                     | Request::OwnAccountNickname { .. }
                     | Request::ConversationContacts { .. }
                     | Request::DirectoryNames { .. }
@@ -3553,7 +3684,9 @@ impl XMNativeSession {
                         let restored = session
                             .restore_moments_record(&id, &plain)
                             .map_err(|_| anyhow::anyhow!("Invalid archive record"))?;
-                        Ok(json!({"kind":"moments_restored","account":session.moments_account(),"momentPost":restored}))
+                        Ok(
+                            json!({"kind":"moments_restored","account":session.moments_account(),"momentPost":restored}),
+                        )
                     } else {
                         let plain = zeroize::Zeroizing::new(
                             session
@@ -4221,9 +4354,8 @@ impl XMNativeSession {
                 let SessionState::Active(session) = &*state else {
                     return problem("invalid_state");
                 };
-                let mut req = wechat_ext_compat::webview_a8key::WebA8KeyRequest::new(
-                    url, scene, reason,
-                );
+                let mut req =
+                    wechat_ext_compat::webview_a8key::WebA8KeyRequest::new(url, scene, reason);
                 req.friend_username = friend_username.filter(|v| !v.is_empty());
                 req.referer = referer.filter(|v| !v.is_empty());
                 if let Some(encoded) = cookie_base64.filter(|v| !v.is_empty()) {
@@ -4242,6 +4374,223 @@ impl XMNativeSession {
                         session.resolve_web_a8key(
                             req,
                             platform,
+                            self.allowed.clone(),
+                            scope.clone(),
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => reply,
+                    Ok(Ok(_)) => problem("cancelled"),
+                    Ok(Err(error)) => session_problem(error),
+                    Err(_) => problem("timeout"),
+                }
+            }
+            Request::MiniProgramLaunch {
+                generation,
+                launch,
+                cache_dir,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(30),
+                        session.miniprogram_launch(
+                            launch,
+                            cache_dir,
+                            self.allowed.clone(),
+                            scope.clone(),
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => {
+                        if let Ok(mut guard) = self.miniprogram_sessions.lock() {
+                            *guard = Some(session.miniprogram_sessions_handle());
+                        }
+                        reply
+                    }
+                    Ok(Ok(_)) => problem("cancelled"),
+                    Ok(Err(error)) => session_problem(error),
+                    Err(_) => problem("timeout"),
+                }
+            }
+            Request::MiniProgramAsset {
+                generation,
+                session_id,
+                path,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        session.miniprogram_asset(&session_id, &path),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => reply,
+                    Ok(Ok(_)) => problem("cancelled"),
+                    Ok(Err(error)) => session_problem(error),
+                    Err(_) => problem("timeout"),
+                }
+            }
+            Request::MiniProgramBridge {
+                generation,
+                session_id,
+                method,
+                params,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        session.miniprogram_bridge(
+                            &session_id,
+                            &method,
+                            &params,
+                            self.allowed.clone(),
+                            scope.clone(),
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => reply,
+                    Ok(Ok(_)) => problem("cancelled"),
+                    Ok(Err(error)) => session_problem(error),
+                    Err(_) => problem("timeout"),
+                }
+            }
+            Request::MiniProgramUsageList {
+                generation,
+                history_count,
+                cache_dir,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        session.miniprogram_usage_list(
+                            history_count.unwrap_or(20),
+                            cache_dir,
+                            self.allowed.clone(),
+                            scope.clone(),
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => reply,
+                    Ok(Ok(_)) => problem("cancelled"),
+                    Ok(Err(error)) => session_problem(error),
+                    Err(_) => problem("timeout"),
+                }
+            }
+            Request::MiniProgramAttrLookup {
+                generation,
+                app_id,
+                username,
+                cache_dir,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(12),
+                        session.miniprogram_attr_lookup(
+                            app_id,
+                            username,
+                            cache_dir,
+                            self.allowed.clone(),
+                            scope.clone(),
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => reply,
+                    Ok(Ok(_)) => problem("cancelled"),
+                    Ok(Err(error)) => session_problem(error),
+                    Err(_) => problem("timeout"),
+                }
+            }
+            Request::MiniProgramAttrBatch {
+                generation,
+                items,
+                cache_dir,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                let pairs = items
+                    .into_iter()
+                    .map(|item| (item.app_id, item.username))
+                    .collect();
+                match self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(15),
+                        session.miniprogram_attr_batch(
+                            pairs,
+                            cache_dir,
+                            self.allowed.clone(),
+                            scope.clone(),
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => reply,
+                    Ok(Ok(_)) => problem("cancelled"),
+                    Ok(Err(error)) => session_problem(error),
+                    Err(_) => problem("timeout"),
+                }
+            }
+            Request::MiniProgramSearch {
+                generation,
+                query,
+                offset,
+                search_id,
+                session_id,
+                cache_dir,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(15),
+                        session.miniprogram_search(
+                            query,
+                            offset,
+                            search_id,
+                            session_id,
+                            cache_dir,
                             self.allowed.clone(),
                             scope.clone(),
                         ),
@@ -6546,6 +6895,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decodes_group_qrcode_action() {
+        let req =
+            decode_control(br#"{"action":"group_qrcode","generation":1,"room":"123@chatroom"}"#);
+        assert!(matches!(
+            req,
+            Some(Request::GroupQrCode { generation: 1, ref room }) if room == "123@chatroom"
+        ));
+    }
+
+    #[test]
     fn decodes_web_a8key_action() {
         let req = decode_control(
             br#"{"action":"web_a8key","generation":1,"url":"https://mp.weixin.qq.com/s/abc","scene":1,"reason":0,"platform":"ios","friend_username":"wxid_a","cookie_base64":"AQID"}"#,
@@ -6554,6 +6913,87 @@ mod tests {
             req,
             Some(Request::WebA8Key { generation: 1, scene: 1, ref url, .. })
                 if url == "https://mp.weixin.qq.com/s/abc"
+        ));
+    }
+
+    #[test]
+    fn decodes_miniprogram_actions() {
+        let launch_req = decode_control(
+            br#"{"action":"miniprogram_launch","generation":2,"launch":{"appId":"wx123","scene":1007,"pagePath":"pages/index/index"}}"#,
+        );
+        assert!(matches!(
+            launch_req,
+            Some(Request::MiniProgramLaunch { generation: 2, ref launch, cache_dir: None })
+                if launch.app_id == "wx123" && launch.scene == 1007
+        ));
+
+        let asset_req = decode_control(
+            br#"{"action":"miniprogram_asset","generation":2,"session_id":"mp_1","path":"/__boot__.html"}"#,
+        );
+        assert!(matches!(
+            asset_req,
+            Some(Request::MiniProgramAsset { generation: 2, ref session_id, ref path })
+                if session_id == "mp_1" && path == "/__boot__.html"
+        ));
+
+        let bridge_req = decode_control(
+            br#"{"action":"miniprogram_bridge","generation":2,"session_id":"mp_1","method":"login","params":{}}"#,
+        );
+        assert!(matches!(
+            bridge_req,
+            Some(Request::MiniProgramBridge { generation: 2, ref method, .. }) if method == "login"
+        ));
+
+        let usage_req = decode_control(
+            br#"{"action":"miniprogram_usage_list","generation":2,"history_count":20,"cache_dir":"/tmp/mp"}"#,
+        );
+        assert!(matches!(
+            usage_req,
+            Some(Request::MiniProgramUsageList {
+                generation: 2,
+                history_count: Some(20),
+                cache_dir: Some(ref dir),
+            }) if dir == "/tmp/mp"
+        ));
+
+        let attr_req = decode_control(
+            br#"{"action":"miniprogram_attr_lookup","generation":2,"app_id":"wx123","cache_dir":"/tmp/mp"}"#,
+        );
+        assert!(matches!(
+            attr_req,
+            Some(Request::MiniProgramAttrLookup {
+                generation: 2,
+                app_id: Some(ref aid),
+                username: None,
+                cache_dir: Some(ref dir),
+            }) if aid == "wx123" && dir == "/tmp/mp"
+        ));
+
+        let batch_req = decode_control(
+            br#"{"action":"miniprogram_attr_batch","generation":2,"items":[{"app_id":"wx123","username":"gh_123@app"}],"cache_dir":"/tmp/mp"}"#,
+        );
+        assert!(matches!(
+            batch_req,
+            Some(Request::MiniProgramAttrBatch {
+                generation: 2,
+                ref items,
+                cache_dir: Some(ref dir),
+            }) if items.len() == 1 && items[0].app_id.as_deref() == Some("wx123") && dir == "/tmp/mp"
+        ));
+
+        let search_req = decode_control(
+            br#"{"action":"miniprogram_search","generation":2,"query":"coffee","offset":10,"search_id":"sid","session_id":"sess","cache_dir":"/tmp/mp"}"#,
+        );
+        assert!(matches!(
+            search_req,
+            Some(Request::MiniProgramSearch {
+                generation: 2,
+                ref query,
+                offset: 10,
+                ref search_id,
+                ref session_id,
+                cache_dir: Some(ref dir),
+            }) if query == "coffee" && search_id == "sid" && session_id == "sess" && dir == "/tmp/mp"
         ));
     }
 

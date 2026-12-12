@@ -25,8 +25,8 @@ struct ContactAvatarReply: Decodable {
 typealias ContactAvatarCache<Value> = ForegroundImageCache<ContactAvatarKey, Value>
 
 enum ContactAvatarMemoryPolicy {
-    static let entries = 192
-    static let bytes = 24 * 1024 * 1024
+    static let entries = 384
+    static let bytes = 48 * 1024 * 1024
 
     static func cost(width: Int, height: Int, bytesPerRow: Int) -> Int? {
         guard (1...256).contains(width), (1...256).contains(height), bytesPerRow > 0 else { return nil }
@@ -96,7 +96,7 @@ struct ContactAvatarDiskCache {
     static let temporaryRetryInterval: Duration = .seconds(10)
     static let retryInterval: Duration = .seconds(15 * 60)
     let directory: URL
-    var limit = 256
+    var limit = 512
 
     static func accountDirectory(_ account: String, beneath root: URL) -> URL {
         root.appendingPathComponent(digest(["avatar-v1", account]), isDirectory: true)
@@ -385,6 +385,7 @@ struct ContactProfile: Codable, Equatable, Identifiable {
     var source: Int? = nil
     var contactCreateTime: UInt32? = nil
     var friendPrivacy: FriendPrivacy? = nil
+    var avatarDigest: String? = nil
 
     var isWeComContact: Bool { isOpenIM == true || id.hasSuffix("@openim") }
 

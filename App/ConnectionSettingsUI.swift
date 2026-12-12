@@ -565,6 +565,8 @@ struct LocalStorageSettings: View {
                     }
                     footprint("聊天表情原件", usage?.stickers)
                     footprint("头像缓存", usage?.avatars)
+                    footprint("小程序缓存", usage?.miniPrograms)
+                    footprint("网页与网络缓存", usage?.webCache)
                     footprint("遗留临时文件", usage?.abandoned)
                     LabeledContent("当前内存媒体", value: size(Int64(workspace.automaticMediaCachedBytes)))
                     LabeledContent("已结束的下载记录", value: "\(workspace.completedLocalDownloadCount) 条")
@@ -581,7 +583,7 @@ struct LocalStorageSettings: View {
                             }
                             Button("取消", role: .cancel) {}
                         } message: {
-                            Text("清理下载的媒体、表情、头像、下载记录和临时文件，并取消已有自动下载待办。聊天、手动保留的原件、已发送媒体副本、登录凭据、草稿和在用文件不受影响。")
+                            Text("清理下载的媒体、视频号、表情、头像、小程序缓存、网页与网络缓存、下载记录和临时文件，并取消已有自动下载待办。聊天、手动保留的原件、已发送媒体副本、登录凭据、草稿和在用文件不受影响。")
                         }
                 } header: {
                     Text("媒体与缓存")
@@ -707,6 +709,8 @@ struct LocalStorageSettings: View {
         guard let usage else { return nil }
         switch category {
         case .avatars: return usage.avatars?.logicalBytes
+        case .miniPrograms: return usage.miniPrograms?.logicalBytes
+        case .web: return usage.webCache?.logicalBytes
         case .temporary: return usage.abandoned?.logicalBytes
         case .stickers:
             return Int64(clamping: usage.mediaByCategory[category, default: 0]) + (usage.stickers?.logicalBytes ?? 0)

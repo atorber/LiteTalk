@@ -1307,6 +1307,7 @@ private struct ConversationScreen: View {
     @State private var inspectingMusicTarget: InspectingMusicTarget?
     @State private var prefillMusicCard: LinkCard?
     @State private var linkToOpen: ChatWebLink?
+    @State private var miniProgramToOpen: MiniProgramLaunchInfo?
     @State private var forwardedSelection: ForwardedSelection?
     @State private var plainForwardSelection: PlainForwardSelection?
     @State private var avatarProfile: Chat?
@@ -1507,7 +1508,9 @@ private struct ConversationScreen: View {
             (native.map { $0.connectedInboxLease(store: store) != nil } ?? true)
     }
     private func updateNotificationReader() {
-        guard isReadingForNotification, scenePhase == .active, let native,
+        let isReading = isReadingForNotification
+        if isReading { native?.prioritizeContactName(chat, in: store) }
+        guard isReading, scenePhase == .active, let native,
               native.phase == .connected, native.inbox === store else {
             store.removeNotificationReader(notificationReader)
             return
@@ -2553,6 +2556,11 @@ private struct ConversationScreen: View {
                 ContentUnavailableView("此链接已不可打开", systemImage: "lock")
             }
         }
+        .fullScreenCover(item: $miniProgramToOpen) { launch in
+            MiniProgramLaunchSheet(launch: launch, workspace: native) { url in
+                showWebLink(ChatWebLink(id: MessageKey(threadID: chat.id, serverOrLocalID: launch.id), source: .plain(url.absoluteString), address: url))
+            }
+        }
         .sheet(item: $cloudFavoriteSelection) { selection in
             if let native, canShowCloudFavorite(selection) {
                 ChatCloudFavoriteCopyReview(account: selection.scope.account, copy: selection.copy,
@@ -3322,6 +3330,19 @@ private struct ConversationScreen: View {
                 }
             } else {
                 VideoCard(video: video, note: message.isLocal ? nil : AppLanguage.text("暂不可播放"), enabled: false)
+            }
+        } else if let miniLaunch = message.resolvedMiniProgramLaunch(
+            chatPeerId: chat.id,
+            isGroup: chat.group,
+            accountUsername: native?.account,
+            accountDisplayName: native?.accountDisplayName
+        ) {
+            MiniProgramChatCardView(
+                message: message,
+                launch: miniLaunch,
+                workspace: native
+            ) {
+                miniProgramToOpen = miniLaunch
             }
         } else if let file = message.attachedFile {
             if file.uploading == true {
@@ -4803,7 +4824,7 @@ private struct ChannelsPlaybackPanel: View {
                                         .font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
                                     Text(failed ? AppLanguage.text("暂时无法下载视频") : AppLanguage.text("下载后播放或保存")).font(.headline)
                                     Text(failed ? AppLanguage.text("请检查连接和视频是否仍可播放。") :
-                                            "通过当前微信账户加载，支持 32 MiB 以内的单个视频。")
+                                            "通过当前微信账户加载，支持 512 MiB 以内的单个视频。")
                                         .font(.footnote).foregroundStyle(.secondary)
                                         .multilineTextAlignment(.center)
                                     if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }

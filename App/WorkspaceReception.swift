@@ -382,6 +382,9 @@ extension NativeWorkspace {
               nickname != account, nickname == nickname.trimmingCharacters(in: .whitespacesAndNewlines),
               DirectoryCache.validLabel(nickname) else { return }
         ownNickname = nickname
+        if inbox.snapshot.directory?.contacts[account] == nil {
+            _ = await refreshContact(account)
+        }
     }
 
     func prioritizeContactName(_ chat: Chat, in store: DemoStore) {
@@ -419,11 +422,33 @@ extension NativeWorkspace {
         defer {
             if current(owner, request), receptionGeneration == generation { updatingDirectoryNames = false }
         }
+        var priorDigests: [String: String] = [:]
+        for peer in peers {
+            if let digest = inbox.snapshot.directory?.contacts[peer]?.avatarDigest {
+                priorDigests[peer] = digest
+            }
+        }
         guard let reply = try? await owner.call(["action":"directory_names", "generation":generation, "peers":peers]),
               receiving(owner, request, generation), self.inbox === inbox,
               round == directoryNameRound, acceptsRead(reply, owner: owner, request: request),
               reply.kind == "directory_names", let rows = reply.directoryNames,
               inbox.rememberDirectoryNames(rows, requested: peers) else { return [] }
+        #if os(iOS)
+        var invalidated = false
+        for row in rows {
+            if invalidateAvatarIfDigestChanged(
+                peer: row.id,
+                previousDigest: priorDigests[row.id],
+                newDigest: row.avatarDigest,
+                bumpEpoch: false
+            ) {
+                invalidated = true
+            }
+        }
+        if invalidated {
+            avatarEpoch = UUID()
+        }
+        #endif
         // A missing or ID-only slot in a batch does not settle the name.
         // Recheck it on its own; only the exact single result can end the pass.
         return Set(rows.filter { peers.count == 1 || $0.preferredName != $0.id }.map(\.id))
@@ -456,11 +481,21 @@ extension NativeWorkspace {
             return inbox.applyContactChanges(page, since: baseline)
         case .lookup(let peer):
             guard reply.kind == "contact_observation", let row = reply.contactObservation else { return false }
+            let previousDigest = baseline.directory?.contacts[peer]?.avatarDigest
             let committed = inbox.applyContactChangeObservation(row, peer: peer, since: baseline)
             #if os(iOS)
-            if committed, inbox.isContactRemoved(peer) {
-                avatarDiskCache?.invalidate(.init(peer: peer, room: nil))
-                avatarCache.invalidate { $0.peer == peer }
+            if committed {
+                if inbox.isContactRemoved(peer) || invalidateAvatarIfDigestChanged(
+                    peer: peer,
+                    previousDigest: previousDigest,
+                    newDigest: row.profile.avatarDigest
+                ) {
+                    avatarDiskCache?.invalidate(.init(peer: peer, room: nil))
+                    avatarCache.invalidate { $0.peer == peer }
+                    if inbox.isContactRemoved(peer) {
+                        avatarEpoch = UUID()
+                    }
+                }
             }
             #endif
             return committed
@@ -529,6 +564,16 @@ extension NativeWorkspace {
                 return
             }
             guard allowed(), self.inbox === inbox else { return }
+            let unresolvedAppPeers = inbox.knownConversationIDs().filter { peer in
+                peer.hasSuffix("@app") &&
+                    (inbox.snapshot.directory?.contacts[peer]?.preferredName ?? peer) == peer &&
+                    !self.displayedNamePeers.contains(peer)
+            }
+            if !unresolvedAppPeers.isEmpty {
+                let preferred = Set(unresolvedAppPeers)
+                self.displayedNamePeers = Array((unresolvedAppPeers.sorted() + self.displayedNamePeers.filter { !preferred.contains($0) }).prefix(64))
+                self.receptionWake?.signal()
+            }
             let noticeBaseline = self.foregroundNoticeDrain.committed(automatically: canCheckForegroundNotice,
                                                                          known: knownForLiveEvent,
                                                                          hasMore: inbox.moreMessagesPending)

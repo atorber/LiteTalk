@@ -40,6 +40,7 @@ wechat-ext-moments = { path = "../wechat-ext-moments" }
 wechat-ext-payments = { path = "../wechat-ext-payments" }
 wechat-ext-favorites = { path = "../wechat-ext-favorites" }
 wechat-ext-compat = { path = "../wechat-ext-compat" }
+wechat-ext-miniprogram = { path = "../wechat-ext-miniprogram" }
 
 [build-dependencies]
 cc = "1"

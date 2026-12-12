@@ -840,10 +840,22 @@ fn share_card_reader_extracts_music_audio_cover_and_all_rea_dynamic_types() {
     assert_eq!(share.subtitle.as_deref(), Some("Fixture Singer"));
     assert_eq!(share.app_name.as_deref(), Some("QQ音乐"));
     assert_eq!(share.app_id.as_deref(), Some("wx5aa333606550dfd5"));
-    assert_eq!(share.web_url.as_deref(), Some("https://example.invalid/song"));
-    assert_eq!(share.audio_url.as_deref(), Some("http://example.invalid/audio.mp3"));
-    assert_eq!(share.low_audio_url.as_deref(), Some("http://example.invalid/audio_low.mp3"));
-    assert_eq!(share.cover_url.as_deref(), Some("https://example.invalid/cover.jpg"));
+    assert_eq!(
+        share.web_url.as_deref(),
+        Some("https://example.invalid/song")
+    );
+    assert_eq!(
+        share.audio_url.as_deref(),
+        Some("http://example.invalid/audio.mp3")
+    );
+    assert_eq!(
+        share.low_audio_url.as_deref(),
+        Some("http://example.invalid/audio_low.mp3")
+    );
+    assert_eq!(
+        share.cover_url.as_deref(),
+        Some("https://example.invalid/cover.jpg")
+    );
 
     let mv_music = "<TimelineObject><appInfo><appName>网易云音乐</appName></appInfo><ContentObject><contentStyle>42</contentStyle><title>MV Song</title><contentUrl>https://example.invalid/mv</contentUrl><musicShareItem><mid>m1</mid><mvSingerName>MV Artist</mvSingerName><mvAlbumName>MV Album</mvAlbumName><musicDuration>195000</musicDuration><mvCoverUrl>https://example.invalid/mv.jpg</mvCoverUrl></musicShareItem></ContentObject></TimelineObject>";
     let doc = roxmltree::Document::parse(mv_music).unwrap();
@@ -880,10 +892,16 @@ fn ting_listen_decodes_base64_listen_item_protobuf_and_music_info() {
     let music_info = p::message(&[
         p::bytes(1, b"Synthetic Song"),
         p::bytes(2, b"Synthetic Artist"),
-        p::bytes(3, b"https://c6.y.qq.com/rsc/fcgi-bin/fcg_pyq_play.fcg?songid=12345"),
+        p::bytes(
+            3,
+            b"https://c6.y.qq.com/rsc/fcgi-bin/fcg_pyq_play.fcg?songid=12345",
+        ),
         p::bytes(4, b"wx5aa333606550dfd5"),
         p::bytes(5, b"https://i.y.qq.com/v8/playsong.html?songmid=abc"),
-        p::bytes(9, b"https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg"),
+        p::bytes(
+            9,
+            b"https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg",
+        ),
         p::uint(15, 245000),
         p::bytes(17, b"abc"),
     ])
@@ -891,7 +909,10 @@ fn ting_listen_decodes_base64_listen_item_protobuf_and_music_info() {
     let listen_pb = p::message(&[
         p::bytes(1, b"listen_123"),
         p::uint(2, 1),
-        p::bytes(15, b"https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg"),
+        p::bytes(
+            15,
+            b"https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg",
+        ),
         p::bytes(102, &music_info),
     ])
     .unwrap();
@@ -953,7 +974,10 @@ fn ting_listen_decodes_base64_listen_item_protobuf_and_music_info() {
         p::bytes(2, b"Synthetic 106 Artist"),
         p::bytes(3, b""),
         p::bytes(4, b"wx5aa333606550dfd5"),
-        p::bytes(5, b"http://c.y.qq.com/v8/playsong.html?songmid=001SyntheticMid"),
+        p::bytes(
+            5,
+            b"http://c.y.qq.com/v8/playsong.html?songmid=001SyntheticMid",
+        ),
         p::bytes(8, b"Synthetic Album"),
         p::uint(12, 1_595_433_600),
         p::uint(15, 238_000),
@@ -963,7 +987,10 @@ fn ting_listen_decodes_base64_listen_item_protobuf_and_music_info() {
     let field_106_listen_pb = p::message(&[
         p::bytes(1, b"listen_106"),
         p::uint(2, 1),
-        p::bytes(15, b"https://y.gtimg.cn/music/photo_new/T002R500x500M000synthetic.jpg"),
+        p::bytes(
+            15,
+            b"https://y.gtimg.cn/music/photo_new/T002R500x500M000synthetic.jpg",
+        ),
         p::uint(16, 238_000),
         p::bytes(106, &field_106_music_info),
     ])

@@ -35,13 +35,19 @@ extension NativeWorkspace {
         guard !Task.isCancelled, appInForeground, canAccessPairingData,
               messageInboxForDisplay != nil, post.valid else { throw NativeIssue.unavailable }
         let request = lease
-        let staging = try AttachmentStaging(name: preview || media.mediaType != 6 ? "朋友圈图片.jpg" : "朋友圈视频.mp4",
-                                            boundary: .atMost(32 * 1024 * 1024), readable: true)
+        let isVideoOpen = !preview && media.mediaType == 6
+        let staging = try AttachmentStaging(name: isVideoOpen ? "朋友圈视频.mp4" : "朋友圈图片.jpg",
+                                            boundary: .atMost(isVideoOpen ? UInt64(PrivateClip.channelsMaxBytes) : 32 * 1024 * 1024),
+                                            readable: true)
         // A storage-only key, never a conversation/send target. Slot metadata is
         // hashed by the existing account cache; no source URL or key crosses FFI.
         let key = MessageKey(threadID: "moments", serverOrLocalID: post.id)
+        let isChannelsPost = ["channels", "channels_mega_video", "channels_live"].contains(post.share?.kind ?? "")
+        let variant = isChannelsPost
+            ? (preview || media.mediaType != 6 ? "channels-moments-cover" : "channels-moments-video") + "-\(media.index)-\(preview)"
+            : (preview || media.mediaType != 6 ? "picture" : "video") + "-moments-\(media.index)-\(preview)"
         let slot = AccountMediaCache.Slot(account: account, key: key,
-            variant: (preview || media.mediaType != 6 ? "picture" : "video") + "-moments-\(media.index)-\(preview)",
+            variant: variant,
             packet: Data((media.cacheKey ?? post.version).utf8))
         if let receipt = await AccountMediaCache.shared.restore(slot, to: staging, formats: ["moments-jpeg", "moments-mp4"]) {
             guard lease == request, appInForeground, !Task.isCancelled else { throw NativeIssue.unavailable }
@@ -79,11 +85,6 @@ extension NativeWorkspace {
         guard lease == request, appInForeground, !Task.isCancelled else { throw NativeIssue.unavailable }
         let format = kind == "video" ? "moments-mp4" : "moments-jpeg"
         await AccountMediaCache.shared.save(slot, staging: staging, url: staging.url, receipt: receipt, format: format)
-        guard lease == request, appInForeground, !Task.isCancelled else { throw NativeIssue.unavailable }
-        // Default retained-history media use the existing kept root and storage
-        // accounting. Explicitly clearing kept media in Settings remains allowed.
-        try await AccountMediaCache.shared.setKept(true, original: .init(slot: slot, receipt: receipt, format: format),
-                                                   staging: staging, url: staging.url)
         guard lease == request, appInForeground, !Task.isCancelled else { throw NativeIssue.unavailable }
         completed = true
         return .init(staging: staging, kind: kind, byteCount: receipt.byteCount)
@@ -158,13 +159,6 @@ extension NativeWorkspace {
         let format = mediaKind == "sticker" ? "moments-sticker" : "moments-jpeg"
         await AccountMediaCache.shared.save(slot, staging: staging, url: staging.url, receipt: receipt, format: format)
         guard lease == request, appInForeground, !Task.isCancelled else { throw NativeIssue.unavailable }
-        try await AccountMediaCache.shared.setKept(
-            true,
-            original: .init(slot: slot, receipt: receipt, format: format),
-            staging: staging,
-            url: staging.url
-        )
-        guard lease == request, appInForeground, !Task.isCancelled else { throw NativeIssue.unavailable }
         return .init(staging: staging, kind: mediaKind, byteCount: receipt.byteCount)
     }
 }
@@ -221,8 +215,9 @@ struct MomentMediaTile: View {
             }
             if let issue, !coverOnly {
                 Text(verbatim: issue).font(.caption2).textSelection(.enabled)
-                Button(media.previewAvailable ? "重试预览" : "重试打开") {
-                    if media.previewAvailable { retry += 1 } else { Task { await openMedia() } }
+                let retryPreview = thumbnail == nil && media.previewAvailable
+                Button(retryPreview ? "重试预览" : (media.mediaType == 6 ? "重试播放" : "重试打开")) {
+                    if retryPreview { retry += 1 } else { Task { await openMedia() } }
                 }.font(.caption2).disabled(!active || loading || opening)
             } else if !coverOnly && !media.previewAvailable && !media.originalAvailable {
                 Text(verbatim: media.sourceIssue).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)

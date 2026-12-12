@@ -2050,6 +2050,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "wechat-ext-miniprogram"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "base64 0.22.1",
+ "block-padding",
+ "cbc",
+ "flate2",
+ "hex",
+ "hmac",
+ "md-5",
+ "reqwest",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+ "wechat-ext-rpc",
+ "wechat-protocol",
+]
+
+[[package]]
 name = "wechat-ext-moments"
 version = "0.1.0"
 dependencies = [
@@ -2093,7 +2117,9 @@ name = "wechat-ext-rpc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hex",
  "tokio",
+ "url",
  "wechat-protocol",
 ]
 
@@ -2290,6 +2316,7 @@ dependencies = [
  "wechat-calls",
  "wechat-ext-compat",
  "wechat-ext-favorites",
+ "wechat-ext-miniprogram",
  "wechat-ext-moments",
  "wechat-ext-payments",
  "wechat-ext-rpc",

@@ -66,15 +66,24 @@ impl XMMomentsMediaJob {
         };
         let Ok(mut sink) = crate::attachment_sink::AttachmentSink::new(
             file,
-            crate::moments_media::MAX_BYTES as u64,
+            crate::channels_playback::MAX_BYTES as u64,
         ) else {
             return problem("invalid_request");
         };
-        let outcome:Result<Value,crate::moments_media::Failure>=runtime.block_on(async {
-            let (bytes,kind)=self.job.run(self.allowed.clone(),self.scope.clone(),transfer.0.clone()).await?;
-            let receipt=crate::channels_playback::stage_verified(&bytes,&mut sink,current).await;
-            if !current(){sink.discard().await;return Err(SessionError::Terminal.into());}
-            let (length,sha)=receipt.map_err(|_|crate::moments_media::Failure::from(SessionError::MediaStorage))?;
+        let outcome: Result<Value, crate::moments_media::Failure> = runtime.block_on(async {
+            let (length, sha, kind) = self
+                .job
+                .run_to_sink(
+                    &mut sink,
+                    self.allowed.clone(),
+                    self.scope.clone(),
+                    transfer.0.clone(),
+                )
+                .await?;
+            if !current() {
+                sink.discard().await;
+                return Err(SessionError::Terminal.into());
+            }
             Ok(json!({"kind":"verifiedFile","verifiedFile":{"byteCount":length,"sha256":sha},"momentsMediaKind":kind}))
         });
         match outcome {

@@ -186,6 +186,22 @@ struct NativeReply: Decodable {
     let directoryNames: [ContactProfile]?
     let labels: [ContactLabel]?
     let webA8Key: WeChatWebResolution?
+    let sessionId: String?
+    let bootUrl: String?
+    let launchInfo: MiniProgramLaunchInfo?
+    let metadata: MiniProgramMetadata?
+    let appConfig: MiniProgramAppConfig?
+    let mime: String?
+    let bodyBase64: String?
+    let ok: Bool?
+    let result: JSONAnyValue?
+    let starred: [MiniProgramUsageItem]?
+    let recent: [MiniProgramUsageItem]?
+    let items: [MiniProgramMetadata]?
+    let searchResults: [MiniProgramSearchItem]?
+    let searchId: String?
+    let nextOffset: UInt32?
+    let hasMore: Bool?
     let contact: ContactProfile?
     let conversationContacts: [ContactProfile]?
     let roster: GroupRoster?
@@ -235,14 +251,53 @@ struct NativeReply: Decodable {
         case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteDetail, cloudFavoriteWrite
         case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, rawXML, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedForwardStandard, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, accepted, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
              webA8Key,
+             sessionId, bootUrl, launchInfo, metadata, appConfig, mime, bodyBase64, ok, result, starred, recent, items,
              imagePreview, previewLimited, pictureMotion, mediaGroups, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupQRCode, groupAnnouncement, saved,
              groupEdit, threadPreferences, threadPreferenceOutcome, readOutcome, push, heartbeat, logout, callDecline, voiceCall
         case contactChanges = "contact_changes"
         case contactObservation = "contact_observation"
+        case searchResults = "search_results"
+        case searchId = "search_id"
+        case nextOffset = "next_offset"
+        case hasMore = "has_more"
         case syncTransport
         case patReply, groupNoteReply, paymentKey, paymentReply, dataType, fileExt, title, mediaBytes
+    }
+}
+
+struct JSONAnyValue: Decodable, Sendable {
+    let jsonString: String
+
+    private static func quote(_ s: String) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data("[\"\"]".utf8)
+        let wrapped = String(data: data, encoding: .utf8) ?? "[\"\"]"
+        return String(wrapped.dropFirst().dropLast())
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self.jsonString = "null"
+        } else if let b = try? container.decode(Bool.self) {
+            self.jsonString = b ? "true" : "false"
+        } else if let i = try? container.decode(Int64.self) {
+            self.jsonString = String(i)
+        } else if let n = try? container.decode(Double.self) {
+            self.jsonString = n.isFinite ? String(n) : "null"
+        } else if let s = try? container.decode(String.self) {
+            self.jsonString = Self.quote(s)
+        } else if let arr = try? container.decode([JSONAnyValue].self) {
+            self.jsonString = "[" + arr.map(\.jsonString).joined(separator: ",") + "]"
+        } else if let dict = try? container.decode([String: JSONAnyValue].self) {
+            let pairs = dict.map { "\(Self.quote($0.key)):\($0.value.jsonString)" }
+            self.jsonString = "{" + pairs.joined(separator: ",") + "}"
+        } else {
+            self.jsonString = "null"
+        }
     }
 }
 
@@ -563,7 +618,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         get { accountSession.lease }
         set { accountSession.lease = newValue }
     }
-    @ObservationIgnored private var accountStore: DemoStore?
+    private var accountStore: DemoStore?
+    @ObservationIgnored private var localInboxOpenTask: Task<DemoStore?, Never>?
     @ObservationIgnored lazy var localFavorites = FavoritesLibrary(account: account)
     var cloudFavoritesWriting = false
     @ObservationIgnored var libraryJournal: StickerLibraryJournal?
@@ -577,6 +633,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var readingForward = false
     @ObservationIgnored var friendJournal: FriendRequestJournal?
     @ObservationIgnored var friendDiscovery: (match: FriendDiscovery, until: ContinuousClock.Instant)?
+    @ObservationIgnored var miniProgramMetadataCache: [String: MiniProgramMetadata] = [:]
+    @ObservationIgnored var miniProgramMetadataInFlight: Set<String> = []
+    @ObservationIgnored var miniProgramUsageCache: (account: String, starred: [MiniProgramUsageItem], recent: [MiniProgramUsageItem])?
+    @ObservationIgnored var miniProgramLocalLaunchTimes: [String: UInt32] = [:]
+    @ObservationIgnored var miniProgramCoverCache: [String: Data] = [:]
+    @ObservationIgnored var miniProgramCoverInFlight: Set<String> = []
     @ObservationIgnored var friendDiscoveryEpoch = UUID()
     @ObservationIgnored var discoveringFriend = false
     @ObservationIgnored var submittingFriend = false
@@ -797,16 +859,22 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var inbox: DemoStore?
     private var retainingMessageInboxForReconnect = false
 
+    var hasRetainedAuthorization: Bool {
+        guard isPhoneDirectSetup, !phoneDiscovery, canAccessPairingData,
+              logoutRecord == nil, !prefersSavedDeviceApproval else { return false }
+        return savedOnDevice || !phoneCredentialKnown
+    }
+
     private var canDisplayInboxDuringRestore: Bool {
-        isPhoneDirectSetup && savedOnDevice && logoutRecord == nil && !prefersSavedDeviceApproval && canAccessPairingData
+        hasRetainedAuthorization
     }
 
     var messagesReconnecting: Bool {
-        guard isPhoneDirectSetup, logoutRecord == nil, !prefersSavedDeviceApproval else { return false }
+        guard hasRetainedAuthorization else { return false }
         switch phase {
-        case .resuming: return canDisplayInboxDuringRestore
+        case .idle, .resuming, .failed: return directNetworkAvailable != false
         case .connected: return directSyncUnreachable || directNetworkAvailable == false || receptionState == .reconnecting
-        case .closing: return canDisplayInboxDuringRestore && retainingMessageInboxForReconnect
+        case .closing: return retainingMessageInboxForReconnect
         default: return false
         }
     }
@@ -817,7 +885,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         switch phase {
         case .connected: available = inbox
         case .idle, .resuming, .closing, .failed:
-            available = canDisplayInboxDuringRestore && retainingMessageInboxForReconnect ? accountStore : nil
+            available = hasRetainedAuthorization ? accountStore : nil
         default: available = nil
         }
         guard let available, available.hasOpenLiveInbox, available.snapshot.account == account else { return nil }
@@ -1071,11 +1139,16 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     private func applyRestoreRecovery(_ error: String?) {
         switch DirectRestorePolicy.recovery(for: error, phoneDirect: isPhoneDirectSetup) {
         case .keep: break
-        case .confirmOnAnotherDevice: needsSavedDeviceApproval = true
+        case .confirmOnAnotherDevice:
+            needsSavedDeviceApproval = true
+            localInboxOpenTask?.cancel()
+            localInboxOpenTask = nil
         case .scan:
             savedOnDevice = false
             phoneCredentialKnown = true
             needsSavedDeviceApproval = false
+            localInboxOpenTask?.cancel()
+            localInboxOpenTask = nil
         }
     }
 
@@ -1327,7 +1400,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     ["rejected", "transport_unavailable"].contains(reply.error ?? "")
                 let detail = transient ?
                     AppLanguage.text("暂时无法恢复连接，已保留本机授权，请稍后重试") : issue(reply.error)
-                retire(as: .failed(detail), keepingMessageInbox: transient)
+                retire(as: .failed(detail), keepingMessageInbox: transient || hasRetainedAuthorization)
                 return
             }
             needsSavedDeviceApproval = false
@@ -1347,6 +1420,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     private func openConnectedInbox(_ owner: NativeLink, request: UUID, opening: NativeConnectionPhase) async throws -> Bool {
         func permitted() -> Bool {
             current(owner, request) && phase == opening && appInForeground && canAccessPairingData && !Task.isCancelled
+        }
+        guard permitted() else { return false }
+        if accountStore == nil, let pending = localInboxOpenTask {
+            if let opened = await pending.value, accountStore == nil {
+                accountStore = opened
+            }
         }
         guard permitted() else { return false }
         if accountStore == nil {
@@ -1720,6 +1799,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         #if os(iOS)
         cancelAutomaticForegroundRestore()
         #endif
+        localInboxOpenTask?.cancel()
+        localInboxOpenTask = nil
         let request = lease
         logoutRecord = intent
         savedOnDevice = false
@@ -1785,11 +1866,14 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 savedOnDevice = true
                 if freshlyPaired { needsSavedDeviceApproval = false }
                 phoneCredentialKnown = true
+                ensureLocalInboxOpen()
                 return true
             case "not_saved":
                 needsSavedDeviceApproval = false
                 savedOnDevice = false
                 phoneCredentialKnown = true
+                localInboxOpenTask?.cancel()
+                localInboxOpenTask = nil
                 if let blocked, action == "forget" {
                     let record = try journal.markCredentialsCleared(for: blocked)
                     logoutRecord = record ?? blocked
@@ -2077,7 +2161,31 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
+    func ensureLocalInboxOpen() {
+        guard accountStore == nil, localInboxOpenTask == nil, hasRetainedAuthorization,
+              let database = try? SQLiteInbox.appSupport(for: account) else { return }
+        let targetAccount = account
+        localInboxOpenTask = Task { [weak self] in
+            let opened = await DemoStore.openLiveInbox(
+                account: targetAccount,
+                disk: database.legacy,
+                sqlite: database,
+                permitted: { [weak self] in
+                    guard let self else { return false }
+                    return self.hasRetainedAuthorization && !Task.isCancelled
+                }
+            )
+            guard let self else { return nil }
+            self.localInboxOpenTask = nil
+            if let opened, self.accountStore == nil, self.hasRetainedAuthorization {
+                self.accountStore = opened
+            }
+            return opened
+        }
+    }
+
     private func activateForeground(catchUpOnReturn: Bool = false) {
+        ensureLocalInboxOpen()
         setupMediaMonitor()
         startForegroundReception(catchUpOnReturn: catchUpOnReturn)
         #if os(iOS)
@@ -2104,7 +2212,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             return
         }
         #endif
-        retire(as: .failed(issue(error)))
+        retire(as: .failed(issue(error)), keepingMessageInbox: hasRetainedAuthorization)
     }
 
     func canSelectArchive(in store: DemoStore) -> Bool {

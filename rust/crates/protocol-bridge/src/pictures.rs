@@ -277,6 +277,61 @@ fn offer_from_doc(packet: &[u8], doc: &Document<'_>) -> Option<Value> {
     Some(json!({"variants":variants,"protectedPacket":STANDARD.encode(packet)}))
 }
 
+pub(crate) fn mini_program_cover_thumbnail_for(
+    payload: &[u8],
+    account: &str,
+    thread: &str,
+    id: &str,
+) -> Option<MediaDescriptor> {
+    if payload.len() > MAX_PACKET {
+        return None;
+    }
+    let msg = wire::decode_add_message(payload, account).ok()?;
+    if msg.message_type != 49 || msg.peer != thread || msg.server_message_id.as_deref() != Some(id)
+    {
+        return None;
+    }
+    let doc = crate::message_projection::message_xml(&msg, account)?;
+    let app = crate::message_projection::link_app(doc.root_element())?;
+    let subtype = child(app, "type")
+        .and_then(|n| n.text())
+        .and_then(|t| t.trim().parse::<i32>().ok())?;
+    if !matches!(subtype, 33 | 36) {
+        return None;
+    }
+    let attach = child(app, "appattach")?;
+    let file_id = child(attach, "cdnthumburl")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 8192
+                && v.is_ascii()
+                && !v
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                && !v.contains("://")
+        })?;
+    let key_hex = child(attach, "cdnthumbaeskey")
+        .and_then(|n| n.text())
+        .map(str::trim)?;
+    let aes_key = aes(key_hex)?;
+    let expected_bytes = child(attach, "cdnthumblength")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .and_then(num)
+        .filter(|&n| n <= MAX_SOURCE as u64);
+    Some(MediaDescriptor {
+        file_id: file_id.into(),
+        aes_key,
+        quality: MediaQuality::Thumbnail,
+        expected_bytes,
+        expected_md5: None,
+        strict_size: false,
+        expires_at: None,
+    })
+}
+
 pub(crate) fn plan_for(
     payload: &[u8],
     account: &str,
@@ -297,6 +352,9 @@ pub(crate) fn plan_for(
     if msg.message_type == 49 {
         if variant == Variant::Thumbnail {
             if let Some(thumb) = crate::stickers::thumbnail_for(payload, account, thread, id) {
+                return Some(DownloadPlan::Cdn(thumb));
+            }
+            if let Some(thumb) = mini_program_cover_thumbnail_for(payload, account, thread, id) {
                 return Some(DownloadPlan::Cdn(thumb));
             }
         }

@@ -724,6 +724,22 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                             row["applicationMessage"]["paymentCard"] = card;
                         }
                     }
+                    if !placeholder && matches!(subtype, 33 | 36) {
+                        if let Some(mp) =
+                            message_projection::mini_program_launch_info(&msg, account)
+                        {
+                            row["applicationMessage"]["miniProgram"] = mp;
+                        }
+                        if msg.raw.len() <= pictures::MAX_PACKET
+                            && pictures::mini_program_cover_thumbnail_for(
+                                &msg.raw, account, &msg.peer, id,
+                            )
+                            .is_some()
+                        {
+                            row["applicationMessage"]["miniProgramCoverPacket"] =
+                                json!(STANDARD.encode(&msg.raw));
+                        }
+                    }
                     emit(row);
                     if placeholder && expansion.is_none() {
                         deferred.push(json!({"kind":command.id, "payload":command.payload}));

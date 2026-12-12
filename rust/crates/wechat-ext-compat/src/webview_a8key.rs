@@ -18,7 +18,11 @@ const MAX_HEADERS: usize = 64;
 const MAX_HEADER_BYTES: usize = 8192;
 const MAX_COOKIE_BYTES: usize = 16 * 1024;
 const OP_MINOR: u32 = 5;
-const MP_HOSTS: [&str; 3] = ["mp.weixin.qq.com", "open.weixin.qq.com", "mp.weixinbridge.com"];
+const MP_HOSTS: [&str; 3] = [
+    "mp.weixin.qq.com",
+    "open.weixin.qq.com",
+    "mp.weixinbridge.com",
+];
 const WECHAT_SUFFIXES: [&str; 5] = [
     ".qq.com",
     ".wechat.com",
@@ -26,7 +30,13 @@ const WECHAT_SUFFIXES: [&str; 5] = [
     ".url.cn",
     ".wechatpay.cn",
 ];
-const WECHAT_HOSTS: [&str; 5] = ["qq.com", "wechat.com", "tenpay.com", "url.cn", "wechatpay.cn"];
+const WECHAT_HOSTS: [&str; 5] = [
+    "qq.com",
+    "wechat.com",
+    "tenpay.com",
+    "url.cn",
+    "wechatpay.cn",
+];
 
 /// Which authorization CGI serves an address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,7 +458,10 @@ mod tests {
         let r = |u: &str, op| select_route(u, op).unwrap();
         assert_eq!(r("https://mp.weixin.qq.com/s/abc", 2), A8KeyRoute::Mp);
         assert_eq!(r("https://open.weixin.qq.com/x", 2), A8KeyRoute::Mp);
-        assert_eq!(r("https://pay.example.com/wechat_pay/1", 2), A8KeyRoute::Pay);
+        assert_eq!(
+            r("https://pay.example.com/wechat_pay/1", 2),
+            A8KeyRoute::Pay
+        );
         assert_eq!(r("https://news.qq.com/a", 2), A8KeyRoute::WeChat);
         assert_eq!(r("https://qq.com/", 2), A8KeyRoute::WeChat);
         assert_eq!(r("https://example.com/", 2), A8KeyRoute::ThirdParty);
@@ -505,7 +518,10 @@ mod tests {
         assert_eq!(p::scalar(&f, 16).unwrap(), 1);
         assert_eq!(p::data(&f, 17).unwrap(), b"WIFI");
         assert_eq!(p::scalar(&f, 20).unwrap(), 77);
-        assert_eq!(p::unbuffer(p::data(&f, 23).unwrap()).unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            p::unbuffer(p::data(&f, 23).unwrap()).unwrap(),
+            vec![1, 2, 3]
+        );
         assert_eq!(p::data(&f, 26).unwrap(), b"https://mp.weixin.qq.com/");
         assert_eq!(p::data(&f, 39).unwrap(), b"zh_CN");
         assert!(p::optional(&f, 11).unwrap().is_none());

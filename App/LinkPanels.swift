@@ -7,7 +7,7 @@ private let wechatMediaUserAgent =
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50"
 
 @MainActor
-private final class MusicArtworkCache {
+final class MusicArtworkCache {
     static let shared = MusicArtworkCache()
     private let cache = NSCache<NSURL, UIImage>()
 
@@ -17,6 +17,10 @@ private final class MusicArtworkCache {
 
     func store(_ image: UIImage, for url: URL) {
         cache.setObject(image, forKey: url as NSURL)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
     }
 }
 

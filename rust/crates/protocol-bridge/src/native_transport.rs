@@ -963,13 +963,61 @@ impl MediaHttp {
                 && request.headers[0].1.eq_ignore_ascii_case("identity"),
             "TLS transport refused avatar request"
         );
-        let address = self.tcp.resolve(
-            request.url.host_str().ok_or(EndpointError::NotApproved)?,
-            443,
-        )?;
-        wechat_ext_compat::media_ext::validate_avatar_endpoint(&request.url, address)?;
+        let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
+        let address = self.tcp.resolve(host, 443)?;
+        if self.tcp.phone_regions.is_some() {
+            anyhow::ensure!(
+                request.url.scheme() == "https"
+                    && sticker_pin(host, address, 443)
+                    && (wechat_ext_compat::media_ext::AVATAR_HOSTS.contains(&host)
+                        || host.ends_with(".qlogo.cn")
+                        || host.ends_with(".qpic.cn")),
+                EndpointError::NotApproved
+            );
+        } else {
+            wechat_ext_compat::media_ext::validate_avatar_endpoint(&request.url, address)?;
+        }
         Ok(address)
     }
+
+    async fn avatar_address(&self, request: &HttpRequest) -> anyhow::Result<SocketAddr> {
+        if let Ok(address) = self.avatar_endpoint(request) {
+            return Ok(address);
+        }
+        if self.tcp.phone_regions.is_some() {
+            let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
+            anyhow::ensure!(
+                request.url.scheme() == "https"
+                    && matches!(request.method, HttpMethod::Get)
+                    && request.body.is_empty()
+                    && (wechat_ext_compat::media_ext::AVATAR_HOSTS.contains(&host)
+                        || host.ends_with(".qlogo.cn")
+                        || host.ends_with(".qpic.cn")),
+                EndpointError::NotApproved
+            );
+            let answers = resolve_public_route(host.to_owned(), 443, ROUTE_DNS_LIMIT).await?;
+            if let Some(addr) = answers
+                .into_iter()
+                .find(|addr| sticker_pin(host, *addr, 443))
+            {
+                return Ok(addr);
+            }
+        }
+        Err(EndpointError::NotApproved.into())
+    }
+    fn is_channels_video_host(&self, request: &HttpRequest, host: &str) -> bool {
+        if host == "finder.video.qq.com" {
+            return true;
+        }
+        self.tcp.phone_regions.is_some()
+            && (host.ends_with(".video.qq.com")
+                || host == "wxapp.tc.qq.com"
+                || host == "vweixinf.tc.qq.com")
+            && request.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("referer") && v == "https://channels.weixin.qq.com/"
+            })
+    }
+
     fn channels_endpoint(&self, request: &HttpRequest) -> anyhow::Result<SocketAddr> {
         anyhow::ensure!(
             matches!(request.method, HttpMethod::Get)
@@ -1005,9 +1053,50 @@ impl MediaHttp {
             "TLS transport refused Channels request"
         );
         let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
+        anyhow::ensure!(
+            self.is_channels_video_host(request, host)
+                && request.url.scheme() == "https"
+                && request.url.username().is_empty()
+                && request.url.password().is_none()
+                && request.url.port().is_none()
+                && request.url.fragment().is_none(),
+            EndpointError::NotApproved
+        );
         let address = self.tcp.resolve(host, 443)?;
-        wechat_ext_compat::media_ext::validate_channels_video_endpoint(&request.url, address)?;
+        if self.tcp.phone_regions.is_some() {
+            anyhow::ensure!(sticker_pin(host, address, 443), EndpointError::NotApproved);
+        } else {
+            wechat_ext_compat::media_ext::validate_channels_video_endpoint(&request.url, address)?;
+        }
         Ok(address)
+    }
+
+    async fn channels_address(&self, request: &HttpRequest) -> anyhow::Result<SocketAddr> {
+        if let Ok(address) = self.channels_endpoint(request) {
+            return Ok(address);
+        }
+        if self.tcp.phone_regions.is_some() {
+            let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
+            anyhow::ensure!(
+                self.is_channels_video_host(request, host)
+                    && request.url.scheme() == "https"
+                    && matches!(request.method, HttpMethod::Get)
+                    && request.body.is_empty()
+                    && request.url.username().is_empty()
+                    && request.url.password().is_none()
+                    && request.url.port().is_none()
+                    && request.url.fragment().is_none(),
+                EndpointError::NotApproved
+            );
+            let answers = resolve_public_route(host.to_owned(), 443, ROUTE_DNS_LIMIT).await?;
+            if let Some(addr) = answers
+                .into_iter()
+                .find(|addr| sticker_pin(host, *addr, 443))
+            {
+                return Ok(addr);
+            }
+        }
+        Err(EndpointError::NotApproved.into())
     }
 
     fn approved_sticker_host(request: &HttpRequest) -> anyhow::Result<&str> {
@@ -1317,17 +1406,27 @@ impl HttpTransport for MediaHttp {
         }
         Box::pin(async move {
             let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
-            let (address, response) = if host == "finder.video.qq.com" {
+            let (address, response) = if self.is_channels_video_host(&request, host) {
                 (
-                    self.channels_endpoint(&request)?,
-                    MediaResponse::Full(crate::channels_playback::MAX_BYTES),
+                    self.channels_address(&request).await?,
+                    MediaResponse::ChannelsFull(crate::channels_playback::MAX_BYTES),
                 )
             } else if TP_MEDIA_HOSTS.contains(&host) {
                 self.tp_endpoint(&request)?
-            } else if wechat_ext_compat::media_ext::AVATAR_HOSTS.contains(&host) {
+            } else if wechat_ext_compat::media_ext::AVATAR_HOSTS.contains(&host)
+                || (self.tcp.phone_regions.is_some()
+                    && request.url.scheme() == "https"
+                    && request.headers.len() == 1
+                    && request.headers[0].0.eq_ignore_ascii_case("accept-encoding")
+                    && (host.ends_with(".qlogo.cn") || host.ends_with(".qpic.cn")))
+            {
                 (
-                    self.avatar_endpoint(&request)?,
-                    MediaResponse::Full(crate::avatars::MAX_SOURCE),
+                    self.avatar_address(&request).await?,
+                    if self.tcp.phone_regions.is_some() {
+                        MediaResponse::ChannelsFull(crate::avatars::MAX_SOURCE)
+                    } else {
+                        MediaResponse::Full(crate::avatars::MAX_SOURCE)
+                    },
                 )
             } else {
                 let address = self
@@ -1380,14 +1479,18 @@ impl HttpTransport for MediaHttp {
     ) -> TransportFuture<'a, anyhow::Result<HttpResponseHead>> {
         Box::pin(async move {
             if request.url.scheme() == "https"
-                && request.url.host_str() == Some("finder.video.qq.com")
+                && request
+                    .url
+                    .host_str()
+                    .is_some_and(|host| self.is_channels_video_host(&request, host))
             {
-                let address = self.channels_endpoint(&request)?;
+                let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
+                let address = self.channels_address(&request).await?;
                 let (head, stream) = open_media_response(
                     &request,
-                    "finder.video.qq.com",
+                    host,
                     address,
-                    MediaResponse::Full(crate::channels_playback::MAX_BYTES),
+                    MediaResponse::ChannelsFull(crate::channels_playback::MAX_BYTES),
                     self.tcp.phone_regions.as_deref(),
                 )
                 .await?;
@@ -1414,6 +1517,7 @@ impl HttpTransport for MediaHttp {
 #[derive(Clone, Copy)]
 enum MediaResponse {
     Full(usize),
+    ChannelsFull(usize),
     StickerHttps,
     Tp { first: bool },
 }
@@ -1421,14 +1525,14 @@ enum MediaResponse {
 impl MediaResponse {
     fn allows_pin(self, host: &str, address: SocketAddr) -> bool {
         match self {
-            Self::StickerHttps => sticker_pin(host, address, 443),
+            Self::StickerHttps | Self::ChannelsFull(_) => sticker_pin(host, address, 443),
             _ => valid_public_pin(host, address, 443),
         }
     }
 
     fn body_limit(&self, status: u16) -> Option<usize> {
         match (self, status) {
-            (Self::Full(cap), 200) => Some(*cap),
+            (Self::Full(cap) | Self::ChannelsFull(cap), 200) => Some(*cap),
             (Self::StickerHttps, 200) => Some(crate::stickers::MAX_WIRE_DOWNLOAD),
             (Self::Tp { .. }, 206) => Some(TP_CHUNK_BYTES),
             // Some servers answer the first range with a complete 200.

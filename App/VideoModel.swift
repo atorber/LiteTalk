@@ -242,7 +242,7 @@ final class StagedChannelsVideo: Identifiable, Sendable {
 /// directory. They are not shared or exported, and external media references
 /// are disallowed even when the local container is otherwise valid.
 final class PrivateClip: Sendable {
-    static let channelsMaxBytes = 32 * 1024 * 1024
+    static let channelsMaxBytes = 512 * 1024 * 1024
     private let directory: URL
     let url: URL
 

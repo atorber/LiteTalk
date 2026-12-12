@@ -77,6 +77,7 @@ impl NativeSession {
                 return Ok(crate::moments_media::Job::channels(
                     channels.clone(),
                     self.client.clone(),
+                    self.rpc.clone(),
                     self.transport.clone(),
                     self.client.account_lease().map_err(classify)?,
                     self.moments_http_profile.clone(),
@@ -197,9 +198,7 @@ impl NativeSession {
             {
                 return Err(SessionError::InvalidPage);
             }
-            let view = candidate
-                .get_post(key)
-                .map(|p| candidate.view_post(p));
+            let view = candidate.get_post(key).map(|p| candidate.view_post(p));
             self.moments = candidate;
             Ok(view)
         }
@@ -207,7 +206,9 @@ impl NativeSession {
 
     pub(crate) fn moment_raw_xml(&self, post_id: &str) -> Result<serde_json::Value, SessionError> {
         self.ensure_identity()?;
-        let key = post_id.parse::<u64>().map_err(|_| SessionError::InvalidPage)?;
+        let key = post_id
+            .parse::<u64>()
+            .map_err(|_| SessionError::InvalidPage)?;
         let raw_xml = self
             .moments
             .get_post(key)

@@ -586,6 +586,7 @@ struct MomentsPanel: View {
     @State private var commentImageViewer: MomentCommentImageTarget?
     @State private var showingComposer = false
     @State private var sharedLink: ChatWebLink?
+    @State private var miniProgramToOpen: MiniProgramLaunchInfo?
     @State private var inspectingMusicTarget: InspectingMusicTarget?
     @State private var confirmLocalDelete: MomentPost?
     @State private var showingInteractions = false
@@ -867,6 +868,12 @@ struct MomentsPanel: View {
         .fullScreenCover(item: $sharedLink) { item in
             LinkOpenPanel(link: item, workspace: workspace, scene: .moments)
         }
+        .fullScreenCover(item: $miniProgramToOpen) { launch in
+            MiniProgramLaunchSheet(launch: launch, workspace: workspace) { url in
+                let card = LinkCard(kind: .link, title: launch.displayTitle, summary: launch.description, url: url.absoluteString, source: launch.sourceDisplayName, durationSeconds: nil)
+                sharedLink = .init(id: .init(threadID: "moments", serverOrLocalID: launch.id), source: .card(card), address: url)
+            }
+        }
         .sheet(item: $inspectingMusicTarget) { target in
             MusicCardRawInspectorPanel(
                 card: target.card,
@@ -1044,6 +1051,10 @@ struct MomentsPanel: View {
         mediaViewer = .init(account: workspace.account, lease: workspace.lease, post: post, media: visible, selected: media.index, initial: initial)
     }
     private func showArticle(_ post: MomentPost, share: MomentShare) {
+        if let mp = share.asMiniProgramLaunch(accountUsername: workspace.account, accountDisplayName: workspace.accountDisplayName) {
+            miniProgramToOpen = mp
+            return
+        }
         guard connected, let destination = share.openableURL else { return }
         let card = LinkCard(kind: .link, title: share.title.isEmpty ? share.fallbackTitle : share.title,
                             summary: share.subtitle, url: destination.absoluteString, source: share.sourceLabel, durationSeconds: nil)
@@ -1542,6 +1553,7 @@ struct UserMomentsPanel: View {
     @State private var commentImageViewer: MomentCommentImageTarget?
     @State private var expandedMedia: Set<String> = []
     @State private var sharedLink: ChatWebLink?
+    @State private var miniProgramToOpen: MiniProgramLaunchInfo?
     @State private var inspectingMusicTarget: InspectingMusicTarget?
     @State private var confirmLocalDelete: MomentPost?
     @State private var commentMenuTarget: (post: MomentPost, comment: MomentComment)?
@@ -1652,6 +1664,12 @@ struct UserMomentsPanel: View {
         }
         .fullScreenCover(item: $sharedLink) { item in
             LinkOpenPanel(link: item, workspace: workspace, scene: .moments)
+        }
+        .fullScreenCover(item: $miniProgramToOpen) { launch in
+            MiniProgramLaunchSheet(launch: launch, workspace: workspace) { url in
+                let card = LinkCard(kind: .link, title: launch.displayTitle, summary: launch.description, url: url.absoluteString, source: launch.sourceDisplayName, durationSeconds: nil)
+                sharedLink = .init(id: .init(threadID: "moments", serverOrLocalID: launch.id), source: .card(card), address: url)
+            }
         }
         .sheet(item: $inspectingMusicTarget) { target in
             MusicCardRawInspectorPanel(
@@ -1789,6 +1807,10 @@ struct UserMomentsPanel: View {
     }
 
     private func showArticle(_ post: MomentPost, share: MomentShare) {
+        if let mp = share.asMiniProgramLaunch(accountUsername: workspace.account, accountDisplayName: workspace.accountDisplayName) {
+            miniProgramToOpen = mp
+            return
+        }
         guard connected, let destination = share.openableURL else { return }
         let card = LinkCard(kind: .link, title: share.title.isEmpty ? share.fallbackTitle : share.title,
                             summary: share.subtitle, url: destination.absoluteString, source: share.sourceLabel, durationSeconds: nil)
@@ -2141,6 +2163,7 @@ private struct MomentDetailView: View {
     @State private var commentImageViewer: MomentCommentImageTarget?
     @State private var expandedMedia = false
     @State private var sharedLink: ChatWebLink?
+    @State private var miniProgramToOpen: MiniProgramLaunchInfo?
     @State private var inspectingMusicTarget: InspectingMusicTarget?
     @State private var confirmLocalDelete: MomentPost?
     @State private var commentMenuTarget: (post: MomentPost, comment: MomentComment)?
@@ -2334,6 +2357,12 @@ private struct MomentDetailView: View {
         .fullScreenCover(item: $sharedLink) { item in
             LinkOpenPanel(link: item, workspace: workspace, scene: .moments)
         }
+        .fullScreenCover(item: $miniProgramToOpen) { launch in
+            MiniProgramLaunchSheet(launch: launch, workspace: workspace) { url in
+                let card = LinkCard(kind: .link, title: launch.displayTitle, summary: launch.description, url: url.absoluteString, source: launch.sourceDisplayName, durationSeconds: nil)
+                sharedLink = .init(id: .init(threadID: "moments", serverOrLocalID: launch.id), source: .card(card), address: url)
+            }
+        }
         .sheet(item: $inspectingMusicTarget) { target in
             MusicCardRawInspectorPanel(
                 card: target.card,
@@ -2364,6 +2393,10 @@ private struct MomentDetailView: View {
     }
 
     private func showArticle(_ post: MomentPost, share: MomentShare) {
+        if let mp = share.asMiniProgramLaunch(accountUsername: workspace.account, accountDisplayName: workspace.accountDisplayName) {
+            miniProgramToOpen = mp
+            return
+        }
         guard connected, let destination = share.openableURL else { return }
         let card = LinkCard(kind: .link, title: share.title.isEmpty ? share.fallbackTitle : share.title,
                             summary: share.subtitle, url: destination.absoluteString, source: share.sourceLabel, durationSeconds: nil)
