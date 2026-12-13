@@ -322,11 +322,16 @@ struct PickedPhoto: Transferable, Identifiable {
 
     /// Reads the picker-granted temporary file only while it is available.
     /// ImageIO downsamples before creating a bitmap and applies orientation.
+    // Match the upstream still JPEG/PNG limit before ImageIO downsamples.
+    // The total pixel, source byte, animated image and conversion budgets
+    // remain independent; this does not enable a full 32k-square decode.
+    static let stillEdge = 32_768
+
     static func importImage(_ url: URL) throws -> PickedPhoto {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true, let size = values.fileSize,
               (1...(50 * 1024 * 1024)).contains(size) else { throw PhotoImportError.unsupported }
-        let still = try stillImage(url, edgeLimit: 16384, pixelLimit: 50_000_000)
+        let still = try stillImage(url, edgeLimit: 16_384, pixelLimit: 50_000_000)
         return try display(still.source, firstFrameOnly: still.firstFrameOnly)
     }
 
@@ -343,8 +348,10 @@ struct PickedPhoto: Transferable, Identifiable {
               [UTType.jpeg, .png, .heic, .heif, .gif, .webP].contains(where: { $0.identifier == kind as String }),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = props[kCGImagePropertyPixelWidth] as? Int, let height = props[kCGImagePropertyPixelHeight] as? Int,
-              (1...edgeLimit).contains(width), (1...edgeLimit).contains(height), width * height <= pixelLimit
-        else { throw PhotoImportError.unsupported }
+              width > 0, height > 0 else { throw PhotoImportError.unsupported }
+        let isStillFormat = kind as String == UTType.jpeg.identifier || kind as String == UTType.png.identifier
+        let edge = isStillFormat ? stillEdge : edgeLimit
+        guard width <= edge, height <= edge, width * height <= pixelLimit else { throw PhotoImportError.unsupported }
         let animationFormat = [UTType.gif.identifier, UTType.webP.identifier].contains(kind as String)
         let frames = CGImageSourceGetCount(source)
         guard frames == 1 || (animationFormat && frames > 1),
@@ -423,7 +430,7 @@ struct PickedOriginalPhoto: Transferable {
         let limit = OutgoingPicture.maxOriginalBytes
         guard sourceFile.staging.ready, sourceFile.staging.name == "photo.jpg",
               sourceFile.staging.expectedBytes <= limit else { throw PhotoImportError.unsupported }
-        let still = try PickedPhoto.stillImage(sourceFile.staging.url, edgeLimit: 8192, pixelLimit: 64_000_000)
+        let still = try PickedPhoto.stillImage(sourceFile.staging.url, edgeLimit: 8_192, pixelLimit: 64_000_000)
         if still.kind == UTType.jpeg.identifier {
             return try PickedPhoto.display(still.source, original: sourceFile)
         }
@@ -441,7 +448,7 @@ struct PickedOriginalPhoto: Transferable {
         CGImageDestinationAddImage(target, image, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
         guard CGImageDestinationFinalize(target) else { throw PhotoImportError.unsupported }
         let stagedJPEG = try DiskOutgoingFile.stage(converted, name: "photo.jpg", minimum: 1, maximum: limit)
-        let jpeg = try PickedPhoto.stillImage(stagedJPEG.staging.url, edgeLimit: 8192, pixelLimit: 16_777_216)
+        let jpeg = try PickedPhoto.stillImage(stagedJPEG.staging.url, edgeLimit: 8_192, pixelLimit: 16_777_216)
         return try PickedPhoto.display(jpeg.source, original: stagedJPEG, converted: true,
                                        firstFrameOnly: still.firstFrameOnly)
     }

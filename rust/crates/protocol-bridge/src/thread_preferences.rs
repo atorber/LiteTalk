@@ -14,6 +14,7 @@ use wechat_protocol::{wire::ContactRecord, AccountLease, GroupMutation};
 pub(crate) enum Kind {
     Mute,
     Pin,
+    Fold,
 }
 
 #[derive(Clone, Deserialize)]
@@ -29,7 +30,11 @@ pub(crate) struct Intent {
 }
 
 pub(crate) fn valid_target(thread: &str, own: &str) -> bool {
-    crate::group_management::valid_room(thread) || crate::contact_remark::valid_peer(thread, own)
+    crate::group_management::valid_room(thread)
+        || crate::contact_remark::valid_peer(thread, own)
+        || (!own.is_empty()
+            && !thread.eq_ignore_ascii_case(own)
+            && crate::native_session::directory_actions::enterprise(thread))
 }
 
 impl Intent {
@@ -43,9 +48,10 @@ impl Intent {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             && (!self.require_unfold
-                || (self.thread.ends_with("@chatroom")
-                    && ((self.kind == Kind::Pin && self.value)
-                        || (self.kind == Kind::Mute && !self.value))))
+                || ((self.thread.ends_with("@chatroom") || self.thread.ends_with("@openim"))
+                    && self.kind == Kind::Pin
+                    && self.value)
+                || (self.kind == Kind::Mute && !self.value))
     }
 
     pub(crate) fn action(&self) -> GroupMutation {
@@ -53,6 +59,10 @@ impl Intent {
             Kind::Mute => GroupMutation::Mute {
                 thread_id: self.thread.clone(),
                 muted: self.value,
+            },
+            Kind::Fold => GroupMutation::Fold {
+                thread_id: self.thread.clone(),
+                folded: self.value,
             },
             Kind::Pin => GroupMutation::Pin {
                 thread_id: self.thread.clone(),
@@ -63,11 +73,13 @@ impl Intent {
 }
 
 pub(crate) struct Snapshot {
-    pub(crate) record: ContactRecord,
+    thread: String,
+    pub(crate) record: Option<ContactRecord>,
     pub(crate) version: String,
     flags: ThreadPreferenceFlags,
     can_pin: bool,
     can_mute: bool,
+    can_fold: bool,
 }
 
 pub(crate) fn observe(
@@ -96,9 +108,17 @@ pub(crate) fn observe(
         crate::contact_remark::eligible_flags(&record, own)?;
     }
     let flags = wechat_ext_compat::contact_ops::thread_preference_flags(&record).ok()?;
-    let can_pin = flags
-        .pinned
-        .is_some_and(|pinned| wechat_protocol::contact_pinning_requests(&record, !pinned).is_ok());
+    let can_fold = flags
+        .group_folded
+        .or(flags.direct_folded)
+        .is_some_and(|folded| {
+            (folded || flags.muted == Some(true))
+                && wechat_protocol::contact_folding_requests(&record, !folded).is_ok()
+        });
+    let can_pin = flags.direct_folded != Some(true)
+        && flags.pinned.is_some_and(|pinned| {
+            wechat_protocol::contact_pinning_requests(&record, !pinned).is_ok()
+        });
     let can_mute = flags.muted.is_some_and(|muted| {
         if group {
             flags.group_folded.is_some()
@@ -112,18 +132,93 @@ pub(crate) fn observe(
     basis.update([0]);
     basis.update(&record.raw);
     Some(Snapshot {
-        record,
+        thread: thread.to_owned(),
+        record: Some(record),
         version: format!("{:x}", basis.finalize()),
         flags,
         can_pin,
         can_mute,
+        can_fold,
+    })
+}
+
+/// Command 400 and lookup 881 carry a full flag word (and a separate
+/// extension word). Do not reinterpret a WeCom contact as a ModContact.
+pub(crate) fn wecom(thread: &str, own: &str, flag: u32, ext: u32) -> Option<Snapshot> {
+    if !valid_target(thread, own) || !thread.ends_with("@openim") || flag & 1 == 0 {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"ios-wecom-preference-v1\0");
+    hash.update(own.as_bytes());
+    hash.update([0]);
+    hash.update(thread.as_bytes());
+    hash.update(flag.to_le_bytes());
+    hash.update(ext.to_le_bytes());
+    let muted = flag & 0x200 != 0;
+    let folded = ext & 0x80 != 0;
+    Some(Snapshot {
+        thread: thread.to_owned(),
+        record: None,
+        version: format!("{:x}", hash.finalize()),
+        flags: ThreadPreferenceFlags {
+            pinned: Some(flag & 0x800 != 0),
+            muted: Some(muted),
+            direct_folded: Some(folded),
+            group_folded: None,
+        },
+        can_pin: true,
+        can_mute: true,
+        can_fold: muted || folded,
     })
 }
 
 impl Snapshot {
+    pub(crate) fn wecom_requests(
+        &self,
+        intent: &Intent,
+    ) -> anyhow::Result<Vec<wechat_protocol::ContactRpc>> {
+        use wechat_protocol::openim::{oplog_request, OpenImOplog::*};
+        anyhow::ensure!(
+            self.record.is_none() && self.permits(intent),
+            "wrong WeCom preference"
+        );
+        let username = self.thread.clone();
+        let on = intent.value;
+        let mut ops = Vec::with_capacity(2);
+        if intent.require_unfold {
+            ops.push(SetMsgFold {
+                username: username.clone(),
+                on: false,
+            });
+        }
+        ops.push(match intent.kind {
+            Kind::Mute => SetMute {
+                username: username.clone(),
+                on,
+            },
+            Kind::Pin => SetTop {
+                username: username.clone(),
+                on,
+            },
+            Kind::Fold => SetMsgFold {
+                username: username.clone(),
+                on,
+            },
+        });
+        if intent.kind == Kind::Fold && on && self.flags.pinned == Some(true) {
+            ops.push(SetTop {
+                username,
+                on: false,
+            });
+        }
+        ops.iter().map(oplog_request).collect()
+    }
+
     pub(crate) fn view(&self) -> Value {
-        json!({"thread":self.record.username,"version":self.version,
+        json!({"thread":self.thread,"version":self.version,
             "pinned":self.flags.pinned,"muted":self.flags.muted,"groupFolded":self.flags.group_folded,
+            "directFolded":self.flags.direct_folded,"canFold":self.can_fold,
             "canPin":self.can_pin,"canMute":self.can_mute})
     }
 
@@ -131,27 +226,33 @@ impl Snapshot {
         match kind {
             Kind::Pin => self.flags.pinned,
             Kind::Mute => self.flags.muted,
+            Kind::Fold => self.flags.group_folded.or(self.flags.direct_folded),
         }
     }
 
     pub(crate) fn matches(&self, intent: &Intent) -> bool {
-        self.record.username == intent.thread
+        self.thread == intent.thread
             && self.flag(intent.kind) == Some(intent.value)
-            && (!intent.require_unfold || self.flags.group_folded == Some(false))
+            && (!intent.require_unfold || self.flag(Kind::Fold) == Some(false))
+            && (intent.kind != Kind::Fold
+                || !intent.value
+                || (self.flags.pinned == Some(false) && self.flags.muted == Some(true)))
     }
 
     pub(crate) fn permits(&self, intent: &Intent) -> bool {
-        let needs_unfold = self.flags.group_folded == Some(true)
+        let needs_unfold = self.flag(Kind::Fold) == Some(true)
             && match intent.kind {
                 Kind::Pin => intent.value,
                 Kind::Mute => !intent.value,
+                Kind::Fold => false,
             };
-        self.record.username == intent.thread
+        self.thread == intent.thread
             && self.flag(intent.kind) == Some(!intent.value)
             && needs_unfold == intent.require_unfold
             && match intent.kind {
                 Kind::Pin => self.can_pin,
                 Kind::Mute => self.can_mute,
+                Kind::Fold => self.can_fold,
             }
     }
 }
@@ -169,7 +270,7 @@ impl State {
     }
 
     pub(crate) fn observed(&mut self, view: &Snapshot, lease: AccountLease) {
-        let thread = &view.record.username;
+        let thread = &view.thread;
         if self
             .held
             .get(thread)
@@ -213,4 +314,78 @@ pub(crate) fn outcome(
 ) -> Value {
     json!({"status":status, "operation":input.operation, "approvalRequired":approval,
         "observed":snapshot.map(Snapshot::view)})
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+    use wechat_protocol::protobuf as p;
+
+    #[test]
+    fn wecom_thread_preference_uses_wecom_oplog_and_compares_both_flag_words() {
+        let id = "user@openim";
+        let read = |flag, ext| wecom(id, "own", flag, ext).unwrap();
+        assert!(wecom(id, "own", 0, 0).is_none());
+        assert!(wecom("u@openim@openim", "own", 1, 0).is_none());
+        let snapshot = read(0xa01, 0);
+        let mut intent = Intent {
+            account: "own".into(),
+            thread: id.into(),
+            operation: "55555555-5555-4555-8555-555555555555".into(),
+            expected_version: snapshot.version.clone(),
+            kind: Kind::Fold,
+            value: true,
+            require_unfold: false,
+        };
+        let types = |v: &Snapshot, i: &Intent| {
+            v.wecom_requests(i)
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    assert_eq!(r.cgi, 806);
+                    p::scalar(&p::decode(&r.body).unwrap(), 1).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(types(&snapshot, &intent), [17, 1]);
+        assert!(read(1, 0).wecom_requests(&intent).is_err());
+        assert!(!read(0xa01, 0x80).matches(&intent));
+        let folded = read(0x201, 0x80);
+        assert!(folded.matches(&intent));
+        intent.kind = Kind::Mute;
+        intent.value = false;
+        intent.require_unfold = true;
+        assert_eq!(types(&folded, &intent), [17, 5]);
+        intent.kind = Kind::Pin;
+        intent.value = true;
+        assert_eq!(types(&folded, &intent), [17, 1]);
+    }
+
+    #[test]
+    fn thread_preference_fold_requires_mute_and_verifies_unpin() {
+        let read = |flags, second| {
+            let mut contact = crate::contact_remark::fixture_record("peer", "", flags, b"");
+            contact.raw.extend(p::uint(82, u64::MAX));
+            contact.raw.extend(p::uint(83, second));
+            observe(contact, "peer", "own", false).unwrap()
+        };
+        let start = read(0xa01, 0);
+        let action = Intent {
+            account: "own".into(),
+            thread: "peer".into(),
+            operation: "55555555-5555-4555-8555-555555555555".into(),
+            expected_version: start.version.clone(),
+            kind: Kind::Fold,
+            value: true,
+            require_unfold: false,
+        };
+        assert!(start.permits(&action));
+        assert!(!read(1, 0).permits(&action));
+        assert!(!read(0xa01, 0x80).matches(&action));
+        assert!(read(0x201, 0x80).matches(&action));
+        assert!(matches!(
+            action.action(),
+            GroupMutation::Fold { folded: true, .. }
+        ));
+    }
 }

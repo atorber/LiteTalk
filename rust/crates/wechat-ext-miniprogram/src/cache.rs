@@ -7,7 +7,6 @@
 //! - `packages/<app_id>/<app_version>/_<module>_.wxapkg`
 
 use anyhow::{Context, Result};
-use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -139,12 +138,9 @@ impl MiniProgramDiskCache {
             let _ = fs::remove_file(&path);
             return None;
         }
-        if let Some(expected) = expected_md5.map(str::trim).filter(|m| !m.is_empty()) {
-            let actual = hex::encode(Md5::digest(&bytes));
-            if !actual.eq_ignore_ascii_case(expected) {
-                let _ = fs::remove_file(&path);
-                return None;
-            }
+        if !crate::crypto::package_digest_matches(&bytes, expected_md5) {
+            let _ = fs::remove_file(&path);
+            return None;
         }
         Some(bytes)
     }

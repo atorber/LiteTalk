@@ -1,5 +1,4 @@
-//! Canonical WeChat app-message type & subtype constants aligned with upstream
-//! `agent-wechat` 4.0.0-beta.2 (`#993`).
+//! App-message labels and mobile subtypes. Use named upstream codes where available.
 
 pub const APP_MSG_TYPE: i32 = 49;
 pub const SYSTEM_CONTROL_TYPE: i32 = 10002;
@@ -13,8 +12,8 @@ pub mod subtype {
     pub const CHAT_HISTORY_VARIANT: i32 = 40;
     pub const MINI_PROGRAM_CARD: i32 = 33;
     pub const MINI_PROGRAM_SHARE: i32 = 36;
-    pub const CHANNELS_CARD: i32 = 50;
-    pub const CHANNELS_FEED: i32 = 51;
+    pub use wechat_protocol::channels_card::CHANNELS_POST_SUBTYPE as CHANNELS_FEED;
+    pub use wechat_protocol::contact_card::CHANNELS_CARD_SUBTYPE as CHANNELS_CARD;
     pub const GROUP_NOTE: i32 = 53;
     pub const PAT: i32 = 62;
     pub const FILE_UPLOAD_NOTICE: i32 = 74;

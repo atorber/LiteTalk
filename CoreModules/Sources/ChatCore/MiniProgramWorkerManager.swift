@@ -3,132 +3,132 @@ import JavaScriptCore
 
 /// Manages real `JSContext` worker threads running official `WAWorker.js` + `WAWorkerSubContext.js`.
 public final class MiniProgramWorkerManager: @unchecked Sendable {
-    private final class WorkerSlot {
-        let id: Int
-        let queue: DispatchQueue
-        var context: JSContext?
-        var isTerminated = false
-
-        init(id: Int) {
-            self.id = id
-            self.queue = DispatchQueue(label: "dev.agentwechat.miniprogram.worker.\(id)")
+    public typealias NetworkFactory = @Sendable (@escaping MiniProgramNetworkManager.EventEmitter) -> MiniProgramNetworkManager
+    private final class WorkerSlot: @unchecked Sendable {
+        let runtime: MiniProgramServiceRuntime
+        let network: MiniProgramNetworkManager?
+        init(runtime:MiniProgramServiceRuntime, network:MiniProgramNetworkManager?) {
+            self.runtime = runtime
+            self.network = network
+        }
+        func stop() {
+            network?.cancelAll()
+            runtime.teardown()
         }
     }
 
     private let lock = NSLock()
     private var nextId = 1
-    private var slots: [Int: WorkerSlot] = [:]
-    private let readPackageTextSync: @Sendable (String) -> String?
-    private let readLibTextSync: @Sendable (String) -> String?
+    private var stopped = false
+    private var slots: [Int:WorkerSlot] = [:]
+    private let readPackageTextSync: MiniProgramServiceRuntime.ReadPackageTextSync
+    private let readLibTextSync: MiniProgramServiceRuntime.ReadLibTextSync
+    private let readPackageDataSync: MiniProgramServiceRuntime.ReadPackageDataSync?
+    private let invoke: MiniProgramServiceRuntime.SyncOrAsyncInvokeHandler?
+    private let networkFactory: NetworkFactory?
     private let onWorkerToService: @Sendable (_ workerId: Int, _ msgJSON: String) -> Void
 
     public init(
-        readPackageTextSync: @escaping @Sendable (String) -> String?,
-        readLibTextSync: @escaping @Sendable (String) -> String?,
+        readPackageTextSync: @escaping MiniProgramServiceRuntime.ReadPackageTextSync,
+        readLibTextSync: @escaping MiniProgramServiceRuntime.ReadLibTextSync,
+        readPackageDataSync: MiniProgramServiceRuntime.ReadPackageDataSync? = nil,
+        invoke: MiniProgramServiceRuntime.SyncOrAsyncInvokeHandler? = nil,
+        networkFactory: NetworkFactory? = nil,
         onWorkerToService: @escaping @Sendable (_ workerId: Int, _ msgJSON: String) -> Void
     ) {
         self.readPackageTextSync = readPackageTextSync
         self.readLibTextSync = readLibTextSync
+        self.readPackageDataSync = readPackageDataSync
+        self.invoke = invoke
+        self.networkFactory = networkFactory
         self.onWorkerToService = onWorkerToService
     }
 
-    public func createWorker(scriptPath: String, wxConfigJSON: String) -> Int {
-        lock.lock()
-        if slots.count >= 2, let oldestId = slots.keys.sorted().first {
-            let old = slots.removeValue(forKey: oldestId)
-            old?.isTerminated = true
-            old?.context = nil
+    private func get(_ id: Int) -> WorkerSlot? { lock.withLock { slots[id] } }
+
+    private static func json(_ row:[String:Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject:row) else { return "{}" }
+        return String(decoding:data,as:UTF8.self)
+    }
+
+    private func post(_ data:String, from id:Int) {
+        guard get(id) != nil else { return }
+        onWorkerToService(id,data)
+    }
+
+    private func handle(_ id:Int, event:String, json:String, callback:Int,
+                        reply:@escaping @Sendable (String) -> Void) -> String? {
+        guard let slot = get(id) else { return nil }
+        if let net = slot.network, MiniProgramNetworkManager.handles(event) {
+            let args = (try? JSONSerialization.jsonObject(with:Data(json.utf8))) as? [String:Any] ?? [:]
+            switch net.dispatchTask(event: event, params: args, runtime: slot.runtime, reply: reply) {
+            case .immediate(let result): return result
+            case .pending: return nil
+            }
         }
-        let id = nextId
-        nextId += 1
-        let slot = WorkerSlot(id: id)
-        slots[id] = slot
-        lock.unlock()
+        guard let invoke else { return Self.json(["errMsg":"\(event):fail unavailable in worker"]) }
+        return invoke(event,json,callback,reply)
+    }
 
-        let readPkg = readPackageTextSync
-        let readLib = readLibTextSync
-        let onMsg = onWorkerToService
-        slot.queue.async {
-            guard !slot.isTerminated, let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else { return }
-            slot.context = ctx
-            ctx.exceptionHandler = { _, _ in }
-
-            let postBack: @convention(block) (String) -> Void = { msg in
-                onMsg(id, msg)
-            }
-            ctx.setObject(postBack, forKeyedSubscript: "__nativeWorkerPostToAppService" as NSString)
-            ctx.evaluateScript("""
-            globalThis.__wxConfig = \(wxConfigJSON);
-            globalThis.console = { log: function(){}, info: function(){}, warn: function(){}, error: function(){}, debug: function(){} };
-            globalThis.WeixinWorker = {
-              postMsgToAppService: function(msg) {
-                var s = typeof msg === 'string' ? msg : JSON.stringify(msg || {});
-                __nativeWorkerPostToAppService(s);
-              },
-              appServiceMsgHandler: function() {}
-            };
-            """)
-
-            if let waWorker = readLib("WAWorker.js"), !waWorker.isEmpty {
-                ctx.evaluateScript(waWorker)
-            }
-            if let subWorker = readLib("WAWorkerSubContext.js"), !subWorker.isEmpty {
-                ctx.evaluateScript(subWorker)
-            }
-            let norm = scriptPath.hasPrefix("/") ? scriptPath : "/\(scriptPath)"
-            if let userCode = readPkg(norm) ?? readPkg(scriptPath), !userCode.isEmpty {
-                ctx.evaluateScript(userCode)
-            }
+    public func createWorker(scriptPath: String, wxConfigJSON: String) -> Int {
+        guard !scriptPath.isEmpty, scriptPath.utf8.count <= 1024, scriptPath.hasSuffix(".js"),
+              !scriptPath.contains(":"), !scriptPath.contains("\\"), !scriptPath.contains("\0"),
+              !scriptPath.split(separator:"/").contains("..") else { return -1 }
+        let id = lock.withLock { () -> Int in
+            guard !stopped, slots.count < 2 else { return -1 }
+            defer { nextId += 1 }
+            return nextId
+        }
+        guard id > 0 else { return -1 }
+        let runtime = MiniProgramServiceRuntime(
+            onInvoke:{ [weak self] event,body,cb,reply in
+                self?.handle(id,event:event,json:body,callback:cb,reply:reply)
+            },onPublishToView:{_,_,_ in},readPackageTextSync:readPackageTextSync,readLibTextSync:readLibTextSync,
+            readPackageDataSync:readPackageDataSync,
+            readRemoteImage: { [weak self] url in try? await self?.get(id)?.network?.downloadData(url) })
+        let network = networkFactory? { [weak self] event,payload in
+            self?.get(id)?.runtime.subscribeHandler(event:event,paramsJSON:Self.json(payload))
+        }
+        let slot = WorkerSlot(runtime:runtime,network:network)
+        let installed = lock.withLock { () -> Bool in
+            guard !stopped, slots.count < 2 else { return false }
+            slots[id] = slot
+            return true
+        }
+        guard installed else { slot.stop(); return -1 }
+        let error = Self.json(["__cmd__":"workerUncaughtError","__contextId__":1,
+            "__data__":["message":"Worker script error","stack":""],"__extra_data__":["type":"userError"]])
+        runtime.bootWorker(id:id,scriptPath:scriptPath,configuration:wxConfigJSON,requiresLibrary:invoke != nil,
+            failed:{ [weak self] in
+                guard let self, let removed = self.lock.withLock({ self.slots.removeValue(forKey:id) }) else { return }
+                removed.stop()
+                self.onWorkerToService(id,error)
+            }, runtimeError:{ [weak self] in self?.post(error,from:id) }) { [weak self] data in
+            self?.post(data,from:id)
         }
         return id
     }
 
     public func postMessage(workerId: Int, msgJSON: String) {
-        lock.lock()
-        let slot = slots[workerId]
-        lock.unlock()
-        guard let slot, !slot.isTerminated else { return }
-        let safeLit = (try? JSONSerialization.data(withJSONObject: [msgJSON]))
-            .flatMap { String(data: $0, encoding: .utf8) }
-            .map { String($0.dropFirst().dropLast()) } ?? "\"{}\""
-        slot.queue.async {
-            guard !slot.isTerminated else { return }
-            slot.context?.evaluateScript("""
-            (function() {
-              var msg = \(safeLit);
-              try { msg = JSON.parse(msg); } catch (_) {}
-              if (globalThis.WeixinWorker && typeof globalThis.WeixinWorker.appServiceMsgHandler === 'function') {
-                globalThis.WeixinWorker.appServiceMsgHandler(msg);
-              }
-              if (typeof globalThis.onmessage === 'function') {
-                globalThis.onmessage({ data: msg });
-              }
-            })();
-            """)
-        }
+        get(workerId)?.runtime.postToWorker(msgJSON)
     }
 
     public func terminate(workerId: Int) {
-        lock.lock()
-        let slot = slots.removeValue(forKey: workerId)
-        lock.unlock()
-        guard let slot else { return }
-        slot.isTerminated = true
-        slot.queue.async {
-            slot.context = nil
-        }
+        lock.withLock { slots.removeValue(forKey:workerId) }?.stop()
+    }
+
+    func clearCookies() {
+        lock.withLock { Array(slots.values) }.forEach { $0.network?.clearCookies() }
     }
 
     public func teardown() {
-        lock.lock()
-        let all = Array(slots.values)
-        slots.removeAll()
-        lock.unlock()
-        for slot in all {
-            slot.isTerminated = true
-            slot.queue.async {
-                slot.context = nil
-            }
+        let all = lock.withLock { () -> [WorkerSlot] in
+            stopped = true
+            defer { slots.removeAll() }
+            return Array(slots.values)
         }
+        all.forEach { $0.stop() }
     }
+
+    deinit { teardown() }
 }

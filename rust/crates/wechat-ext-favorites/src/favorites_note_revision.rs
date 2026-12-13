@@ -1,9 +1,11 @@
 //! A narrowly scoped legacy note replacement, based on a fresh owned detail
 //! and verified body receipt. Layout edits only change reviewed attachment rows.
+#[cfg(test)]
+use super::note::head256;
 use super::{
     mutation::{escape, safe_xml_text},
     note::{
-        favorite_pdf_size, head256, is_hex_id, note_location_scope, opaque_locator,
+        favorite_pdf_size, is_hex_id, note_body_head, note_location_scope, opaque_locator,
         valid_favorite_pdf_name, validate_note_owner,
     },
     storage_packet::MAX_MIXED_BODY_PLAINTEXT,
@@ -15,11 +17,8 @@ use anyhow::{anyhow, ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::{collections::BTreeSet, ops::Range};
-use wechat_protocol::protobuf as p;
 use zeroize::Zeroizing;
 
-pub(crate) const CGI: u16 = 426;
-pub(crate) const PATH: &str = "/cgi-bin/micromsg-bin/modfavitem";
 const MAX_XML: usize = 256 * 1024;
 const MAX_SUMMARY: usize = 1024;
 const MAX_ASSETS: usize = 16;
@@ -582,7 +581,7 @@ impl FavoriteNoteRevision {
             summary_id: new_summary_id.filter(|_| has_summary).map(str::to_owned),
             size: revised_html.len() as u32,
             md5,
-            head: head256(revised_html),
+            head: note_body_head(revised_html)?,
             sha256: crypto::sha256_array(revised_html),
         })
     }
@@ -875,7 +874,7 @@ impl FavoriteNoteReplacement {
             && detail.content == revision.original_xml.as_bytes()
     }
 
-    fn revised_xml(&self, owner: &str, device: &[u8]) -> Result<Zeroizing<String>> {
+    pub(crate) fn revised_xml(&self, owner: &str, device: &[u8]) -> Result<Zeroizing<String>> {
         let revision = &self.revision;
         ensure!(
             owner == revision.owner && device.len() == 16,
@@ -945,7 +944,7 @@ impl FavoriteNoteReplacement {
                 ));
             }
         }
-        let device = STANDARD.encode(device);
+        let device = wechat_protocol::favorites::favorite_note_device_id(device)?;
         edits.push(match &shape.device_value {
             Some(range) => (range.clone(), Zeroizing::new(device)),
             None => (
@@ -980,19 +979,6 @@ impl FavoriteNoteReplacement {
         Ok(output)
     }
 
-    pub(crate) fn encode(&self, base: &[u8], owner: &str, device: &[u8]) -> Result<Vec<u8>> {
-        let xml = self.revised_xml(owner, device)?;
-        let index = p::message(&[p::uint(1, 1), p::uint(2, 0)])?;
-        p::message(&[
-            p::bytes(1, base),
-            p::uint(2, self.id().into()),
-            p::uint(3, 1),
-            p::bytes(4, &index),
-            p::uint(5, 0),
-            p::bytes(7, xml.as_bytes()),
-        ])
-    }
-
     pub(crate) fn matches_readback(&self, detail: &Detail, owner: &str, device: &[u8]) -> bool {
         if detail.deleted
             || detail.id != self.id()
@@ -1021,15 +1007,6 @@ impl FavoriteNoteReplacement {
             )
         })
     }
-}
-
-pub(crate) fn decode_ack(raw: &[u8]) -> Result<()> {
-    let output = p::decode(raw)?;
-    let base = p::decode(p::data(&output, 1)?)?;
-    wechat_ext_rpc::ExtensionServiceRejected::check(
-        wechat_ext_rpc::ExtensionService::Favorites,
-        super::i32_field(&base, 1)?,
-    )
 }
 
 pub(super) fn valid_bridge_html(bytes: &[u8]) -> bool {
@@ -1329,7 +1306,7 @@ fn layout_locators(xml: &str, shape: &Shape) -> Result<Vec<Zeroizing<String>>> {
             match kind {
                 MixedNoteMediaKind::Image => matches!(format, "jpg" | "jpeg" | "png"),
                 MixedNoteMediaKind::Video => format == "mp4",
-                MixedNoteMediaKind::File => false,
+                _ => false,
             },
             "Unsupported favorite layout source format"
         );
@@ -1525,7 +1502,7 @@ fn parse_owned_rows<'a, 'input>(
             "Repeated favorite resource identity"
         );
         match (role, row.attribute("datatype")) {
-            ("WeNoteHtmlFile", Some("8")) => {
+            (wechat_protocol::favorites::NOTE_BODY_HTML_ID, Some("8")) => {
                 body = Some((row, id.range_value()));
                 canonical_link_summary_order &= row_count == 1;
             }
@@ -1569,12 +1546,10 @@ fn parse_owned_rows<'a, 'input>(
                 validate_html_id(role)?;
                 media.push(OldMedia {
                     html_id: role.to_owned(),
-                    kind: OldAssetKind::Transfer(match kind {
-                        "2" => MixedNoteMediaKind::Image,
-                        "4" => MixedNoteMediaKind::Video,
-                        "8" => MixedNoteMediaKind::File,
-                        _ => unreachable!(),
-                    }),
+                    kind: OldAssetKind::Transfer(
+                        MixedNoteMediaKind::from_data_type(kind.parse()?)
+                            .ok_or_else(|| anyhow!("Unsupported favorite note media type"))?,
+                    ),
                     range: row.range(),
                     pdf_locator: (kind == "8").then(|| scoped_pdf(row)).transpose()?,
                 });
@@ -2062,9 +2037,7 @@ pub(crate) mod tests {
             assert!(outgoing.contains(row));
             assert!(outgoing.contains("<tag>preserve &amp; exactly</tag>"));
             assert!(outgoing.contains("<version >8</version>"));
-            let fields =
-                p::decode(&replacement.encode(&[], VOICE_OWNER, &device).unwrap()).unwrap();
-            assert_eq!(p::scalar(&fields, 2).unwrap(), u64::from(prior.id));
+            assert_eq!(replacement.id(), prior.id);
             let mut confirmed = Detail {
                 id: prior.id,
                 sequence: prior.sequence + 1,
@@ -2281,9 +2254,7 @@ pub(crate) mod tests {
             assert!(!xml.contains("example.invalid"));
             assert!(!xml.contains("weburlitem"));
             assert!(!xml.contains("datatype=\"5\""));
-            let request = p::decode(&replace.encode(b"BASE", owner, &device).unwrap()).unwrap();
-            assert_eq!(p::scalar(&request, 2).unwrap(), u64::from(prior.id));
-            assert_eq!(p::data(&request, 7).unwrap(), xml.as_bytes());
+            assert_eq!(replace.id(), prior.id);
             let readback = |raw: String| Detail {
                 content: raw.into_bytes(),
                 sequence: prior.sequence + 1,
@@ -2475,9 +2446,9 @@ pub(crate) mod tests {
             .bind(body_upload(new_body.as_bytes(), "fixture.current-body"))
             .unwrap();
         assert!(plan.matches_prior(&prior));
-        let request = p::decode(&plan.encode(b"fixture-base", owner, &device).unwrap()).unwrap();
-        assert_eq!(p::scalar(&request, 2).unwrap(), u64::from(prior.id));
-        let reply = std::str::from_utf8(p::data(&request, 7).unwrap()).unwrap();
+        assert_eq!(plan.id(), prior.id);
+        let edited = plan.revised_xml(owner, &device).unwrap();
+        let reply = edited.as_str();
         assert_eq!(reply.matches(MEDIA).count(), 1);
         assert!(reply.contains("<datalist count='3'>"));
         assert!(reply.contains("<title>not changed</title>"));
@@ -2914,10 +2885,7 @@ pub(crate) mod tests {
         ] {
             assert!(versioned.contains(exact), "{exact}");
         }
-        let request = p::decode(&call.encode(b"BASE", owner, &device).unwrap()).unwrap();
-        assert_eq!(p::scalar(&request, 2).unwrap(), u64::from(prior.id));
-        assert_eq!(p::scalar(&request, 3).unwrap(), 1);
-        assert_eq!(p::data(&request, 7).unwrap(), versioned.as_bytes());
+        assert_eq!(call.id(), prior.id);
         let good = Detail {
             content: versioned.as_bytes().to_vec(),
             sequence: prior.sequence + 1,
@@ -3291,7 +3259,7 @@ pub(crate) mod tests {
         let (format, plaintext) = match reference.kind {
             MixedNoteMediaKind::Image => (MixedNoteMediaFormat::Jpeg, fixture_jpeg.as_slice()),
             MixedNoteMediaKind::Video => (MixedNoteMediaFormat::Mp4, fixture_mp4.as_slice()),
-            MixedNoteMediaKind::File => unreachable!("use original-only PDF upload"),
+            _ => unreachable!("use original-only PDF upload"),
         };
         let original = MixedNoteOriginalUpload::from_completed_transfer(
             format,
@@ -4047,17 +4015,11 @@ pub(crate) mod tests {
             assert!(FavoriteNoteRevision::can_edit(&prior, owner));
             let plan = plan(&prior, owner);
             assert!(plan.matches_prior(&prior));
-            let raw = plan.encode(&[8, 5], owner, &device).unwrap();
-            assert!(plan.encode(&[8, 5], "other", &device).is_err());
-            assert!(plan.encode(&[8, 5], owner, &[0; 15]).is_err());
-            let f = p::decode(&raw).unwrap();
-            assert_eq!(p::data(&f, 1).unwrap(), [8, 5]);
-            assert_eq!(p::scalar(&f, 2).unwrap(), 42);
-            assert_eq!(p::scalar(&f, 3).unwrap(), 1);
-            assert_eq!(p::data(&f, 4).unwrap(), [8, 1, 16, 0]);
-            assert_eq!(p::scalar(&f, 5).unwrap(), 0);
-            assert!(p::optional_data(&f, 6).unwrap().is_none());
-            let xml = std::str::from_utf8(p::data(&f, 7).unwrap()).unwrap();
+            assert_eq!(plan.id(), 42);
+            assert!(plan.revised_xml("other", &device).is_err());
+            assert!(plan.revised_xml(owner, &[0; 15]).is_err());
+            let revised = plan.revised_xml(owner, &device).unwrap();
+            let xml = revised.as_str();
             let expected_device = format!("<deviceid>{}</deviceid>", STANDARD.encode(device));
             let old_xml = std::str::from_utf8(&prior.content).unwrap();
             let expected = if old_device.is_empty() {
@@ -4083,7 +4045,7 @@ pub(crate) mod tests {
                 )
                 .replace(
                     "13131313131313131313131313131313",
-                    &hex::encode(head256(NEW_HTML)),
+                    &hex::encode(crypto::md5_array(&NEW_HTML[..NEW_HTML.len().min(256)])),
                 );
             assert_eq!(xml, expected);
             assert!(xml.contains(MEDIA));

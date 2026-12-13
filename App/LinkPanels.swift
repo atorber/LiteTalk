@@ -1208,6 +1208,7 @@ struct LinkOpenPanel: View {
     var workspace: NativeWorkspace? = nil
     var scene: WeChatWebScene = .unknown
     var peerID: String? = nil
+    var prefersReader = false
 
     var body: some View {
         WeChatWebViewer(
@@ -1215,6 +1216,7 @@ struct LinkOpenPanel: View {
             initialTitle: link.card?.title,
             accountID: workspace?.account,
             accountDisplayName: workspace?.accountDisplayName,
+            prefersReader: prefersReader,
             resolver: workspace.map { workspace in
                 { url, reason, referer, cookie in
                     await workspace.resolveWeChatWebPage(url: url, scene: scene, reason: reason, peerID: peerID,

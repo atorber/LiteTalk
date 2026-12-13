@@ -39,6 +39,13 @@ final class NativeLink: @unchecked Sendable {
     }
     #endif
 
+    func openVideoStream(account: String, generation: UInt64, source: [String: Any]) async throws -> RustVideoStream {
+        let control = try JSONSerialization.data(withJSONObject: [
+            "account": account, "generation": generation, "source": source
+        ] as [String: Any])
+        return try await session.openVideoStream(control)
+    }
+
     func call(_ object: [String: Any], binary: Submission? = nil) async throws -> NativeReply {
         let request = try JSONSerialization.data(withJSONObject: object)
         let payload: RustSession.BinarySubmission? = switch binary {
@@ -108,6 +115,10 @@ final class NativeLink: @unchecked Sendable {
           catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
     }
 
+    func uploadFavorite(_ request: Data, sources: [FileHandle]) async throws -> NativeReply {
+        try await session.uploadFavorite(request, as: NativeReply.self, sources: sources)
+    }
+
     typealias StreamKind = RustSession.StreamKind
 
     func streamFile(_ object: [String: Any], into staging: AttachmentStaging,
@@ -165,7 +176,8 @@ final class NativeLink: @unchecked Sendable {
         session.takePushEvents(generation: generation).map {
             .init(state: $0.state, messagesPending: $0.messagesPending,
                   contactsPending: $0.contactsPending, catchUpPending: $0.catchUpPending,
-                  momentsPending: $0.momentsPending)
+                  momentsPending: $0.momentsPending, favoritesPending: $0.favoritesPending,
+                  openIMSyncPending: $0.openIMSyncPending, openIMContactSequence: $0.openIMContactSequence)
         }
     }
 

@@ -1,8 +1,62 @@
-import ChatCore
+@testable import ChatCore
+#if canImport(WebKit)
+import WebKit
+#endif
 import Foundation
 import XCTest
 
 final class WeChatWebViewerTests: XCTestCase {
+    func testArticleReaderScopeAndOutputBounds() throws {
+        let url = try XCTUnwrap(URL(string: "https://mp.weixin.qq.com/s?__biz=org&mid=1&pass_ticket=x&exportkey=y#auth"))
+        XCTAssertTrue(OfficialArticle.accepts(url))
+        XCTAssertEqual(OfficialArticle.publicLink(url)?.absoluteString, "https://mp.weixin.qq.com/s?__biz=org&mid=1")
+        for other in ["https://mp.weixin.qq.com.test/s", "https://a@mp.weixin.qq.com/s", "https://mp.weixin.qq.com:123/s", "http://mp.weixin.qq.com/s"] {
+            XCTAssertFalse(OfficialArticle.accepts(try XCTUnwrap(URL(string: other))))
+        }
+        XCTAssertNil(OfficialArticle.decode(#"{"title":"","author":"","account":"","published":"","blocks":[]}"#))
+        XCTAssertNil(OfficialArticle.decode(String(repeating: "a", count: 2_097_153)))
+    }
+
+    #if canImport(WebKit)
+    @MainActor
+    func testArticleVisitorDropsHiddenMarkupAndCredentials() async throws {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let page = WKWebView(frame: .zero, configuration: config)
+        let html = """
+        <h1 id="activity-name">标题</h1><div id="js_content">
+        <h2>正文</h2><script>secret()</script><p hidden>hidden</p>
+        <p><strong>项目</strong> <a href="https://example.org/path?pass_ticket=private">链接</a></p>
+        <blockquote>引用</blockquote><ol><li>第一条</li></ol>
+        <p><img data-src="https://mmbiz.qpic.cn/images/x?pass_ticket=private" alt="图片"/>
+        <img data-src="https://untrusted.invalid/pixel" /></p></div>
+        """
+        let command = """
+        const location = new URL("https://mp.weixin.qq.com/s/fixture");
+        const document = new DOMParser().parseFromString(html, "text/html");
+        return \(OfficialArticle.visitor);
+        """
+        let result: String = try await withCheckedThrowingContinuation { continuation in
+            page.callAsyncJavaScript(command, arguments: ["html": html], in: nil, in: .defaultClient) { response in
+                do { continuation.resume(returning: try XCTUnwrap(try response.get() as? String)) }
+                catch { continuation.resume(throwing: error) }
+            }
+        }
+        let article = try XCTUnwrap(OfficialArticle.decode(result))
+        XCTAssertEqual(article.title, "标题")
+        XCTAssertTrue(article.markdown.contains("## 正文"))
+        XCTAssertTrue(article.markdown.contains("**项目**"))
+        XCTAssertTrue(article.markdown.contains("1. 第一条"))
+        XCTAssertTrue(article.markdown.contains("[链接](https://example.org/path)"))
+        XCTAssertEqual(article.blocks.flatMap { $0.images ?? [] }.map(\.absoluteString), ["https://mmbiz.qpic.cn/images/x"])
+        XCTAssertEqual(article.blocks.flatMap { $0.links ?? [] }.map(\.absoluteString), ["https://example.org/path"])
+        XCTAssertFalse(article.markdown.contains("untrusted"))
+        XCTAssertFalse(article.markdown.contains("secret"))
+        XCTAssertFalse(article.markdown.contains("private"))
+        XCTAssertFalse(article.markdown.contains("hidden"))
+    }
+    #endif
+
     func testA8KeyUpgradeOnlyForWeChatPagesWithoutTicket() {
         XCTAssertTrue(WeChatWebPolicy.needsA8KeyUpgrade(url: URL(string: "https://mp.weixin.qq.com/s/abc")!))
         XCTAssertTrue(WeChatWebPolicy.needsA8KeyUpgrade(url: URL(string: "https://news.qq.com/a")!))

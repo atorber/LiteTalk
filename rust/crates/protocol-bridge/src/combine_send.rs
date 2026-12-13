@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use wechat_protocol::forward::{
     combine_record_xml, AppMsgSendParams, CombineRecordPayload, RecordDataItem,
+    MAX_COMBINE_FORWARD_ITEMS,
 };
 
 #[derive(Deserialize, Debug)]
@@ -60,6 +61,8 @@ impl Quote {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Draft {
+    #[serde(default)]
+    copy_wecom_media: bool,
     account: String,
     source: String,
     recipient: String,
@@ -70,7 +73,8 @@ pub(crate) struct Draft {
 }
 
 fn identity(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+    wechat_protocol::ordinary_identity(s).is_ok()
+        && !wechat_ext_compat::peer_identity::ambiguous_group_peer(s)
 }
 /// A text item or trailing note after a foreground forward review. Ordinary
 /// text, quotes and mentions have their own smaller control contract.
@@ -140,6 +144,11 @@ pub(crate) enum Prepared {
         body: String,
     },
     App(AppMsgSendParams),
+    Pending {
+        params: AppMsgSendParams,
+        payload: CombineRecordPayload,
+        copies: Vec<(usize, crate::forward_media::CopyPlan)>,
+    },
     Contact {
         recipient: String,
         operation: String,
@@ -157,7 +166,7 @@ pub(crate) enum Prepared {
 impl Prepared {
     pub(crate) fn operation(&self) -> &str {
         match self {
-            Self::App(params) => &params.client_id,
+            Self::App(params) | Self::Pending { params, .. } => &params.client_id,
             Self::Text { operation, .. }
             | Self::Location { operation, .. }
             | Self::Contact { operation, .. } => operation,
@@ -207,23 +216,18 @@ impl Draft {
             "invalid scope"
         );
         ensure!(
-            self.operation.len() == 36
-                && self.operation.bytes().enumerate().all(|(i, b)| match i {
-                    8 | 13 | 18 | 23 => b == b'-',
-                    _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
-                })
-                && self.operation != "00000000-0000-0000-0000-000000000000"
-                && self.created_at > 0,
+            crate::text_send::non_nil_operation(&self.operation) && self.created_at > 0,
             "invalid operation"
         );
         ensure!(
-            (1..=100).contains(&self.items.len())
+            (1..=MAX_COMBINE_FORWARD_ITEMS).contains(&self.items.len())
                 && !self.title.trim().is_empty()
                 && self.title.len() <= 1024,
             "invalid header"
         );
         let group = wechat_ext_compat::peer_identity::is_group_peer(&self.source);
         let mut seen = HashSet::new();
+        let mut copies = Vec::new();
         let mut items = Vec::with_capacity(self.items.len());
         let mut lines = Vec::new();
         for (index, row) in self.items.into_iter().enumerate() {
@@ -307,7 +311,13 @@ impl Draft {
                 ..Default::default()
             };
             if let Some(media) = row.media {
-                media.project(own, &self.source, &mut item)?;
+                if let Some(plan) = media.project(own, &self.source, &mut item)? {
+                    ensure!(
+                        self.copy_wecom_media && !separate,
+                        "unreviewed WeCom upload"
+                    );
+                    copies.push((index, plan));
+                }
             } else if let Some(card) = row.card {
                 ensure!(
                     separate || !matches!(&card, crate::forward_card::Card::Contact(_)),
@@ -348,26 +358,33 @@ impl Draft {
             }
             items.push(item);
         }
-        let content_xml = combine_record_xml(
-            own,
-            &CombineRecordPayload {
-                title: self.title,
-                description: lines.join("\n"),
-                is_chat_room: group,
-                fav_create_time: u64::from(self.created_at),
-                items,
-            },
-        )?;
-        Ok(Prepared::App(AppMsgSendParams {
+        let payload = CombineRecordPayload {
+            title: self.title,
+            description: lines.join("\n"),
+            is_chat_room: group,
+            fav_create_time: u64::from(self.created_at),
+            items,
+        };
+        let mut params = AppMsgSendParams {
             destination: self.recipient,
             client_id: self.operation,
             created_at: self.created_at,
             subtype: 19,
-            content_xml,
+            content_xml: String::new(),
             md5: None,
             file_type: None,
             msg_forward_type: 2,
-        }))
+        };
+        if copies.is_empty() {
+            params.content_xml = combine_record_xml(own, &payload)?;
+            Ok(Prepared::App(params))
+        } else {
+            Ok(Prepared::Pending {
+                params,
+                payload,
+                copies,
+            })
+        }
     }
 }
 
@@ -510,6 +527,11 @@ mod tests {
             assert_eq!((p.subtype, p.destination.as_str()), (19, "target"));
             let envelope = format!("<msg>{}</msg>", p.content_xml);
             let decoded = wechat_ext_compat::forwarded::preview(&envelope).unwrap();
+            let proof = crate::forward_record::history_digest(&p.content_xml).unwrap();
+            assert_eq!(
+                Some(proof),
+                crate::forward_record::history_digest(&envelope)
+            );
             if separate {
                 assert_eq!(decoded.items[0].desc.as_deref(), Some("contents"));
             } else {
@@ -560,7 +582,7 @@ mod tests {
             let mut one = v.clone();
             one["items"] = json!([v["items"][index]]);
             match d(one).prepare("owner", true).unwrap() {
-                Prepared::Contact { .. } | Prepared::Text { .. } => {
+                Prepared::Contact { .. } | Prepared::Text { .. } | Prepared::Pending { .. } => {
                     panic!("expected a location or web card")
                 }
                 Prepared::Location { xml, .. } => {
@@ -734,7 +756,7 @@ mod tests {
             (0, "cdnthumburl", "small"),
             (1, "duration", "2"),
             (2, "datatitle", "note.txt"),
-            (3, "fullmd5", digest),
+            (3, "md5", digest),
         ] {
             assert!(
                 entries[i]
@@ -743,6 +765,10 @@ mod tests {
                 "absent {tag}"
             );
         }
+        assert!(entries[3].children().any(|n| n.has_tag_name("emojiitem")));
+        assert!(!entries[3]
+            .descendants()
+            .any(|n| n.has_tag_name("fullmd5") || n.has_tag_name("cdndataurl")));
         assert!(
             !raw.contains("https://") && !raw.contains("cdnmidimgurl") && !raw.contains("gameext")
         );
@@ -806,7 +832,23 @@ mod tests {
             Some(crate::attachments::DownloadPlan::Tp(_))
         ));
         tp["items"][0]["media"]["packet"] = json!(STANDARD.encode(packet));
-        assert!(d(tp).build("owner").is_err());
+        assert!(d(tp.clone()).prepare("owner", false).is_err());
+        tp["copy_wecom_media"] = json!(true);
+        assert!(d(tp.clone()).prepare("owner", true).is_err());
+        let Prepared::Pending {
+            params,
+            payload,
+            copies,
+        } = d(tp).prepare("owner", false).unwrap()
+        else {
+            panic!()
+        };
+        assert!(params.content_xml.is_empty());
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].0, 0);
+        let item = &payload.items[0];
+        assert!(item.cdn_data_url.is_none() && item.cdn_data_key.is_none());
+        assert!(item.cdn_thumb_url.is_none() && item.cdn_thumb_key.is_none());
         let mut bad = v.clone();
         bad["items"][2]["media"]["name"] = json!("another.txt");
         assert!(d(bad).build("owner").is_err());
@@ -818,6 +860,8 @@ mod tests {
     fn rejects_cross_scope_duplicates_and_untyped_xml() {
         for (key, value) in [
             ("source", "target"),
+            ("source", "fixture@chatroom.extra"),
+            ("recipient", "target@im.chatroom.extra"),
             ("recipient", "owner"),
             ("operation", "not-a-uuid"),
         ] {

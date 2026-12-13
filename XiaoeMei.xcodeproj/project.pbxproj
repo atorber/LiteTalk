@@ -81,6 +81,10 @@
 		D10AB0000000000000000013 /* CallFeatureUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10AB0000000000000000012 /* CallFeatureUI.swift */; };
 		D10AB0000000000000000015 /* ConnectionSettingsUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10AB0000000000000000014 /* ConnectionSettingsUI.swift */; };
 		D10AB0000000000000000017 /* ContactsFeatureUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10AB0000000000000000016 /* ContactsFeatureUI.swift */; };
+		ABCFE974BCE7BCA77E876A61 /* VideoStreaming.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB0BCD00F0DE2D972A325201 /* VideoStreaming.swift */; };
+		1784B3C69A34B86EEF88572D /* DirectoryToolsPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37B8247DBBF4115710A303C2 /* DirectoryToolsPanel.swift */; };
+		0D244C91AB5F4B07BCEBC9C0 /* CloudNoteEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D244C91AB5F4B07BCEBC9C1 /* CloudNoteEditor.swift */; };
+		B9D43DF8FF16423CAAEB7CE1 /* CloudFavoriteMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9D43DF8FF16423CAAEB7CE2 /* CloudFavoriteMedia.swift */; };
 		D10AB0000000000000000019 /* ChatConversationUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10AB0000000000000000018 /* ChatConversationUI.swift */; };
 		D10AB000000000000000002D /* NativeLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10AB000000000000000002C /* NativeLink.swift */; };
 		D10AB000000000000000002F /* WorkspaceReception.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10AB000000000000000002E /* WorkspaceReception.swift */; };
@@ -188,6 +192,10 @@
 		D10AB0000000000000000012 /* CallFeatureUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallFeatureUI.swift; sourceTree = "<group>"; };
 		D10AB0000000000000000014 /* ConnectionSettingsUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionSettingsUI.swift; sourceTree = "<group>"; };
 		D10AB0000000000000000016 /* ContactsFeatureUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContactsFeatureUI.swift; sourceTree = "<group>"; };
+		CB0BCD00F0DE2D972A325201 /* VideoStreaming.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoStreaming.swift; sourceTree = "<group>"; };
+		37B8247DBBF4115710A303C2 /* DirectoryToolsPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectoryToolsPanel.swift; sourceTree = "<group>"; };
+		0D244C91AB5F4B07BCEBC9C1 /* CloudNoteEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudNoteEditor.swift; sourceTree = "<group>"; };
+		B9D43DF8FF16423CAAEB7CE2 /* CloudFavoriteMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudFavoriteMedia.swift; sourceTree = "<group>"; };
 		D10AB0000000000000000018 /* ChatConversationUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatConversationUI.swift; sourceTree = "<group>"; };
 		D10AB000000000000000002C /* NativeLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeLink.swift; sourceTree = "<group>"; };
 		D10AB000000000000000002E /* WorkspaceReception.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceReception.swift; sourceTree = "<group>"; };
@@ -259,6 +267,10 @@
 				D10AB0000000000000000012 /* CallFeatureUI.swift */,
 				D10AB0000000000000000014 /* ConnectionSettingsUI.swift */,
 				D10AB0000000000000000016 /* ContactsFeatureUI.swift */,
+				CB0BCD00F0DE2D972A325201 /* VideoStreaming.swift */,
+				37B8247DBBF4115710A303C2 /* DirectoryToolsPanel.swift */,
+				0D244C91AB5F4B07BCEBC9C1 /* CloudNoteEditor.swift */,
+				B9D43DF8FF16423CAAEB7CE2 /* CloudFavoriteMedia.swift */,
 				D10AB0000000000000000018 /* ChatConversationUI.swift */,
 				A200000000000000000000F9 /* SQLiteInbox.swift */,
 				A2000000000000000000004B /* Localizable.xcstrings */,
@@ -513,6 +525,10 @@
 				D10AB0000000000000000013 /* CallFeatureUI.swift in Sources */,
 				D10AB0000000000000000015 /* ConnectionSettingsUI.swift in Sources */,
 				D10AB0000000000000000017 /* ContactsFeatureUI.swift in Sources */,
+				ABCFE974BCE7BCA77E876A61 /* VideoStreaming.swift in Sources */,
+				1784B3C69A34B86EEF88572D /* DirectoryToolsPanel.swift in Sources */,
+				0D244C91AB5F4B07BCEBC9C0 /* CloudNoteEditor.swift in Sources */,
+				B9D43DF8FF16423CAAEB7CE1 /* CloudFavoriteMedia.swift in Sources */,
 				D10AB0000000000000000019 /* ChatConversationUI.swift in Sources */,
 				A100000000000000000000F9 /* SQLiteInbox.swift in Sources */,
 				A10000000000000000000044 /* AppSwitcherPrivacy.swift in Sources */,
@@ -622,12 +638,7 @@
 			buildSettings = {
 				DEVELOPMENT_TEAM = 3Z947K7SDS;
 				INFOPLIST_KEY_CFBundleDisplayName = "小而美";
-				INFOPLIST_KEY_NSCameraUsageDescription = "仅在你主动开启视频通话的本机镜头时使用摄像头。";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "用于解锁此联系人的私密会话及配对凭据。";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "用于你明确启用的微信扫码局域网确认。";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "仅在你主动选择朋友圈所在位置时获取当前定位，用于查找附近地点。";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "用于你选择录制的语音消息，以及你确认的通话。接通后默认静音。";
-				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "仅将你确认保存的图片或视频添加到「照片」，不会读取相册。";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
 			};
@@ -639,12 +650,7 @@
 			buildSettings = {
 				DEVELOPMENT_TEAM = 3Z947K7SDS;
 				INFOPLIST_KEY_CFBundleDisplayName = "小而美";
-				INFOPLIST_KEY_NSCameraUsageDescription = "仅在你主动开启视频通话的本机镜头时使用摄像头。";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "用于解锁此联系人的私密会话及配对凭据。";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "用于你明确启用的微信扫码局域网确认。";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "仅在你主动选择朋友圈所在位置时获取当前定位，用于查找附近地点。";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "用于你选择录制的语音消息，以及你确认的通话。接通后默认静音。";
-				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "仅将你确认保存的图片或视频添加到「照片」，不会读取相册。";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 			};
 			name = Release;
@@ -663,12 +669,7 @@
 			buildSettings = {
 				DEVELOPMENT_TEAM = 3Z947K7SDS;
 				INFOPLIST_KEY_CFBundleDisplayName = "小而美";
-				INFOPLIST_KEY_NSCameraUsageDescription = "仅在你主动开启视频通话的本机镜头时使用摄像头。";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "用于解锁此联系人的私密会话及配对凭据。";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "用于你明确启用的微信扫码局域网确认。";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "仅在你主动选择朋友圈所在位置时获取当前定位，用于查找附近地点。";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "用于你选择录制的语音消息，以及你确认的通话。接通后默认静音。";
-				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "仅将你确认保存的图片或视频添加到「照片」，不会读取相册。";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = "dev.agentwechat.xiaomei.offline-ui";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG OFFLINE_UI_TEST_HOST";

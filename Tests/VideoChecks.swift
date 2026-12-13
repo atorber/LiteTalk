@@ -47,7 +47,24 @@ private final class MovieDriver: VideoSubmissionDriver {
 @MainActor
 @main
 private enum VideoChecks {
+    private static func checkPreviewRanges() {
+        var partial = VideoReadRange(start: 2, current: 3, count: 4, toEnd: false, total: 11)!
+        precondition(partial.next == 3 && partial.end == 6 && partial.page(size: 4) == 0)
+        precondition(partial.consume(Data([0, 1, 2, 3]), at: 0) == Data([3]))
+        precondition(partial.consume(Data([4, 5, 6, 7]), at: 4) == Data([4, 5]))
+        precondition(partial.next == partial.end && partial.consume(Data([6]), at: 6) == nil)
+        var tail = VideoReadRange(start: 9, current: 0, count: 0, toEnd: true, total: 11)!
+        precondition(tail.page(size: 4) == 8 && tail.consume(Data([8, 9, 10]), at: 8) == Data([9, 10]))
+        precondition(VideoReadRange(start: 1, current: 1, count: .max, toEnd: false, total: 8)?.end == 8)
+        precondition(VideoReadRange(start: -1, current: 0, count: 1, toEnd: false, total: 8) == nil)
+        precondition(VideoReadRange(start: 6, current: 5, count: 1, toEnd: false, total: 8) == nil)
+        precondition(VideoReadRange(start: 1, current: 4, count: 2, toEnd: false, total: 8) == nil)
+        precondition(VideoReadRange(start: 9, current: 0, count: 1, toEnd: true, total: 8) == nil)
+    }
+
     static func main() async throws {
+        checkPreviewRanges()
+        if CommandLine.arguments.contains("--ranges-only") { return }
         if CommandLine.arguments.contains("--retry-only") {
             try await checkRetry()
             return

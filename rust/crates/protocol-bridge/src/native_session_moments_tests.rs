@@ -163,6 +163,7 @@ fn intent(session: &NativeSession) -> crate::moments::Intent {
         kind: "like".into(),
         content: String::new(),
         comment: None,
+        reply_comment_id2: None,
         reply_comment_id: None,
         reply_username: None,
     }
@@ -443,7 +444,7 @@ fn publish_intent(media_kind: &str) -> crate::moments::PublishIntent {
     crate::moments::PublishIntent {
         account: "fixture_account".into(),
         operation: "11111111-2222-3333-4444-555555555555".into(),
-        client_id: "0123456789abcdef0123456789abcdef".into(),
+        created_at: wechat_protocol::wire::unix_time().unwrap(),
         visibility: "only_me".into(),
         visible_users: vec![],
         visible_tag_ids: vec![],
@@ -464,6 +465,24 @@ fn publish_intent(media_kind: &str) -> crate::moments::PublishIntent {
         header_selector: None,
         file_encrypted: false,
     }
+}
+
+#[test]
+fn moments_standard_upload_requires_direct_tls_and_no_mobile_overrides() {
+    for kind in ["images", "video", "photo_article"] {
+        let mut intent = publish_intent(kind);
+        assert!(standard_moments_upload(&intent, true));
+        assert!(!standard_moments_upload(&intent, false));
+        intent.file_encrypted = true;
+        assert!(!standard_moments_upload(&intent, true));
+        intent.file_encrypted = false;
+        intent.header_selector = Some(1);
+        assert!(!standard_moments_upload(&intent, true));
+        intent.header_selector = None;
+        intent.upload_scene = Some(116);
+        assert!(!standard_moments_upload(&intent, true));
+    }
+    assert!(!standard_moments_upload(&publish_intent("none"), true));
 }
 
 #[test]
@@ -661,4 +680,106 @@ fn moments_forget_removes_post_and_publish_accepts_audience_and_reminders() {
             .accepts_publish(&empty_loc, 0, "fixture_account"),
         Err("invalid_location")
     );
+}
+
+#[test]
+fn moments_sync_validates_entire_batch_before_exposing_cursor_or_deleting() {
+    use wechat_ext_moments::{MomentsSyncBatch, MomentsSyncCommand};
+    let (mut session, _, _rt) = fixture();
+    let command = |id, payload| MomentsSyncCommand {
+        id,
+        payload,
+        raw: vec![],
+    };
+    let deletion = command(
+        45,
+        p::message(&[
+            p::uint(1, 100),
+            p::bytes(2, b"fixture_publisher"),
+            p::uint(25, 1),
+        ])
+        .unwrap(),
+    );
+    let batch = |commands| MomentsSyncBatch {
+        prior_key: vec![],
+        returned_key: vec![8, 0],
+        commands,
+        continuation_flags: None,
+        raw: vec![],
+    };
+    let event = |kind| {
+        let action = p::message(&[p::bytes(1, b"fixture"), p::uint(5, kind)]).unwrap();
+        command(
+            46,
+            p::message(&[p::uint(1, 100), p::bytes(3, &action)]).unwrap(),
+        )
+    };
+    let events = [1, 2, 4, 5, 7, 8, 9, 10, 11]
+        .into_iter()
+        .map(event)
+        .collect();
+    let reply = session.apply_moments_sync(batch(events), || true).unwrap();
+    let items = reply["momentsSync"]["interactions"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| i["category"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["like", "comment", "mention", "mention"]
+    );
+    assert_eq!(items[2]["kind"], 4);
+    assert_eq!(items[3]["kind"], 5);
+    for bad in [
+        event(999),
+        command(46, vec![255]),
+        command(999, vec![8, 1]),
+        command(45, p::uint(1, 100)),
+    ] {
+        assert!(session
+            .apply_moments_sync(batch(vec![deletion.clone(), bad]), || true)
+            .is_err());
+        assert!(!session.moments.remote_deleted.contains(&100));
+    }
+    let mut invalid = batch(vec![deletion.clone()]);
+    invalid.returned_key = vec![8, 1];
+    assert!(session.apply_moments_sync(invalid, || true).is_err());
+    assert!(session
+        .apply_moments_sync(batch(vec![deletion.clone()]), || false)
+        .is_err());
+    assert!(!session.moments.remote_deleted.contains(&100));
+    let unchanged = command(45, p::message(&[p::uint(1, 100), p::uint(17, 1)]).unwrap());
+    let reply = session
+        .apply_moments_sync(batch(vec![unchanged]), || true)
+        .unwrap();
+    assert_eq!(reply["momentsSync"]["next_key"], "CAA=");
+    assert!(!session.moments.remote_deleted.contains(&100));
+    session
+        .apply_moments_sync(batch(vec![deletion]), || true)
+        .unwrap();
+    assert!(session.moments.remote_deleted.contains(&100));
+}
+
+#[test]
+fn moments_rejection_handles_both_decoders_without_crossing_service_boundaries() {
+    use wechat_ext_moments as m;
+    use wechat_ext_rpc::{ExtensionService, ExtensionServiceRejected};
+    use wechat_protocol::{Service, ServiceRejected};
+    for code in [-2, -13] {
+        let body = p::bytes(1, &p::int32(1, code));
+        for error in [
+            m::decode_moments_sync(&body, &[]).err().unwrap(),
+            m::decode_user_page(&body, &Default::default(), "fixture")
+                .err()
+                .unwrap(),
+            m::decode_operation(&body).unwrap_err(),
+            m::decode_detail(&body, 42, "fixture").err().unwrap(),
+            ExtensionServiceRejected::new(ExtensionService::Moments, code).into(),
+        ] {
+            assert_eq!(super::moments_rejection(&error), Some(code));
+        }
+        assert_eq!(
+            super::moments_rejection(&ServiceRejected::new(Service::Heartbeat, code).into()),
+            None
+        );
+    }
 }

@@ -19,6 +19,18 @@ use wechat_protocol::{
 const SHORT_SESSION_TTL_MS: u64 = 15 * 60 * 1000;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Shared H5 authorization envelope. Callers retain their own base-request
+/// profiles, credential handling, and response policies.
+pub const H5_AUTH_CGI: u16 = 5805;
+pub const H5_AUTH_PATH: &str = "/cgi-bin/micromsg-bin/h5auth";
+pub const H5_AUTH_CONTEXT: u64 = 0xe100_1000;
+
+pub fn h5_auth_body(base: &[u8]) -> Result<Vec<u8>> {
+    use wechat_protocol::protobuf as p;
+    ensure!(!base.is_empty(), "Missing H5 base request");
+    p::message(&[p::bytes(1, base), p::uint(2, H5_AUTH_CONTEXT)])
+}
+
 /// Extension-owned service boundary for non-upstream CGIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExtensionService {
@@ -287,6 +299,12 @@ impl ExtensionRpcSession {
             .unwrap_or_else(|_| state.cookie.clone());
 
         let (cgi_id, path, plain_req) = build_request(&state).map_err(ensure_not_submitted)?;
+        // Check the destination before reserving a submission or opening a session.
+        wechat_protocol::mmtls::validate_host(&state.short_host).map_err(ensure_not_submitted)?;
+        let extended = mmtls_ext::is_extended_route(&path);
+        if extended {
+            mmtls_ext::validate_extended_route(&path).map_err(ensure_not_submitted)?;
+        }
         let mut packet = AuthenticatedPacket::prepare(&state, cgi_id, &plain_req)
             .map_err(ensure_not_submitted)?;
         if let Some(ver) = client_version_override {
@@ -304,7 +322,7 @@ impl ExtensionRpcSession {
         );
         before_submit().map_err(ensure_not_submitted)?;
 
-        let raw_reply = if mmtls_ext::is_extended_route(&path) {
+        let raw_reply = if extended {
             mmtls_ext::short_exchange_ext_async(
                 &short,
                 &state.short_host,
@@ -331,6 +349,30 @@ impl ExtensionRpcSession {
         let (plain_reply, new_cookie) = packet.decode_verified_transport_reply(&raw_reply)?;
         self.record_cookie(base_cookie, new_cookie);
         decode_response(&state, &plain_reply)
+    }
+
+    /// The upstream typed CDN client does not expose the raw route tables
+    /// required by the mobile Moments and legacy Favorite selectors.
+    pub async fn cdn_bootstrap_guarded<T>(
+        &self,
+        decode: impl FnOnce(&AccountState, &[u8]) -> Result<T>,
+        before_submit: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
+        self.call_cgi_guarded(
+            |state| {
+                Ok((
+                    379,
+                    Cow::Borrowed("/cgi-bin/micromsg-bin/getcdndns"),
+                    wechat_protocol::protobuf::bytes(
+                        1,
+                        &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?,
+                    ),
+                ))
+            },
+            decode,
+            before_submit,
+        )
+        .await
     }
 
     /// Run an upstream `NativeClient` operation with a pre-submit guard and

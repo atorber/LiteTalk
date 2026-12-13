@@ -7,8 +7,24 @@ type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 #[test]
 fn pbkdf2_hmac_sha1_matches_rfc6070_vector() {
     let mut out = [0u8; 20];
-    crypto::pbkdf2_hmac_sha1(b"password", b"salt", 1, &mut out);
+    crypto::pbkdf2_hmac_sha1(b"password", b"salt", 1, &mut out).unwrap();
     assert_eq!(hex::encode(out), "0c60c80f961f0e71f3a9b524af6012062fe037a6");
+}
+
+#[test]
+fn wxapkg_multiblock_derivation_and_digest_consistency() {
+    let mut out = [0u8; 32];
+    crypto::pbkdf2_hmac_sha1(b"fixture", b"legacy-format", 1000, &mut out).unwrap();
+    assert_eq!(
+        hex::encode(out),
+        "9204ffd144a22e8e22ce4d6c5a2b215b9fc9db57405c69414d88ff2447f8af71"
+    );
+    assert!(crypto::pbkdf2_hmac_sha1(b"fixture", b"salt", 0, &mut out).is_err());
+    let id = Some("900150983CD24FB0D6963F7D28E17F72");
+    assert!(crypto::package_digest_matches(b"abc", id));
+    assert!(!crypto::package_digest_matches(b"abcd", id));
+    assert!(!crypto::package_digest_matches(b"abc", Some("bad")));
+    assert!(crypto::package_digest_matches(b"abc", None));
 }
 
 #[test]
@@ -20,7 +36,7 @@ fn wxapkg_build_encrypt_v1mmwx_and_unpack_roundtrip() {
     // Encrypt using V1MMWX scheme (AES-256-CBC on first 1024 bytes + XOR tail)
     assert!(demo_plain.len() > 1024);
     let mut key = [0u8; 32];
-    crypto::pbkdf2_hmac_sha1(app_id.as_bytes(), b"saltiest", 1000, &mut key);
+    crypto::pbkdf2_hmac_sha1(app_id.as_bytes(), b"saltiest", 1000, &mut key).unwrap();
     let mut head_buf = demo_plain[..1024].to_vec();
     let enc = Aes256CbcEnc::new_from_slices(&key, b"the iv: 16 bytes").unwrap();
     let enc_head = enc
@@ -541,7 +557,6 @@ fn tab_bar_custom_and_window_skip_none() {
 
 #[test]
 fn disk_cache_saves_loads_verifies_md5_and_prunes_old_versions() {
-    use md5::{Digest, Md5};
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -574,7 +589,7 @@ fn disk_cache_saves_loads_verifies_md5_and_prunes_old_versions() {
     let pkg10 = b"wxapkg-v10";
     let pkg11 = b"wxapkg-v11";
     let pkg12 = b"wxapkg-v12";
-    let md5_12 = hex::encode(Md5::digest(pkg12));
+    let md5_12 = hex::encode(wechat_protocol::crypto::md5(pkg12));
     cache
         .save_package_bytes("wx_cache_demo", 10, None, pkg10)
         .unwrap();
@@ -703,6 +718,46 @@ fn decode_js_operate_wx_data_decodes_scope_and_app_metadata() {
 }
 
 #[tokio::test]
+async fn phone_consent_is_single_use_and_local_packages_do_not_use_account_operations() {
+    let launch = MiniProgramLaunchContext {
+        app_id: "wx_offline".into(),
+        local_wxapkg_base64: Some("offline_fixture".into()),
+        ..Default::default()
+    };
+    let bytes = demo_pkg::build_demo_wxapkg_bytes().unwrap();
+    let mut session = MiniProgramSession::from_local_bytes("local".into(), launch, &bytes).unwrap();
+    session.pending_phone_auth = Some(PendingPhoneAuth::NeedsScopeConfirm {
+        token: "current".into(),
+        scope: "scope.userPhoneNumber".into(),
+        is_realtime: false,
+    });
+    assert!(session.take_phone_auth("").is_none());
+    assert!(session.take_phone_auth("previous").is_none());
+    assert!(session.take_phone_auth("current").is_some());
+    assert!(session.take_phone_auth("current").is_none());
+    assert!(prepare_phone_auth(&session.launch, &session.metadata, None)
+        .await
+        .is_err());
+    for method in [
+        "login",
+        "getSetting",
+        "operateWXData",
+        "requestPaymentPrepare",
+        "requestPaymentPoll",
+    ] {
+        let result =
+            invoke_stateless_bridge(&session.launch, &session.metadata, None, method, &json!({}))
+                .await
+                .unwrap();
+        assert!(!result.ok, "{method}");
+        assert!(result.result["errMsg"]
+            .as_str()
+            .unwrap()
+            .contains("offline"));
+    }
+}
+
+#[tokio::test]
 async fn confirm_phone_auth_returns_ok_payload_or_user_deny() {
     let launch = MiniProgramLaunchContext {
         app_id: "wx_demo".into(),
@@ -725,6 +780,22 @@ async fn confirm_phone_auth_returns_ok_payload_or_user_deny() {
     assert_eq!(allow_res.result["iv"], "iv_123");
     assert_eq!(allow_res.result["cloudID"], "cid_123");
 
+    for payload in [
+        PhoneAuthPayload::default(),
+        PhoneAuthPayload {
+            encrypted_data: "incomplete".into(),
+            ..Default::default()
+        },
+        parse_phone_auth_data(r#"{"err_no":1001,"code":"not-issued"}"#).1,
+        parse_phone_auth_data(r#"{"data":"{\"errcode\":2,\"code\":\"not-issued\"}"}"#).1,
+    ] {
+        let pending = PendingPhoneAuth::Ready {
+            token: "invalid".into(),
+            payload,
+        };
+        let invalid = confirm_phone_auth(&launch, None, pending, true).await;
+        assert!(!invalid.ok && invalid.result.get("code").is_none());
+    }
     let deny_res = confirm_phone_auth(&launch, None, pending_ok, false).await;
     assert!(!deny_res.ok);
     assert_eq!(deny_res.result["errMsg"], "getPhoneNumber:fail user deny");
@@ -2314,6 +2385,15 @@ fn h5auth_ext_transfer_websearch_codecs_and_json_parser() {
 
 #[test]
 fn wxaruntime_payment_codecs_and_parsers() {
+    for invalid in [
+        "<html>error: wx.errcode=405;</html>",
+        "wx.errcode=405oops;",
+        "wx.errcode=403;wx.errcode=405;",
+        r#"{"retCode":405,"errcode":403}"#,
+        r#"{"retCode":"405"}"#,
+    ] {
+        assert_eq!(crate::parse_wxaruntime_qrconnect_body(invalid), (-1, None));
+    }
     let account = sample_account();
     let req =
         crate::protocol::encode_get_runtime_session_request(&account, crate::WXA_RUNTIME_APP_ID)
@@ -2403,4 +2483,242 @@ fn wxaruntime_payment_codecs_and_parsers() {
         crate::parse_wxaruntime_qrconnect_body("wx.errcode=405;wx.transitiveData=\"td123\";"),
         (405, Some("td123".to_string()))
     );
+}
+
+#[test]
+fn single_scope_from_public_lib_and_settings_is_unambiguous() {
+    assert_eq!(
+        authorization_scope(&json!({"scope":["scope.record"]})),
+        Some("scope.record")
+    );
+    assert_eq!(
+        authorization_scope(&json!({"scope":"scope.userLocation"})),
+        Some("scope.userLocation")
+    );
+    for value in [
+        json!([]),
+        json!(["scope.camera", "scope.record"]),
+        json!([false]),
+        json!("scope."),
+        json!("scope.user Location"),
+        json!("userInfo"),
+    ] {
+        assert!(authorization_scope(&json!({"scope":value})).is_none());
+    }
+}
+
+#[test]
+fn nested_network_lists_override_flat_keys_and_revoke_explicitly() {
+    let mut meta = MiniProgramMetadata::default();
+    protocol::apply_attr_kv(
+        &mut meta,
+        "WxaAppInfo",
+        r#"{"RequestDomain":["https://old.example"],"Network":{"RequestDomain":["https://api.example"],"BizDomain":["https://site.example"],"TcpDomain":["tcp://stream.example:9001"],"UdpDomain":["udp://local.example:9090"],"WsRequestDomain":["wss://chat.example"]}}"#,
+    );
+    assert_eq!(meta.biz_domains, ["https://site.example"]);
+    assert_eq!(meta.ws_request_domains, ["wss://chat.example"]);
+    assert_eq!(meta.tcp_domains, ["tcp://stream.example:9001"]);
+    assert_eq!(meta.udp_domains, ["udp://local.example:9090"]);
+    let allowed =
+        |s: &str| permits_network_url(&url::Url::parse(s).unwrap(), &meta.request_domains);
+    assert!(allowed("https://api.example:443/v1"));
+    assert!(!allowed("https://api.example.invalid/"));
+    assert!(!allowed("https://api.example:8443/"));
+    assert!(!allowed("https://old.example/"));
+    assert!(!allowed("http://api.example/"));
+    protocol::apply_attr_kv(
+        &mut meta,
+        "WxaAppInfo",
+        r#"{"Network":{"RequestDomain":[]}}"#,
+    );
+    assert!(meta.request_domains.is_empty());
+    assert_eq!(meta.biz_domains, ["https://site.example"]);
+}
+
+#[test]
+fn module_alias_renderer_and_plugin_paths_are_bound_to_manifest() {
+    let config = wxapkg::parse_app_config(br#"{"renderer":"skyline","subPackages":[{"name":"catalog","root":"pages/catalog/"}],"page":{"pages/catalog/home.html":{"renderer":"skyline"}}}"#);
+    let mut package = MiniProgramPackage {
+        app_id: "wx_unit".into(),
+        files: Default::default(),
+        config,
+    };
+    assert_eq!(package.module_root("catalog"), Some("pages/catalog"));
+    assert_eq!(
+        package.module_root("/pages/catalog/"),
+        Some("pages/catalog")
+    );
+    assert!(package.module_root("missing").is_none());
+    assert!(!package.contains_module_code("pages/catalog"));
+    package
+        .files
+        .insert("/pages/catalog/home.webview.js".into(), b"void 0;".to_vec());
+    assert!(package.contains_module_code("pages/catalog"));
+    let plan = collect_dual_page_scripts(&package, "pages/catalog/home");
+    assert_eq!(plan["requestedRenderer"], "skyline");
+    assert_eq!(plan["scripts"][0], "/pages/catalog/home.webview.js");
+    let cfg = build_official_wx_config_json(&package, &MiniProgramLaunchContext::default(), None);
+    assert_eq!(
+        cfg["page"]["pages/catalog/home.html"]["renderer"],
+        "webview"
+    );
+    let mut plugin = MiniProgramPackage {
+        app_id: "wxplug".into(),
+        files: Default::default(),
+        config: Default::default(),
+    };
+    plugin
+        .files
+        .insert("/__plugin__/wxplug/page-frame.js".into(), vec![1]);
+    plugin
+        .files
+        .insert("/__plugins__/wxother/page-frame.js".into(), vec![2]);
+    package.merge_plugin("wxplug", plugin);
+    assert!(package
+        .get_file("/__plugins__/wxplug/page-frame.js")
+        .is_some());
+    assert!(package
+        .get_file("/__plugins__/wxother/page-frame.js")
+        .is_none());
+}
+
+#[tokio::test]
+async fn live_identity_never_falls_back_to_demo_or_unverified_plugins() {
+    let launch = MiniProgramLaunchContext {
+        app_id: "wx0123456789abcdef".to_owned(),
+        ..Default::default()
+    };
+    let mut meta = MiniProgramMetadata::default();
+    for method in [
+        "login",
+        "checkSession",
+        "getSetting",
+        "authorize",
+        "getUserProfile",
+        "getUserInfo",
+    ] {
+        let result = invoke_stateless_bridge(&launch, &meta, None, method, &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(!result.ok, "{method}");
+    }
+    let plugin = serde_json::json!({"plugins":[{"provider":"wx_provider","inner_version":3}]});
+    assert!(
+        !invoke_stateless_bridge(&launch, &meta, None, "verifyPlugin", &plugin)
+            .await
+            .unwrap()
+            .ok
+    );
+    meta.plugins.push(crate::protocol::WxaPluginInfo {
+        provider: "wx_provider".into(),
+        inner_version: 2,
+        ..Default::default()
+    });
+    assert!(
+        !invoke_stateless_bridge(&launch, &meta, None, "verifyPlugin", &plugin)
+            .await
+            .unwrap()
+            .ok
+    );
+    meta.plugins[0].inner_version = 3;
+    assert!(
+        invoke_stateless_bridge(&launch, &meta, None, "verifyPlugin", &plugin)
+            .await
+            .unwrap()
+            .ok
+    );
+    for raw in [
+        r#"{}"#,
+        r#"{"err_code":4,"userInfo":{"nickName":"bad"}}"#,
+        r#"{"data":{"errcode":1,"userInfo":{"nickName":"bad"}}}"#,
+        "invalid",
+    ] {
+        assert!(!crate::live_user_profile("getUserInfo", raw).ok);
+    }
+    let parsed = crate::live_user_profile(
+        "getUserProfile",
+        r#"{"err_code":0,"data":{"userInfo":{"nickName":"fixture"},"signature":"verified"}}"#,
+    );
+    assert!(parsed.ok);
+    assert_eq!(parsed.result["userInfo"]["nickName"], "fixture");
+    assert_eq!(parsed.result["signature"], "verified");
+}
+
+#[test]
+fn renderer_mixed_view_layout_uses_current_route_fallback_only() {
+    let config = wxapkg::parse_app_config(
+        br#"{
+        "pages":["pages/home","catalog/item","solo/root"],
+        "global":{"window":{"renderer":"skyline"}},
+        "page":{"catalog/item.html":{"window":{"renderer":"skyline","navigationStyle":"custom"}},
+                "solo/root":{"renderer":"webview"}},
+        "subPackages":[{"root":"catalog/"},{"root":"solo/","independent":true}]
+    }"#,
+    );
+    let mut pkg = MiniProgramPackage {
+        app_id: "wx_unit".into(),
+        files: Default::default(),
+        config,
+    };
+    for path in [
+        "/pageframe.js",
+        "/app-service.js",
+        "/catalog/common.app.js",
+        "/catalog/webview.app.js",
+        "/catalog/item.webview.js",
+        "/solo/webview.app.js",
+        "/solo/chunk_1.webview.js",
+        "/solo/chunk_0.webview.js",
+        "/solo/chunk_0.appservice.js",
+        "/solo/chunk_other/hidden.webview.js",
+    ] {
+        pkg.files.insert(path.into(), b"void 0;".to_vec());
+    }
+    pkg.files
+        .insert("/catalog/item.html".into(), b"<html></html>".to_vec());
+    let plan = collect_dual_page_scripts(&pkg, "/catalog/item.html?q=1");
+    assert_eq!(plan["requestedRenderer"], "skyline");
+    assert_eq!(
+        plan["scripts"],
+        json!([
+            "/pageframe.js",
+            "/catalog/common.app.js",
+            "/catalog/webview.app.js",
+            "/catalog/item.webview.js"
+        ])
+    );
+    let solo = collect_dual_page_scripts(&pkg, "solo/root");
+    assert_eq!(solo["requestedRenderer"], "webview");
+    assert_eq!(
+        solo["scripts"],
+        json!([
+            "/solo/webview.app.js",
+            "/solo/chunk_0.webview.js",
+            "/solo/chunk_1.webview.js"
+        ])
+    );
+    let cfg = build_official_wx_config_json(&pkg, &MiniProgramLaunchContext::default(), None);
+    assert_eq!(cfg["global"]["window"]["renderer"], "webview");
+    assert_eq!(
+        cfg["page"]["catalog/item.html"]["window"]["renderer"],
+        "webview"
+    );
+    assert_eq!(
+        cfg["page"]["catalog/item.html"]["window"]["navigationStyle"],
+        "custom"
+    );
+    assert_eq!(
+        collect_dual_page_scripts(&pkg, "pages/home")["requestedRenderer"],
+        "skyline"
+    );
+    pkg.files
+        .insert("/common.app.js".into(), b"var common=1".to_vec());
+    pkg.files
+        .insert("/webview.app.js".into(), b"var view=1".to_vec());
+    let cfg = build_official_wx_config_json(&pkg, &MiniProgramLaunchContext::default(), None);
+    assert_eq!(cfg["isLazyLoad"], false);
+    pkg.files
+        .insert("/appservice.app.js".into(), b"var split=1".to_vec());
+    let cfg = build_official_wx_config_json(&pkg, &MiniProgramLaunchContext::default(), None);
+    assert_eq!(cfg["isLazyLoad"], true);
 }

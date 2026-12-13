@@ -356,7 +356,7 @@ extension NativeWorkspace {
     func submitFriend(_ selected: FriendDiscovery, greeting: String, privacy: FriendPrivacy,
                       reviewed: ReviewedFriendSend?, permitted: () -> Bool) async -> FriendRequestOutcome {
         guard !Task.isCancelled, phase == .connected, let owner = link, !syncing, !discoveringFriend, !submittingFriend, !workingContactEdit,
-              selected.isValid, let ref = selected.reference, let proof = friendDiscovery,
+              selected.isValid, privacy.valid(for: selected.peer), let ref = selected.reference, let proof = friendDiscovery,
               proof.match == selected, ContinuousClock.now < proof.until,
               FriendDiscovery.validGreeting(greeting), permitted(),
               let journal = try? friendRequestJournal()
@@ -384,6 +384,7 @@ extension NativeWorkspace {
         do {
             let reply = try await owner.call(["action":"send_friend_request", "intent":intent])
             switch reply.kind {
+            case "friend_request_added": outcome = .added
             case "friend_request_accepted": outcome = .accepted
             case "rejected": outcome = .rejected
             case "not_submitted": outcome = .notSubmitted
@@ -409,7 +410,7 @@ extension NativeWorkspace {
                                         privacy: FriendPrivacy, permitted: () -> Bool) async -> FriendRequestOutcome {
         guard !Task.isCancelled, phase == .connected, let owner = link,
               !syncing, !discoveringFriend, !submittingFriend, !workingContactEdit, let packet = request.protectedPacket,
-              inbox?.ownsPendingAcceptance(record, request: request) == true,
+              privacy.valid(for: request.peer), inbox?.ownsPendingAcceptance(record, request: request) == true,
               permitted() else { return .notSubmitted }
         let leaseToken = lease
         submittingFriend = true
@@ -475,6 +476,58 @@ extension NativeWorkspace {
         receptionWake?.signal()
         if inbox.snapshot.directory?.contacts[account] == nil, receiving(owner, request, generation) {
             _ = await refreshContact(account)
+        }
+    }
+
+    func readDirectoryTools(_ peer: String, in store: DemoStore) async throws -> DirectoryToolSnapshot {
+        let session = lease, generation = receptionGeneration
+        guard let owner = link, inbox === store, store.snapshot.account == account,
+              store.canOpenDirectoryTools(peer), !workingContactEdit, !updatingOpenIMContacts,
+              generation != 0, receiving(owner, session, generation) else { throw NativeIssue.unavailable }
+        workingContactEdit = true
+        defer { workingContactEdit = false }
+        let reply = try await owner.call(["action":"directory_tools", "generation":generation,
+                                          "account":account, "peer":peer])
+        guard receiving(owner, session, generation), acceptsRead(reply, owner: owner, request: session),
+              inbox === store, reply.account == account, reply.kind == "directory_tools",
+              let read = reply.directoryTools, store.applyDirectoryTools(read, for: peer)
+        else { throw NativeIssue.invalidReply }
+        return read
+    }
+
+    func submitDirectoryTool(_ change: DirectoryToolChange, from read: DirectoryToolSnapshot,
+                             in store: DemoStore) async -> (GroupEditStatus, DirectoryToolSnapshot?) {
+        let session = lease, generation = receptionGeneration
+        guard let owner = link, inbox === store, store.snapshot.account == account,
+              !workingContactEdit, !submittingFriend, !updatingOpenIMContacts, !syncing,
+              activeScopedSends == 0, generation != 0, receiving(owner, session, generation),
+              let data = try? JSONEncoder().encode(change),
+              let wire = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let attempt = store.reserveDirectoryEdit(change, from: read)
+        else { return (.notSubmitted, nil) }
+        workingContactEdit = true
+        activeScopedSends += 1
+        defer { workingContactEdit = false; activeScopedSends -= 1 }
+        let intent: [String: Any] = [
+            "account":account, "peer":read.peer, "operation":attempt.operation,
+            "expected_version":read.version, "change":wire
+        ]
+        guard let reply = try? await owner.call(["action":"edit_directory", "generation":generation, "intent":intent]),
+              receiving(owner, session, generation), inbox === store, acceptsRead(reply, owner: owner, request: session),
+              reply.kind == "directory_outcome", reply.account == account, let result = reply.directoryOutcome,
+              result.operation == attempt.operation, store.pendingDirectoryTool(read.peer) == attempt
+        else { return (.needsReview,nil) }
+        switch result.status {
+        case .confirmed, .stale:
+            guard let after = result.observed, result.status != .confirmed || change.matches(after),
+                  store.applyDirectoryTools(after, for: read.peer, completed: attempt)
+            else { return (.needsReview, nil) }
+            return (result.status,after)
+        case .notSubmitted, .rejected:
+            guard result.observed == nil, store.releaseDirectoryReview(attempt) else { return (.needsReview,nil) }
+            return (result.status,nil)
+        case .needsReview:
+            return (.needsReview,nil)
         }
     }
 
@@ -551,69 +604,83 @@ extension NativeWorkspace {
         if inbox.directoryStatus == .updated || (pageLimit > 1 && inbox.directoryStatus == .partial) {
             directoryNameRound = UUID()
         }
-        await syncOpenIMContacts(force: true)
+        if pageLimit > 1 { await syncOpenIMContacts(force: true) }
     }
 
-    func syncOpenIMContacts(force: Bool = false) async {
+    func syncOpenIMContacts(force: Bool = false, notify: UInt32? = nil, legacy: Bool = false,
+                            refreshOnly: Bool = false) async {
         guard !Task.isCancelled, phase == .connected, let owner = link, let inbox,
-              receptionGeneration != 0 else { return }
-        if updatingOpenIMContacts { return }
+              receptionGeneration != 0, inbox.hasOpenLiveInbox, !inbox.moreMessagesPending,
+              !syncing, !syncingMomentsInteractions, !updatingOpenIMContacts else { return }
         let request = lease, generation = receptionGeneration
-        if !force && openIMContactsSyncedLease == request { return }
-        openIMContactsSyncedLease = request
+        let login = !legacy && !refreshOnly && notify == nil
+        if !force && login && openIMContactsSyncedLease == request { return }
         updatingOpenIMContacts = true
         openIMSyncError = nil
         defer { updatingOpenIMContacts = false }
-        guard receiving(owner, request, generation) else {
-            if openIMContactsSyncedLease == request { openIMContactsSyncedLease = nil }
-            return
-        }
+        // Sign-in: 810, then 15031. Separate durable commits, so failure of
+        // the second read does not discard an already applied message key.
+        let streams = login ? [true, false] : [legacy]
         do {
-            let reply = try await owner.call([
-                "action": "sync_openim_contacts",
-                "generation": generation,
-                "message_cursor": inbox.snapshot.cursor
-            ])
-            guard receiving(owner, request, generation), self.inbox === inbox else { return }
-            guard acceptsRead(reply, owner: owner, request: request), reply.kind == "openim_contacts" else {
-                if openIMContactsSyncedLease == request { openIMContactsSyncedLease = nil }
-                openIMSyncError = reply.error ?? AppLanguage.text("企业微信同步返回异常")
-                return
-            }
-            let rows = reply.directoryNames ?? []
-            var priorDigests: [String: String] = [:]
-            for row in rows {
-                if let digest = inbox.snapshot.directory?.contacts[row.id]?.avatarDigest {
-                    priorDigests[row.id] = digest
+            for useShared in streams {
+                guard receiving(owner, request, generation), self.inbox === inbox,
+                      !inbox.moreMessagesPending else { return }
+                let prior = inbox.snapshot.cursor
+                var options: [String: Any] = [
+                    "account": account, "legacy": useShared, "refresh_only": refreshOnly,
+                    "contact_cursor": inbox.snapshot.directory?.openIMContactCursor ?? [],
+                    "refresh": inbox.snapshot.directory?.openIMRefresh ?? []
+                ]
+                if let notify { options["notify"] = notify }
+                let reply = try await owner.call([
+                    "action": "sync_openim_contacts", "options": options,
+                    "generation": generation, "message_cursor": prior
+                ])
+                guard receiving(owner, request, generation), self.inbox === inbox else { return }
+                guard acceptsRead(reply, owner: owner, request: request, source: useShared ? "openIM" : "openIMContacts"),
+                      reply.kind == "openim_contacts", reply.account == account,
+                      let contacts = reply.openIMContactCursor, let shared = reply.sharedCursor,
+                      useShared || shared == prior, let deleted = reply.openIMDeleted,
+                      let rows = reply.directoryNames, let refresh = reply.openIMRefresh else {
+                    openIMSyncError = reply.error ?? AppLanguage.text("企业微信同步返回异常")
+                    return
                 }
-            }
-            let remembered = inbox.rememberOpenIMContacts(rows)
-            #if os(iOS)
-            if remembered {
-                var invalidated = false
+                var priorDigests: [String: String] = [:]
                 for row in rows {
-                    if invalidateAvatarIfDigestChanged(
-                        peer: row.id,
-                        previousDigest: priorDigests[row.id],
-                        newDigest: row.avatarDigest,
-                        bumpEpoch: false
-                    ) {
-                        invalidated = true
+                    if let digest = inbox.snapshot.directory?.contacts[row.id]?.avatarDigest {
+                        priorDigests[row.id] = digest
                     }
                 }
-                if invalidated {
-                    avatarEpoch = UUID()
+                let remembered = inbox.rememberOpenIMContacts(rows, deleted: deleted,
+                                                               contactCursor: contacts,
+                                                               checkpoint: (prior, shared, useShared), refresh: refresh)
+                guard remembered else {
+                    openIMSyncError = AppLanguage.text("企业微信联系人未能保存，请稍后刷新。")
+                    return
                 }
+                owner.updatePushCursor(shared, generation: generation)
+                #if os(iOS)
+                do {
+                    var invalidated = false
+                    for row in rows {
+                        if invalidateAvatarIfDigestChanged(
+                            peer: row.id,
+                            previousDigest: priorDigests[row.id],
+                            newDigest: row.avatarDigest,
+                            bumpEpoch: false
+                        ) {
+                            invalidated = true
+                        }
+                    }
+                    if invalidated {
+                        avatarEpoch = UUID()
+                    }
+                }
+                #endif
             }
-            #else
-            _ = remembered
-            #endif
-            openIMSyncError = nil
-            if !force && rows.isEmpty && openIMContactsSyncedLease == request {
-                openIMContactsSyncedLease = nil
-            }
+            if login { openIMContactsSyncedLease = request }
         } catch {
-            if openIMContactsSyncedLease == request { openIMContactsSyncedLease = nil }
+            guard receiving(owner, request, generation), self.inbox === inbox else { return }
             openIMSyncError = error.localizedDescription
         }
     }
@@ -1101,37 +1168,11 @@ extension NativeWorkspace {
         }
     }
 
-    func setGroupAnnouncement(room: String, text: String) async -> Result<Void, GroupActionError> {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, GroupManagementSnapshot.validAnnouncement(trimmed) else {
-            return .failure(.init(message: AppLanguage.text("群公告内容不能为空或包含不支持的字符")))
-        }
-        guard phase == .connected, let owner = link, let inbox,
-              GroupCreationDraft.validRoom(room), inbox.isKnownIdentity(room) else {
-            return .failure(.init(message: AppLanguage.text("当前未连接账号")))
-        }
-        let request = lease
-        let generation = receptionGeneration
-        guard generation != 0 else { return .failure(.init(message: AppLanguage.text("会话未就绪"))) }
-        do {
-            let reply = try await owner.call([
-                "action": "set_group_announcement",
-                "generation": generation,
-                "room": room,
-                "announcement": trimmed,
-            ])
-            guard current(owner, request),
-                  reply.kind == "group_announcement_set", reply.accepted == true else {
-                return .failure(.init(message: reply.error ?? AppLanguage.text("发布群公告失败")))
-            }
-            return .success(())
-        } catch {
-            return .failure(.init(message: error.localizedDescription))
-        }
-    }
-
     func setGroupRemark(room: String, remark: String) async -> Result<Void, GroupActionError> {
         let trimmed = remark.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard GroupChange.validRemark(trimmed) else {
+            return .failure(.init(message: AppLanguage.text("群备注最多 256 字节，不能包含换行或控制字符。")))
+        }
         guard phase == .connected, let owner = link, let inbox,
               GroupCreationDraft.validRoom(room), inbox.isKnownIdentity(room) else {
             return .failure(.init(message: AppLanguage.text("当前未连接账号")))
@@ -1321,9 +1362,10 @@ extension NativeWorkspace {
             throw NSError(domain: "MiniProgram", code: -2, userInfo: [NSLocalizedDescriptionKey: "会话状态已变更"])
         }
         var enriched = launch
-        if enriched.accountUsername == nil || enriched.accountUsername?.isEmpty == true {
-            enriched.accountUsername = account
+        guard enriched.accountUsername?.isEmpty != false || enriched.accountUsername == account else {
+            throw NSError(domain: "MiniProgram", code: -2, userInfo: [NSLocalizedDescriptionKey: "小程序所属账号已变更"])
         }
+        enriched.accountUsername = account
         if enriched.accountDisplayName == nil || enriched.accountDisplayName?.isEmpty == true {
             enriched.accountDisplayName = accountDisplayName
         }
@@ -1363,34 +1405,27 @@ extension NativeWorkspace {
     }
 
     func makeMiniProgramAssetLoader() -> MiniProgramAssetLoader {
-        let owner = link
-        let generation = receptionGeneration
-        return { sessionId, path in
-            guard !Task.isCancelled, let owner, generation != 0 else { return nil }
-            let reply = try await owner.callForwarded([
-                "action": "miniprogram_asset",
-                "generation": generation,
-                "session_id": sessionId,
-                "path": path
-            ])
-            guard reply.kind == "miniprogram_asset",
-                  let mime = reply.mime,
-                  let bodyBase64 = reply.bodyBase64 else { return nil }
-            return MiniProgramAssetPayload(mime: mime, bodyBase64: bodyBase64)
+        let request = lease
+        return { [weak self] sessionId, path in
+            // A foreground transition may advance the generation without
+            // replacing this account lease. Refresh only within that lease.
+            guard let self, await self.lease == request else { return nil }
+            return try await self.readMiniProgramAsset(sessionId: sessionId, path: path, requiredLease: request)
         }
     }
 
-    func readMiniProgramAsset(sessionId: String, path: String) async throws -> MiniProgramAssetPayload? {
-        guard !Task.isCancelled, phase == .connected, let owner = link,
-              receptionGeneration != 0 else { return nil }
-        let generation = receptionGeneration
+    func readMiniProgramAsset(sessionId: String, path: String, requiredLease: UUID? = nil) async throws -> MiniProgramAssetPayload? {
+        guard !Task.isCancelled, phase == .connected, let owner = link, appInForeground,
+              requiredLease == nil || requiredLease == lease, receptionGeneration != 0 else { return nil }
+        let generation = receptionGeneration, request = lease
         let reply = try await owner.callForwarded([
             "action": "miniprogram_asset",
             "generation": generation,
             "session_id": sessionId,
             "path": path
         ])
-        guard reply.kind == "miniprogram_asset",
+        guard receiving(owner, request, generation), acceptsRead(reply, owner: owner, request: request),
+              reply.kind == "miniprogram_asset",
               let mime = reply.mime,
               let bodyBase64 = reply.bodyBase64 else { return nil }
         return MiniProgramAssetPayload(mime: mime, bodyBase64: bodyBase64)
@@ -1401,8 +1436,12 @@ extension NativeWorkspace {
               receptionGeneration != 0 else {
             return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"bridge:fail offline"}"#, error: "offline")
         }
-        let generation = receptionGeneration
-        let paramsObj = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) ?? [:]
+        let generation = receptionGeneration, request = lease
+        let directoryAction = method == "updateUsageRecord" || method == "clearCache"
+        guard receiving(owner, request, generation), directoryAction || !sessionId.isEmpty,
+              let paramsObj = try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8)) as? [String: Any] else {
+            return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"bridge:fail invalid session or input"}"#)
+        }
         do {
             let reply = try await owner.call([
                 "action": "miniprogram_bridge",
@@ -1411,6 +1450,10 @@ extension NativeWorkspace {
                 "method": method,
                 "params": paramsObj
             ])
+            guard !Task.isCancelled, receiving(owner, request, generation),
+                  acceptsRead(reply, owner: owner, request: request) else {
+                return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"bridge:fail stale session"}"#)
+            }
             if reply.kind == "miniprogram_bridge" {
                 return MiniProgramBridgeResult(
                     ok: reply.ok ?? false,

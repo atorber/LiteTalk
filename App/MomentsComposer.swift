@@ -1,3 +1,4 @@
+import ChatCore
 import CoreLocation
 import MapKit
 import PhotosUI
@@ -13,18 +14,18 @@ enum MomentVisibilityMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .friends: "公开"
-        case .onlyMe: "私密"
-        case .visibleTo: "部分可见"
-        case .hiddenFrom: "不给谁看"
+        case .friends: AppLanguage.text("公开")
+        case .onlyMe: AppLanguage.text("私密")
+        case .visibleTo: AppLanguage.text("部分可见")
+        case .hiddenFrom: AppLanguage.text("不给谁看")
         }
     }
     var subtitle: String {
         switch self {
-        case .friends: "所有朋友可见"
-        case .onlyMe: "仅自己可见"
-        case .visibleTo: "选中的标签和联系人可见"
-        case .hiddenFrom: "选中的标签和联系人不可见"
+        case .friends: AppLanguage.text("所有朋友可见")
+        case .onlyMe: AppLanguage.text("仅自己可见")
+        case .visibleTo: AppLanguage.text("选中的标签和联系人可见")
+        case .hiddenFrom: AppLanguage.text("选中的标签和联系人不可见")
         }
     }
     var wireValue: String {
@@ -87,9 +88,9 @@ struct MomentDraft {
     var audienceError: String? {
         switch visibility {
         case .visibleTo where visibleTagIDs.isEmpty && visibleUserIDs.isEmpty:
-            return "请至少选择一个可见的标签或联系人。"
+            return AppLanguage.text("请至少选择一个可见的标签或联系人。")
         case .hiddenFrom where hiddenTagIDs.isEmpty && hiddenUserIDs.isEmpty:
-            return "请至少选择一个不可见的标签或联系人。"
+            return AppLanguage.text("请至少选择一个不可见的标签或联系人。")
         default:
             return nil
         }
@@ -97,12 +98,12 @@ struct MomentDraft {
 
     func visibilitySummary(store: DemoStore?) -> String {
         switch visibility {
-        case .friends: return "公开（所有朋友）"
-        case .onlyMe: return "仅自己"
+        case .friends: return AppLanguage.text("公开（所有朋友）")
+        case .onlyMe: return AppLanguage.text("仅自己")
         case .visibleTo:
-            return "部分可见 · \(audienceDetail(tagIDs: visibleTagIDs, userIDs: visibleUserIDs, store: store))"
+            return AppLanguage.text("部分可见 · \(audienceDetail(tagIDs: visibleTagIDs, userIDs: visibleUserIDs, store: store))")
         case .hiddenFrom:
-            return "不给谁看 · \(audienceDetail(tagIDs: hiddenTagIDs, userIDs: hiddenUserIDs, store: store))"
+            return AppLanguage.text("不给谁看 · \(audienceDetail(tagIDs: hiddenTagIDs, userIDs: hiddenUserIDs, store: store))")
         }
     }
 
@@ -122,19 +123,14 @@ struct MomentDraft {
         let tagNames = (store?.contactLabels() ?? []).filter { tagIDs.contains($0.id) }.map(\.name)
         var parts: [String] = []
         if !tagIDs.isEmpty {
-            parts.append(tagNames.isEmpty ? "\(tagIDs.count) 个标签" : tagNames.prefix(2).joined(separator: "、") + (tagNames.count > 2 ? " 等\(tagIDs.count)个标签" : ""))
+            parts.append(tagNames.isEmpty ? AppLanguage.text("\(tagIDs.count) 个标签") : tagNames.prefix(2).joined(separator: "、") + (tagNames.count > 2 ? AppLanguage.text(" 等\(tagIDs.count)个标签") : ""))
         }
         if !userIDs.isEmpty {
-            parts.append("\(userIDs.count) 位联系人")
+            parts.append(AppLanguage.text("\(userIDs.count) 位联系人"))
         }
-        return parts.isEmpty ? "未选择" : parts.joined(separator: " + ")
+        return parts.isEmpty ? AppLanguage.text("未选择") : parts.joined(separator: " + ")
     }
 
-    static func makeClientId() -> String {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        for i in bytes.indices { bytes[i] = UInt8.random(in: 0...255) }
-        return bytes.map { String(format: "%02x", $0) }.joined()
-    }
 }
 struct MomentDraftMedia: Identifiable {
     enum Payload { case image(OutgoingPicture, firstFrameOnly: Bool), video(OutgoingVideo) }
@@ -169,6 +165,10 @@ struct MomentComposer: View {
     let onPendingChanged: () -> Void
     let onReconcilePending: () async -> Void
     let onNotice: (String) -> Void
+    // A Mini Program share owns its card and a separate, session-bound draft.
+    var miniProgramLease: UUID? = nil
+    var finishMiniProgram: ((MiniProgramShareOutcome) -> Void)? = nil
+    var onMiniProgramSubmission: ((UUID) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scene
     @State private var selection: [PhotosPickerItem] = []
@@ -183,14 +183,30 @@ struct MomentComposer: View {
     @State private var showingLocation = false
     @State private var showingMentions = false
     @State private var showingShareCard = false
+    @State private var choosingNote = false
     private let itemLimit = 9
     private let byteLimit = 64 * 1024 * 1024
 
     private var connected: Bool { workspace.phase == .connected && workspace.appInForeground && scene == .active }
     private var canPublish: Bool {
-        connected && ledgerAvailable && !hasPendingPublish && !importing && !publishing && draft.validation.isReady && draft.audienceError == nil
+        if let miniProgramLease {
+            guard workspace.lease == miniProgramLease, case .miniProgram(let request) = draft.shareCard,
+                  workspace.account == request.account, request.isTimeline, workspace.canAccessPairingData else { return false }
+        } else if case .miniProgram = draft.shareCard { return false }
+        if case .favoriteNote(let note) = draft.shareCard {
+            guard note.matches(account: workspace.account, lease: workspace.lease, generation: workspace.receptionGeneration),
+                  workspace.displayedFavoritesInbox != nil else { return false }
+        }
+        return connected && ledgerAvailable && !hasPendingPublish && !importing && !publishing && draft.validation.isReady && draft.audienceError == nil
     }
+    private func canSelectNote(_ note: MomentFavoriteNote) -> Bool {
+        connected && !importing && !publishing && miniProgramLease == nil && draft.media.isEmpty &&
+            draft.shareCard == nil && note.matches(account: workspace.account, lease: workspace.lease,
+                                                   generation: workspace.receptionGeneration)
+    }
+
     private var remainingSelectionSlots: Int {
+        if draft.shareCard?.kind == .photoArticle { return draft.media.isEmpty ? 1 : 0 }
         if draft.videoCount > 0 || draft.shareCard != nil { return 0 }
         return max(0, itemLimit - draft.media.count)
     }
@@ -211,7 +227,7 @@ struct MomentComposer: View {
                         if let card = draft.shareCard {
                             Text("\(card.kind.title) · 分享卡片").font(.subheadline)
                         } else {
-                            Text("\(draft.kind.rawValue) · \(draft.media.count) 项媒体").font(.subheadline)
+                            Text("\(Text(LocalizedStringKey(draft.kind.rawValue))) · \(draft.media.count) 项媒体").font(.subheadline)
                         }
                         Spacer()
                         Text("\(draft.text.utf8.count) / 16384 字节")
@@ -221,19 +237,28 @@ struct MomentComposer: View {
                         shareCardPreview(card)
                     }
                     if !draft.media.isEmpty { mediaGrid }
-                    if draft.shareCard == nil {
+                    let photoArticle = draft.shareCard?.kind == .photoArticle
+                    if draft.shareCard == nil || (photoArticle && draft.media.isEmpty) {
+                        let hasPictures = draft.imageCount > 0
                         PhotosPicker(selection: $selection, maxSelectionCount: max(1, remainingSelectionSlots),
                                      selectionBehavior: .ordered,
-                                     matching: draft.imageCount > 0 ? .images : .any(of: [.images, .videos]),
+                                     matching: (photoArticle || hasPictures) ? .images : .any(of: [.images, .videos]),
                                      preferredItemEncoding: .current) {
-                            Label(draft.imageCount > 0 ? "继续添加图片（最多 9 张）" : "添加图片或视频",
+                            Label(photoArticle ? "选择一张图集封面" : hasPictures ? "继续添加图片（最多 9 张）" : "添加图片或视频",
                                   systemImage: "plus.rectangle.on.rectangle")
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .modifier(MomentComposerGlass())
                         .disabled(importing || publishing || remainingSelectionSlots == 0)
                     }
-                    if draft.media.isEmpty {
+                    if draft.media.isEmpty && miniProgramLease == nil && draft.shareCard == nil {
+                        Button { choosingNote = true } label: {
+                            Label("分享收藏笔记", systemImage: "note.text").frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .modifier(MomentComposerGlass())
+                        .disabled(importing || publishing || !connected || workspace.displayedFavoritesInbox == nil)
+                    }
+                    if draft.media.isEmpty && miniProgramLease == nil && draft.shareCard?.kind != .favoriteNote {
                         Button {
                             showingShareCard = true
                         } label: {
@@ -261,16 +286,20 @@ struct MomentComposer: View {
                     }
                     if let issue { Text(verbatim: issue).font(.footnote).foregroundStyle(.orange).textSelection(.enabled) }
                     audienceCard
-                    Text("支持纯文字、1–9 张图片（可配文字）、单个视频（可配文字），以及网页链接、公众号文章、视频号、音乐与听一听卡片。草稿仅保留在当前账号会话中，仅在点击确认发表后提交一次，结果不明不会自动重发。")
+                    Text("可以发表文字、最多 9 张照片、单个视频或分享卡片。公众号图集需选一张封面，收藏笔记将分享全文和附件。草稿只保留在当前账号会话中。确认后仅提交一次。")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("清空草稿", role: .destructive) { confirmDiscard = true }
-                        .disabled(importing || publishing || draft.kind == .empty)
+                        .disabled(importing || publishing || draft.kind == .empty || miniProgramLease != nil)
                 }.padding(20)
             }
             .navigationTitle("编辑朋友圈")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("返回") { dismiss() }.disabled(publishing) }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("返回") {
+                        if let finishMiniProgram { finishMiniProgram(.cancelled) } else { dismiss() }
+                    }.disabled(publishing)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("发表") { confirmPublish = true }
                         .disabled(!canPublish)
@@ -287,9 +316,10 @@ struct MomentComposer: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                let remindNote = draft.visibility != .onlyMe && !draft.remindUserIDs.isEmpty ? " · 提醒 \(draft.remindUserIDs.count) 人" : ""
-                let locationNote = draft.location.map { " · 位置：\($0.displayLabel)" } ?? ""
-                Text("可见范围：\(draft.visibilitySummary(store: workspace.messageInboxForDisplay))\(locationNote)\(remindNote) · 类型：\(draft.kind.rawValue)。提交一次，结果不明时不会自动重发。")
+                let remindNote = draft.visibility != .onlyMe && !draft.remindUserIDs.isEmpty ? AppLanguage.text(" · 提醒 \(draft.remindUserIDs.count) 人") : ""
+                let locationNote = draft.location.map { AppLanguage.text(" · 位置：\($0.displayLabel)") } ?? ""
+                let noteWarning = draft.shareCard?.kind == .favoriteNote ? AppLanguage.text("将分享笔记全文及所列附件。") : ""
+                Text("可见范围：\(draft.visibilitySummary(store: workspace.messageInboxForDisplay))\(locationNote)\(remindNote) · 类型：\(Text(LocalizedStringKey(draft.kind.rawValue)))。\(noteWarning)提交一次，结果不明时不会自动重发。")
             }
             .sheet(isPresented: $showingVisibility) {
                 MomentVisibilitySheet(workspace: workspace, draft: $draft)
@@ -299,6 +329,15 @@ struct MomentComposer: View {
             }
             .sheet(isPresented: $showingMentions) {
                 MomentMentionPickerSheet(workspace: workspace, selectedIDs: $draft.remindUserIDs)
+            }
+            .sheet(isPresented: $choosingNote) {
+                if let store = workspace.displayedFavoritesInbox {
+                    MomentNotePicker(workspace: workspace, inbox: store) { note in
+                        guard canSelectNote(note) else { return }
+                        draft.shareCard = .favoriteNote(note)
+                        choosingNote = false
+                    }
+                }
             }
             .sheet(isPresented: $showingShareCard) {
                 MomentShareCardSheet(card: $draft.shareCard)
@@ -329,19 +368,28 @@ struct MomentComposer: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(card.displayTitle)
                     .font(.subheadline.weight(.medium))
-                    .lineLimit(2)
+                    .lineLimit(miniProgramLease == nil ? 2 : nil)
                 Text(card.displaySubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(miniProgramLease == nil ? 1 : nil)
+                if case .favoriteNote(let note) = card, !note.matches(account: workspace.account,
+                    lease: workspace.lease, generation: workspace.receptionGeneration) {
+                    Text("会话已变化，请移除后重新选择笔记。").font(.footnote).foregroundStyle(.orange)
+                }
+                if case .miniProgram(let request) = card {
+                    Text(verbatim: request.desc).font(.footnote)
+                    Text(verbatim: request.username).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Button("移除", role: .destructive) {
-                draft.shareCard = nil
+            if miniProgramLease == nil {
+                Button("移除", role: .destructive) {
+                    if card.kind == .photoArticle { draft.media.removeAll() }
+                    draft.shareCard = nil
+                }
+                    .font(.caption).buttonStyle(.bordered).disabled(importing || publishing)
             }
-            .font(.caption)
-            .buttonStyle(.bordered)
-            .disabled(publishing)
         }
         .padding(12)
         .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
@@ -455,6 +503,9 @@ struct MomentComposer: View {
                     media = .init(payload: .image(picked.picture, firstFrameOnly: picked.firstFrameOnly))
                 }
                 guard !Task.isCancelled, workspace.lease == lease, workspace.account == account else { return }
+                if draft.shareCard?.kind == .photoArticle && (media.isVideo || !draft.media.isEmpty) {
+                    issue = AppLanguage.text("图集仅使用一张静态封面。"); return
+                }
                 if media.isVideo && (draft.imageCount > 0 || draft.videoCount > 0) {
                     issue = "单条朋友圈仅支持 1 个视频，且不可与图片混发，未加入其余视频。"
                     return
@@ -480,19 +531,14 @@ struct MomentComposer: View {
         let account = workspace.account
         let lease = workspace.lease
         let operation = UUID()
-        let clientId = MomentDraft.makeClientId()
-        let record = MomentsPending(
-            id: operation,
-            account: account,
-            post: "publish:\(clientId)",
-            kind: "publish",
-            createdAt: .now,
-            contentDigest: MomentsPending.contentDigest(for: draft.text),
-            mediaCount: draft.shareCard != nil ? 0 : draft.media.count,
-            hasShareCard: draft.shareCard != nil
-        )
+        let createdAt: UInt32
         do {
-            try ledger.reserve(record)
+            createdAt = try ledger.reservePublishTime(account: account)
+            // This UUID is only a local operation key, not the wire client ID.
+            let nonce = operation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            try ledger.reserve(.init(id: operation, account: account, post: "publish:\(nonce)",
+                                     kind: "publish", createdAt: Date(timeIntervalSince1970: Double(createdAt))))
+            onMiniProgramSubmission?(operation)
             onPendingChanged()
         } catch {
             issue = "无法保存发布操作记录，未提交。"
@@ -500,7 +546,7 @@ struct MomentComposer: View {
             return
         }
         do {
-            let reply = try await workspace.publishMoment(draft: draft, operation: operation, clientId: clientId)
+            let reply = try await workspace.publishMoment(draft: draft, operation: operation, createdAt: createdAt)
             guard let outcome = reply.momentsPublishOutcome else { throw NativeIssue.invalidReply }
             if outcome.canFinishSubmission(archivePersisted: false) {
                 try? ledger.finish(operation, account: account)
@@ -518,29 +564,27 @@ struct MomentComposer: View {
                 let message = outcome.userMessage(archivePersisted: archivePersisted)
                 draft = MomentDraft()
                 onNotice(message)
-                dismiss()
+                if let finishMiniProgram { finishMiniProgram(.accepted) } else { dismiss() }
                 return
             }
             if outcome.status == "accepted_sync_pending", let postId = outcome.postId {
-                try? ledger.updateExpectedPostId(operation, account: account, postId: postId)
+                try ledger.updateExpectedPostId(operation, account: account, postId: postId)
                 onPendingChanged()
-            }
-            if outcome.status == "accepted_sync_pending" || outcome.status == "needs_review" {
                 await onReconcilePending()
                 guard workspace.account == account, workspace.lease == lease else { return }
-                let stillPending = (try? ledger.read().contains { $0.id == operation && $0.account == account }) ?? true
-                if !stillPending {
-                    let publishedMatched = workspace.momentsFeed.snapshot?.posts.contains {
-                        record.matchesPublishedPost($0, ownAccount: account)
-                    } ?? false
-                    if publishedMatched || outcome.status == "accepted_sync_pending" {
-                        draft = MomentDraft()
-                        dismiss()
-                        return
-                    }
-                    issue = "已向微信核对：该朋友圈未发出，已解除锁定（未自动重发）。"
+                if try !ledger.read().contains(where: { $0.id == operation && $0.account == account }) {
+                    draft = MomentDraft()
+                    if let finishMiniProgram { finishMiniProgram(.accepted) } else { dismiss() }
                     return
                 }
+            }
+            if let finishMiniProgram {
+                switch outcome.status {
+                case "not_submitted": finishMiniProgram(.unavailable)
+                case "rejected": finishMiniProgram(.rejected)
+                default: finishMiniProgram(.uncertain)
+                }
+                return
             }
             let message = outcome.userMessage(archivePersisted: archivePersisted)
             issue = message
@@ -548,23 +592,9 @@ struct MomentComposer: View {
                 onNotice(message)
             }
         } catch {
-            if workspace.account == account {
-                await onReconcilePending()
-                guard workspace.account == account, workspace.lease == lease else { return }
-                let stillPending = (try? ledger.read().contains { $0.id == operation && $0.account == account }) ?? true
-                if !stillPending {
-                    let publishedMatched = workspace.momentsFeed.snapshot?.posts.contains {
-                        record.matchesPublishedPost($0, ownAccount: account)
-                    } ?? false
-                    if publishedMatched {
-                        draft = MomentDraft()
-                        dismiss()
-                        return
-                    }
-                    issue = "已向微信核对：该朋友圈未发出，已解除锁定（未自动重发）。"
-                    return
-                }
+            if workspace.account == account, workspace.lease == lease {
                 onPendingChanged()
+                if let finishMiniProgram { finishMiniProgram(.uncertain); return }
                 let message = "连接或结果读取失败，暂未能联系微信核对；已锁定发布入口，不会自动重发。"
                 issue = message
                 onNotice(message)
@@ -1194,6 +1224,9 @@ private struct MomentShareCardSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var kind: MomentDraftShareCardKind = .link
+    @State private var photoCount = 1
+    @State private var litePath = ""
+    @State private var liteQuery = ""
     @State private var title = ""
     @State private var subtitle = ""
     @State private var url = ""
@@ -1210,8 +1243,16 @@ private struct MomentShareCardSheet: View {
     @State private var asInvite = false
     @State private var showOptional = false
 
-    private var candidate: MomentDraftShareCard {
+    private var candidate: MomentDraftShareCard? {
         switch kind {
+        case .miniProgram, .favoriteNote: nil
+        case .photoArticle:
+            .photoArticle(title: title, url: url.trimmingCharacters(in: .whitespacesAndNewlines),
+                          account: sourceUsername, name: sourceName, count: UInt32(photoCount))
+        case .liteApp:
+            .liteApp(title: title, description: subtitle, appID: appID, path: litePath, query: liteQuery,
+                     url: url.trimmingCharacters(in: .whitespacesAndNewlines),
+                     thumbURL: secondaryURL.trimmingCharacters(in: .whitespacesAndNewlines))
         case .link:
             .link(title: title, description: subtitle, url: url, thumbURL: secondaryURL, sourceName: sourceName)
         case .article:
@@ -1240,7 +1281,7 @@ private struct MomentShareCardSheet: View {
             Form {
                 Section("卡片类型") {
                     Picker("类型", selection: $kind) {
-                        ForEach(MomentDraftShareCardKind.allCases) { item in
+                        ForEach(MomentDraftShareCardKind.allCases.filter { $0 != .miniProgram && $0 != .favoriteNote }) { item in
                             Label(item.title, systemImage: item.symbolName).tag(item)
                         }
                     }
@@ -1281,6 +1322,25 @@ private struct MomentShareCardSheet: View {
                         }
                     }
 
+                case .photoArticle:
+                    Section("公众号图集") {
+                        TextField("图集标题（必填）", text: $title)
+                        urlInputRow("公众号文章链接", text: $url)
+                        Stepper("原文图片数量：\(photoCount)", value: $photoCount, in: 1...999)
+                        TextField("公众号名称", text: $sourceName)
+                        TextField("公众号原始 ID", text: $sourceUsername).autocorrectionDisabled().textInputAutocapitalization(.never)
+                        Text("保存卡片后，还需从照片中选择一张图集封面。").font(.footnote).foregroundStyle(.secondary)
+                    }
+                case .liteApp:
+                    Section("轻应用") {
+                        TextField("标题（必填）", text: $title)
+                        TextField("轻应用 ID（必填）", text: $appID).autocorrectionDisabled().textInputAutocapitalization(.never)
+                        TextField("页面路径", text: $litePath).autocorrectionDisabled().textInputAutocapitalization(.never)
+                        TextField("查询参数（请勿填写凭据）", text: $liteQuery).autocorrectionDisabled().textInputAutocapitalization(.never)
+                        TextField("说明", text: $subtitle)
+                        urlInputRow("备用网页地址", text: $url)
+                        urlInputRow("缩略图地址", text: $secondaryURL)
+                    }
                 case .channelsVideo:
                     Section("视频号视频") {
                         TextField("objectId（必填）", text: $objectID).autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -1357,6 +1417,7 @@ private struct MomentShareCardSheet: View {
                         }
                     }
 
+                case .miniProgram, .favoriteNote: EmptyView()
                 case .tingCategory:
                     Section("听一听歌单") {
                         TextField("categoryId（必填）", text: $mediaID).autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -1370,7 +1431,7 @@ private struct MomentShareCardSheet: View {
                     }
                 }
 
-                if let error = candidate.validationError {
+                if let error = candidate?.validationError {
                     Section {
                         Text(error).font(.footnote).foregroundStyle(.orange)
                     }
@@ -1396,7 +1457,7 @@ private struct MomentShareCardSheet: View {
                         card = candidate
                         dismiss()
                     }
-                    .disabled(candidate.validationError != nil)
+                    .disabled(candidate == nil || candidate?.validationError != nil)
                 }
             }
             .onAppear(perform: loadInitial)
@@ -1404,7 +1465,7 @@ private struct MomentShareCardSheet: View {
     }
 
     @ViewBuilder
-    private func urlInputRow(_ placeholder: String, text: Binding<String>) -> some View {
+    private func urlInputRow(_ placeholder: LocalizedStringKey, text: Binding<String>) -> some View {
         HStack {
             TextField(placeholder, text: text)
                 .keyboardType(.URL)
@@ -1426,6 +1487,10 @@ private struct MomentShareCardSheet: View {
         switch existing {
         case .link(let t, let d, let u, let thumb, let s):
             title = t; subtitle = d; url = u; secondaryURL = thumb; sourceName = s
+        case .photoArticle(let t, let u, let a, let n, let count):
+            title = t; url = u; sourceUsername = a; sourceName = n; photoCount = Int(count)
+        case .liteApp(let t, let d, let a, let p, let q, let u, let thumb):
+            title = t; subtitle = d; appID = a; litePath = p; liteQuery = q; url = u; secondaryURL = thumb
         case .article(let t, let d, let u, let cover, let su, let sn):
             title = t; subtitle = d; url = u; secondaryURL = cover; sourceUsername = su; sourceName = sn
         case .channelsVideo(let oid, let nonce, let nick, let user, let av, let d, let cover, let media):
@@ -1438,6 +1503,7 @@ private struct MomentShareCardSheet: View {
             title = t; sourceName = s; subtitle = al; url = w; secondaryURL = d; tertiaryURL = c; mediaID = mid; objectID = mvOid; nonceID = mvNonce; appID = a
         case .tingListen(let lid, let item, _, let t, let u):
             mediaID = lid; serializedItem = item; title = t; url = u
+        case .miniProgram, .favoriteNote: return
         case .tingCategory(let cid, let item, _, let t, let u):
             mediaID = cid; serializedItem = item; title = t; url = u
         }

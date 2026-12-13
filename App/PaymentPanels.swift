@@ -62,6 +62,93 @@ enum WCPaySignKeyStore {
     }
 }
 
+@MainActor
+struct PendingTransfersPanel: View {
+    let store: DemoStore
+    let workspace: NativeWorkspace
+    @Environment(\.scenePhase) private var scene
+    @State private var selection = 0
+    @State private var rows: [PendingTransfer]?
+    @State private var failed = false
+    @State private var requestID = UUID()
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            transferList(at: context.date)
+        }
+        .navigationTitle("待处理转账").navigationBarTitleDisplayMode(.inline)
+        .privacySensitive()
+        .refreshable { await load() }
+        .task(id: scene) { await load() }
+    }
+
+    private func transferList(at now: Date) -> some View {
+        List {
+            Section {
+                Picker("方向", selection: $selection) {
+                    Text("全部").tag(0)
+                    Text("收到").tag(1)
+                    Text("发出").tag(2)
+                }.pickerStyle(.segmented)
+            } footer: {
+                Text("按本机已同步的消息列出最近 200 笔。仅查看，不会发起收款、退款或状态查询。点按可定位到原消息。")
+            }
+            if scene == .active, workspace.inbox === store {
+                if failed {
+                    Button("读取失败，点按重试") { Task { await load() } }
+                } else if let rows {
+                    let visible = rows.filter { row in
+                        (selection == 0 || row.sent == (selection == 2)) &&
+                            (row.expires.map { $0 > now } ?? true)
+                    }.prefix(200)
+                    if visible.isEmpty {
+                        ContentUnavailableView("暂无待处理转账", systemImage: "checkmark.circle")
+                    } else {
+                        ForEach(visible) { row in
+                            if let chat = store.chatSummary(for: row.id.threadID) {
+                                NavigationLink {
+                                    Conversation(chat: chat, store: store, native: workspace, initialSearchTarget: row.id)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: row.sent ? "arrow.up.right.circle.fill" : "arrow.down.left.circle.fill")
+                                            .font(.title).foregroundStyle(row.sent ? Color.orange : .teal)
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            HStack {
+                                                Text(store.currentTitle(chat)).font(.headline).lineLimit(1)
+                                                Spacer()
+                                                if let amount = row.amount { Text(verbatim: amount).monospacedDigit() }
+                                            }
+                                            if let note = row.note { Text(verbatim: note).lineLimit(2) }
+                                            Text(row.sent ? "已发出 · 待对方处理" : "已收到 · 待核对")
+                                            Text(row.date, format: .dateTime.year().month().day().hour().minute())
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }.font(.subheadline)
+                                    }.padding(.vertical, 4)
+                                }
+                            }
+                        }
+                    }
+                } else { ProgressView("正在读取本机消息…") }
+            }
+        }
+    }
+
+    private func load() async {
+        let token = UUID()
+        requestID = token
+        rows = nil
+        failed = false
+        guard scene == .active, workspace.inbox === store else { return }
+        do {
+            let loaded = try await store.pendingTransfers()
+            guard requestID == token, scene == .active, workspace.inbox === store, !Task.isCancelled else { return }
+            rows = loaded
+        } catch {
+            if token == requestID && !Task.isCancelled { failed = true }
+        }
+    }
+}
+
 struct PaymentSelection: Identifiable {
     var id: MessageKey { message.key }
     let message: ChatMessage
@@ -73,20 +160,12 @@ struct PaymentCardBubbleView: View {
     let card: PaymentCardProjection
     let state: PaymentUpdate?
 
-    private var effectiveTransferStatus: UInt8 {
-        if let state, state.kind == .transfer { return state.status }
-        let initial = card.initialStatus ?? 1
-        if [0, 1, 7].contains(initial), let invalid = card.invalidTime, invalid > 0,
-           Date().timeIntervalSince1970 > Double(invalid) {
-            return 2
-        }
-        return initial
-    }
+    private var effectiveTransferStatus: UInt8 { card.transferStatus(state) }
 
     private var isSettledOrExpired: Bool {
         switch card.kind {
         case "transfer":
-            return [2, 3, 4, 5].contains(effectiveTransferStatus)
+            return [2, 3, 4, 5, 6].contains(effectiveTransferStatus)
         case "redPacket":
             return state?.label(outgoing: message.outgoing) != nil
         default:
@@ -155,11 +234,12 @@ struct PaymentCardBubbleView: View {
         switch card.kind {
         case "transfer":
             switch effectiveTransferStatus {
-            case 2: return "已过期"
-            case 3: return message.outgoing ? "已被接收" : "已收款"
-            case 4: return "已退还"
-            case 5: return "已收款（延迟到账）"
-            default: return message.outgoing ? "你发起了一笔转账" : "请收款"
+            case 2: return AppLanguage.text("已过期")
+            case 3: return message.outgoing ? AppLanguage.text("已被接收") : AppLanguage.text("已收款")
+            case 4: return AppLanguage.text("已退还")
+            case 5: return AppLanguage.text("已收款（延迟到账）")
+            case 6: return AppLanguage.text("已关闭")
+            default: return message.outgoing ? AppLanguage.text("你发起了一笔转账") : AppLanguage.text("请收款")
             }
         case "redPacket":
             return state?.label(outgoing: message.outgoing) ?? ""
@@ -228,7 +308,7 @@ struct PaymentCardBubbleView: View {
         switch card.kind {
         case "redPacket": return "恭喜发财，大吉大利"
         case "groupAA": return "群收款"
-        default: return message.outgoing ? "你发起了一笔转账" : "请收款"
+        default: return message.outgoing ? AppLanguage.text("你发起了一笔转账") : AppLanguage.text("请收款")
         }
     }
 
@@ -253,6 +333,9 @@ struct PaymentDetailSheet: View {
     @State private var loading = false
     @State private var acting = false
     @State private var reply: PaymentServiceReply?
+    @State private var cover: RedPacketReply?
+    @State private var packetProblem: RedPacketProblem?
+    @State private var detail: RedPacketReply?
     @State private var errorMessage: String?
     @State private var needsSigningKey = false
     @State private var inlineSigningKey = ""
@@ -351,77 +434,160 @@ struct PaymentDetailSheet: View {
     @ViewBuilder
     private var redPacketSection: some View {
         Section("红包状态") {
-            if loading {
-                ProgressView("正在核验红包状态…")
-            } else if let reply {
-                if let statusMess = reply.statusMess, !statusMess.isEmpty {
-                    Text(verbatim: statusMess).font(.subheadline)
+            if let cover {
+                if let sender = packetSender(cover) {
+                    LabeledContent("发送人") { Text(verbatim: sender) }
                 }
-                if let recAmount = reply.recAmount ?? reply.amount, recAmount > 0 {
-                    HStack {
-                        Text("已领取金额")
-                        Spacer()
-                        Text(String(format: "¥%.2f", Double(recAmount) / 100.0))
-                            .font(.headline.monospacedDigit())
-                            .foregroundStyle(.red)
+                if let wish = cover.wishing, !wish.isEmpty, wish != card.title {
+                    Text(verbatim: wish)
+                }
+                if let extra = packetNotice(cover.extraMessage), extra != cover.wishing, extra != cover.status {
+                    Text(verbatim: extra).font(.footnote).foregroundStyle(.secondary)
+                }
+                let label = cover.statusLabel(group: message.threadID.hasSuffix("@chatroom"), outgoing: message.outgoing)
+                if let label { Text(LocalizedStringKey(label)) }
+                if let status = cover.status, !status.isEmpty, status != label { Text(verbatim: status) }
+                switch cover.outcome {
+                case .available:
+                    Button { Task { await openRedPacket() } } label: {
+                        Label("拆红包", systemImage: "gift.fill").frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.borderedProminent).tint(.red)
+                    .disabled(acting || loading || packetProblem != nil || workspace?.phase != .connected)
+                case .opened, .settled: EmptyView()
+                case .unavailable:
+                    if label == nil || label == "未领取" { Text("当前不可领取") }
+                case .refused: Text("服务端拒绝了红包请求。")
+                case .realName: Text("请在微信中完成实名认证。")
+                case .intercepted: Text("红包领取受限，请在微信中核实。")
+                case .phone: Text("请在手机微信中继续处理。")
+                case .notSubmitted: Text("未能核验红包，未提交领取请求。")
+                case .unknown: Text("领取结果待核实，请刷新状态，不要重复领取。").foregroundStyle(.orange)
+                case .detail: EmptyView()
                 }
-                let canOpen = (reply.hbStatus == 2 || reply.hbStatus == 3) &&
-                    (reply.receiveStatus == 0 || reply.receiveStatus == 1) &&
-                    !(reply.timingIdentifier ?? "").isEmpty
-                if canOpen, let timing = reply.timingIdentifier {
-                    Button {
-                        Task { await openRedPacket(timing: timing) }
-                    } label: {
-                        if acting { ProgressView("正在拆红包…") }
-                        else { Label("拆红包", systemImage: "gift.fill").frame(maxWidth: .infinity) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.90, green: 0.30, blue: 0.22))
-                    .disabled(acting)
+                if cover.canViewDetail == true, cover.outcome != .unknown, detail == nil, !loading, !acting {
+                    Button("查看领取明细") { Task { await moreClaims(nil) } }
+                        .disabled(loading || acting)
                 }
-                if let records = reply.record, !records.isEmpty {
-                    ForEach(records) { item in
-                        HStack {
-                            Text(verbatim: item.receiveName ?? "好友")
-                            Spacer()
-                            if let amt = item.receiveAmount {
-                                Text(String(format: "¥%.2f", Double(amt) / 100.0))
-                                    .font(.subheadline.monospacedDigit())
-                            }
-                        }
-                    }
+                if cover.outcome == .opened, let amount = detail?.amount ?? cover.amount, amount > 0 {
+                    LabeledContent("已领取金额", value: yuan(amount)).foregroundStyle(.red)
                 }
-            } else if card.protectedPacket != nil, workspace != nil {
-                Button("刷新红包状态") { Task { await loadLiveStatus() } }
             }
-            if reply != nil, card.protectedPacket != nil, workspace != nil {
+            if acting { ProgressView("正在拆红包…") }
+            if loading {
+                if cover == nil { ProgressView("正在核验红包状态…") }
+                else { ProgressView("正在加载领取明细…") }
+            }
+            if card.protectedPacket != nil, workspace != nil, packetProblem?.allowsRefresh != false {
                 Button("刷新红包状态") { Task { await loadLiveStatus() } }
-                    .font(.footnote)
                     .disabled(loading || acting)
+            }
+        }
+        if let detail {
+            Section("领取明细") {
+                if let title = detail.headTitle, !title.isEmpty {
+                    Text(verbatim: title).font(.headline)
+                }
+                if let note = packetNotice(detail.changeWording) {
+                    Text(verbatim: note).font(.footnote).foregroundStyle(.secondary)
+                }
+                if let count = detail.received, let total = detail.total, total > 0 {
+                    LabeledContent("领取份数", value: "\(count) / \(total)")
+                }
+                if let sum = detail.receivedAmount, let total = detail.totalAmount, total > 0 {
+                    LabeledContent("已领金额 / 总额", value: "\(yuan(sum)) / \(yuan(total))")
+                }
+                let claims = detail.records ?? []
+                if claims.isEmpty, detail.received == 0, detail.page == nil,
+                   cover?.outcome != .opened, cover?.hbStatus != 4 {
+                    Text("还没有人领取这个红包。").foregroundStyle(.secondary)
+                }
+                ForEach(claims.indices, id: \.self) { index in
+                    claimRow(claims[index])
+                }
+                if let page = detail.page {
+                    Button("加载更多领取记录") { Task { await moreClaims(page) } }
+                        .disabled(loading || acting)
+                }
             }
         }
     }
 
+    private func localPaymentName(_ username: String?) -> String? {
+        guard let id = username, DirectoryCache.validID(id) else { return nil }
+        if id == store.snapshot.account { return AppLanguage.text("我") }
+        if let member = store.profileForMember(id, in: message.threadID),
+           !member.title.isEmpty, member.title != id { return member.title }
+        let name = store.localConversationDisplayName(id)
+        return name.isEmpty || name == id ? nil : name
+    }
+
+    private func packetSender(_ value: RedPacketReply) -> String? {
+        if let sender = value.sender, !sender.isEmpty { return sender }
+        if value.isSender == true || message.outgoing { return AppLanguage.text("我") }
+        return localPaymentName(value.senderID) ?? localPaymentName(message.groupSenderID)
+            ?? (message.threadID.hasSuffix("@chatroom") ? nil : localPaymentName(message.threadID))
+    }
+
+    private func packetNotice(_ raw: String?) -> String? {
+        guard var text = raw, !text.isEmpty else { return nil }
+        if let cover, let name = packetSender(cover) {
+            for id in [cover.senderID, message.groupSenderID, message.threadID].compactMap({ $0 })
+                where !id.isEmpty && id.utf8.count <= 128 {
+                text = text.replacingOccurrences(of: "$\(id)$", with: name)
+            }
+        }
+        return text.contains("wxid_") ? nil : text
+    }
+
+    private func claimName(_ item: RedPacketReply.Claim) -> String {
+        if !item.name.isEmpty { return item.name }
+        return localPaymentName(item.username) ?? AppLanguage.text("好友")
+    }
+
+    private func claimRow(_ item: RedPacketReply.Claim) -> some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: claimName(item))
+                if !item.time.isEmpty {
+                    Group {
+                        if let raw = Int64(item.time), raw > 0, raw < 100_000_000_000_000 {
+                            let seconds = raw >= 100_000_000_000 ? Double(raw) / 1000 : Double(raw)
+                            Text(Date(timeIntervalSince1970: seconds), format: .dateTime.month().day().hour().minute().second())
+                        } else {
+                            Text(verbatim: item.time)
+                        }
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(verbatim: yuan(item.amount)).monospacedDigit()
+                if let tips = item.gameTips, !tips.isEmpty {
+                    Label { Text(verbatim: tips) } icon: { Image(systemName: "crown.fill") }
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+
+    private func yuan(_ amount: Int64) -> String {
+        String(format: "¥%.2f", Double(amount) / 100)
+    }
+
     private var effectiveTransferStatus: UInt8 {
-        if let state = message.applicationMessage?.paymentState,
-           state.kind == .transfer {
-            return state.status
-        }
-        let initial = card.initialStatus ?? 1
-        if [0, 1, 7].contains(initial), let invalid = card.invalidTime, invalid > 0,
-           Date().timeIntervalSince1970 > Double(invalid) {
-            return 2
-        }
-        return initial
+        card.transferStatus(message.applicationMessage?.paymentState)
     }
 
     private func transferStatusText(_ status: Int) -> String? {
         switch status {
-        case 2000: return message.outgoing ? "待对方收款" : "待你确认收款"
-        case 2001: return message.outgoing ? "对方已收款" : "已收款"
-        case 2002, 2003: return "已退还"
-        case 2004, 2005: return "已过期"
+        case 2000: return message.outgoing ? AppLanguage.text("待对方收款") : AppLanguage.text("待你确认收款")
+        case 2001: return message.outgoing ? AppLanguage.text("对方已收款") : AppLanguage.text("已收款")
+        case 2002: return AppLanguage.text("已退还")
+        case 2003: return AppLanguage.text("已过期")
+        case 2004: return AppLanguage.text("已收款（延迟到账）")
+        case 2005: return AppLanguage.text("已关闭")
         default: return nil
         }
     }
@@ -453,7 +619,7 @@ struct PaymentDetailSheet: View {
                     }
                 }
                 let canAct = !message.outgoing && card.protectedPacket != nil && workspace != nil &&
-                    (reply?.trans_status == 2000 || (reply?.trans_status == nil && [0, 1, 7].contains(effectiveTransferStatus)))
+                    reply?.retcode == 0 && reply?.trans_status == 2000 && [0, 1, 7].contains(effectiveTransferStatus)
                 if canAct {
                     Button {
                         Task { await performTransfer("confirm") }
@@ -500,32 +666,42 @@ struct PaymentDetailSheet: View {
         }
     }
 
+    private func showPacketProblem(_ problem: RedPacketProblem) {
+        packetProblem = problem
+        if problem != .temporary {
+            cover = nil
+            detail = nil
+        }
+        switch problem {
+        case .unsupported: errorMessage = AppLanguage.text("此消息不是可在这里拆开的普通红包。")
+        case .signedOut: errorMessage = AppLanguage.text("登录已失效，请重新登录后查看红包。")
+        case .offline: errorMessage = AppLanguage.text("账号已断开，请重新连接后刷新红包状态。")
+        case .temporary: errorMessage = AppLanguage.text("暂时无法核验红包，请稍后刷新状态。")
+        }
+    }
+
     private func loadLiveStatus() async {
         if card.kind == "groupAA" { return }
         guard let workspace else {
-            errorMessage = "当前账户未连接，暂无法查询状态。"
+            if card.kind == "redPacket" { showPacketProblem(.offline) }
+            else { errorMessage = "当前账户未连接，暂无法查询状态。" }
             return
         }
         guard let packet = card.protectedPacket else {
             errorMessage = "该历史消息同步于旧版本，缺少原始报文，暂无法查询或操作；新收发的转账/红包可直接查询和领取。"
             return
         }
-        guard !loading else { return }
+        guard !loading, !acting else { return }
         loading = true
         errorMessage = nil
         defer { loading = false }
         do {
             if card.kind == "redPacket" {
-                let (key, check) = try await workspace.redPacketCheck(peer: message.threadID, messageID: message.id, packet: packet)
-                reply = check
-                syncRedPacketState(key: key, reply: check)
-                if let ret = check.retcode, ret != 0, let msg = check.retmsg, !msg.isEmpty {
-                    errorMessage = msg
-                } else if check.receiveStatus == 2 || check.hbStatus == 4 || check.hbStatus == 5 {
-                    if let (_, detail) = try? await workspace.redPacketDetail(peer: message.threadID, messageID: message.id, packet: packet) {
-                        reply = detail
-                    }
-                }
+                packetProblem = nil
+                cover = nil
+                detail = nil
+                let check = try await workspace.redPacket(.check, message: message, store: store)
+                await applyCover(check, workspace: workspace)
             } else if card.kind == "transfer" {
                 let (key, query) = try await workspace.transferQuery(
                     peer: message.threadID,
@@ -545,41 +721,75 @@ struct PaymentDetailSheet: View {
         } catch PaymentRPCError.serviceError(let reason) {
             errorMessage = "服务返回错误：\(reason)"
         } catch {
-            errorMessage = "暂时无法获取最新状态，请稍后重试。"
+            if card.kind == "redPacket" { showPacketProblem(error as? RedPacketProblem ?? .temporary) }
+            else { errorMessage = "暂时无法获取最新状态，请稍后重试。" }
         }
     }
 
-    private func openRedPacket(timing: String) async {
-        guard let workspace, let packet = card.protectedPacket, !acting else { return }
+    private func openRedPacket() async {
+        guard let workspace, cover?.outcome == .available, packetProblem == nil, !acting, !loading else { return }
         acting = true
+        detail = nil
+        cover = nil
         errorMessage = nil
         defer { acting = false }
         do {
-            let (key, opened) = try await workspace.redPacketOpen(
-                peer: message.threadID,
-                messageID: message.id,
-                packet: packet,
-                timingIdentifier: timing
-            )
-            reply = opened
-            if let ret = opened.retcode, ret != 0 {
-                errorMessage = opened.retmsg?.isEmpty == false ? opened.retmsg! : "拆红包返回错误 (\(ret))"
+            let result = try await workspace.redPacket(.open, message: message, store: store)
+            await applyCover(result, workspace: workspace)
+        } catch let problem as RedPacketProblem {
+            showPacketProblem(problem)
+        } catch {
+            errorMessage = AppLanguage.text("领取结果待核实，请刷新状态，不要重复领取。")
+        }
+    }
+
+    private func applyCover(_ result: RedPacketReply, workspace: NativeWorkspace) async {
+        cover = result
+        guard result.outcome != .unknown else { return }
+        syncRedPacketState(result)
+        if result.records?.isEmpty == false { detail = result }
+        if result.showDetail == true {
+            await loadClaims(nil, workspace: workspace)
+        }
+    }
+
+    private func moreClaims(_ page: RedPacketReply.Page?) async {
+        guard let workspace, !acting, !loading, let cover, cover.outcome != .unknown,
+              cover.canViewDetail == true || cover.showDetail == true,
+              detail?.page == page, page != nil || detail == nil else { return }
+        loading = true
+        defer { loading = false }
+        await loadClaims(page, workspace: workspace)
+    }
+
+    private func loadClaims(_ page: RedPacketReply.Page?, workspace: NativeWorkspace) async {
+        errorMessage = nil
+        do {
+            let result = try await workspace.redPacket(.detail(page), message: message, store: store)
+            guard result.outcome == .detail, result.records != nil else {
+                errorMessage = AppLanguage.text("暂时无法加载领取明细。")
                 return
             }
-            syncRedPacketState(key: key, reply: opened)
-            if let (_, detail) = try? await workspace.redPacketDetail(peer: message.threadID, messageID: message.id, packet: packet) {
-                reply = detail
-            }
-        } catch PaymentRPCError.serviceError(let reason) {
-            errorMessage = "拆红包失败：\(reason)"
+            packetProblem = nil
+            cover = cover?.applyingReceipt(result)
+            syncRedPacketState(result)
+            // An open receipt can contain totals but no rows. Keep those totals
+            // without hiding the read-only retry button if the first page fails.
+            detail = (detail ?? cover)?.mergingDetail(result, append: page != nil) ?? result
+        } catch let problem as RedPacketProblem where problem != .temporary {
+            showPacketProblem(problem)
         } catch {
-            errorMessage = "拆红包失败，请稍后重试。"
+            errorMessage = AppLanguage.text("暂时无法加载领取明细。")
         }
     }
 
     private func performTransfer(_ op: String) async {
-        guard let workspace, let packet = card.protectedPacket, !acting else { return }
+        guard let workspace, let packet = card.protectedPacket, !acting, !loading,
+              !message.outgoing, [0, 1, 7].contains(effectiveTransferStatus),
+              reply?.retcode == 0, reply?.trans_status == 2000,
+              op == "confirm" || op == "refuse" else { return }
         acting = true
+        reply = nil // A fresh status check is required after an uncertain handoff.
         errorMessage = nil
         defer { acting = false }
         do {
@@ -592,7 +802,11 @@ struct PaymentDetailSheet: View {
                 signingKey: signingKey
             )
             reply = res
-            if let ret = res.retcode, ret != 0 {
+            guard let ret = res.retcode else {
+                errorMessage = AppLanguage.text("操作结果待确认，请刷新转账状态。")
+                return
+            }
+            if ret != 0 {
                 errorMessage = res.retmsg?.isEmpty == false ? res.retmsg! : "转账操作返回错误 (\(ret))"
                 return
             }
@@ -612,14 +826,16 @@ struct PaymentDetailSheet: View {
         } catch PaymentRPCError.serviceError(let reason) {
             errorMessage = "服务返回错误：\(reason)"
         } catch {
-            errorMessage = op == "confirm" ? "确认收款失败，请稍后重试。" : "退还转账失败，请稍后重试。"
+            errorMessage = AppLanguage.text("操作结果待确认，请刷新转账状态。")
         }
     }
 
-    private func syncRedPacketState(key: String, reply: PaymentServiceReply) {
-        let hbStatus = UInt8(clamping: reply.hbStatus ?? 3)
-        let recStatus = UInt8(clamping: reply.receiveStatus ?? 0)
-        guard (3...6).contains(hbStatus), recStatus <= 2 else { return }
+    private func syncRedPacketState(_ reply: RedPacketReply) {
+        guard let key = message.applicationMessage?.paymentKey,
+              let status = reply.hbStatus, (3...6).contains(status),
+              let received = reply.receiveStatus, (0...2).contains(received) else { return }
+        let hbStatus = UInt8(status)
+        let recStatus = UInt8(received)
         let update = PaymentUpdate(
             thread: message.threadID,
             key: key,
@@ -634,17 +850,16 @@ struct PaymentDetailSheet: View {
     }
 
     private func syncTransferState(key: String, reply: PaymentServiceReply, forcedOp: String? = nil) {
-        let mapped: UInt8? = if let forcedOp {
-            forcedOp == "confirm" ? 3 : 4
+        guard reply.retcode == 0 else { return }
+        let status: UInt8
+        if let forcedOp {
+            guard forcedOp == "confirm" || forcedOp == "refuse" else { return }
+            status = forcedOp == "confirm" ? 3 : 4
         } else {
-            switch reply.trans_status {
-            case 2001: 3
-            case 2002, 2003: 4
-            case 2004, 2005: 2
-            default: nil
-            }
+            // A pending or unknown query must not roll back a terminal observation.
+            guard let subtype = reply.paySubType, (2...6).contains(subtype) else { return }
+            status = UInt8(subtype)
         }
-        guard let status = mapped else { return }
         let update = PaymentUpdate(
             thread: message.threadID,
             key: key,

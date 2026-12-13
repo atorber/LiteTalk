@@ -1,5 +1,6 @@
 import Foundation
 import JavaScriptCore
+import CoreGraphics
 import Security
 import os
 #if canImport(Compression)
@@ -24,6 +25,7 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
 
     public typealias ReadPackageTextSync = @Sendable (_ path: String) -> String?
     public typealias ReadPackageDataSync = @Sendable (_ path: String) -> Data?
+    public typealias ReadRemoteImage = @Sendable (_ url: URL) async -> Data?
     public typealias ReadLibTextSync = @Sendable (_ name: String) -> String?
     public typealias LogHandler = @Sendable (_ level: String, _ message: String) -> Void
 
@@ -43,17 +45,38 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
     private var subContextLibJS: String = ""
     private var timers: [Int: TimerEntry] = [:]
     private var nextTimerId: Int = 1
+    private var imageLoads: [UUID:(task:Task<Void,Never>, callback:JSValue)] = [:]
     private var tornDown = false
+    private var scriptFaults: UInt64 = 0
+    private var reportWorkerFault: (@Sendable () -> Void)?
+    private var evaluatedServiceEntries = Set<String>()
+    private var failedServiceEntries = Set<String>()
+    private var loadedLibraries: [Int: Set<String>] = [:]
 
     private let bufferLock = NSLock()
     private var nativeBuffers: [Int: Data] = [:]
     private var nextNativeBufferId: Int = 1
+    // This closure and its JS objects never leave the service queue.
+    private var transferReadBuffer: JSValue?
+    private var cameraBuffer: JSValue?
+    private var activeFrameID: Int?
+    private let graphics = MiniProgramWebGL()
+    private var canvasControl: JSValue?
+    private var canvasSinks: [String: @Sendable (MiniProgramCanvasFrame) -> Void] = [:]
+    private var deliverTCP: JSValue?
+    private var transportCallbacks: [UUID: JSValue] = [:]
+    private struct ReadBuffer: Sendable {
+        let event: String
+        let id: Int
+        let offset: Int
+    }
 
     private let onInvoke: SyncOrAsyncInvokeHandler
     private let onPublishToView: PublishToViewHandler
     private let readPackageTextSync: ReadPackageTextSync
     private let readPackageDataSync: ReadPackageDataSync?
     private let readLibTextSync: ReadLibTextSync
+    private let readRemoteImage: ReadRemoteImage?
     private let workerManager: MiniProgramWorkerManager?
     private let onLog: LogHandler?
 
@@ -63,6 +86,7 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         readPackageTextSync: @escaping ReadPackageTextSync,
         readLibTextSync: @escaping ReadLibTextSync,
         readPackageDataSync: ReadPackageDataSync? = nil,
+        readRemoteImage: ReadRemoteImage? = nil,
         workerManager: MiniProgramWorkerManager? = nil,
         onLog: LogHandler? = nil
     ) {
@@ -70,9 +94,49 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         self.onPublishToView = onPublishToView
         self.readPackageTextSync = readPackageTextSync
         self.readPackageDataSync = readPackageDataSync
+        self.readRemoteImage = readRemoteImage
         self.readLibTextSync = readLibTextSync
         self.workerManager = workerManager
         self.onLog = onLog
+    }
+
+    private func bindCanvas(_ id: String, token: String, glOnly: Bool,
+                            present: @escaping @Sendable (MiniProgramCanvasFrame) -> Void) -> Bool {
+        guard !tornDown, canvasSinks[token] == nil,
+              !glOnly || graphics.supports("webgl") || graphics.supports("webgl2"),
+              canvasControl?.call(withArguments: [id, token, true, glOnly])?.toBool() == true else { return false }
+        canvasSinks[token] = present
+        return true
+    }
+
+    func attachCanvas(_ id: String, token: String, glOnly: Bool = false,
+                      present: @escaping @Sendable (MiniProgramCanvasFrame) -> Void) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                continuation.resume(returning: self?.bindCanvas(id, token: token, glOnly: glOnly, present: present) == true)
+            }
+        }
+    }
+
+    /// Desktop-mode WAWebview publishes canvasInserted without an insert*
+    /// invoke. Register the backing before delivering that event, on the same
+    /// queue as selector queries, so getOffScreenCanvas cannot race the link.
+    func subscribeCanvas(_ id: String, token: String, glOnly: Bool, event: String, webviewId: Int,
+                         paramsJSON: String, fallbackJSON: String,
+                         present: @escaping @Sendable (MiniProgramCanvasFrame) -> Void, failed: @escaping @Sendable () -> Void) {
+        queue.async { [weak self] in
+            guard let self, !self.tornDown else { failed(); return }
+            let ok = self.bindCanvas(id, token: token, glOnly: glOnly, present: present)
+            if !ok { failed() }
+            self.deliverEvent(event, paramsJSON: ok ? paramsJSON : fallbackJSON, webviewId: webviewId)
+        }
+    }
+
+    func detachCanvas(_ id:String, token:String) {
+        queue.async { [weak self] in
+            guard let self, self.canvasSinks.removeValue(forKey:token) != nil else { return }
+            self.canvasControl?.call(withArguments:[id,token,false])
+        }
     }
 
     public func dispatchWorkerMessage(workerId: Int, msgJSON: String) {
@@ -83,19 +147,76 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
             (function() {
               var msg = \(safeLit);
               try { msg = JSON.parse(msg); } catch (_) {}
-              if (globalThis.WeixinWorker && typeof globalThis.WeixinWorker.appServiceMsgHandler === 'function') {
-                globalThis.WeixinWorker.appServiceMsgHandler(\(workerId), msg);
+              if (globalThis.WeixinWorker && typeof globalThis.WeixinWorker.workerMsgHandler === 'function') {
+                globalThis.WeixinWorker.workerMsgHandler(\(workerId), msg);
               }
             })();
             """)
         }
     }
 
-    public func boot(wxConfigJSON: String, serviceLibJS: String, subContextLibJS: String) async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+    /// A worker has its own VM and serial queue. It uses the same bounded
+    /// timers, buffers, WASM loader and JSAPI reply machinery, but not the UI.
+    func bootWorker(id: Int, scriptPath: String, configuration: String, requiresLibrary: Bool,
+                    failed: @escaping @Sendable () -> Void, runtimeError: @escaping @Sendable () -> Void,
+                    post: @escaping @Sendable (String) -> Void) {
+        queue.async { [weak self] in
+            guard let self, !self.tornDown else { return }
+            var ready = false
+            defer { if !ready { failed() } }
+            guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine:vm) else { return }
+            self.vm = vm
+            self.mainContext = ctx
+            self.wxConfigJSON = configuration
+            ctx.name = "MiniProgram:Worker#\(id)"
+            self.installPolyfills(on:ctx, tag:"WORKER")
+            self.installWeixinJSCore(on:ctx)
+            let send: @convention(block) (String) -> Void = { data in
+                if data.utf8.count <= 16 * 1024 * 1024 { post(data) }
+            }
+            ctx.setObject(send, forKeyedSubscript:"__nativeWorkerPostToAppService" as NSString)
+            ctx.evaluateScript("""
+            globalThis.__wxConfig = JSON.parse(\(Self.jsStringLiteral(configuration)));
+            globalThis.workerInvokeJsApi = WeixinJSCore.invokeHandler;
+            globalThis.WeixinWorker = {
+              __workerId__: \(id),
+              postMsgToAppService: function(msg) {
+                __nativeWorkerPostToAppService(typeof msg === "string" ? msg : JSON.stringify(msg));
+              }
+            };
+            """)
+            let libs = ["WAWorker.js","WAWorkerSubContext.js"]
+            let loaded = libs.compactMap { self.readLibTextSync($0) }.filter { !$0.isEmpty }
+            guard loaded.count == libs.count || (!requiresLibrary && loaded.isEmpty), self.scriptFaults == 0 else { return }
+            for (name,script) in zip(libs,loaded) {
+                guard self.installScript(script,named:name,in:ctx) else { return }
+            }
+            let path = scriptPath.hasPrefix("/") ? scriptPath : "/" + scriptPath
+            guard let script = self.readPackageTextSync(path) ?? self.readPackageTextSync(String(path.dropFirst())),
+                  !script.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                  self.installScript(script,named:path,in:ctx) else { return }
+            ready = true
+            self.reportWorkerFault = runtimeError
+        }
+    }
+
+    func postToWorker(_ message: String) {
+        guard message.utf8.count <= 16 * 1024 * 1024 else { return }
+        evaluateOnMain("""
+        (function(msg){
+          try { msg = JSON.parse(msg); } catch (_) {}
+          if (typeof WeixinWorker.appServiceMsgHandler === 'function') WeixinWorker.appServiceMsgHandler(msg);
+          else if (typeof globalThis.onmessage === 'function') globalThis.onmessage({data:msg});
+        })(\(Self.jsStringLiteral(message)));
+        """)
+    }
+
+    @discardableResult
+    public func boot(wxConfigJSON: String, serviceLibJS: String, subContextLibJS: String) async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             queue.async { [weak self] in
                 guard let self, !self.tornDown else {
-                    cont.resume()
+                    cont.resume(returning: false)
                     return
                 }
                 self.wxConfigJSON = wxConfigJSON
@@ -108,30 +229,75 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                 self.mainContext = main
                 self.installPolyfills(on: main, tag: "MAIN")
                 self.installWeixinJSCore(on: main)
+                self.installTCP(in:main)
                 let jsContextBridge = self.makeWeixinJSContextBridge()
                 main.setObject(jsContextBridge, forKeyedSubscript: "WeixinJSContext" as NSString)
 
                 main.evaluateScript("globalThis.__wxConfig = \(wxConfigJSON);")
-                main.evaluateScript(serviceLibJS, withSourceURL: URL(string: "WAServiceMainContext.js"))
-                cont.resume()
+                guard self.installScript(serviceLibJS, named: "WAServiceMainContext.js", in: main) else {
+                    cont.resume(returning: false)
+                    return
+                }
+                let bridgeReady = main.evaluateScript("""
+                    typeof WeixinJSBridge === 'object' &&
+                    typeof WeixinJSBridge.subscribeHandler === 'function' &&
+                    typeof WeixinJSBridge.invokeCallbackHandler === 'function'
+                    """)?.toBool() == true
+                cont.resume(returning: bridgeReady)
             }
         }
     }
 
-    public func subscribeHandler(event: String, paramsJSON: String, webviewId: Int = 0) {
-        queue.async { [weak self] in
-            guard let self, !self.tornDown, let main = self.mainContext else { return }
-            let evLit = Self.jsStringLiteral(event)
-            let body = paramsJSON.isEmpty ? "{}" : paramsJSON
-            main.evaluateScript("WeixinJSBridge.subscribeHandler(\(evLit), \(body), \(webviewId));")
+    /// publicLib can catch a failed evaluateScriptFile and still emit a route.
+    /// Check the underlying script result on the JS queue, not console text.
+    func packageState(root: String, lazy: Bool) async -> Bool? {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self, !self.tornDown else { continuation.resume(returning:false); return }
+                let root = root.trimmingCharacters(in:CharacterSet(charactersIn:"/"))
+                let prefix = root.isEmpty || root == "__APP__" ? "/" : "/\(root)/"
+                let classic = prefix + "app-service.js"
+                let modular = [prefix + "common.app.js",prefix + "appservice.app.js"]
+                let paths = lazy ? modular : [classic]
+                if !self.failedServiceEntries.isDisjoint(with:paths) { continuation.resume(returning:false) }
+                else if self.evaluatedServiceEntries.isSuperset(of:paths) { continuation.resume(returning:true) }
+                else { continuation.resume(returning:nil) }
+            }
         }
     }
 
+    private func recordEntry(_ name: String, success: Bool) {
+        guard ["app-service.js","common.app.js","appservice.app.js"].contains((name as NSString).lastPathComponent) else { return }
+        let path = "/" + name.split(separator:"/").filter { $0 != "." }.joined(separator:"/")
+        if success { evaluatedServiceEntries.insert(path) }
+        else { failedServiceEntries.insert(path) }
+    }
+
+    public func subscribeHandler(event: String, paramsJSON: String, webviewId: Int = 0) {
+        queue.async { [weak self] in
+            self?.deliverEvent(event, paramsJSON: paramsJSON, webviewId: webviewId)
+        }
+    }
+
+    private func deliverEvent(_ event: String, paramsJSON: String, webviewId: Int) {
+        guard !tornDown, let main = mainContext else { return }
+        if event.hasPrefix("onTCPSocket"),
+           deliverTCP?.call(withArguments: [event, paramsJSON])?.toBool() == true { return }
+        let evLit = Self.jsStringLiteral(event)
+        let body = paramsJSON.isEmpty ? "{}" : paramsJSON
+        main.evaluateScript("WeixinJSBridge.subscribeHandler(\(evLit), \(body), \(webviewId));")
+    }
+
     public func invokeCallbackHandler(callbackId: Int, resultJSON: String) {
+        invokeCallbackHandler(callbackId: callbackId, resultJSON: resultJSON, target: nil)
+    }
+
+    private func invokeCallbackHandler(callbackId: Int, resultJSON: String, target: ReadBuffer?) {
         guard callbackId > 0 else { return }
         queue.async { [weak self] in
             guard let self, !self.tornDown, let main = self.mainContext else { return }
-            let body = resultJSON.isEmpty ? "{}" : resultJSON
+            let value = self.finishRead(resultJSON, target)
+            let body = value.isEmpty ? "{}" : value
             main.evaluateScript("WeixinJSBridge.invokeCallbackHandler(\(callbackId), \(body));")
         }
     }
@@ -154,19 +320,222 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.tornDown = true
+            self.reportWorkerFault = nil
             for (_, entry) in self.timers {
                 entry.timer.cancel()
             }
             self.timers.removeAll()
+            self.imageLoads.values.forEach { $0.task.cancel() }
+            self.imageLoads.removeAll()
+            self.loadedLibraries.removeAll()
+            if let id = self.activeFrameID { self.clearFrames(id) }
+            self.cameraBuffer = nil
+            self.transferReadBuffer = nil
+            self.canvasSinks.removeAll()
+            self.canvasControl = nil
+            self.graphics.shutdown()
+            self.deliverTCP = nil
+            self.transportCallbacks.removeAll()
+            self.bufferLock.withLock { self.nativeBuffers.removeAll() }
             self.subContexts.removeAll()
             self.mainContext = nil
             self.vm = nil
         }
     }
 
+    // On iOS createTCPSocket constructs NativeGlobal.TCP rather than the JSAPI
+    // driver. Route it through the same scoped, domain-checked host operations.
+    // It never opens an additional listener or grants HTTP hosts raw access.
+    private func installTCP(in context:JSContext) {
+        let call: @convention(block) (String,String,JSValue) -> Bool = { [weak self] event, body, callback in
+            guard let self, !self.tornDown, self.transportCallbacks.count < 128,
+                  ["createTCPSocket","connectTCPSocket","sendTCPSocketMessage","closeTCPSocket"].contains(event),
+                  body.utf8.count <= 2*1024*1024 else { return false }
+            let token = UUID()
+            self.transportCallbacks[token] = callback
+            let complete: @Sendable (String)->Void = { [weak self] json in
+                self?.queue.async { [weak self] in
+                    guard let self, !self.tornDown, let reply = self.transportCallbacks.removeValue(forKey:token) else { return }
+                    reply.call(withArguments:[json])
+                }
+            }
+            if let raw = self.onInvoke(event,body,0,complete) { complete(raw) }
+            return true
+        }
+        context.setObject(call,forKeyedSubscript:"__ltTCP" as NSString)
+        deliverTCP = context.evaluateScript(Self.tcpBinding)
+        context.globalObject.deleteProperty("__ltTCP")
+    }
+
+    private static let tcpBinding = #"""
+    (function(call,host,decode,encode){
+      const active=new Map();
+      let next=0x30000000;
+      function emit(sock,event,body){
+        const fn=sock["on"+event];if(typeof fn==="function")fn.call(sock,body)
+      }
+      function invoke(sock,event,args,done){
+        const ok=call(event,JSON.stringify(Object.assign({id:sock._id},args)),json=>{
+          const r=JSON.parse(json);
+          if(!active.has(sock._id))return;
+          if(r.errMsg!==event+":ok"){
+            if(event==="createTCPSocket"||event==="closeTCPSocket")active.delete(sock._id);
+            emit(sock,"error",{errMsg:r.errMsg,errCode:-1});return
+          }
+          if(done)done(r)
+        });
+        if(!ok){
+          if(event==="createTCPSocket")active.delete(sock._id);
+          throw new Error("socket queue unavailable")
+        }
+      }
+      host.TCP=class TCP {
+        constructor(){
+          if(active.size>=20)throw new Error("socket limit reached");
+          this._id=++next;active.set(this._id,this);this._pending=[];
+          invoke(this,"createTCPSocket",{},()=>{
+            const work=this._pending;this._pending=null;for(const fn of work)fn()
+          })
+        }
+        _run(fn){
+          if(!active.has(this._id)||this._closed)throw new Error("socket closed");
+          if(!this._pending)return fn();
+          if(this._pending.length>=8)throw new Error("socket pending");
+          this._pending.push(fn)
+        }
+        connect({address,port,timeout,tcpNoDelay}){
+          this._run(()=>invoke(this,"connectTCPSocket",{address,port,timeout,tcpNoDelay}))
+        }
+        send({message}){
+          let args;
+          if(typeof message==="string"){if(message.length>1048576)throw new RangeError("message too large");args={message}}
+          else {
+            if(Object.prototype.toString.call(message)!=="[object ArrayBuffer]"||message.byteLength>1048576)
+              throw new TypeError("invalid message");
+            const b=new Uint8Array(message),parts=[];
+            for(let i=0;i<b.length;i+=16384)parts.push(String.fromCharCode(...b.subarray(i,i+16384)));
+            args={base64:encode(parts.join(""))}
+          }
+          this._run(()=>invoke(this,"sendTCPSocketMessage",args))
+        }
+        close(){
+          if(this._closed)return;
+          this._run(()=>invoke(this,"closeTCPSocket",{}));this._closed=true
+        }
+      };
+      return function(name,json){
+        const payload=JSON.parse(json), id=payload.id, sock=active.get(id);
+        if(!sock)return false;
+        const event=name.slice("onTCPSocket".length).toLowerCase();
+        if(event==="close")active.delete(id);
+        if(event==="message"){
+          const text=payload.__nativeBuffers__?.find(item=>item.key==="message")?.base64;
+          if(!text)return true;
+          const raw=decode(text), data=new Uint8Array(raw.length);
+          for(let i=0;i<data.length;i++)data[i]=raw.charCodeAt(i);
+          delete payload.__nativeBuffers__;payload.message=data.buffer;payload.size=raw.length
+        }
+        emit(sock,event,payload);
+        return true
+      }
+    })(__ltTCP,NativeGlobal,atob,btoa)
+    """#
+
     // MARK: - Context Setup
 
+    private func finishRead(_ result: String, _ target: ReadBuffer?) -> String {
+        guard let target, var object = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String:Any],
+              object["errMsg"] as? String == target.event + ":ok" else { return result }
+        guard let rows = object.removeValue(forKey:"__nativeBuffers__") as? [[String:Any]],
+              let bytes = rows.first(where: { $0["key"] as? String == "arrayBuffer" })?["base64"] as? String,
+              transferReadBuffer?.call(withArguments:[target.id,target.offset,bytes])?.toBool() == true,
+              let data = try? JSONSerialization.data(withJSONObject:object) else {
+            return #"{"errMsg":"\#(target.event):fail invalid arrayBuffer"}"#
+        }
+        return String(decoding:data, as:UTF8.self)
+    }
+
+    func registerFrames(_ frames: MiniProgramCameraFrames) async -> Bool {
+        await withCheckedContinuation { reply in
+            queue.async { [weak self] in
+                guard let self, !self.tornDown, self.activeFrameID == nil, frames.active,
+                    let value = self.cameraBuffer?.call(withArguments: ["open", frames.id, frames.size.count]),
+                    value.toBool()
+                else { reply.resume(returning: false); return }
+                self.activeFrameID = frames.id
+                reply.resume(returning: true)
+            }
+        }
+    }
+
+    func deliverFrame(_ frames: MiniProgramCameraFrames, pixels: Data, completion: @escaping @Sendable () -> Void) {
+        queue.async { [weak self] in
+            defer { completion() }
+            guard let self, !self.tornDown, frames.active, self.activeFrameID == frames.id,
+                let ctx = self.mainContext, let view = self.cameraBuffer?.call(withArguments: ["read", frames.id]),
+                let buffer = view.jsValueRef,
+                JSObjectGetArrayBufferByteLength(ctx.jsGlobalContextRef, buffer, nil) == pixels.count,
+                let ptr = JSObjectGetArrayBufferBytesPtr(ctx.jsGlobalContextRef, buffer, nil)
+            else { return }
+            // The only write is on the owning JS queue, with no intervening
+            // calls into the VM while the borrowed pointer is in use.
+            pixels.copyBytes(to: ptr.assumingMemoryBound(to: UInt8.self), count: pixels.count)
+            if frames.active { self.deliverEvent("onCameraFrame", paramsJSON: "{}", webviewId: frames.pageId) }
+        }
+    }
+
+    private func clearFrames(_ id: Int) {
+        guard activeFrameID == id else { return }
+        activeFrameID = nil
+        _ = cameraBuffer?.call(withArguments: ["close", id])
+    }
+
+    func releaseFrames(_ id: Int) { queue.async { [weak self] in self?.clearFrames(id) } }
+
     private func installWeixinJSCore(on ctx: JSContext) {
+        // iOS publicLib returns the original ArrayBuffer to the caller. It is
+        // registered via trace() and must be filled BEFORE success/untrace.
+        transferReadBuffer = ctx.evaluateScript("""
+        (function(decode, Bytes) {
+          const slots = new Map(); let next = 1;
+          globalThis.WeixinArrayBuffer = {
+            trace(buffer) {
+              if (slots.size >= 128 || !buffer || !Number.isInteger(buffer.byteLength)) return -1;
+              const id = next++; slots.set(id,buffer); return id;
+            },
+            getTraceBuffer(id) { return slots.get(id); },
+            untrace(id) { slots.delete(id); }
+          };
+          return function(id,offset,base64) {
+            const buf=slots.get(id);
+            if (arguments.length===1) return buf ? buf.byteLength : -1;
+            if (!buf) return false;
+            try {
+              const source=decode(base64);
+              const bytes=new Bytes(buf,offset,source.length);
+              for (let i=0;i<source.length;++i) bytes[i]=source.charCodeAt(i);
+              return true;
+            } catch (_) { return false; }
+          };
+        })(atob,Uint8Array)
+        """)
+        cameraBuffer = ctx.evaluateScript("""
+        (function(host,Buffer,Bytes){
+          let id,slot;
+          host.get=key=>id===key?slot:undefined;
+          return function(op,key,size){
+            if(op==="open"){
+              if(slot||!Number.isInteger(size)||size<4||size>1228800)return false;
+              slot=new Buffer(size);id=key;return true
+            }
+            if(key!==id||!slot)return null;
+            if(op==="read")return slot;
+            if(op==="close"){
+              try{new Bytes(slot).fill(0)}finally{slot=undefined;id=undefined}
+            }
+          }
+        })(WeixinArrayBuffer,ArrayBuffer,Uint8Array)
+        """)
         let jsCore = JSValue(newObjectIn: ctx)!
         let invokeFn: @convention(block) (JSValue, JSValue, JSValue) -> Any? = { [weak self] evVal, paramsVal, cbVal in
             guard let self, !self.tornDown else { return nil }
@@ -183,9 +552,27 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                 return "{}"
             }()
             let cbId = cbVal.isNumber ? Int(cbVal.toInt32()) : 0
-            return self.onInvoke(event, paramsStr, cbId) { [weak self] replyJSON in
-                self?.invokeCallbackHandler(callbackId: cbId, resultJSON: replyJSON)
+            if event == "platformCanIUse",
+               let obj = try? JSONSerialization.jsonObject(with: Data(paramsStr.utf8)) as? [String:Any],
+               let schema = obj["schema"] as? String,
+               let type = ["webgl","webgl2"].first(where: {
+                   schema == "canvas.type.\($0)" || schema == "createOffscreenCanvas.object.type.\($0)"
+               }) {
+                return #"{"errMsg":"platformCanIUse:ok","result":\#(self.graphics.supports(type))}"#
             }
+            var arguments = paramsStr
+            var target: ReadBuffer?
+            if event == "read" || event == "readSync",
+               var object = try? JSONSerialization.jsonObject(with:Data(paramsStr.utf8)) as? [String:Any],
+               let id = object["arrayBufferId"] as? Int {
+                object["bufferCapacity"] = Int(self.transferReadBuffer?.call(withArguments:[id])?.toInt32() ?? -1)
+                target = ReadBuffer(event:event, id:id, offset:object["offset"] as? Int ?? 0)
+                if let data = try? JSONSerialization.data(withJSONObject:object) { arguments = String(decoding:data,as:UTF8.self) }
+            }
+            let sync = self.onInvoke(event, arguments, cbId) { [weak self, target] replyJSON in
+                self?.invokeCallbackHandler(callbackId: cbId, resultJSON: replyJSON, target:target)
+            }
+            return sync.map { self.finishRead($0, target) }
         }
         let publishFn: @convention(block) (JSValue, JSValue, JSValue) -> Void = { [weak self] evVal, paramsVal, wvVal in
             guard let self, !self.tornDown else { return }
@@ -221,7 +608,7 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         let getBufFn: @convention(block) (Int) -> [UInt8] = { [weak self] bid in
             guard let self else { return [] }
             self.bufferLock.lock()
-            let d = self.nativeBuffers[bid] ?? Data()
+            let d = self.nativeBuffers.removeValue(forKey:bid) ?? Data()
             self.bufferLock.unlock()
             return Array(d)
         }
@@ -250,7 +637,10 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
             sub.setObject(id, forKeyedSubscript: "WeixinJSContextId" as NSString)
             sub.evaluateScript("globalThis.__wxConfig = \(self.wxConfigJSON);")
             if !self.subContextLibJS.isEmpty {
-                sub.evaluateScript(self.subContextLibJS, withSourceURL: URL(string: "WASubContext.js"))
+                guard self.installScript(self.subContextLibJS, named: "WASubContext.js", in: sub) else {
+                    self.subContexts.removeValue(forKey: id)
+                    return -1
+                }
             }
             return id
         }
@@ -273,12 +663,14 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         let evalFileFn: @convention(block) (Int, JSValue) -> Int = { [weak self] ctxId, pathVal in
             guard let self, !self.tornDown,
                   let target = self.contextFor(id: ctxId),
-                  let path = pathVal.toString(),
-                  let code = self.readPackageTextSync(path) else {
+                  let path = pathVal.toString() else { return 0 }
+            guard let code = self.readPackageTextSync(path), !code.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+                self.recordEntry(path, success:false)
                 return 0
             }
-            target.evaluateScript(code, withSourceURL: URL(string: path))
-            return 1
+            let success = self.installScript(code, named:path, in:target)
+            self.recordEntry(path, success:success)
+            return success ? 1 : 0
         }
 
         let loadJsFilesFn: @convention(block) (Int, JSValue, JSValue) -> Int = { [weak self] ctxId, pathsVal, _ in
@@ -289,10 +681,17 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                   let paths = (try? JSONSerialization.jsonObject(with: data)) as? [String] else {
                 return 0
             }
-            for path in paths {
-                if let code = self.readPackageTextSync(path) {
-                    target.evaluateScript(code, withSourceURL: URL(string: path))
-                }
+            guard !paths.isEmpty, paths.count <= 256 else { return 0 }
+            // Resolve the complete batch before executing any script.
+            let scripts = paths.compactMap { self.readPackageTextSync($0) }
+            guard scripts.count == paths.count, !scripts.contains(where: { $0.isEmpty }) else {
+                paths.forEach { self.recordEntry($0, success:false) }
+                return 0
+            }
+            for (path, code) in zip(paths, scripts) {
+                let success = self.installScript(code, named:path, in:target)
+                self.recordEntry(path, success:success)
+                guard success else { return 0 }
             }
             return 1
         }
@@ -305,21 +704,30 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                   let paths = (try? JSONSerialization.jsonObject(with: data)) as? [String] else {
                 return 0
             }
-            var loaded = 0
-            for name in paths {
-                if let code = self.readLibTextSync(name), !code.isEmpty {
-                    target.evaluateScript(code, withSourceURL: URL(string: name))
-                    if ctxId != 1 && name == "WACloud.js" {
-                        self.mainContext?.evaluateScript(code, withSourceURL: URL(string: name))
-                    }
-                    loaded += 1
+            guard !paths.isEmpty, paths.count <= 64 else { return 0 }
+            var scripts: [(String, String)] = []
+            for item in paths {
+                guard let name = MiniProgramPublicLibStore.normalizedName(item) else { return 0 }
+                if self.loadedLibraries[ctxId]?.contains(name) == true { continue }
+                guard let code = self.readLibTextSync(name), !code.isEmpty else { return 0 }
+                scripts.append((name, code))
+            }
+            for (name, code) in scripts {
+                if self.loadedLibraries[ctxId]?.contains(name) != true {
+                    guard self.installScript(code, named: name, in: target) else { return 0 }
+                    self.loadedLibraries[ctxId, default: []].insert(name)
+                }
+                if ctxId != 1 && name == "WACloud.js", self.loadedLibraries[1]?.contains(name) != true {
+                    guard let main = self.mainContext, self.installScript(code, named: name, in: main) else { return 0 }
+                    self.loadedLibraries[1, default: []].insert(name)
                 }
             }
-            return loaded > 0 ? 1 : 0
+            return 1
         }
 
         let destroyFn: @convention(block) (Int) -> Int = { [weak self] ctxId in
-            self?.subContexts.removeValue(forKey: ctxId)
+            guard let self, ctxId != 1, self.subContexts.removeValue(forKey: ctxId) != nil else { return 0 }
+            self.loadedLibraries.removeValue(forKey: ctxId)
             return 1
         }
 
@@ -336,19 +744,30 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         ctxId == 1 ? self.mainContext : self.subContexts[ctxId]
     }
 
+    /// JSContext.exception is cleared by a custom exceptionHandler. A separate
+    /// queue-local sequence distinguishes a throw from a legitimate undefined.
+    private func installScript(_ code: String, named name: String, in context: JSContext) -> Bool {
+        guard !tornDown, !code.isEmpty else { return false }
+        let before = scriptFaults
+        context.evaluateScript(code, withSourceURL: URL(string: name))
+        return before == scriptFaults
+    }
+
     private func installPolyfills(on ctx: JSContext, tag: String) {
         ctx.exceptionHandler = { [weak self] _, exc in
+            self?.scriptFaults &+= 1
+            self?.reportWorkerFault?()
             let msg = exc?.toString() ?? "unknown exception"
             let stack = exc?.objectForKeyedSubscript("stack")?.toString() ?? ""
             let full = stack.isEmpty ? msg : "\(msg)\n\(stack.prefix(500))"
-            self?.logger.error("[\(tag, privacy: .public)] \(full, privacy: .public)")
+            self?.logger.error("[\(tag, privacy: .public)] \(full, privacy: .private)")
             self?.onLog?("error", "[\(tag)] \(full)")
         }
 
         let logFn: @convention(block) (String, JSValue) -> Void = { [weak self] level, msgVal in
             let msg = msgVal.toString() ?? ""
             if level == "error" || level == "warn" {
-                self?.logger.notice("[\(tag, privacy: .public):\(level, privacy: .public)] \(msg.prefix(400), privacy: .public)")
+                self?.logger.notice("[\(tag, privacy: .public):\(level, privacy: .public)] \(msg.prefix(400), privacy: .private)")
             }
             self?.onLog?(level, "[\(tag)] \(msg)")
         }
@@ -446,38 +865,27 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         ctx.setObject(workerTermFn, forKeyedSubscript: "__nativeWorkerTerminate" as NSString)
 
         let readWasmBase64Fn: @convention(block) (String) -> String = { [weak self] rawPath in
-            guard let self else { return "" }
             let clean = rawPath.hasPrefix("/") ? rawPath : "/\(rawPath)"
-            guard var data = self.readPackageDataSync?(clean) else { return "" }
-            #if canImport(Compression)
-            if clean.lowercased().hasSuffix(".br"), !data.isEmpty {
-                let dstCap = max(data.count * 6, 262_144)
-                var dst = Data(count: dstCap)
-                let decodedCount = data.withUnsafeBytes { srcBuf in
-                    dst.withUnsafeMutableBytes { dstBuf -> Int in
-                        guard let sp = srcBuf.bindMemory(to: UInt8.self).baseAddress,
-                              let dp = dstBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                        return compression_decode_buffer(dp, dstCap, sp, data.count, nil, COMPRESSION_BROTLI)
-                    }
-                }
-                if decodedCount > 0 {
-                    data = dst.prefix(decodedCount)
-                }
-            }
-            #endif
+            guard rawPath.utf8.count <= 1024, !clean.contains(":"), !clean.contains("\\"),
+                  !clean.split(separator:"/").contains(".."), !clean.contains("\0"),
+                  let bytes = self?.readPackageDataSync?(clean), bytes.count <= 32 * 1024 * 1024 else { return "" }
+            let data = clean.lowercased().hasSuffix(".br") ? MiniProgramFileSystem.decompressBrotli(bytes) : bytes
+            guard let data, data.starts(with:[0,97,115,109]) else { return "" }
             return data.base64EncodedString()
         }
         ctx.setObject(readWasmBase64Fn, forKeyedSubscript: "__nativeReadWasmBase64" as NSString)
 
-        let measureTextFn: @convention(block) (String, Double) -> Double = { text, fontSize in
-            var total = 0.0
-            let scale = max(8.0, fontSize)
-            for scalar in text.unicodeScalars {
-                total += scalar.isASCII ? scale * 0.55 : scale * 1.0
-            }
-            return total
+        let measureTextFn: @convention(block) (String, String) -> Double = { text, font in
+            MiniProgramCanvasManager.measure(text, font: font)
         }
         ctx.setObject(measureTextFn, forKeyedSubscript: "__nativeMeasureText" as NSString)
+        let binary: @convention(block) (String, String) -> String? = { [weak self] method, arguments in
+            guard let self, !self.tornDown, arguments.utf8.count <= 24 * 1024 * 1024,
+                  ["createBufferURL", "revokeBufferURL", "encodeArrayBufferSync", "decodeArrayBufferSync"].contains(method)
+            else { return nil }
+            return self.onInvoke(method, arguments, -1, { _ in })
+        }
+        ctx.setObject(binary, forKeyedSubscript: "__ltBufferBridge" as NSString)
 
         ctx.evaluateScript("""
         globalThis.console = {
@@ -614,51 +1022,94 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
           terminate: function(workerId) { __nativeWorkerTerminate(Number(workerId) || 0); },
           appServiceMsgHandler: function() {}
         };
-        if (typeof globalThis.WXWebAssembly !== 'object') {
-          globalThis.WXWebAssembly = {
-            instantiate: function(path, imports) {
-              var b64 = __nativeReadWasmBase64(String(path || ''));
-              if (!b64) return Promise.reject(new Error('WXWebAssembly: wasm not found: ' + path));
-              var raw = atob(b64);
-              var bytes = new Uint8Array(raw.length);
-              for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-              return WebAssembly.instantiate(bytes, imports || {});
-            }
-          };
-        }
-        if (typeof globalThis.OffscreenCanvas !== 'function') {
-          globalThis.OffscreenCanvas = function(w, h) {
-            this.width = w || 0;
-            this.height = h || 0;
-            this.__id = Math.floor(Math.random() * 1000000);
-          };
-          globalThis.OffscreenCanvas.prototype.toDataURL = function() {
-            return 'data:image/png;base64,';
-          };
-          globalThis.OffscreenCanvas.prototype.getContext = function() {
-            return {
-              font: '14px sans-serif',
-              measureText: function(t) {
-                var m = /([0-9]+(?:\\.[0-9]+)?)px/.exec(String(this.font || '14px'));
-                var fs = m ? Number(m[1]) : 14;
-                return { width: __nativeMeasureText(String(t || ''), fs) };
-              },
-              save: function() {}, restore: function() {},
-              beginPath: function() {}, closePath: function() {},
-              moveTo: function() {}, lineTo: function() {}, arc: function() {}, rect: function() {}, clip: function() {},
-              fill: function() {}, stroke: function() {},
-              fillRect: function() {}, strokeRect: function() {}, clearRect: function() {},
-              fillText: function() {}, strokeText: function() {}, drawImage: function() {},
-              scale: function() {}, translate: function() {}, rotate: function() {}, setTransform: function() {},
-              createLinearGradient: function() { return { addColorStop: function() {} }; }
-            };
-          };
-        }
+        // 3.17.5 selects NativeGlobal.WebAssembly before deleting the global
+        // engine. iOS passes paths, desktop passes bytes. JSCore's standalone
+        // dispatch queue has no browser run loop for streaming compilation.
         globalThis.NativeGlobal = globalThis.NativeGlobal || {};
-        if (typeof globalThis.NativeGlobal.OffscreenCanvas !== 'function') {
-          globalThis.NativeGlobal.OffscreenCanvas = globalThis.OffscreenCanvas;
-        }
+        (function(host,call,encode,decode){
+          function request(name,args){
+            const result=JSON.parse(call(name,JSON.stringify(args))||"null");
+            if(!result||result.errMsg!==name+":ok")throw new Error(result&&result.errMsg||name+":fail unavailable");
+            return result
+          }
+          function bufferArg(key,input){
+            const view=ArrayBuffer.isView(input);
+            if(!view&&Object.prototype.toString.call(input)!=="[object ArrayBuffer]")throw new TypeError("expected ArrayBuffer");
+            const bytes=view?new Uint8Array(input.buffer,input.byteOffset,input.byteLength):new Uint8Array(input);
+            if(bytes.length>10485760)throw new RangeError("buffer too large");
+            const parts=[];
+            for(let i=0;i<bytes.length;i+=8192)parts.push(String.fromCharCode(...bytes.subarray(i,i+8192)));
+            return [{key:key,base64:encode(parts.join(""))}]
+          }
+          host.encodeArrayBuffer=function(data,format){
+            const out=request("encodeArrayBufferSync",{data:data,format:format});
+            const raw=decode(out.__nativeBuffers__[0].base64),bytes=new Uint8Array(raw.length);
+            for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+            return bytes.buffer
+          };
+          host.decodeArrayBuffer=(data,format)=>request("decodeArrayBufferSync",{format:format,__nativeBuffers__:bufferArg("data",data)}).result;
+          host.createBufferURL=buffer=>request("createBufferURL",{__nativeBuffers__:bufferArg("buffer",buffer)}).bufferURL;
+          host.revokeBufferURL=key=>request("revokeBufferURL",{bufferId:key}).result===0;
+        })(globalThis.NativeGlobal,__ltBufferBridge,btoa,atob);
+        delete globalThis.__ltBufferBridge;
+        (function(engine,read,decode) {
+          if (!engine || typeof engine.Module !== "function" || typeof engine.Instance !== "function") return;
+          function input(source) {
+            if (typeof source !== "string") return source;
+            const b64 = read(source);
+            if (!b64) throw new Error("WXWebAssembly: missing or invalid module");
+            const raw = decode(b64);
+            const bytes = new Uint8Array(raw.length);
+            for (let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
+            return bytes;
+          }
+          function Module(source,opts) { return new engine.Module(input(source),opts); }
+          Module.prototype = engine.Module.prototype;
+          Object.setPrototypeOf(Module,engine.Module);
+          const api = Object.create(engine);
+          Object.defineProperties(api,{
+            Module:{value:Module},
+            compile:{value:function(source,opts) {
+              return new Promise(function(resolve) { resolve(new Module(source,opts)); });
+            }},
+            instantiate:{value:function(source,imports,opts) {
+              return new Promise(function(resolve) {
+                if (source instanceof engine.Module) resolve(new engine.Instance(source,imports||{}));
+                else {
+                  const module = new Module(source,opts);
+                  resolve({module:module,instance:new engine.Instance(module,imports||{})});
+                }
+              });
+            }}
+          });
+          globalThis.NativeGlobal.WebAssembly = api;
+          globalThis.WXWebAssembly = api;
+        })(globalThis.WebAssembly,__nativeReadWasmBase64,atob);
         """)
+        // JS callbacks are retained and invoked only on this VM's serial queue.
+        let fetchImage: @convention(block) (String,JSValue) -> Bool = { [weak self] value, callback in
+            guard let self, !self.tornDown, let read = self.readRemoteImage, self.imageLoads.count < 8,
+                  value.utf8.count <= 8192, let url = URL(string:value), url.scheme?.lowercased() == "https" else { return false }
+            let id = UUID()
+            let task = Task.detached(priority:.userInitiated) { [weak self] in
+                let data = await read(url)
+                guard !Task.isCancelled else { return }
+                let base64 = data.flatMap { $0.count <= 20*1024*1024 ? $0.base64EncodedString() : nil } ?? ""
+                self?.queue.async { [weak self] in
+                    guard let self, !self.tornDown, let entry = self.imageLoads.removeValue(forKey:id) else { return }
+                    entry.callback.call(withArguments:[base64])
+                }
+            }
+            self.imageLoads[id] = (task,callback)
+            return true
+        }
+        ctx.setObject(fetchImage,forKeyedSubscript:"__ltFetchImage" as NSString)
+        let control = MiniProgramOffscreenCanvas.install(in:ctx,read:readPackageDataSync,
+            graphics: tag == "MAIN" || tag == "WORKER" ? graphics : MiniProgramWebGL()) { [weak self] token,image in
+            self?.canvasSinks[token]?(image)
+        }
+        if tag == "MAIN" { canvasControl = control }
+        ctx.globalObject.deleteProperty("__ltFetchImage")
     }
 
     private static func jsStringLiteral(_ str: String) -> String {

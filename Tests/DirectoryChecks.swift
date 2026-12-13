@@ -9,7 +9,89 @@ private final class DirectoryDisk: InboxPersistence {
 @MainActor
 @main
 private enum DirectoryChecks {
+    private static func checkDirectoryTools() async throws {
+        let disk = DirectoryDisk()
+        let store = DemoStore(liveAccount: "owner", disk: disk)
+        await store.refreshDirectory(authorized: { true }) { _ in
+            .init(contacts: 1, rooms: 0, more: false, identities: ["peer"])
+        }
+        let version = String(repeating: "a", count: 64)
+        let row = ContactProfile(id: "peer", displayName: "同事", labelIds: [1], starred: false, blocked: false)
+        let tags = [ContactLabel(id: 1, name: "开发"), ContactLabel(id: 2, name: "朋友")]
+        let read = DirectoryToolSnapshot(peer: "peer", version: version, labels: tags, profile: row, assigned: [1])
+        precondition(store.applyDirectoryTools(read, for: "peer"))
+        precondition(!store.applyDirectoryTools(read, for: "another"))
+        precondition(!DirectoryToolChange(kind: .assign, ids: [1, 3]).permitted(on: read))
+        precondition(!DirectoryToolChange(kind: .assign, ids: [2, 2]).permitted(on: read))
+        precondition(DirectoryToolChange(kind: .assign, ids: []).permitted(on: read))
+        precondition(!DirectoryToolChange(kind: .wecomRemove).permitted(on: read))
+        let star = DirectoryToolChange(kind: .star, enabled: true)
+        let attempt = store.reserveDirectoryEdit(star, from: read)!
+        let restored = DemoStore(liveAccount: "owner", disk: disk)
+        precondition(restored.pendingDirectoryTool("peer") == attempt)
+        precondition(restored.reserveDirectoryEdit(star, from: read) == nil)
+        var after = row
+        after.starred = true
+        let readback = DirectoryToolSnapshot(peer: "peer", version: version, labels: tags, profile: after, assigned: [1])
+        precondition(restored.applyDirectoryTools(readback, for: "peer"))
+        precondition(restored.pendingDirectoryTool("peer") == nil && !star.permitted(on: readback))
+        let list = DirectoryToolSnapshot(peer: "", version: version, labels: tags, profile: nil, assigned: nil)
+        precondition(!DirectoryToolChange(kind: .create, name: "开发").permitted(on: list))
+        precondition(!DirectoryToolChange(kind: .create, name: "A，B").permitted(on: list))
+        precondition(DirectoryToolChange(kind: .rename, name: "工作", id: 1).permitted(on: list))
+        let deletion = restored.reserveDirectoryEdit(.init(kind: .delete, id: 1), from: list)!
+        let pruned = DirectoryToolSnapshot(peer: "", version: version, labels: [tags[1]], profile: nil, assigned: nil)
+        precondition(restored.applyDirectoryTools(pruned, for: "", completed: deletion))
+        precondition(restored.labels(forContact: "peer").isEmpty)
+        let colleague = ContactProfile(id: "p@openim", displayName: "A", starred: false, blocked: false, isOpenIM: true)
+        var previous = colleague
+        previous.starred = true
+        previous.blocked = true
+        previous.remark = "旧备注"
+        previous.remarkInitials = "jbz"
+        previous.corpName = "企业"
+        previous.avatarDigest = "0123456789abcdef"
+        precondition(restored.rememberOpenIMContacts([previous], contactCursor: [4], legacyCursor: [7]))
+        let sparse = ContactProfile(id: colleague.id, displayName: "A", isOpenIM: true)
+        precondition(restored.rememberOpenIMContacts([sparse]))
+        let retained = restored.snapshot.directory?.contacts[colleague.id]
+        precondition(retained?.starred == true && retained?.blocked == true && retained?.remarkInitials == nil)
+        let enterprise = DirectoryToolSnapshot(peer: colleague.id, version: version, labels: [], profile: colleague, assigned: nil)
+        precondition(restored.applyDirectoryTools(enterprise, for: colleague.id))
+        let cleared = restored.snapshot.directory?.contacts[colleague.id]
+        precondition(cleared?.starred == false && cleared?.blocked == false && cleared?.remark == nil)
+        precondition(cleared?.corpName == previous.corpName && cleared?.avatarDigest == previous.avatarDigest)
+        precondition(restored.reserveDirectoryEdit(.init(kind: .wecomRemove), from: enterprise) != nil)
+        precondition(restored.applyDirectoryTools(enterprise, for: colleague.id))
+        precondition(restored.pendingDirectoryTool(colleague.id) != nil)
+        precondition(!restored.rememberOpenIMContacts([colleague], deleted: [colleague.id]))
+        precondition(restored.rememberOpenIMContacts([], deleted: [colleague.id], contactCursor: [5]))
+        precondition(restored.snapshot.directory?.openIMLegacyCursor == [7])
+        precondition(!restored.canMessageIdentity(colleague.id) && restored.pendingDirectoryTool(colleague.id) == nil)
+        precondition(restored.rememberOpenIMContacts([colleague]) && restored.canMessageIdentity(colleague.id))
+        var group = ContactProfile(id: "10@im.chatroom", displayName: "合作群")
+        group.openIMRoomSaved = true
+        let oldCursor = restored.snapshot.cursor
+        precondition(!restored.rememberOpenIMContacts([group], checkpoint: (oldCursor + [1], [7], true)))
+        precondition(restored.snapshot.cursor == oldCursor)
+        precondition(restored.rememberOpenIMContacts([group], checkpoint: (oldCursor, [8, 0], true),
+                                                    refresh: ["p@openim", group.id]))
+        precondition(restored.snapshot.directory?.identities.contains(group.id) == true)
+        precondition(restored.snapshot.directory?.openIMLegacyCursor == nil)
+        precondition(restored.snapshot.directory?.openIMRefresh?.count == 2)
+        precondition(!restored.commitMomentsCursor(from: [9], to: [8, 0]))
+        precondition(!restored.commitMomentsCursor(from: [8, 0], to: []))
+        precondition(restored.commitMomentsCursor(from: [8, 0], to: [8, 0]))
+        var preference = colleague
+        preference.pinned = false
+        preference.muted = true
+        preference.folded = true
+        preference.preferenceVersion = version
+        precondition(restored.rememberOpenIMContacts([preference]) && restored.isFolded(preference.id))
+    }
+
     static func main() async throws {
+        try await checkDirectoryTools()
         let samples = ["#群", "张三", "Élodie", "Alice", "2名", "李四", "かな", "🥝"]
         let ordered = samples.sortedByDirectoryKey { .init(label: $0, id: $0) }
         precondition(Array(ordered.prefix(4)) == ["Alice", "Élodie", "李四", "张三"])
@@ -59,6 +141,16 @@ private enum DirectoryChecks {
         let savedContact = reopened.directoryMatches("区").first { $0.id == profile.id }!
         precondition(reopened.directorySortKey(savedContact) == DirectorySortKey(label: "区", id: profile.id, pronunciation: "ou"))
 
+        var searchable = profile
+        searchable.contactDescription = "开发伙伴"
+        searchable.nicknameInitials = "c"
+        searchable.labelIds = [9]
+        precondition(reopened.saveContactLabels([.init(id: 9, name: "重庆同事")]))
+        precondition(reopened.rememberContact(searchable, requested: profile.id))
+        precondition(reopened.directoryMatches("开发伙伴 CQ").isEmpty)
+        precondition(reopened.directoryMatches("ChOnG 同事 开发").map(\.id) == [profile.id])
+        precondition(PeerSearchQuery("zs").matchesPeer(nil, title: "张三", id: "peer"))
+        precondition(PeerSearchQuery("Zhang San").matchesPeer(nil, title: "张三", id: "peer"))
         precondition(!reopened.rememberContact(.init(id: "id-0", displayName: "Foreign"), requested: "alice"))
         precondition(reopened.enqueueText("hi", to: "alice") != nil)
         precondition(reopened.enqueueText("hi", to: "unknown") == nil)

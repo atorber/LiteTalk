@@ -10,17 +10,11 @@ publish = false
 aes = "0.8"
 anyhow.workspace = true
 base64.workspace = true
-getrandom = "0.4"
 hex.workspace = true
 md-5.workspace = true
-quick-xml.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
 subtle = "2"
-tokio = { workspace = true, features = ["sync", "time"] }
-url.workspace = true
 wechat-ext-compat = { path = "../wechat-ext-compat" }
 wechat-ext-moments = { path = "../wechat-ext-moments" }
 wechat-ext-rpc = { path = "../wechat-ext-rpc" }
@@ -30,4 +24,3 @@ zeroize.workspace = true
 
 [dev-dependencies]
 image.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

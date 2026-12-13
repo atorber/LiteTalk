@@ -8,6 +8,7 @@ use quick_xml::{
 use roxmltree::{Document, Node, ParsingOptions};
 use serde::Deserialize;
 use std::collections::HashSet;
+use wechat_ext_compat::xml_read::child as single;
 use wechat_protocol::forward::{forward_app_msg_xml, RecordDataItem};
 
 const MAX: usize = 256 * 1024;
@@ -29,13 +30,6 @@ fn parse(s: &str) -> Option<Document<'_>> {
 }
 fn tagged(n: Node<'_, '_>, tag: &str) -> bool {
     n.is_element() && n.tag_name().namespace().is_none() && n.has_tag_name(tag)
-}
-fn single<'a, 'i>(n: Node<'a, 'i>, tag: &str) -> Option<Node<'a, 'i>> {
-    let mut children = n
-        .children()
-        .filter(|k| k.is_element() && k.tag_name().name() == tag);
-    let first = children.next()?;
-    (tagged(first, tag) && children.next().is_none()).then_some(first)
 }
 fn leaf(n: Node<'_, '_>) -> Option<String> {
     n.children()
@@ -69,6 +63,7 @@ fn allowed(parent: &str, tag: &str) -> bool {
                 | "datasize"
                 | "thumbsize"
                 | "fullmd5"
+                | "emojiitem"
                 | "cdnencryver"
                 | "duration"
                 | "srcMsgLocalid"
@@ -139,6 +134,7 @@ fn check_item(n: Node<'_, '_>) -> bool {
     if n.children()
         .filter(|c| c.is_element())
         .any(|c| !match c.tag_name().name() {
+            "emojiitem" => ty == "37",
             "weappinfo" => ty == "19",
             "finderFeed" => ty == "22",
             "finderLive" => ty == "23",
@@ -167,7 +163,12 @@ fn check_item(n: Node<'_, '_>) -> bool {
     match n.attribute("datatype") {
         Some("1") => required(n, "datadesc") || required(n, "datatitle"),
         Some("2" | "4" | "8") => has("cdndataurl"),
-        Some("37") => has("cdndataurl") || has("fullmd5"),
+        Some("37") => {
+            (has("emojiitem") || has("fullmd5"))
+                && !(has("emojiitem") && has("fullmd5"))
+                && !has("cdndataurl")
+                && !has("cdnthumburl")
+        }
         Some("5" | "7") => {
             required(n, "link") || single(n, "weburlitem").is_some_and(|w| required(w, "clean_url"))
         }
@@ -206,6 +207,44 @@ fn write(n: Node<'_, '_>, w: &mut Xml, items: &mut usize, depth: usize) -> Optio
     let tag = n.tag_name().name();
     if n.tag_name().namespace().is_some() || w.get_ref().len() > MAX {
         return None;
+    }
+    // Nested histories also need the official shape. Rebuild a digest-only
+    // item instead of forwarding the supplied child XML or credential fields.
+    if matches!(tag, "emojiitem" | "fullmd5") && n.parent()?.attribute("datatype") == Some("37") {
+        let (mut kind, mut width, mut height) = (0, 0, 0);
+        let md5 = if tag == "emojiitem" {
+            let mut seen = HashSet::new();
+            for node in n.children().filter(|n| n.is_element()) {
+                let field = node.tag_name().name();
+                if node.tag_name().namespace().is_some()
+                    || !seen.insert(field)
+                    || node.attributes().len() != 0
+                {
+                    return None;
+                }
+                let value = leaf(node)?;
+                match field {
+                    "uigametype" | "uigamecontent" if value.trim() == "0" => (),
+                    "uiemoticontype" => kind = value.trim().parse::<u32>().ok()?,
+                    "uiemoticonwidth" => width = value.trim().parse::<u32>().ok()?,
+                    "uiemoticonheight" => height = value.trim().parse::<u32>().ok()?,
+                    "md5" | "showrewardtips" | "productid" | "cdnurlstring"
+                    | "encrypturlstring" | "aeskey" | "externurl" | "externmd5" | "designerid"
+                    | "activityid" | "linkid" | "thumbimgurl" | "tpurlstring" | "authkey"
+                    | "attachedtext" | "attachedtextcolor" | "lensid" | "emoticonsvrdescstr" => (),
+                    _ => return None,
+                }
+            }
+            leaf(single(n, "md5")?)?
+        } else {
+            leaf(n)?
+        };
+        if n.attributes().len() != 0 {
+            return None;
+        }
+        let xml = crate::forward_media::emoji_item(md5.trim(), kind, width, height)?;
+        w.get_mut().extend_from_slice(xml.as_bytes());
+        return (w.get_ref().len() <= MAX).then_some(());
     }
     if let Some(kind) = match tag {
         "weappinfo" => Some(33),
@@ -302,6 +341,80 @@ pub(super) fn record_type(xml: &str) -> Option<u32> {
     let app = app_node(&doc)?;
     crate::message_projection::checked_app_type(app).filter(|v| matches!(v, 19 | 40))
 }
+/// Hash only a complete history. The public reader clips and hides some
+/// text; require upstream exact equality with a minimal reconstruction
+/// before using its projection. Never put raw sent XML in a receipt.
+pub(crate) fn history_digest(xml: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use wechat_protocol::chat_history::{read, same_history, ChatHistoryItem};
+    fn field(out: &mut String, key: &str, value: Option<&str>) {
+        if let Some(text) = value {
+            out.push_str(&format!(
+                "<{key}>{}</{key}>",
+                quick_xml::escape::escape(text)
+            ));
+        }
+    }
+    fn record(out: &mut String, items: &[ChatHistoryItem]) -> Option<()> {
+        if items.is_empty() {
+            return None;
+        }
+        out.push_str("<recordinfo><datalist>");
+        for item in items {
+            if item.unavailable.is_some() {
+                return None;
+            }
+            let ty = item.data_type?;
+            out.push_str(&format!("<dataitem datatype=\"{ty}\">"));
+            field(out, "sourcename", item.sender_name.as_deref());
+            field(out, "datatitle", item.title.as_deref());
+            field(out, "datadesc", item.text.as_deref());
+            if let Some(children) = &item.items {
+                out.push_str("<recordxml>");
+                record(out, children)?;
+                out.push_str("</recordxml>");
+            }
+            out.push_str("</dataitem>");
+        }
+        out.push_str("</datalist></recordinfo>");
+        Some(())
+    }
+    if xml.len() > wechat_protocol::chat_history::MAX_XML_BYTES {
+        return None;
+    }
+    let xml = xml.trim();
+    let wrapped;
+    let xml = if xml.starts_with("<appmsg") {
+        wrapped = format!("<msg>{xml}</msg>");
+        &wrapped
+    } else {
+        xml
+    };
+    let card = read(xml)?;
+    let history = card.history?;
+    if history.truncated || history.title.as_deref() != Some(card.title.as_str()) {
+        return None;
+    }
+    let mut proof = String::from("<msg><appmsg><type>19</type>");
+    field(&mut proof, "title", history.title.as_deref());
+    proof.push_str("<recorditem>");
+    record(&mut proof, &history.items)?;
+    proof.push_str("</recorditem></appmsg></msg>");
+    if same_history(xml, &proof) {
+        return Some(hex::encode(Sha256::digest(proof.as_bytes())));
+    }
+    // Hidden XML and long fields cannot be proved using display text.
+    // In that case accept only byte-identical record payloads.
+    let doc = parse(xml)?;
+    let raw = single(app_node(&doc)?, "recorditem")?;
+    let mut hash = Sha256::new();
+    hash.update(b"history-raw-v1\0");
+    hash.update(card.title.as_bytes());
+    hash.update([0]);
+    hash.update(xml.get(raw.range())?.as_bytes());
+    Some(hex::encode(hash.finalize()))
+}
+
 pub(super) fn from_app(xml: &str) -> Option<String> {
     let doc = parse(xml.trim())?;
     let app = app_node(&doc)?;
@@ -316,6 +429,10 @@ pub(super) fn from_app(xml: &str) -> Option<String> {
 /// A fetched app fragment may include the sender as a trailing sibling. Do
 /// not transport that sender or the wrapper; authorization stays on the parent.
 pub(super) fn from_expanded(data: &[u8]) -> Option<String> {
+    from_app(&expanded_envelope(data)?)
+}
+
+pub(super) fn expanded_envelope(data: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
     if data.len() > wechat_protocol::forward::MAX_FORWARD_APP_MSG_XML_BYTES {
         return None;
     }
@@ -333,9 +450,9 @@ pub(super) fn from_expanded(data: &[u8]) -> Option<String> {
         xml = rest.split_once("-->")?.1.trim_start()
     }
     if xml.starts_with("<appmsg") {
-        from_app(&format!("<msg>{xml}</msg>"))
+        Some(format!("<msg>{xml}</msg>").into())
     } else {
-        from_app(xml)
+        Some(xml.into())
     }
 }
 #[derive(Deserialize)]
@@ -412,6 +529,58 @@ mod tests {
     }
     const TEXT:&str="<dataitem datatype=\"1\" dataid=\"copy\"><sourcename>F</sourcename><datadesc>A &amp; B</datadesc><fromnewmsgid>23</fromnewmsgid></dataitem>";
     #[test]
+    fn history_digest_checks_exact_nested_content_and_ignores_envelope_changes() {
+        let nested = list(&format!(
+            r#"<dataitem datatype="17"><sourcename>Anna</sourcename><datatitle>Group</datatitle><recordxml>{}</recordxml></dataitem>"#,
+            list(TEXT)
+        ));
+        let original = app(&nested);
+        let digest = history_digest(&original).unwrap();
+        assert_eq!(
+            history_digest(&app(&quick_xml::escape::escape(&nested))).unwrap(),
+            digest
+        );
+        assert_eq!(
+            history_digest(&original.replace("not-a-share-field", "other")).unwrap(),
+            digest
+        );
+        for (a, b) in [
+            ("Anna", "Ben"),
+            ("Group", "Other"),
+            ("History", "Archive"),
+            ("A &amp;", "B &amp;"),
+            ("datatype=\"1\"", "datatype=\"2\""),
+        ] {
+            assert_ne!(
+                history_digest(&original.replace(a, b)).as_ref(),
+                Some(&digest),
+                "{a}"
+            );
+        }
+        assert!(history_digest(&app("<recordinfo/>")).is_none());
+        assert!(history_digest(&app(&list("<dataitem datatype=\"17\"/>"))).is_none());
+        let hidden = |name: &str| {
+            app(&list(&format!(
+                r#"<dataitem datatype="42"><datadesc>&lt;msg name='{name}'/&gt;</datadesc></dataitem>"#
+            )))
+        };
+        assert_ne!(
+            history_digest(&hidden("X")).unwrap(),
+            history_digest(&hidden("Y")).unwrap()
+        );
+        let long = |suffix: &str| {
+            app(&list(&format!(
+                r#"<dataitem datatype="1"><datadesc>{}{suffix}</datadesc></dataitem>"#,
+                "x".repeat(66000)
+            )))
+        };
+        assert_ne!(
+            history_digest(&long("A")).unwrap(),
+            history_digest(&long("B")).unwrap()
+        );
+    }
+
+    #[test]
     fn scoped_record_preserves_nested_structure_and_never_wraps_the_original_packet() {
         let photo="<dataitem datatype=\"2\"><datatitle>Photo</datatitle><cdndataurl>file_A</cdndataurl><cdndatakey>0123456789abcdef0123456789abcdef</cdndatakey></dataitem>";
         let record = list(&format!(
@@ -461,6 +630,33 @@ mod tests {
                 .replace("<type>", "<disableforward>1</disableforward><type>")
                 .as_bytes()
         )
+        .is_none());
+    }
+
+    #[test]
+    fn scoped_record_nested_sticker_only_keeps_digest_and_dimensions() {
+        let digest = "0123456789abcdef0123456789abcdef";
+        let original = format!("<emojiitem><md5>{digest}</md5><uiemoticonwidth>120</uiemoticonwidth><uigametype>0</uigametype><aeskey>private</aeskey><authkey>private</authkey><attachedtext>private</attachedtext><cdnurlstring>private</cdnurlstring></emojiitem>");
+        let normalize = |part: &str| {
+            from_app(&app(&list(&format!(
+                "<dataitem datatype='37'>{part}</dataitem>"
+            ))))
+        };
+        let result = normalize(&original).unwrap();
+        assert!(result.contains("<uiemoticonwidth>120</uiemoticonwidth>"));
+        assert!(
+            result.contains(digest) && !result.contains("private") && !result.contains("authkey")
+        );
+        assert!(normalize(&format!("<fullmd5>{digest}</fullmd5>"))
+            .unwrap()
+            .contains("<emojiitem>"));
+        assert!(normalize(&original.replace(">0<", ">1<")).is_none());
+        assert!(normalize(&original.replace("120", "4294967295")).is_none());
+        assert!(normalize(&original.replace(digest, "9bd1281af3a31710a45b84d736363691")).is_none());
+        assert!(normalize(&format!("{original}<fullmd5>{digest}</fullmd5>")).is_none());
+        assert!(normalize(&format!(
+            "{original}<cdndataurl>private</cdndataurl><cdndatakey>private</cdndatakey>"
+        ))
         .is_none());
     }
 

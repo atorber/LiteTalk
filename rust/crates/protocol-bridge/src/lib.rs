@@ -52,6 +52,7 @@ mod group_creation;
 mod group_management;
 mod guarded_client;
 mod message_projection;
+mod miniprogram_card;
 mod moments;
 mod moments_media;
 pub mod native_session;
@@ -312,6 +313,8 @@ fn project_batch_with_calls(
         return None;
     }
     let call_events = call_events(&batch);
+    let moments_pending = batch.requests_moments_sync();
+    let open_im_pending = batch.flags & wechat_protocol::openim::OPENIM_SELECTOR != 0;
     let (
         messages,
         recalls,
@@ -319,6 +322,8 @@ fn project_batch_with_calls(
         quote_blocked,
         friend_requests,
         contact_removals,
+        group_departures,
+        moment_read,
         read_cutoffs,
         roster_versions,
         announcement_versions,
@@ -327,8 +332,10 @@ fn project_batch_with_calls(
     ) = project_commands(batch.commands, account)?;
     serde_json::to_vec(&json!({
         "cursor": batch.cursor, "hasMore": batch.continuation,
+        "momentsPending": moments_pending, "openIMSyncPending": open_im_pending,
         "messages": messages, "recalls": recalls, "deferred": deferred, "quoteBlockedThreads": quote_blocked,
         "friendRequests":friend_requests, "contactRemovals":contact_removals, "readCutoffs":read_cutoffs,
+        "groupDepartures":group_departures,"momentNoticesRead": moment_read,
         "callEvents":call_events, "rosterVersions":roster_versions,
         "announcementVersions":announcement_versions, "stickerLibraryChanged":sticker_library_changed,
         "paymentUpdates":payment_updates
@@ -343,6 +350,8 @@ type ProjectedCommands = (
     std::collections::BTreeSet<String>,
     Vec<Value>,
     std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+    Option<u32>,
     std::collections::BTreeMap<String, u32>,
     std::collections::BTreeMap<String, u32>,
     std::collections::BTreeMap<String, u32>,
@@ -374,6 +383,8 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
     let mut quote_blocked = std::collections::BTreeSet::new();
     let mut friend_requests = Vec::new();
     let mut contact_removals = std::collections::BTreeSet::new();
+    let mut group_departures = std::collections::BTreeSet::new();
+    let mut moment_read: Option<u32> = None;
     let mut read_cutoffs = std::collections::BTreeMap::<String, u32>::new();
     let mut roster_versions = std::collections::BTreeMap::<String, u32>::new();
     let mut announcement_versions = std::collections::BTreeMap::<String, u32>::new();
@@ -396,7 +407,11 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
         }
         if command.id == 4 {
             if let Some(peer) = contact_removal::event(&command.payload, account) {
-                contact_removals.insert(peer);
+                if group_management::valid_room(&peer) {
+                    group_departures.insert(peer);
+                } else {
+                    contact_removals.insert(peer);
+                }
                 continue;
             }
         }
@@ -416,6 +431,16 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
             if sticker_library::supported_sticker_control(&msg, account) {
                 sticker_library_changed = true;
                 deferred.push(json!({"kind":command.id, "payload":command.payload}));
+                continue;
+            }
+            if let Some(read) =
+                wechat_protocol::read_control::parse_remote_moment_notices_read(&msg, account)
+            {
+                // Zero is the explicit clear-all marker, not a missing notification.
+                moment_read = Some(match (moment_read, read.up_to) {
+                    (Some(0), _) | (_, None) => 0,
+                    (prior, Some(up_to)) => prior.unwrap_or_default().max(up_to),
+                });
                 continue;
             }
             if let Some((thread, time, partial)) = read_sync::remote(&msg, account) {
@@ -477,8 +502,8 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 {
                     messages.push(json!({
                         "id":id, "threadID":msg.peer, "body":"语音/视频通话", "outgoing":msg.outgoing,
-                        "timestamp":msg.created_at, "groupSenderID":message_projection::group_sender(&msg, account),
-                        "callHistory":record
+                        "timestamp":record.timestamp, "groupSenderID":message_projection::group_sender(&msg, account),
+                        "countsAsUnread":record.unread, "callHistory":record.display
                     }));
                 } else {
                     deferred.push(json!({"kind":command.id,"payload":command.payload}));
@@ -766,6 +791,8 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
         quote_blocked,
         friend_requests,
         contact_removals,
+        group_departures,
+        moment_read,
         read_cutoffs,
         roster_versions,
         announcement_versions,
@@ -1002,6 +1029,68 @@ mod tests {
     }
 
     #[test]
+    fn call_history_uses_bubble_status_timestamp_and_suppression_bit() {
+        let bubble = "<voipmsg type='VoIPBubbleMsg'><VoIPBubbleMsg><roomid>88881</roomid><inviteid>562317</inviteid><room_type>0</room_type><timestamp>123000</timestamp><red_dot>1</red_dot><msg>未接听</msg></VoIPBubbleMsg></voipmsg>";
+        let call = |id, content| fixture_message_kind("peer", DEMO_ACCOUNT, content, id, 132, 50);
+        let mut muted = call(22, bubble);
+        muted.extend(p::uint(15, 1));
+        let packet = pack_sync(
+            &[
+                (5, call(21, bubble)),
+                (5, muted),
+                (5, call(23, &bubble.replace(">1</red_dot>", ">0</red_dot>"))),
+            ],
+            1,
+            0,
+        )
+        .unwrap();
+        let page: Value =
+            serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
+        let rows = &page["messages"];
+        assert_eq!(rows[0]["countsAsUnread"], true);
+        assert_eq!(rows[0]["timestamp"], 123);
+        assert_eq!(rows[0]["callHistory"]["video"], true);
+        assert_eq!(rows[1]["countsAsUnread"], false);
+        assert_eq!(rows[2]["countsAsUnread"], false);
+        let hashes = &rows[0]["callHistory"]["fingerprints"];
+        assert_eq!(hashes.as_array().unwrap().len(), 2);
+        assert_eq!(hashes, &rows[1]["callHistory"]["fingerprints"]);
+        assert!(!rows.to_string().contains("<roomid>"));
+    }
+
+    #[test]
+    fn remote_moment_read_is_account_bound_and_never_a_chat_read() {
+        let notice = |from: &str, id, arg| {
+            fixture_message_kind(
+                from,
+                DEMO_ACCOUNT,
+                &format!(
+                    r#"<msg><op id="7"><name>MomentsUnreadMsgStatus</name><arg>{arg}</arg></op></msg>"#
+                ),
+                id,
+                101,
+                51,
+            )
+        };
+        for (a, b, want) in [(20, 40, 40), (0, 30, 0), (40, 0, 0)] {
+            let packet = pack_sync(
+                &[
+                    (5, notice(DEMO_ACCOUNT, 21, a)),
+                    (5, notice("other", 22, 500)),
+                    (5, notice(DEMO_ACCOUNT, 23, b)),
+                ],
+                1,
+                0,
+            )
+            .unwrap();
+            let page: Value =
+                serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
+            assert_eq!(page["momentNoticesRead"], want);
+            assert_eq!(page["readCutoffs"], json!({}));
+        }
+    }
+
+    #[test]
     fn call_history_projects_display_leaf_without_control_or_relay_data() {
         let room = "fixture@chatroom";
         let items = [
@@ -1021,7 +1110,7 @@ mod tests {
         assert_eq!(
             rows[0],
             json!({"id":"890","threadID":"peer","body":"语音/视频通话","outgoing":false,"timestamp":100,
-            "groupSenderID":null,"callHistory":{"detail":"通话时长 & 00:12"}})
+            "groupSenderID":null,"countsAsUnread":false,"callHistory":{"detail":"通话时长 & 00:12"}})
         );
         assert_eq!(rows[1]["callHistory"]["detail"], "已取消");
         assert_eq!(rows[1]["outgoing"], true);
@@ -1476,6 +1565,21 @@ mod tests {
         let expiry = "<sysmsg type='paymsg'><paymsg><PayMsgType>45</PayMsgType><transfer_msg_type>0</transfer_msg_type><fromusername>peer</fromusername><tousername>self</tousername><transferid>private-pay-id</transferid></paymsg></sysmsg>";
         let unrelated = expiry.replace("<fromusername>peer", "<fromusername>different");
         let red = "<msg><appmsg><type>2001</type><wcpayinfo><sceneid>1002</sceneid><nativeurl><![CDATA[wxpay://synthetic?sendid=private-red]]></nativeurl></wcpayinfo></appmsg></msg>";
+        let extract = |body: &str, peer: &str| {
+            message_projection::extract_red_packet_params(
+                &fixture_message_kind("peer", "self", body, 503, 13, 49),
+                "self",
+                peer,
+                "503",
+            )
+        };
+        let ordinary = red.replace("private-red", "private-red&channelid=1");
+        assert!(extract(&ordinary, "peer").is_some());
+        assert!(extract(red, "peer").is_none());
+        assert!(extract(&ordinary, "other").is_none());
+        assert!(extract(&ordinary.replace("1002", "1003"), "peer").is_none());
+        assert!(extract(&ordinary.replace("wxpay:", "https:"), "peer").is_none());
+        assert!(extract(&ordinary.replace("private-red", "a&sendid=b"), "peer").is_none());
         let red_status = "<sysmsg type='paymsg'><paymsg><PayMsgType>70</PayMsgType><SendId>private-red</SendId><HbType>0</HbType><HbStatus>5</HbStatus><ReceiveStatus>2</ReceiveStatus></paymsg></sysmsg>";
         let bill = "<msg><appmsg><type>2001</type><wcpayinfo><sceneid>1001</sceneid><newaa><payerlist>self:42,other:8</payerlist></newaa></wcpayinfo></appmsg></msg>";
         let packets = [

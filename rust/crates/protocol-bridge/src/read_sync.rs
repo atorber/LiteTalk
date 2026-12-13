@@ -23,7 +23,9 @@ pub(crate) struct Intent {
 }
 
 fn valid_target(thread: &str, own: &str) -> bool {
-    crate::thread_preferences::valid_target(thread, own)
+    // Enabling WeCom settings must not opt a new recipient into read notifications.
+    (crate::thread_preferences::valid_target(thread, own)
+        && !crate::native_session::directory_actions::enterprise(thread))
         || (thread
             .strip_suffix("@im.chatroom")
             .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('@'))
@@ -84,19 +86,7 @@ pub(crate) fn remote(msg: &AddMessage, own: &str) -> Option<(String, u32, bool)>
     if msg.message_type != 51 || !valid_target(&msg.peer, own) {
         return None;
     }
-    let (read, partial) = if let Some(read) =
-        wechat_ext_compat::status_notify_ext::parse_remote_thread_read(msg, own)
-    {
-        (read, false)
-    } else {
-        (
-            wechat_ext_compat::status_notify_ext::parse_remote_thread_entry_read(msg, own)
-                .or_else(|| {
-                    wechat_ext_compat::status_notify_ext::parse_remote_thread_exit_read(msg, own)
-                })?,
-            true,
-        )
-    };
+    let (read, partial) = wechat_ext_compat::status_notify_ext::remote_read(msg, own)?;
     Some((read.thread, u32::try_from(read.through_time).ok()?, partial))
 }
 
@@ -104,6 +94,19 @@ pub(crate) fn remote(msg: &AddMessage, own: &str) -> Option<(String, u32, bool)>
 mod tests {
     use super::*;
     use crate::{decode_page, fixture_message_kind, pack_sync, DEMO_ACCOUNT};
+
+    #[test]
+    fn mobile_aliases_still_require_a_unique_own_account_cutoff() {
+        let xml = r#"<msg><op id="2"><username>peer</username><name>lastMessage</name><arg><![CDATA[{"serverId":"123","createTime":"125"}]]></arg></op></msg>"#;
+        let raw = fixture_message_kind(DEMO_ACCOUNT, "peer", xml, 99, 100, 51);
+        let mut msg = wechat_protocol::wire::decode_add_message(&raw, DEMO_ACCOUNT).unwrap();
+        assert_eq!(remote(&msg, DEMO_ACCOUNT), Some(("peer".into(), 100, true)));
+        assert!(remote(&msg, "foreign").is_none());
+        msg.content = xml
+            .replace("\"serverId\"", r#""messageSvrId":"999","serverId""#)
+            .into_bytes();
+        assert!(remote(&msg, DEMO_ACCOUNT).is_none());
+    }
 
     #[test]
     fn recognized_read_controls_do_not_surface_as_messages_and_use_outer_cutoff() {
@@ -152,6 +155,8 @@ mod tests {
 
     #[test]
     fn read_notification_state_fences_duplicate_or_older_boundaries() {
+        assert!(!valid_target("colleague@openim", "self"));
+        assert!(valid_target("team@im.chatroom", "self"));
         let mut states = State::default();
         let boundary = |thread: &str, through_time, server_id: &str| Boundary {
             thread: thread.to_owned(),

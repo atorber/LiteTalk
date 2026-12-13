@@ -9,9 +9,6 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 hex.workspace = true
+subtle = "2"
 url.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
 wechat-protocol.workspace = true
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::{
     ffi::c_void,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -20,6 +20,7 @@ use tokio::{
 };
 use wechat_protocol::{
     is_session_rejected,
+    openim::ContactSyncScene,
     push::Notification,
     sticker_send::{decode_sticker_send_acknowledgement, StickerSendChunk, STICKER_SEND_CHUNK},
     wire, AsyncPushConnection, NativeClient,
@@ -43,12 +44,25 @@ pub(crate) enum PushError {
     Unavailable,
 }
 
-const MESSAGE_EVENT: u8 = 0x04;
-const CONTACT_EVENT: u8 = 0x08;
-const CATCH_UP_EVENT: u8 = 0x10;
-const MOMENTS_EVENT: u8 = 0x20;
-const STATE_MASK: u8 = 0x03;
-const ALL_EVENTS: u8 = MESSAGE_EVENT | CONTACT_EVENT | CATCH_UP_EVENT | MOMENTS_EVENT;
+const MESSAGE_EVENT: u64 = 0x04;
+const CONTACT_EVENT: u64 = 0x08;
+const CATCH_UP_EVENT: u64 = 0x10;
+const MOMENTS_EVENT: u64 = 0x20;
+const STATE_MASK: u64 = 0x03;
+const FAVORITES_EVENT: u64 = 0x40;
+// 0x80 is the existing FFI validity flag. Keep the selector and its presence
+// in the same atomic word: zero is a valid notified scene.
+const OPENIM_SYNC_EVENT: u64 = 0x100;
+const OPENIM_CONTACT_EVENT: u64 = 0x200;
+const OPENIM_SEQUENCE: u64 = (u32::MAX as u64) << 16;
+const ALL_EVENTS: u64 = MESSAGE_EVENT
+    | CONTACT_EVENT
+    | CATCH_UP_EVENT
+    | MOMENTS_EVENT
+    | FAVORITES_EVENT
+    | OPENIM_SYNC_EVENT
+    | OPENIM_CONTACT_EVENT
+    | OPENIM_SEQUENCE;
 
 #[derive(Serialize)]
 pub(crate) struct Snapshot {
@@ -57,6 +71,9 @@ pub(crate) struct Snapshot {
     contacts_pending: bool,
     catch_up_pending: bool,
     moments_pending: bool,
+    favorites_pending: bool,
+    openim_sync_pending: bool,
+    openim_contact_sequence: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -65,21 +82,37 @@ pub(crate) struct FallbackHeartbeat {
     pub(crate) messages_pending: bool,
     pub(crate) moments_pending: bool,
     pub(crate) next_seconds: u64,
+    #[serde(rename = "openIMSyncPending")]
+    pub(crate) open_im_sync_pending: bool,
 }
 
 impl From<wire::Heartbeat> for FallbackHeartbeat {
     fn from(beat: wire::Heartbeat) -> Self {
         Self {
-            messages_pending: beat.selector & 7 != 0,
-            moments_pending: beat.selector & 0x300 != 0,
+            messages_pending: beat.requests_message_sync(),
+            moments_pending: beat.requests_moments_sync(),
+            open_im_sync_pending: beat.selector & wechat_protocol::openim::OPENIM_SELECTOR != 0,
             next_seconds: u64::from(beat.next_interval).clamp(5, 30),
         }
     }
 }
 
 impl Snapshot {
-    pub(crate) fn event_bits(self) -> u8 {
-        0x80 | (self.state as u8)
+    pub(crate) fn event_bits(self) -> u64 {
+        0x80 | (self.state as u64)
+            | if self.favorites_pending {
+                FAVORITES_EVENT
+            } else {
+                0
+            }
+            | if self.openim_sync_pending {
+                OPENIM_SYNC_EVENT
+            } else {
+                0
+            }
+            | self
+                .openim_contact_sequence
+                .map_or(0, |n| OPENIM_CONTACT_EVENT | (u64::from(n) << 16))
             | if self.messages_pending {
                 MESSAGE_EVENT
             } else {
@@ -143,30 +176,62 @@ impl Wake {
     }
 }
 
+// A new notice during a paged read belongs to the next drain. Keep its
+// sequence separate, including a valid zero, and never share it across feeds.
+#[derive(Default)]
+struct ContactNotices {
+    pending: Option<u32>,
+    active: Option<u32>,
+}
+
+impl ContactNotices {
+    fn begin(&mut self, continuation: bool) -> (ContactSyncScene, u64) {
+        if continuation {
+            return (
+                ContactSyncScene::Continuation,
+                u64::from(self.active.unwrap_or_default()),
+            );
+        }
+        self.active = self.pending.take();
+        match self.active {
+            Some(n) => (ContactSyncScene::Notified, u64::from(n)),
+            None => (ContactSyncScene::Login, 0),
+        }
+    }
+
+    fn retry(&mut self) {
+        if self.pending.is_none() {
+            self.pending = self.active;
+        }
+    }
+}
+
 struct Feed {
+    contacts: Mutex<ContactNotices>,
     cursor: Mutex<Vec<u8>>,
-    events: AtomicU8,
+    events: AtomicU64,
     wake: Arc<Wake>,
 }
 
 impl Feed {
     fn new(cursor: Vec<u8>, wake: Arc<Wake>) -> Self {
         Self {
+            contacts: Mutex::default(),
             cursor: Mutex::new(cursor),
-            events: AtomicU8::new(PushState::Starting as u8),
+            events: AtomicU64::new(PushState::Starting as u64),
             wake,
         }
     }
 
-    fn publish(&self, state: PushState, events: u8) {
+    fn publish(&self, state: PushState, events: u64) {
         #[allow(deprecated)]
         let previous = self
             .events
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
-                Some((previous & !STATE_MASK) | state as u8 | events)
+                Some((previous & !STATE_MASK) | state as u64 | events)
             })
             .expect("push state update always succeeds");
-        if previous & STATE_MASK != state as u8 || previous & events != events {
+        if previous & STATE_MASK != state as u64 || previous & events != events {
             self.wake.signal();
         }
     }
@@ -181,7 +246,7 @@ impl Feed {
     }
 
     fn is_listening(&self) -> bool {
-        self.events.load(Ordering::Acquire) & STATE_MASK == PushState::Listening as u8
+        self.events.load(Ordering::Acquire) & STATE_MASK == PushState::Listening as u64
     }
 
     fn set_cursor(&self, cursor: Vec<u8>) -> Result<(), PushError> {
@@ -200,9 +265,9 @@ impl Feed {
         };
         let previous = self.events.fetch_and(!mask, Ordering::AcqRel);
         let state = match previous & STATE_MASK {
-            kind if kind == PushState::Listening as u8 => PushState::Listening,
-            kind if kind == PushState::Reconnecting as u8 => PushState::Reconnecting,
-            kind if kind == PushState::Polling as u8 => PushState::Polling,
+            kind if kind == PushState::Listening as u64 => PushState::Listening,
+            kind if kind == PushState::Reconnecting as u64 => PushState::Reconnecting,
+            kind if kind == PushState::Polling as u64 => PushState::Polling,
             _ => PushState::Starting,
         };
         Ok(Snapshot {
@@ -211,10 +276,14 @@ impl Feed {
             contacts_pending: previous & mask & CONTACT_EVENT != 0,
             catch_up_pending: previous & mask & CATCH_UP_EVENT != 0,
             moments_pending: previous & mask & MOMENTS_EVENT != 0,
+            favorites_pending: previous & mask & FAVORITES_EVENT != 0,
+            openim_sync_pending: previous & mask & OPENIM_SYNC_EVENT != 0,
+            openim_contact_sequence: (previous & mask & OPENIM_CONTACT_EVENT != 0)
+                .then_some((previous >> 16) as u32),
         })
     }
 
-    fn event(&self, bit: u8) {
+    fn event(&self, bit: u64) {
         if self.events.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
             self.wake.signal();
         }
@@ -224,17 +293,53 @@ impl Feed {
         self.event(MESSAGE_EVENT);
     }
 
+    fn observe_heartbeat(&self, beat: &wire::Heartbeat) {
+        if beat.requests_message_sync() {
+            self.hint();
+        }
+        if beat.requests_moments_sync() {
+            self.event(MOMENTS_EVENT);
+        }
+        if beat.selector & wechat_protocol::openim::OPENIM_SELECTOR != 0 {
+            self.event(OPENIM_SYNC_EVENT);
+        }
+    }
+
     fn observe(&self, notice: Notification) {
-        if notice.command == 24 {
-            if notice.selector & 7 != 0 {
-                self.hint();
+        if notice.requests_message_sync() {
+            self.hint();
+        }
+        if notice.requests_moments_sync() {
+            self.event(MOMENTS_EVENT);
+        }
+        if notice.is_favorites_notice() {
+            self.event(FAVORITES_EVENT);
+        }
+        if notice.is_openim_sync_notice() {
+            self.event(OPENIM_SYNC_EVENT);
+        }
+        if notice.is_openim_contact_notice() {
+            let prior = self
+                .events
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                    let sequence = if notice.selector == 0 {
+                        old & OPENIM_SEQUENCE
+                    } else {
+                        u64::from(notice.selector) << 16
+                    };
+                    Some(old & !OPENIM_SEQUENCE | OPENIM_CONTACT_EVENT | sequence)
+                })
+                .expect("openim notice always queued");
+            if prior & OPENIM_CONTACT_EVENT == 0 {
+                self.wake.signal();
             }
-            if notice.selector & 0x300 != 0 {
-                self.event(MOMENTS_EVENT);
+        }
+        if notice.is_contact_notice() {
+            if let Ok(mut contacts) = self.contacts.lock() {
+                if notice.selector != 0 || contacts.pending.is_none() {
+                    contacts.pending = Some(notice.selector);
+                }
             }
-        } else if notice.command == 356
-            && u64::from(notice.selector) & wechat_protocol::contact_sync::CONTACT_SELECTOR != 0
-        {
             self.event(CONTACT_EVENT);
         }
     }
@@ -401,6 +506,16 @@ impl Foreground {
     }
 
     pub(crate) fn launch_call_permit(&self, generation: u64) -> Option<Arc<AtomicBool>> {
+        self.interactive_permit(generation)
+            .map(|(_, active)| active)
+    }
+
+    /// Both tokens are required for interactive media: picture-in-picture
+    /// revokes the feed, and passive push revokes the foreground-only token.
+    pub(crate) fn interactive_permit(
+        &self,
+        generation: u64,
+    ) -> Option<(Arc<AtomicBool>, Arc<AtomicBool>)> {
         let gate = self.0.lock().ok()?;
         let scope = gate
             .scope
@@ -410,7 +525,7 @@ impl Foreground {
             && scope.allowed.load(Ordering::Acquire)
             && !scope.passive.load(Ordering::Acquire)
             && scope.call_allowed.load(Ordering::Acquire))
-        .then(|| scope.call_allowed.clone())
+        .then(|| (scope.allowed.clone(), scope.call_allowed.clone()))
     }
 
     pub(crate) fn may_observe_call(&self, generation: u64, id: &str) -> bool {
@@ -440,6 +555,36 @@ impl Foreground {
 
     pub(crate) fn permit(&self, generation: u64) -> Option<Arc<AtomicBool>> {
         self.sync_permit(generation).map(|(allowed, _)| allowed)
+    }
+
+    pub(crate) fn contact_page(
+        &self,
+        scope: &Arc<AtomicBool>,
+        continuation: bool,
+    ) -> Option<(ContactSyncScene, u64)> {
+        let gate = self.0.lock().ok()?;
+        match gate
+            .worker
+            .as_ref()
+            .filter(|w| Arc::ptr_eq(&w.allowed, scope))
+        {
+            Some(worker) => Some(worker.feed.contacts.lock().ok()?.begin(continuation)),
+            None => Some(ContactNotices::default().begin(continuation)),
+        }
+    }
+
+    pub(crate) fn retry_contact_page(&self, scope: &Arc<AtomicBool>) {
+        if let Ok(gate) = self.0.lock() {
+            if let Some(worker) = gate
+                .worker
+                .as_ref()
+                .filter(|w| Arc::ptr_eq(&w.allowed, scope))
+            {
+                if let Ok(mut notices) = worker.feed.contacts.lock() {
+                    notices.retry();
+                }
+            }
+        }
     }
 
     pub(crate) fn heartbeat_scope(
@@ -909,6 +1054,7 @@ async fn run(
             permit()?;
             connected_at = Some(Instant::now());
             feed.listening();
+            feed.observe_heartbeat(&beat);
             let mut next = Instant::now() + heartbeat_interval(beat);
             let mut scene = 6;
             loop {
@@ -944,16 +1090,14 @@ async fn run(
                 if remaining.is_zero() {
                     let beat = link.heartbeat_guarded(&feed.cursor()?, permit).await?;
                     permit()?;
-                    if beat.selector & 7 != 0 {
-                        if scene == 6 {
-                            scene = 7;
-                        }
-                        feed.hint();
+                    if beat.requests_message_sync() && scene == 6 {
+                        scene = 7;
                     }
+                    feed.observe_heartbeat(&beat);
                     next = Instant::now() + heartbeat_interval(beat);
                 } else if let Some(hint) = link.poll(remaining.min(Duration::from_secs(1))).await? {
                     permit()?;
-                    if hint.command == 24 && hint.selector & 7 != 0 {
+                    if hint.requests_message_sync() {
                         scene = 1;
                     }
                     feed.observe(hint);
@@ -1112,6 +1256,29 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn push_specialized_hints_survive_passive_and_preserve_newest_sequence() {
+        let feed = Feed::new(vec![], Arc::new(Wake::default()));
+        for selector in [9, u32::MAX, 0] {
+            feed.observe(Notification {
+                command: wechat_protocol::push::OPENIM_CONTACT_NOTICE,
+                selector,
+            });
+        }
+        feed.observe(Notification {
+            command: 24,
+            selector: wechat_protocol::openim::OPENIM_SELECTOR,
+        });
+        feed.observe(Notification {
+            command: wechat_protocol::push::FAVORITES_NOTIFY_COMMAND,
+            selector: 9,
+        });
+        assert_eq!(feed.snapshot(None, true).unwrap().event_bits(), 0x80);
+        let bits = feed.snapshot(None, false).unwrap().event_bits();
+        assert_eq!(bits, 0x3c0 | (u64::from(u32::MAX) << 16));
+        assert_eq!(feed.snapshot(None, false).unwrap().event_bits(), 0x80);
     }
 
     #[test]
@@ -1502,6 +1669,14 @@ mod tests {
             assert_eq!(reply.messages_pending, pending);
             assert_eq!(reply.next_seconds, 12);
         }
+        let special = FallbackHeartbeat::from(wire::Heartbeat {
+            selector: wechat_protocol::openim::OPENIM_SELECTOR
+                | wechat_protocol::moments::SYNC_SELECTOR,
+            next_interval: 5,
+        });
+        assert!(
+            special.open_im_sync_pending && special.moments_pending && !special.messages_pending
+        );
         let short = FallbackHeartbeat::from(wire::Heartbeat {
             selector: 0,
             next_interval: 0,
@@ -1513,7 +1688,7 @@ mod tests {
         assert_eq!((short.next_seconds, long.next_seconds), (5, 30));
         assert_eq!(
             serde_json::to_value(short).unwrap(),
-            serde_json::json!({"messagesPending": false, "momentsPending": false, "nextSeconds": 5})
+            serde_json::json!({"messagesPending": false, "momentsPending": false, "openIMSyncPending": false, "nextSeconds": 5})
         );
     }
 
@@ -1579,6 +1754,32 @@ mod tests {
     }
 
     #[test]
+    fn contact_page_keeps_the_trigger_across_pages_and_defers_new_notices() {
+        let feed = Feed::new(vec![], Arc::new(Wake::default()));
+        let page = |more| {
+            let (scene, n) = feed.contacts.lock().unwrap().begin(more);
+            (scene.wire(), n)
+        };
+        assert_eq!(page(false), (7, 0));
+        let push = |selector| {
+            feed.observe(Notification {
+                command: 356,
+                selector,
+            })
+        };
+        push(17);
+        assert_eq!(page(false), (3, 17));
+        push(21);
+        push(0);
+        assert_eq!(page(true), (4, 17));
+        assert_eq!(page(false), (3, 21));
+        feed.contacts.lock().unwrap().retry();
+        assert_eq!(page(false), (3, 21));
+        push(0);
+        assert_eq!(page(false), (3, 0));
+    }
+
+    #[test]
     fn foreground_push_hints_coalesce_and_non_message_notices_do_not_trigger_sync() {
         let feed = Feed::new(vec![], Arc::new(Wake::default()));
         feed.observe(Notification {
@@ -1604,7 +1805,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(record).unwrap(),
             serde_json::json!({
-                "state":"starting", "messages_pending":true, "contacts_pending":false, "catch_up_pending":false, "moments_pending":false
+                "state":"starting", "messages_pending":true, "contacts_pending":false, "catch_up_pending":false, "moments_pending":false,
+                "favorites_pending":false,"openim_sync_pending":false,"openim_contact_sequence":null
             })
         );
         assert_eq!(feed.cursor().unwrap(), durable_cursor);

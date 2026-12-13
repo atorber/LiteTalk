@@ -229,9 +229,13 @@ private final class ConversationTableView: UITableView {
     var onCheckPinnedToBottom: (() -> Bool)?
     private var lastBoundsHeight: CGFloat = 0
     private var lastBottomInset: CGFloat = 0
+    private var lastContentHeight: CGFloat = 0
 
     override func layoutSubviews() {
-        let shouldPin = !isDragging && !isTracking && (onCheckPinnedToBottom?() ?? false)
+        // Sample the old bottom before UIKit sizes newly decoded media. A
+        // later scroll delegate callback may already see the enlarged content.
+        let shouldPin = !isDragging && !isTracking && !isDecelerating && (onCheckPinnedToBottom?() ?? false)
+        let previousContentHeight = lastContentHeight
         let prevHeight = lastBoundsHeight
         let prevBottomInset = lastBottomInset
         super.layoutSubviews()
@@ -240,7 +244,9 @@ private final class ConversationTableView: UITableView {
         lastBoundsHeight = curHeight
         lastBottomInset = curBottomInset
         let viewportShrank = (prevHeight > 0 && curHeight < prevHeight - 0.5) || (curBottomInset > prevBottomInset + 0.5)
-        if shouldPin && viewportShrank {
+        lastContentHeight = contentSize.height
+        let reflow = previousContentHeight > 0 && contentSize.height > previousContentHeight + 0.5
+        if shouldPin && (viewportShrank || reflow) {
             let maxY = max(-adjustedContentInset.top, contentSize.height + adjustedContentInset.bottom - bounds.height)
             if contentOffset.y < maxY - 1 {
                 setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
@@ -399,7 +405,9 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
         private var lastChatID: String
 
         var isNearLatest: Bool {
-            !parent.readingSearchTarget && parent.scrollState.edge.nearLatest
+            parent.sceneActive && !parent.readingSearchTarget && !parent.showLoadNewer &&
+                !parent.scrollState.isScrolling && !isApplyingProgrammaticScroll &&
+                parent.timelineJump == nil && parent.scrollState.edge.nearLatest
         }
 
         init(_ parent: ConversationTimelineTableView) {
@@ -1307,6 +1315,7 @@ private struct ConversationScreen: View {
     @State private var inspectingMusicTarget: InspectingMusicTarget?
     @State private var prefillMusicCard: LinkCard?
     @State private var linkToOpen: ChatWebLink?
+    @State private var opensArticleReader = false
     @State private var miniProgramToOpen: MiniProgramLaunchInfo?
     @State private var forwardedSelection: ForwardedSelection?
     @State private var plainForwardSelection: PlainForwardSelection?
@@ -2551,7 +2560,7 @@ private struct ConversationScreen: View {
         .fullScreenCover(item: $linkToOpen) { selection in
             if canView, store.isCurrentWebLink(selection) {
                 LinkOpenPanel(link: selection, workspace: native, scene: chat.group ? .groupChat : .directChat,
-                              peerID: chat.id)
+                              peerID: chat.id, prefersReader: opensArticleReader)
             } else {
                 ContentUnavailableView("此链接已不可打开", systemImage: "lock")
             }
@@ -2564,11 +2573,24 @@ private struct ConversationScreen: View {
         .sheet(item: $cloudFavoriteSelection) { selection in
             if let native, canShowCloudFavorite(selection) {
                 ChatCloudFavoriteCopyReview(account: selection.scope.account, copy: selection.copy,
-                                            permitted: { canShowCloudFavorite(selection) }) {
+                                            permitted: { canShowCloudFavorite(selection) }) { touch in
                     guard !Task.isCancelled, canShowCloudFavorite(selection),
                           native.isCurrentCloudFavoriteCopy(selection.copy, in: store)
                     else { return .init(outcome: .notSubmitted, id: nil) }
-                    return try await native.writeCloudFavoriteReceipt(selection.copy.content.command, in: store)
+                    if let touch {
+                        guard selection.copy.content.command == nil, touch.account == selection.scope.account,
+                              touch.peer == selection.copy.key.threadID, touch.sender == selection.copy.sender,
+                              touch.outgoing == selection.copy.outgoing,
+                              touch.serverID == UInt64(selection.copy.serviceKey.serverOrLocalID)
+                        else { return .init(outcome: .notSubmitted, id: nil) }
+                        let result = try await native.writeCloudFavoriteReceipt(.touchChat(touch), in: store)
+                        if result.outcome == .accepted, canShowCloudFavorite(selection) { native.cloudFavoritesHint = UUID() }
+                        return result
+                    }
+                    if let command = selection.copy.content.command {
+                        return try await native.writeCloudFavoriteReceipt(command, in: store)
+                    }
+                    return try await native.saveChatFavorite(selection.copy, in: store)
                 }
             }
         }
@@ -3272,9 +3294,9 @@ private struct ConversationScreen: View {
         } else if let card = message.attachedLink {
             if card.kind == .music {
                 let link = store.webLink(in: message)
-                MusicCardView(card: card, interactive: canView) {
+                MusicCardView(card: card, interactive: canView, onOpenLink: {
                     if let link { showWebLink(link) }
-                }
+                })
             } else if native != nil, canView, store.channelsCard(for: message.key, cachedOnly: true) != nil {
                 Button {
                     openGallery(message.key)
@@ -3285,14 +3307,18 @@ private struct ConversationScreen: View {
                 .accessibilityHint("打开播放页面，不会自动下载")
             } else if card.kind == .channels {
                 ChannelsLinkCardView(card: card, key: message.key, store: store, workspace: native, usesLiveLookup: false)
-        } else if let link = store.webLink(in: message) {
-                Button {
-                showWebLink(link)
-                } label: {
-                    LinkCardView(card: card, showAction: true)
+            } else if let link = store.webLink(in: message) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button { showWebLink(link) } label: { LinkCardView(card: card, showAction: true) }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("打开原网页")
+                    if WeChatWebViewer.supportsReader(link.address) {
+                        Button { showWebLink(link, reader: true) } label: {
+                            Label("阅读文章", systemImage: "book.pages").font(.subheadline)
+                                .frame(minHeight: 36)
+                        }.buttonStyle(.borderless)
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityHint("先查看实际地址，再选择是否打开")
             } else {
                 LinkCardView(card: card)
             }
@@ -3391,11 +3417,17 @@ private struct ConversationScreen: View {
 
     private func callHistoryBubble(_ record: CallHistorySummary) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "phone").font(.body.weight(.medium)).accessibilityHidden(true)
+            Image(systemName: record.video == true ? "video.fill" :
+                    (record.missed == true ? "phone.down.fill" : "phone.fill"))
+                .font(.body.weight(.medium))
+                .foregroundStyle(record.missed == true ? Color.red : .primary)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(CallHistorySummary.title).font(.subheadline.weight(.semibold))
+                Text(LocalizedStringKey(record.label)).font(.subheadline.weight(.semibold))
                 if let detail = record.detail {
                     Text(verbatim: detail).font(.caption).foregroundStyle(.secondary)
+                } else if record.missed == true {
+                    Text("未接听").font(.caption).foregroundStyle(.red)
                 }
             }
         }
@@ -3592,10 +3624,11 @@ private struct ConversationScreen: View {
         }
     }
 
-    private func showWebLink(_ link: ChatWebLink) {
+    private func showWebLink(_ link: ChatWebLink, reader: Bool = false) {
         guard canView, scenePhase == .active, link.id.threadID == chat.id,
               store.isCurrentWebLink(link) else { return }
         composerFocused = false
+        opensArticleReader = reader && WeChatWebViewer.supportsReader(link.address)
         linkToOpen = link
     }
 
@@ -3659,7 +3692,7 @@ private struct ConversationScreen: View {
                     switch kind {
                     case .picture:
                         guidance = mode == .originalMedia
-                            ? "请选择 25 MiB 以内、可转换为原尺寸 JPEG 的图片，也可改按原文件添加。"
+                            ? AppLanguage.text("请选择 25 MiB 以内的静态图片。JPEG 和 PNG 最长边为 32,768 像素，超限时可按原文件添加。")
                             : "请选择 50 MiB 以内的 JPEG、PNG、HEIC、HEIF、GIF 或 WebP，也可改按原文件添加。"
                     case .video: guidance = "需要两分钟以内、可压缩的本地视频，也可改按原文件添加。"
                     case .file: guidance = allowDisk
@@ -3877,7 +3910,7 @@ private struct ConversationScreen: View {
             } catch {
                 if current() {
                     pictureError = original
-                        ? "无法准备第 \(index + 1) 张原图。请选择 25 MB 以内的静态图片，或改用压缩图片。未提交任何照片。"
+                        ? AppLanguage.text("无法准备第 \(index + 1) 张原图。JPEG、PNG 最长边为 32,768 像素，原图须在 25 MiB 以内。也可改用压缩图片。未提交任何照片。")
                         : "无法读取第 \(index + 1) 张。请选择 50 MB 以内的 JPEG、PNG 或 HEIF 静态照片。未提交任何照片。"
                 }
                 return
@@ -4576,67 +4609,82 @@ private struct VideoPlaybackPanel: View {
             Group {
                 if let video = available,
                    let copy = video.copies.first(where: { $0.kind == selected }) ?? video.copies.first {
-                    VStack(alignment: .leading, spacing: 16) {
-                        if video.copies.count > 1 {
-                            Picker("视频版本", selection: Binding {
-                                copy.kind
-                            } set: { next in
-                                clear()
-                                selected = next
-                            }) {
-                                ForEach(video.copies, id: \.kind) { entry in Text(entry.kind.title).tag(entry.kind) }
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            if video.copies.count > 1 {
+                                Picker("视频版本", selection: Binding {
+                                    copy.kind
+                                } set: { next in
+                                    clear()
+                                    selected = next
+                                }) {
+                                    ForEach(video.copies, id: \.kind) { entry in Text(entry.kind.title).tag(entry.kind) }
+                                }
+                                .pickerStyle(.segmented)
                             }
-                            .pickerStyle(.segmented)
-                        }
-                        if let playback {
-                            VideoPlayer(player: playback.player)
-                                .frame(minHeight: 220, maxHeight: 440)
-                                .clipShape(RoundedRectangle(cornerRadius: 16))
-                        } else {
-                            VStack(spacing: 12) {
-                                Image(systemName: "play.rectangle").font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
-                                Text(failed ? AppLanguage.text("暂时无法下载") : (verified != nil ? AppLanguage.text("已校验，可以保存") : AppLanguage.text("下载后播放"))).font(.headline)
-                                if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
-                                Text(ByteCountFormatter.string(fromByteCount: Int64(copy.byteCount), countStyle: .file))
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                                if loading {
-                                    ProgressView(value: Double(min(receivedBytes, copy.byteCount)), total: Double(copy.byteCount)) {
-                                        Text(receivedBytes < copy.byteCount ? AppLanguage.text("正在下载…") : AppLanguage.text("正在校验…"))
+                            if let playback {
+                                VideoPlayer(player: playback.player)
+                                    .frame(minHeight: 220, maxHeight: 440)
+                                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                            } else if !loading, verified == nil, let workspace,
+                                      workspace.cachedVideo(key, kind: copy.kind) == nil {
+                                VStack(spacing: 10) {
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(copy.byteCount), countStyle: .file))
+                                        .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                                    VideoStreamPreview(workspace: workspace, source: .message(key, video, copy),
+                                        permits: { permits() && workspace.inbox === store }, download: { load(copy, from: video) })
+                                        .id(copy.kind)
+                                    if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                                }
+                                .padding(.vertical, 16)
+                                .frame(maxWidth: .infinity, minHeight: 260)
+                                .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+                            } else {
+                                VStack(spacing: 12) {
+                                    Image(systemName: "play.rectangle").font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
+                                    Text(failed ? AppLanguage.text("暂时无法下载") : (verified != nil ? AppLanguage.text("已校验，可以保存") : AppLanguage.text("下载后播放"))).font(.headline)
+                                    if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(copy.byteCount), countStyle: .file))
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                    if loading {
+                                        ProgressView(value: Double(min(receivedBytes, copy.byteCount)), total: Double(copy.byteCount)) {
+                                            Text(receivedBytes < copy.byteCount ? AppLanguage.text("正在下载…") : AppLanguage.text("正在校验…"))
+                                        }
+                                        .padding(.horizontal, 20)
+                                        Button("取消下载", role: .cancel) { clear() }
+                                    } else if verified == nil {
+                                        let cached = workspace?.cachedVideo(key, kind: copy.kind) != nil
+                                        Button(cached ? AppLanguage.text("播放已下载的视频") : (failed ? AppLanguage.text("重试下载") : AppLanguage.text("下载视频"))) { load(copy, from: video) }
+                                            .buttonStyle(.borderedProminent)
+                                            .frame(minHeight: 44)
                                     }
-                                    .padding(.horizontal, 20)
-                                    Button("取消下载", role: .cancel) { clear() }
-                                } else if verified == nil {
-                                    let cached = workspace?.cachedVideo(key, kind: copy.kind) != nil
-                                    Button(cached ? AppLanguage.text("播放已下载的视频") : (failed ? AppLanguage.text("重试下载") : AppLanguage.text("下载视频"))) { load(copy, from: video) }
-                                        .buttonStyle(.borderedProminent)
-                                        .frame(minHeight: 44)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 260)
+                                .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+                            }
+                            if let verified {
+                                Button {
+                                    if available == video && verified.ready { exportSelection = verified }
+                                } label: {
+                                    Label(exported ? AppLanguage.text("已保存 · 再存一份") : AppLanguage.text("保存到「文件」"), systemImage: "square.and.arrow.down")
+                                }
+                                .buttonStyle(.bordered)
+                                if copy.kind == .original, let workspace {
+                                    KeepLocalOriginalButton(staging: verified.staging, url: verified.url, key: key,
+                                                            kind: .originalVideo, store: store, workspace: workspace)
+                                }
+                                if playback != nil, let source = PhotosMediaSource(video: verified) {
+                                    PhotosMediaSaveButton(source: source) {
+                                        scene == .active && available == video && self.verified === verified &&
+                                            playback != nil && exportSelection == nil
+                                    }
+                                    .id(source.id)
                                 }
                             }
-                            .frame(maxWidth: .infinity, minHeight: 260)
-                            .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+                            Spacer(minLength: 0)
                         }
-                        if let verified {
-                            Button {
-                                if available == video && verified.ready { exportSelection = verified }
-                            } label: {
-                                Label(exported ? AppLanguage.text("已保存 · 再存一份") : AppLanguage.text("保存到「文件」"), systemImage: "square.and.arrow.down")
-                            }
-                            .buttonStyle(.bordered)
-                            if copy.kind == .original, let workspace {
-                                KeepLocalOriginalButton(staging: verified.staging, url: verified.url, key: key,
-                                                        kind: .originalVideo, store: store, workspace: workspace)
-                            }
-                            if playback != nil, let source = PhotosMediaSource(video: verified) {
-                                PhotosMediaSaveButton(source: source) {
-                                    scene == .active && available == video && self.verified === verified &&
-                                        playback != nil && exportSelection == nil
-                                }
-                                .id(source.id)
-                            }
-                        }
-                        Spacer(minLength: 0)
+                        .padding()
                     }
-                    .padding()
                 } else {
                     ContentUnavailableView("视频已不可查看", systemImage: "lock")
                 }
@@ -4654,7 +4702,7 @@ private struct VideoPlaybackPanel: View {
                   let workspace, let video = available,
                   let copy = video.copies.first(where: { $0.kind == selected }) ?? video.copies.first,
                   let ready = await workspace.restoreCachedVideo(key, kind: copy.kind, in: store, permits: permits),
-                  !Task.isCancelled, scene == .active, available == video else { return }
+                  !Task.isCancelled, !loading, playback == nil, scene == .active, available == video else { return }
             load(copy, from: video, ready: ready)
         }
         .task(id: staging?.id) {
@@ -4820,14 +4868,11 @@ private struct ChannelsPlaybackPanel: View {
                                 }
                             } else {
                                 VStack(spacing: 12) {
-                                    Image(systemName: failed ? "exclamationmark.circle" : "play.rectangle.fill")
-                                        .font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
-                                    Text(failed ? AppLanguage.text("暂时无法下载视频") : AppLanguage.text("下载后播放或保存")).font(.headline)
-                                    Text(failed ? AppLanguage.text("请检查连接和视频是否仍可播放。") :
-                                            "通过当前微信账户加载，支持 512 MiB 以内的单个视频。")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.center)
-                                    if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                                    if failed {
+                                        Label("暂时无法下载视频", systemImage: "exclamationmark.circle")
+                                            .font(.headline)
+                                        if let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                                    }
                                     if pending != nil {
                                         ProgressView(receivedBytes > 0
                                             ? AppLanguage.text("media.received.pending", defaultValue: "已接收 \(ByteCountFormatter.string(fromByteCount: Int64(receivedBytes), countStyle: .file)) · 尚未校验")
@@ -4835,8 +4880,15 @@ private struct ChannelsPlaybackPanel: View {
                                         Button("取消下载", role: .cancel) { clear() }
                                             .frame(minHeight: 44)
                                     } else {
-                                        Button(failed ? AppLanguage.text("重试下载") : AppLanguage.text("下载视频")) { load(card) }
-                                            .buttonStyle(.borderedProminent).frame(minHeight: 44)
+                                        if let source = ChannelsVideoSource(account: workspace.account, key: key, card: card) {
+                                            VideoStreamPreview(workspace: workspace, source: .channels(source),
+                                                permits: { permits() && workspace.inbox === store },
+                                                download: { load(card) })
+                                            Text("通过当前微信账户加载，支持 512 MiB 以内的单个视频。")
+                                                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                                        } else {
+                                            ContentUnavailableView("视频号视频已不可查看", systemImage: "lock")
+                                        }
                                     }
                                 }
                                 .padding().frame(maxWidth: .infinity, minHeight: 230)
@@ -4863,6 +4915,16 @@ private struct ChannelsPlaybackPanel: View {
             } else {
                 ContentUnavailableView("视频已不可保存", systemImage: "lock")
             }
+        }
+        .task(id: available?.channelsPacket) {
+            let request = token
+            guard let card = available, let source = ChannelsVideoSource(account: workspace.account, key: key, card: card),
+                  let movie = await workspace.restoreCachedChannels(source, permits: {
+                      token == request && scene == .active && pending == nil && available == card
+                  }), !Task.isCancelled, token == request, pending == nil, scene == .active,
+                  movie.canExport(account: workspace.account, key: key, card: available) else { return }
+            verified = movie
+            playback = VideoPlayback(clip: movie, asset: movie.asset)
         }
         .onChange(of: available?.channelsPacket) { _, _ in clear() }
         .onDisappear { clear() }

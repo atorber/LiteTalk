@@ -75,6 +75,11 @@ fn safe_id(value: &str) -> bool {
 }
 
 pub(crate) fn target_key(value: &str) -> Option<String> {
+    if value.ends_with("@openim") {
+        // Keep the suffix: an ordinary wxid with the same stem is a different peer.
+        return (safe_id(value) && crate::native_session::directory_actions::enterprise(value))
+            .then(|| value.to_lowercase());
+    }
     let inner = value.strip_suffix("@stranger").unwrap_or(value);
     (safe_id(value) && !inner.is_empty() && !inner.contains('@')).then(|| inner.to_lowercase())
 }
@@ -184,6 +189,11 @@ impl Friends {
             || key == account.to_lowercase()
             || crate::text_send::client_id(intent.operation.as_bytes()) == 0
             || !valid_greeting(&intent.greeting)
+            || (intent.peer.ends_with("@openim")
+                && intent
+                    .privacy
+                    .as_ref()
+                    .is_some_and(|p| p.chats_only || p.hide_my_posts))
         {
             return Err(Outcome::NotSubmitted);
         }
@@ -228,6 +238,7 @@ impl Friends {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Accepted,
+    Added,
     Rejected,
     NotSubmitted,
     NeedsReview,
@@ -238,9 +249,74 @@ impl Outcome {
     pub(crate) fn kind(self) -> &'static str {
         match self {
             Self::Accepted => "friend_request_accepted",
+            Self::Added => "friend_request_added",
             Self::Rejected => "rejected",
             Self::NotSubmitted => "not_submitted",
             Self::NeedsReview | Self::AuthorizationEnded => "needs_review",
+        }
+    }
+}
+
+/// Only a ticket held by the admitted discovery may be used. Service code
+/// -44 is the sole authorization to submit the separate greeting request.
+pub(crate) async fn send_wecom(
+    client: &wechat_protocol::NativeClient,
+    input: &SendContactRequest,
+    check: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<Outcome> {
+    use crate::guarded_client::NativeClientGuardedExt;
+    use wechat_protocol::{openim, NativeRequestNotSubmitted};
+    let target = &input.target;
+    let hide = input.privacy.as_ref().is_some_and(|p| p.hide_their_posts);
+    let build = || -> anyhow::Result<_> {
+        anyhow::ensure!(
+            input
+                .privacy
+                .as_ref()
+                .is_none_or(|p| !p.chats_only && !p.hide_my_posts),
+            "Unsupported WeCom privacy"
+        );
+        Ok((
+            openim::add_request(&target.username, &target.ticket)?,
+            openim::verify_request(&target.username, &input.message, &target.ticket, hide)?,
+        ))
+    };
+    let (add, verify) = build().map_err(|e| e.context(NativeRequestNotSubmitted))?;
+    if target.scene == 17 {
+        let raw = client
+            .lookup_openim_contact_raw_guarded(&target.username, None, Some(&target.ticket), &check)
+            .await?;
+        let person = openim::decode_contact_reply(&raw, &target.username)?;
+        if person.is_friend() {
+            return Ok(Outcome::Added);
+        }
+    }
+    let reply = client.contact_rpc_raw_guarded(&add, &check).await?;
+    match openim::decode_add(&reply)? {
+        openim::OpenImAddOutcome::Added => Ok(Outcome::Added),
+        openim::OpenImAddOutcome::VerificationRequired => {
+            let raw = client.contact_rpc_raw_guarded(&verify, check).await?;
+            wechat_protocol::decode_contact_request(&raw)?;
+            Ok(Outcome::Accepted)
+        }
+    }
+}
+
+#[cfg(test)]
+mod wecom_tests {
+    use super::*;
+    #[test]
+    fn wecom_friend_key_preserves_namespace_and_rejects_ambiguous_ids() {
+        assert_eq!(target_key("A@openim").as_deref(), Some("a@openim"));
+        assert_ne!(target_key("A@openim"), target_key("A@stranger"));
+        for peer in [
+            "@openim",
+            "bad@x@openim",
+            "x@im.chatroom",
+            "x@kefu.openim",
+            "x@openim@stranger",
+        ] {
+            assert!(target_key(peer).is_none());
         }
     }
 }

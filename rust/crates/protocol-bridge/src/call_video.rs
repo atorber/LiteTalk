@@ -16,7 +16,7 @@ use wechat_protocol::calls::video_packet::{
     VideoWireCodec,
 };
 
-const MAX_FRAME: usize = 512 * 1024;
+const MAX_FRAME: usize = wechat_protocol::calls::video_packet::MAX_VIDEO_FRAME_BYTES;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FRAMES: usize = 6;
 const PREDICTION_HOLD: Duration = Duration::from_millis(450);

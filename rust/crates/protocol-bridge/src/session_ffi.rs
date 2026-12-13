@@ -50,7 +50,7 @@ fn decode_control(bytes: &[u8]) -> Option<Request> {
             "send_forward_text" if bytes.len() <= 400 * 1024 => (),
             "send_saved_record_forward" if bytes.len() <= 1024 * 1024 => (),
             "contact_changes" if bytes.len() <= MAX_CONTACT_REQUEST => (),
-            "sync_openim_contacts" if bytes.len() <= MAX_CONTACT_REQUEST => (),
+            "sync_openim_contacts" if bytes.len() <= 896 * 1024 => (),
             "miniprogram_launch" if bytes.len() <= 4 * 1024 * 1024 => (),
             "miniprogram_bridge" if bytes.len() <= 512 * 1024 => (),
             _ => return None,
@@ -650,6 +650,11 @@ struct LanPairingInput {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    CloudFavoriteCatalog {
+        generation: u64,
+        account: String,
+        request: crate::native_session::FavoriteCatalogRequest,
+    },
     CloudFavoriteDetail {
         generation: u64,
         account: String,
@@ -670,6 +675,8 @@ enum Request {
         generation: u64,
         account: String,
         cursor: String,
+        #[serde(default)]
+        include_quota: bool,
     },
     MomentsFeed {
         generation: u64,
@@ -682,6 +689,11 @@ enum Request {
         max_id: u64,
         #[serde(default)]
         md5: String,
+    },
+    MomentNoticesRead {
+        generation: u64,
+        account: String,
+        through: u32,
     },
     MomentsSync {
         generation: u64,
@@ -716,6 +728,15 @@ enum Request {
     MomentsForget {
         generation: u64,
         id: String,
+    },
+    DirectoryTools {
+        generation: u64,
+        account: String,
+        peer: String,
+    },
+    EditDirectory {
+        generation: u64,
+        intent: crate::native_session::directory_actions::Intent,
     },
     ContactLabels {
         generation: u64,
@@ -848,24 +869,14 @@ enum Request {
         message_id: String,
         packet: String,
     },
-    RedPacketCheck {
+    RedPacket {
         generation: u64,
+        account: String,
         peer: String,
         message_id: String,
         packet: String,
-    },
-    RedPacketOpen {
-        generation: u64,
-        peer: String,
-        message_id: String,
-        packet: String,
-        timing_identifier: String,
-    },
-    RedPacketDetail {
-        generation: u64,
-        peer: String,
-        message_id: String,
-        packet: String,
+        payment_key: String,
+        command: crate::native_session::RedPacketCommand,
     },
     TransferQuery {
         generation: u64,
@@ -1045,12 +1056,9 @@ enum Request {
     SyncOpenImContacts {
         generation: u64,
         #[serde(default)]
+        options: crate::native_session::OpenImRead,
+        #[serde(default)]
         message_cursor: Vec<u8>,
-    },
-    SetGroupAnnouncement {
-        generation: u64,
-        room: String,
-        announcement: String,
     },
     SetGroupRemark {
         generation: u64,
@@ -1162,6 +1170,16 @@ enum Request {
         client_id: u32,
         created_at: u32,
         card: ShareFields,
+    },
+    SendMiniProgramCard {
+        generation: u64,
+        operation: String,
+        account: String,
+        recipient: String,
+        confirmed_recipient: String,
+        client_id: u32,
+        created_at: u32,
+        card: crate::miniprogram_card::MiniProgramCard,
     },
     SendMusicCard {
         operation: String,
@@ -1617,7 +1635,7 @@ impl XMNativeSession {
     }
 
     fn logout(&self, state: &mut SessionState, account: &str, operation: &str) -> Value {
-        if !valid_logout_operation(operation) {
+        if !crate::text_send::non_nil_operation(operation) {
             return problem("invalid_request");
         }
         let SessionState::Active(session) = state else {
@@ -2609,6 +2627,8 @@ impl XMNativeSession {
                     | Request::ContactChangeLookup { .. }
                     | Request::Directory { .. }
                     | Request::CloudFavoritesPage { .. }
+                    | Request::RedPacket { .. }
+                    | Request::CloudFavoriteCatalog { .. }
                     | Request::CloudFavoriteDetail { .. }
                     | Request::CloudFavoriteTagIndex { .. }
                     | Request::CloudFavoriteWrite { .. }
@@ -2622,6 +2642,7 @@ impl XMNativeSession {
                     | Request::MomentsSubmit { .. }
                     | Request::MomentsPublish { .. }
                     | Request::MomentsForget { .. }
+                    | Request::DirectoryTools { .. }
                     | Request::ContactLabels { .. }
                     | Request::WebA8Key { .. }
                     | Request::MiniProgramLaunch { .. }
@@ -3312,13 +3333,21 @@ impl XMNativeSession {
                 let Some(cursor) = crate::contact_changes::cursor(&contact_cursor) else {
                     return problem("invalid_page");
                 };
+                let Some((scene, notify)) = self.foreground.contact_page(&scope, continuation)
+                else {
+                    return problem("cancelled");
+                };
                 let result = self.runtime.block_on(session.contact_changes(
                     &cursor,
                     &message_cursor,
-                    continuation,
+                    scene,
+                    notify,
                     self.allowed.clone(),
                     scope.clone(),
                 ));
+                if result.is_err() && !continuation {
+                    self.foreground.retry_contact_page(&scope);
+                }
                 if !scope.load(Ordering::Acquire) {
                     return problem("cancelled");
                 }
@@ -3403,6 +3432,7 @@ impl XMNativeSession {
             }
             Request::SyncOpenImContacts {
                 generation,
+                options,
                 message_cursor,
             } => {
                 let Some(scope) = self.foreground.permit(generation) else {
@@ -3411,17 +3441,14 @@ impl XMNativeSession {
                 let SessionState::Active(session) = &*state else {
                     return problem("invalid_state");
                 };
-                match self.runtime.block_on(session.sync_openim_contacts(
-                    &message_cursor,
-                    self.allowed.clone(),
-                    scope,
-                )) {
-                    Ok(contacts) => json!({
-                        "kind": "openim_contacts",
-                        "directoryNames": contacts,
-                    }),
-                    Err(error) => session_problem(error),
-                }
+                self.runtime
+                    .block_on(session.sync_openim_contacts(
+                        &message_cursor,
+                        options,
+                        self.allowed.clone(),
+                        scope,
+                    ))
+                    .unwrap_or_else(session_problem)
             }
             Request::CreateChatroom { intent } => {
                 let SessionState::Active(session) = &mut *state else {
@@ -3497,31 +3524,6 @@ impl XMNativeSession {
                         .block_on(session.group_qrcode(&room, self.allowed.clone(), scope)),
                     "groupQRCode",
                 )
-            }
-            Request::SetGroupAnnouncement {
-                generation,
-                room,
-                announcement,
-            } => {
-                let Some(scope) = self.foreground.permit(generation) else {
-                    return problem("cancelled");
-                };
-                let SessionState::Active(session) = &*state else {
-                    return problem("invalid_state");
-                };
-                match self.runtime.block_on(session.set_group_announcement(
-                    &room,
-                    &announcement,
-                    self.allowed.clone(),
-                    scope,
-                )) {
-                    Ok(value) => json!({
-                        "kind": "group_announcement_set",
-                        "accepted": value["accepted"],
-                        "serviceCode": value["serviceCode"],
-                    }),
-                    Err(error) => session_problem(error),
-                }
             }
             Request::SetGroupRemark {
                 generation,
@@ -3709,6 +3711,33 @@ impl XMNativeSession {
                 }
                 work.unwrap_or_else(|_| problem("invalid_archive_record"))
             }
+            Request::CloudFavoriteCatalog {
+                generation,
+                account,
+                request,
+            } => {
+                let Some((scope, foreground)) = self.foreground.interactive_permit(generation)
+                else {
+                    return problem("cancelled");
+                };
+                let Some(scene) = scene_read.as_ref().map(|r| r.1.clone()) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(session.cloud_favorite_catalog(
+                    &account,
+                    request,
+                    self.allowed.clone(),
+                    scope,
+                    foreground,
+                    scene,
+                )) {
+                    Ok(reply) => reply,
+                    Err(error) => session_problem(error),
+                }
+            }
             Request::CloudFavoriteDetail {
                 generation,
                 account,
@@ -3801,6 +3830,7 @@ impl XMNativeSession {
                 generation,
                 account,
                 cursor,
+                include_quota,
             } => {
                 let Some(scope) = self.foreground.permit(generation) else {
                     return problem("cancelled");
@@ -3815,6 +3845,7 @@ impl XMNativeSession {
                 match self.runtime.block_on(session.favorites_cloud_page(
                     &account,
                     &cursor,
+                    include_quota,
                     self.allowed.clone(),
                     scope,
                     scene_scope,
@@ -3871,6 +3902,26 @@ impl XMNativeSession {
                     Ok(v) => v,
                     Err(error) => session_problem(error),
                 }
+            }
+            Request::MomentNoticesRead {
+                generation,
+                account,
+                through,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                self.runtime
+                    .block_on(session.read_moment_notices(
+                        &account,
+                        through,
+                        self.allowed.clone(),
+                        scope,
+                    ))
+                    .unwrap_or_else(session_problem)
             }
             Request::MomentsSync { generation, key } => {
                 let Some(scope) = self.foreground.permit(generation) else {
@@ -4047,77 +4098,33 @@ impl XMNativeSession {
                     Err(error) => session_problem(error),
                 }
             }
-            Request::RedPacketCheck {
+            Request::RedPacket {
                 generation,
+                account,
                 peer,
                 message_id,
                 packet,
+                payment_key,
+                command,
             } => {
-                let Some(scope) = self.foreground.permit(generation) else {
+                let Some((scope, foreground)) = self.foreground.interactive_permit(generation)
+                else {
+                    return problem("cancelled");
+                };
+                let Some(scene) = scene_read.as_ref().map(|r| r.1.clone()) else {
                     return problem("cancelled");
                 };
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
                 match self.runtime.block_on(session.red_packet_rpc(
-                    "check",
+                    account,
                     peer,
                     message_id,
                     packet,
-                    None,
-                    self.allowed.clone(),
-                    scope,
-                )) {
-                    Ok(v) => v,
-                    Err(error) => session_problem(error),
-                }
-            }
-            Request::RedPacketOpen {
-                generation,
-                peer,
-                message_id,
-                packet,
-                timing_identifier,
-            } => {
-                let Some(scope) = self.foreground.permit(generation) else {
-                    return problem("cancelled");
-                };
-                let SessionState::Active(session) = &mut *state else {
-                    return problem("invalid_state");
-                };
-                match self.runtime.block_on(session.red_packet_rpc(
-                    "open",
-                    peer,
-                    message_id,
-                    packet,
-                    Some(timing_identifier),
-                    self.allowed.clone(),
-                    scope,
-                )) {
-                    Ok(v) => v,
-                    Err(error) => session_problem(error),
-                }
-            }
-            Request::RedPacketDetail {
-                generation,
-                peer,
-                message_id,
-                packet,
-            } => {
-                let Some(scope) = self.foreground.permit(generation) else {
-                    return problem("cancelled");
-                };
-                let SessionState::Active(session) = &mut *state else {
-                    return problem("invalid_state");
-                };
-                match self.runtime.block_on(session.red_packet_rpc(
-                    "detail",
-                    peer,
-                    message_id,
-                    packet,
-                    None,
-                    self.allowed.clone(),
-                    scope,
+                    payment_key,
+                    command,
+                    [self.allowed.clone(), scope, foreground, scene],
                 )) {
                     Ok(v) => v,
                     Err(error) => session_problem(error),
@@ -4313,6 +4320,36 @@ impl XMNativeSession {
                     Ok(v) => v,
                     Err(error) => session_problem(error),
                 }
+            }
+            Request::DirectoryTools {
+                generation,
+                account,
+                peer,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                self.runtime
+                    .block_on(session.open_directory_tools(
+                        &account,
+                        &peer,
+                        self.allowed.clone(),
+                        scope,
+                    ))
+                    .unwrap_or_else(session_problem)
+            }
+            Request::EditDirectory { generation, intent } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                self.runtime
+                    .block_on(session.edit_directory(intent, self.allowed.clone(), scope))
             }
             Request::ContactLabels { generation } => {
                 let Some(scope) = self.foreground.permit(generation) else {
@@ -5000,6 +5037,39 @@ impl XMNativeSession {
                     self.allowed.clone(),
                 )))
             }
+            Request::SendMiniProgramCard {
+                generation,
+                operation,
+                account,
+                recipient,
+                confirmed_recipient,
+                client_id,
+                created_at,
+                card,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return delivery_result(TextOutcome::NotSubmitted);
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return delivery_result(TextOutcome::NotSubmitted);
+                };
+                let intent = PersistedText {
+                    operation_id: &operation,
+                    account: &account,
+                    recipient: &recipient,
+                    confirmed_recipient: &confirmed_recipient,
+                    content: &card.title,
+                    client_id,
+                    created_at,
+                    mentions: &[],
+                };
+                delivery_result(self.runtime.block_on(session.submit_miniprogram_card_once(
+                    intent,
+                    &card,
+                    self.allowed.clone(),
+                    scope,
+                )))
+            }
             Request::SendMusicCard {
                 operation,
                 account,
@@ -5196,15 +5266,6 @@ fn connection_problem(error: SessionError, step: ConnectionStep, code: Option<&s
     let mut reply = code.map_or_else(|| session_problem(error), problem);
     reply["connectionDiagnosticCode"] = json!(step.diagnostic(error));
     reply
-}
-
-fn valid_logout_operation(operation: &str) -> bool {
-    operation.len() == 36
-        && operation.bytes().enumerate().all(|(i, byte)| match i {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
-        })
-        && operation != "00000000-0000-0000-0000-000000000000"
 }
 
 fn push_problem(error: PushError) -> Value {
@@ -6041,6 +6102,166 @@ pub unsafe extern "C" fn xm_session_send_file_from_fd(
 /// # Safety
 /// Pointers must stay live for the call; fd must be an open descriptor for the
 /// caller's private empty file, with no competing writer. Free the reply once.
+/// A favorite has a single reviewed, ordered file manifest. Borrow only for
+/// this call and duplicate each handle before starting asynchronous I/O.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_favorite_upload(
+    handle: *const XMNativeSession,
+    control: *const u8,
+    len: usize,
+    fds: *const i32,
+    count: usize,
+    transfer: *const XMFileTransfer,
+) -> XMNativeReply {
+    let Some((owner, transfer)) = (unsafe { handle.as_ref().zip(transfer.as_ref()) }) else {
+        return envelope(problem("invalid_handle"));
+    };
+    let Some(request) = (unsafe { checked_bytes(control, len, 1024 * 1024) }).and_then(|raw| {
+        serde_json::from_slice::<crate::native_session::favorite_notes::Request>(raw).ok()
+    }) else {
+        return envelope(problem("invalid_request"));
+    };
+    let unsent = || {
+        envelope(
+            json!({"kind":"cloud_favorite_write","account":request.account,
+        "cloudFavoriteWrite":{"outcome":"not_submitted"}}),
+        )
+    };
+    if !owner.is_allowed()
+        || !transfer.0.load(Ordering::Acquire)
+        || tokio::runtime::Handle::try_current().is_ok()
+        || count > wechat_protocol::favorites::NOTE_MEDIA_LIMIT * 2
+        || (count > 0 && fds.is_null())
+    {
+        return unsent();
+    }
+    let Some((feed, foreground)) = owner.foreground.interactive_permit(request.generation) else {
+        return unsent();
+    };
+    let mut files = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..count {
+        let fd = unsafe { *fds.add(i) };
+        if fd < 0 || !seen.insert(fd) {
+            return unsent();
+        }
+        let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
+            return unsent();
+        };
+        files.push(std::fs::File::from(owned));
+    }
+    let view = {
+        let Some(mut state) = owner.lock_operation_wait(Duration::from_secs(3)) else {
+            return unsent();
+        };
+        let SessionState::Active(session) = &mut *state else {
+            return unsent();
+        };
+        let Ok(view) = session.favorite_upload_view(&request, count) else {
+            return unsent();
+        };
+        view
+    };
+    let allowed = owner.allowed.clone();
+    let cancel = transfer.0.clone();
+    let valid = move || {
+        allowed.load(Ordering::Acquire)
+            && cancel.load(Ordering::Acquire)
+            && feed.load(Ordering::Acquire)
+            && foreground.load(Ordering::Acquire)
+    };
+    envelope(
+        owner
+            .runtime
+            .block_on(view.upload_favorite(request, files, valid)),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_fetch_favorite_into(
+    handle: *const XMNativeSession,
+    control: *const u8,
+    len: usize,
+    fd: i32,
+    transfer: *const XMFileTransfer,
+) -> XMNativeReply {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        generation: u64,
+        account: String,
+        selection: crate::native_session::favorite_assets::Selection,
+    }
+    let Some((owner, transfer)) = (unsafe { handle.as_ref().zip(transfer.as_ref()) }) else {
+        return envelope(problem("invalid_handle"));
+    };
+    let Some(request) = (unsafe { checked_bytes(control, len, 4096) })
+        .and_then(|raw| serde_json::from_slice::<Input>(raw).ok())
+    else {
+        return envelope(problem("invalid_request"));
+    };
+    if fd < 0
+        || !owner.is_allowed()
+        || !transfer.0.load(Ordering::Acquire)
+        || tokio::runtime::Handle::try_current().is_ok()
+    {
+        return envelope(problem("cancelled"));
+    }
+    let Some((feed, foreground)) = owner.foreground.interactive_permit(request.generation) else {
+        return envelope(problem("cancelled"));
+    };
+    let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
+        return envelope(problem("invalid_request"));
+    };
+    let view = {
+        let Some(state) = owner.lock_operation_wait(Duration::from_secs(3)) else {
+            return envelope(problem("busy"));
+        };
+        let SessionState::Active(session) = &*state else {
+            return envelope(problem("invalid_state"));
+        };
+        match session.media_view() {
+            Ok(view) => view,
+            Err(e) => return envelope(session_problem(e)),
+        }
+    };
+    let allowed = owner.allowed.clone();
+    let cancel = transfer.0.clone();
+    let valid = move || {
+        allowed.load(Ordering::Acquire)
+            && cancel.load(Ordering::Acquire)
+            && feed.load(Ordering::Acquire)
+            && foreground.load(Ordering::Acquire)
+    };
+    let result = crate::native_transport::with_media_downlink(&transfer.1, || {
+        owner.runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(240),
+                view.download_favorite_asset(
+                    &request.account,
+                    request.selection,
+                    owned.into(),
+                    transfer.1.clone(),
+                    &owner.channels_covers,
+                    valid.clone(),
+                ),
+            )
+            .await
+        })
+    });
+    envelope(match result {
+        Ok(Ok(receipt)) if valid() => {
+            json!({"kind":"verifiedFile", "verifiedFile": receipt, "account":request.account})
+        }
+        Ok(Err(error)) if valid() => {
+            problem(crate::native_session::favorite_assets::failure(&error))
+        }
+        _ => problem("media_unavailable"),
+    })
+}
+
+/// # Safety
+/// The session, control, writable staging descriptor and transfer live until return.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_fetch_file_into(
     handle: *const XMNativeSession,
@@ -6371,6 +6592,42 @@ pub unsafe extern "C" fn xm_session_fetch_voice(
         Some(Ok(bytes)) => raw_reply(Some(bytes), crate::voices::MAX_WAV),
         Some(Err(error)) => envelope(session_problem(error)),
         None => raw_reply(None, crate::voices::MAX_WAV),
+    }
+}
+
+/// Header detection only; the upstream decoder still validates packet framing.
+/// # Safety
+/// The caller must keep the prefix readable for this call.
+#[no_mangle]
+pub unsafe extern "C" fn xm_is_silk_prefix(input: *const u8, len: usize) -> u8 {
+    u8::from(unsafe { checked_bytes(input, len, 10) }.is_some_and(wechat_protocol::silk::is_silk))
+}
+
+/// Wrap local 16 kHz mono little-endian PCM, including multi-part recordings.
+/// # Safety
+/// Keep input readable for the call; free the returned reply once.
+#[no_mangle]
+pub unsafe extern "C" fn xm_voice_pcm_wav(input: *const u8, len: usize) -> XMNativeReply {
+    let wav = unsafe { checked_bytes(input, len, crate::voices::MAX_WAV - 44) }
+        .and_then(crate::voices::wrap_pcm);
+    raw_reply(wav, crate::voices::MAX_WAV)
+}
+
+#[cfg(test)]
+#[test]
+fn voice_pcm_bridge_checks_samples_and_silk_prefixes() {
+    let pcm = [1, 0, 255, 255];
+    let reply = unsafe { xm_voice_pcm_wav(pcm.as_ptr(), pcm.len()) };
+    assert_eq!(reply.len, 48);
+    let bytes = unsafe { std::slice::from_raw_parts(reply.bytes, reply.len) };
+    assert_eq!(bytes, wechat_protocol::silk::wav(&[1, -1]).unwrap());
+    unsafe { xm_session_reply_free(reply) };
+    assert_eq!(unsafe { xm_voice_pcm_wav(pcm.as_ptr(), 3) }.len, 0);
+    for prefix in [b"#!SILK_V3".as_slice(), b"\x02#!SILK_V3", b"RIFF"] {
+        assert_eq!(
+            unsafe { xm_is_silk_prefix(prefix.as_ptr(), prefix.len()) },
+            u8::from(wechat_protocol::silk::is_silk(prefix))
+        );
     }
 }
 
@@ -6759,7 +7016,7 @@ pub unsafe extern "C" fn xm_session_set_push_network_path(
 pub unsafe extern "C" fn xm_session_take_push_events(
     handle: *const XMNativeSession,
     generation: u64,
-) -> u8 {
+) -> u64 {
     (unsafe { handle.as_ref() })
         .filter(|owner| owner.is_allowed())
         .and_then(|owner| owner.foreground.take_events(generation).ok())
@@ -6917,6 +7174,30 @@ mod tests {
     }
 
     #[test]
+    fn miniprogram_card_requires_typed_foreground_fields() {
+        let value = serde_json::json!({
+            "action": "send_mini_program_card", "generation": 2,
+            "operation": "offline_fixture", "account": "self", "recipient": "peer",
+            "confirmed_recipient": "peer", "client_id": 40, "created_at": 1,
+            "card": { "session_id":"mp_1","app_id":"wx123","username":"gh_unit@app",
+                "version":12,"title":"sample","description":"","path":"pages/home","thumb_url":"" }
+        });
+        assert!(matches!(
+            decode_control(value.to_string().as_bytes()),
+            Some(Request::SendMiniProgramCard { generation: 2, ref card, .. })
+                if card.app_id == "wx123" && card.session_id == "mp_1"
+        ));
+        for field in ["generation", "confirmed_recipient", "account"] {
+            let mut invalid = value.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(decode_control(invalid.to_string().as_bytes()).is_none());
+        }
+        let mut invalid = value;
+        invalid["card"]["xml"] = serde_json::json!("raw");
+        assert!(decode_control(invalid.to_string().as_bytes()).is_none());
+    }
+
+    #[test]
     fn decodes_miniprogram_actions() {
         let launch_req = decode_control(
             br#"{"action":"miniprogram_launch","generation":2,"launch":{"appId":"wx123","scene":1007,"pagePath":"pages/index/index"}}"#,
@@ -7006,7 +7287,7 @@ mod tests {
             req,
             Some(Request::SyncOpenImContacts {
                 generation: 7,
-                message_cursor
+                message_cursor, ..
             }) if message_cursor == vec![1, 2, 3]
         ));
     }
@@ -7064,6 +7345,25 @@ mod tests {
         ));
         assert!(decode_control(&padded(contacts, MAX_CONTACT_REQUEST + 1)).is_none());
         assert!(decode_control(&padded(serde_json::json!({"action":"send_pat","generation":1,"chat_username":"s","patted_username":"p"}), MAX_REQUEST+1)).is_none());
+    }
+
+    #[test]
+    fn cloud_catalog_routes_are_typed_and_scoped() {
+        let mut input = json!({"action":"cloud_favorite_catalog","generation":1,"account":"fixture",
+            "request":{"item":{"id":14,"sequence":8},"edit":{"operation":"ab".repeat(16),"revision":"12".repeat(32),
+                "change":{"kind":"bind","id":1}}}});
+        assert!(matches!(
+            serde_json::from_value::<Request>(input.clone()),
+            Ok(Request::CloudFavoriteCatalog { .. })
+        ));
+        input["request"]["edit"]["change"]["name"] = json!("wrong-field");
+        assert!(serde_json::from_value::<Request>(input.clone()).is_err());
+        input["request"] = json!({"item":{"id":14}});
+        assert!(serde_json::from_value::<Request>(input.clone()).is_err());
+        input["request"] = json!({});
+        assert!(serde_json::from_value::<Request>(input.clone()).is_ok());
+        input.as_object_mut().unwrap().remove("account");
+        assert!(serde_json::from_value::<Request>(input).is_err());
     }
 
     #[test]
@@ -8603,3 +8903,6 @@ mod tests {
 
 #[path = "session_ffi_moments.rs"]
 mod moments_media_ffi;
+
+#[path = "session_ffi_video.rs"]
+mod video_stream_ffi;

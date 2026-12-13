@@ -7,6 +7,8 @@ enum FavoriteKind: String, CaseIterable, Codable, Identifiable {
 
     static let offered: [Self] = [.text, .link]
     var isOffered: Bool { Self.offered.contains(self) }
+    // The offline shelf is intentionally narrower than the authenticated cloud catalog.
+    var isCloudOffered: Bool { [.text, .link, .image, .video, .file, .note, .channels, .location].contains(self) }
 
     var id: Self { self }
     var title: String {
@@ -317,6 +319,18 @@ struct CloudFavorite: Codable, Equatable, Identifiable {
     let deleted: Bool
     let title: String
     let preview: String
+    var mediaSummary: MediaSummary? = nil
+    struct MediaSummary: Codable, Equatable {
+        let revision: String
+        let thumbnail: Int?
+        let caption: String
+        var valid: Bool {
+            CloudFavoriteVersion.digest(revision) && thumbnail.map({ (0..<256).contains($0) }) != false &&
+                caption.utf8.count <= 512 && (thumbnail != nil || !caption.isEmpty)
+        }
+    }
+    var displayPreview: String { preview.isEmpty ? (mediaSummary?.caption ?? "") : preview }
+
     // Nil is unknown/unreadable, not the same as a verified empty tag list.
     var tags: [String]? = nil
     var tagIndexed: Bool? = nil
@@ -326,7 +340,7 @@ struct CloudFavorite: Codable, Equatable, Identifiable {
     var createdAt: UInt32? = nil
     var creationIndexed: Bool? = nil
     var dateFallsBackToUpdate: Bool? = nil
-    // Read and retain older snapshots without running a note indexer.
+    // Keep metadata from earlier snapshots, never the remote note body.
     var noteSearch: CloudFavoriteNoteSearchProjection? = nil
     /// True only for an explicit deletion in the authenticated sync delta;
     /// an empty or deleted detail response cannot set this marker.
@@ -379,6 +393,7 @@ struct CloudFavorite: Codable, Equatable, Identifiable {
             (tags.map { tagIndexed == true && CloudFavoriteTagIndex.validTags($0) } ?? true) &&
             Self.validDateProjection(inspected: creationIndexed, createdAt: createdAt, fallback: dateFallsBackToUpdate) &&
             (noteSearch == nil || admittedNoteSearch != nil) &&
+            (mediaSummary == nil || (!deleted && sequence > 0 && mediaSummary?.valid == true)) &&
             (syncDeletion.map { $0 && deleted && sequence > 0 } ?? true)
     }
 
@@ -414,8 +429,9 @@ struct CloudFavorite: Codable, Equatable, Identifiable {
 
     func matchesSearch(_ term: String, exactTag: String? = nil) -> Bool {
         guard exactTag.map({ tags?.contains($0) == true }) ?? true else { return false }
-        return term.isEmpty || [title, preview, typeTitle].contains { $0.localizedStandardContains(term) } ||
-            tags?.contains { $0.localizedStandardContains(term) } == true
+        return term.isEmpty || [title, preview, mediaSummary?.caption ?? "", typeTitle].contains { $0.localizedStandardContains(term) } ||
+            tags?.contains { $0.localizedStandardContains(term) } == true ||
+            admittedNoteSearch?.rows.contains { $0.localizedStandardContains(term) } == true
     }
 
     /// Keep a compact set of recent known labels. Search still sees every
@@ -448,6 +464,7 @@ struct CloudFavorite: Codable, Equatable, Identifiable {
         if let tags, let newTags = incoming.tags, tags != newTags { return nil }
         var merged = incoming
         merged.tags = incoming.tags ?? tags
+        merged.mediaSummary = incoming.mediaSummary ?? mediaSummary
         merged.tagIndexed = (incoming.tagIndexed == true || tagIndexed == true) ? true : nil
         merged.syncDeletion = (incoming.syncDeletion == true || syncDeletion == true) ? true : nil
         guard merged.mergeDateProjection(inspected: creationIndexed, createdAt: createdAt, fallback: dateFallsBackToUpdate),
@@ -520,16 +537,213 @@ struct CloudFavoriteSearchFilter: Equatable {
     }
 }
 
+struct CloudFavoriteAsset: Decodable, Equatable, Identifiable, Sendable {
+    enum Kind: String, Decodable, Sendable { case image, video, file, body, channels, cover }
+    let index: Int
+    let kind: Kind
+    let title: String
+    let format: String?
+    let thumbnail: Bool
+    let size: UInt64?
+    let anchor: String?
+    var id: Int { index }
+    var valid: Bool {
+        (0..<256).contains(index) && title.utf8.count <= 512 && size != 0 &&
+        (format.map { $0.utf8.count <= 12 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...122).contains($0) } } ?? true) &&
+        (!thumbnail || kind != .file && kind != .body) && (anchor.map(CloudFavoriteVersion.digest) ?? true)
+    }
+    var limit: UInt64 {
+        switch kind {
+        case .body: 2 << 20
+        case .image: 25 << 20
+        case .file, .video: 200 << 20
+        case .channels: 512 << 20
+        case .cover: 0
+        }
+    }
+    var downloadable: Bool { limit > 0 && (size ?? 1) <= limit }
+}
+
+struct CloudFavoriteVersion: Hashable, Sendable {
+    let id: UInt32
+    let sequence: UInt32
+    let revision: String
+    static func digest(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+    var valid: Bool { id > 0 && sequence > 0 && Self.digest(revision) }
+    var wire: [String: Any] { ["id": id, "sequence": sequence, "revision": revision] }
+    func selection(_ index: Int, thumbnail: Bool) -> [String: Any] {
+        var object = wire
+        object["index"] = index
+        object["thumbnail"] = thumbnail
+        return object
+    }
+}
+
 struct CloudFavoriteRich: Decodable {
+    struct Pin: Decodable {
+        let latitude: Double
+        let longitude: Double
+        let name: String
+        let address: String
+        var valid: Bool {
+            (-90...90).contains(latitude) && (-180...180).contains(longitude) &&
+                name.utf8.count <= 256 && address.utf8.count <= 1024
+        }
+    }
+    let location: Pin?
     let link: String?
+    let assets: [CloudFavoriteAsset]?
+    let revision: String?
+    let editableNote: Bool?
+    let shareableNote: Bool?
+    let noteTitle: String?
+    var media: [CloudFavoriteAsset] { (assets ?? []).filter { $0.kind != .body } }
+    var body: CloudFavoriteAsset? { assets?.first { $0.kind == .body } }
+
     var webAddress: URL? {
         guard let link, !link.unicodeScalars.contains(where: { $0.properties.generalCategory == .format })
         else { return nil }
         return FavoriteContent.webAddress(link)
     }
 
-    var hasContent: Bool { webAddress != nil }
-    var valid: Bool { (link?.utf8.count ?? 0) <= 8192 }
+    var hasContent: Bool { webAddress != nil || assets?.isEmpty == false || location != nil }
+    var valid: Bool {
+        if let location, !location.valid || assets != nil || link != nil { return false }
+        guard (link?.utf8.count ?? 0) <= 8192,
+              (noteTitle?.utf8.count ?? 0) <= 128,
+              shareableNote != true || (body != nil && noteTitle?.isEmpty == false) else { return false }
+        guard let assets else { return revision == nil && editableNote != true && shareableNote != true }
+        guard let revision, CloudFavoriteVersion.digest(revision), assets.count <= 256,
+              assets.enumerated().allSatisfy({ $0.offset == $0.element.index && $0.element.valid }) else { return false }
+        return editableNote != true || assets.filter { $0.kind == .body }.count == 1
+    }
+}
+
+/// Treat the downloaded note as inert data. Never render it in a browser, follow
+/// external references, or turn a lossy read-only projection into an edit.
+struct CloudNoteDocument: Equatable, Sendable {
+    enum Block: Equatable, Sendable {
+        case text(String), heading(String), bullet(String), media(Int)
+        case unknownAttachment, missingAttachment
+    }
+    let blocks: [Block]
+    let editable: Bool
+
+    static func read(_ data: Data, type: String?, media: [CloudFavoriteAsset]) -> Self? {
+        guard (1...2_097_152).contains(data.count), let raw = String(data: data, encoding: .utf8),
+              !raw.contains("\0") else { return nil }
+        if type == "md" { return .init(blocks: [.text(raw)], editable: false) }
+        guard !raw.contains("<!"), !raw.contains("<?") else { return nil }
+        let fragment = raw.replacingOccurrences(of: "&nbsp;", with: "&#160;")
+            .replacingOccurrences(of: "<br>", with: "<br/>")
+        let reader = NoteReader(media: media)
+        let parser = XMLParser(data: Data(("<note>" + fragment + "</note>").utf8))
+        parser.shouldResolveExternalEntities = false
+        parser.externalEntityResolvingPolicy = .never
+        parser.delegate = reader
+        guard parser.parse(), parser.parserError == nil, !reader.blocks.isEmpty else { return nil }
+        return reader.finish(source: raw)
+    }
+
+    private final class NoteReader: NSObject, XMLParserDelegate {
+        let media: [CloudFavoriteAsset]
+        var blocks: [Block] = []
+        var seen = Set<Int>()
+        var anchors: [Int: (String, String)] = [:]
+        var stack: [String] = []
+        var hiddenDepth: Int?
+        var text = ""
+        var nodes = 0
+        init(media: [CloudFavoriteAsset]) { self.media = media }
+
+        func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                    qualifiedName: String?, attributes fields: [String: String] = [:]) {
+            nodes += 1
+            guard nodes <= 32_768, stack.count < 48 else { parser.abortParsing(); return }
+            let tag = name.lowercased()
+            stack.append(tag)
+            if hiddenDepth != nil { return }
+            if ["script", "style", "iframe", "head", "svg", "template", "audio", "video", "embed"].contains(tag)
+                || fields["hidden"] != nil || fields["aria-hidden"] == "true" {
+                hiddenDepth = stack.count
+                return
+            }
+            if tag == "br" {
+                if text.isEmpty { blocks.append(.text("")) } else { flush() }
+            } else if tag == "object" {
+                flush()
+                hiddenDepth = stack.count
+                guard let id = fields["id"], (1...256).contains(id.utf8.count),
+                      !id.contains(where: { !$0.isASCII || !($0.isLetter || $0.isNumber || "_-".contains($0)) }),
+                      let rawType = fields["data-type"], ["2", "4", "8", "15"].contains(rawType)
+                else { blocks.append(.unknownAttachment); return }
+                let hash = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+                let matches = media.filter { $0.anchor == hash }
+                guard matches.count == 1, let row = matches.first, seen.insert(row.index).inserted,
+                      (row.kind == .image && rawType == "2") ||
+                      (row.kind == .video && ["4", "15"].contains(rawType)) ||
+                      (row.kind == .file && rawType == "8") else { blocks.append(.missingAttachment); return }
+                anchors[row.index] = (id, rawType)
+                blocks.append(.media(row.index))
+            } else if ["div", "p", "li", "h1", "h2", "h3"].contains(tag) { flush() }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if hiddenDepth == nil { text.append(string) }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+            guard let tag = stack.last else { parser.abortParsing(); return }
+            defer { stack.removeLast() }
+            if let hiddenDepth {
+                if stack.count == hiddenDepth { self.hiddenDepth = nil }
+                return
+            }
+            if ["div", "p", "li", "h1", "h2", "h3", "note", "tr"].contains(tag) { flush(tag) }
+        }
+
+        func flush(_ tag: String = "") {
+            guard !text.isEmpty else { return }
+            switch tag {
+            case "h1", "h2", "h3": blocks.append(.heading(text))
+            case "li": blocks.append(.bullet(text))
+            default: blocks.append(.text(text))
+            }
+            text = ""
+        }
+
+        // Only the precise paragraph/object grammar emitted by the upstream
+        // note writer is reversible. Other HTML is presented read-only.
+        func finish(source: String) -> CloudNoteDocument {
+            var expected = ""
+            var merged: [Block] = []
+            var lines: [String] = []
+            if blocks.count > 1, blocks.last == .text(""), case .media = blocks[blocks.count - 2] {
+                blocks.removeLast()
+            }
+            for block in blocks {
+                if case let .text(value) = block {
+                    lines.append(value)
+                    let escaped = value.replacingOccurrences(of: "&", with: "&amp;")
+                        .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+                        .replacingOccurrences(of: "'", with: "&apos;").replacingOccurrences(of: "\"", with: "&quot;")
+                    expected += value.isEmpty ? "<br/>" : "<p>" + escaped + "</p>"
+                    continue
+                }
+                if !lines.isEmpty { merged.append(.text(lines.joined(separator: "\n"))); lines = [] }
+                merged.append(block)
+                if case let .media(index) = block, let (id, kind) = anchors[index] {
+                    expected += "<div><object data-type=\"\(kind)\" id=\"\(id)\" name=\"\(id)\" class=\"item item-\"></object></div>"
+                }
+            }
+            if !lines.isEmpty { merged.append(.text(lines.joined(separator: "\n"))) }
+            if case .media = merged.last { expected += "<br/>" }
+            return .init(blocks: merged, editable: seen.count == media.count && !merged.isEmpty &&
+                         expected.utf8.elementsEqual(source.utf8) && merged.count <= 61)
+        }
+    }
 }
 
 struct CloudFavoriteRecord: Decodable, Identifiable {
@@ -541,12 +755,20 @@ struct CloudFavoriteRecord: Decodable, Identifiable {
     let tags: [String]?
     let editableText: Bool
     let editableLink: Bool
+    let editableTags: Bool?
     let rich: CloudFavoriteRich
     let verifiedFavoriteSaveOperation: String?
+    var version: CloudFavoriteVersion? {
+        guard !deleted, let revision = rich.revision else { return nil }
+        let value = CloudFavoriteVersion(id: id, sequence: sequence, revision: revision)
+        return value.valid ? value : nil
+    }
+
 
 
     var valid: Bool {
-        id > 0 && title.utf8.count <= 256 && body.utf8.count <= 8192 && rich.valid &&
+        id > 0 && title.utf8.count <= 256 && body.utf8.count <= 8192 && rich.valid && (rich.revision == nil || version != nil) &&
+            (editableTags != true || (!deleted && tags != nil)) &&
             (!deleted || (title.isEmpty && body.isEmpty && tags == nil && !editableText && !editableLink &&
                           !rich.hasContent && verifiedFavoriteSaveOperation == nil)) &&
             (verifiedFavoriteSaveOperation.map { token in
@@ -591,6 +813,7 @@ struct CloudFavoriteReceipt: Decodable {
     let inlineSaveIssue: CloudFavoriteInlineSaveIssue?
     let saveRejectionCode: Int32?
     private let noteSaveIssuePresent: Bool
+    let noteConflict: Bool
     private let inlineSaveIssuePresent: Bool
     fileprivate let saveRejectionCodePresent: Bool
     private let singleDeleteResultHasExtras: Bool
@@ -616,6 +839,7 @@ struct CloudFavoriteReceipt: Decodable {
         self.inlineSaveIssue = inlineSaveIssue
         self.saveRejectionCode = saveRejectionCode
         noteSaveIssuePresent = false
+        noteConflict = false
         inlineSaveIssuePresent = inlineSaveIssue != nil
         saveRejectionCodePresent = saveRejectionCode != nil
         batchDeleteResultHasExtras = tagResults != nil ||
@@ -632,6 +856,8 @@ struct CloudFavoriteReceipt: Decodable {
         // Diagnostics are optional evidence, never a reason to promote a
         // receipt or to expose raw, unknown native error text.
         noteSaveIssuePresent = input.contains(.noteSaveIssue) && (try? input.decodeNil(forKey: .noteSaveIssue)) != true
+        noteConflict = outcome == .rejected && id == nil && tagResults == nil && deleteResults == nil &&
+            (try? input.decode(String.self, forKey: .noteSaveIssue)) == "version_conflict"
         inlineSaveIssuePresent = input.contains(.inlineSaveIssue)
         inlineSaveIssue = try? input.decode(CloudFavoriteInlineSaveIssue.self, forKey: .inlineSaveIssue)
         saveRejectionCodePresent = input.contains(.saveRejectionCode)
@@ -642,6 +868,8 @@ struct CloudFavoriteReceipt: Decodable {
             $0.stringValue != "outcome" && $0.stringValue != "id" && $0.stringValue != "deleteResults"
         }
     }
+
+    fileprivate var onlyOutcomeAndID: Bool { !singleDeleteResultHasExtras }
 
     fileprivate func acknowledgesSingleDeletion(of target: UInt32) -> Bool {
         target > 0 && outcome == .accepted && id == target && !singleDeleteResultHasExtras
@@ -789,9 +1017,21 @@ struct CloudFavoriteEntryReads<Scope: Equatable> {
     }
 }
 
+/// Refreshing a known message's time never falls back to another upload.
+struct CloudFavoriteChatTouch {
+    let account: String
+    let version: CloudFavoriteVersion
+    let serverID: UInt64
+    let type: Int32
+    let peer: String
+    let sender: String?
+    let outgoing: Bool
+}
+
 enum CloudFavoriteCommand {
     case saveText(String)
     case saveLink(title: String, address: String)
+    case touchChat(CloudFavoriteChatTouch)
     case editLink(id: UInt32, sequence: UInt32, title: String, address: String)
     case tags(id: UInt32, sequence: UInt32, values: [String])
     case editText(id: UInt32, sequence: UInt32, text: String)
@@ -803,6 +1043,7 @@ enum CloudFavoriteCommand {
         switch self {
         case .saveText: "save_text"
         case .saveLink: "save_link"
+        case .touchChat: "touch_chat"
         case .editLink: "edit_link"
         case .tags: "tags"
         case .editText: "edit_text"
@@ -815,6 +1056,7 @@ enum CloudFavoriteCommand {
     var expectedID: UInt32? {
         switch self {
         case .saveText, .saveLink, .deleteBatch, .addTagsBatch: nil
+        case .touchChat(let chat): chat.version.id
         case .editLink(let id, _, _, _): id
         case .tags(let id, _, _), .editText(let id, _, _), .delete(let id, _): id
         }
@@ -830,7 +1072,10 @@ enum CloudFavoriteCommand {
         return nil
     }
 
-    var scopedAccount: String? { batchTags?.account ?? batchDelete?.account }
+    var scopedAccount: String? {
+        if case .touchChat(let chat) = self { return chat.account }
+        return batchTags?.account ?? batchDelete?.account
+    }
 
     static func operationToken(_ operation: UUID) -> String {
         operation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -840,6 +1085,12 @@ enum CloudFavoriteCommand {
         let token = Self.operationToken(operation)
         var value: [String: Any] = ["kind": kind, "operation": token]
         switch self {
+        case .touchChat(let chat):
+            value["id"] = chat.version.id; value["sequence"] = chat.version.sequence
+            var source: [String: Any] = ["server_id": chat.serverID, "item_type": chat.type, "revision": chat.version.revision,
+                                         "peer": chat.peer, "outgoing": chat.outgoing]
+            if let sender = chat.sender { source["sender"] = sender }
+            value["touch"] = source
         case .saveText(let text): value["text"] = text
         case .saveLink(let title, let address):
             value["title"] = title; value["address"] = address
@@ -865,6 +1116,13 @@ struct CloudFavoritesPage: Decodable {
     let key: String
     let more: Bool
     let changes: [CloudFavorite]
+    struct Quota: Decodable {
+        let used: Int64
+        let total: Int64
+        var valid: Bool { used >= 0 && total > 0 }
+        var fraction: Double { valid ? min(1, Double(used) / Double(total)) : 0 }
+    }
+    var quota: Quota? = nil
 }
 
 /// Read-only per-record metadata receipt. Its target is an exact copy of the
@@ -939,6 +1197,68 @@ struct CloudFavoriteTagIndex: Decodable {
     }
 }
 
+/// Selector 4 is independent of the item cursor. Names alone are never
+/// sufficient to authorize a tag edit, even when a name appears unique.
+struct CloudFavoriteCatalog: Decodable {
+    struct Row: Decodable, Identifiable {
+        let id: UInt32
+        let name: String
+        let bound: Bool?
+    }
+
+    struct Change {
+        enum Kind: String {
+            case rename, delete, bind, unbind, create
+            var global: Bool { self == .rename || self == .delete }
+        }
+        let kind: Kind
+        let id: UInt32?
+        let name: String?
+        init(_ kind: Kind, id: UInt32? = nil, name: String? = nil) {
+            self.kind = kind; self.id = id; self.name = name
+        }
+        var wire: [String: Any] {
+            var value: [String: Any] = ["kind": kind.rawValue]
+            if let id { value["id"] = id }
+            if let name { value["name"] = name }
+            return value
+        }
+    }
+
+    let item: UInt32?
+    let revision: String
+    let rows: [Row]
+
+    private static func validName(_ name: String) -> Bool {
+        name.utf8.count <= 80 && CloudFavoriteTagIndex.validMetadataText(name) &&
+            !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
+    }
+
+    func valid(for expected: UInt32?) -> Bool {
+        item == expected && item != 0 && CloudFavoriteVersion.digest(revision) && rows.count <= 512 &&
+            Set(rows.map(\.id)).count == rows.count && Set(rows.map(\.name)).count == rows.count &&
+            rows.allSatisfy { $0.id > 0 && Self.validName($0.name) && ($0.bound == nil) == (item == nil) } &&
+            rows.filter { $0.bound == true }.count <= 12
+    }
+
+    func target(for change: Change) -> UInt32? {
+        guard valid(for: item), change.kind.global == (item == nil) else { return nil }
+        if change.kind == .create || change.kind == .rename {
+            guard let name = change.name, Self.validName(name), name.unicodeScalars.count <= 28,
+                  !rows.contains(where: { $0.name == name }) else { return nil }
+        } else if change.name != nil { return nil }
+        let room = rows.filter { $0.bound == true }.count < 12
+        if change.kind == .create { return change.id == nil && room && rows.count < 512 ? item : nil }
+        guard let row = rows.first(where: { $0.id == change.id }) else { return nil }
+        switch change.kind {
+        case .rename, .delete: return row.id
+        case .bind: return row.bound == false && room ? item : nil
+        case .unbind: return row.bound == true ? item : nil
+        case .create: return nil
+        }
+    }
+}
+
 @MainActor
 struct CloudFavoritesCache {
     enum Issue: Error {
@@ -976,7 +1296,11 @@ struct CloudFavoritesCache {
         var deleteAcknowledged: Bool? = nil
         var verifiesBatchDeletion: Bool? = nil
         var batchDeleteAcknowledgedIDs: [UInt32]? = nil
-        var isInlineSave: Bool { kind == "save_text" || kind == "save_link" || kind == "save_chat_visual" }
+        var catalogAction: CloudFavoriteCatalog.Change.Kind? {
+            guard kind.hasPrefix("catalog_") else { return nil }
+            return .init(rawValue: String(kind.dropFirst("catalog_".count)))
+        }
+        var isInlineSave: Bool { kind == "save_text" || kind == "save_link" || kind == "save_chat_visual" || kind == "save_chat_location" }
         var acknowledgedSaveID: UInt32? {
             guard valid, note != nil || isInlineSave, let acknowledgedID, acknowledgedID > 0 else { return nil }
             return acknowledgedID
@@ -999,7 +1323,7 @@ struct CloudFavoritesCache {
                     (deleteAcknowledged == nil || (deleteAcknowledged == true && expectedDeleteSequence != nil))
             }
             guard expectedDeleteSequence == nil, deleteAcknowledged == nil else { return false }
-            if kind == "save_chat_visual" {
+            if kind == "save_chat_visual" || kind == "save_chat_location" {
                 return (chatVisualSourceID ?? 0) > 0 && target == nil && note == nil && acknowledgedID != 0 &&
                     expectedSequence == nil && deleteTargets == nil && tagTargets == nil
             }
@@ -1024,10 +1348,13 @@ struct CloudFavoritesCache {
                 return (target ?? 0) > 0 && (expectedSequence ?? 0) > 0 && note == nil && acknowledgedID == nil
             }
             guard expectedSequence == nil else { return false }
+            if catalogAction != nil {
+                return note == nil && acknowledgedID == nil && (target ?? 0) > 0
+            }
             return switch kind {
             case "save_note", "save_mixed_note": target == nil && note != nil && acknowledgedID != 0
             case "save_text", "save_link": target == nil && note == nil && acknowledgedID != 0
-            case "edit_text", "edit_link", "tags":
+            case "edit_text", "edit_link", "tags", "touch_chat":
                 note == nil && acknowledgedID == nil && (target.map { $0 > 0 } ?? false)
             default: false
             }
@@ -1116,7 +1443,7 @@ struct CloudFavoritesCache {
         }
 
         private static func indexIncomplete(_ item: CloudFavorite, includeCreation: Bool) -> Bool {
-            item.kind?.isOffered == true && item.id > 0 && !item.deleted && item.sequence > 0 &&
+            item.kind?.isCloudOffered == true && item.id > 0 && !item.deleted && item.sequence > 0 &&
                 (item.tagIndexed != true || (includeCreation && item.creationIndexed != true))
         }
 
@@ -1131,11 +1458,11 @@ struct CloudFavoritesCache {
         }
 
         var offeredFavorites: [CloudFavorite] {
-            favorites.filter { $0.kind?.isOffered == true }
+            favorites.filter { $0.kind?.isCloudOffered == true }
         }
 
         var offeredMetadataTargets: [CloudFavoriteTagIndex.Target] {
-            metadataIndexTargets(only: Set(records.values.lazy.filter { $0.kind?.isOffered == true }.map(\.id)))
+            metadataIndexTargets(only: Set(records.values.lazy.filter { $0.kind?.isCloudOffered == true }.map(\.id)))
         }
 
         /// Restrict user-initiated mutations without changing the sync cursor,
@@ -1143,11 +1470,18 @@ struct CloudFavoritesCache {
         func permitsOfferedWrite(_ command: CloudFavoriteCommand) -> Bool {
             func matches(_ id: UInt32, _ sequence: UInt32, _ kind: FavoriteKind? = nil) -> Bool {
                 guard let row = records[id], !row.deleted, row.sequence == sequence,
-                      let actual = row.kind, actual.isOffered else { return false }
+                      let actual = row.kind, actual.isCloudOffered else { return false }
                 return kind == nil || actual == kind
             }
             switch command {
             case .saveText, .saveLink: return true
+            case .touchChat(let chat):
+                let version = chat.version
+                guard chat.account == account, version.valid, version.sequence < UInt32.max,
+                      chat.serverID > 0, !chat.peer.isEmpty, chat.peer != account, [2, 4, 6].contains(chat.type),
+                      chatVisualDispositions?[chat.serverID]?.favoriteID == version.id,
+                      matches(version.id, version.sequence), let record = records[version.id] else { return false }
+                return record.type == chat.type && record.mediaSummary?.revision == version.revision
             case .editText(let id, let sequence, _): return matches(id, sequence, .text)
             case .editLink(let id, let sequence, _, _): return matches(id, sequence, .link)
             case .tags(let id, let sequence, _), .delete(let id, let sequence): return matches(id, sequence)
@@ -1332,10 +1666,86 @@ struct CloudFavoritesCache {
         return next
     }
 
+    func knownChatFavorite(serverID: UInt64, type: Int32, peer: String, sender: String?,
+                           outgoing: Bool) throws -> CloudFavoriteChatTouch? {
+        let snapshot = try load()
+        guard snapshot.pending == nil else { throw Issue.pendingWrite }
+        guard let previous = snapshot.chatVisualDispositions?[serverID] else { return nil }
+        // An unknown or merely acknowledged result must never turn into
+        // permission to refresh or create a second copy.
+        guard let id = previous.favoriteID, let row = snapshot.records[id],
+              let revision = row.mediaSummary?.revision else { throw Issue.changed }
+        let version = CloudFavoriteVersion(id: id, sequence: row.sequence, revision: revision)
+        let chat = CloudFavoriteChatTouch(account: account, version: version, serverID: serverID, type: type,
+                                          peer: peer, sender: sender, outgoing: outgoing)
+        guard snapshot.permitsOfferedWrite(.touchChat(chat)) else { throw Issue.changed }
+        return chat
+    }
+
+    func ensureChatEligible(_ serverID: UInt64) throws {
+        let snapshot = try load()
+        guard snapshot.pending == nil else { throw Issue.pendingWrite }
+        guard serverID > 0, snapshot.chatVisualDispositions?[serverID] == nil else { throw Issue.changed }
+        guard (snapshot.chatVisualDispositions?.count ?? 0) < Self.capacity else { throw Issue.full }
+    }
+
+    func beginCatalog(_ catalog: CloudFavoriteCatalog, item: CloudFavoriteTagIndex.Target?,
+                      change: CloudFavoriteCatalog.Change) throws -> Review {
+        var next = try load()
+        guard next.pending == nil else { throw Issue.pendingWrite }
+        guard catalog.item == item?.id, let target = catalog.target(for: change) else { throw Issue.invalidPage }
+        if let item {
+            guard let row = next.records[item.id], !row.deleted, row.sequence == item.sequence, item.sequence > 0,
+                  row.kind?.isCloudOffered == true else { throw Issue.changed }
+        }
+        let review = Review(operation: UUID(), kind: "catalog_" + change.kind.rawValue, target: target)
+        guard review.valid else { throw Issue.invalidPage }
+        next.pending = review
+        try persist(next)
+        return review
+    }
+
+    func beginChatFavorite(_ serverID: UInt64, location: Bool, operation: UUID) throws -> Review {
+        try ensureChatEligible(serverID)
+        var next = try load()
+        guard next.pending == nil, next.chatVisualDispositions?[serverID] == nil else { throw Issue.changed }
+        let review = Review(operation: operation, kind: location ? "save_chat_location" : "save_chat_visual",
+                            target: nil, chatVisualSourceID: serverID)
+        guard review.valid else { throw Issue.invalidPage }
+        next.pending = review
+        try persist(next)
+        return review
+    }
+
+    func beginNote(_ subject: NoteSubject, editing version: CloudFavoriteVersion?, media: Bool, operation: UUID = UUID()) throws -> Review {
+        var next = try load()
+        guard next.pending == nil else { throw Issue.pendingWrite }
+        let review: Review
+        if let version {
+            guard version.valid, version.sequence < UInt32.max, let row = next.records[version.id],
+                  row.kind == .note, !row.deleted, row.sequence == version.sequence,
+                  (next.noteEditWatermarks?[version.id] ?? 0) < version.sequence,
+                  next.noteEditWatermarks?[version.id] != nil || (next.noteEditWatermarks?.count ?? 0) < Self.capacity
+            else { throw Issue.changed }
+            review = Review(operation: operation, kind: media ? "edit_note_assets" : "edit_note",
+                            target: version.id, expectedSequence: version.sequence)
+        } else {
+            guard next.noteDispositions?[subject.draftID] == nil else { throw Issue.changed }
+            guard (next.noteDispositions?.count ?? 0) < Self.noteCapacity else { throw Issue.full }
+            review = Review(operation: operation, kind: media ? "save_mixed_note" : "save_note",
+                            target: nil, note: subject)
+        }
+        guard review.valid else { throw Issue.invalidPage }
+        next.pending = review
+        try persist(next)
+        return review
+    }
+
     func begin(_ command: CloudFavoriteCommand) throws -> Review {
         var next = try load()
         guard next.pending == nil else { throw Issue.pendingWrite }
         guard command.scopedAccount.map({ $0 == account }) ?? true else { throw Issue.changed }
+        if case .touchChat = command, !next.permitsOfferedWrite(command) { throw Issue.changed }
         if let batch = command.batchDelete {
             guard batch.targets.allSatisfy({ $0.sequence < UInt32.max }) else { throw Issue.invalidPage }
             guard batch.targets.allSatisfy(next.canBatchDelete) else { throw Issue.changed }
@@ -1369,13 +1779,30 @@ struct CloudFavoritesCache {
     }
 
     func finish(_ review: Review) throws {
-        guard review.note == nil, review.expectedSequence == nil, review.deleteTargets == nil,
+        guard review.catalogAction == nil, review.kind != "touch_chat", review.note == nil, review.expectedSequence == nil, review.deleteTargets == nil,
               review.tagTargets == nil, review.chatVisualSourceID == nil, review.expectedDeleteSequence == nil
         else { throw Issue.changed }
         try resolve(review, disposition: nil)
     }
 
-    func finish(_ review: Review, receipt: CloudFavoriteReceipt) throws {
+    func finish(_ review: Review, receipt: CloudFavoriteReceipt, catalog: CloudFavoriteCatalog? = nil) throws {
+        if review.kind == "touch_chat" && !receipt.onlyOutcomeAndID { throw Issue.invalidPage }
+        if let action = review.catalogAction {
+            guard let catalog, let id = review.target, review.valid,
+                  catalog.valid(for: action.global ? nil : id), receipt.onlyOutcomeAndID else { throw Issue.invalidPage }
+            let oldName = action.global ? catalog.rows.first(where: { $0.id == id })?.name : nil
+            guard !action.global || oldName != nil else { throw Issue.invalidPage }
+            switch receipt.outcome {
+            case .needsReview: throw Issue.changed
+            case .rejected, .notSubmitted:
+                guard receipt.id == nil else { throw Issue.invalidPage }
+                try resolve(review, disposition: nil)
+            case .accepted:
+                guard receipt.id == id else { throw Issue.invalidPage }
+                try resolve(review, disposition: nil, invalidateCatalog: true, oldTagName: oldName)
+            }
+            return
+        }
         guard receipt.outcome != .accepted || !receipt.saveRejectionCodePresent else { throw Issue.invalidPage }
         if let targets = review.tagTargets {
             guard review.valid, receipt.id == nil, receipt.deleteResults == nil else { throw Issue.invalidPage }
@@ -1507,15 +1934,29 @@ struct CloudFavoritesCache {
         }, consumeNoteEdit: review.expectedSequence != nil,
                     consumedDeletes: review.batchDeleteSyncTargets ?? review.deleteTargets ?? [],
                     consumedTags: review.tagTargets ?? [],
+                    invalidateCatalog: review.catalogAction != nil,
                     chatVisual: review.chatVisualSourceID.map { _ in .init(favoriteID: nil, acknowledgedID: review.acknowledgedID) })
     }
 
     private func resolve(_ review: Review, disposition: NoteDisposition?, consumeNoteEdit: Bool = false,
                          consumedDeletes: [CloudFavoriteDeleteBatch.Target] = [],
                          consumedTags: [CloudFavoriteTagBatch.Target] = [],
+                         invalidateCatalog: Bool = false, oldTagName: String? = nil,
                          chatVisual: ChatVisualDisposition? = nil) throws {
         var next = try load()
         guard next.pending == review else { throw Issue.changed }
+        if invalidateCatalog, let action = review.catalogAction {
+            // Clear only derived tag data. On manual resolution do not assume
+            // the old name survived a restart or that a write actually landed.
+            for (id, var row) in next.records where !row.deleted && row.tagIndexed == true {
+                if action.global {
+                    if let oldTagName, row.tags?.contains(oldTagName) == false { continue }
+                } else if id != review.target { continue }
+                row.tags = nil
+                row.tagIndexed = nil
+                next.records[id] = row
+            }
+        }
         if let disposition, let draftID = review.note?.draftID {
             var notes = next.noteDispositions ?? [:]
             guard notes[draftID] == nil, notes.count < Self.noteCapacity else { throw Issue.changed }

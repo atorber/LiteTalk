@@ -111,14 +111,30 @@ private enum ForwardedChecks {
         precondition(card.items.map(\.sender) == ["one","fixture_self"] && card.count == 2)
         precondition(card.items.first?.wire["time_label"] as? String == "1970-01-01 00:00:03")
         var combinedHandoffs: [Bool] = []
+        let historyProof = String(repeating: "a", count: 64)
         let accepted = await restart.submitMessageForward(card, permitted: { true }) { intent, combined in
             precondition(restart.ownsForwardHandoff(intent, review: card))
             combinedHandoffs.append(combined)
-            return .accepted(combined ? "222" : "223")
+            return combined ? .acceptedHistory("222", historyProof) : .accepted("223")
         }
         precondition(accepted == .init(accepted: 2, outcome: .accepted) && combinedHandoffs == [true,false])
         let receipt = restart.snapshot.messages.first { $0.delivery?.serverID == "222" }!
         precondition(receipt.isLocalForwardPreview && receipt.delivery?.forwardBatch?.combinedCard == true)
+        precondition(receipt.delivery?.forwardBatch?.historyDigest == historyProof)
+        let persisted = try JSONDecoder().decode(ChatMessage.self, from: JSONEncoder().encode(receipt))
+        var historyEcho = ChatMessage(id: "222", threadID: receipt.threadID, body: "合并转发", outgoing: true,
+                               timestamp: receipt.timestamp, attachedForward: receipt.attachedForward)
+        precondition(DemoStore.projectVisible([persisted, historyEcho], recalled: []).count == 2)
+        historyEcho.attachedForward?.historyDigest = String(repeating: "b", count: 64)
+        precondition(DemoStore.projectVisible([persisted, historyEcho], recalled: []).count == 2)
+        historyEcho.attachedForward?.historyDigest = historyProof
+        precondition(DemoStore.projectVisible([persisted, historyEcho], recalled: []) == [historyEcho])
+        historyEcho.attachedForward?.truncated = true
+        precondition(DemoStore.projectVisible([persisted, historyEcho], recalled: []).count == 2)
+        historyEcho.attachedForward?.truncated = false
+        var legacy = persisted
+        legacy.delivery?.forwardBatch?.historyDigest = nil
+        precondition(DemoStore.projectVisible([legacy, historyEcho], recalled: []).count == 2)
         let repeated = await restart.submitMessageForward(card, permitted: { true }) { _,_ in preconditionFailure("duplicate send") }
         precondition(repeated.accepted == 0)
         await restart.refreshLive(authorized: { true }) { _ in
@@ -176,7 +192,7 @@ private enum ForwardedChecks {
                                    attachedFile: .init(name: PrivateMessageCodec.filename(UUID()), byteCount: 8, protectedPacket: packet))
         precondition(restored.forwardCandidateLabel(envelope) == nil)
         // A synthetic AddMsg so Swift exercises the same offline Rust preflight as the UI.
-        func addMsg(_ kind: Int, _ xml: String, id: Int, at: Int) -> Data {
+        func addMsg(_ kind: Int, _ xml: String, id: Int, at: Int, outgoing: Bool = false) -> Data {
             func n(_ value: Int) -> [UInt8] {
                 var v = value, b: [UInt8] = []
                 while v >= 128 { b.append(UInt8(v & 127) | 128); v >>= 7 }
@@ -184,7 +200,8 @@ private enum ForwardedChecks {
             }
             func field(_ tag:Int,_ bytes:[UInt8]) -> [UInt8] { n(tag * 8 + 2) + n(bytes.count) + bytes }
             var b: [UInt8] = [8,1]
-            b += field(2,field(1,Array("one".utf8))); b += field(3,field(1,Array("fixture_self".utf8)))
+            b += field(2,field(1,Array((outgoing ? "fixture_self" : "one").utf8)))
+            b += field(3,field(1,Array((outgoing ? "two" : "fixture_self").utf8)))
             b += [32] + n(kind); b += field(5,field(1,Array(xml.utf8))); b += [48,0,56,0]
             b += field(8,[8,0,18,0]); b += [72] + n(at) + [96] + n(id)
             return Data(b)
@@ -313,13 +330,24 @@ private enum ForwardedChecks {
         precondition(info.transcript.contains("T & T") && info.reviewedFields.contains("消息编号：45") && !info.xml.contains("outer-private"))
         precondition(once.body(at:0) == "合并转发" && nested.items[0].card?.record == info)
         precondition(review(historyStore,[unknownHistory.key]) == nil && review(historyStore,[restrictedHistory.key]) == nil)
+        func historyReplay(_ xml: String) throws -> ChatMessage {
+            let payload = addMsg(49, xml, id: 291, at: 41, outgoing: true)
+            return try RustSync.reproject([.init(kind: 5, payload: Array(payload))], account: "fixture_self").messages.first!
+        }
+        let storedEcho = try historyReplay(recordXML)
+        let exactProof = storedEcho.attachedForward!.historyDigest!
+        precondition(AttachedFile.validDigest(exactProof))
         let sentHistory = await historyStore.submitMessageForward(once,permitted:{true}) { intent,combined in
             precondition(!combined && historyStore.ownsForwardHandoff(intent,review:once))
             let row = try! JSONDecoder().decode(InboxSnapshot.self,from:disk.bytes!).messages.last!
             precondition(row.isLocalForwardPreview && row.attachedForward == info.receipt && row.attachedForward?.shareRecord == nil)
-            return .accepted("291")
+            return .acceptedHistory("291", exactProof)
         }
         precondition(sentHistory.accepted == 1)
+        let historyReceipt = historyStore.snapshot.messages.first { $0.delivery?.serverID == "291" }!
+        precondition(DemoStore.projectVisible([historyReceipt, storedEcho], recalled: []) == [storedEcho])
+        let different = try historyReplay(recordXML.replacingOccurrences(of: "T &amp; T", with: "Other"))
+        precondition(DemoStore.projectVisible([historyReceipt, different], recalled: []).count == 2)
         await historyStore.refreshLive(authorized:{true}) { _ in .init(cursor:[15],hasMore:false,messages:[],deferred:[],recalls:[originalHistory.key]) }
         let refused = await historyStore.submitMessageForward(nested,permitted:{true}) { _,_ in preconditionFailure("recalled record sent") }
         precondition(refused.accepted == 0)

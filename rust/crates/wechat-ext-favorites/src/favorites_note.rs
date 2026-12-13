@@ -4,12 +4,12 @@ use super::*;
 use std::fmt::Write as _;
 use zeroize::Zeroize;
 
-const DOCUMENT_ROLE: &str = "WeNoteHtmlFile";
+const DOCUMENT_ROLE: &str = upstream::NOTE_BODY_HTML_ID;
 const MAX_NOTE_TEXT: usize = 64 * 1024;
 const MAX_STRUCTURED_NOTE_TEXT: usize = 8192;
 const MAX_DOCUMENT: usize = 512 * 1024;
 const MAX_MIXED_OBJECTS: usize = 16;
-const MAX_MEDIA: usize = 25 * 1024 * 1024;
+const MAX_MEDIA: usize = upstream::FAVORITE_V4_THRESHOLD;
 const MAX_THUMBNAIL: usize = 2 * 1024 * 1024;
 const MAX_PDF: usize = 24 * 1024 * 1024;
 
@@ -100,11 +100,23 @@ fn digest(md5: [u8; 16]) -> String {
     hex::encode(md5)
 }
 
+// HTML uses the unpadded header digest. Ordinary media has a separate padded digest.
+pub(super) fn note_body_head(bytes: &[u8]) -> Result<[u8; 16]> {
+    let digest = upstream::favorite_note_body_digest(bytes)?;
+    let mut head = [0; 16];
+    hex::decode_to_slice(&digest.head256md5, &mut head)?;
+    Ok(head)
+}
+
+#[cfg(test)]
 pub(super) fn head256(bytes: &[u8]) -> [u8; 16] {
-    let mut prefix = zeroize::Zeroizing::new([0u8; 256]);
-    let count = bytes.len().min(prefix.len());
-    prefix[..count].copy_from_slice(&bytes[..count]);
-    crate::crypto_helpers::md5_array(prefix.as_slice())
+    let mut head = [0; 16];
+    hex::decode_to_slice(
+        upstream::FavoriteFileDigest::of(bytes).unwrap().head256md5,
+        &mut head,
+    )
+    .unwrap();
+    head
 }
 
 /// The UTF-8 HTML attachment and text summary for a text-only note. Neither is
@@ -177,6 +189,11 @@ impl Drop for TextNoteDocument {
 }
 
 fn append_paragraph(html: &mut String, text: &str) {
+    if !text.is_empty() && !text.contains(['\r', '\n']) {
+        html.push_str(&upstream::favorite_note_html(text));
+        return;
+    }
+    // Explicit iOS blocks keep embedded breaks within a single paragraph.
     html.push_str("<p>");
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     for (index, line) in text.split('\n').enumerate() {
@@ -472,26 +489,7 @@ pub enum MixedNoteBlock {
     File,
 }
 
-/// Reference that must be paired with this block's completed CDN receipt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MixedNoteMediaKind {
-    /// Image attachment type 2.
-    Image,
-    /// Video attachment type 4.
-    Video,
-    /// Original-only file attachment type 8, distinct from the note body.
-    File,
-}
-
-impl MixedNoteMediaKind {
-    fn datatype(self) -> &'static str {
-        match self {
-            Self::Image => "2",
-            Self::Video => "4",
-            Self::File => "8",
-        }
-    }
-}
+pub use wechat_protocol::favorites::FavoriteNoteMediaKind as MixedNoteMediaKind;
 
 /// One native HTML reference and its position in the approved block list.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -522,12 +520,17 @@ enum MixedNoteObject {
     },
 }
 
-fn append_mixed_note_object(html: &mut String, previous: usize, datatype: &str) -> Result<String> {
+fn append_mixed_note_object(
+    html: &mut String,
+    ids: &mut Vec<String>,
+    datatype: u32,
+) -> Result<String> {
     ensure!(
-        previous < MAX_MIXED_OBJECTS,
+        ids.len() < MAX_MIXED_OBJECTS,
         "Too many mixed favorite note objects"
     );
-    let html_id = format!("WeNote_{}", previous + 1);
+    let html_id = upstream::next_favorite_note_html_id(ids.iter().map(String::as_str));
+    ids.push(html_id.clone());
     write!(
         html,
         "<object data-type=\"{datatype}\" id=\"{html_id}\" name=\"{html_id}\" class=\"item item-\"></object>"
@@ -562,6 +565,7 @@ impl MixedNoteDocument {
         let mut html = String::from("<html><head><meta charset=\"utf-8\"></head><body>");
         let mut media = Vec::new();
         let mut objects = Vec::new();
+        let mut html_ids = Vec::new();
         let mut summary = String::new();
         if has_text {
             append_paragraph(&mut html, title);
@@ -622,7 +626,7 @@ impl MixedNoteDocument {
                 }
                 MixedNoteBlock::Divider => html.push_str("<hr/>"),
                 MixedNoteBlock::Location(location) => {
-                    let html_id = append_mixed_note_object(&mut html, objects.len(), "6")?;
+                    let html_id = append_mixed_note_object(&mut html, &mut html_ids, 6)?;
                     objects.push(MixedNoteObject::Location {
                         html_id,
                         location: location.clone(),
@@ -636,7 +640,7 @@ impl MixedNoteDocument {
                         _ => unreachable!(),
                     };
                     let html_id =
-                        append_mixed_note_object(&mut html, objects.len(), kind.datatype())?;
+                        append_mixed_note_object(&mut html, &mut html_ids, kind.data_type())?;
                     media.push(MixedNoteMediaRef {
                         block_index: index,
                         html_id,
@@ -787,7 +791,7 @@ pub enum MixedNoteMediaFormat {
 }
 
 impl MixedNoteMediaFormat {
-    fn kind(self) -> MixedNoteMediaKind {
+    pub(super) fn kind(self) -> MixedNoteMediaKind {
         match self {
             Self::Jpeg | Self::Png => MixedNoteMediaKind::Image,
             Self::Mp4 => MixedNoteMediaKind::Video,
@@ -870,15 +874,22 @@ impl MixedNoteFileReceipt {
         ensure!(
             (1..=max_size).contains(&plaintext.len())
                 && bytes as usize == plaintext.len()
-                && format.matches_container(plaintext)
-                && md5 == crate::crypto_helpers::md5_array(plaintext),
+                && format.matches_container(plaintext),
             "Mixed favorite note resource differs from the uploaded source"
         );
+        // Ordinary media uses the upstream padded head digest, unlike HTML.
+        let digest = upstream::FavoriteFileDigest::of(plaintext)?;
+        ensure!(
+            digest.size == bytes && digest.full_md5 == hex::encode(md5),
+            "Mixed favorite note resource differs from the uploaded source"
+        );
+        let mut head256 = [0; 16];
+        hex::decode_to_slice(&digest.head256md5, &mut head256)?;
         Ok(Self {
             file_id,
             aes_key: *aes_key,
             md5,
-            head256: head256(plaintext),
+            head256,
             bytes,
         })
     }
@@ -994,12 +1005,14 @@ impl FavoriteDirectChatMediaSource {
         } else {
             self.peer.as_str()
         };
-        Some((
-            &self.peer,
-            recipient,
-            original_sender,
-            format!("{recipient}#{}", self.server_id),
-        ))
+        let source = upstream::FavoriteMessageSource {
+            from_user: original_sender.to_owned(),
+            to_user: recipient.to_owned(),
+            real_sender: String::new(),
+            server_id: self.server_id,
+            own_username: owner.to_owned(),
+        };
+        Some((&self.peer, recipient, original_sender, source.source_id()))
     }
 }
 
@@ -1059,12 +1072,12 @@ impl UploadedFavoriteChatMedia {
         })
     }
 
-    pub(crate) fn encode_registration(&self, base: &[u8], own: &str) -> Result<Vec<u8>> {
+    pub(crate) fn registration(&self, own: &str) -> Result<super::upstream::FavoriteAddRequest> {
         use super::mutation::escape;
         let (from, to, real, identity) = self.source.native_source(own).ok_or_else(|| {
             anyhow::anyhow!("Favorite chat source does not match signed-in account")
         })?;
-        let kind = self.original.format.kind().datatype();
+        let kind = self.original.format.kind().data_type();
         let original = &self.original.receipt;
         let thumb = &self.thumbnail.0;
         let key = zeroize::Zeroizing::new(hex::encode(original.aes_key));
@@ -1103,14 +1116,13 @@ impl UploadedFavoriteChatMedia {
             thumb_md5 = digest(thumb.md5),
             len = original.bytes,
         ));
-        super::p::message(&[
-            super::p::bytes(1, base),
-            super::p::bytes(2, self.client_id.as_bytes()),
-            super::p::uint(3, if kind == "2" { 2 } else { 4 }),
-            super::p::uint(4, 21),
-            super::p::bytes(5, identity.as_bytes()),
-            super::p::bytes(6, xml.as_bytes()),
-        ])
+        Ok(super::upstream::FavoriteAddRequest {
+            client_id: self.client_id.clone(),
+            item_type: kind,
+            source_type: upstream::FavoriteSourceType::Chat.code(),
+            source_id: identity.to_string(),
+            xml: xml.to_string(),
+        })
     }
 
     /// Compare the exact acknowledged direct-chat original and thumbnail
@@ -1143,7 +1155,7 @@ impl UploadedFavoriteChatMedia {
         let (from, to, real, identity) = self.source.native_source(own)?;
         let doc = parse_readback(raw, 1024)?;
         let root = doc.root_element();
-        let kind = self.original.format.kind().datatype();
+        let kind = self.original.format.kind().data_type().to_string();
         if !root.has_tag_name("favitem")
             || root.tag_name().namespace().is_some()
             || scope_attribute(root, "type")? != kind
@@ -1151,8 +1163,11 @@ impl UploadedFavoriteChatMedia {
             return None;
         }
         let source = inline_child(root, "source")?;
+        let received_identity = inline_source_id(source)?;
+        let legacy_incoming = !self.source.outgoing
+            && received_identity == format!("{own}#{}", self.source.server_id);
         if scope_attribute(source, "sourcetype")? != "21"
-            || inline_source_id(source)? != identity.as_str()
+            || (received_identity != identity && !legacy_incoming)
             || inline_scalar(source, "fromusr")? != from
             || inline_scalar(source, "tousr")? != to
             || inline_scalar(source, "realchatname")? != real
@@ -1171,7 +1186,7 @@ impl UploadedFavoriteChatMedia {
         let row = inline_child(list, "dataitem")?;
         if scope_attribute(row, "datatype")? != kind
             || scope_attribute(row, "dataid")? != self.data_id.as_str()
-            || scope_attribute(row, "datasourceid")? != identity.as_str()
+            || scope_attribute(row, "datasourceid")? != received_identity
             || row.attributes().any(|attr| {
                 attr.namespace().is_some() || (attr.name() == "htmlid" && !attr.value().is_empty())
             })
@@ -1332,7 +1347,7 @@ impl UploadedMixedNoteAttachment {
                 "<thumbhead256md5>{thumb_head}</thumbhead256md5><thumbfullmd5>{thumb_md5}</thumbfullmd5>",
                 "<fullsize>{len}</fullsize></dataitem>"
             ),
-            datatype = self.reference.kind.datatype(),
+            datatype = self.reference.kind.data_type(),
             data_id = self.data_id,
             html_id = escape(&self.reference.html_id),
             datafmt = self.original.format.datafmt(),
@@ -1392,7 +1407,7 @@ impl UploadedTextNote {
             body_id,
             created,
             document: uploaded,
-            head256: head256(document.html()),
+            head256: note_body_head(document.html())?,
             summary: Some(NoteSummary {
                 id: summary_id,
                 text: zeroize::Zeroizing::new(document.summary.clone()),
@@ -1400,11 +1415,15 @@ impl UploadedTextNote {
         })
     }
 
-    pub(super) fn encode(&self, base: Vec<u8>, own: &str) -> Result<Vec<u8>> {
-        self.encode_with_media(base, own, "")
+    pub(crate) fn registration(&self, own: &str) -> Result<super::upstream::FavoriteAddRequest> {
+        self.registration_with_media(own, "")
     }
 
-    fn encode_with_media(&self, base: Vec<u8>, own: &str, attachments: &str) -> Result<Vec<u8>> {
+    fn registration_with_media(
+        &self,
+        own: &str,
+        attachments: &str,
+    ) -> Result<super::upstream::FavoriteAddRequest> {
         use super::mutation::escape;
         validate_note_owner(own)?;
         let mut description = zeroize::Zeroizing::new(String::new());
@@ -1441,7 +1460,13 @@ impl UploadedTextNote {
             xml.len() <= MAX_DOCUMENT,
             "Favorite note declaration exceeds limit"
         );
-        super::mutation::add_note_request(base, &self.client_id, &self.source_id, xml.as_bytes())
+        Ok(super::upstream::FavoriteAddRequest {
+            client_id: self.client_id.clone(),
+            item_type: 18,
+            source_type: 6,
+            source_id: self.source_id.clone(),
+            xml: xml.to_string(),
+        })
     }
 
     /// Correlate a fresh account-scoped detail with this specific note after a
@@ -1634,7 +1659,7 @@ impl UploadedMixedNote {
                 body_id,
                 created,
                 document: uploaded,
-                head256: head256(document.html()),
+                head256: note_body_head(document.html())?,
                 summary: document.summary.as_ref().map(|text| NoteSummary {
                     id: summary_id,
                     text: text.clone(),
@@ -1646,7 +1671,7 @@ impl UploadedMixedNote {
 
     // Only the guarded registration path can encode an already-reconciled
     // mixed declaration; generic favorite changes do not accept raw notes.
-    pub(crate) fn encode_registration(&self, base: Vec<u8>, own: &str) -> Result<Vec<u8>> {
+    pub(crate) fn registration(&self, own: &str) -> Result<super::upstream::FavoriteAddRequest> {
         let mut attachments = zeroize::Zeroizing::new(String::new());
         for object in &self.objects {
             match object {
@@ -1662,7 +1687,7 @@ impl UploadedMixedNote {
                 }
             }
         }
-        self.note.encode_with_media(base, own, &attachments)
+        self.note.registration_with_media(own, &attachments)
     }
 
     /// Compare an authorized readback with the exact body, summary and
@@ -1743,7 +1768,8 @@ impl UploadedMixedNote {
             let fmt = xml_value(row, "datafmt")?;
             if !row.has_tag_name("dataitem")
                 || row.attribute("htmlid") != Some(attachment.reference.html_id.as_str())
-                || row.attribute("datatype") != Some(attachment.reference.kind.datatype())
+                || row.attribute("datatype")
+                    != Some(attachment.reference.kind.data_type().to_string().as_str())
                 || row.attribute("dataid") != Some(attachment.data_id.as_str())
                 || fmt.strip_prefix('.').unwrap_or(fmt) != attachment.original.format.datafmt()
             {
@@ -1890,7 +1916,7 @@ mod tests {
         };
         assert!(bind(transfer([0; 16])).is_err());
         bind(transfer(
-            crate::crypto_helpers::md5(document.html())
+            wechat_protocol::crypto::md5(document.html())
                 .try_into()
                 .unwrap(),
         ))
@@ -1900,13 +1926,12 @@ mod tests {
     #[test]
     fn favorites_note_registers_the_uploaded_body_and_independent_summary() {
         let note = note();
-        let wire = p::decode(&note.encode(p::bytes(1, b"BASE"), "owner").unwrap()).unwrap();
-        assert_eq!(p::data(&wire, 1).unwrap(), b"BASE");
-        assert_eq!(p::data(&wire, 2).unwrap(), b"41700000000");
-        assert_eq!(p::scalar(&wire, 3).unwrap(), 18);
-        assert_eq!(p::scalar(&wire, 4).unwrap(), 6);
-        assert_eq!(p::data(&wire, 5).unwrap(), SOURCE.as_bytes());
-        let content = p::data(&wire, 6).unwrap().to_vec();
+        let request = note.registration("owner").unwrap();
+        assert_eq!(request.client_id.as_bytes(), b"41700000000");
+        assert_eq!(request.item_type, 18);
+        assert_eq!(request.source_type, 6);
+        assert_eq!(request.source_id.as_bytes(), SOURCE.as_bytes());
+        let content = request.xml.into_bytes();
         let xml = roxmltree::Document::parse(std::str::from_utf8(&content).unwrap()).unwrap();
         let root = xml.root_element();
         assert_eq!(
@@ -2110,14 +2135,9 @@ mod tests {
         )
         .is_err());
         let note = bind_mixed(&document, Vec::new()).unwrap();
-        let wire = p::decode(
-            &note
-                .encode_registration(p::bytes(1, b"BASE"), "owner")
-                .unwrap(),
-        )
-        .unwrap();
-        let xml = std::str::from_utf8(p::data(&wire, 6).unwrap()).unwrap();
-        assert_eq!(p::scalar(&wire, 3).unwrap(), 18);
+        let request = note.registration("owner").unwrap();
+        let xml = request.xml.as_str();
+        assert_eq!(request.item_type, 18);
         assert_eq!(xml.matches("<dataitem ").count(), 2);
         assert_eq!(xml.matches("<cdn_dataurl>").count(), 1);
         assert!(xml.contains("<desc>查看 &lt;示例&gt; &amp; 说明</desc>"));
@@ -2333,13 +2353,8 @@ mod tests {
             },
         )
         .unwrap();
-        let wire = p::decode(
-            &note
-                .encode_registration(p::bytes(1, b"BASE"), "owner")
-                .unwrap(),
-        )
-        .unwrap();
-        let xml = std::str::from_utf8(p::data(&wire, 6).unwrap()).unwrap();
+        let request = note.registration("owner").unwrap();
+        let xml = request.xml.as_str();
         let expected = format!(
             concat!(
                 "<dataitem datatype=\"6\" dataid=\"{}\" htmlid=\"WeNote_1\">",
@@ -2416,13 +2431,8 @@ mod tests {
         assert_eq!(doc.media()[0].html_id, "WeNote_2");
         assert_eq!(doc.media()[1].html_id, "WeNote_4");
         let note = bind_mixed(&doc, mixed_attachments(&doc)).unwrap();
-        let wire = p::decode(
-            &note
-                .encode_registration(p::bytes(1, b"BASE"), "owner")
-                .unwrap(),
-        )
-        .unwrap();
-        let xml = std::str::from_utf8(p::data(&wire, 6).unwrap()).unwrap();
+        let request = note.registration("owner").unwrap();
+        let xml = request.xml.as_str();
         let positions = [FIRST_LOCATION_ID, IMAGE_ID, THIRD_LOCATION_ID, VIDEO_ID]
             .map(|id| xml.find(id).unwrap());
         assert!(positions.windows(2).all(|pos| pos[0] < pos[1]));
@@ -2477,13 +2487,8 @@ mod tests {
             },
         )
         .unwrap();
-        let wire = p::decode(
-            &note
-                .encode_registration(p::bytes(1, b"BASE"), "owner")
-                .unwrap(),
-        )
-        .unwrap();
-        let xml = std::str::from_utf8(p::data(&wire, 6).unwrap()).unwrap();
+        let request = note.registration("owner").unwrap();
+        let xml = request.xml.as_str();
         assert_eq!(xml.matches("<dataitem ").count(), 1);
         assert!(!xml.contains("<desc>"));
         assert!(!xml.contains("htmlid=\"-1\""));
@@ -2559,13 +2564,8 @@ mod tests {
         )
         .is_err());
         let note = bind_mixed(&checked, Vec::new()).unwrap();
-        let wire = p::decode(
-            &note
-                .encode_registration(p::bytes(1, b"BASE"), "owner")
-                .unwrap(),
-        )
-        .unwrap();
-        let xml = std::str::from_utf8(p::data(&wire, 6).unwrap()).unwrap();
+        let request = note.registration("owner").unwrap();
+        let xml = request.xml.as_str();
         assert_eq!(xml.matches("<dataitem ").count(), 2);
         assert!(xml.contains("<desc>先核对 &amp; &lt;附件&gt;</desc>"));
         assert!(xml.contains("<datadesc>先核对 &amp; &lt;附件&gt;</datadesc>"));
@@ -2737,13 +2737,8 @@ mod tests {
             (&doc.media()[0], IMAGE_ID, "pdf.fixture", None)
         );
         let note = bind_mixed(&doc, vec![attachment]).unwrap();
-        let wire = p::decode(
-            &note
-                .encode_registration(p::bytes(1, b"BASE"), "owner")
-                .unwrap(),
-        )
-        .unwrap();
-        let xml = std::str::from_utf8(p::data(&wire, 6).unwrap()).unwrap();
+        let request = note.registration("owner").unwrap();
+        let xml = request.xml.as_str();
         let parsed = roxmltree::Document::parse(xml).unwrap();
         let root = parsed.root_element();
         assert!(unique_child(root, "desc").is_none());
@@ -2872,18 +2867,12 @@ mod tests {
     fn favorites_mixed_metadata_roundtrips_independent_receipts_in_object_order() {
         let doc = mixed_document();
         let note = bind_mixed(&doc, mixed_attachments(&doc)).unwrap();
-        let wire = p::decode(
-            &note
-                .encode_registration(p::bytes(1, b"BASE"), "owner")
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(p::data(&wire, 1).unwrap(), b"BASE");
-        assert_eq!(p::data(&wire, 2).unwrap(), b"41700000000");
-        assert_eq!(p::scalar(&wire, 3).unwrap(), 18);
-        assert_eq!(p::scalar(&wire, 4).unwrap(), 6);
-        assert_eq!(p::data(&wire, 5).unwrap(), SOURCE.as_bytes());
-        let xml = String::from_utf8(p::data(&wire, 6).unwrap().to_vec()).unwrap();
+        let request = note.registration("owner").unwrap();
+        assert_eq!(request.client_id.as_bytes(), b"41700000000");
+        assert_eq!(request.item_type, 18);
+        assert_eq!(request.source_type, 6);
+        assert_eq!(request.source_id.as_bytes(), SOURCE.as_bytes());
+        let xml = request.xml;
         let parsed = roxmltree::Document::parse(&xml).unwrap();
         let root = parsed.root_element();
         let rows = unique_child(root, "datalist")
@@ -3037,12 +3026,8 @@ mod tests {
         assert!(bind(BODY, mixed_attachments(&source)).is_err());
         for summary_id in ["", SUMMARY] {
             let note = bind(summary_id, mixed_attachments(&source)).unwrap();
-            let request = note
-                .encode_registration(wechat_protocol::protobuf::bytes(1, b"fixture"), "owner")
-                .unwrap();
-            let fields = wechat_protocol::protobuf::decode(&request).unwrap();
-            let xml =
-                std::str::from_utf8(wechat_protocol::protobuf::data(&fields, 6).unwrap()).unwrap();
+            let request = note.registration("owner").unwrap();
+            let xml = request.xml.as_str();
             let document = roxmltree::Document::parse(xml).unwrap();
             let root = document.root_element();
             assert!(!root.children().any(|node| node.has_tag_name("desc")));
@@ -3149,6 +3134,25 @@ mod tests {
             PNG
         )
         .is_err());
+    }
+
+    #[test]
+    fn favorites_note_body_and_media_use_distinct_upstream_digests() {
+        for size in [1, 255, 256, 257] {
+            let bytes = vec![42u8; size];
+            let body = note_body_head(&bytes).unwrap();
+            assert_eq!(
+                body,
+                crate::crypto_helpers::md5_array(&bytes[..size.min(256)])
+            );
+            assert_eq!(body == head256(&bytes), size >= 256);
+        }
+        for (outgoing, expected) in [(true, "wxid_peer#42"), (false, "42")] {
+            let source =
+                FavoriteDirectChatMediaSource::new("wxid_peer".into(), outgoing, 42, 123).unwrap();
+            assert_eq!(source.native_source("wxid_owner").unwrap().3, expected);
+            assert!(source.native_source("wxid_peer").is_none());
+        }
     }
 
     #[test]

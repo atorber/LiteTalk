@@ -15,6 +15,9 @@ private enum CloudFavoritesChecks {
         try verifyFavoriteDateSearch(folder)
         try verifyDurableContinuation(folder)
         try verifyFreshSyncChain(folder)
+        try verifyNoteFlow(folder)
+        try verifyTagCatalog(folder)
+        try verifyChatTimeRefresh(folder)
         var entries = CloudFavoriteEntryReads<String>()
         try check(!entries.claim(nil))
         try check(entries.claim("account-a/lease-a/1"))
@@ -29,21 +32,22 @@ private enum CloudFavoritesChecks {
         let other = CloudFavoritesCache(account: "fixture-cloud-two", directory: folder)
         let empty = try mine.load()
         var scope = empty
-        for (id, type) in [(1, 1), (5, 5), (18, 18), (4, 4), (2, 2)] {
+        for (id, type) in [(1, 1), (5, 5), (18, 18), (4, 4), (2, 2), (8, 8), (20, 20), (99, 99)] {
             scope.records[UInt32(id)] = .init(id: UInt32(id), sequence: 7, type: Int32(type),
                                              updated: 1, deleted: false, title: "", preview: "")
         }
         try check(FavoriteKind.offered == [.text, .link])
-        try check(scope.offeredFavorites.map(\.id) == [5, 1])
-        try check(Set(scope.offeredMetadataTargets.map(\.id)) == [1, 5])
+        try check(scope.offeredFavorites.map(\.id) == [20, 18, 8, 5, 4, 2, 1])
+        try check(Set(scope.offeredMetadataTargets.map(\.id)) == [1, 2, 4, 5, 8, 18, 20])
         try check(scope.permitsOfferedWrite(.saveText("hello")) && scope.permitsOfferedWrite(.saveLink(title: "link", address: "https://example.org")))
         try check(scope.permitsOfferedWrite(.editText(id: 1, sequence: 7, text: "new")))
         try check(scope.permitsOfferedWrite(.editLink(id: 5, sequence: 7, title: "new", address: "https://example.org")))
         try check(!scope.permitsOfferedWrite(.editText(id: 5, sequence: 7, text: "wrong type")))
-        try check(!scope.permitsOfferedWrite(.delete(id: 18, sequence: 7)))
-        try check(!scope.permitsOfferedWrite(.tags(id: 4, sequence: 7, values: ["x"])))
+        try check(scope.permitsOfferedWrite(.delete(id: 18, sequence: 7)))
+        try check(scope.permitsOfferedWrite(.tags(id: 4, sequence: 7, values: ["x"])))
         try check(!scope.permitsOfferedWrite(.delete(id: 1, sequence: 6)))
-        try check(scope.records.count == 5 && scope.key == empty.key)
+        try check(!scope.permitsOfferedWrite(.delete(id: 99, sequence: 7)))
+        try check(scope.records.count == 8 && scope.key == empty.key)
 
         let first = try mine.apply(.init(key: "AQ==", more: true, changes: [item(id: 1, seq: 4)]), against: empty)
         try check(first.favorites.map(\.id) == [1])
@@ -125,7 +129,161 @@ private enum CloudFavoritesChecks {
         try check(editReview.kind == "edit_link" && editReview.target == 2)
         try mine.finish(editReview)
 
-        print("Cloud text and webpage favorites checks passed")
+        print("Cloud favorites, note rendering and revision journal checks passed")
+    }
+
+    private static func verifyTagCatalog(_ folder: URL) throws {
+        typealias Catalog = CloudFavoriteCatalog
+        let digest = String(repeating: "a", count: 64)
+        let global = Catalog(item: nil, revision: digest, rows: [
+            .init(id: 12, name: "Work", bound: nil), .init(id: 14, name: "Home", bound: nil),
+        ])
+        let local = Catalog(item: 2, revision: digest, rows: [
+            .init(id: 12, name: "Work", bound: false), .init(id: 14, name: "Home", bound: true),
+        ])
+        let change = Catalog.Change(.rename, id: 12, name: "Office")
+        try check(global.valid(for: nil) && global.target(for: change) == 12)
+        try check(!global.valid(for: 2) && !Catalog(item: 2, revision: digest, rows: global.rows).valid(for: 2))
+        try check(!Catalog(item: nil, revision: digest, rows: global.rows + global.rows).valid(for: nil))
+        try check(!Catalog(item: nil, revision: "", rows: []).valid(for: nil))
+        try check(local.target(for: change) == nil && global.target(for: .init(.bind, id: 12)) == nil)
+        try check(global.target(for: .init(.delete, id: 14)) == 14 && global.target(for: .init(.delete, id: 99)) == nil)
+        try check(local.target(for: .init(.bind, id: 14)) == nil && local.target(for: .init(.unbind, id: 14)) == 2)
+        try check(local.target(for: .init(.create, name: "Work")) == nil)
+        try check(local.target(for: .init(.create, name: "Travel")) == 2)
+        try check(local.target(for: .init(.create, name: "A\nB")) == nil)
+        try check(local.target(for: .init(.create, name: String(repeating: "x", count: 29))) == nil)
+        let cache = CloudFavoritesCache(account: "fixture-catalog", directory: folder)
+        let other = CloudFavoritesCache(account: "fixture-catalog-other", directory: folder)
+        var one = item(id: 1, seq: 3), two = item(id: 2, seq: 5)
+        one.tags = ["Work"]; one.tagIndexed = true
+        two.tags = ["Home"]; two.tagIndexed = true
+        let initial = try cache.apply(.init(key: "AQ==", more: false, changes: [one, two]), against: cache.load())
+        let review = try cache.beginCatalog(global, item: nil, change: change)
+        try check(review.catalogAction == .rename && review.target == 12 && review.valid)
+        do { _ = try cache.beginCatalog(global, item: nil, change: change); preconditionFailure() }
+        catch CloudFavoritesCache.Issue.pendingWrite {}
+        do { try cache.finish(review, receipt: .init(outcome: .accepted, id: 14), catalog: global); preconditionFailure() }
+        catch CloudFavoritesCache.Issue.invalidPage {}
+        try check(try cache.load().pending == review && other.load().pending == nil)
+        try cache.finish(review, receipt: .init(outcome: .accepted, id: 12), catalog: global)
+        let renamed = try cache.load()
+        try check(renamed.pending == nil && renamed.records[1]?.tags == nil && renamed.records[1]?.tagIndexed == nil)
+        try check(renamed.records[2] == two && renamed.key == initial.key)
+        let bind = Catalog.Change(.bind, id: 12)
+        do { _ = try cache.beginCatalog(local, item: .init(id: 2, sequence: 4), change: bind); preconditionFailure() }
+        catch CloudFavoritesCache.Issue.changed {}
+        let target = CloudFavoriteTagIndex.Target(id: 2, sequence: 5)
+        let rejected = try cache.beginCatalog(local, item: target, change: bind)
+        try cache.finish(rejected, receipt: .init(outcome: .notSubmitted, id: nil), catalog: local)
+        try check(try cache.load() == renamed)
+        let uncertain = try cache.beginCatalog(local, item: target, change: bind)
+        do { try cache.finish(uncertain, receipt: .init(outcome: .needsReview, id: nil), catalog: local); preconditionFailure() }
+        catch CloudFavoritesCache.Issue.changed {}
+        let reopened = CloudFavoritesCache(account: cache.account, directory: folder)
+        try check(try reopened.load().pending == uncertain)
+        try reopened.acknowledgeUncertainty(uncertain)
+        try check(try reopened.load().records[2]?.tags == nil && reopened.load().pending == nil)
+    }
+
+    private static func verifyChatTimeRefresh(_ folder: URL) throws {
+        let cache = CloudFavoritesCache(account: "fixture-time", directory: folder)
+        let other = CloudFavoritesCache(account: "fixture-time-other", directory: folder)
+        func lookup(_ id: UInt64, kind: Int32 = 2) throws -> CloudFavoriteChatTouch? {
+            try cache.knownChatFavorite(serverID: id, type: kind, peer: "alice", sender: nil, outgoing: false)
+        }
+        try check(try lookup(17) == nil)
+        let add = try cache.beginChatFavorite(17, location: false, operation: UUID())
+        try cache.finish(add, receipt: .init(outcome: .accepted, id: 101))
+        do { _ = try lookup(17); preconditionFailure("No synced version") }
+        catch CloudFavoritesCache.Issue.changed {}
+        let row = CloudFavorite(id: 101, sequence: 8, type: 2, updated: 1, deleted: false, title: "", preview: "",
+                                mediaSummary: .init(revision: String(repeating: "a", count: 64), thumbnail: 0, caption: ""))
+        let saved = try cache.apply(.init(key: "AQ==", more: false, changes: [row]), against: cache.load())
+        do { _ = try lookup(17, kind: 6); preconditionFailure("Wrong kind") }
+        catch CloudFavoritesCache.Issue.changed {}
+        let request = CloudFavoriteCommand.touchChat(try lookup(17)!)
+        try check(try saved.permitsOfferedWrite(request) && !other.load().permitsOfferedWrite(request))
+        let review = try cache.begin(request)
+        let wire = request.payload(operation: review.operation)
+        try check(review.valid && review.kind == "touch_chat" && review.target == row.id)
+        try check(wire["id"] as? UInt32 == 101 && wire["sequence"] as? UInt32 == 8 && wire["tags"] == nil)
+        try check((wire["touch"] as? [String: Any])?["server_id"] as? UInt64 == 17)
+        do { _ = try cache.begin(request); preconditionFailure("Concurrent refresh") }
+        catch CloudFavoritesCache.Issue.pendingWrite {}
+        do { try cache.finish(review, receipt: .init(outcome: .accepted, id: 102)); preconditionFailure("Wrong item") }
+        catch CloudFavoritesCache.Issue.invalidPage {}
+        try cache.finish(review, receipt: .init(outcome: .accepted, id: row.id))
+        try check(try cache.load().chatVisualDispositions == saved.chatVisualDispositions)
+        let gone = try cache.apply(.init(key: "Ag==", more: false, changes: [item(id: 101, seq: 9, deleted: true)]), against: cache.load())
+        try check(!gone.permitsOfferedWrite(request))
+        do { _ = try cache.begin(request); preconditionFailure("Stale refresh") }
+        catch CloudFavoritesCache.Issue.changed {}
+        let uncertain = try cache.beginChatFavorite(18, location: false, operation: UUID())
+        try cache.acknowledgeUncertainty(uncertain)
+        do { _ = try lookup(18); preconditionFailure("Unknown result must block both paths") }
+        catch CloudFavoritesCache.Issue.changed {}
+    }
+
+    private static func verifyNoteFlow(_ folder: URL) throws {
+        let anchor = SHA256.hash(data: Data("WeNote_1".utf8)).map { String(format: "%02x", $0) }.joined()
+        let media = CloudFavoriteAsset(index: 1, kind: .image, title: "", format: "jpg", thumbnail: true,
+                                       size: 16, anchor: anchor)
+        let document = #"<p>你好 &amp; hello</p><br/><div><object data-type="2" id="WeNote_1" name="WeNote_1" class="item item-"></object></div><br/>"#
+        let parsed = CloudNoteDocument.read(Data(document.utf8), type: "htm", media: [media])
+        try check(parsed?.editable == true && parsed?.blocks == [.text("你好 & hello\n"), .media(1)])
+        let incomplete = CloudNoteDocument.read(Data(document.utf8), type: "htm", media: [])
+        try check(incomplete?.editable == false && incomplete?.blocks.contains(.missingAttachment) == true)
+        let unrecognized = CloudNoteDocument.read(Data("<object/>".utf8), type: "htm", media: [])
+        try check(unrecognized?.blocks == [.unknownAttachment] && unrecognized?.editable == false)
+        let literal = CloudNoteDocument.read(Data("<p>［附件不可用］</p>".utf8), type: "htm", media: [])
+        try check(literal?.blocks == [.text("［附件不可用］")] && literal?.editable == true)
+        let rich = "<h1>标题</h1><div>正文<script>hidden</script></div><li>清单</li>"
+        let safe = CloudNoteDocument.read(Data(rich.utf8), type: "htm", media: [])
+        try check(safe?.blocks == [.heading("标题"), .text("正文"), .bullet("清单")] && safe?.editable == false)
+        try check(CloudNoteDocument.read(Data("<!DOCTYPE d><p>x</p>".utf8), type: "htm", media: []) == nil)
+        try check(CloudNoteDocument.read(Data("<p>unfinished".utf8), type: "htm", media: []) == nil)
+        let cache = CloudFavoritesCache(account: "fixture-cloud-notes", directory: folder)
+        let message = try cache.beginChatFavorite(71, location: true, operation: UUID())
+        try check(message.kind == "save_chat_location" && message.valid)
+        try cache.finish(message, receipt: .init(outcome: .accepted, id: 82))
+        do {
+            try cache.ensureChatEligible(71)
+            preconditionFailure("A stored source cannot be added twice")
+        } catch CloudFavoritesCache.Issue.changed {}
+        let visual = try cache.beginChatFavorite(89, location: false, operation: UUID())
+        try cache.retainAcknowledgedSaveID(visual, id: 83)
+        let pending = try cache.load().pending!
+        try check(pending.acknowledgedSaveID == 83)
+        try cache.acknowledgeUncertainty(pending)
+        do {
+            try cache.ensureChatEligible(89)
+            preconditionFailure("Clearing a pending receipt must not resubmit the source")
+        } catch CloudFavoritesCache.Issue.changed {}
+        let quota = try JSONDecoder().decode(CloudFavoritesPage.self, from: Data(#"{"key":"AQ==","more":false,"changes":[],"quota":{"used":3,"total":4}}"#.utf8))
+        try check(quota.quota?.valid == true && quota.quota?.fraction == 0.75)
+        let draft = CloudFavoritesCache.NoteSubject(draftID: UUID(), revision: UUID())
+        let add = try cache.beginNote(draft, editing: nil, media: true)
+        try check(cache.load().pending == add && add.kind == "save_mixed_note")
+        do {
+            _ = try cache.beginNote(draft, editing: nil, media: true)
+            preconditionFailure("A pending note cannot be resubmitted")
+        } catch CloudFavoritesCache.Issue.pendingWrite {}
+        try cache.finish(add, receipt: .init(outcome: .accepted, id: 12))
+        do {
+            _ = try cache.beginNote(draft, editing: nil, media: false)
+            preconditionFailure("An accepted draft cannot be resubmitted")
+        } catch CloudFavoritesCache.Issue.changed {}
+        let row = CloudFavorite(id: 12, sequence: 3, type: 18, updated: 1, deleted: false, title: "", preview: "")
+        _ = try cache.apply(.init(key: "AQ==", more: false, changes: [row]), against: cache.load())
+        let version = CloudFavoriteVersion(id: 12, sequence: 3, revision: anchor)
+        let edit = try cache.beginNote(draft, editing: version, media: false)
+        try check(edit.expectedSequence == 3 && edit.target == 12)
+        try cache.finish(edit, receipt: .init(outcome: .accepted, id: 12))
+        do {
+            _ = try cache.beginNote(draft, editing: version, media: false)
+            preconditionFailure("A consumed note revision cannot be overwritten")
+        } catch CloudFavoritesCache.Issue.changed {}
     }
 
     private static func verifyFavoriteDateSearch(_ folder: URL) throws {

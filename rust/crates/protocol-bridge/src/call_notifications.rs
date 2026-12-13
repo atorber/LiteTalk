@@ -67,12 +67,9 @@ enum Effect {
 }
 
 fn identity(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value == value.trim()
-        && !value.chars().any(char::is_control)
-        && !value.ends_with("@chatroom")
-        && !value.ends_with("@im.chatroom")
+    value.len() <= 128
+        && wechat_protocol::ordinary_identity(value).is_ok()
+        && !wechat_ext_compat::peer_identity::is_group_or_ambiguous(value)
 }
 
 fn group_identity(value: &str) -> bool {
@@ -663,6 +660,21 @@ mod tests {
             commands,
             cursor: vec![],
             continuation: false,
+        }
+    }
+
+    #[test]
+    fn call_identity_keeps_all_room_names_out_of_direct_invites() {
+        assert!(identity("peer@openim"));
+        assert!(group_identity("test@chatroom"));
+        for id in [
+            "room@qy_g",
+            "room@im.chatroom",
+            "room@chatroom.extra",
+            "@chatroom",
+            "a b",
+        ] {
+            assert!(!identity(id) && !group_identity(id));
         }
     }
 

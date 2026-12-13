@@ -17,9 +17,9 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-wechat-protocol = { git = "https://github.com/thisnick/agent-wechat.git", rev = "90baeb1002cf9ec213f9c27367e248b13fab45de", default-features = false, features = ["voice-silk"] }
-wechat-media = { git = "https://github.com/thisnick/agent-wechat.git", rev = "90baeb1002cf9ec213f9c27367e248b13fab45de" }
-wechat-calls = { git = "https://github.com/thisnick/agent-wechat.git", rev = "90baeb1002cf9ec213f9c27367e248b13fab45de" }
+wechat-protocol = { git = "https://github.com/thisnick/agent-wechat.git", rev = "e53e1a06a26a78d87c66d5eafd254fec8753ee56", default-features = false, features = ["voice-silk"] }
+wechat-media = { git = "https://github.com/thisnick/agent-wechat.git", rev = "e53e1a06a26a78d87c66d5eafd254fec8753ee56" }
+wechat-calls = { git = "https://github.com/thisnick/agent-wechat.git", rev = "e53e1a06a26a78d87c66d5eafd254fec8753ee56" }
 
 anyhow = "1"
 base64 = "0.22"
@@ -35,9 +35,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 url = "2"
-webpki-roots = "1"
 zeroize = { version = "1", features = ["derive"] }
 
 [patch."https://github.com/thisnick/agent-wechat.git"]

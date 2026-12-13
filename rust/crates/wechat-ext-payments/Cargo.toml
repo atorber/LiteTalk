@@ -8,8 +8,10 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-md-5.workspace = true
+des = { version = "0.8", features = ["zeroize"] }
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 wechat-protocol.workspace = true
 wechat-ext-rpc = { path = "../wechat-ext-rpc" }

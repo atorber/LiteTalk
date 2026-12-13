@@ -154,16 +154,7 @@ struct IncomingFriendDetail: View {
                     }
                     if let latest = latestIncoming, store.canAcceptFriend(latest) {
                         Section {
-                            DisclosureGroup("朋友圈权限（可选）") {
-                                Toggle("仅聊天", isOn: $privacy.chatsOnly)
-                                if !privacy.chatsOnly {
-                                    Toggle("不让对方看我的朋友圈", isOn: $privacy.hideMyPosts)
-                                    Toggle("不看对方的朋友圈", isOn: $privacy.hideTheirPosts)
-                                }
-                            }
-                            .onChange(of: privacy.chatsOnly) { _, value in
-                                if value { privacy.hideMyPosts = false; privacy.hideTheirPosts = false }
-                            }
+                            FriendPrivacyOptions(peer: latest.peer, privacy: $privacy)
                             Button {
                                 selection = .init(event: latest, privacy: privacy)
                                 confirm = true
@@ -266,7 +257,7 @@ struct IncomingFriendDetail: View {
 
     private func status(_ outcome: FriendRequestOutcome) -> String {
         switch outcome {
-        case .accepted: AppLanguage.text("微信已确认接受；联系人资料以同步结果为准。")
+        case .accepted, .added: AppLanguage.text("微信已确认接受；联系人资料以同步结果为准。")
         case .needsReview, .submitting: AppLanguage.text("接受结果待确认，不会自动重试。")
         case .rejected: AppLanguage.text("微信未接受此次操作。")
         case .notSubmitted: AppLanguage.text("未提交接受操作。")

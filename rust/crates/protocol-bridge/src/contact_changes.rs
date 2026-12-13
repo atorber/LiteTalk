@@ -59,7 +59,12 @@ pub(crate) fn page(batch: ContactSyncBatch, prior: &[u8], own: &str) -> Option<V
         } else if command.id == 4 {
             if let Some(peer) = crate::contact_removal::event(payload, own) {
                 if valid_target(&peer, own) {
-                    events.push(json!({"kind":"remove", "peer":peer}));
+                    let kind = if crate::group_management::valid_room(&peer) {
+                        "depart"
+                    } else {
+                        "remove"
+                    };
+                    events.push(json!({"kind":kind, "peer":peer}));
                     continue;
                 }
             }
@@ -127,13 +132,14 @@ mod tests {
         let commands = vec![
             command(2, lookup.clone()),
             command(4, removal),
+            command(4, p::bytes(1, &p::bytes(1, b"known@chatroom"))),
             command(2, lookup),
             command(2, p::bytes(1, &p::bytes(1, b"self"))),
             command(5, b"not a chat page".to_vec()),
         ];
         let batch = |key, commands| ContactSyncBatch {
             cursor: key,
-            continuation: vec![0, contact_sync::CONTACT_SELECTOR],
+            continuation: vec![0, 1],
             commands,
             raw: vec![],
         };
@@ -141,7 +147,7 @@ mod tests {
         assert_eq!(
             result["events"],
             json!([
-                {"kind":"lookup","peer":"peer"},{"kind":"remove","peer":"peer"},{"kind":"lookup","peer":"peer"}
+                {"kind":"lookup","peer":"peer"},{"kind":"remove","peer":"peer"},{"kind":"depart","peer":"known@chatroom"},{"kind":"lookup","peer":"peer"}
             ])
         );
         assert!(!result.to_string().contains("unverified remark"));

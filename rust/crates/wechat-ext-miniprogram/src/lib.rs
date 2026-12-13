@@ -73,6 +73,20 @@ pub struct PhoneAuthPayload {
     pub cloud_id: String,
 }
 
+impl PhoneAuthPayload {
+    fn usable(&self) -> bool {
+        !self.code.trim().is_empty() || (!self.encrypted_data.is_empty() && !self.iv.is_empty())
+    }
+
+    fn into_reply(self) -> BridgeInvokeResult {
+        if self.usable() {
+            BridgeInvokeResult::ok(payload_to_event_detail(&self))
+        } else {
+            BridgeInvokeResult::err("getPhoneNumber:fail empty payload")
+        }
+    }
+}
+
 /// Pending user confirmation state for `getPhoneNumber` on a Mini Program session.
 #[derive(Debug, Clone)]
 pub enum PendingPhoneAuth {
@@ -106,6 +120,15 @@ pub struct MiniProgramSession {
 }
 
 impl MiniProgramSession {
+    /// The native sheet must return the exact outstanding token once.
+    /// A stale or missing response must not consume a newer decision.
+    pub fn take_phone_auth(&mut self, token: &str) -> Option<PendingPhoneAuth> {
+        if token.is_empty() || self.pending_phone_auth.as_ref()?.token() != token {
+            return None;
+        }
+        self.pending_phone_auth.take()
+    }
+
     pub fn virtual_host(&self) -> MiniProgramVirtualHost<'_> {
         MiniProgramVirtualHost {
             package: &self.package,
@@ -250,16 +273,17 @@ impl MiniProgramSession {
                             .resolved_route_and_query(&package.config.normalized_entry_page());
                         let sub_roots = matching_subpackage_roots(&package, &target);
                         for root in sub_roots {
-                            if let Ok(sub) = fetch_subpackage_cached(
-                                rpc,
-                                &launch,
-                                &meta,
-                                cached_ver,
-                                &root,
-                                Some(c),
-                            )
-                            .await
-                            {
+                            if !package.contains_module_code(&root) {
+                                let sub = fetch_subpackage_cached(
+                                    rpc,
+                                    &launch,
+                                    &meta,
+                                    cached_ver,
+                                    &root,
+                                    Some(c),
+                                )
+                                .await
+                                .map_err(|e| e.context(format!("分包加载失败：{root}")))?;
                                 package.merge_subpackage(sub);
                             }
                         }
@@ -418,10 +442,12 @@ impl MiniProgramSession {
         let (target, _) = launch.resolved_route_and_query(&package.config.normalized_entry_page());
         let sub_roots = matching_subpackage_roots(&package, &target);
         for root in sub_roots {
-            match fetch_subpackage_cached(rpc, &launch, &meta, resolved_version, &root, cache).await
-            {
-                Ok(sub) => package.merge_subpackage(sub),
-                Err(e) => warnings.push(format!("[subpackage {root}] {e:#}")),
+            if !package.contains_module_code(&root) {
+                let sub =
+                    fetch_subpackage_cached(rpc, &launch, &meta, resolved_version, &root, cache)
+                        .await
+                        .map_err(|e| e.context(format!("分包加载失败：{root}")))?;
+                package.merge_subpackage(sub);
             }
         }
         for plugin in &meta.plugins {
@@ -501,6 +527,23 @@ impl MiniProgramSession {
     }
 }
 
+/// Public wx.authorize accepts one scope. The service context wraps it in
+/// an array; host settings and older callers still use a scalar.
+fn authorization_scope(params: &Value) -> Option<&str> {
+    let value = match params.get("scope")? {
+        Value::Array(values) if values.len() == 1 => &values[0],
+        other => other,
+    };
+    let scope = value.as_str()?.trim();
+    let suffix = scope.strip_prefix("scope.")?;
+    (!suffix.is_empty()
+        && suffix.len() <= 100
+        && suffix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    .then_some(scope)
+}
+
 /// Execute stateless Mini Program bridge methods (`login`, `operateWXData`, `request`)
 /// without holding a lock on the `MiniProgramSession`.
 pub async fn invoke_stateless_bridge(
@@ -510,6 +553,31 @@ pub async fn invoke_stateless_bridge(
     method: &str,
     params: &Value,
 ) -> Option<BridgeInvokeResult> {
+    if launch.local_wxapkg_base64.is_some() && !matches!(method, "verifyPlugin") {
+        return Some(BridgeInvokeResult::err(format!(
+            "{method}:fail local package offline"
+        )));
+    }
+    if !launch.is_built_in_demo
+        && rpc.is_none()
+        && matches!(
+            method,
+            "login"
+                | "getSetting"
+                | "checkSession"
+                | "refreshSession"
+                | "authorize"
+                | "authorizeConfirm"
+                | "getUserInfo"
+                | "getUserProfile"
+                | "operateWXData"
+                | "batchGetContact"
+        )
+    {
+        return Some(BridgeInvokeResult::err(format!(
+            "{method}:fail no trusted live session"
+        )));
+    }
     match method {
         "login" => {
             if let Some(rpc) = rpc.filter(|_| !launch.is_built_in_demo) {
@@ -604,15 +672,8 @@ pub async fn invoke_stateless_bridge(
                                     auth_setting.insert(item.scope, Value::Bool(item.state == 1));
                                 }
                             }
-                            auth_setting
-                                .entry("scope.userInfo".to_string())
-                                .or_insert(Value::Bool(true));
                             let mut body = serde_json::Map::new();
                             body.insert("authSetting".to_string(), Value::Object(auth_setting));
-                            body.insert(
-                                "subscriptionsSetting".to_string(),
-                                json!({ "mainSwitch": true, "itemSettings": {} }),
-                            );
                             body.insert("errMsg".to_string(), json!("getSetting:ok"));
                             BridgeInvokeResult::ok(Value::Object(body))
                         }
@@ -669,12 +730,7 @@ pub async fn invoke_stateless_bridge(
             })))
         }
         "authorize" => {
-            let scope = params
-                .get("scope")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let scope = authorization_scope(params).unwrap_or_default().to_owned();
             if scope.is_empty() {
                 return Some(BridgeInvokeResult::err("authorize:fail invalid scope"));
             }
@@ -745,7 +801,9 @@ pub async fn invoke_stateless_bridge(
                     "with_credentials": true
                 });
                 let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
-                let mut res = rpc_js_operate_wx_data(
+                // Only native consent can confirm a scope. Do not silently turn
+                // -12000 into a grant or a real API error into a demo profile.
+                let response = rpc_js_operate_wx_data(
                     rpc,
                     &launch.app_id,
                     &payload_bytes,
@@ -754,67 +812,15 @@ pub async fn invoke_stateless_bridge(
                     launch.scene,
                 )
                 .await;
-                if let Ok(ref r) = res {
-                    if r.errcode == -12000 {
-                        let scope_str = if r.scope.is_empty() {
-                            "scope.userInfo"
-                        } else {
-                            r.scope.as_str()
-                        };
-                        let _ = rpc_js_authorize_confirm(
-                            rpc,
-                            &launch.app_id,
-                            &[scope_str.to_string()],
-                            true,
-                            launch.version_type,
-                            launch.scene,
-                        )
-                        .await;
-                        res = rpc_js_operate_wx_data(
-                            rpc,
-                            &launch.app_id,
-                            &payload_bytes,
-                            Some(scope_str),
-                            launch.version_type,
-                            launch.scene,
-                        )
-                        .await;
+                return Some(match response {
+                    Ok(result) if result.errcode == 0 => {
+                        live_user_profile(method, &result.data_utf8)
                     }
-                }
-                if let Ok(r) = res {
-                    if r.errcode == 0 && !r.data_utf8.is_empty() {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&r.data_utf8) {
-                            let raw_data = parsed
-                                .get("rawData")
-                                .or_else(|| parsed.get("data"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| {
-                                    parsed
-                                        .get("userInfo")
-                                        .map(|u| {
-                                            serde_json::to_string(u)
-                                                .unwrap_or_else(|_| fallback_raw.clone())
-                                        })
-                                        .unwrap_or_else(|| fallback_raw.clone())
-                                });
-                            let user_info = parsed
-                                .get("userInfo")
-                                .cloned()
-                                .or_else(|| serde_json::from_str::<Value>(&raw_data).ok())
-                                .unwrap_or_else(|| fallback_user_info.clone());
-                            return Some(BridgeInvokeResult::ok(json!({
-                                "userInfo": user_info,
-                                "rawData": raw_data,
-                                "signature": parsed.get("signature").and_then(|v| v.as_str()).unwrap_or(""),
-                                "encryptedData": parsed.get("encryptedData").and_then(|v| v.as_str()).unwrap_or(""),
-                                "iv": parsed.get("iv").and_then(|v| v.as_str()).unwrap_or(""),
-                                "cloudID": parsed.get("cloudID").and_then(|v| v.as_str()).unwrap_or(""),
-                                "errMsg": format!("{method}:ok")
-                            })));
-                        }
+                    Ok(result) => {
+                        BridgeInvokeResult::err(format!("{method}:fail ({})", result.errcode))
                     }
-                }
+                    Err(_) => BridgeInvokeResult::err(format!("{method}:fail request failed")),
+                });
             }
             Some(BridgeInvokeResult::ok(json!({
                 "userInfo": fallback_user_info,
@@ -833,6 +839,11 @@ pub async fn invoke_stateless_bridge(
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
+            if plugins.is_empty() || plugins.len() > 64 {
+                return Some(BridgeInvokeResult::err(
+                    "verifyPlugin:fail invalid plugin list",
+                ));
+            }
             let mut verified = Vec::with_capacity(plugins.len());
             for item in &plugins {
                 let provider = item
@@ -840,14 +851,26 @@ pub async fn invoke_stateless_bridge(
                     .or_else(|| item.get("appid"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let ver = item
-                    .get("inner_version")
-                    .or_else(|| item.get("version"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                let ver = match item.get("inner_version").or_else(|| item.get("version")) {
+                    Some(raw) => raw
+                        .as_u64()
+                        .or_else(|| raw.as_str().and_then(|v| v.parse::<u64>().ok()))
+                        .filter(|v| *v > 0 && *v <= u64::from(u32::MAX)),
+                    None => Some(0),
+                };
+                let Some(declared) = metadata.plugins.iter().find(|p| {
+                    !provider.is_empty()
+                        && p.provider == provider
+                        && p.inner_version > 0
+                        && (ver == Some(0) || ver == Some(u64::from(p.inner_version)))
+                }) else {
+                    return Some(BridgeInvokeResult::err(
+                        "verifyPlugin:fail unknown plugin or version",
+                    ));
+                };
                 verified.push(json!({
                     "provider": provider,
-                    "inner_version": ver,
+                    "inner_version": declared.inner_version,
                     "status": 1,
                     "errcode": 0
                 }));
@@ -908,6 +931,11 @@ pub async fn invoke_stateless_bridge(
                     })));
                 }
             }
+            if !launch.is_built_in_demo {
+                return Some(BridgeInvokeResult::err(
+                    "batchGetContact:fail lookup failed",
+                ));
+            }
             let fallback: Vec<Value> = app_ids
                 .into_iter()
                 .map(|aid| {
@@ -927,16 +955,11 @@ pub async fn invoke_stateless_bridge(
             })))
         }
         "authorizeConfirm" => {
-            let scope = params
-                .get("scope")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let allow = params
-                .get("allow")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let scope = authorization_scope(params).unwrap_or_default().to_owned();
+            let allow = match params.get("allow").and_then(Value::as_bool) {
+                Some(decision) => decision,
+                None => return Some(BridgeInvokeResult::err("authorize:fail missing decision")),
+            };
             if scope.is_empty() {
                 return Some(BridgeInvokeResult::err("authorize:fail invalid scope"));
             }
@@ -962,7 +985,7 @@ pub async fn invoke_stateless_bridge(
                     Ok((0, _)) if allow => {
                         BridgeInvokeResult::ok(json!({ "errMsg": "authorize:ok" }))
                     }
-                    Ok(_) if !allow => BridgeInvokeResult::err("authorize:fail auth deny"),
+                    Ok((0, _)) => BridgeInvokeResult::err("authorize:fail auth deny"),
                     Ok((code, msg)) => {
                         BridgeInvokeResult::err(format!("authorize:fail ({code}) {msg}"))
                     }
@@ -977,6 +1000,68 @@ pub async fn invoke_stateless_bridge(
         "requestPaymentPoll" => Some(poll_wxaruntime_payment(params).await),
         _ => None,
     }
+}
+
+fn live_user_profile(method: &str, raw: &str) -> BridgeInvokeResult {
+    let fail = || BridgeInvokeResult::err(format!("{method}:fail invalid user information"));
+    let Ok(envelope) = serde_json::from_str::<Value>(raw) else {
+        return fail();
+    };
+    let nested = envelope.get("data").and_then(|data| {
+        if data.is_object() {
+            Some(data.clone())
+        } else {
+            serde_json::from_str::<Value>(data.as_str()?).ok()
+        }
+    });
+    let body = nested
+        .as_ref()
+        .filter(|data| data.get("userInfo").is_some() || data.get("rawData").is_some())
+        .unwrap_or(&envelope);
+    for layer in [&envelope, body] {
+        for key in ["err_code", "errcode", "errCode", "ret"] {
+            if layer.get(key).is_some_and(|code| code.as_i64() != Some(0)) {
+                return fail();
+            }
+        }
+    }
+    let raw = body
+        .get("rawData")
+        .or_else(|| body.get("data"))
+        .and_then(Value::as_str);
+    let Some(user) = body
+        .get("userInfo")
+        .cloned()
+        .or_else(|| raw.and_then(|s| serde_json::from_str(s).ok()))
+        .or_else(|| {
+            nested
+                .as_ref()
+                .filter(|v| v.get("nickName").is_some())
+                .cloned()
+        })
+    else {
+        return fail();
+    };
+    if !user.is_object()
+        || !["nickName", "avatarUrl"].iter().any(|key| {
+            user.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+        })
+    {
+        return fail();
+    }
+    let mut result = json!({
+        "errMsg": format!("{method}:ok"),
+        "rawData": raw.map(str::to_string).unwrap_or_else(|| user.to_string()),
+        "userInfo": user
+    });
+    for key in ["signature", "encryptedData", "iv", "cloudID"] {
+        if let Some(value) = body.get(key).and_then(Value::as_str) {
+            result[key] = json!(value);
+        }
+    }
+    BridgeInvokeResult::ok(result)
 }
 
 pub(crate) fn value_to_param_string(v: &Value) -> Option<String> {
@@ -1151,6 +1236,64 @@ fn session_cookie_header(app_id: &str, request_host: &str) -> Option<String> {
     )
 }
 
+fn permits_network_url(target: &url::Url, domains: &[String]) -> bool {
+    if target.scheme() != "https"
+        || target.host_str().is_none()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return false;
+    }
+    domains.iter().any(|raw| {
+        let origin = if raw.contains("://") {
+            raw.clone()
+        } else {
+            format!("https://{raw}")
+        };
+        url::Url::parse(&origin).is_ok_and(|allowed| {
+            allowed.scheme() == "https"
+                && allowed.username().is_empty()
+                && allowed.password().is_none()
+                && allowed.host_str() == target.host_str()
+                && allowed.port_or_known_default() == target.port_or_known_default()
+                && allowed.path() == "/"
+                && allowed.fragment().is_none()
+                && allowed.query().is_none()
+        })
+    })
+}
+
+fn app_redirects(origin: url::Origin) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let next = attempt.url();
+        if attempt.previous().len() >= 8
+            || next.origin() != origin
+            || !next.username().is_empty()
+            || next.password().is_some()
+        {
+            attempt.error("invalid app redirect")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+fn valid_app_header(name: &str) -> bool {
+    !matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "referer"
+            | "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+    )
+}
+
 async fn proxy_http_request(
     launch: &MiniProgramLaunchContext,
     metadata: &MiniProgramMetadata,
@@ -1162,8 +1305,8 @@ async fn proxy_http_request(
     let Ok(mut parsed) = url::Url::parse(raw_url) else {
         return BridgeInvokeResult::err("request:fail invalid url");
     };
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return BridgeInvokeResult::err("request:fail unsupported scheme");
+    if !permits_network_url(&parsed, &metadata.request_domains) {
+        return BridgeInvokeResult::err("request:fail url not in domain list");
     }
     let request_host = parsed.host_str().unwrap_or("").to_string();
     let method_str = params
@@ -1189,7 +1332,7 @@ async fn proxy_http_request(
         .and_then(|v| v.as_str())
         .is_some_and(|r| r.eq_ignore_ascii_case("manual"));
     let mut client_builder = reqwest::Client::builder()
-        .no_proxy()
+        .redirect(app_redirects(parsed.origin()))
         .timeout(std::time::Duration::from_millis(timeout_ms));
     if manual_redirect {
         client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
@@ -1207,7 +1350,7 @@ async fn proxy_http_request(
     let mut req = client.request(method, parsed).header("Referer", referer);
     if let Some(headers) = headers_map {
         for (k, v) in headers {
-            if k.eq_ignore_ascii_case("referer") {
+            if !valid_app_header(k) {
                 continue;
             }
             if k.eq_ignore_ascii_case("user-agent") {
@@ -1308,8 +1451,8 @@ async fn proxy_download_file(
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return BridgeInvokeResult::err("downloadFile:fail invalid url");
     };
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return BridgeInvokeResult::err("downloadFile:fail unsupported scheme");
+    if !permits_network_url(&parsed, &metadata.download_domains) {
+        return BridgeInvokeResult::err("downloadFile:fail url not in domain list");
     }
     let timeout_ms = params
         .get("timeout")
@@ -1321,7 +1464,7 @@ async fn proxy_download_file(
         launch.app_id, metadata.app_version
     );
     let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
+        .redirect(app_redirects(parsed.origin()))
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .build()
     else {
@@ -1333,7 +1476,7 @@ async fn proxy_download_file(
     );
     if let Some(headers) = params.get("header").and_then(|v| v.as_object()) {
         for (k, v) in headers {
-            if k.eq_ignore_ascii_case("referer") {
+            if !valid_app_header(k) {
                 continue;
             }
             if let Some(vs) = value_to_param_string(v) {
@@ -1386,8 +1529,8 @@ async fn proxy_upload_file(
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return BridgeInvokeResult::err("uploadFile:fail invalid url");
     };
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return BridgeInvokeResult::err("uploadFile:fail unsupported scheme");
+    if !permits_network_url(&parsed, &metadata.upload_domains) {
+        return BridgeInvokeResult::err("uploadFile:fail url not in domain list");
     }
     let field_name = params
         .get("name")
@@ -1453,7 +1596,7 @@ async fn proxy_upload_file(
         launch.app_id, metadata.app_version
     );
     let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
+        .redirect(app_redirects(parsed.origin()))
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .build()
     else {
@@ -1473,7 +1616,7 @@ async fn proxy_upload_file(
         .body(body);
     if let Some(headers) = params.get("header").and_then(|v| v.as_object()) {
         for (k, v) in headers {
-            if k.eq_ignore_ascii_case("referer") || k.eq_ignore_ascii_case("content-type") {
+            if !valid_app_header(k) || k.eq_ignore_ascii_case("content-type") {
                 continue;
             }
             if let Some(vs) = value_to_param_string(v) {
@@ -1786,16 +1929,20 @@ async fn fetch_main_package_bytes(
     Ok((raw, resolved_ver))
 }
 
-/// Official-style background version check + pre-download after a cache-first launch.
-/// Returns `Some(new_version)` if a newer `.wxapkg` was downloaded and cached for next launch.
+/// Only advertise a release after the exact version can be reopened from disk.
+/// An unsuccessful check is not the same as a successful "no update".
 pub async fn background_check_and_update(
     rpc: std::sync::Arc<ExtensionRpcSession>,
     cache: MiniProgramDiskCache,
     launch: MiniProgramLaunchContext,
     running_version: u32,
-) -> Option<u32> {
-    if launch.version_type != 0 || launch.app_id.is_empty() {
-        return None;
+) -> Result<Option<u32>> {
+    if launch.version_type != 0
+        || launch.app_id.is_empty()
+        || launch.is_built_in_demo
+        || launch.local_wxapkg_base64.is_some()
+    {
+        return Ok(None);
     }
     let cached_attr = cache.load_attr(Some(&launch.app_id), launch.username.as_deref());
     let new_meta = rpc_wxa_attr_sync_incremental(
@@ -1805,37 +1952,37 @@ pub async fn background_check_and_update(
         launch.scene,
         cached_attr.as_ref().map(|a| &a.metadata),
     )
-    .await
-    .ok()?;
-    let _ = cache.save_attr(&new_meta);
-    if new_meta.app_version <= running_version {
-        return None;
+    .await?;
+    ensure!(new_meta.app_id == launch.app_id, "update identity mismatch");
+    let version = new_meta.app_version;
+    if version <= running_version {
+        return Ok(None);
     }
-    let expected_md5 = lookup_main_md5(&new_meta);
-    if cache
-        .load_package_bytes(
-            &new_meta.app_id,
-            new_meta.app_version,
-            None,
-            expected_md5.as_deref(),
+    let expected = lookup_main_md5(&new_meta);
+    let read_package =
+        || cache.load_package_bytes(&new_meta.app_id, version, None, expected.as_deref());
+    let usable = read_package()
+        .is_some_and(|raw| MiniProgramPackage::from_raw_wxapkg(&raw, &new_meta.app_id).is_ok());
+    if !usable {
+        let (raw, resolved) = fetch_main_package_bytes(
+            &rpc,
+            &launch,
+            &new_meta,
+            version,
+            &LaunchActionResult::default(),
+            &[],
         )
-        .is_some()
-    {
-        return Some(new_meta.app_version);
+        .await?;
+        ensure!(resolved == version, "update version mismatch");
+        MiniProgramPackage::from_raw_wxapkg(&raw, &new_meta.app_id)?;
+        cache.save_package_bytes(&new_meta.app_id, version, None, &raw)?;
+        ensure!(
+            read_package().is_some(),
+            "cached update verification failed"
+        );
     }
-    let dummy_res = LaunchActionResult::default();
-    let (raw, ver) = fetch_main_package_bytes(
-        &rpc,
-        &launch,
-        &new_meta,
-        new_meta.app_version,
-        &dummy_res,
-        &[],
-    )
-    .await
-    .ok()?;
-    let _ = cache.save_package_bytes(&new_meta.app_id, ver, None, &raw);
-    Some(ver)
+    cache.save_attr(&new_meta)?;
+    Ok(Some(version))
 }
 
 async fn fetch_subpackage(
@@ -1964,12 +2111,13 @@ pub async fn fetch_subpackage_cached(
         (!item.md5.is_empty()).then_some(item.md5.as_str()),
     )
     .await?;
+    let package = MiniProgramPackage::from_raw_wxapkg(&raw, &launch.app_id)?;
     if launch.version_type == 0 {
         if let Some(c) = cache {
             let _ = c.save_package_bytes(&launch.app_id, app_version, Some(root_trimmed), &raw);
         }
     }
-    MiniProgramPackage::from_raw_wxapkg(&raw, &launch.app_id)
+    Ok(package)
 }
 
 /// Download (or load from disk cache) a WeChat Mini Program plugin (`__PLUGINCODE__`, `package_type = 6`).
@@ -2096,6 +2244,13 @@ pub(crate) fn parse_phone_auth_data(data_utf8: &str) -> (String, PhoneAuthPayloa
         Some(v @ Value::Object(_)) => v.clone(),
         _ => Value::Null,
     };
+    if [&root, &inner].iter().any(|layer| {
+        ["err_no", "err_code", "errcode", "errno", "ret"]
+            .iter()
+            .any(|key| layer.get(key).is_some_and(|v| v.as_i64() != Some(0)))
+    }) {
+        return (String::new(), PhoneAuthPayload::default());
+    }
     let first_non_empty = |objs: &[&Value], keys: &[&str]| -> String {
         for obj in objs {
             for k in keys {
@@ -2158,6 +2313,11 @@ pub async fn prepare_phone_auth_for_open_type(
     rpc: Option<&ExtensionRpcSession>,
     is_realtime: bool,
 ) -> std::result::Result<(Value, PendingPhoneAuth), BridgeInvokeResult> {
+    if launch.local_wxapkg_base64.is_some() {
+        return Err(BridgeInvokeResult::err(
+            "getPhoneNumber:fail local package offline",
+        ));
+    }
     let token = format!(
         "pa_{}",
         std::time::SystemTime::now()
@@ -2230,9 +2390,7 @@ pub async fn prepare_phone_auth_for_open_type(
         masked
     };
 
-    if res.errcode == 0
-        && (!parsed_payload.code.is_empty() || !parsed_payload.encrypted_data.is_empty())
-    {
+    if res.errcode == 0 && parsed_payload.usable() {
         let ui = json!({
             "token": token,
             "appName": app_name,
@@ -2248,12 +2406,13 @@ pub async fn prepare_phone_auth_for_open_type(
                 payload: parsed_payload,
             },
         ))
-    } else if res.errcode == -12000 || res.errcode == 0 {
-        let scope = if res.scope.is_empty() {
-            "scope.userPhoneNumber".to_string()
-        } else {
-            res.scope.clone()
-        };
+    } else if res.errcode == -12000 || (res.errcode == 0 && !parsed_mobile.is_empty()) {
+        if !res.scope.is_empty() && res.scope != "scope.userPhoneNumber" {
+            return Err(BridgeInvokeResult::err(
+                "getPhoneNumber:fail scope mismatch",
+            ));
+        }
+        let scope = "scope.userPhoneNumber".to_string();
         let ui = json!({
             "token": token,
             "appName": app_name,
@@ -2296,26 +2455,34 @@ pub async fn confirm_phone_auth(
         };
     }
     match pending {
-        PendingPhoneAuth::Ready { payload, .. } => {
-            BridgeInvokeResult::ok(payload_to_event_detail(&payload))
-        }
+        PendingPhoneAuth::Ready { payload, .. } => payload.into_reply(),
         PendingPhoneAuth::NeedsScopeConfirm {
             scope, is_realtime, ..
         } => {
+            if scope != "scope.userPhoneNumber" {
+                return BridgeInvokeResult::err("getPhoneNumber:fail scope mismatch");
+            }
             let Some(rpc) = rpc else {
                 return BridgeInvokeResult::err("getPhoneNumber:fail offline");
             };
-            let _ = rpc_js_authorize_confirm(
-                rpc,
-                &launch.app_id,
-                std::slice::from_ref(&scope),
-                true,
-                launch.version_type,
-                launch.scene,
-            )
-            .await;
+            if !matches!(
+                rpc_js_authorize_confirm(
+                    rpc,
+                    &launch.app_id,
+                    std::slice::from_ref(&scope),
+                    true,
+                    launch.version_type,
+                    launch.scene,
+                )
+                .await,
+                Ok((0, _))
+            ) {
+                return BridgeInvokeResult::err("getPhoneNumber:fail authorization not confirmed");
+            }
 
-            let last_failure: String = match rpc_js_get_user_wx_phone_ex(
+            // The confirmed request is single-use. Do not replay an
+            // ambiguous result or turn an empty body into a success.
+            match rpc_js_get_user_wx_phone_ex(
                 rpc,
                 &launch.app_id,
                 is_realtime,
@@ -2324,41 +2491,11 @@ pub async fn confirm_phone_auth(
             )
             .await
             {
-                Ok(res) if res.errcode == 0 => {
-                    let (_, payload) = parse_phone_auth_data(&res.data_utf8);
-                    if !payload.code.is_empty() || !payload.encrypted_data.is_empty() {
-                        return BridgeInvokeResult::ok(payload_to_event_detail(&payload));
-                    }
-                    "getPhoneNumber:fail empty payload".to_string()
+                Ok(res) if res.errcode == 0 => parse_phone_auth_data(&res.data_utf8).1.into_reply(),
+                Ok(res) => {
+                    BridgeInvokeResult::err(format!("getPhoneNumber:fail ({})", res.errcode))
                 }
-                Ok(res) => format!("getPhoneNumber:fail ({}) {}", res.errcode, res.errmsg),
-                Err(e) => format!("getPhoneNumber:fail {e}"),
-            };
-
-            let payload_bytes: &[u8] = if is_realtime {
-                br#"{"api_name":"webapi_getuserwxphone_realtime","with_credentials":true}"#
-            } else {
-                br#"{"api_name":"webapi_getuserwxphone","with_credentials":true}"#
-            };
-            match rpc_js_operate_wx_data(
-                rpc,
-                &launch.app_id,
-                payload_bytes,
-                Some(&scope),
-                launch.version_type,
-                launch.scene,
-            )
-            .await
-            {
-                Ok(res) if res.errcode == 0 => {
-                    let (_, payload) = parse_phone_auth_data(&res.data_utf8);
-                    BridgeInvokeResult::ok(payload_to_event_detail(&payload))
-                }
-                Ok(res) => BridgeInvokeResult::err(format!(
-                    "getPhoneNumber:fail ({}) {}",
-                    res.errcode, res.errmsg
-                )),
-                Err(_) => BridgeInvokeResult::err(last_failure),
+                Err(_) => BridgeInvokeResult::err("getPhoneNumber:fail request unavailable"),
             }
         }
     }
@@ -2892,13 +3029,15 @@ pub fn build_wxaruntime_getuuid_body(
 pub fn parse_wxaruntime_qrconnect_body(raw: &str) -> (i64, Option<String>) {
     let trimmed = raw.trim();
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let code = val
-            .get("retCode")
-            .or_else(|| val.get("retcode"))
-            .or_else(|| val.get("errcode"))
-            .or_else(|| val.get("wx_errcode"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(-1);
+        let mut codes = ["retCode", "retcode", "errcode", "wx_errcode"]
+            .iter()
+            .filter_map(|name| val.get(name));
+        let Some(code) = codes.next().and_then(Value::as_i64) else {
+            return (-1, None);
+        };
+        if !codes.all(|value| value.as_i64() == Some(code)) {
+            return (-1, None);
+        }
         let transitive = val
             .get("transitiveData")
             .or_else(|| val.get("transitive_data"))
@@ -2908,34 +3047,36 @@ pub fn parse_wxaruntime_qrconnect_body(raw: &str) -> (i64, Option<String>) {
         return (code, transitive);
     }
 
-    let mut code = -1i64;
-    for marker in ["wx.errcode=", "wx_errcode="] {
-        if let Some(pos) = trimmed.find(marker) {
-            let rest = &trimmed[pos + marker.len()..];
-            let digits: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
-            if let Ok(parsed) = digits.parse::<i64>() {
-                code = parsed;
-                break;
-            }
-        }
-    }
+    // Parse complete assignments only. A partial number or a marker in an
+    // error page/string must not be interpreted as a payment result.
+    let mut code = None;
     let mut transitive = None;
-    for marker in ["wx.transitiveData=", "wx_transitiveData="] {
-        if let Some(pos) = trimmed.find(marker) {
-            let rest = trimmed[pos + marker.len()..].trim_start();
-            if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                let inner = &rest[quote.len_utf8()..];
-                if let Some(end) = inner.find(quote) {
-                    transitive = Some(inner[..end].to_string());
-                    break;
-                }
+    for part in trimmed.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let Some((name, value)) = part.split_once('=') else {
+            return (-1, None);
+        };
+        let key = name.trim().strip_prefix("window.").unwrap_or(name.trim());
+        let value = value.trim();
+        match key {
+            "wx.errcode" | "wx_errcode" if code.is_none() => {
+                let Ok(parsed) = value.parse::<i64>() else {
+                    return (-1, None);
+                };
+                code = Some(parsed);
             }
+            "wx.transitiveData" | "wx_transitiveData" if transitive.is_none() => {
+                let Some(text) = serde_json::from_str::<String>(value).ok().or_else(|| {
+                    let text = value.strip_prefix('\'')?.strip_suffix('\'')?;
+                    (!text.contains(['\'', '\\'])).then(|| text.to_owned())
+                }) else {
+                    return (-1, None);
+                };
+                transitive = Some(text);
+            }
+            _ => return (-1, None),
         }
     }
-    (code, transitive)
+    (code.unwrap_or(-1), transitive)
 }
 
 fn extract_uuid_from_json(val: &Value) -> Option<String> {
@@ -2952,7 +3093,9 @@ async fn prepare_wxaruntime_payment(
     rpc: Option<&ExtensionRpcSession>,
     params: &Value,
 ) -> BridgeInvokeResult {
-    let Some(rpc) = rpc.filter(|_| !launch.is_built_in_demo) else {
+    let Some(rpc) =
+        rpc.filter(|_| !launch.is_built_in_demo && launch.local_wxapkg_base64.is_none())
+    else {
         return BridgeInvokeResult::err("requestPayment:fail not logged in");
     };
     let app_id = launch.app_id.trim();
@@ -2965,19 +3108,24 @@ async fn prepare_wxaruntime_payment(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("requestPayment");
+    if !matches!(
+        api_name,
+        "requestPayment" | "requestOrderPayment" | "requestCommonPayment"
+    ) {
+        return BridgeInvokeResult::err("requestPayment:fail unsupported method");
+    }
     let args = params
         .get("args")
         .cloned()
         .unwrap_or_else(|| params.clone());
 
     let session_id = match rpc_get_runtime_session(rpc, WXA_RUNTIME_APP_ID).await {
-        Ok(sid) => sid,
-        Err(err) => {
-            return BridgeInvokeResult::err(format!("requestPayment:fail getruntimesession {err}"));
-        }
+        Ok(sid) if !sid.is_empty() => sid,
+        _ => return BridgeInvokeResult::err("requestPayment:fail session unavailable"),
     };
 
     let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()
     else {
@@ -2986,7 +3134,7 @@ async fn prepare_wxaruntime_payment(
 
     let body = build_wxaruntime_getuuid_body(app_id, &session_id, api_name, &args);
     let payload = serde_json::to_vec(&body).unwrap_or_default();
-    let (uuid_opt, last_getuuid_err) = match client
+    let uuid = match client
         .post(WXARUNTIME_GETUUID_URL)
         .query(&[("session_id", session_id.as_str())])
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -2994,24 +3142,20 @@ async fn prepare_wxaruntime_payment(
         .send()
         .await
     {
-        Ok(resp) => {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            if let Ok(json_val) = serde_json::from_str::<Value>(&text) {
-                if let Some(u) = extract_uuid_from_json(&json_val) {
-                    (Some(u), String::new())
-                } else {
-                    (None, format!("status={status} body={text}"))
-                }
-            } else {
-                (None, format!("status={status} non-json={text}"))
-            }
+        Ok(resp)
+            if resp.status().is_success() && resp.content_length().unwrap_or(0) <= 64 * 1024 =>
+        {
+            resp.bytes()
+                .await
+                .ok()
+                .filter(|bytes| bytes.len() <= 64 * 1024)
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|value| extract_uuid_from_json(&value))
         }
-        Err(err) => (None, err.to_string()),
+        _ => None,
     };
-
-    let Some(uuid) = uuid_opt else {
-        return BridgeInvokeResult::err(format!("requestPayment:fail getuuid {last_getuuid_err}"));
+    let Some(uuid) = uuid.filter(|value| value.len() <= 512) else {
+        return BridgeInvokeResult::err("requestPayment:fail payment session unavailable");
     };
 
     let qr_payload = serde_json::to_vec(&json!({
@@ -3027,10 +3171,8 @@ async fn prepare_wxaruntime_payment(
         .send()
         .await
     {
-        Ok(r) => r,
-        Err(err) => {
-            return BridgeInvokeResult::err(format!("requestPayment:fail getqrcode {err}"));
-        }
+        Ok(r) if r.status().is_success() && r.content_length().unwrap_or(0) <= 4 * 1024 * 1024 => r,
+        _ => return BridgeInvokeResult::err("requestPayment:fail qr unavailable"),
     };
 
     let content_type = qr_resp
@@ -3040,10 +3182,8 @@ async fn prepare_wxaruntime_payment(
         .unwrap_or("")
         .to_ascii_lowercase();
     let qr_bytes = match qr_resp.bytes().await {
-        Ok(b) => b,
-        Err(err) => {
-            return BridgeInvokeResult::err(format!("requestPayment:fail getqrcode bytes {err}"));
-        }
+        Ok(b) if b.len() <= 4 * 1024 * 1024 => b,
+        _ => return BridgeInvokeResult::err("requestPayment:fail qr unavailable"),
     };
 
     let is_image = content_type.starts_with("image/")
@@ -3086,7 +3226,6 @@ async fn prepare_wxaruntime_payment(
 
     BridgeInvokeResult::ok(json!({
         "uuid": uuid,
-        "sessionId": session_id,
         "qrCodeBase64": qr_code_base64,
         "qrUrl": qr_url
     }))
@@ -3104,6 +3243,7 @@ async fn poll_wxaruntime_payment(params: &Value) -> BridgeInvokeResult {
     let last = params.get("last").and_then(|v| v.as_i64());
 
     let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()
     else {
@@ -3118,17 +3258,20 @@ async fn poll_wxaruntime_payment(params: &Value) -> BridgeInvokeResult {
     }
 
     let text = match req.send().await {
-        Ok(resp) => resp.text().await.unwrap_or_default(),
-        Err(err) => {
-            return BridgeInvokeResult::ok(json!({
-                "status": "waiting",
-                "retCode": 408,
-                "error": err.to_string()
-            }));
+        Ok(resp)
+            if resp.status().is_success() && resp.content_length().unwrap_or(0) <= 64 * 1024 =>
+        {
+            resp.text().await.unwrap_or_default()
         }
+        _ => return BridgeInvokeResult::err("requestPayment:fail status unavailable"),
     };
-
+    if text.len() > 64 * 1024 {
+        return BridgeInvokeResult::err("requestPayment:fail invalid status");
+    }
     let (ret_code, transitive_data) = parse_wxaruntime_qrconnect_body(&text);
+    if ret_code < 0 {
+        return BridgeInvokeResult::err("requestPayment:fail invalid status");
+    }
     let status = match ret_code {
         405 => "paid",
         404 => "scanned",
@@ -3179,7 +3322,30 @@ mod refresh_session_tests {
             is_built_in_demo: true,
             ..Default::default()
         };
-        let meta = MiniProgramMetadata::default();
+        let meta = MiniProgramMetadata {
+            plugins: vec![crate::protocol::WxaPluginInfo {
+                provider: "wx123".into(),
+                inner_version: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for unavailable in [
+            json!({"provider": "wx_unknown", "inner_version": 2}),
+            json!({"provider": "wx123", "inner_version": "3"}),
+            json!({"provider": "wx123", "inner_version": "invalid"}),
+        ] {
+            let rejected = invoke_stateless_bridge(
+                &launch,
+                &meta,
+                None,
+                "verifyPlugin",
+                &json!({ "data": { "plugins": [unavailable] } }),
+            )
+            .await
+            .unwrap();
+            assert!(!rejected.ok);
+        }
         let vp = invoke_stateless_bridge(
             &launch,
             &meta,

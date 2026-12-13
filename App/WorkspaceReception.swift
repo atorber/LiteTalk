@@ -70,7 +70,7 @@ extension NativeWorkspace {
         }
         let now = ContinuousClock.now
         if isPhoneDirectSetup, directNetworkAvailable == false { return now + .seconds(20) }
-        return plan.nextWake(at: now, busy: syncing || activeScopedSends != 0, storageLimited: inbox?.status == .storageLimit)
+        return plan.nextWake(at: now, busy: syncing || updatingOpenIMContacts || syncingMomentsInteractions || activeScopedSends != 0, storageLimited: inbox?.status == .storageLimit)
     }
 
     func stopForegroundReception(preservingCall: Bool = false) {
@@ -177,17 +177,18 @@ extension NativeWorkspace {
         var current = ForegroundPushSnapshot(state: receptionState ?? .starting, messagesPending: false)
         // Leave user actions first in the queue; a hint remains sticky in
         // Rust/Swift until this pass can consume it.
-        let busy = syncing || activeScopedSends != 0
+        let busy = syncing || updatingOpenIMContacts || syncingMomentsInteractions || activeScopedSends != 0
         if !busy, !plan.started, plan.nextStart.map({ now >= $0 }) ?? true {
             let reply = try? await owner.receive(.init(.start, generation: generation, cursor: inbox.snapshot.cursor))
             guard mayContinue() else { return false }
             if reply?.kind == "push_started" {
+                renewalEvidence.accepted("push")
                 plan.started = true
                 plan.liveSince = .now
                 plan.needsPushSnapshot = true
             } else {
                 if reply?.error == "approval_required" || reply?.error == "account_mismatch" {
-                    endRejectedConnection(reply?.error)
+                    endRejectedConnection(reply?.error, source: "push")
                     return false
                 }
                 if reply?.error != "busy" {
@@ -209,20 +210,20 @@ extension NativeWorkspace {
         }
         receptionState = current.state
         if current.momentsPending == true { momentsSyncHinted = true }
+        if current.favoritesPending == true { cloudFavoritesHint = UUID() }
         plan.observe(current, backlog: inbox.moreMessagesPending, hasCursor: !inbox.snapshot.cursor.isEmpty, at: .now)
-        if inbox.status != .storageLimit, plan.shouldHeartbeat(at: .now, busy: syncing || activeScopedSends != 0) {
+        if inbox.status != .storageLimit, plan.shouldHeartbeat(at: .now, busy: syncing || updatingOpenIMContacts || syncingMomentsInteractions || activeScopedSends != 0) {
             let reply = try? await owner.receive(.init(.heartbeat, generation: generation, cursor: inbox.snapshot.cursor))
             guard mayContinue(), self.inbox === inbox else { return false }
             if reply?.error == "approval_required" || reply?.error == "account_mismatch" {
-                endRejectedConnection(reply?.error)
+                endRejectedConnection(reply?.error, source: "heartbeat")
                 return false
             }
             let result: ForegroundInboxPlan.HeartbeatResult
             if reply?.kind == "heartbeat", let heartbeat = reply?.heartbeat {
                 directSyncUnreachable = false
-                #if os(iOS)
-                directRenewedAfterSessionRejection = false
-                #endif
+                renewalEvidence.accepted("heartbeat")
+                if heartbeat.openIMSyncPending == true { plan.openIMSyncHint = true }
                 if heartbeat.momentsPending == true { momentsSyncHinted = true }
                 result = .received(heartbeat)
             } else if reply?.kind == "heartbeat_not_needed" {
@@ -235,7 +236,7 @@ extension NativeWorkspace {
             }
             plan.completeHeartbeat(result, at: .now)
         }
-        if inbox.status != .storageLimit, plan.shouldRefresh(at: ContinuousClock.now, busy: syncing || activeScopedSends != 0) {
+        if inbox.status != .storageLimit, plan.shouldRefresh(at: ContinuousClock.now, busy: syncing || updatingOpenIMContacts || syncingMomentsInteractions || activeScopedSends != 0) {
             let success = await performRefresh(foreground: generation, messageNoticeSince: plan.messageNoticeSince, quietCatchUp: plan.quietCatchUp)
             guard mayContinue() else { return false }
             plan.completed(success, backlog: inbox.moreMessagesPending, at: ContinuousClock.now)
@@ -343,22 +344,48 @@ extension NativeWorkspace {
                 plan.scheduleMaintenance(at: next + .seconds(8))
             }
         }
+        if inbox.snapshot.openIMSyncPending == true { plan.openIMSyncHint = true }
+        let login = openIMContactsSyncedLease != request && !inbox.snapshot.cursor.isEmpty
+        let queued = inbox.snapshot.directory?.openIMRefresh?.isEmpty == false
+        if mayContinue(), login || queued || plan.openIMContactHint != nil || plan.openIMSyncHint {
+            if !plan.pending, !inbox.moreMessagesPending, !syncing, !syncingMomentsInteractions,
+               !updatingOpenIMContacts, !workingContactEdit, activeScopedSends == 0,
+               plan.openIMRetryAt.map({ $0 <= .now }) ?? true {
+                let sequence = login ? nil : plan.openIMContactHint
+                let legacy = !login && sequence == nil && plan.openIMSyncHint
+                let lookup = !login && sequence == nil && !legacy
+                await syncOpenIMContacts(force: true, notify: sequence, legacy: legacy, refreshOnly: lookup)
+                guard mayContinue() else { return false }
+                if openIMSyncError == nil {
+                    if sequence != nil { plan.openIMContactHint = nil }
+                    if login || legacy { plan.openIMSyncHint = false }
+                    plan.openIMFailures = 0
+                    plan.openIMRetryAt = inbox.snapshot.directory?.openIMRefresh?.isEmpty == false ? .now + .seconds(30) : nil
+                } else {
+                    plan.openIMFailures = min(6, plan.openIMFailures + 1)
+                    plan.openIMRetryAt = .now + .seconds(10 * plan.openIMFailures)
+                }
+            }
+            if openIMContactsSyncedLease != request || plan.openIMContactHint != nil || plan.openIMSyncHint ||
+               inbox.snapshot.directory?.openIMRefresh?.isEmpty == false {
+                plan.scheduleMaintenance(at: max(plan.openIMRetryAt ?? .now, .now + .seconds(2)))
+            }
+        }
         if mayContinue() {
-            if !syncing, activeScopedSends == 0 {
-                let checkNow = ContinuousClock.now
-                let nextDueAt = (lastMomentsSyncAt ?? checkNow) + .seconds(20)
-                let due = momentsSyncHinted || lastMomentsSyncAt == nil || checkNow >= nextDueAt
-                if due {
+            let pendingMoments = momentsSyncHinted || inbox.snapshot.momentsSyncPending == true
+            if pendingMoments {
+                let retry = momentsFeed.lastMomentsSyncError == nil ? nil : lastMomentsSyncAt?.advanced(by: .seconds(20))
+                if !plan.pending, !inbox.moreMessagesPending, !syncing, !syncingMomentsInteractions,
+                   !updatingOpenIMContacts, activeScopedSends == 0, retry.map({ $0 <= .now }) ?? true {
                     momentsSyncHinted = false
-                    lastMomentsSyncAt = checkNow
+                    lastMomentsSyncAt = .now
                     await syncMomentsInteractionsInBackground(notify: true)
                     guard mayContinue() else { return false }
-                    plan.scheduleMaintenance(at: checkNow + .seconds(20))
-                } else {
-                    plan.scheduleMaintenance(at: nextDueAt)
+                    if momentsFeed.lastMomentsSyncError != nil { momentsSyncHinted = true }
                 }
-            } else {
-                plan.scheduleMaintenance(at: .now + .seconds(5))
+                if momentsSyncHinted || inbox.snapshot.momentsSyncPending == true {
+                    plan.scheduleMaintenance(at: .now + .seconds(momentsFeed.lastMomentsSyncError == nil ? 2 : 20))
+                }
             }
             _ = inbox.settlePendingVoices()
             startAutomaticMediaIfAllowed()
@@ -510,7 +537,8 @@ extension NativeWorkspace {
 
     private func performRefresh(foreground: UInt64? = nil, messageNoticeSince: Date? = nil, quietCatchUp: Bool = false,
                                 passive: Bool = false) async -> Bool {
-        guard (appInForeground || passive), phase == .connected, !syncing, activeScopedSends == 0,
+        guard (appInForeground || passive), phase == .connected, !syncing, !updatingOpenIMContacts,
+              !syncingMomentsInteractions, activeScopedSends == 0,
               passive || !isPhoneDirectSetup || directNetworkAvailable != false,
               let owner = link, let inbox else { return false }
         let request = lease
@@ -551,6 +579,9 @@ extension NativeWorkspace {
         let admitCallEvents = !passive && !catchingUp && foreground != nil && !inbox.snapshot.cursor.isEmpty
         var callEvents: [ForegroundCallEvent] = []
         await inbox.refreshLive(authorized: allowed, queueReceivedMedia: queueNewMedia, mediaArrivalWindow: mediaArrivalWindow, didCommit: {
+            #if os(iOS)
+            if allowed() { self.applyMomentNoticeReads(in: inbox) }
+            #endif
             if queueNewMedia && allowed() { downloadQueueRevision = UUID() }
             if let foreground, allowed() {
                 owner.updatePushCursor(inbox.snapshot.cursor, generation: foreground)
@@ -601,7 +632,7 @@ extension NativeWorkspace {
             guard allowed() else { throw NativeIssue.unavailable }
             self.lastSyncTransport = reply.syncTransport.flatMap { ["LONG", "SHORT"].contains($0) ? $0 : nil }
             if reply.error == "approval_required" || reply.error == "account_mismatch" {
-                if !passive { self.endRejectedConnection(reply.error) }
+                if !passive { self.endRejectedConnection(reply.error, source: "newSync") }
                 throw NativeIssue.unavailable
             }
             guard reply.kind == "page", let page = reply.page else {
@@ -615,9 +646,7 @@ extension NativeWorkspace {
                 }
             }
             self.directSyncUnreachable = false
-            #if os(iOS)
-            self.directRenewedAfterSessionRejection = false
-            #endif
+            self.renewalEvidence.accepted("newSync")
             if admitCallEvents, let arrivals = page.callEvents, arrivals.count <= 16 {
                 callEvents.append(contentsOf: arrivals)
             }

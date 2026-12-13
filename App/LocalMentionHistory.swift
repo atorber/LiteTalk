@@ -7,7 +7,7 @@ enum LocalMentionKind: String, CaseIterable, Identifiable {
 
     static func classify(_ row: ChatMessage, account: String) -> Self? {
         guard !row.isLocal, !row.outgoing, TextDelivery.validServerID(row.id),
-              row.threadID.hasSuffix("@chatroom") || row.threadID.hasSuffix("@im.chatroom"),
+              ConversationCategory.peerFamily(row.threadID) == 2,
               let ids = row.mentionIDs else { return nil }
         // If wire metadata includes both, classify once as a direct mention.
         if ids.contains(account) { return .direct }
@@ -76,7 +76,7 @@ enum LocalMentionBackfill {
         init?(_ row: ChatMessage) {
             guard !row.isLocal, !row.outgoing, !row.isSystemNotice, row.callHistory == nil,
                   TextDelivery.validServerID(row.id),
-                  row.threadID.hasSuffix("@chatroom") || row.threadID.hasSuffix("@im.chatroom"),
+                  ConversationCategory.peerFamily(row.threadID) == 2,
                   let packet = Self.packet(of: row), (1...(192 * 1024)).contains(packet.count)
             else { return nil }
             self.key = row.key

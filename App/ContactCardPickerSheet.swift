@@ -66,6 +66,8 @@ struct ContactCardAddFriendSheet: View {
     @State private var loading = false
     @State private var submitting = false
     @State private var discovery: FriendDiscovery?
+    @State private var reviewing = false
+    @Environment(\.scenePhase) private var scene
     @State private var greeting = ""
     @State private var privacy = FriendPrivacy()
     @State private var statusText: String?
@@ -84,23 +86,23 @@ struct ContactCardAddFriendSheet: View {
                 } else if let discovery, discovery.reference != nil {
                     Section("验证申请") {
                         TextField("验证消息（可选）", text: $greeting)
-                        DisclosureGroup("朋友圈权限（可选）") {
-                            Toggle("仅聊天", isOn: $privacy.chatsOnly)
-                            if !privacy.chatsOnly {
-                                Toggle("不让对方看我的朋友圈", isOn: $privacy.hideMyPosts)
-                                Toggle("不看对方的朋友圈", isOn: $privacy.hideTheirPosts)
-                            }
-                        }
-                        .onChange(of: privacy.chatsOnly) { _, value in
-                            if value { privacy.hideMyPosts = false; privacy.hideTheirPosts = false }
+                        FriendPrivacyOptions(peer: discovery.peer, privacy: $privacy)
+                        if discovery.peer.hasSuffix("@openim") {
+                            Text("企业微信会先尝试直接添加，仅在对方需要验证时发送验证消息。").font(.footnote).foregroundStyle(.secondary)
                         }
                         Button {
-                            submit(discovery)
+                            reviewing = true
                         } label: {
                             if submitting { ProgressView("正在发送…") }
                             else { Label("发送好友申请", systemImage: "person.badge.plus") }
                         }
-                        .disabled(submitting || !FriendDiscovery.validGreeting(greeting))
+                        .disabled(submitting || scene != .active || !FriendDiscovery.validGreeting(greeting))
+                        .confirmationDialog("确认添加联系人？", isPresented: $reviewing, titleVisibility: .visible) {
+                            Button("确认添加") { submit(discovery) }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text(verbatim: [card.headline, discovery.peer, greeting].filter { !$0.isEmpty }.joined(separator: "\n"))
+                        }
                     }
                 }
                 if let statusText {
@@ -124,6 +126,11 @@ struct ContactCardAddFriendSheet: View {
         defer { loading = false }
         do {
             let result = try await workspace.prepareCardFriend(peer: peer, messageID: messageID, packet: packet)
+            guard workspace.inbox === store, scene == .active, !Task.isCancelled,
+                  !card.username.hasSuffix("@openim") || result.peer == card.username else {
+                statusText = "名片与返回的联系人不一致，请重新打开。"
+                return
+            }
             discovery = result
             if result.reference == nil {
                 statusText = "该名片暂不支持发送好友申请（可能已发送过或缺少验证凭据）。"
@@ -136,10 +143,15 @@ struct ContactCardAddFriendSheet: View {
     }
 
     private func submit(_ found: FriendDiscovery) {
-        guard !submitting else { return }
+        guard !submitting, found == discovery, scene == .active,
+              let scope = workspace.foregroundInboxScope(store: store) else { return }
+        let message = greeting, options = privacy
         submitting = true
         Task {
-            let outcome = await workspace.submitFriend(found, greeting: greeting, privacy: privacy)
+            let outcome = await workspace.submitFriend(found, greeting: message, privacy: options, reviewed: nil) {
+                scene == .active && workspace.foregroundInboxScope(store: store) == scope && found == discovery
+            }
+            if outcome.blocksAnotherRequest { discovery = nil }
             submitting = false
             statusText = outcome.title
         }

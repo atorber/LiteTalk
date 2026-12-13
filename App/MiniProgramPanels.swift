@@ -23,37 +23,35 @@ struct MiniProgramLaunchSheet: View {
 
     var body: some View {
         let remoteAssetLoader = workspace?.makeMiniProgramAssetLoader()
+        let enrichedLaunch = self.enrichedLaunch
         MiniProgramRunnerView(
             launch: enrichedLaunch,
             launcher: { info in
-                if let workspace, workspace.phase == .connected, !info.isBuiltInDemo {
-                    return try await workspace.launchMiniProgram(info)
+                if info.isBuiltInDemo {
+                    let appId = info.appId.isEmpty ? "wx_litetalk_demo" : info.appId
+                    return MiniProgramSessionHandle(
+                        sessionId: "offline_demo",
+                        bootUrl: "wxapp://\(appId)/__boot__.html",
+                        launchInfo: info,
+                        metadata: MiniProgramMetadata(
+                            appId: appId,
+                            username: info.username ?? "gh_demo@app",
+                            nickname: info.displayTitle,
+                            iconUrl: "",
+                            signature: "跨平台内置演示小程序",
+                            appVersion: info.version ?? 1
+                        ),
+                        appConfig: MiniProgramBuiltInDemo.appConfig
+                    )
                 }
-                if info.isBuiltInDemo || workspace == nil || workspace?.phase != .connected {
-                    if info.isBuiltInDemo {
-                        let appId = info.appId.isEmpty ? "wx_litetalk_demo" : info.appId
-                        return MiniProgramSessionHandle(
-                            sessionId: "offline_demo",
-                            bootUrl: "wxapp://\(appId)/__boot__.html",
-                            launchInfo: info,
-                            metadata: MiniProgramMetadata(
-                                appId: appId,
-                                username: info.username ?? "gh_demo@app",
-                                nickname: info.displayTitle,
-                                iconUrl: "",
-                                signature: "跨平台内置演示小程序",
-                                appVersion: info.version ?? 1
-                            ),
-                            appConfig: MiniProgramBuiltInDemo.appConfig
-                        )
-                    }
+                guard let workspace else {
                     throw NSError(
                         domain: "MiniProgram",
                         code: -10,
                         userInfo: [NSLocalizedDescriptionKey: "当前未连接微信，无法从微信 CDN 下载远程小程序；可点击下方备用网页或运行内置演示小程序。"]
                     )
                 }
-                return try await workspace!.launchMiniProgram(info)
+                return try await workspace.launchMiniProgram(info)
             },
             assetLoader: { sessionId, path in
                 if sessionId == "offline_demo" {
@@ -66,30 +64,11 @@ struct MiniProgramLaunchSheet: View {
             },
             bridgeHandler: { sessionId, method, paramsJSON in
                 if sessionId == "offline_demo" {
-                    if method == "getPhoneNumberPrepare" {
-                        return MiniProgramBridgeResult(
-                            ok: true,
-                            resultJSON: #"{"token":"demo_token","appName":"LiteTalk 演示","appIconUrl":"","maskedMobile":"138****0000","subLabel":"微信绑定号码","errMsg":"getPhoneNumberPrepare:ok"}"#
-                        )
-                    }
-                    if method == "getPhoneNumberConfirm" {
-                        let allow = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8)) as? [String: Any])?["allow"] as? Bool ?? false
-                        if allow {
-                            return MiniProgramBridgeResult(
-                                ok: true,
-                                resultJSON: #"{"errMsg":"getPhoneNumber:ok","code":"demo_phone_code","encryptedData":"demo_encrypted_phone_data","iv":"demo_phone_iv"}"#
-                            )
-                        }
-                        return MiniProgramBridgeResult(
-                            ok: false,
-                            resultJSON: #"{"errMsg":"getPhoneNumber:fail user deny","errno":1400001}"#,
-                            error: "user deny"
-                        )
-                    }
-                    return MiniProgramBridgeResult(
-                        ok: true,
-                        resultJSON: #"{"errMsg":"\#(method):ok","code":"offline_demo_code"}"#
-                    )
+                    // The built-in example only posts UI events. Never return login,
+                    // phone or payment credentials, even as mock success.
+                    return MiniProgramBridgeResult(ok: false,
+                        resultJSON: #"{"errMsg":"offlineDemo:fail unsupported"}"#,
+                        error: "离线演示不支持微信账号操作")
                 }
                 guard let workspace else {
                     return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"offline"}"#, error: "offline")
@@ -97,26 +76,374 @@ struct MiniProgramLaunchSheet: View {
                 return await workspace.invokeMiniProgramBridge(sessionId: sessionId, method: method, paramsJSON: paramsJSON)
             },
             onFallbackWebURL: onFallbackWebURL,
-            onShareCard: { req in
-                #if canImport(UIKit)
-                let summary = "\(req.title) (小程序: \(req.appId)\(req.path.isEmpty ? "" : " · \(req.path)"))"
-                let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-                var topVC = (scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first)?.rootViewController
-                while let next = topVC?.presentedViewController {
-                    topVC = next
+            onShareCard: { request, finish in
+                guard let workspace, let store = workspace.inbox,
+                      let lease = workspace.foregroundInboxScope(store: store),
+                      request.account == workspace.account else {
+                    return AnyView(Text("微信会话已变更").onAppear { finish(.unavailable) })
                 }
-                if let topVC {
-                    let ac = UIActivityViewController(activityItems: [summary], applicationActivities: nil)
-                    if let pop = ac.popoverPresentationController {
-                        pop.sourceView = topVC.view
-                        pop.sourceRect = CGRect(x: topVC.view.bounds.midX, y: topVC.view.bounds.midY, width: 1, height: 1)
-                    }
-                    topVC.present(ac, animated: true)
+                return AnyView(MiniProgramSharePanel(workspace: workspace, store: store, lease: lease,
+                                                     request: request, finish: finish).id(request.id))
+            },
+            onChooseAttachments: { request,finish in
+                guard let workspace,let store = workspace.inbox,request.account == workspace.account,
+                      let lease = workspace.foregroundInboxScope(store:store),workspace.canAccessPairingData else {
+                    return AnyView(Text("微信会话已变更").onAppear { finish(.cancelled) })
                 }
-                #endif
+                return AnyView(MiniProgramAttachmentPanel(workspace:workspace,store:store,lease:lease,
+                                                          request:request,finish:finish).id(request.id))
             },
             onDismiss: { dismiss() }
         )
+    }
+}
+
+/// Native UI owns selection. It never accepts a thread, a message key, a URL
+/// or a search term from a Mini Program. No automatic media download.
+@MainActor
+private struct MiniProgramAttachmentPanel: View {
+    let workspace: NativeWorkspace
+    let store: DemoStore
+    let lease: UUID
+    let request: MiniProgramAttachmentRequest
+    let finish: @MainActor (MiniProgramAttachmentOutcome) -> Void
+    @State private var showingChats = false
+    @State private var conversation: Chat?
+    @State private var query = ""
+    @State private var selected = Set<UUID>()
+    @State private var completed = false
+    @State private var copying = false
+    @State private var error: String?
+
+    private struct Choice: Identifiable, Sendable {
+        let staging: AttachmentStaging
+        let location: URL
+        let name: String
+        let count: UInt64
+        let timestamp: TimeInterval
+        var id: UUID { staging.id }
+        func frozen(limit: Int) throws -> MiniProgramPickedAttachment {
+            let bytes = try staging.readBoundedCopy(at: location, confirmedBytes: count, maximum: limit)
+            return MiniProgramPickedAttachment(id: id, name: name, data: bytes)
+        }
+    }
+    private var current: Bool {
+        !completed && workspace.account == request.account && workspace.canAccessPairingData
+            && workspace.inbox === store && workspace.foregroundInboxScope(store: store) == lease
+    }
+
+    private func choices(_ chat: Chat) -> [Choice] {
+        guard current, store.canReadLocalThread(chat.id), workspace.permitsOrdinaryMessage(to: chat.id),
+            store.localArchiveThreads().contains(where: { $0.id == chat.id })
+        else { return [] }
+        var choices = [Choice]()
+        var used = Set<UUID>()
+        for entry in workspace.automaticMediaCache.entries.reversed() where entry.item.key.threadID == chat.id {
+            let key = entry.item.key
+            guard let row = store.localReadMessage(key, thread: chat.id), !row.body.contains("XME1:"),
+                !store.isRecalled(key), entry.copy.matches(entry.item.offer)
+            else { continue }
+            let item: Choice
+            switch (entry.item.offer, entry.copy) {
+            case (.file(let file), .file(let copy)):
+                guard file.isValid, row.attachedFile == file, PrivateMessageCodec.id(for: file.name) == nil else {
+                    continue
+                }
+                item = .init(
+                    staging: copy, location: copy.url, name: file.name, count: copy.expectedBytes,
+                    timestamp: row.timestamp)
+            case (.original(let picture, _), .original(let copy)):
+                guard row.attachedImage == picture, copy.format != .wxgf else { continue }
+                item = .init(
+                    staging: copy.staging, location: copy.url, name: "图片." + copy.format.rawValue,
+                    count: copy.byteCount, timestamp: row.timestamp)
+            case (.movie(let video, _), .movie(let copy)):
+                guard row.attachedVideo == video else { continue }
+                item = .init(
+                    staging: copy.staging, location: copy.url, name: copy.url.lastPathComponent,
+                    count: copy.byteCount, timestamp: row.timestamp)
+            default: continue
+            }
+            if (1...UInt64(request.limit)).contains(item.count), item.timestamp.isFinite,
+                request.accepts(item.name), used.insert(item.id).inserted
+            {
+                choices.append(item)
+            }
+        }
+        return choices
+    }
+
+    private func end(_ result: MiniProgramAttachmentOutcome) {
+        guard !completed else { return }
+        completed = true
+        finish(result)
+    }
+
+    private func confirm(_ chat: Chat) {
+        guard current, !copying, !selected.isEmpty, selected.count <= request.count else { return }
+        let authorized = choices(chat).filter { selected.contains($0.id) }
+        guard authorized.count == selected.count, authorized.reduce(0, { $0 + $1.count }) <= UInt64(request.limit)
+        else {
+            error = "附件已失效或总大小超过 100 MB，请重新选择。"
+            selected.removeAll()
+            return
+        }
+        copying = true
+        let maximum = request.limit
+        Task { @MainActor in
+            let result = await Task.detached(priority: .userInitiated) { () -> [MiniProgramPickedAttachment]? in
+                try? authorized.map { try $0.frozen(limit: maximum) }
+            }.value
+            guard current, !Task.isCancelled, conversation?.id == chat.id else { end(.cancelled); return }
+            let verified = choices(chat).filter { selected.contains($0.id) }
+            guard let result, Set(verified.map(\.id)) == selected else {
+                copying = false
+                selected.removeAll()
+                error = "无法确认附件，可能已被撤回或清理。"
+                return
+            }
+            end(.selected(result))
+        }
+    }
+
+    @ViewBuilder private func files(_ chat: Chat) -> some View {
+        let available = choices(chat)
+        Section(chat.title) {
+            Button("重新选择会话") {
+                conversation = nil; selected.removeAll(); error = nil
+            }
+            if available.isEmpty { Text("没有符合条件的本地附件").foregroundStyle(.secondary) }
+            ForEach(available) { item in
+                Button {
+                    if !selected.insert(item.id).inserted { selected.remove(item.id) }
+                } label: {
+                    HStack {
+                        Image(systemName: selected.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: item.name).lineLimit(2)
+                            Text(
+                                "\(Date(timeIntervalSince1970:item.timestamp).formatted(date:.abbreviated,time:.shortened)) · \(ByteCountFormatter.string(fromByteCount:Int64(item.count),countStyle:.file))"
+                            )
+                            .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }.disabled(!selected.contains(item.id) && selected.count >= request.count)
+            }
+        }
+        Section {
+            if let error { Text(error).foregroundStyle(.red) }
+            Button("确认提供选中的 \(selected.count) 个附件") { confirm(chat) }
+                .disabled(selected.isEmpty || !current || copying)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("「\(request.title)」只能收到你确认的附件名称和内容，最多 \(request.count) 个。不会提供会话列表或聊天记录。")
+                    if !showingChats {
+                        Button("从聊天中选择") { showingChats = true }
+                    }
+                    Button("从系统「文件」中选择") { end(.systemFiles) }
+                } footer: {
+                    Text("仅列出已下载的普通文件、图片原图和视频。不会自动下载。")
+                }
+                if showingChats, current {
+                    if let chat = conversation {
+                        files(chat)
+                    } else {
+                        Section("选择会话") {
+                            TextField("搜索会话", text: $query)
+                            ForEach(
+                                store.pickableConversations(query, scope: .all, excluding: []).filter {
+                                    $0.id != request.account && workspace.permitsOrdinaryMessage(to: $0.id)
+                                }
+                            ) { chat in
+                                Button {
+                                    conversation = chat
+                                } label: {
+                                    Label(chat.title, systemImage: chat.group ? "person.2" : "person")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .disabled(copying || !current)
+            .navigationTitle("选择聊天附件")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { end(.cancelled) } } }
+        }
+        .onChange(of: current) { _, isValid in if !isValid { end(.cancelled) } }
+        .onDisappear { end(.cancelled) }
+    }
+}
+
+/// A JS callback cannot supply a recipient, an account, a raw app message or a publish audience.
+@MainActor
+private struct MiniProgramSharePanel: View {
+    let workspace: NativeWorkspace
+    let store: DemoStore
+    @State var lease: UUID
+    let request: MiniProgramRuntimeState.MiniProgramShareRequest
+    let finish: @MainActor (MiniProgramShareOutcome) -> Void
+    @State private var query = ""
+    @State private var recipient: Chat?
+    @State private var submitting = false
+    @State private var completed = false
+    @State private var draft = MomentDraft(visibility: .onlyMe)
+    @State private var pending: [MomentsPending]?
+    private let ledger = MomentsSubmissionLedger.device
+
+    private var current: Bool {
+        workspace.account == request.account && workspace.foregroundInboxScope(store: store) == lease
+            && workspace.canAccessPairingData
+    }
+
+    private func complete(_ result: MiniProgramShareOutcome) {
+        guard !completed else { return }
+        completed = true
+        finish(result)
+    }
+
+    private func eligible(_ chat: Chat) -> Bool {
+        chat.id != request.account && store.canMessageIdentity(chat.id) && workspace.permitsOrdinaryMessage(to: chat.id)
+    }
+
+    private func refreshLedger() {
+        pending = try? ledger.read().filter { $0.account == request.account && $0.kind == "publish" }
+    }
+
+    private func merge(_ feed: MomentsSnapshot?, post: MomentPost?) {
+        let target = workspace.momentsFeed
+        guard current, target.account == request.account else { return }
+        if let feed, feed.account == request.account, feed.valid {
+            target.snapshot = target.retainingHistory(feed)
+        }
+        if let post, post.valid, post.publisher == request.account {
+            let one = MomentsSnapshot(account: request.account, posts: [post],
+                                      canLoadMore: target.snapshot?.canLoadMore ?? false,
+                                      limited: target.snapshot?.limited ?? false)
+            target.snapshot = target.retainingHistory(one)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if request.isTimeline {
+                MomentComposer(
+                    workspace: workspace, draft: $draft, ledger: ledger, ledgerAvailable: pending != nil,
+                    hasPendingPublish: pending?.isEmpty != true,
+                    onPublished: { feed, post in
+                        merge(feed, post: post)
+                        return false // The local feed is refreshed, not a durable archive receipt.
+                    },
+                    onPendingChanged: refreshLedger,
+                    onReconcilePending: {
+                        guard current, let record = pending?.first, record.id == activePublication else { return }
+                        let result = await workspace.reconcilePendingMoment(record, ledger: ledger)
+                        if case .resolved(_, let post, _, let feed) = result { merge(feed, post: post) }
+                        refreshLedger()
+                    },
+                    onNotice: { _ in },
+                    miniProgramLease: lease, finishMiniProgram: complete,
+                    onMiniProgramSubmission: { activePublication = $0 }
+                )
+                .onAppear {
+                    if draft.shareCard == nil { draft.shareCard = .miniProgram(request) }
+                    refreshLedger()
+                }
+            } else {
+                NavigationStack {
+                    List {
+                        Section("小程序 · \(request.name)") {
+                            Text(verbatim: request.title).font(.headline)
+                            if !request.desc.isEmpty { Text(verbatim: request.desc) }
+                            Text(verbatim: request.username).font(.caption.monospaced())
+                            Text(verbatim: request.path).font(.caption.monospaced())
+                        }
+                        if let recipient {
+                            Section("确认接收方") {
+                                Text(verbatim: recipient.title)
+                                Text(verbatim: recipient.id).font(.caption.monospaced())
+                                Button("重新选择") { self.recipient = nil }
+                                Button(recipient.group ? "确认发送给该群聊" : "确认发送给该朋友") {
+                                    guard current, !submitting, !completed, eligible(recipient) else { return }
+                                    submitting = true
+                                    Task { @MainActor in
+                                        complete(await submit(recipient))
+                                    }
+                                }
+                                .disabled(!current || !eligible(recipient))
+                                if submitting { ProgressView("正在提交，请勿重复发送") }
+                            }
+                        } else if current {
+                            Section("选择一个朋友或群聊") {
+                                TextField("搜索", text: $query)
+                                let chats = store.pickableConversations(query, scope: .all, excluding: []).filter(eligible)
+                                if chats.isEmpty { Text("没有可选的会话").foregroundStyle(.secondary) }
+                                ForEach(chats) { chat in
+                                    Button {
+                                        recipient = chat
+                                    } label: {
+                                        Label(chat.title, systemImage: chat.group ? "person.2" : "person")
+                                    }
+                                }
+                            }
+                        } else {
+                            Text("微信会话不可用")
+                        }
+                    }
+                    .navigationTitle("转发小程序")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("取消") { complete(.cancelled) }
+                        }
+                    }
+                    .disabled(submitting || completed)
+                }
+            }
+        }
+        .onChange(of: workspace.lease) { _, newLease in
+            if newLease != lease { complete(submitting || activePublication != nil ? .uncertain : .unavailable) }
+        }
+    }
+
+    @State private var activePublication: UUID?
+
+    private func submit(_ chat: Chat) async -> MiniProgramShareOutcome {
+        guard current, !Task.isCancelled, !completed, !request.isTimeline,
+              let owner = workspace.link, !workspace.syncing, workspace.receptionGeneration != 0,
+              self.recipient?.id == chat.id, eligible(chat),
+              store.pickableConversations(query, scope: .all, excluding: []).contains(where: {
+                  $0.id == chat.id && $0.title == chat.title && $0.group == chat.group
+              }) else { return .unavailable }
+        let operation = request.id.uuidString.lowercased()
+        let generation = workspace.receptionGeneration
+        let card: [String: Any] = [
+            "session_id": request.sessionId, "app_id": request.appId, "username": request.username,
+            "version": request.version, "title": request.title, "description": request.desc,
+            "path": request.path, "thumb_url": request.imageUrl
+        ]
+        workspace.activeScopedSends += 1
+        defer { workspace.activeScopedSends -= 1 }
+        do {
+            let receipt = try await owner.call([
+                "action": "send_mini_program_card", "generation": generation, "operation": operation,
+                "client_id": TextDelivery.protocolID(for: operation),
+                "created_at": UInt32(clamping: Int(Date().timeIntervalSince1970)),
+                "account": request.account, "recipient": chat.id, "confirmed_recipient": chat.id, "card": card
+            ])
+            guard current, workspace.receiving(owner, lease, generation),
+                  workspace.acceptsRead(receipt, owner: owner, request: lease) else { return .uncertain }
+            switch receipt.kind {
+            case "accepted" where TextDelivery.validServerID(receipt.serverID): return .accepted
+            case "not_submitted": return .unavailable
+            case "rejected": return .rejected
+            default: return .uncertain
+            }
+        } catch { return .uncertain }
     }
 }
 

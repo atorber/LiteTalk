@@ -13,6 +13,13 @@ private final class RestoreFixtureDisk: InboxPersistence {
 @main @MainActor
 private enum ForegroundRestoreChecks {
     static func main() {
+        var renewal = SessionRenewalEvidence()
+        precondition(renewal.claim("newSync"))
+        renewal.accepted("heartbeat")
+        precondition(!renewal.claim("newSync"))
+        precondition(renewal.claim("heartbeat"))
+        renewal.accepted("newSync")
+        precondition(renewal.claim("newSync") && !renewal.claim("heartbeat"))
         var gate = ForegroundReturnRestore()
         precondition(!gate.claim(permitted: true, blockedByLocalWork: false), "never restore before foreground")
         gate.foreground()

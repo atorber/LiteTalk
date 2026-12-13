@@ -65,12 +65,14 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
         entry.nickname.as_deref(),
         entry.alias.as_deref(),
     );
-    // ModContact full pronunciations, not initials. Malformed or missing
+    // Keep full pronunciations and initials distinct. Malformed or missing
     // optional fields must not discard an otherwise usable authenticated contact.
     use wechat_protocol::protobuf as p;
     if let Ok(fields) = p::decode(&entry.raw) {
         for (number, key, source) in [
+            (3, "nicknameInitials", "nickname"),
             (4, "nicknamePinyin", "nickname"),
+            (11, "remarkInitials", "remark"),
             (12, "remarkPinyin", "remark"),
         ] {
             if view.get(source).is_none() {
@@ -88,6 +90,15 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
                 view[key] = json!(value);
             }
         }
+        if !requested.contains('@') && !peer_identity::is_builtin_peer(requested) {
+            let description = p::optional_data(&fields, 59)
+                .ok()
+                .flatten()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            if let Some(value) = label(description) {
+                view["contactDescription"] = json!(value);
+            }
+        }
     }
     if !peer_identity::is_builtin_peer(requested)
         && (!requested.contains('@') || requested.ends_with("@chatroom"))
@@ -99,9 +110,20 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
             if let Some(muted) = flags.muted {
                 view["muted"] = json!(muted);
             }
+            if let Some(folded) = flags.group_folded.or(flags.direct_folded) {
+                view["folded"] = json!(folded);
+            }
         }
     }
     if !peer_identity::is_builtin_peer(requested) && !requested.contains('@') {
+        let star = wechat_protocol::ContactMark::Star.bit();
+        let block = wechat_protocol::ContactMark::Block.bit();
+        if let Some(flag) =
+            wechat_ext_compat::contact_ops::primary_flags_covering(entry, star | block)
+        {
+            view["starred"] = json!(flag & star != 0);
+            view["blocked"] = json!(flag & block != 0);
+        }
         if let Ok(extras) = wechat_ext_compat::contact_ops::contact_profile_extras(entry) {
             if let Some(sex) = extras.sex {
                 view["sex"] = json!(sex);
@@ -181,6 +203,15 @@ pub(crate) fn openim_view(row: &wechat_protocol::OpenImContact) -> Value {
     view
 }
 
+pub(crate) fn openim_room_view(row: &wechat_protocol::openim::OpenImChatroomRecord) -> Value {
+    let mut view = names(&row.username, None, Some(&row.nickname), None);
+    if let Some(digest) = avatar_digest(Some(&row.small_avatar_url)) {
+        view["avatarDigest"] = json!(digest);
+    }
+    view["openIMRoomSaved"] = json!(row.local_type() == 1);
+    view
+}
+
 pub(crate) fn openim_detail_view(detail: &OpenImContactDetail, corp_name: Option<&str>) -> Value {
     let mut view = names(
         &detail.username,
@@ -189,6 +220,10 @@ pub(crate) fn openim_detail_view(detail: &OpenImContactDetail, corp_name: Option
         None,
     );
     view["isOpenIM"] = json!(true);
+    if let Some(flag) = detail.contact_type {
+        view["starred"] = json!(flag & wechat_protocol::ContactMark::Star.bit() != 0);
+        view["blocked"] = json!(flag & wechat_protocol::ContactMark::Block.bit() != 0);
+    }
     if let Some(digest) = avatar_digest(detail.small_avatar_url.as_deref()) {
         view["avatarDigest"] = json!(digest);
     }
@@ -324,7 +359,7 @@ pub unsafe extern "C" fn xm_conversation_peer_family(input: *const u8, len: usiz
     let Ok(id) = std::str::from_utf8(std::slice::from_raw_parts(input, len)) else {
         return 0;
     };
-    if !identity(id) {
+    if !identity(id) || peer_identity::ambiguous_group_peer(id) {
         return 0;
     }
     if peer_identity::is_builtin_peer(id) {
@@ -496,10 +531,14 @@ mod tests {
                 wrap(4, b"chongqing"),
                 wrap(11, b"o"),
                 wrap(12, b"ou"),
+                p::bytes(59, b"colleague"),
             ])
             .unwrap(),
         };
         assert_eq!(contact_view(&row)["nicknamePinyin"], "chongqing");
+        assert_eq!(contact_view(&row)["nicknameInitials"], "cq");
+        assert_eq!(contact_view(&row)["remarkInitials"], "o");
+        assert_eq!(contact_view(&row)["contactDescription"], "colleague");
         assert_eq!(contact_view(&row)["remarkPinyin"], "ou");
         row.remark = None;
         assert!(contact_view(&row).get("remarkPinyin").is_none());

@@ -12,6 +12,7 @@ struct GroupManagementPanel: View {
     @State private var showQRCode = false
     @State private var showAnnouncementEditor = false
     @State private var announcementDraft = ""
+    @State private var confirmingPublication = false
     @State private var showRemarkEditor = false
     @State private var remarkDraft = ""
     @State private var savedToContacts = false
@@ -32,6 +33,15 @@ struct GroupManagementPanel: View {
         if let detail = store.groupAnnouncement(chat.id) { return detail.text }
         return snapshot?.announcementDetail == nil ? snapshot?.announcement : nil
     }
+    private var canPublish: Bool {
+        guard canEdit, let snapshot, snapshot.canRemove, snapshot.announcement != nil else { return false }
+        return store.canClearGroupAnnouncement(from: snapshot)
+    }
+
+    private var publication: GroupChange {
+        GroupChange(.publishAnnouncement, room: chat.id, name: announcementDraft)
+    }
+
     private var canClearAnnouncement: Bool {
         guard let snapshot else { return false }
         return snapshot.canRemove && snapshot.announcement?.isEmpty == false &&
@@ -372,8 +382,19 @@ struct GroupManagementPanel: View {
         NavigationStack {
             Form {
                 Section(AppLanguage.text("群公告")) {
-                    TextEditor(text: $announcementDraft)
-                        .frame(minHeight: 160)
+                    if canPublish {
+                        TextEditor(text: $announcementDraft)
+                            .frame(minHeight: 160)
+                        let count = publication.name?.unicodeScalars.count ?? 0
+                        Text("\(count) / 2000").monospacedDigit().font(.caption)
+                            .foregroundStyle(count > 2000 ? Color.red : .secondary)
+                    } else {
+                        Text(announcement ?? AppLanguage.text("请先刷新群公告"))
+                            .textSelection(.enabled)
+                        Text(announcementNeedsRefresh ? AppLanguage.text("请刷新后再编辑") :
+                             AppLanguage.text("仅群主和管理员可以发布群公告"))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
                 if canClearAnnouncement {
                     Section {
@@ -391,11 +412,22 @@ struct GroupManagementPanel: View {
                     Button(AppLanguage.text("取消")) { showAnnouncementEditor = false }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(AppLanguage.text("发布")) {
-                        Task { await publishAnnouncement() }
+                    if canPublish, let snapshot {
+                        Button(AppLanguage.text("发布")) { confirmingPublication = true }
+                            .disabled(!snapshot.permits(publication, own: workspace.account))
                     }
-                    .disabled(busy || announcementDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+            }
+            .confirmationDialog(AppLanguage.text("确认向全体群成员发布公告？"),
+                                isPresented: $confirmingPublication, titleVisibility: .visible) {
+                Button(AppLanguage.text("确认发布")) {
+                    guard canPublish, let snapshot, snapshot.permits(publication, own: workspace.account) else { return }
+                    showAnnouncementEditor = false
+                    submit(publication, from: snapshot)
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) {}
+            } message: {
+                Text(verbatim: chat.title)
             }
         }
     }
@@ -413,6 +445,8 @@ struct GroupManagementPanel: View {
                     Text(AppLanguage.text("备注"))
                 } footer: {
                     Text(AppLanguage.text("群聊的备注仅自己可见"))
+                    Text("\(remarkDraft.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count) / 256 字节")
+                        .monospacedDigit()
                 }
             }
             .navigationTitle(AppLanguage.text("备注"))
@@ -425,23 +459,9 @@ struct GroupManagementPanel: View {
                     Button(AppLanguage.text("保存")) {
                         Task { await saveRemark() }
                     }
-                    .disabled(busy || remarkDraft.utf8.count > 512)
+                    .disabled(busy || !GroupChange.validRemark(remarkDraft.trimmingCharacters(in: .whitespacesAndNewlines)))
                 }
             }
-        }
-    }
-
-    private func publishAnnouncement() async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
-        switch await workspace.setGroupAnnouncement(room: chat.id, text: announcementDraft) {
-        case .success:
-            showAnnouncementEditor = false
-            notice = AppLanguage.text("群公告已发布")
-            await load()
-        case .failure(let err):
-            notice = err.message
         }
     }
 
@@ -476,7 +496,8 @@ struct GroupManagementPanel: View {
 
     private func submit(_ change: GroupChange, from baseline: GroupManagementSnapshot) {
         guard canEdit, snapshot == baseline, baseline.permits(change, own: workspace.account),
-              change.kind != .clearAnnouncement || canClearAnnouncement else { return }
+              change.kind != .clearAnnouncement || canClearAnnouncement,
+              change.kind != .publishAnnouncement || canPublish else { return }
         editing = nil
         busy = true
         notice = nil

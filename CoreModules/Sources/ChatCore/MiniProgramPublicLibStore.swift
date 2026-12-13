@@ -45,8 +45,38 @@ public final class MiniProgramPublicLibStore: @unchecked Sendable {
         }
     }
 
+    /// Preflight just the optional SDKs used by canIUse. Absence is normal;
+    /// never store a missing-library shim as a genuine script. Sources are
+    /// exclusively the build-time /__publiclib__/ namespace.
+    static let capabilityLibraries: Set<String> = ["WACloud.js", "WAAppAd.js"]
+    static func optionalText(_ payload: MiniProgramAssetPayload, name: String) -> String? {
+        let mime = payload.mime.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased()
+        guard capabilityLibraries.contains(name), ["application/javascript", "text/javascript"].contains(mime ?? ""),
+            payload.bodyBase64.utf8.count <= 45_000_000, let bytes = Data(base64Encoded: payload.bodyBase64),
+            bytes.count <= 32 * 1024 * 1024, let value = String(data: bytes, encoding: .utf8),
+            !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !value.contains("\0")
+        else { return nil }
+        return value
+    }
+
+    func loadCapabilities(sessionId: String, assetLoader: @escaping MiniProgramAssetLoader) async {
+        await withTaskGroup(of: (String, String)?.self) { group in
+            for name in Self.capabilityLibraries where getCached(name) == nil {
+                group.addTask {
+                    guard !Task.isCancelled, let payload = try? await assetLoader(sessionId, "/__publiclib__/" + name),
+                        let text = Self.optionalText(payload, name: name)
+                    else { return nil }
+                    return (name, text)
+                }
+            }
+            for await hit in group {
+                if !Task.isCancelled, let (name, text) = hit { setCached(name, value: text) }
+            }
+        }
+    }
+
     public func text(for name: String) -> String? {
-        getCached(normalizeName(name))
+        Self.normalizedName(name).flatMap(getCached)
     }
 
     public func loadText(
@@ -54,27 +84,32 @@ public final class MiniProgramPublicLibStore: @unchecked Sendable {
         sessionId: String,
         assetLoader: @escaping MiniProgramAssetLoader
     ) async throws -> String {
-        let key = normalizeName(name)
+        guard let key = Self.normalizedName(name) else { throw CocoaError(.fileReadInvalidFileName) }
         if let hit = getCached(key) { return hit }
         guard let payload = try await assetLoader(sessionId, "/__publiclib__/\(key)"),
               let data = Data(base64Encoded: payload.bodyBase64),
-              let text = String(data: data, encoding: .utf8) else {
+              let text = String(data: data, encoding: .utf8), !text.isEmpty else {
             throw NSError(
                 domain: "MiniProgramPublicLib",
                 code: -2,
                 userInfo: [NSLocalizedDescriptionKey: "Missing publicLib/\(key)"]
             )
         }
+        if Self.capabilityLibraries.contains(key),Self.optionalText(payload,name:key) == nil {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         setCached(key, value: text)
         return text
     }
 
-    private func normalizeName(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func normalizedName(_ raw: String) -> String? {
+        var s = String(raw.prefix(while: { $0 != "?" })).trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasPrefix("/") { s.removeFirst() }
         if s.hasPrefix("__publiclib__/") {
             s.removeFirst("__publiclib__/".count)
         }
+        guard s.count <= 100, s == "version.json" ||
+            s.range(of: #"^WA[A-Za-z0-9_-]+\.(js|html)$"#, options: .regularExpression) != nil else { return nil }
         return s
     }
 

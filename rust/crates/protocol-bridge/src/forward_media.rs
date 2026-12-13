@@ -32,6 +32,71 @@ impl std::fmt::Debug for Media {
     }
 }
 
+/// Authenticated download material never enters RecordDataItem or the FFI.
+pub(crate) struct CopyPlan {
+    pub data: wechat_protocol::media::TpMediaDescriptor,
+    pub thumb: Option<wechat_protocol::media::TpMediaDescriptor>,
+}
+
+fn copyable(plan: Option<DownloadPlan>, now: u64) -> Option<wechat_protocol::media::TpMediaDescriptor> {
+    use wechat_protocol::media::MAX_NATIVE_UPLOAD_BYTES;
+    let DownloadPlan::Tp(desc) = plan? else { return None; };
+    (desc.expires_at.is_none_or(|t| t > now)
+        && desc.expected_bytes.is_none_or(|size| size > 0 && size <= MAX_NATIVE_UPLOAD_BYTES as u64))
+        .then_some(desc)
+}
+
+impl CopyPlan {
+    pub(crate) async fn transfer(
+        self, item: &mut RecordDataItem, destination: &str,
+        transport: &wechat_protocol::transport::ProtocolTransport,
+        cdn: &crate::native_transport::BoundCdn,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        use wechat_protocol::media::{fetch_tp_media_async, MediaQuality, PreparedUpload, MAX_NATIVE_UPLOAD_BYTES};
+        let clock = transport.clock.as_ref();
+        for (thumb, source) in [(false, Some(self.data)), (true, self.thumb)] {
+            let Some(source) = source else { continue };
+            check()?;
+            let raw = fetch_tp_media_async(&source, transport.http.as_ref(), clock, |position, total| {
+                check()?;
+                ensure!(position <= MAX_NATIVE_UPLOAD_BYTES as u64 + 16 &&
+                    total.is_none_or(|n| n <= MAX_NATIVE_UPLOAD_BYTES as u64 + 16), "record object too large");
+                Ok(())
+            }).await?;
+            check()?;
+            let bytes = zeroize::Zeroizing::new(raw.bytes);
+            ensure!(!bytes.is_empty() && bytes.len() <= MAX_NATIVE_UPLOAD_BYTES
+                && raw.advertised_size_matches != Some(false), "invalid record media");
+            let (quality, name) = match (thumb, item.datatype) {
+                (true, _) | (false, 2) => {
+                    ensure!(image::guess_format(&bytes).is_ok() || bytes.starts_with(b"wxgf"), "not a picture");
+                    (MediaQuality::Original, if thumb { "thumb.jpg" } else { "photo.jpg" })
+                }
+                (false, 4) => {
+                    ensure!(wechat_media::inspect_video_container(&bytes).ok() == Some("video/mp4"), "not mp4");
+                    (MediaQuality::Video, "video.mp4")
+                }
+                (false, 8) => (MediaQuality::File, item.data_title.as_deref().context("missing file name")?),
+                _ => anyhow::bail!("invalid reupload kind"),
+            };
+            let upload = PreparedUpload::prepare(&bytes, quality, name, destination)?;
+            drop(bytes);
+            check()?;
+            let result = cdn.upload_with_progress_async(&upload, cdn.http.as_ref(), clock, |_, _| check()).await?;
+            check()?;
+            ensure!(result.plaintext_bytes == upload.plaintext_bytes && result.md5 == upload.md5
+                && result.sha256 == upload.sha256 && result.descriptor.aes_key == upload.aes_key
+                && !result.descriptor.file_id.is_empty(), "mismatched upload receipt");
+            let mut descriptor = result.descriptor;
+            descriptor.expected_bytes = Some(u64::from(result.plaintext_bytes));
+            descriptor.expected_md5 = Some(result.md5);
+            set_object(item, descriptor, thumb);
+        }
+        Ok(())
+    }
+}
+
 fn shareable(plan: Option<DownloadPlan>, now: u64) -> Option<MediaDescriptor> {
     match plan? {
         DownloadPlan::Cdn(d)
@@ -88,25 +153,46 @@ fn non_game(xml: &str) -> bool {
             || n.attribute("type")
                 .and_then(|s| s.trim().parse::<i32>().ok())
                 != Some(2)
-            || !n.attribute("md5").is_some_and(|s| {
-                [
-                    "9bd1281af3a31710a45b84d736363691",
-                    "08f223fa83f1ca34e143d1e580252c7c",
-                ]
-                .iter()
-                .any(|d| s.eq_ignore_ascii_case(d))
-            })
+            || !n.attribute("md5").is_some_and(game_digest)
     })
 }
 
+fn game_digest(value: &str) -> bool {
+    [
+        "9bd1281af3a31710a45b84d736363691",
+        "08f223fa83f1ca34e143d1e580252c7c",
+    ]
+    .iter()
+    .any(|d| value.eq_ignore_ascii_case(d))
+}
+
+// The protocol record writer accepts a typed emojiitem fragment. Rebuild only
+// the reviewed digest and numeric display metadata; never export the source
+// packet, a private CDN URL, TP authorization, text or an encryption key.
+pub(super) fn emoji_item(md5: &str, kind: u32, width: u32, height: u32) -> Option<String> {
+    if md5.len() != 32
+        || !md5.bytes().all(|b| b.is_ascii_hexdigit())
+        || game_digest(md5)
+        || width > 32768
+        || height > 32768
+    {
+        return None;
+    }
+    let md5 = md5.to_ascii_lowercase();
+    Some(format!(
+        concat!(
+            "<emojiitem><md5>{}</md5><uiemoticontype>{}</uiemoticontype>",
+            "<uigametype>0</uigametype><uigamecontent>0</uigamecontent>",
+            "<showrewardtips>0</showrewardtips><uiemoticonwidth>{}</uiemoticonwidth>",
+            "<uiemoticonheight>{}</uiemoticonheight></emojiitem>"
+        ),
+        md5, kind, width, height
+    ))
+}
+
 fn private_envelope(name: &str) -> bool {
-    name.strip_suffix(".xmepriv").is_some_and(|id| {
-        id.len() == 36
-            && id.bytes().enumerate().all(|(i, b)| match i {
-                8 | 13 | 18 | 23 => b == b'-',
-                _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
-            })
-    })
+    name.strip_suffix(".xmepriv")
+        .is_some_and(|id| crate::text_send::canonical_operation(id.as_bytes()))
 }
 
 impl Media {
@@ -121,6 +207,7 @@ impl Media {
         ensure!(
             !account.is_empty()
                 && !source.is_empty()
+                && !wechat_ext_compat::peer_identity::ambiguous_group_peer(source)
                 && account != source
                 && id
                     .parse::<u64>()
@@ -179,7 +266,7 @@ impl Media {
         account: &str,
         source: &str,
         item: &mut RecordDataItem,
-    ) -> Result<()> {
+    ) -> Result<Option<CopyPlan>> {
         let id = item
             .from_new_msg_id
             .as_deref()
@@ -254,19 +341,64 @@ impl Media {
                 let md5 = self.sticker_digest(&msg, account)?;
                 item.datatype = 37;
                 item.data_desc = Some("[Sticker]".into());
-                item.full_md5 = Some(md5);
-                return Ok(());
+                let doc = crate::message_projection::message_xml(&msg, account)
+                    .context("invalid sticker")?;
+                let root = doc.root_element();
+                use wechat_ext_compat::xml_read::{child, leaf};
+                let emoji = child(root, "emoji").filter(|e| {
+                    msg.message_type == 47
+                        && e.attribute("md5")
+                            .is_some_and(|v| v.eq_ignore_ascii_case(&md5))
+                });
+                let number = |key| {
+                    emoji
+                        .and_then(|e| e.attribute(key))
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0)
+                };
+                if msg.message_type == 49 {
+                    let app = if root.has_tag_name("appmsg") {
+                        Some(root)
+                    } else {
+                        child(root, "appmsg")
+                    };
+                    item.data_size = app
+                        .and_then(|app| child(app, "appattach"))
+                        .and_then(|a| child(a, "totallen"))
+                        .and_then(leaf)
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|v| *v > 0);
+                }
+                item.preserved_child_xml = Some(
+                    emoji_item(&md5, number("type"), number("width"), number("height"))
+                        .context("invalid sticker digest")?,
+                );
+                return Ok(None);
             }
         };
-        set_object(
-            item,
-            primary.context("no shareable full media object")?,
-            false,
-        );
+        let Some(primary) = primary else {
+            // Only a validated full TP source qualifies. Never replace the
+            // reviewed data with a thumbnail, placeholder, or unverified XML.
+            let tp = |plan| copyable(plan, now);
+            let (data, thumb) = match self.kind {
+                Kind::Photo => {
+                    let variant = |v| tp(crate::pictures::plan_for(packet, account, source, id, v));
+                    (variant(Variant::Standard).or_else(|| variant(Variant::Original)), variant(Variant::Thumbnail))
+                }
+                Kind::Video => (
+                    tp(crate::videos::plan_for(packet, account, source, id, CopyKind::Standard)),
+                    tp(crate::videos::poster_for(packet, account, source, id)),
+                ),
+                Kind::File => (tp(crate::attachments::plan_for(packet, account, source, id)), None),
+                Kind::Sticker => anyhow::bail!("invalid copy"),
+            };
+            return Ok(Some(CopyPlan { data: data.context("no shareable full media object")?, thumb }));
+        };
+        set_object(item, primary, false);
         if let Some(t) = thumb {
             set_object(item, t, true)
         }
-        Ok(())
+        Ok(None)
     }
 
     fn sticker_digest(&self, msg: &wire::AddMessage, account: &str) -> Result<String> {

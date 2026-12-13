@@ -196,6 +196,19 @@ fn is_transient_transport_error(error: &anyhow::Error) -> bool {
     })
 }
 
+// The upstream predicate is scoped to polling an already-issued challenge.
+fn classify_login_poll(error: anyhow::Error) -> SessionError {
+    if login_lan_error_reason(&error).is_none()
+        && ServiceRejected::find(&error).is_none()
+        && wechat_ext_rpc::ExtensionServiceRejected::find(&error).is_none()
+        && !wechat_ext_rpc::is_session_rejected_any(&error)
+        && wechat_protocol::is_retryable_login_poll_error(&error)
+    {
+        return SessionError::TransportUnavailable;
+    }
+    classify(error)
+}
+
 fn classify(error: anyhow::Error) -> SessionError {
     classify_error(&error)
 }
@@ -208,7 +221,7 @@ fn classify_error(error: &anyhow::Error) -> SessionError {
             SessionError::LanConfirmationFailed
         };
     }
-    if is_session_rejected(error) || wechat_ext_rpc::is_session_rejected_any(error) {
+    if wechat_ext_rpc::is_session_rejected_any(error) {
         return SessionError::ServiceRequiresApproval;
     }
     if is_transient_transport_error(error) {
@@ -911,7 +924,7 @@ impl NativePairing {
             }
             None => self.client.poll_login_async(attempt).await,
         }
-        .map_err(classify);
+        .map_err(classify_login_poll);
         if self.renewal.observe(result) && !attempt.qr_png.is_empty() {
             let expired = self.attempt.take().ok_or(SessionError::Terminal)?;
             if !allowed.load(Ordering::Acquire) {
@@ -1165,13 +1178,36 @@ impl RecallOutcome {
     }
 }
 
+fn valid_openim_lookup(id: &str) -> bool {
+    id.len() <= 256
+        && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+        && id
+            .split_once('@')
+            .is_some_and(|(name, ty)| !name.is_empty() && matches!(ty, "openim" | "im.chatroom"))
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct OpenImRead {
+    pub account: Option<String>,
+    pub contact_cursor: Vec<u8>,
+    pub refresh: Vec<String>,
+    pub refresh_only: bool,
+    pub notify: Option<u32>,
+    pub legacy: bool,
+}
+
 /// One account owner. The caller owns the projected inbox and its cursor.
 /// The caller also owns the durable outbox; this session admits a client ID at
 /// most once, even if a submitted operation has an ambiguous result.
 pub struct NativeSession {
     favorites_writes: HashSet<String>,
+    // The tag stream has its own authenticated cursor. Never give it to
+    // the item delta, a media-only session or another account.
+    favorite_tags: std::sync::Mutex<native_session_favorites::tags::Catalog>,
+    note_conflict: Arc<std::sync::Mutex<Option<favorite_notes::Conflict>>>,
     favorite_save_readback:
-        std::sync::Mutex<Option<native_session_favorites::PendingFavoriteReadback>>,
+        Arc<std::sync::Mutex<Option<native_session_favorites::PendingFavoriteReadback>>>,
     client: NativeClient,
     rpc: Arc<ExtensionRpcSession>,
     transport: ProtocolTransport,
@@ -1187,6 +1223,7 @@ pub struct NativeSession {
     contact_remarks: crate::contact_remark::State,
     contact_privacy: crate::contact_privacy::State,
     contact_removals: crate::contact_removal::State,
+    directory_guard: crate::contact_guard::Guard<()>,
     group_creations: crate::group_creation::State,
     group_management: crate::group_management::State,
     thread_preferences: crate::thread_preferences::State,
@@ -1199,6 +1236,8 @@ pub struct NativeSession {
     outgoing_calls: HashSet<String>,
     avatar_room: Option<crate::avatars::RoomProof>,
     direct_cdn: Option<Arc<AtomicBool>>,
+    video_cache: Arc<video_stream::Cache>,
+    channel_tickets: Arc<crate::channels_playback::TicketCache>,
     openim_corp_cache: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), String>>>,
     miniprogram_sessions: Arc<
         tokio::sync::Mutex<
@@ -1312,8 +1351,10 @@ impl NativeSession {
             transport,
             expected_account: expected.into(),
             sticker_library: crate::sticker_library::Library::default(),
+            note_conflict: Default::default(),
             favorites_writes: HashSet::new(),
-            favorite_save_readback: std::sync::Mutex::new(None),
+            favorite_tags: Default::default(),
+            favorite_save_readback: Default::default(),
             moments: crate::moments::State::default(),
             moments_http_profile,
             attempted_send: HashSet::new(),
@@ -1324,6 +1365,7 @@ impl NativeSession {
             contact_remarks: crate::contact_remark::State::default(),
             contact_privacy: crate::contact_privacy::State::default(),
             contact_removals: crate::contact_removal::State::default(),
+            directory_guard: Default::default(),
             group_creations: crate::group_creation::State::default(),
             group_management: crate::group_management::State::default(),
             thread_preferences: crate::thread_preferences::State::default(),
@@ -1336,6 +1378,8 @@ impl NativeSession {
             outgoing_calls: HashSet::new(),
             avatar_room: None,
             direct_cdn: None,
+            video_cache: Default::default(),
+            channel_tickets: Default::default(),
             openim_corp_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             miniprogram_sessions: Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -1357,8 +1401,10 @@ impl NativeSession {
             direct_cdn: self.direct_cdn.clone(),
             moments_http_profile: self.moments_http_profile.clone(),
             sticker_library: crate::sticker_library::Library::default(),
+            note_conflict: self.note_conflict.clone(),
             favorites_writes: HashSet::new(),
-            favorite_save_readback: std::sync::Mutex::new(None),
+            favorite_tags: Default::default(),
+            favorite_save_readback: self.favorite_save_readback.clone(),
             moments: crate::moments::State::default(),
             attempted_send: HashSet::new(),
             completed_files: crate::file_send_reuse::CompletedFiles::default(),
@@ -1368,6 +1414,7 @@ impl NativeSession {
             contact_remarks: crate::contact_remark::State::default(),
             contact_privacy: crate::contact_privacy::State::default(),
             contact_removals: crate::contact_removal::State::default(),
+            directory_guard: Default::default(),
             group_creations: crate::group_creation::State::default(),
             group_management: crate::group_management::State::default(),
             thread_preferences: crate::thread_preferences::State::default(),
@@ -1379,6 +1426,8 @@ impl NativeSession {
             incoming_auth: Default::default(),
             outgoing_calls: HashSet::new(),
             avatar_room: None,
+            video_cache: self.video_cache.clone(),
+            channel_tickets: self.channel_tickets.clone(),
             openim_corp_cache: self.openim_corp_cache.clone(),
             miniprogram_sessions: self.miniprogram_sessions.clone(),
             miniprogram_cache_dir: self.miniprogram_cache_dir.clone(),
@@ -1966,7 +2015,11 @@ impl NativeSession {
         }
         for peer in deleted {
             // The app still blocks new sends until it commits this same sync page.
-            self.contact_removals.settle(&peer, &false);
+            if crate::group_management::valid_room(&peer) {
+                self.group_management.departed(&peer);
+            } else {
+                self.contact_removals.settle(&peer, &false);
+            }
         }
         Ok(page)
     }
@@ -1975,7 +2028,8 @@ impl NativeSession {
         &self,
         cursor: &[u8],
         message_cursor: &[u8],
-        continuation: bool,
+        scene: wechat_protocol::openim::ContactSyncScene,
+        notify: u64,
         allowed: Arc<AtomicBool>,
         scope: Arc<AtomicBool>,
     ) -> Result<serde_json::Value, SessionError> {
@@ -1984,7 +2038,12 @@ impl NativeSession {
         if validate_cursor(cursor).is_err()
             || message_cursor.len() > MAX_CURSOR
             || (!message_cursor.is_empty() && wire::decode_cursor(message_cursor).is_err())
-            || (cursor.is_empty() && (message_cursor.is_empty() || continuation))
+            || (cursor.is_empty()
+                && (message_cursor.is_empty()
+                    || matches!(
+                        scene,
+                        wechat_protocol::openim::ContactSyncScene::Continuation
+                    )))
         {
             return Err(SessionError::InvalidPage);
         }
@@ -1998,7 +2057,7 @@ impl NativeSession {
         let before = current.clone();
         let batch = self
             .client
-            .contact_sync_guarded(cursor, message_cursor, continuation, move || {
+            .contact_sync_guarded(cursor, message_cursor, scene, notify, move || {
                 anyhow::ensure!(before(), "Contact sync scope ended");
                 Ok(())
             })
@@ -2244,20 +2303,31 @@ impl NativeSession {
                 Ok(found) => found,
                 Err(status) => return status,
             };
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(28),
-            self.client.send_contact_request_guarded(&input, move || {
-                if lease.current() && authorized.load(Ordering::Acquire) {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!("Contact authorization ended")
-                        .context(NativeRequestNotSubmitted))
-                }
-            }),
-        )
-        .await;
+        let check = move || {
+            if lease.current() && authorized.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("Contact authorization ended")
+                    .context(NativeRequestNotSubmitted))
+            }
+        };
+        let submit = async {
+            if input.target.username.ends_with("@openim") {
+                return crate::friends::send_wecom(&self.client, &input, check).await;
+            }
+            let reply = self
+                .client
+                .send_contact_request_guarded(&input, check)
+                .await?;
+            Ok(if reply.service_code == 0 {
+                Outcome::Accepted
+            } else {
+                Outcome::NeedsReview
+            })
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(28), submit).await;
         let outcome = match result {
-            Ok(Ok(reply)) if reply.service_code == 0 => Outcome::Accepted,
+            Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => Outcome::NotSubmitted,
             Ok(Err(error)) if is_session_rejected(&error) => Outcome::AuthorizationEnded,
             Ok(Err(error)) if wechat_protocol::ServiceRejected::find(&error).is_some() => {
@@ -2674,18 +2744,6 @@ impl NativeSession {
             let http = self.transport.http.as_ref();
             let clock = self.transport.clock.as_ref();
             let receipt = match route {
-                Route::Cdn(cdn, desc) if matches!(media, ReceivedMedia::TranscodedPicture) => {
-                    wechat_ext_compat::media_ext::download_verified_jpeg_to_async(
-                        &cdn,
-                        desc,
-                        cdn.http.as_ref(),
-                        clock,
-                        progress,
-                        &mut sink,
-                    )
-                    .await
-                    .map_err(classify_media_error)?
-                }
                 Route::Cdn(cdn, desc) => cdn
                     .download_to_with_progress_async(
                         desc,
@@ -2790,14 +2848,22 @@ impl NativeSession {
         let sources =
             crate::channels_playback::covers_for(packet, &self.expected_account, thread, id)
                 .ok_or(SessionError::InvalidPage)?;
-        let source = sources
-            .into_iter()
-            .find(|source| transport.permits(source))
-            .ok_or(SessionError::MediaUnavailable)?;
         let lease = self.client.account_lease().map_err(classify)?;
         let current = move || {
             lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
         };
+        Self::verified_channel_cover(sources, transport, current).await
+    }
+
+    async fn verified_channel_cover(
+        sources: Vec<String>,
+        transport: &crate::native_transport::ChannelsCoverHttp,
+        current: impl Fn() -> bool,
+    ) -> Result<Vec<u8>, SessionError> {
+        let source = sources
+            .into_iter()
+            .find(|source| transport.permits(source))
+            .ok_or(SessionError::MediaUnavailable)?;
         if !current() {
             return Err(SessionError::Terminal);
         }
@@ -2846,70 +2912,24 @@ impl NativeSession {
         };
         let watch = fence.clone();
         let fetch = async {
-            let page = self
-                .client
-                .channels_page_guarded(&post, fence.clone())
-                .await?;
-            let upstream = match self.client.channels_ticket_guarded(fence.clone()).await {
-                Ok(ticket) => {
-                    self.client
-                        .channels_media_guarded(&post, &ticket, &page, fence.clone())
-                        .await
-                }
-                Err(err) => Err(err),
-            };
-            drop(page);
-            match upstream {
-                Ok(material) => {
-                    let video = wechat_protocol::media::fetch_channels_video_async(
-                        &material,
-                        crate::channels_playback::MAX_BYTES,
-                        self.transport.http.as_ref(),
-                        |bytes, _| {
-                            fence()?;
-                            progress.store(bytes, Ordering::Release);
-                            Ok(())
-                        },
-                    )
-                    .await?;
+            let cap = crate::channels_playback::MAX_BYTES;
+            let video = crate::channels_playback::resolve_video(
+                &self.channel_tickets,
+                &self.client,
+                &self.rpc,
+                &post,
+                &fence,
+            )
+            .await?;
+            let bytes = video
+                .fetch(cap, self.transport.http.as_ref(), |bytes, _| {
                     fence()?;
-                    Ok::<_, anyhow::Error>(video.bytes)
-                }
-                Err(err) => {
-                    let text = format!("{err:#}");
-                    if text.contains("channels_route_unsupported")
-                        || text.contains("channels_unsupported_media")
-                        || text.contains("channels_detail_unreadable")
-                        || text.contains("channels_post_unavailable")
-                        || text.contains("channels_media_too_large")
-                    {
-                        let lenient =
-                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
-                                &self.rpc,
-                                &post,
-                                crate::channels_playback::MAX_BYTES,
-                                &fence,
-                            )
-                            .await?;
-                        let bytes =
-                            wechat_ext_compat::channels_ext::fetch_lenient_channels_video_async(
-                                &lenient,
-                                crate::channels_playback::MAX_BYTES,
-                                self.transport.http.as_ref(),
-                                |bytes, _| {
-                                    fence()?;
-                                    progress.store(bytes, Ordering::Release);
-                                    Ok(())
-                                },
-                            )
-                            .await?;
-                        fence()?;
-                        Ok(bytes)
-                    } else {
-                        Err(err)
-                    }
-                }
-            }
+                    progress.store(bytes, Ordering::Release);
+                    Ok(())
+                })
+                .await?;
+            fence()?;
+            Ok::<_, anyhow::Error>(bytes)
         };
         let fetched = tokio::select! {
             biased;
@@ -2952,78 +2972,27 @@ impl NativeSession {
             );
             Ok(())
         };
+        self.download_channels_post(post, sink, fence, progress)
+            .await
+    }
+
+    async fn download_channels_post(
+        &self,
+        post: wechat_protocol::ChannelsPost,
+        sink: &mut crate::attachment_sink::AttachmentSink,
+        fence: impl Fn() -> anyhow::Result<()> + Send + Clone,
+        progress: Arc<AtomicU64>,
+    ) -> Result<(u64, String), SessionError> {
+        fence().map_err(|_| SessionError::Terminal)?;
         let watch = fence.clone();
-        let resolve = async {
-            let page = self
-                .client
-                .channels_page_guarded(&post, fence.clone())
-                .await?;
-            let upstream = match self.client.channels_ticket_guarded(fence.clone()).await {
-                Ok(ticket) => {
-                    self.client
-                        .channels_media_guarded(&post, &ticket, &page, fence.clone())
-                        .await
-                }
-                Err(err) => Err(err),
-            };
-            drop(page);
-            match upstream {
-                Ok(material) => {
-                    let (raw_url, token) = material.transport();
-                    let advertised = material.file_size.or(material.cdn_file_size);
-                    if advertised.is_some_and(|sz| sz > crate::channels_playback::MAX_BYTES as u64)
-                    {
-                        let lenient =
-                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
-                                &self.rpc,
-                                &post,
-                                crate::channels_playback::MAX_BYTES,
-                                &fence,
-                            )
-                            .await?;
-                        Ok::<_, anyhow::Error>((lenient.url, lenient.decode_key, lenient.file_size))
-                    } else if let Ok(url) =
-                        wechat_ext_compat::channels_ext::normalize_channels_video_url(
-                            raw_url, token,
-                        )
-                    {
-                        Ok((url, material.decode_key(), advertised))
-                    } else {
-                        let lenient =
-                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
-                                &self.rpc,
-                                &post,
-                                crate::channels_playback::MAX_BYTES,
-                                &fence,
-                            )
-                            .await?;
-                        Ok((lenient.url, lenient.decode_key, lenient.file_size))
-                    }
-                }
-                Err(err) => {
-                    let text = format!("{err:#}");
-                    if text.contains("channels_route_unsupported")
-                        || text.contains("channels_unsupported_media")
-                        || text.contains("channels_detail_unreadable")
-                        || text.contains("channels_post_unavailable")
-                        || text.contains("channels_media_too_large")
-                    {
-                        let lenient =
-                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
-                                &self.rpc,
-                                &post,
-                                crate::channels_playback::MAX_BYTES,
-                                &fence,
-                            )
-                            .await?;
-                        Ok((lenient.url, lenient.decode_key, lenient.file_size))
-                    } else {
-                        Err(err)
-                    }
-                }
-            }
-        };
-        let (url, decode_key, advertised) = tokio::select! {
+        let resolve = crate::channels_playback::resolve_video(
+            &self.channel_tickets,
+            &self.client,
+            &self.rpc,
+            &post,
+            &fence,
+        );
+        let video = tokio::select! {
             biased;
             _ = async {
                 while watch().is_ok() {
@@ -3038,9 +3007,7 @@ impl NativeSession {
             .await
             .map_err(|_| SessionError::MediaStorage)?;
         let stream_fut = wechat_ext_compat::channels_ext::stream_channels_video_to_file_async(
-            &url,
-            decode_key,
-            advertised,
+            &video,
             crate::channels_playback::MAX_BYTES,
             self.transport.http.as_ref(),
             std_file,
@@ -3203,29 +3170,6 @@ impl NativeSession {
             .map_err(|_| SessionError::MediaUnavailable)
     }
 
-    pub(crate) async fn sticker_library_asset(
-        &self,
-        asset: crate::sticker_library::Asset,
-        authorized: Arc<AtomicBool>,
-    ) -> Result<Vec<u8>, SessionError> {
-        self.ensure_identity()?;
-        let lease = self.client.account_lease().map_err(classify)?;
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            self.sticker_library
-                .asset(&self.client, &self.transport, asset, || {
-                    lease.current() && authorized.load(Ordering::Acquire)
-                }),
-        )
-        .await
-        .map_err(|_| SessionError::TransportUnavailable)?
-        .map_err(|_| SessionError::MediaUnavailable)?;
-        if !lease.current() || !authorized.load(Ordering::Acquire) {
-            return Err(SessionError::Terminal);
-        }
-        Ok(result)
-    }
-
     pub(crate) async fn download_sticker(
         &self,
         thread: &str,
@@ -3360,7 +3304,6 @@ impl NativeSession {
     ) -> TextOutcome {
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
-            || intent.recipient.chars().any(char::is_whitespace)
             || !intent.mentions.is_empty()
             || !authorized.load(Ordering::Acquire)
         {
@@ -3601,7 +3544,6 @@ impl NativeSession {
         use std::time::Duration;
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
-            || intent.recipient.chars().any(char::is_whitespace)
             || !intent.mentions.is_empty()
             || !authorized.load(Ordering::Acquire)
         {
@@ -3713,7 +3655,6 @@ impl NativeSession {
 
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
-            || intent.recipient.chars().any(char::is_whitespace)
             || !intent.mentions.is_empty()
             || !attachments::valid_name(name)
             || bytes.is_empty()
@@ -3841,7 +3782,6 @@ impl NativeSession {
         };
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
-            || intent.recipient.chars().any(char::is_whitespace)
             || !intent.mentions.is_empty()
             || !attachments::valid_name(input.name)
             || !file_send::digest_shape(input.sha256)
@@ -4354,7 +4294,6 @@ impl NativeSession {
         };
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
-            || intent.recipient.chars().any(char::is_whitespace)
             || !intent.mentions.is_empty()
             || !authorized.load(Ordering::Acquire)
         {
@@ -4773,7 +4712,6 @@ impl NativeSession {
         use wechat_protocol::media::{AsyncUploadSource, MediaQuality, MAX_NATIVE_UPLOAD_BYTES};
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
-            || intent.recipient.chars().any(char::is_whitespace)
             || !intent.mentions.is_empty()
             || !authorized.load(Ordering::Acquire)
         {
@@ -5135,16 +5073,33 @@ impl NativeSession {
         directory::page(page, &self.expected_account).ok_or(SessionError::InvalidPage)
     }
 
-    /// Sync Enterprise WeChat (`@openim`) contacts via CGI 15031 (`openimcontactsync`),
-    /// falling back to legacy CGI 810 (`openimsync`), and resolve company/organization
-    /// names via cached CGI 453.
+    /// A push names one of two independent streams. Each cursor advances in
+    /// the same Swift transaction as the exact rows and removals it describes.
     pub(crate) async fn sync_openim_contacts(
         &self,
         message_cursor: &[u8],
+        options: OpenImRead,
         allowed: Arc<AtomicBool>,
         scope: Arc<AtomicBool>,
-    ) -> Result<Vec<serde_json::Value>, SessionError> {
+    ) -> Result<serde_json::Value, SessionError> {
         self.ensure_identity()?;
+        if options
+            .account
+            .as_ref()
+            .is_some_and(|id| id != &self.expected_account)
+        {
+            return Err(SessionError::AccountMismatch);
+        }
+        if message_cursor.len() > MAX_CURSOR
+            || (!message_cursor.is_empty() && wire::decode_cursor(message_cursor).is_err())
+            || options.contact_cursor.len() > 65_536
+            || options.refresh.len() > 1024
+            || options.refresh.iter().any(|id| !valid_openim_lookup(id))
+            || (options.refresh_only && (options.legacy || options.notify.is_some()))
+            || (options.legacy && options.notify.is_some())
+        {
+            return Err(SessionError::InvalidPage);
+        }
         let lease = self.client.account_lease().map_err(classify)?;
         let current = move || {
             lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
@@ -5152,118 +5107,188 @@ impl NativeSession {
         if !current() {
             return Err(SessionError::Terminal);
         }
-
-        let mut by_user = std::collections::BTreeMap::new();
+        use std::collections::{BTreeMap, VecDeque};
+        use wechat_protocol::openim;
+        let mut by_user = BTreeMap::new();
+        let mut rooms = BTreeMap::new();
         let mut deleted = HashSet::new();
-        let mut primary_error: Option<SessionError> = None;
-
-        if !message_cursor.is_empty()
-            && message_cursor.len() <= MAX_CURSOR
-            && wire::decode_cursor(message_cursor).is_ok()
-        {
-            let mut cursor = Vec::new();
-            for page_idx in 0..32 {
+        let mut primary = options.contact_cursor;
+        let mut shared = message_cursor.to_vec();
+        let mut refresh = VecDeque::from(options.refresh);
+        // CGI 810 participates in NewSync. CGI 15031 alone has its own buffer.
+        // Never drain 810's continuation bit or substitute it for a failed 15031.
+        if !options.refresh_only {
+            for index in 0..32 {
                 let before = current.clone();
-                match wechat_ext_compat::openim_ext::sync_openim_contact_stream_guarded(
-                    &self.rpc,
-                    &cursor,
-                    message_cursor,
-                    page_idx > 0,
-                    move || {
-                        anyhow::ensure!(before(), "OpenIM contact sync scope ended");
-                        Ok(())
-                    },
-                )
-                .await
-                {
-                    Ok(page) => {
-                        if !current() {
-                            return Err(SessionError::Terminal);
-                        }
-                        for user in page.deleted {
-                            by_user.remove(&user);
-                            deleted.insert(user);
-                        }
-                        for detail in page.contacts {
-                            deleted.remove(&detail.username);
-                            by_user.insert(detail.username.clone(), detail);
-                        }
-                        if !page.has_more
-                            || page.next_cursor.is_empty()
-                            || page.next_cursor == cursor
-                        {
-                            break;
-                        }
-                        cursor = page.next_cursor;
+                let guard = move || {
+                    anyhow::ensure!(before(), "OpenIM sync scope ended");
+                    Ok(())
+                };
+                let mut page = if options.legacy {
+                    wechat_ext_compat::openim_ext::sync_openim_contacts_guarded(
+                        &self.rpc,
+                        message_cursor,
+                        guard,
+                    )
+                    .await
+                } else {
+                    wechat_ext_compat::openim_ext::sync_openim_contact_stream_guarded(
+                        &self.rpc,
+                        &primary,
+                        message_cursor,
+                        index != 0,
+                        options.notify,
+                        guard,
+                    )
+                    .await
+                }
+                .map_err(classify)?;
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
+                if options.legacy {
+                    shared = wire::apply_cursor(message_cursor, &page.next_cursor, 0)
+                        .map_err(|_| SessionError::InvalidPage)?;
+                    if shared.len() > MAX_CURSOR
+                        || (!shared.is_empty() && wire::decode_cursor(&shared).is_err())
+                    {
+                        return Err(SessionError::InvalidPage);
                     }
-                    Err(err) => {
-                        let classified = classify(err);
-                        if matches!(classified, SessionError::Terminal) {
-                            return Err(classified);
-                        }
-                        primary_error = Some(classified);
-                        break;
+                } else {
+                    if page.has_more
+                        && (page.next_cursor.is_empty()
+                            || page.next_cursor == primary
+                            || index == 31)
+                    {
+                        return Err(SessionError::InvalidPage);
                     }
+                    if !page.next_cursor.is_empty() {
+                        primary = std::mem::take(&mut page.next_cursor);
+                    }
+                }
+                let superseded: HashSet<&str> = page
+                    .contacts
+                    .iter()
+                    .map(|row| row.username.as_str())
+                    .chain(page.rooms.iter().map(|row| row.username.as_str()))
+                    .chain(page.deleted.iter().map(String::as_str))
+                    .collect();
+                refresh.retain(|id| !superseded.contains(id.as_str()));
+                for id in std::mem::take(&mut page.refresh) {
+                    if !valid_openim_lookup(&id) {
+                        return Err(SessionError::InvalidPage);
+                    }
+                    if !refresh.contains(&id) {
+                        refresh.push_back(id);
+                    }
+                    if refresh.len() > 1024 {
+                        return Err(SessionError::InvalidPage);
+                    }
+                }
+                for room in page.rooms.drain(..) {
+                    rooms.insert(room.username.clone(), room);
+                }
+                page.merge_into(&mut by_user, &mut deleted);
+                if by_user.len() + deleted.len() + rooms.len() > 10_000 {
+                    return Err(SessionError::InvalidPage);
+                }
+                if options.legacy || !page.has_more {
+                    break;
                 }
             }
         }
-
-        if by_user.is_empty() {
-            let mut legacy_cursor = Vec::new();
-            for _ in 0..16 {
-                let before = current.clone();
-                match wechat_ext_compat::openim_ext::sync_openim_contacts_guarded(
-                    &self.rpc,
-                    &legacy_cursor,
-                    move || {
-                        anyhow::ensure!(before(), "OpenIM sync scope ended");
-                        Ok(())
-                    },
-                )
-                .await
-                {
-                    Ok(page) => {
-                        if !current() {
-                            return Err(SessionError::Terminal);
-                        }
-                        for user in page.deleted {
-                            by_user.remove(&user);
-                            deleted.insert(user);
-                        }
-                        for detail in page.contacts {
-                            deleted.remove(&detail.username);
-                            by_user.insert(detail.username.clone(), detail);
-                        }
-                        if !page.has_more
-                            || page.next_cursor.is_empty()
-                            || page.next_cursor == legacy_cursor
+        // A 404 is a lookup hint, never a deletion. Retain failed reads with the
+        // committed page. Rotate the queue so a missing contact can't starve it.
+        for _ in 0..refresh.len().min(8) {
+            let Some(id) = refresh.pop_front() else { break };
+            if !current() {
+                return Err(SessionError::Terminal);
+            }
+            let before = current.clone();
+            let guard = move || {
+                anyhow::ensure!(before(), "OpenIM lookup scope ended");
+                Ok(())
+            };
+            let result = if id.ends_with("@im.chatroom") {
+                let request = openim::chatroom_contact_request(&id).map_err(classify)?;
+                self.client
+                    .contact_rpc_raw_guarded(&request, guard)
+                    .await
+                    .and_then(|raw| openim::decode_chatroom_contact(&raw, &id))
+                    .map(|room| {
+                        rooms.insert(id.clone(), room);
+                    })
+            } else {
+                self.client
+                    .lookup_openim_contact_raw_guarded(&id, None, None, guard)
+                    .await
+                    .and_then(|raw| {
+                        wechat_ext_compat::openim_ext::decode_openim_contact_detail(&raw, &id)
+                    })
+                    .map(|contact| {
+                        // A refresh alone cannot resurrect a removed relationship.
+                        if !deleted.contains(&id)
+                            && contact.contact_type.is_some_and(|flag| flag & 1 != 0)
                         {
-                            break;
+                            by_user.insert(id.clone(), contact);
                         }
-                        legacy_cursor = page.next_cursor;
-                    }
-                    Err(err) => {
-                        let classified = classify(err);
-                        if matches!(classified, SessionError::Terminal) {
-                            return Err(classified);
-                        }
-                        if primary_error.is_some() {
-                            return Err(classified);
-                        }
-                        break;
-                    }
+                    })
+            };
+            if !current() {
+                return Err(SessionError::Terminal);
+            }
+            if let Err(error) = result {
+                let reason = classify(error);
+                if matches!(
+                    reason,
+                    SessionError::Terminal
+                        | SessionError::ServiceRequiresApproval
+                        | SessionError::AccountMismatch
+                ) {
+                    return Err(reason);
                 }
+                refresh.push_back(id);
             }
         }
-
+        if by_user.len() + deleted.len() + rooms.len() > 10_000 {
+            return Err(SessionError::InvalidPage);
+        }
         let mut details: Vec<_> = by_user.into_values().collect();
-        let corp_names = self.resolve_openim_details(&mut details, current).await;
-        let out = details
+        let corp_names = self
+            .resolve_openim_details(&mut details, current.clone())
+            .await;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        self.ensure_identity()?;
+        let out: Vec<_> = details
             .iter()
             .zip(corp_names.iter())
-            .map(|(detail, corp_name)| directory::openim_detail_view(detail, corp_name.as_deref()))
+            .map(|(detail, corp_name)| {
+                let mut row = directory::openim_detail_view(detail, corp_name.as_deref());
+                if let (Some(flag), Some(ext)) = (detail.contact_type, detail.ext_flag) {
+                    if let Some(pref) = crate::thread_preferences::wecom(
+                        &detail.username,
+                        &self.expected_account,
+                        flag,
+                        ext,
+                    ) {
+                        let view = pref.view();
+                        row["pinned"] = view["pinned"].clone();
+                        row["muted"] = view["muted"].clone();
+                        row["folded"] = view["directFolded"].clone();
+                        row["preferenceVersion"] = view["version"].clone();
+                    }
+                }
+                row
+            })
+            .chain(rooms.values().map(directory::openim_room_view))
             .collect();
-        Ok(out)
+        Ok(serde_json::json!({
+            "kind":"openim_contacts","account":self.expected_account,"directoryNames":out,
+            "openIMDeleted":deleted,"openIMContactCursor":primary,
+            "sharedCursor":shared,"openIMRefresh":refresh
+        }))
     }
 
     async fn resolve_openim_details<F>(
@@ -6299,49 +6324,6 @@ impl NativeSession {
         }))
     }
 
-    pub(crate) async fn set_group_announcement(
-        &self,
-        room: &str,
-        announcement: &str,
-        allowed: Arc<AtomicBool>,
-        scope: Arc<AtomicBool>,
-    ) -> Result<serde_json::Value, SessionError> {
-        self.ensure_identity()?;
-        let trimmed = announcement.trim();
-        if !crate::group_management::valid_room(room)
-            || trimmed.is_empty()
-            || !crate::group_management::valid_announcement(trimmed)
-        {
-            return Err(SessionError::InvalidPage);
-        }
-        let lease = self.client.account_lease().map_err(classify)?;
-        let current = move || {
-            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
-        };
-        if !current() {
-            return Err(SessionError::Terminal);
-        }
-        let before = current.clone();
-        let code = wechat_ext_compat::group_ext::set_group_announcement_guarded(
-            &self.rpc,
-            room,
-            trimmed,
-            move || {
-                anyhow::ensure!(before(), "Group announcement scope ended");
-                Ok(())
-            },
-        )
-        .await
-        .map_err(classify)?;
-        if !current() {
-            return Err(SessionError::Terminal);
-        }
-        Ok(serde_json::json!({
-            "accepted": code == 0,
-            "serviceCode": code,
-        }))
-    }
-
     pub(crate) async fn set_group_remark(
         &self,
         room: &str,
@@ -6352,6 +6334,7 @@ impl NativeSession {
         self.ensure_identity()?;
         let trimmed = remark.trim();
         if !crate::group_management::valid_room(room)
+            || trimmed.len() > wechat_protocol::MAX_CONTACT_REMARK_BYTES
             || (!trimmed.is_empty() && !crate::group_creation::valid_display(trimmed))
         {
             return Err(SessionError::InvalidPage);
@@ -6462,6 +6445,25 @@ impl NativeSession {
         let contact_fence = current.clone();
         let roster_fence = current.clone();
         let observed = tokio::time::timeout(std::time::Duration::from_secs(24), async {
+            if thread.ends_with("@openim") {
+                let raw = self
+                    .client
+                    .lookup_openim_contact_raw_guarded(thread, None, None, || {
+                        anyhow::ensure!(contact_fence(), "WeCom scope ended");
+                        Ok(())
+                    })
+                    .await
+                    .map_err(classify)?;
+                let record = wechat_protocol::openim::decode_contact_reply(&raw, thread)
+                    .map_err(classify)?;
+                return crate::thread_preferences::wecom(
+                    thread,
+                    &self.expected_account,
+                    record.flag,
+                    record.ext_flag,
+                )
+                .ok_or(SessionError::InvalidPage);
+            }
             let lookup = self
                 .client
                 .lookup_contacts_guarded(&[thread.to_owned()], move || {
@@ -6578,23 +6580,57 @@ impl NativeSession {
         }
         let fence = lease.clone();
         let permitted = allowed.clone();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(45),
-            self.client
-                .set_thread_preference_guarded(&view.record, &intent.action(), move || {
-                    if fence.current() && permitted.load(Ordering::Acquire) {
-                        Ok(())
+        let before_submit = || {
+            if fence.current() && permitted.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(
+                    anyhow::anyhow!("Conversation preference authorization ended")
+                        .context(NativeRequestNotSubmitted),
+                )
+            }
+        };
+        let send = async {
+            if let Some(record) = &view.record {
+                let reply = self
+                    .client
+                    .set_thread_preference_guarded(record, &intent.action(), before_submit)
+                    .await?;
+                return Ok::<_, anyhow::Error>(receipt(&reply));
+            }
+            use wechat_protocol::protobuf as p;
+            let steps = view
+                .wecom_requests(&intent)
+                .map_err(|e| e.context(NativeRequestNotSubmitted))?;
+            for (index, step) in steps.iter().enumerate() {
+                let raw = match self
+                    .client
+                    .contact_rpc_raw_guarded(step, before_submit)
+                    .await
+                {
+                    Ok(raw) => raw,
+                    Err(e) if index == 0 || is_session_rejected(&e) => return Err(e),
+                    Err(_) => return Ok(Receipt::Unknown),
+                };
+                let code = p::base_code(&p::decode(&raw)?)?;
+                if code == ServiceRejected::SESSION_REJECTED {
+                    return Ok(Receipt::AuthorizationEnded);
+                }
+                if code != 0 {
+                    return Ok(if index == 0 {
+                        Receipt::Rejected
                     } else {
-                        Err(
-                            anyhow::anyhow!("Conversation preference authorization ended")
-                                .context(NativeRequestNotSubmitted),
-                        )
-                    }
-                }),
-        )
-        .await;
-        let receipt = match result {
-            Ok(Ok(reply)) => receipt(&reply),
+                        Receipt::Unknown
+                    });
+                }
+                // Only an unambiguous first acknowledgement authorizes the
+                // reviewed second change (unpin after fold, or unfold first).
+                wechat_protocol::decode_contact_request(&raw)?;
+            }
+            Ok(Receipt::Accepted)
+        };
+        let receipt = match tokio::time::timeout(std::time::Duration::from_secs(45), send).await {
+            Ok(Ok(value)) => value,
             Ok(Err(e)) if e.is::<NativeRequestNotSubmitted>() => {
                 return outcome(&intent, "not_submitted", None, false)
             }
@@ -6945,12 +6981,18 @@ impl NativeSession {
         if !current() {
             return Err(SessionError::Terminal);
         }
-        if launch.account_username.is_none() {
-            launch.account_username = Some(self.moments_account().to_string());
+        if launch
+            .account_username
+            .as_deref()
+            .is_some_and(|a| a != self.moments_account())
+        {
+            return Err(SessionError::Terminal);
         }
+        launch.account_username = Some(self.moments_account().to_string());
         let disk_cache = self.resolve_miniprogram_cache(cache_dir.as_deref());
+        static NEXT_MP_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let session_id = format!(
-            "mp_{}_{}",
+            "mp_{}_{}_{}",
             if launch.app_id.is_empty() {
                 launch.username.as_deref().unwrap_or("app")
             } else {
@@ -6959,7 +7001,8 @@ impl NativeSession {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
-                .unwrap_or(0)
+                .unwrap_or(0),
+            NEXT_MP_SESSION.fetch_add(1, Ordering::Relaxed)
         );
         let session_res = wechat_ext_miniprogram::MiniProgramSession::launch_remote_cached(
             session_id.clone(),
@@ -6968,10 +7011,10 @@ impl NativeSession {
             disk_cache.as_ref(),
         )
         .await;
-        let (session, launched_from_cache) = match session_res {
+        let (session, _) = match session_res {
             Ok(s) => s,
             Err(e) => {
-                if is_session_rejected(&e) || wechat_ext_rpc::is_session_rejected_any(&e) {
+                if wechat_ext_rpc::is_session_rejected_any(&e) {
                     return Err(SessionError::ServiceRequiresApproval);
                 }
                 return Ok(serde_json::json!({
@@ -6984,24 +7027,9 @@ impl NativeSession {
         if !current() {
             return Err(SessionError::Terminal);
         }
-        if launched_from_cache {
-            if let Some(bg_cache) = disk_cache.clone() {
-                let bg_rpc = self.rpc.clone();
-                let bg_launch = session.launch.clone();
-                let running_ver = session.metadata.app_version;
-                tokio::spawn(async move {
-                    let _ = wechat_ext_miniprogram::background_check_and_update(
-                        bg_rpc,
-                        bg_cache,
-                        bg_launch,
-                        running_ver,
-                    )
-                    .await;
-                });
-            }
-        }
+        // The dual runtime starts the sole version check once its listeners are installed.
         let app_id = session.launch.app_id.clone();
-        if !session.launch.is_built_in_demo {
+        if !session.launch.is_built_in_demo && session.launch.local_wxapkg_base64.is_none() {
             let usage_user = if !session.metadata.username.is_empty() {
                 session.metadata.username.clone()
             } else {
@@ -7035,9 +7063,12 @@ impl NativeSession {
         });
         let mut guard = self.miniprogram_sessions.lock().await;
         if guard.len() >= 16 {
-            if let Some(evict_id) = guard.keys().find(|k| *k != &session_id).cloned() {
-                guard.remove(&evict_id);
-            }
+            // Do not evict a random parent, active tab or pending authorization.
+            return Ok(serde_json::json!({
+                "kind": "miniprogram_launch_error",
+                "account": self.moments_account(),
+                "error": "打开的小程序过多，请先关闭已打开的小程序。",
+            }));
         }
         guard.insert(session_id, session);
         Ok(reply)
@@ -7088,12 +7119,27 @@ impl NativeSession {
         if !current() {
             return Err(SessionError::Terminal);
         }
+        if method == "closeSession" && !session_id.is_empty() {
+            let mut sessions = self.miniprogram_sessions.lock().await;
+            if sessions.get(session_id).is_some_and(|s| {
+                s.launch.account_username.as_deref() != Some(self.moments_account())
+            }) {
+                return Err(SessionError::InvalidPage);
+            }
+            sessions.remove(session_id);
+            return Ok(serde_json::json!({
+                "kind": "miniprogram_bridge", "ok": true, "result": {"errMsg": "closeSession:ok"}
+            }));
+        }
         if session_id.is_empty() && matches!(method, "updateUsageRecord" | "clearCache") {
             let res = if method == "clearCache" {
                 let clear_all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
                 if let Some(cache) = self.resolve_miniprogram_cache(None) {
                     let app_id = params.get("appId").and_then(|v| v.as_str()).unwrap_or("");
-                    let op = if clear_all || app_id.is_empty() {
+                    if !clear_all && app_id.is_empty() {
+                        return Err(SessionError::InvalidPage);
+                    }
+                    let op = if clear_all {
                         cache.clear_all()
                     } else {
                         cache.clear_app(app_id)
@@ -7165,9 +7211,16 @@ impl NativeSession {
         let (launch, metadata) = {
             let guard = self.miniprogram_sessions.lock().await;
             let session = guard.get(session_id).ok_or(SessionError::InvalidPage)?;
+            if session.launch.account_username.as_deref() != Some(self.moments_account()) {
+                return Err(SessionError::InvalidPage);
+            }
             (session.launch.clone(), session.metadata.clone())
         };
-        let res = if method == "loadSubPackage" {
+        let res = if launch.local_wxapkg_base64.is_some() && method != "verifyPlugin" {
+            wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
+                "{method}:fail local package offline"
+            ))
+        } else if method == "loadSubPackage" {
             if launch.is_built_in_demo {
                 wechat_ext_miniprogram::BridgeInvokeResult::ok(
                     serde_json::json!({ "errMsg": "loadSubPackage:ok" }),
@@ -7194,27 +7247,16 @@ impl NativeSession {
                         "pageConfigs": {},
                     }))
                 } else {
-                    let resolved_root = {
+                    let (resolved_root, embedded) = {
                         let guard = self.miniprogram_sessions.lock().await;
-                        guard
+                        let package = &guard
                             .get(session_id)
-                            .and_then(|session| {
-                                session.package.config.sub_packages.iter().find_map(|sp| {
-                                    let sp_name = sp
-                                        .extra
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.trim().trim_matches('/'));
-                                    if sp_name == Some(trimmed_root) {
-                                        let r = sp.root.trim().trim_matches('/');
-                                        if !r.is_empty() {
-                                            return Some(r.to_string());
-                                        }
-                                    }
-                                    None
-                                })
-                            })
-                            .unwrap_or_else(|| trimmed_root.to_string())
+                            .ok_or(SessionError::InvalidPage)?
+                            .package;
+                        let root = package
+                            .module_root(trimmed_root)
+                            .ok_or(SessionError::InvalidPage)?;
+                        (root.to_owned(), package.contains_module_code(root))
                     };
                     let root = resolved_root.as_str();
                     let disk_cache = self.resolve_miniprogram_cache(None);
@@ -7222,16 +7264,24 @@ impl NativeSession {
                         .version
                         .filter(|&v| v > 0)
                         .unwrap_or(metadata.app_version);
-                    match wechat_ext_miniprogram::fetch_subpackage_cached(
-                        &self.rpc,
-                        &launch,
-                        &metadata,
-                        pkg_version,
-                        root,
-                        disk_cache.as_ref(),
-                    )
-                    .await
-                    {
+                    let fetched = if embedded {
+                        Ok(wechat_ext_miniprogram::MiniProgramPackage {
+                            app_id: launch.app_id.clone(),
+                            files: Default::default(),
+                            config: Default::default(),
+                        })
+                    } else {
+                        wechat_ext_miniprogram::fetch_subpackage_cached(
+                            &self.rpc,
+                            &launch,
+                            &metadata,
+                            pkg_version,
+                            root,
+                            disk_cache.as_ref(),
+                        )
+                        .await
+                    };
+                    match fetched {
                         Ok(sub) => {
                             let page_configs = sub.config.page.clone();
                             let mut loaded_plugins = Vec::new();
@@ -7259,20 +7309,25 @@ impl NativeSession {
                                     }
                                 }
                             }
-                            let (view_scripts, service_scripts) = {
+                            let (view_scripts, service_scripts, separated_plugins) = {
                                 let mut guard = self.miniprogram_sessions.lock().await;
-                                if let Some(session) = guard.get_mut(session_id) {
-                                    session.package.merge_subpackage(sub);
-                                    for (provider, plug_pkg) in loaded_plugins {
-                                        session.package.merge_plugin(&provider, plug_pkg);
-                                    }
-                                    wechat_ext_miniprogram::runtime::collect_subpackage_script_groups(
-                                        &session.package,
-                                        root,
-                                    )
-                                } else {
-                                    (Vec::new(), Vec::new())
+                                if !current() {
+                                    return Err(SessionError::Terminal);
                                 }
+                                let session =
+                                    guard.get_mut(session_id).ok_or(SessionError::InvalidPage)?;
+                                session.package.merge_subpackage(sub);
+                                for (provider, plug_pkg) in loaded_plugins {
+                                    session.package.merge_plugin(&provider, plug_pkg);
+                                }
+                                let (views, services) = wechat_ext_miniprogram::runtime::collect_subpackage_script_groups(
+                                    &session.package, root,
+                                );
+                                let plugins =
+                                    wechat_ext_miniprogram::runtime::collect_separated_plugins(
+                                        &session.package,
+                                    );
+                                (views, services, plugins)
                             };
                             let module_name = if root.is_empty() {
                                 "__APP__".to_string()
@@ -7285,6 +7340,7 @@ impl NativeSession {
                                 "moduleName": module_name,
                                 "viewScripts": view_scripts,
                                 "serviceScripts": service_scripts,
+                                "separatedPlugins": separated_plugins,
                                 "pageConfigs": page_configs,
                             }))
                         }
@@ -7307,9 +7363,11 @@ impl NativeSession {
             {
                 Ok((ui_json, pending)) => {
                     let mut guard = self.miniprogram_sessions.lock().await;
-                    if let Some(session) = guard.get_mut(session_id) {
-                        session.pending_phone_auth = Some(pending);
+                    let session = guard.get_mut(session_id).ok_or(SessionError::InvalidPage)?;
+                    if !current() {
+                        return Err(SessionError::Terminal);
                     }
+                    session.pending_phone_auth = Some(pending);
                     wechat_ext_miniprogram::BridgeInvokeResult::ok(ui_json)
                 }
                 Err(err_res) => err_res,
@@ -7322,15 +7380,9 @@ impl NativeSession {
                 .unwrap_or(false);
             let pending = {
                 let mut guard = self.miniprogram_sessions.lock().await;
-                guard.get_mut(session_id).and_then(|s| {
-                    let taken = s.pending_phone_auth.take()?;
-                    if token.is_empty() || taken.token() == token {
-                        Some(taken)
-                    } else {
-                        s.pending_phone_auth = Some(taken);
-                        None
-                    }
-                })
+                guard
+                    .get_mut(session_id)
+                    .and_then(|s| s.take_phone_auth(token))
             };
             match pending {
                 Some(p) => {
@@ -7458,10 +7510,13 @@ impl NativeSession {
                 )
                 .await
                 {
-                    Some(new_ver) => wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                    Err(_) => wechat_ext_miniprogram::BridgeInvokeResult::err(
+                        "checkUpdate:fail verification or fetch failed",
+                    ),
+                    Ok(Some(new_ver)) => wechat_ext_miniprogram::BridgeInvokeResult::ok(
                         serde_json::json!({ "hasUpdate": true, "version": new_ver, "errMsg": "checkUpdate:ok" }),
                     ),
-                    None => wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                    Ok(None) => wechat_ext_miniprogram::BridgeInvokeResult::ok(
                         serde_json::json!({ "hasUpdate": false, "version": running_ver, "errMsg": "checkUpdate:ok" }),
                     ),
                 }
@@ -7507,50 +7562,41 @@ impl NativeSession {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let plugin_ver = params.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             if plugin_id.is_empty() || launch.is_built_in_demo {
-                wechat_ext_miniprogram::BridgeInvokeResult::ok(
-                    serde_json::json!({ "errMsg": "loadPlugin:ok", "pluginId": plugin_id }),
-                )
-            } else {
+                wechat_ext_miniprogram::BridgeInvokeResult::err("loadPlugin:fail invalid plugin")
+            } else if let Some(plugin_info) = metadata
+                .plugins
+                .iter()
+                .find(|p| p.provider.trim() == plugin_id)
+            {
                 let bg_cache = self.resolve_miniprogram_cache(None);
-                let plugin_info = metadata
-                    .plugins
-                    .iter()
-                    .find(|p| p.provider.trim() == plugin_id)
-                    .cloned()
-                    .unwrap_or(wechat_ext_miniprogram::WxaPluginInfo {
-                        provider: plugin_id.to_string(),
-                        inner_version: plugin_ver.max(1),
-                        md5: String::new(),
-                        prefix_path: format!("__plugin__/{plugin_id}"),
-                    });
                 match wechat_ext_miniprogram::fetch_plugin_package_cached(
                     &self.rpc,
                     &launch,
-                    &plugin_info,
+                    plugin_info,
                     bg_cache.as_ref(),
                 )
                 .await
                 {
                     Ok(plugin_pkg) => {
-                        let prefix = format!("/__plugin__/{plugin_id}");
                         let mut guard = self.miniprogram_sessions.lock().await;
-                        if let Some(session) = guard.get_mut(session_id) {
-                            for (k, v) in plugin_pkg.files {
-                                let rel = k.trim_start_matches('/');
-                                session.package.files.insert(format!("{prefix}/{rel}"), v);
-                            }
+                        if !current() {
+                            return Err(SessionError::Terminal);
                         }
+                        let session = guard.get_mut(session_id).ok_or(SessionError::InvalidPage)?;
+                        session.package.merge_plugin(plugin_id, plugin_pkg);
                         wechat_ext_miniprogram::BridgeInvokeResult::ok(serde_json::json!({
                             "errMsg": "loadPlugin:ok",
-                            "pluginId": plugin_id
+                            "pluginId": plugin_id,
+                            "separatedPlugins": wechat_ext_miniprogram::runtime::collect_separated_plugins(&session.package),
                         }))
                     }
                     Err(e) => wechat_ext_miniprogram::BridgeInvokeResult::err(format!(
                         "loadPlugin:fail {e:#}"
                     )),
                 }
+            } else {
+                wechat_ext_miniprogram::BridgeInvokeResult::err("loadPlugin:fail undeclared plugin")
             }
         } else {
             wechat_ext_miniprogram::invoke_stateless_bridge(
@@ -7567,6 +7613,9 @@ impl NativeSession {
                 ))
             })
         };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
         Ok(serde_json::json!({
             "kind": "miniprogram_bridge",
             "ok": res.ok,
@@ -7868,7 +7917,7 @@ impl NativeSession {
                 "has_more": page.has_more,
             })),
             Err(error) => {
-                if is_session_rejected(&error) || wechat_ext_rpc::is_session_rejected_any(&error) {
+                if wechat_ext_rpc::is_session_rejected_any(&error) {
                     Err(SessionError::Rejected)
                 } else {
                     Ok(serde_json::json!({
@@ -8416,7 +8465,48 @@ impl NativeSession {
                     .context(NativeRequestNotSubmitted))
             }
         };
+        // The durable Swift review and per-session operation admission precede
+        // all TP reads and uploads. No partial record is ever sent.
+        let params = if let crate::combine_send::Prepared::Pending {
+            mut params,
+            mut payload,
+            copies,
+        } = params
+        {
+            let prepare = async {
+                let config = self.client.cdn_config_guarded(&handoff).await?;
+                let cdn = self.bind_cdn(config, std::time::Duration::from_secs(25))?;
+                for (index, plan) in copies {
+                    handoff()?;
+                    let item = payload
+                        .items
+                        .get_mut(index)
+                        .ok_or_else(|| anyhow::anyhow!("invalid record index"))?;
+                    plan.transfer(item, &params.destination, &self.transport, &cdn, &handoff)
+                        .await?;
+                }
+                handoff()?;
+                wechat_protocol::forward::combine_record_xml(&self.expected_account, &payload)
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(110), prepare).await {
+                Ok(Ok(xml)) => params.content_xml = xml,
+                Ok(Err(e)) if is_session_rejected(&e) => {
+                    return Err(SessionError::ServiceRequiresApproval)
+                }
+                _ => return Ok(serde_json::json!({"kind":"combined_forward_not_submitted"})),
+            }
+            crate::combine_send::Prepared::App(params)
+        } else {
+            params
+        };
+        let history_digest = match &params {
+            crate::combine_send::Prepared::App(app) if app.subtype == 19 => {
+                crate::forward_record::history_digest(&app.content_xml)
+            }
+            _ => None,
+        };
         let outcome = match params {
+            crate::combine_send::Prepared::Pending { .. } => return Err(SessionError::InvalidPage),
             crate::combine_send::Prepared::Text {
                 recipient,
                 created_at,
@@ -8473,7 +8563,7 @@ impl NativeSession {
         self.ensure_identity()?;
         Ok(match outcome {
             TextOutcome::Accepted { server_id } => {
-                serde_json::json!({"kind":"combined_forward_accepted","serverID":server_id})
+                serde_json::json!({"kind":"combined_forward_accepted","serverID":server_id,"historyDigest":history_digest})
             }
             TextOutcome::Rejected => serde_json::json!({"kind":"combined_forward_rejected"}),
             TextOutcome::NotSubmitted => {
@@ -8495,8 +8585,7 @@ impl NativeSession {
     ) -> Result<serde_json::Value, SessionError> {
         self.ensure_identity()?;
         let contact_username = contact_card_target(&self.expected_account, &contact_username);
-        if !valid_account(&recipient)
-            || recipient.chars().any(char::is_whitespace)
+        if wechat_protocol::ordinary_identity(&recipient).is_err()
             || wechat_protocol::ordinary_identity(contact_username).is_err()
             || contact_username.ends_with("@openim")
             || contact_username.ends_with("@kefu.openim")
@@ -8590,6 +8679,12 @@ impl NativeSession {
             .unwrap_or(raw);
         let (card, ticket) = wechat_ext_compat::message_cards::parse_shared_contact_ticket(content)
             .ok_or(SessionError::InvalidPage)?;
+        if !card.can_add_friend
+            || (msg.message_type != 42 && !card.username.ends_with("@openim"))
+            || (card.username.ends_with("@openim") && ticket.is_none())
+        {
+            return Err(SessionError::InvalidPage);
+        }
         let lease = self.client.account_lease().map_err(classify)?;
         if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
             return Err(SessionError::Terminal);
@@ -8655,107 +8750,6 @@ impl NativeSession {
         }))
     }
 
-    pub(crate) async fn red_packet_rpc(
-        &mut self,
-        op: &str,
-        peer: String,
-        message_id: String,
-        packet_b64: String,
-        timing_identifier: Option<String>,
-        allowed: Arc<AtomicBool>,
-        scope: Arc<AtomicBool>,
-    ) -> Result<serde_json::Value, SessionError> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        self.ensure_identity()?;
-        let packet = STANDARD
-            .decode(&packet_b64)
-            .map_err(|_| SessionError::InvalidConfiguration)?;
-        if packet.is_empty() || packet.len() > crate::pictures::MAX_PACKET {
-            return Err(SessionError::InvalidConfiguration);
-        }
-        let (send_id, channel_id, native_url, payment_key) =
-            crate::message_projection::extract_red_packet_params(
-                &packet,
-                &self.expected_account,
-                &peer,
-                &message_id,
-            )
-            .ok_or(SessionError::InvalidConfiguration)?;
-        let lease = self.client.account_lease().map_err(classify)?;
-        if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
-            return Err(SessionError::Terminal);
-        }
-        let is_group = peer.ends_with("@chatroom") || peer.ends_with("@im.chatroom");
-        let (cgi, path): (u16, &'static str) = match op {
-            "check" => (1581, "/cgi-bin/mmpay-bin/receivewxhb"),
-            "open" => (1685, "/cgi-bin/mmpay-bin/openwxhb"),
-            "detail" => (1585, "/cgi-bin/mmpay-bin/qrydetailwxhb"),
-            _ => return Err(SessionError::InvalidConfiguration),
-        };
-        let peer_req = peer.clone();
-        let timing = timing_identifier.unwrap_or_default();
-        let op_owned = op.to_owned();
-        let reply = match wechat_ext_payments::PaymentRpcClient::new(&self.rpc)
-            .payment_rpc_guarded(
-                cgi,
-                path,
-                move |state| match op_owned.as_str() {
-                    "check" => wechat_ext_payments::hongbao_receive_request(
-                        state,
-                        &send_id,
-                        &channel_id,
-                        &native_url,
-                        &peer_req,
-                        is_group.then_some(peer_req.as_str()),
-                    ),
-                    "open" => wechat_ext_payments::hongbao_open_request(
-                        state,
-                        &send_id,
-                        &channel_id,
-                        &native_url,
-                        &peer_req,
-                        &timing,
-                    ),
-                    _ => wechat_ext_payments::hongbao_detail_request(
-                        state,
-                        &send_id,
-                        &channel_id,
-                        &native_url,
-                    ),
-                },
-                move || {
-                    if lease.current()
-                        && allowed.load(Ordering::Acquire)
-                        && scope.load(Ordering::Acquire)
-                    {
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!("Red packet authorization ended")
-                            .context(NativeRequestNotSubmitted))
-                    }
-                },
-            )
-            .await
-        {
-            Ok(reply) => reply,
-            Err(error) => {
-                if is_session_rejected(&error) {
-                    return Err(SessionError::ServiceRequiresApproval);
-                }
-                return Ok(serde_json::json!({
-                    "kind": "error",
-                    "error": payment_rpc_error_detail(&error),
-                }));
-            }
-        };
-        self.ensure_identity()?;
-        Ok(serde_json::json!({
-            "kind": "payment_reply",
-            "paymentKey": payment_key,
-            "paymentReply": reply.json,
-        }))
-    }
-
     pub(crate) async fn transfer_rpc(
         &mut self,
         op: &str,
@@ -8802,45 +8796,27 @@ impl NativeSession {
             "refuse" => Some(wechat_ext_payments::TransferActionOp::Refuse),
             _ => return Err(SessionError::InvalidConfiguration),
         };
-        let is_group = peer.ends_with("@chatroom") || peer.ends_with("@im.chatroom");
-        let group_username = is_group.then_some(peer);
-        let self_username = self.expected_account.clone();
+        let transfer = wechat_protocol::payments::TransferRef {
+            transfer_id,
+            invalid_time,
+            chat: peer,
+            attach: transfer_attach,
+        };
+        transfer
+            .validate()
+            .map_err(|_| SessionError::InvalidConfiguration)?;
         let reply = match wechat_ext_payments::PaymentRpcClient::new(&self.rpc)
-            .payment_rpc_guarded(
-                385,
-                "/cgi-bin/micromsg-bin/tenpay",
-                move |state| match action_op {
-                    None => wechat_ext_payments::tenpay_transfer_query_request(
-                        state,
-                        &transfer_id,
-                        invalid_time,
-                        group_username.as_deref(),
-                        transfer_attach.as_deref(),
-                        &resolved_key,
-                    ),
-                    Some(act) => wechat_ext_payments::tenpay_transfer_action_request(
-                        state,
-                        &transfer_id,
-                        invalid_time,
-                        &self_username,
-                        group_username.as_deref(),
-                        transfer_attach.as_deref(),
-                        act,
-                        &resolved_key,
-                    ),
-                },
-                move || {
-                    if lease.current()
-                        && allowed.load(Ordering::Acquire)
-                        && scope.load(Ordering::Acquire)
-                    {
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!("Transfer authorization ended")
-                            .context(NativeRequestNotSubmitted))
-                    }
-                },
-            )
+            .guarded_transfer(transfer, action_op, &resolved_key, move || {
+                if lease.current()
+                    && allowed.load(Ordering::Acquire)
+                    && scope.load(Ordering::Acquire)
+                {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Transfer authorization ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            })
             .await
         {
             Ok(reply) => reply,
@@ -8849,8 +8825,7 @@ impl NativeSession {
                     return Err(SessionError::ServiceRequiresApproval);
                 }
                 return Ok(serde_json::json!({
-                    "kind": "error",
-                    "error": payment_rpc_error_detail(&error),
+                    "kind": "error", "error": payment_rpc_error_detail(&error),
                 }));
             }
         };
@@ -8964,8 +8939,7 @@ impl NativeSession {
         if self.ensure_identity().is_err()
             || intent.account != self.expected_account
             || intent.recipient != intent.confirmed_recipient
-            || !valid_account(&intent.recipient)
-            || intent.recipient.chars().any(char::is_whitespace)
+            || wechat_protocol::ordinary_identity(&intent.recipient).is_err()
             || crate::text_send::client_id(intent.source_operation.as_bytes()) != intent.local_id
             || !authorized.load(Ordering::Acquire)
         {
@@ -9153,7 +9127,6 @@ impl NativeSession {
     ) -> TextOutcome {
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
-            || intent.recipient.chars().any(char::is_whitespace)
             || !intent.mentions.is_empty()
             || intent.content != card.title
             || !authorized.load(Ordering::Acquire)
@@ -9201,6 +9174,74 @@ impl NativeSession {
         classify_quote(result)
     }
 
+    pub(crate) async fn submit_miniprogram_card_once(
+        &mut self,
+        intent: PersistedText<'_>,
+        card: &crate::miniprogram_card::MiniProgramCard,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        if self.ensure_identity().is_err()
+            || !intent.valid_for(&self.expected_account)
+            || intent.recipient == self.expected_account
+            || intent.recipient == "notify@all"
+            || !intent.mentions.is_empty()
+            || intent.content != card.title
+            || !allowed.load(Ordering::Acquire)
+            || !scope.load(Ordering::Acquire)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        let content = {
+            let active = self.miniprogram_sessions.lock().await;
+            active
+                .get(&card.session_id)
+                .and_then(|s| card.build(&self.expected_account, s))
+        };
+        let Some(content_xml) = content else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(lease) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
+        if !lease.current() || self.attempted_send.len() >= 8_000 {
+            return TextOutcome::NotSubmitted;
+        }
+        if !self.attempted_send.insert(intent.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        let params = wechat_protocol::forward::AppMsgSendParams {
+            destination: intent.recipient.to_owned(),
+            client_id: format!("aw_{}", intent.operation_id.replace('-', "")),
+            created_at: intent.created_at,
+            subtype: 33,
+            content_xml,
+            md5: None,
+            file_type: None,
+            msg_forward_type: 2,
+        };
+        let result = self
+            .client
+            .send_app_msg_guarded(&params, move || {
+                if lease.current()
+                    && allowed.load(Ordering::Acquire)
+                    && scope.load(Ordering::Acquire)
+                {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Mini Program share consent expired")
+                        .context(NativeRequestNotSubmitted))
+                }
+            })
+            .await;
+        if result.as_ref().is_ok_and(|r| {
+            r.status == wechat_protocol::media_send::SendStatus::Rejected && r.service_code != 0
+        }) {
+            return TextOutcome::Rejected;
+        }
+        classify_quote(result)
+    }
+
     pub(crate) async fn submit_music_card_once(
         &mut self,
         intent: PersistedText<'_>,
@@ -9209,7 +9250,6 @@ impl NativeSession {
     ) -> TextOutcome {
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
-            || intent.recipient.chars().any(char::is_whitespace)
             || !intent.mentions.is_empty()
             || intent.content != card.title
             || !authorized.load(Ordering::Acquire)
@@ -9589,6 +9629,20 @@ mod tests {
 
     #[test]
     fn interrupted_exchange_remains_a_transport_unavailable_error() {
+        assert_eq!(
+            classify_login_poll(TransportError::Timeout.into()),
+            SessionError::TransportUnavailable
+        );
+        assert_eq!(
+            classify_login_poll(
+                ServiceRejected::new(wechat_protocol::Service::Heartbeat, -13).into()
+            ),
+            SessionError::ServiceRequiresApproval
+        );
+        assert_eq!(
+            classify_login_poll(anyhow::anyhow!("Invalid shortlink sequence")),
+            SessionError::TransportUnavailable
+        );
         assert_eq!(
             classify(TransportError::Interrupted.into()),
             SessionError::TransportUnavailable
@@ -11684,8 +11738,8 @@ mod tests {
         let asset: Asset =
             serde_json::from_value(serde_json::json!({"id":id, "pack":"unseen_fixture"})).unwrap();
         assert_eq!(
-            rt.block_on(session.sticker_library_asset(asset, allowed)),
-            Err(SessionError::MediaUnavailable),
+            session.prepare_library_asset(asset).err(),
+            Some(SessionError::MediaUnavailable),
         );
         assert_eq!(closed.0.load(Ordering::Relaxed), 0);
         rt.block_on(session.shutdown()).unwrap();
@@ -12776,9 +12830,21 @@ mod tests {
     }
 }
 
+#[path = "native_session_red_packets.rs"]
+mod native_session_red_packets;
+pub(crate) use native_session_red_packets::RedPacketCommand;
+
 #[path = "native_session_favorites.rs"]
 mod native_session_favorites;
+pub(crate) use native_session_favorites::assets as favorite_assets;
+pub(crate) use native_session_favorites::notes as favorite_notes;
+pub(crate) use native_session_favorites::tags::CatalogRequest as FavoriteCatalogRequest;
 pub(crate) use native_session_favorites::{CloudFavoriteTagIndexTarget, CloudFavoriteWrite};
+
+#[path = "directory_actions.rs"]
+pub(crate) mod directory_actions;
+#[path = "video_stream.rs"]
+pub(crate) mod video_stream;
 
 #[path = "native_session_moments.rs"]
 mod moments_runtime;

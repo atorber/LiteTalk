@@ -10,11 +10,6 @@ const MAX_ROUTE: usize = 256 * 1024;
 const MAX_RULES: usize = 512;
 const MAX_CONFIGS: usize = 64;
 
-// The ordinary small note Storage upload selection. These are selector
-// predicates, not permission to choose a route or send a packet.
-const ORDINARY: [u32; 4] = [2, 10, 10001, 1];
-const SPECIAL: [u32; 4] = [8, 10, 10001, 1];
-
 /// Redacted diagnostic for the current account's reported note upload rules.
 /// An observed candidate is not a usable upload profile or a write receipt.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
@@ -113,6 +108,10 @@ fn table(
         );
         *additional |= config.iter().any(|field| !(1..=8).contains(&field.number));
     }
+    // Selectors are diagnostic only and confer no permission to dial.
+    let ordinary_rule = super::safe_route::upload_selector(false);
+    let mut special_rule = ordinary_rule;
+    special_rule[0] = 8;
     let mut matches = 0;
     for raw in rows(&fields, 8, MAX_RULES)? {
         let rule = p::decode(raw)?;
@@ -128,8 +127,8 @@ fn table(
                 .zip(selectors)
                 .all(|(want, actual)| want == 0 || want == actual)
         };
-        let ordinary = current(ORDINARY);
-        let special = expected[0] == SPECIAL[0] && current(SPECIAL);
+        let ordinary = current(ordinary_rule);
+        let special = expected[0] == special_rule[0] && current(special_rule);
         if ordinary || special {
             let id = p::scalar(&rule, 6)?;
             let extra = rule.iter().any(|field| !(1..=6).contains(&field.number));

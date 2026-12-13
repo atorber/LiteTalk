@@ -1,7 +1,8 @@
 use super::*;
+pub(super) use wechat_ext_compat::xml_read::child as inline_child;
 
 /// Maximum IDs in a single reviewed batch-delete request.
-pub const BATCH_DELETE_LIMIT: usize = 10;
+pub const BATCH_DELETE_LIMIT: usize = upstream::DELETE_LIMIT;
 
 /// Maximum items in one reviewed, non-atomic tag addition workflow.
 pub const BATCH_TAG_LIMIT: usize = 10;
@@ -51,9 +52,6 @@ pub enum Write {
 }
 
 impl Write {
-    pub(crate) const DELETE_CGI: u16 = 403;
-    pub(crate) const DELETE_PATH: &str = "/cgi-bin/micromsg-bin/batchdelfavitem";
-
     pub(crate) fn is_inline_save(&self) -> bool {
         matches!(self, Self::SaveText { .. } | Self::SaveLink { .. })
     }
@@ -93,7 +91,7 @@ impl Write {
 
     fn inline_readback(&self, detail: &Detail, id: u32, owner: &str) -> Option<()> {
         use roxmltree::{Document, ParsingOptions};
-        let (kind, source_id, created) = match self {
+        let (kind, client_id, created) = match self {
             Self::SaveText {
                 client_id, created, ..
             } => ("1", client_id, created),
@@ -128,18 +126,31 @@ impl Write {
         }
         let source = inline_child(root, "source")?;
         if scope_attribute(source, "sourcetype")? != "6"
-            || inline_source_id(source)? != source_id.as_str()
             || inline_scalar(source, "fromusr")? != owner
-            || inline_scalar(source, "tousr")? != owner
             || inline_scalar(source, "createtime")? != created.to_string()
         {
             return None;
         }
+        let source_id = inline_source_id(source)?;
+        let has_recipient = source
+            .children()
+            .any(|n| n.is_element() && n.tag_name().name() == "tousr");
+        if has_recipient && inline_scalar(source, "tousr")? != owner {
+            return None;
+        }
         match self {
             Self::SaveText { text, .. } => {
+                // Legacy items used the operation ID and always carried both endpoints.
+                let standard = text_item(text, owner, *created).source_id();
+                if source_id != standard && !(has_recipient && source_id == client_id) {
+                    return None;
+                }
                 normalized_xml_eq(inline_scalar(root, "desc")?, text).then_some(())
             }
             Self::SaveLink { title, address, .. } => {
+                if !has_recipient || source_id != client_id {
+                    return None;
+                }
                 let web = inline_child(root, "weburlitem")?;
                 (normalized_xml_eq(inline_scalar(root, "title")?, title)
                     && normalized_xml_eq(inline_scalar(web, "pagetitle")?, title)
@@ -151,22 +162,11 @@ impl Write {
         }
     }
 
-    pub(crate) fn route(&self) -> (u16, &'static str) {
-        match self {
-            Self::Delete { .. } => (Self::DELETE_CGI, Self::DELETE_PATH),
-            Self::Tags { .. } | Self::EditText { .. } | Self::EditLink { .. } => {
-                (426, "/cgi-bin/micromsg-bin/modfavitem")
-            }
-            Self::SaveText { .. } | Self::SaveLink { .. } | Self::SaveNote(_) => {
-                (401, "/cgi-bin/micromsg-bin/addfavitem")
-            }
-        }
-    }
-
-    pub(crate) fn encode(&self, base: &[u8], own: &str) -> Result<Vec<u8>> {
+    // Legacy tag lists replace exact ordered names. Upstream bind_tags instead
+    // requires tag IDs and a zero ID would *create* a tag, not look it up.
+    pub(crate) fn encode_tags(&self, base: &[u8]) -> Result<Vec<u8>> {
         let base = p::bytes(1, base);
         match self {
-            Self::Delete { id } => batch_request_bytes(base, &[*id]),
             Self::Tags { id, tags } => {
                 ensure!(*id != 0, "Invalid favorite id");
                 let mut unique = BTreeSet::new();
@@ -195,24 +195,12 @@ impl Write {
                     p::bytes(6, &object),
                 ])
             }
-            Self::EditText { id, revised_xml } | Self::EditLink { id, revised_xml } => {
-                ensure!(
-                    *id != 0
-                        && revised_xml.len() <= 32 * 1024
-                        && revised_xml.starts_with("<favitem"),
-                    "Invalid favorite edit"
-                );
-                let index = p::message(&[p::uint(1, 1), p::uint(2, 0)])?;
-                p::message(&[
-                    base,
-                    p::uint(2, (*id).into()),
-                    p::uint(3, 1),
-                    p::bytes(4, &index),
-                    p::uint(5, 0),
-                    p::bytes(7, revised_xml.as_bytes()),
-                ])
-            }
-            Self::SaveNote(note) => note.encode(base, own),
+            _ => bail!("Use typed upstream favorite operations"),
+        }
+    }
+
+    pub(crate) fn inline_request(&self, own: &str) -> Result<upstream::FavoriteAddRequest> {
+        match self {
             Self::SaveText {
                 client_id,
                 text,
@@ -222,18 +210,15 @@ impl Write {
                     text.len() <= 8192 && !text.trim().is_empty() && safe_xml_text(text),
                     "Invalid favorite text"
                 );
-                save_request(
-                    base,
-                    client_id,
-                    own,
-                    *created,
-                    FavoriteXmlParts {
-                        kind: 1,
-                        header: &format!("<desc>{}</desc>", escape(text)),
-                        source_content: "",
-                        footer: "",
-                    },
-                )
+                validate_save(client_id, own, *created)?;
+                let item = text_item(text, own, *created);
+                Ok(upstream::FavoriteAddRequest {
+                    client_id: client_id.clone(),
+                    item_type: item.item_type(),
+                    source_type: item.source_type().code(),
+                    source_id: item.source_id(),
+                    xml: item.xml()?,
+                })
             }
             Self::SaveLink {
                 client_id,
@@ -249,7 +234,6 @@ impl Write {
                 let title = escape(title);
                 let address = escape(&address);
                 save_request(
-                    base,
                     client_id,
                     own,
                     *created,
@@ -261,46 +245,16 @@ impl Write {
                     },
                 )
             }
+            _ => bail!("Not an inline favorite"),
         }
     }
 
-    pub(crate) fn decode(&self, raw: &[u8]) -> Result<u32> {
-        let f = favorite_write_fields(raw)?;
+    pub(crate) fn decode_tags(&self, raw: &[u8]) -> Result<u32> {
+        favorite_write_fields(raw)?;
         match self {
-            Self::Delete { id } => {
-                let codes = delete_receipt_codes(&f, &[*id])?;
-                let code = *codes
-                    .get(id)
-                    .ok_or_else(|| anyhow::anyhow!("Missing favorite delete result"))?;
-                wechat_ext_rpc::ExtensionServiceRejected::check(
-                    wechat_ext_rpc::ExtensionService::Favorites,
-                    code,
-                )?;
-                Ok(*id)
-            }
-            Self::Tags { id, .. } | Self::EditText { id, .. } | Self::EditLink { id, .. } => {
-                Ok(*id)
-            }
-            Self::SaveText { .. } | Self::SaveLink { .. } | Self::SaveNote(_) => {
-                new_favorite_id(&f)
-            }
+            Self::Tags { id, .. } => Ok(*id),
+            _ => bail!("Expected favorite tag update"),
         }
-    }
-
-    /// Decode only a complete receipt for the exact requested selection.
-    /// Individual failures are distinguishable from malformed replies or
-    /// a nonzero common service return.
-    pub(crate) fn decode_batch_delete(raw: &[u8], ids: &[u32]) -> Result<Vec<(u32, bool)>> {
-        let fields = favorite_write_fields(raw)?;
-        let codes = delete_receipt_codes(&fields, ids)?;
-        ids.iter()
-            .map(|id| {
-                let code = *codes
-                    .get(id)
-                    .ok_or_else(|| anyhow::anyhow!("Missing favorite delete result"))?;
-                Ok((*id, code == 0))
-            })
-            .collect()
     }
 }
 
@@ -341,7 +295,7 @@ pub(crate) fn additive_tags(mut tags: Vec<String>, additions: &[String]) -> Opti
 /// Prove the exact existing ordered tag strings before using the native
 /// full taglist replacement operation. Never treat unsupported metadata as
 /// an empty list (notably unresolved tag IDs).
-pub(crate) fn exact_batch_tags(raw: &[u8]) -> Option<Vec<String>> {
+pub fn exact_batch_tags(raw: &[u8]) -> Option<Vec<String>> {
     use roxmltree::{Document, Node, ParsingOptions};
     if !(1..=2 * 1024 * 1024).contains(&raw.len()) {
         return None;
@@ -430,49 +384,10 @@ fn favorite_write_fields(raw: &[u8]) -> Result<Vec<p::Field>> {
     Ok(fields)
 }
 
-fn delete_receipt_codes(fields: &[p::Field], ids: &[u32]) -> Result<BTreeMap<u32, i32>> {
-    ensure!(
-        opt_u32(fields, 2)? == Some(u32::try_from(ids.len())?),
-        "Incomplete favorite delete reply"
-    );
-    let expected = ids.iter().copied().collect::<BTreeSet<_>>();
-    ensure!(
-        expected.len() == ids.len() && !expected.contains(&0),
-        "Invalid favorite delete selection"
-    );
-    let mut returned = BTreeMap::new();
-    for blob in records(fields, 3) {
-        let item = p::decode(blob?)?;
-        let id = u32::try_from(p::scalar(&item, 2)?)?;
-        ensure!(expected.contains(&id), "Unexpected favorite delete result");
-        let code = i32_field(&item, 1)?;
-        ensure!(
-            returned.insert(id, code).is_none(),
-            "Duplicate favorite delete result"
-        );
-    }
-    ensure!(
-        returned.len() == expected.len(),
-        "Incomplete favorite delete reply"
-    );
-    Ok(returned)
-}
-
 pub(super) fn scope_attribute<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
     let mut matches = node.attributes().filter(|attr| attr.name() == name);
     let attr = matches.next()?;
     (attr.namespace().is_none() && matches.next().is_none()).then(|| attr.value())
-}
-
-pub(super) fn inline_child<'a, 'i: 'a>(
-    parent: roxmltree::Node<'a, 'i>,
-    name: &str,
-) -> Option<roxmltree::Node<'a, 'i>> {
-    let mut matches = parent
-        .children()
-        .filter(|node| node.is_element() && node.tag_name().name() == name);
-    let node = matches.next()?;
-    (node.tag_name().namespace().is_none() && matches.next().is_none()).then_some(node)
 }
 
 pub(super) fn inline_scalar<'a>(parent: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
@@ -504,60 +419,15 @@ fn normalized_xml_eq(read: &str, authored: &str) -> bool {
         || authored.contains('\r') && read == authored.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-pub(crate) fn add_reply(raw: &[u8]) -> Result<u32> {
-    let fields = p::decode(raw)?;
-    let base = p::decode(p::data(&fields, 1)?)?;
-    wechat_ext_rpc::ExtensionServiceRejected::check(
-        wechat_ext_rpc::ExtensionService::Favorites,
-        i32_field(&base, 1)?,
-    )?;
-    new_favorite_id(&fields)
+fn text_item(text: &str, own: &str, created: u32) -> upstream::FavoriteTextItem {
+    upstream::FavoriteTextItem {
+        text: text.to_owned(),
+        own_username: own.to_owned(),
+        created_at: created,
+    }
 }
 
-fn new_favorite_id(fields: &[p::Field]) -> Result<u32> {
-    opt_u32(fields, 2)?
-        .filter(|id| *id != 0)
-        .ok_or_else(|| anyhow::anyhow!("Missing new favorite id"))
-}
-
-// Only used to encode a receipt-bound type-18 note declaration. This helper
-// neither enqueues a write nor assigns a transport to an offline declaration.
-pub(super) fn add_note_request(
-    base: Vec<u8>,
-    client_id: &str,
-    source_id: &str,
-    xml: &[u8],
-) -> Result<Vec<u8>> {
-    p::message(&[
-        base,
-        p::bytes(2, client_id.as_bytes()),
-        p::uint(3, 18),
-        p::uint(4, 6),
-        p::bytes(5, source_id.as_bytes()),
-        p::bytes(6, xml),
-    ])
-}
-
-struct FavoriteXmlParts<'a> {
-    kind: u64,
-    header: &'a str,
-    source_content: &'a str,
-    footer: &'a str,
-}
-
-fn save_request(
-    base: Vec<u8>,
-    client_id: &str,
-    own: &str,
-    created: u32,
-    parts: FavoriteXmlParts<'_>,
-) -> Result<Vec<u8>> {
-    let FavoriteXmlParts {
-        kind,
-        header,
-        source_content,
-        footer,
-    } = parts;
+fn validate_save(client_id: &str, own: &str, created: u32) -> Result<()> {
     ensure!(
         !client_id.is_empty()
             && client_id.len() <= 32
@@ -568,20 +438,40 @@ fn save_request(
         !own.is_empty() && own.len() <= 256 && safe_xml_text(own) && created != 0,
         "Invalid favorite source"
     );
+    Ok(())
+}
+
+struct FavoriteXmlParts<'a> {
+    kind: u64,
+    header: &'a str,
+    source_content: &'a str,
+    footer: &'a str,
+}
+
+fn save_request(
+    client_id: &str,
+    own: &str,
+    created: u32,
+    parts: FavoriteXmlParts<'_>,
+) -> Result<upstream::FavoriteAddRequest> {
+    let FavoriteXmlParts {
+        kind,
+        header,
+        source_content,
+        footer,
+    } = parts;
+    validate_save(client_id, own, created)?;
     let user = escape(own);
     let xml = format!(
         "<favitem type=\"{kind}\" version=\"1\">{header}<source sourcetype=\"6\"><sourceid>{client_id}</sourceid><fromusr>{user}</fromusr><tousr>{user}</tousr>{source_content}<createtime>{created}</createtime></source>{footer}</favitem>"
     );
-    p::message(&[
-        base,
-        p::bytes(2, client_id.as_bytes()),
-        p::uint(3, kind),
-        p::uint(4, 6),
-        // The add-item builder copies source.sourceid into field 5 and
-        // the serialized favorite XML into field 6 (both are strings).
-        p::bytes(5, client_id.as_bytes()),
-        p::bytes(6, xml.as_bytes()),
-    ])
+    Ok(upstream::FavoriteAddRequest {
+        client_id: client_id.into(),
+        item_type: kind.try_into()?,
+        source_type: 6,
+        source_id: client_id.into(),
+        xml,
+    })
 }
 
 /// Admit only a normal external HTTP(S) address. No request is made here.
@@ -617,4 +507,66 @@ pub(super) fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    #[test]
+    fn favorite_text_uses_upstream_source_and_checks_legacy_readback() {
+        let own = "wxid_fixture";
+        let op = Write::SaveText {
+            client_id: "123456".into(),
+            text: "hello & <world>".into(),
+            created: 123,
+        };
+        let req = op.inline_request(own).unwrap();
+        let standard = text_item("hello & <world>", own, 123);
+        assert_eq!(req.client_id, "123456");
+        assert_eq!(req.source_id, standard.source_id());
+        assert_eq!(req.xml, standard.xml().unwrap());
+        let accepts = |xml: &str| {
+            op.matches_inline_readback(
+                &Detail {
+                    id: 1,
+                    sequence: 1,
+                    updated: 123,
+                    deleted: false,
+                    content: xml.as_bytes().to_vec(),
+                },
+                1,
+                own,
+            )
+        };
+        assert!(accepts(&req.xml));
+        assert!(!accepts(&req.xml.replace(own, "other")));
+        assert!(!accepts(&req.xml.replace("hello", "changed")));
+        assert!(!accepts(&req.xml.replace(&req.source_id, "123456")));
+        assert!(!accepts(
+            &req.xml
+                .replace("</source>", "<tousr>other</tousr></source>")
+        ));
+        let legacy = r#"<favitem type="1" version="1"><desc>hello &amp; &lt;world&gt;</desc><source sourcetype="6"><sourceid>123456</sourceid><fromusr>wxid_fixture</fromusr><tousr>wxid_fixture</tousr><createtime>123</createtime></source></favitem>"#;
+        assert!(accepts(legacy));
+        assert!(!accepts(&legacy.replace("123456", "999999")));
+        assert!(!accepts(&legacy.replace("<tousr>wxid_fixture</tousr>", "")));
+        let link = Write::SaveLink {
+            client_id: "987".into(),
+            title: "title".into(),
+            address: "https://example.com/".into(),
+            created: 123,
+        };
+        let xml = link.inline_request(own).unwrap().xml;
+        let mut row = Detail {
+            id: 1,
+            sequence: 1,
+            updated: 123,
+            deleted: false,
+            content: xml.as_bytes().to_vec(),
+        };
+        assert!(link.matches_inline_readback(&row, 1, own));
+        row.content = xml.replace("<tousr>wxid_fixture</tousr>", "").into_bytes();
+        assert!(!link.matches_inline_readback(&row, 1, own));
+    }
 }

@@ -115,6 +115,18 @@ extension NativeWorkspace {
         return (page, feed)
     }
 
+    func publishMomentRead(through: UInt32, for expected: String, generation: UInt64) async -> Bool {
+        guard let owner = link, generation != 0, expected == account, through > 0,
+              momentsFeed.account == expected, momentsFeed.interactionsState.readThrough == through,
+              canAccessPairingData, receiving(owner, lease, generation) else { return false }
+        let request = lease
+        guard let reply = try? await owner.call(["action": "moment_notices_read", "generation": generation,
+                                                 "account": expected, "through": through]),
+              receiving(owner, request, generation), acceptsRead(reply, owner: owner, request: request),
+              reply.kind == "moment_notices_read", reply.account == expected else { return false }
+        return reply.accepted == true
+    }
+
     func syncMomentsInteractions(keyBase64: String) async throws -> MomentsSyncReply {
         guard !Task.isCancelled, phase == .connected, appInForeground || passivePhoneReceive, canAccessPairingData,
               let owner = link, receptionGeneration != 0 else { throw NativeIssue.unavailable }
@@ -161,12 +173,11 @@ extension NativeWorkspace {
             "post": postId,
         ])
         guard acceptsRead(reply, owner: owner, request: request), !Task.isCancelled else { throw NativeIssue.unavailable }
-        if reply.momentsReadError != nil, reply.account == account {
+        if let failure = reply.momentsReadError, reply.account == account {
+            // A refusal or a temporary read failure does not prove deletion.
+            guard reply.momentDeleted == true || failure.reason == "post_deleted" else { throw failure }
             let feed = reply.moments.flatMap { $0.account == account && $0.valid ? $0 : nil }
-            let deleted = reply.momentDeleted == true
-                || reply.momentsReadError?.reason == "post_deleted"
-                || reply.momentsReadError?.reason == "service_rejected"
-            return (nil, feed, deleted)
+            return (nil, feed, true)
         }
         guard reply.kind == "moments_detail", reply.account == account,
               let post = reply.momentPost, post.id == postId, post.valid else {
@@ -226,6 +237,7 @@ extension NativeWorkspace {
         content: String,
         comment: Int32?,
         replyCommentId: Int32? = nil,
+        replyCommentId2: String? = nil,
         replyUsername: String? = nil,
         operation: UUID
     ) async throws -> NativeReply {
@@ -235,8 +247,11 @@ extension NativeWorkspace {
         var intent: [String: Any] = ["account":account, "operation":operation.uuidString.lowercased(),
                                     "post":post.id, "version":post.version, "kind":kind, "content":content]
         if let comment { intent["comment"] = comment }
-        if let replyCommentId, let replyUsername, !replyUsername.isEmpty {
-            intent["reply_comment_id"] = replyCommentId
+        if replyCommentId != nil || replyCommentId2 != nil || replyUsername != nil {
+            guard kind == "comment", let replyUsername, !replyUsername.isEmpty,
+                  replyCommentId != nil || replyCommentId2 != nil else { throw NativeIssue.unavailable }
+            if let replyCommentId { intent["reply_comment_id"] = replyCommentId }
+            if let replyCommentId2 { intent["reply_comment_id2"] = replyCommentId2 }
             intent["reply_username"] = replyUsername
         }
         let reply = try await owner.call(["action":"moments_submit", "generation":receptionGeneration, "intent":intent])
@@ -260,16 +275,20 @@ extension NativeWorkspace {
     func publishMoment(
         draft: MomentDraft,
         operation: UUID,
-        clientId: String,
+        createdAt: UInt32,
         signal: FileTransferSignal? = nil
     ) async throws -> NativeReply {
         guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
               let owner = link, receptionGeneration != 0 else { throw NativeIssue.unavailable }
         guard case .ready(let mediaKind) = draft.validation else { throw NativeIssue.unavailable }
+        if case .favoriteNote(let note) = draft.shareCard {
+            guard note.matches(account: account, lease: lease, generation: receptionGeneration),
+                  displayedFavoritesInbox != nil else { throw NativeIssue.unavailable }
+        }
         let request = lease
         var mediaBlobs: [Data] = []
         var videoDuration: UInt32 = 0
-        if mediaKind == "images" {
+        if mediaKind == "images" || mediaKind == "photo_article" {
             for item in draft.media {
                 if case .image(let picture, _) = item.payload {
                     mediaBlobs.append(picture.jpeg)
@@ -288,14 +307,14 @@ extension NativeWorkspace {
         var intent: [String: Any] = [
             "account": account,
             "operation": operation.uuidString.lowercased(),
-            "clientId": clientId,
+            "createdAt": createdAt,
             "visibility": draft.visibility.wireValue,
             "content": draft.text,
             "mediaKind": mediaKind,
             "videoDurationSeconds": videoDuration,
             "platformContext": collectMomentsPlatformContext(),
         ]
-        if mediaKind == "share_card", let shareCard = draft.shareCard {
+        if let shareCard = draft.shareCard, mediaKind == "share_card" || mediaKind == "photo_article" {
             intent["shareCard"] = shareCard.wireDictionary
         }
         switch draft.visibility {
@@ -341,6 +360,13 @@ extension NativeWorkspace {
         guard acceptsRead(reply, owner: owner, request: request), reply.account == account,
               let result = reply.momentsPublishOutcome,
               result.operation == operation.uuidString.lowercased() else { throw NativeIssue.invalidReply }
+        if result.status == "accepted" || result.status == "accepted_sync_pending" {
+            guard let raw = result.postId, MomentsSubmissionLedger.isCanonicalPostId(raw),
+                  reply.momentPost.map({ $0.id == raw && $0.publisher == account && $0.remoteDeleted != true }) ?? true
+            else { throw NativeIssue.invalidReply }
+        } else if result.postId != nil || reply.momentPost != nil {
+            throw NativeIssue.invalidReply
+        }
         return reply
     }
 
@@ -377,30 +403,24 @@ extension NativeWorkspace {
             return .stillUncertain
 
         case "publish":
-            if let expectedId = record.expectedPostId {
-                if let existing = momentsFeed.snapshot?.posts.first(where: { $0.id == expectedId && $0.publisher == owner && $0.remoteDeleted != true }) {
-                    try? ledger.finish(record.id, account: owner)
-                    return .resolved(message: "已向微信核对：新朋友圈已发布成功。", publishedPost: existing, deletedPostID: nil, updatedFeed: nil)
-                }
-                if let probed = try? await probeMomentDetail(postId: expectedId),
-                   account == owner, lease == currentLease,
-                   let post = probed.post, !probed.deleted {
-                    try? ledger.finish(record.id, account: owner)
-                    return .resolved(message: "已向微信核对：新朋友圈已发布成功。", publishedPost: post, deletedPostID: nil, updatedFeed: probed.moments)
-                }
+            // Similar captions, media counts and empty pages prove neither
+            // success nor failure. Only consult the exact acknowledged ID.
+            guard let expectedId = record.expectedPostId else { return .stillUncertain }
+            let confirmed: MomentPost
+            let updated: MomentsSnapshot?
+            if let existing = momentsFeed.snapshot?.posts.first(where: { record.matchesPublishedPost($0, ownAccount: owner) }) {
+                confirmed = existing
+                updated = nil
+            } else {
+                guard let probed = try? await probeMomentDetail(postId: expectedId),
+                      account == owner, lease == currentLease, !Task.isCancelled,
+                      let post = probed.post, !probed.deleted, record.matchesPublishedPost(post, ownAccount: owner)
+                else { return .stillUncertain }
+                confirmed = post
+                updated = probed.moments
             }
-            guard let (page, feed) = try? await loadUserMoments(username: owner, maxId: 0, md5: ""),
-                  account == owner, lease == currentLease else { return .stillUncertain }
-            let candidates = page.posts + (feed?.posts ?? [])
-            if let matched = candidates.first(where: { record.matchesPublishedPost($0, ownAccount: owner) }) {
-                try? ledger.finish(record.id, account: owner)
-                return .resolved(message: "已向微信核对：新朋友圈已发布成功。", publishedPost: matched, deletedPostID: nil, updatedFeed: feed)
-            }
-            if !page.unchanged && record.pageCoversSubmissionWindow(posts: page.posts, canLoadMore: page.canLoadMore) {
-                try? ledger.finish(record.id, account: owner)
-                return .resolved(message: "已向微信核对：该朋友圈未发出，已解除锁定（未自动重发）。", publishedPost: nil, deletedPostID: nil, updatedFeed: feed)
-            }
-            return .stillUncertain
+            do { try ledger.finish(record.id, account: owner) } catch { return .stillUncertain }
+            return .resolved(message: "已向微信核对：新朋友圈已发布成功。", publishedPost: confirmed, deletedPostID: nil, updatedFeed: updated)
 
         case "like", "unlike", "comment", "delete_comment":
             guard let probed = try? await probeMomentDetail(postId: record.post),
@@ -454,6 +474,7 @@ extension NativeWorkspace {
 @MainActor
 @Observable
 final class MomentsFeedStore {
+    var paging = MomentsPaging()
     var account = ""
     var snapshot: MomentsSnapshot?
     var archivedVersions: [String: String] = [:]
@@ -469,6 +490,7 @@ final class MomentsFeedStore {
         guard account != newAccount else { return }
         account = newAccount
         snapshot = nil
+        paging = MomentsPaging()
         archivedVersions = [:]
         interactionsState = newAccount.isEmpty ? MomentsInteractionsState() : MomentsInteractionsLedger(account: newAccount).read()
         expandedMedia = []
@@ -527,7 +549,7 @@ private struct MomentCommentRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.plain)
-                .disabled(!canInteract || (comment.id ?? 0) == 0)
+                .disabled(!canInteract || !comment.canReply)
                 Spacer(minLength: 8)
                 if canDelete {
                     Button("删除", action: onDelete)
@@ -565,6 +587,34 @@ private struct MomentCommentRow: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// List creates this row near the bottom. Cancel the debounce when it scrolls
+/// away, but let an admitted read finish even when new rows displace the footer.
+@MainActor
+private struct MomentsPageFooter: View {
+    let paging: MomentsPaging
+    let enabled: Bool
+    let load: (UInt64, Bool) async -> Void
+
+    var body: some View {
+        if let cursor = paging.cursor {
+            if paging.retry {
+                Button("重试加载更多动态") { Task { await load(cursor, true) } }
+                    .disabled(!enabled)
+            } else {
+                ProgressView("正在加载更多动态…")
+                    .task(id: enabled ? cursor : nil) {
+                        guard enabled else { return }
+                        do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                        guard !Task.isCancelled else { return }
+                        Task { await load(cursor, false) }
+                    }
+            }
+        } else if paging.stopped {
+            Text("分页未推进，请下拉刷新。").font(.footnote).foregroundStyle(.secondary)
         }
     }
 }
@@ -654,15 +704,17 @@ struct MomentsPanel: View {
                         ForEach(pending) { record in
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(record.kind == "publish"
-                                     ? "一条新朋友圈发布结果尚待向微信核对，不会自动重发。"
+                                     ? "请在官方微信核对本次发布或上传的结果，确认后再解除锁定。不会自动重发。"
                                      : "动态 \(record.post) 的一次操作尚待向微信核对，不会自动重发。")
                                     .font(.caption).foregroundStyle(.orange)
                                 HStack(spacing: 14) {
-                                    Button("立即向微信核对状态") {
-                                        Task { await reconcilePendingSubmissions(showNotice: true) }
+                                    if record.kind != "publish" || record.expectedPostId != nil {
+                                        Button("立即向微信核对状态") {
+                                            Task { await reconcilePendingSubmissions(showNotice: true) }
+                                        }
+                                        .font(.caption)
+                                        .disabled(busy || reconcilingPending || !connected)
                                     }
-                                    .font(.caption)
-                                    .disabled(busy || reconcilingPending || !connected)
                                     Button("仅解除锁定…") { clearPending = record }
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -681,9 +733,14 @@ struct MomentsPanel: View {
                         .listRowBackground(highlightedPostID == post.id ? Color.accentColor.opacity(0.12) : nil)
                     }
                     Section {
-                        if snapshot.limited { Text("已达本机显示上限，保留已读动态；可刷新重新读取。").font(.footnote).foregroundStyle(.secondary) }
-                        if snapshot.canLoadMore {
-                            Button("加载更多") { Task { await load("more") } }.disabled(busy || !connected)
+                        if snapshot.limited || snapshot.posts.count >= 500 {
+                            Text("已达本机显示上限，保留已读动态；可刷新重新读取。").font(.footnote).foregroundStyle(.secondary)
+                        } else if snapshot.canLoadMore, feedStore.paging.lease == workspace.lease,
+                                  !snapshot.posts.isEmpty, connected {
+                            MomentsPageFooter(paging: feedStore.paging,
+                                              enabled: !busy && !silentRefreshing && !reconcilingPending) { cursor, manual in
+                                await load("more", cursor: cursor, manual: manual)
+                            }
                         } else if !snapshot.posts.isEmpty {
                             Text("本次未返回更多动态，或已达显示上限。可刷新重试。")
                                 .font(.footnote).foregroundStyle(.secondary)
@@ -755,7 +812,7 @@ struct MomentsPanel: View {
                         await restoreArchive(preserveDisplay: true)
                     }
                     let shouldRefresh = feedStore.lastSilentRefreshAt.map { Date().timeIntervalSince($0) > 15 } ?? true
-                    if connected && shouldRefresh {
+                    if connected && (shouldRefresh || feedStore.paging.lease != workspace.lease) {
                         await load("refresh", force: false, silent: true)
                     }
                 }
@@ -803,11 +860,11 @@ struct MomentsPanel: View {
             titleVisibility: .visible
         ) {
             if let target = commentMenuTarget {
-                if let id = target.comment.id, id != 0 {
+                if target.comment.canReply {
                     Button("回复 \(displayName(for: target.comment.username, fallback: target.comment.title))") {
                         propose(target.post, kind: "comment", replyTo: target.comment)
                     }
-                    if target.comment.username == workspace.account || target.post.publisher == workspace.account {
+                    if (target.comment.id ?? 0) != 0 && (target.comment.username == workspace.account || target.post.publisher == workspace.account) {
                         Button("删除评论", role: .destructive) {
                             propose(target.post, kind: "delete_comment", comment: target.comment)
                         }
@@ -886,7 +943,8 @@ struct MomentsPanel: View {
         .onChange(of: scene) { _, value in if value != .active { mediaViewer = nil; sharedLink = nil; inspectingMusicTarget = nil } }
         .alert("已在微信确认此操作的结果？", isPresented: Binding(get: { clearPending != nil }, set: { if !$0 { clearPending = nil } })) {
             Button("已核对，只解除锁定", role: .destructive) {
-                guard let record = clearPending else { return }
+                guard let record = clearPending, record.account == workspace.account,
+                      !busy, !reconcilingPending, scene == .active else { return }
                 do { try ledger.finish(record.id, account: workspace.account); reloadPending(); notice = "锁定已解除；不会重发之前的操作。" }
                 catch { ledgerAvailable = false }
                 clearPending = nil
@@ -1015,7 +1073,7 @@ struct MomentsPanel: View {
                 canInteract: canInteract,
                 canDelete: canDelete,
                 onTapComment: {
-                    guard canInteract, (comment.id ?? 0) != 0 else { return }
+                    guard canInteract, comment.canReply else { return }
                     if canDelete {
                         commentMenuTarget = (post, comment)
                         showingCommentMenu = true
@@ -1044,7 +1102,7 @@ struct MomentsPanel: View {
             .init(id: username, title: name, symbol: "person.fill", tint: 0, group: false)
         ) ?? name
     }
-    private func openGallery(_ post: MomentPost, media: MomentMedia, initial: MomentDownloaded) {
+    private func openGallery(_ post: MomentPost, media: MomentMedia, initial: MomentDownloaded?) {
         guard connected else { return }
         let visible = Array(post.media.prefix(MomentDisplayPolicy.visibleCount(total: post.media.count, expanded: expandedMedia.contains(post.id))))
         guard visible.contains(where: { $0.index == media.index }) else { return }
@@ -1193,13 +1251,18 @@ struct MomentsPanel: View {
             return false
         }
     }
-    private func load(_ mode: String, force: Bool = false, silent: Bool = false) async {
-        guard connected else { return }
+    private func load(_ mode: String, force: Bool = false, silent: Bool = false,
+                      cursor: UInt64? = nil, manual: Bool = false) async {
+        guard connected, !busy, !silentRefreshing, !Task.isCancelled else { return }
+        let lease = workspace.lease
+        if mode == "more" {
+            guard let cursor, !reconcilingPending, let snapshot, snapshot.account == workspace.account,
+                  snapshot.canLoadMore, !snapshot.limited, snapshot.posts.count < 500,
+                  feedStore.paging.begin(cursor, lease: lease, manual: manual) else { return }
+        }
         if silent {
-            guard !busy, !silentRefreshing else { return }
             silentRefreshing = true
         } else {
-            guard !busy else { return }
             busy = true
         }
         defer {
@@ -1209,8 +1272,14 @@ struct MomentsPanel: View {
         do {
             let previousOwnIDs = Set((snapshot?.posts ?? []).filter { $0.publisher == owner }.map(\.id))
             let feed = try await workspace.loadMoments(mode: mode, force: force)
-            guard connected, owner == workspace.account else { return }
+            guard owner == workspace.account, lease == workspace.lease else { return }
+            guard connected else {
+                if mode == "more" { feedStore.paging.failed(invalid: false) }
+                return
+            }
             let retained = retainingHistory(feed)
+            feedStore.paging.update(lease: lease, more: mode == "more", next: feed.nextMaxId.flatMap { UInt64($0) },
+                                    hasMore: feed.canLoadMore, count: retained.posts.count)
             snapshot = retained
             if !silent { notice = nil }
             if mode == "refresh" { feedStore.lastSilentRefreshAt = .now }
@@ -1234,11 +1303,13 @@ struct MomentsPanel: View {
                     }
                 }
             }
-            if !pending.isEmpty {
+            if mode == "refresh", !pending.isEmpty {
                 await reconcilePendingSubmissions(showNotice: false)
             }
         } catch {
-            if !silent, connected, owner == workspace.account {
+            guard owner == workspace.account, lease == workspace.lease else { return }
+            feedStore.paging.failed(invalid: (error as? MomentsReadFailure)?.reason == "invalid_page")
+            if !silent, connected {
                 notice = (error as? MomentsReadFailure)?.message ?? "读取失败，已有动态保留。请稍后刷新；若持续失败，请报告当时操作。"
             }
         }
@@ -1404,6 +1475,7 @@ struct MomentsPanel: View {
                 content: content,
                 comment: item.comment?.id,
                 replyCommentId: item.replyTo?.id,
+                replyCommentId2: item.replyTo?.id2,
                 replyUsername: item.replyTo?.username,
                 operation: record.id
             )
@@ -1447,6 +1519,8 @@ struct MomentsPanel: View {
                     await reconcilePendingSubmissions(showNotice: true)
                 case "not_submitted":
                     switch outcome.reason {
+                    case "service_rejected":
+                        notice = AppLanguage.text("微信拒绝读取该动态，操作未提交。")
                     case "post_deleted":
                         notice = "该朋友圈已被删除，已保留原内容并禁止操作。"
                     case "own_post_deleted":
@@ -1537,9 +1611,8 @@ struct UserMomentsPanel: View {
     @Environment(\.scenePhase) private var scene
     @Environment(\.openURL) private var openURL
     @State private var posts: [MomentPost] = []
-    @State private var nextMaxId: UInt64 = 0
+    @State private var paging = MomentsPaging()
     @State private var md5 = ""
-    @State private var canLoadMore = false
     @State private var retTips: String?
     @State private var busy = false
     @State private var silentRefreshing = false
@@ -1578,9 +1651,16 @@ struct UserMomentsPanel: View {
                     }
                 }
                 Section {
-                    if canLoadMore {
-                        Button("加载更多") { Task { await loadPage(more: true) } }
-                            .disabled(busy || !connected)
+                    if posts.count >= 500 {
+                        Text("已达本机显示上限，保留已读动态；可刷新重新读取。").font(.footnote).foregroundStyle(.secondary)
+                    } else if paging.lease != workspace.lease {
+                        Text("请刷新后继续查看动态。").font(.footnote).foregroundStyle(.secondary)
+                    } else if paging.cursor != nil || paging.stopped {
+                        if connected {
+                            MomentsPageFooter(paging: paging, enabled: !busy && !silentRefreshing) { cursor, manual in
+                                await loadPage(more: true, cursor: cursor, manual: manual)
+                            }
+                        }
                     } else {
                         Text("已显示当前可读取的全部动态。")
                             .font(.footnote)
@@ -1614,9 +1694,8 @@ struct UserMomentsPanel: View {
             reloadPending()
             if loadedUsername != username || loadedAccount != workspace.account || posts.isEmpty {
                 posts = []
-                nextMaxId = 0
+                paging = MomentsPaging()
                 md5 = ""
-                canLoadMore = false
                 retTips = nil
                 loadedUsername = username
                 loadedAccount = workspace.account
@@ -1637,11 +1716,11 @@ struct UserMomentsPanel: View {
             titleVisibility: .visible
         ) {
             if let target = commentMenuTarget {
-                if let id = target.comment.id, id != 0 {
+                if target.comment.canReply {
                     Button("回复 \(displayName(for: target.comment.username, fallback: target.comment.title))") {
                         propose(target.post, kind: "comment", replyTo: target.comment)
                     }
-                    if target.comment.username == workspace.account || target.post.publisher == workspace.account {
+                    if (target.comment.id ?? 0) != 0 && (target.comment.username == workspace.account || target.post.publisher == workspace.account) {
                         Button("删除评论", role: .destructive) {
                             propose(target.post, kind: "delete_comment", comment: target.comment)
                         }
@@ -1768,7 +1847,7 @@ struct UserMomentsPanel: View {
                 canInteract: canInteract,
                 canDelete: canDelete,
                 onTapComment: {
-                    guard canInteract, (comment.id ?? 0) != 0 else { return }
+                    guard canInteract, comment.canReply else { return }
                     if canDelete {
                         commentMenuTarget = (post, comment)
                         showingCommentMenu = true
@@ -1799,7 +1878,7 @@ struct UserMomentsPanel: View {
         catch { ledgerAvailable = false }
     }
 
-    private func openGallery(_ post: MomentPost, media: MomentMedia, initial: MomentDownloaded) {
+    private func openGallery(_ post: MomentPost, media: MomentMedia, initial: MomentDownloaded?) {
         guard connected else { return }
         let visible = Array(post.media.prefix(MomentDisplayPolicy.visibleCount(total: post.media.count, expanded: expandedMedia.contains(post.id))))
         guard visible.contains(where: { $0.index == media.index }) else { return }
@@ -1834,13 +1913,16 @@ struct UserMomentsPanel: View {
                          replyAuthorTitle: replyTo.map { displayName(for: $0.username, fallback: $0.title) })
     }
 
-    private func loadPage(more: Bool, silent: Bool = false) async {
-        guard connected else { return }
+    private func loadPage(more: Bool, silent: Bool = false, cursor: UInt64? = nil, manual: Bool = false) async {
+        guard connected, !busy, !silentRefreshing, !Task.isCancelled else { return }
+        let lease = workspace.lease
+        if more {
+            guard let cursor, loadedUsername == username, loadedAccount == workspace.account, posts.count < 500,
+                  paging.begin(cursor, lease: lease, manual: manual) else { return }
+        }
         if silent {
-            guard !busy, !silentRefreshing else { return }
             silentRefreshing = true
         } else {
-            guard !busy else { return }
             busy = true
         }
         defer {
@@ -1850,11 +1932,15 @@ struct UserMomentsPanel: View {
         do {
             let reply = try await workspace.loadUserMoments(
                 username: username,
-                maxId: more ? nextMaxId : 0,
-                md5: more ? "" : md5
+                maxId: cursor ?? 0,
+                md5: more || paging.stopped || paging.lease != lease ? "" : md5
             )
             let page = reply.page
-            guard connected, owner == workspace.account else { return }
+            guard owner == workspace.account, lease == workspace.lease, loadedUsername == username else { return }
+            guard connected else {
+                if more { paging.failed(invalid: false) }
+                return
+            }
             if let tips = page.retTips, !tips.isEmpty { retTips = tips }
             if !page.md5.isEmpty { md5 = page.md5 }
             if !page.unchanged {
@@ -1865,21 +1951,25 @@ struct UserMomentsPanel: View {
                         byId[cached.id] = cached
                     }
                 }
-                posts = byId.values.sorted { (UInt64($0.id) ?? 0) > (UInt64($1.id) ?? 0) }
+                posts = Array(byId.values.sorted { (UInt64($0.id) ?? 0) > (UInt64($1.id) ?? 0) }.prefix(500))
             }
             if let updatedFeed = reply.moments, workspace.momentsFeed.account == owner {
                 workspace.momentsFeed.snapshot = workspace.momentsFeed.retainingHistory(updatedFeed)
             }
             if !page.unchanged {
-                nextMaxId = UInt64(page.nextMaxId) ?? 0
-                canLoadMore = page.canLoadMore
+                paging.update(lease: lease, more: more, next: UInt64(page.nextMaxId),
+                              hasMore: page.canLoadMore && !page.posts.isEmpty, count: posts.count)
+            } else if more {
+                paging.failed(invalid: true)
             }
             if !silent { notice = nil }
             if !more && !posts.isEmpty {
                 await verifyUserPosts(silent: true)
             }
         } catch {
-            if !silent, connected, owner == workspace.account {
+            guard owner == workspace.account, lease == workspace.lease, loadedUsername == username else { return }
+            paging.failed(invalid: (error as? MomentsReadFailure)?.reason == "invalid_page")
+            if !silent, connected {
                 notice = (error as? MomentsReadFailure)?.message ?? "读取个人朋友圈失败，请稍后重试。"
             }
         }
@@ -1979,6 +2069,7 @@ struct UserMomentsPanel: View {
                 content: content,
                 comment: item.comment?.id,
                 replyCommentId: item.replyTo?.id,
+                replyCommentId2: item.replyTo?.id2,
                 replyUsername: item.replyTo?.username,
                 operation: record.id
             )
@@ -2037,10 +2128,37 @@ private struct MomentsInteractionsPanel: View {
     @Binding var state: MomentsInteractionsState
     let onJump: (MomentInteraction) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var markingRead = false
+    @State private var readFeedback: String?
+
+    private func markAllRead() {
+        let account = workspace.account, generation = workspace.receptionGeneration, request = workspace.lease
+        guard !markingRead, !state.unreadIds.isEmpty, !account.isEmpty,
+              workspace.momentsFeed.account == account else { return }
+        var updated = state
+        let through = updated.markAllRead()
+        guard MomentsInteractionsLedger(account: account).write(updated) else {
+            readFeedback = AppLanguage.text("未能保存已读状态，请稍后再试。")
+            return
+        }
+        state = updated
+        guard let through else { return }
+        markingRead = true
+        readFeedback = nil
+        Task { @MainActor in
+            defer { markingRead = false }
+            guard request == workspace.lease else { return }
+            let ok = await workspace.publishMomentRead(through: through, for: account, generation: generation)
+            guard workspace.account == account, request == workspace.lease else { return }
+            readFeedback = ok ? AppLanguage.text("已读状态已同步") : AppLanguage.text("已在本机标为已读，其他设备尚未确认。")
+        }
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                if markingRead { ProgressView("正在同步已读状态…") }
+                else if let readFeedback { Text(readFeedback).font(.footnote).foregroundStyle(.secondary) }
                 if let err = workspace.momentsFeed.lastMomentsSyncError, !err.isEmpty {
                     Section {
                         Text(verbatim: "同步提示：\(err)")
@@ -2087,7 +2205,7 @@ private struct MomentsInteractionsPanel: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
-                                    Text(verbatim: WeChatEmojiDisplay.bundled.render(item.kind == 2 ? "\(item.actionSummary)\(item.content)" : item.actionSummary))
+                                    Text(verbatim: WeChatEmojiDisplay.bundled.render(item.action == .comment ? "\(item.actionSummary)\(item.content)" : item.actionSummary))
                                         .font(.subheadline)
                                         .foregroundStyle(.primary)
                                         .lineLimit(3)
@@ -2118,12 +2236,9 @@ private struct MomentsInteractionsPanel: View {
                         Image(systemName: "arrow.clockwise")
                     }
                     if !state.unreadIds.isEmpty {
-                        Button("全部已读") {
-                            var updated = state
-                            updated.unreadIds.removeAll()
-                            state = updated
-                            MomentsInteractionsLedger(account: workspace.account).write(updated)
-                        }
+                        Button("全部已读", action: markAllRead)
+                            .disabled(markingRead)
+                            .accessibilityHint("同时同步到其他设备，不删除互动记录")
                     }
                     if !state.interactions.isEmpty {
                         Button("清空", role: .destructive) {
@@ -2277,7 +2392,7 @@ private struct MomentDetailView: View {
                             canInteract: canInteract,
                             canDelete: canDelete,
                             onTapComment: {
-                                guard canInteract, (comment.id ?? 0) != 0 else { return }
+                                guard canInteract, comment.canReply else { return }
                                 if canDelete {
                                     commentMenuTarget = (post, comment)
                                     showingCommentMenu = true
@@ -2329,11 +2444,11 @@ private struct MomentDetailView: View {
             titleVisibility: .visible
         ) {
             if let target = commentMenuTarget {
-                if let id = target.comment.id, id != 0 {
+                if target.comment.canReply {
                     Button("回复 \(displayName(for: target.comment.username, fallback: target.comment.title))") {
                         propose(target.post, kind: "comment", replyTo: target.comment)
                     }
-                    if target.comment.username == workspace.account || target.post.publisher == workspace.account {
+                    if (target.comment.id ?? 0) != 0 && (target.comment.username == workspace.account || target.post.publisher == workspace.account) {
                         Button("删除评论", role: .destructive) {
                             propose(target.post, kind: "delete_comment", comment: target.comment)
                         }
@@ -2385,7 +2500,7 @@ private struct MomentDetailView: View {
         catch { ledgerAvailable = false }
     }
 
-    private func openGallery(_ post: MomentPost, media: MomentMedia, initial: MomentDownloaded) {
+    private func openGallery(_ post: MomentPost, media: MomentMedia, initial: MomentDownloaded?) {
         guard connected else { return }
         let visible = Array(post.media.prefix(MomentDisplayPolicy.visibleCount(total: post.media.count, expanded: expandedMedia)))
         guard visible.contains(where: { $0.index == media.index }) else { return }
@@ -2490,6 +2605,7 @@ private struct MomentDetailView: View {
                 content: content,
                 comment: item.comment?.id,
                 replyCommentId: item.replyTo?.id,
+                replyCommentId2: item.replyTo?.id2,
                 replyUsername: item.replyTo?.username,
                 operation: record.id
             )

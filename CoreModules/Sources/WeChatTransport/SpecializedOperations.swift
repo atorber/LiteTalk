@@ -38,7 +38,7 @@ extension RustSession {
     }
 
     public enum DiskSubmission: Sendable { case file, picture(Data), video(Data, Data) }
-    public enum StreamKind: Sendable { case file, video, originalPicture, channels, moments }
+    public enum StreamKind: Sendable { case file, video, originalPicture, channels, moments, favorite }
     public enum FetchKind: Sendable { case voice, sticker(traceBytes: Int), librarySticker(traceBytes: Int), packArchive }
     public enum CallPortKind: Sendable { case audio, video, conferenceVideo }
 
@@ -48,6 +48,9 @@ extension RustSession {
         public let contactsPending: Bool
         public let catchUpPending: Bool
         public let momentsPending: Bool
+        public let favoritesPending: Bool
+        public let openIMSyncPending: Bool
+        public let openIMContactSequence: UInt32?
     }
 
     private func onSessionQueue<Value>(using selected: DispatchQueue? = nil, _ operation: @escaping @Sendable (OpaquePointer) throws -> Value) async throws -> Value {
@@ -97,7 +100,28 @@ extension RustSession {
                         }
                     }
                 }
-                return try Self.decode(reply, maximum: 4096, as: type)
+                return try Self.decode(reply, maximum: 4096, as: Response.self)
+            }
+        } onCancel: { signal.cancel() }
+    }
+
+    public func uploadFavorite<Response: Decodable>(_ input: Data, as type: Response.Type,
+                                                        sources: [FileHandle]) async throws -> Response {
+        guard input.count <= 1 << 20, sources.count <= 60 else { throw OperationError.unavailable }
+        let signal = try RustTransferSignal()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await onSessionQueue(using: mediaQueue) { handle in
+                let descriptors = sources.map(\.fileDescriptor)
+                let reply = withExtendedLifetime(sources) {
+                    input.withUnsafeBytes { bytes in
+                        descriptors.withUnsafeBufferPointer { files in
+                            xm_session_favorite_upload(handle, bytes.bindMemory(to: UInt8.self).baseAddress,
+                                bytes.count, files.baseAddress, files.count, signal.pointer)
+                        }
+                    }
+                }
+                return try Self.decode(reply, maximum: 4096, as: Response.self)
             }
         } onCancel: { signal.cancel() }
     }
@@ -151,12 +175,14 @@ extension RustSession {
                             return xm_session_fetch_video_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .originalPicture:
                             return xm_session_fetch_original_picture_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
+                        case .favorite:
+                            return xm_session_fetch_favorite_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .file:
                             return xm_session_fetch_file_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         }
                     }
                 }
-                return try Self.decode(reply, maximum: 4096, as: type)
+                return try Self.decode(reply, maximum: 4096, as: Response.self)
             }
         } onCancel: { signal.cancel() }
     }
@@ -217,7 +243,7 @@ extension RustSession {
                     let raw = $0.bindMemory(to: UInt8.self)
                     return xm_session_fetch_picture_preview(handle, raw.baseAddress, raw.count, signal.pointer)
                 }
-                return try Self.decode(reply, maximum: 2 * 1024 * 1024, as: type)
+                return try Self.decode(reply, maximum: 2 * 1024 * 1024, as: Response.self)
             }
         } onCancel: { signal.cancel() }
     }
@@ -305,7 +331,9 @@ extension RustSession {
         }
         return .init(state: state, messagesPending: bits & 0x04 != 0,
                      contactsPending: bits & 0x08 != 0, catchUpPending: bits & 0x10 != 0,
-                     momentsPending: bits & 0x20 != 0)
+                     momentsPending: bits & 0x20 != 0, favoritesPending: bits & 0x40 != 0,
+                     openIMSyncPending: bits & 0x100 != 0,
+                     openIMContactSequence: bits & 0x200 != 0 ? UInt32(truncatingIfNeeded: bits >> 16) : nil)
     }
     public func setSceneParked(_ parked: Bool) -> Bool { xm_session_set_scene_parked(handle, parked ? 1 : 0) == 1 }
     public func waitForSceneQueue() async {
@@ -364,7 +392,7 @@ extension RustSession {
                         }
                     }
                 }
-                return try Self.decode(reply, maximum: 2 * 1024 * 1024, as: type)
+                return try Self.decode(reply, maximum: 2 * 1024 * 1024, as: Response.self)
             }
         } onCancel: { signal.cancel() }
     }

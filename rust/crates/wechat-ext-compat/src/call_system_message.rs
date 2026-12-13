@@ -6,160 +6,19 @@
 //! not complete an official profile projection or advance its cursor. Retain
 //! the original message for unknown effects, whether this returns None or Err.
 
-use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
-use wechat_protocol::{
-    calls::{
-        incoming::{CarrierKind, ConferenceNotification, NotificationCarrier, NotificationPayload},
-        signaling::MAX_SIGNALING_BYTES,
-    },
-    wire::AddMessage,
+pub use wechat_protocol::calls::system_message::{
+    decode_system_control, DecodedCallControl, NotificationFamily,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NotificationFamily {
-    ILinkVoip,
-    VoipMt,
-}
-
-/// All three protobuf layers remain available; unknown fields are not discarded.
-/// No audio/video interpretation or account/call authority is inferred here.
-pub struct DecodedCallControl {
-    /// Group transport prefix, without granting caller or membership authority.
-    pub source_sender: Option<String>,
-    pub family: NotificationFamily,
-    pub carrier: NotificationCarrier,
-    pub conference: ConferenceNotification,
-    pub payload: NotificationPayload,
-}
-
-/// Decode a type-10002 call control, leaving type-50 history and every runtime
-/// effect to their separate owners. Unknown XML children fail closed, rather
-/// than treating a known child as proof the whole control has been handled.
-pub fn decode_system_control(message: &AddMessage) -> Result<Option<DecodedCallControl>> {
-    if message.message_type != 10002 {
-        return Ok(None);
-    }
-    ensure!(
-        message.content.len() <= MAX_SIGNALING_BYTES,
-        "Call XML too large"
-    );
-    let content = std::str::from_utf8(&message.content)?;
-    let (source_sender, xml) = if message.from.ends_with("@chatroom") {
-        let (sender, xml) = content
-            .split_once(":\n")
-            .context("Missing group call sender prefix")?;
-        ensure!(
-            !sender.is_empty()
-                && sender.len() <= 128
-                && !sender.ends_with("@chatroom")
-                && !sender
-                    .chars()
-                    .any(|character| character.is_control() || character == ':'),
-            "Invalid group call sender prefix"
-        );
-        (Some(sender.to_owned()), xml)
-    } else {
-        (None, content)
-    };
-    let document = roxmltree::Document::parse_with_options(
-        xml,
-        roxmltree::ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: 128,
-            ..Default::default()
-        },
-    )?;
-    ensure!(
-        document.descendants().all(|node| {
-            (!node.is_element()
-                || (node.tag_name().namespace().is_none() && node.namespaces().len() == 0))
-                && node
-                    .attributes()
-                    .all(|attribute| attribute.namespace().is_none())
-                && !node.is_comment()
-                && !node.is_pi()
-        }),
-        "Unsupported call XML shape"
-    );
-    let root = document.root_element();
-    if !ordinary(root, "sysmsg") {
-        return Ok(None);
-    }
-    let family = match root.attribute("type") {
-        Some("ilinkvoip") => NotificationFamily::ILinkVoip,
-        Some("voipmt") => NotificationFamily::VoipMt,
-        _ => return Ok(None),
-    };
-    ensure!(
-        root.attributes().len() == 1,
-        "Unsupported call root attributes"
-    );
-    let container = only_element(root)?;
-    ensure!(
-        ordinary(container, "voipmt") && container.attributes().len() == 0,
-        "Unsupported call container"
-    );
-    let leaf = only_element(container)?;
-    ensure!(
-        leaf.attributes().len() == 0 && leaf.children().all(|node| node.is_text()),
-        "Unsupported call leaf"
-    );
-    let kind = match (family, leaf.tag_name().name()) {
-        (_, "invite") => CarrierKind::Invite,
-        (NotificationFamily::ILinkVoip, "cancel")
-        | (NotificationFamily::VoipMt, "cancelinvite") => CarrierKind::Cancel,
-        _ => anyhow::bail!("Unsupported call control child"),
-    };
-    let text: String = leaf.children().filter_map(|node| node.text()).collect();
-    let raw = decode_base64(&text)?;
-    let carrier = NotificationCarrier::decode(kind, &raw)?;
-    let conference = carrier.conference_notification()?;
-    let payload = conference.payload()?;
-    Ok(Some(DecodedCallControl {
-        source_sender,
-        family,
-        carrier,
-        conference,
-        payload,
-    }))
-}
-
-fn ordinary(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
-    node.tag_name().name() == name && node.tag_name().namespace().is_none()
-}
-
-fn only_element<'a, 'input>(
-    node: roxmltree::Node<'a, 'input>,
-) -> Result<roxmltree::Node<'a, 'input>> {
-    let mut selected = None;
-    for child in node.children() {
-        if child.is_element() {
-            ensure!(selected.is_none(), "Ambiguous call XML children");
-            selected = Some(child);
-        } else {
-            ensure!(
-                child.is_text() && child.text().is_some_and(|text| text.trim().is_empty()),
-                "Unsupported call XML content"
-            );
-        }
-    }
-    selected.context("Missing call XML child")
-}
-
-fn decode_base64(text: &str) -> Result<Vec<u8>> {
-    ensure!(
-        !text.is_empty() && text.len() <= MAX_SIGNALING_BYTES,
-        "Invalid call carrier size"
-    );
-    // Standard padded alphabet. Whitespace/URL-safe forms are not normalized.
-    Ok(STANDARD.decode(text)?)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use wechat_protocol::protobuf as p;
+    use wechat_protocol::{
+        calls::{incoming::NotificationPayload, signaling::MAX_SIGNALING_BYTES},
+        wire::AddMessage,
+    };
 
     fn message(kind: i32, xml: &str) -> AddMessage {
         AddMessage {

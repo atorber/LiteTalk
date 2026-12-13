@@ -4,24 +4,12 @@
 use roxmltree::{Document, Node, ParsingOptions};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use wechat_ext_compat::xml_read::{child, leaf};
+use wechat_protocol::channels_card::{parse_channels_post_card, ChannelsPostCard};
+use wechat_protocol::music_card::{SUBTYPE_MUSIC, SUBTYPE_MUSIC_VIDEO};
 use wechat_protocol::wire::AddMessage;
 
-fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
-    let mut matches = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let first = matches.next()?;
-    (matches.next().is_none() && first.tag_name().namespace().is_none()).then_some(first)
-}
-
-fn leaf(node: Node<'_, '_>) -> Option<String> {
-    (!node.children().any(|n| n.is_element())).then(|| {
-        node.children()
-            .filter(|n| n.is_text())
-            .filter_map(|n| n.text())
-            .collect()
-    })
-}
+pub(super) const CHANNELS_POST: u32 = wechat_protocol::channels_card::CHANNELS_POST_SUBTYPE as u32;
 
 fn field(node: Node<'_, '_>, name: &str) -> Option<String> {
     child(node, name).and_then(leaf)
@@ -33,6 +21,8 @@ fn id(raw: &str) -> Option<String> {
     (positive.to_string() == raw).then(|| raw.into())
 }
 
+// Existing message envelope and payment rules only support these rooms.
+// Presentation uses the broader upstream peer family, not this authorization test.
 fn group(name: &str) -> bool {
     name.ends_with("@chatroom") || name.ends_with("@im.chatroom")
 }
@@ -120,9 +110,17 @@ fn has_notice_url(text: &str) -> bool {
             })
 }
 
-/// Type 50 is stored call history, not an incoming-call control. Keep only
-/// the optional human-readable leaf, never XML, signaling or relay fields.
-pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
+/// Type 50 is a display record, not a ringing signal. Only account-bound
+/// digests leave the parser; never persist raw call IDs, keys, relay or XML.
+pub(crate) struct CallRow {
+    pub display: serde_json::Value,
+    pub timestamp: u32,
+    pub unread: bool,
+}
+
+pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<CallRow> {
+    use serde_json::json;
+    use wechat_protocol::protobuf as p;
     if message.message_type != 50
         || message.peer == account
         || (message.from != account && message.to != account)
@@ -139,21 +137,98 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_
     if root.tag_name().namespace().is_some() {
         return None;
     }
-    let description = |bubble| child(bubble, "msg").and_then(leaf).or_else(|| leaf(bubble));
-    let detail = match root.tag_name().name() {
-        "voipmsg" => child(root, "voipbubblemsg").and_then(description),
-        "voipbubblemsg" => description(root),
-        "msg" => leaf(root),
+    let mut display = json!({"detail":null});
+    let mut timestamp = message.created_at;
+    let mut unread = false;
+    let bubble = match root.tag_name().name() {
+        "voipmsg" if root.attribute("type") == Some("VoIPBubbleMsg") => {
+            child(root, "VoIPBubbleMsg")?
+        }
+        "voipmsg" => child(root, "voipbubblemsg").or_else(|| child(root, "VoIPBubbleMsg"))?,
+        "voipbubblemsg" | "VoIPBubbleMsg" | "msg" | "voipinvitemsg" => root,
         _ => return None,
     };
-    let detail = detail.and_then(|text| {
+    let legacy = bubble.has_tag_name("voipinvitemsg");
+    let numeric = |key| {
+        let text = field(bubble, key)?;
+        let text = text.trim();
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()
+        } else {
+            text.parse::<u64>().ok()
+        }
+    };
+    let room = numeric("roomid").filter(|v| *v > 0);
+    let invite = if numeric("business") == Some(1) {
+        numeric("inviteid64")
+    } else {
+        numeric("inviteid").filter(|v| u32::try_from(*v).is_ok())
+    }
+    .filter(|v| *v > 0);
+    if legacy {
+        let now = crate::call_notifications::unix_seconds()?;
+        if room.is_none() || now.saturating_sub(u64::from(message.created_at)) < 61 {
+            return None;
+        }
+    }
+    if bubble.has_tag_name("VoIPBubbleMsg")
+        && (room.is_none() && invite.is_none() || group(&message.peer))
+    {
+        return None;
+    }
+    let kind = if legacy {
+        numeric("invite_type").or_else(|| numeric("invitetype"))
+    } else {
+        numeric("room_type")
+    };
+    if let Some(kind) = kind {
+        display["video"] = json!(kind == 0);
+    }
+    if room.is_some() || invite.is_some() {
+        let fingerprints: Vec<_> = [("invite", invite), ("room", room)]
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let id = v?;
+                let input = format!("call-bubble-v1\0{account}\0{}\0{k}\0{id}", message.peer);
+                Some(format!("{:x}", Sha256::digest(input.as_bytes())))
+            })
+            .collect();
+        display["fingerprints"] = json!(fingerprints);
+        if let Some(created) = numeric("timestamp")
+            .and_then(|ms| u32::try_from(ms / 1000).ok())
+            .filter(|s| *s != 0)
+        {
+            timestamp = created;
+        }
+        let missed = !message.outgoing && (legacy || numeric("red_dot").is_some_and(|v| v != 0));
+        display["missed"] = json!(missed);
+        let allow =
+            p::decode(&message.raw)
+                .ok()
+                .is_some_and(|fields| match p::optional(&fields, 15) {
+                    Ok(None) => true,
+                    Ok(Some(p::Value::Varint(value))) => value & 1 == 0,
+                    _ => false,
+                });
+        unread = missed && allow;
+    }
+    let detail = if legacy {
+        None
+    } else {
+        child(bubble, "msg").and_then(leaf).or_else(|| leaf(bubble))
+    };
+    display["detail"] = json!(detail.and_then(|text| {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         (!text.is_empty() && text.len() <= 512 && !text.contains(['<', '>']) && !has_notice_url(&text) &&
             !text.chars().any(|c| c.is_control() || matches!(
                 c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
             ))).then_some(text)
-    });
-    Some(serde_json::json!({"detail":detail}))
+    }));
+    Some(CallRow {
+        display,
+        timestamp,
+        unread,
+    })
 }
 
 /// A missing restriction is allowed; a malformed, duplicated, nested or
@@ -221,7 +296,7 @@ pub(crate) fn static_card(
     message: &AddMessage,
     account: &str,
 ) -> Option<(&'static str, &'static str, serde_json::Value)> {
-    use wechat_ext_compat::message_cards::parse_static_location;
+    use wechat_protocol::location::parse_static_location;
     let safe = |value: &str| {
         !value.chars().any(|c| matches!(
             c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
@@ -274,7 +349,8 @@ pub(crate) fn static_card(
         {
             value["forwardInfo"] = serde_json::to_value(offer).ok()?;
         }
-        if message.message_type == 42 && card.can_add_friend {
+        if card.can_add_friend && (message.message_type == 42 || card.username.ends_with("@openim"))
+        {
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("hasTicket".into(), serde_json::json!(ticket.is_some()));
                 if !message.raw.is_empty() && message.raw.len() <= crate::pictures::MAX_PACKET {
@@ -300,8 +376,11 @@ pub(crate) fn static_card(
     {
         return None;
     }
-    let mut card = serde_json::to_value(pin).ok()?;
-    card["coordinateSystem"] = "unknown".into();
+    let card = serde_json::json!({
+        "latitude":pin.latitude, "longitude":pin.longitude, "name":pin.name,
+        "address":pin.address, "scale":pin.scale, "mapType":pin.map_type,
+        "poiId":pin.poi_id, "coordinateSystem":"unknown"
+    });
     Some(("位置", "attachedLocation", card))
 }
 
@@ -319,7 +398,7 @@ pub(crate) fn group_sender<'a>(message: &'a AddMessage, account: &str) -> Option
 
 /// Only a direct, unique atuserlist in the authenticated source is valid.
 pub(crate) fn mention_ids(message: &AddMessage) -> Option<Vec<String>> {
-    if !group(&message.peer) {
+    if !wechat_ext_compat::peer_identity::is_group_peer(&message.peer) {
         return None;
     }
     let doc = bounded_xml(std::str::from_utf8(message.msgsource.as_deref()?).ok()?)?;
@@ -395,7 +474,7 @@ pub(crate) fn quote(message: &AddMessage, account: &str) -> Option<QuoteProjecti
             // Private, payment, system and forward-disabled cards cannot reappear via a quote.
             if !matches!(
                 checked_app_type(app)?,
-                1 | 3 | 4 | 5 | 6 | 8 | 19 | 24 | 33 | 36 | 51 | 57 | 63
+                1 | SUBTYPE_MUSIC | 4 | 5 | 6 | 8 | 19 | 24 | 33 | 36 | CHANNELS_POST | 57 | 63
             ) {
                 return None;
             }
@@ -491,7 +570,7 @@ pub(crate) fn quoted_media_content(
 
 fn quote_content(reference: Node<'_, '_>, from: &str) -> Option<String> {
     let raw = field(reference, "content")?;
-    let sender = if group(from) {
+    let sender = if wechat_ext_compat::peer_identity::is_group_peer(from) {
         field(reference, "chatusr").filter(|name| crate::text_send::member_identity(name))
     } else {
         Some(from.to_owned())
@@ -529,7 +608,7 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
             ("contact", card.nickname)
         }
         48 => {
-            let pin = wechat_ext_compat::message_cards::parse_static_location(&content)?;
+            let pin = wechat_protocol::location::parse_static_location(&content)?;
             ("location", pin.name.or(pin.address))
         }
         49 => {
@@ -538,8 +617,8 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
             let subtype = field(app, "type")?.trim().parse::<u32>().ok()?;
             let (label, text) = match subtype {
                 1 | 57 | 74 => ("text", field(app, "title")),
-                3..=5 | 76 => {
-                    link = web_link_view(app, None, subtype as u8, true, None);
+                SUBTYPE_MUSIC | 4 | 5 | SUBTYPE_MUSIC_VIDEO => {
+                    link = web_link_view(app, None, subtype, true, None);
                     ("link", field(app, "title").or_else(|| field(app, "des")))
                 }
                 6 => ("file", field(app, "title")),
@@ -548,7 +627,7 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
                     "forwarded",
                     field(app, "title").or_else(|| field(app, "des")),
                 ),
-                51 => ("channels", field(child(app, "finderFeed")?, "desc")),
+                CHANNELS_POST => ("channels", field(child(app, "finderFeed")?, "desc")),
                 87 => ("text", field(app, "textannouncement")),
                 _ => return None,
             };
@@ -581,21 +660,30 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
     Some(view)
 }
 
+/// Hand the complete, already scoped document to the upstream reader.
+/// Only older iOS envelopes omit the outer msg element.
+fn channels_card(doc: &Document<'_>) -> Option<ChannelsPostCard> {
+    let root = doc.root_element();
+    if root.tag_name().name() == "appmsg" && root.tag_name().namespace().is_none() {
+        let app = doc.input_text().get(root.range())?;
+        parse_channels_post_card(&format!("<msg>{app}</msg>"))
+    } else {
+        parse_channels_post_card(doc.input_text())
+    }
+}
+
 /// An app message may display metadata but never fetch the URL or thumbnail.
 pub(crate) fn channels_post(
     message: &AddMessage,
     account: &str,
 ) -> Option<wechat_protocol::ChannelsPost> {
-    let doc = message_xml(message, account)?;
-    let root = doc.root_element();
-    let app = link_app(root)?;
-    if field(app, "type")?.trim().parse::<u8>().ok()? != 51 {
+    if message.message_type != 49 {
         return None;
     }
-    wechat_ext_compat::channels_ext::from_video_feed(child(app, "finderFeed")?)
+    channels_card(&message_xml(message, account)?)?.video
 }
 
-fn cover_sources(finder: Node<'_, '_>) -> Vec<String> {
+pub(crate) fn cover_sources(finder: Node<'_, '_>) -> Vec<String> {
     let Some(media) = child(finder, "mediaList").and_then(|list| child(list, "media")) else {
         return vec![];
     };
@@ -612,7 +700,9 @@ fn cover_sources(finder: Node<'_, '_>) -> Vec<String> {
 pub(crate) fn channels_cover_sources(message: &AddMessage, account: &str) -> Option<Vec<String>> {
     let doc = message_xml(message, account)?;
     let app = link_app(doc.root_element())?;
-    if message.message_type != 49 || field(app, "type")?.trim().parse::<u8>().ok()? != 51 {
+    if message.message_type != 49
+        || field(app, "type")?.trim().parse::<u32>().ok()? != CHANNELS_POST
+    {
         return None;
     }
     Some(cover_sources(child(app, "finderFeed")?))
@@ -821,7 +911,7 @@ pub(crate) fn payment_binding(
                 non_empty_field(pay, "transferid")?.as_str(),
             )?;
             let update = match field(pay, "paysubtype")?.trim().parse::<u8>().ok()? {
-                state @ 2..=5 => payment_evidence(message, key.clone(), "transfer", state, None),
+                state @ 2..=6 => payment_evidence(message, key.clone(), "transfer", state, None),
                 _ => None,
             };
             tag("paymentKey", key, update)
@@ -841,10 +931,7 @@ pub(crate) fn payment_binding(
                                     .split_once(':')
                                     .map_or(entry, |(party, _)| party)
                                     .trim();
-                                if !party.is_empty()
-                                    && party.len() <= 256
-                                    && !party.chars().any(|c| c.is_whitespace() || c.is_control())
-                                {
+                                if wechat_protocol::ordinary_identity(party).is_ok() {
                                     listed = true;
                                     own |= party == account;
                                 }
@@ -862,23 +949,7 @@ pub(crate) fn payment_binding(
                 tag("paymentRole", role.into(), None)
             }
             1002..=1005 => {
-                let raw = field(pay, "nativeurl")?;
-                if raw.len() > 8192 {
-                    return None;
-                }
-                let parsed = reqwest::Url::parse(raw.trim()).ok()?;
-                if parsed.scheme() != "wxpay"
-                    || !parsed.username().is_empty()
-                    || parsed.password().is_some()
-                    || parsed.fragment().is_some()
-                {
-                    return None;
-                }
-                let mut identifiers = parsed.query_pairs().filter(|(key, _)| key == "sendid");
-                let (_, identifier) = identifiers.next()?;
-                if identifiers.next().is_some() {
-                    return None;
-                }
+                let (identifier, _) = red_packet_ids(field(pay, "nativeurl")?.trim())?;
                 let key = payment_fingerprint(account, &message.peer, "redPacket", &identifier)?;
                 tag("paymentKey", key, None)
             }
@@ -907,9 +978,24 @@ pub(crate) fn payment_card(
     };
     match subtype {
         2000 => {
-            if !direct_parties_ok(pay, account, &message.peer).0 {
+            let (valid, payer, receiver) = direct_parties_ok(pay, account, &message.peer);
+            if !valid {
                 return None;
             }
+            // A group member can see other people's transfers. An incomplete
+            // group card must not become an obligation of this account.
+            let direction = match (payer.as_deref(), receiver.as_deref()) {
+                (Some(p), Some(r)) if p == account && r != account => "sent",
+                (Some(p), Some(r)) if r == account && p != account => "received",
+                (None, None) if !group(&message.peer) => {
+                    if message.outgoing {
+                        "sent"
+                    } else {
+                        "received"
+                    }
+                }
+                _ => "unknown",
+            };
             let initial_status = field(pay, "paysubtype")
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .unwrap_or(1);
@@ -932,6 +1018,7 @@ pub(crate) fn payment_card(
                 "title": title,
                 "subtitle": subtitle,
                 "initialStatus": initial_status,
+                "transferDirection": direction,
                 "beginTime": ts("begintransfertime"),
                 "invalidTime": ts("invalidtime"),
                 "protectedPacket": packet,
@@ -1003,6 +1090,33 @@ pub(crate) fn payment_card(
     }
 }
 
+fn red_packet_ids(native_url: &str) -> Option<(String, Option<String>)> {
+    let parsed = reqwest::Url::parse(native_url).ok()?;
+    if native_url.len() > 4096
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.scheme() != "wxpay"
+        || parsed.host_str().is_none()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let mut send_id = None;
+    let mut channel_id = None;
+    for (key, value) in parsed.query_pairs() {
+        let slot = match key.as_ref() {
+            "sendid" => &mut send_id,
+            "channelid" => &mut channel_id,
+            _ => continue,
+        };
+        if slot.is_some() || value.is_empty() {
+            return None;
+        }
+        *slot = Some(value.into_owned());
+    }
+    Some((send_id?, channel_id))
+}
+
 pub(crate) fn extract_red_packet_params(
     packet: &[u8],
     account: &str,
@@ -1023,34 +1137,14 @@ pub(crate) fn extract_red_packet_params(
     }
     let pay = child(app, "wcpayinfo")?;
     let scene: u32 = field(pay, "sceneid")?.trim().parse().ok()?;
-    if !(1002..=1005).contains(&scene) {
+    // Like upstream, other scenes remain display-only, never actionable.
+    if scene != 1002 || msg_id.parse::<u64>().ok()? == 0 || peer == account {
         return None;
     }
     let native_url = field(pay, "nativeurl")?.trim().to_owned();
-    let parsed = reqwest::Url::parse(&native_url).ok();
-    let send_id = parsed
-        .as_ref()
-        .filter(|u| u.scheme() == "wxpay")
-        .and_then(|u| {
-            u.query_pairs()
-                .find(|(k, _)| k == "sendid")
-                .map(|(_, v)| v.into_owned())
-        })
-        .or_else(|| {
-            field(pay, "paymsgid")
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })?;
-    let channel_id = parsed
-        .as_ref()
-        .and_then(|u| {
-            u.query_pairs()
-                .find(|(k, _)| k == "channelid")
-                .map(|(_, v)| v.into_owned())
-        })
-        .unwrap_or_else(|| "1".into());
+    let (send_id, channel_id) = red_packet_ids(&native_url)?;
     let key = payment_fingerprint(account, peer, "redPacket", &send_id)?;
-    Some((send_id, channel_id, native_url, key))
+    Some((send_id, channel_id?, native_url, key))
 }
 
 pub(crate) fn extract_transfer_params(
@@ -1259,7 +1353,10 @@ pub(crate) fn mini_program_launch_info(
     if !matches!(subtype, 33 | 36) {
         return None;
     }
-    let is_group = message.peer.ends_with("@chatroom") || message.peer.ends_with("@im.chatroom");
+    if wechat_ext_compat::peer_identity::ambiguous_group_peer(&message.peer) {
+        return None;
+    }
+    let is_group = wechat_ext_compat::peer_identity::is_group_peer(&message.peer);
     let ctx = wechat_ext_miniprogram::MiniProgramLaunchContext::from_chat_appmsg(
         app,
         Some(&message.peer),
@@ -1274,12 +1371,12 @@ pub(crate) fn mini_program_launch_info(
 fn web_link_view(
     app: Node<'_, '_>,
     root: Option<Node<'_, '_>>,
-    subtype: u8,
+    subtype: u32,
     embedded: bool,
     raw_xml: Option<&str>,
 ) -> Option<serde_json::Value> {
     let kind = match subtype {
-        3 | 76 => "music",
+        SUBTYPE_MUSIC | SUBTYPE_MUSIC_VIDEO => "music",
         4 => "video",
         5 => "link",
         _ => return None,
@@ -1300,51 +1397,34 @@ fn web_link_view(
     }
     let music = if kind == "music" && !embedded {
         let music_item = child(app, "musicShareItem");
-        let app_name = root
-            .and_then(|r| child(r, "appinfo"))
-            .and_then(|info| card_text(info, "appname", 256))
-            .or_else(|| source.clone());
+        let card = wechat_protocol::music_card::parse_music_card(root?.document().input_text())?;
+        let bounded = |v: Option<String>, limit| v.filter(|s| safe_link_text(s, limit));
+        let web = |v: Option<String>| v.as_deref().and_then(canonical_web);
+        let app_name = bounded(card.app_name, 256).or_else(|| source.clone());
         if source.is_none() {
             source = app_name.clone();
         }
-        let app_id = app
-            .attribute("appid")
-            .map(str::trim)
-            .filter(|v| safe_link_text(v, 64))
-            .map(str::to_owned);
-        let data_url = card_text(app, "dataurl", 8192)
-            .and_then(|v| canonical_web(&v))
+        let app_id = bounded(card.app_id, 64);
+        let data_url = web(card.data_url)
             .or_else(|| card_text(app, "streamdataurl", 8192).and_then(|v| canonical_web(&v)));
-        let low_data_url = card_text(app, "lowdataurl", 8192).and_then(|v| canonical_web(&v));
-        let low_url = card_text(app, "lowurl", 8192).and_then(|v| canonical_web(&v));
-        let cover_url = card_text(app, "songalbumurl", 8192)
-            .and_then(|v| canonical_web(&v))
-            .or_else(|| {
-                music_item
-                    .and_then(|n| card_text(n, "mvCoverUrl", 8192))
-                    .and_then(|v| canonical_web(&v))
-            })
-            .or_else(|| card_text(app, "thumburl", 8192).and_then(|v| canonical_web(&v)));
-        let singer = music_item
-            .and_then(|n| card_text(n, "mvSingerName", 1024))
-            .or_else(|| summary.clone());
-        let album = music_item.and_then(|n| card_text(n, "mvAlbumName", 1024));
-        let mid = music_item.and_then(|n| card_text(n, "mid", 256));
-        let duration_ms = music_item
-            .and_then(|n| card_text(n, "musicDuration", 16))
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|v| *v > 0);
+        let low_data_url = web(card.low_data_url);
+        let low_url = web(card.low_url);
+        let cover_url = web(card.cover_url)
+            .or_else(|| web(music_item.and_then(|n| card_text(n, "mvCoverUrl", 8192))))
+            .or_else(|| web(card.thumbnail_url));
+        let singer = bounded(card.singer, 1024).or_else(|| summary.clone());
+        let album = bounded(card.album, 1024);
+        let mid = bounded(card.mid, 256);
+        let duration_ms = card.duration;
         let genre = music_item.and_then(|n| card_text(n, "mvMusicGenre", 256));
         let issue_date = music_item.and_then(|n| card_text(n, "mvIssueDate", 128));
         let identification = music_item.and_then(|n| card_text(n, "mvIdentification", 256));
         let ext_info = music_item.and_then(|n| card_text(n, "mvExtInfo", 2048));
-        let lyric = card_text(app, "songlyric", 8192);
-        let mv_object_id = music_item.and_then(|n| card_text(n, "mvObjectId", 256));
-        let mv_nonce_id = music_item.and_then(|n| card_text(n, "mvNonceId", 256));
-        let mv_maker_nickname = music_item.and_then(|n| card_text(n, "mvMakerFinderNickname", 256));
-        let mv_operation_url = music_item
-            .and_then(|n| card_text(n, "mvOperationUrl", 8192))
-            .and_then(|v| canonical_web(&v));
+        let lyric = bounded(card.lyric, 8192);
+        let mv_object_id = bounded(card.mv_object_id, 256);
+        let mv_nonce_id = bounded(card.mv_nonce_id, 256);
+        let mv_maker_nickname = bounded(card.mv_maker_nickname, 256);
+        let mv_operation_url = web(card.mv_operation_url);
         if title.is_none()
             && singer.is_none()
             && url.is_none()
@@ -1357,7 +1437,7 @@ fn web_link_view(
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 32 * 1024 && !s.contains('\0'));
         Some(serde_json::json!({
-            "subtype": u32::from(subtype),
+            "subtype": subtype,
             "singer": singer,
             "album": album,
             "coverURL": cover_url,
@@ -1402,8 +1482,8 @@ pub(crate) fn link_card(message: &AddMessage, account: &str) -> Option<serde_jso
     let doc = message_xml(message, account)?;
     let root = doc.root_element();
     let app = link_app(root)?;
-    let subtype = field(app, "type")?.trim().parse::<u8>().ok()?;
-    if matches!(subtype, 3..=5 | 76) {
+    let subtype = field(app, "type")?.trim().parse::<u32>().ok()?;
+    if matches!(subtype, SUBTYPE_MUSIC | 4 | 5 | SUBTYPE_MUSIC_VIDEO) {
         return web_link_view(
             app,
             Some(root),
@@ -1412,57 +1492,45 @@ pub(crate) fn link_card(message: &AddMessage, account: &str) -> Option<serde_jso
             message.content_text.as_deref(),
         );
     }
-    let text = card_text;
-    let (kind, node, title, url, duration, description_field, source_field) = match subtype {
-        51 => {
-            // The outer title/URL are an upgrade notice, not the post.
-            let finder = child(app, "finderFeed")?;
-            let duration = child(finder, "mediaList")
-                .and_then(|list| child(list, "media"))
-                .and_then(|item| text(item, "videoPlayDuration", 10))
-                .and_then(|value| value.parse::<u32>().ok())
-                .filter(|value| *value > 0);
-            (
-                "channels",
-                finder,
-                None::<String>,
-                None::<String>,
-                duration,
-                "desc",
-                "nickname",
-            )
-        }
-        _ => return None,
-    };
-    let desc = text(node, description_field, 16_384);
-    let source = text(node, source_field, 1024);
-    let retain_channels = kind == "channels"
-        && !message.raw.is_empty()
-        && message.raw.len() <= crate::channels_playback::MAX_PACKET;
-    let has_cover = retain_channels && !cover_sources(node).is_empty();
-    let channels_packet = (retain_channels
-        && wechat_ext_compat::channels_ext::from_video_feed(node).is_some())
-    .then(|| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &message.raw));
-    let cover_packet = (has_cover && channels_packet.is_none())
-        .then(|| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &message.raw));
-    if title.is_none()
-        && desc.is_none()
-        && url.is_none()
-        && source.is_none()
-        && channels_packet.is_none()
-        && cover_packet.is_none()
-    {
+    if subtype != CHANNELS_POST {
         return None;
     }
+    // Ignore the outer upgrade notice. Upstream owns the publisher, post
+    // description, duration and single-video evidence, not the Swift packet.
+    let finder = child(app, "finderFeed")?;
+    let card = channels_card(&doc);
+    let desc = card
+        .as_ref()
+        .and_then(|c| c.description.as_deref())
+        .filter(|v| safe_link_text(v, 16_384));
+    let source = card
+        .as_ref()
+        .and_then(|c| c.publisher.as_deref())
+        .filter(|v| safe_link_text(v, 1024));
+    let duration = card.as_ref().and_then(|c| c.duration_seconds);
+    let retain =
+        !message.raw.is_empty() && message.raw.len() <= crate::channels_playback::MAX_PACKET;
+    let video = retain && card.as_ref().is_some_and(|c| c.video.is_some());
+    // A cover-only card is valid on iOS, and thumbUrl can be HTTPS even
+    // when the first coverUrl is not. Never emit either locator to Swift.
+    let has_cover = retain
+        && (card
+            .as_ref()
+            .and_then(|c| c.cover_url.as_deref())
+            .is_some_and(|url| url.starts_with("https://"))
+            || !cover_sources(finder).is_empty());
+    if desc.is_none() && source.is_none() && !video && !has_cover {
+        return None;
+    }
+    let packet =
+        || base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &message.raw);
     let mut view = serde_json::json!({
-        "kind": kind, "title": title, "summary": desc, "url": url,
-        "source": source, "durationSeconds": duration, "channelsPacket":channels_packet
+        "kind":"channels","title":null,"summary":desc,"url":null,
+        "source":source,"durationSeconds":duration,"channelsPacket":video.then(packet),
+        "hasChannelsCover":has_cover
     });
-    if kind == "channels" {
-        view["hasChannelsCover"] = serde_json::json!(has_cover);
-        if let Some(packet) = cover_packet {
-            view["channelsCoverPacket"] = serde_json::json!(packet);
-        }
+    if has_cover && !video {
+        view["channelsCoverPacket"] = serde_json::json!(packet());
     }
     Some(view)
 }
@@ -1597,10 +1665,8 @@ fn clean_pat_text(raw: &str, max_len: usize) -> Option<String> {
 
 fn clean_pat_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    (!trimmed.is_empty()
-        && trimmed.len() <= 256
-        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()))
-    .then(|| trimmed.to_owned())
+    wechat_protocol::ordinary_identity(trimmed).ok()?;
+    Some(trimmed.to_owned())
 }
 
 fn render_pat_fallback(
@@ -1730,9 +1796,7 @@ pub(crate) fn media_group_from_doc(doc: &Document<'_>) -> Option<MediaGroupInfo>
     let group = child(ext, "groupinfo")?;
     let raw_id = field(group, "id")?;
     let id = raw_id.trim();
-    if id.is_empty() || id.len() > 256 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return None;
-    }
+    wechat_protocol::ordinary_identity(id).ok()?;
     let group_type = field(group, "type")
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(1);
@@ -1751,11 +1815,8 @@ pub(crate) fn format_ext_common_info_group_xml(
     count: u32,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(
-        !group_id.is_empty()
-            && group_id.len() <= 256
-            && !group_id.chars().any(|c| c.is_control()
-                || c.is_whitespace()
-                || matches!(c, '<' | '>' | '&' | '"' | '\'')),
+        wechat_protocol::ordinary_identity(group_id).is_ok()
+            && !group_id.contains(['<', '>', '&', '"', '\'']),
         "Invalid media group id"
     );
     anyhow::ensure!((2..=10_000).contains(&count), "Invalid media group count");
@@ -1942,6 +2003,14 @@ mod tests {
             mention_ids(&message),
             Some(vec!["member".into(), "self".into()])
         );
+        let mut enterprise = message.clone();
+        enterprise.peer = "r@qy_g".into();
+        enterprise.from = enterprise.peer.clone();
+        assert_eq!(mention_ids(&enterprise), mention_ids(&message));
+        assert!(group_sender(&enterprise, "self").is_none());
+        assert!(!crate::text_send::member_identity(&enterprise.peer));
+        enterprise.peer = "r@qy_g.extra".into();
+        assert!(mention_ids(&enterprise).is_none());
         message.msgsource =
             Some(b"<msgsource><quote><atuserlist>self</atuserlist></quote></msgsource>".to_vec());
         assert!(mention_ids(&message).is_none());
@@ -2154,6 +2223,8 @@ mod tests {
         assert_eq!(card_t3["music"]["appName"], "QQ音乐");
         assert_eq!(card_t3["music"]["durationMS"], 245_000);
         assert_eq!(card_t3["music"]["mid"], "00123456");
+        assert_eq!(card_t3["music"]["genre"], "Pop");
+        assert_eq!(card_t3["music"]["extInfo"], "ext_1");
         let raw_xml = card_t3["music"]["rawXML"].as_str().unwrap();
         assert!(raw_xml.contains("<songalbumurl>https://example.invalid/cover.jpg</songalbumurl>"));
         assert!(raw_xml.contains("<dataurl>https://example.invalid/audio.mp3</dataurl>"));

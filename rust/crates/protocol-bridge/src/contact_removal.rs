@@ -1,5 +1,5 @@
 //! Project a confirmed relationship only. Neither lookup rejection nor a
-//! failed request acknowledges a deletion; DelContact is relationship-only.
+//! failed request acknowledges a deletion. Group departures never delete chat history.
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -48,8 +48,10 @@ pub(crate) fn event(bytes: &[u8], own: &str) -> Option<String> {
     if bytes.is_empty() || bytes.len() > 4096 {
         return None;
     }
-    let peer = wechat_ext_compat::contact_labels::decode_deleted_contact(bytes).ok()?;
-    crate::contact_remark::valid_peer(&peer, own).then_some(peer)
+    let peer = wechat_protocol::contact_fields::decode_deleted_contact(bytes).ok()?;
+    (crate::contact_remark::valid_peer(&peer, own)
+        || (peer != own && crate::group_management::valid_room(&peer)))
+    .then_some(peer)
 }
 
 pub(crate) fn outcome(status: &str, observed: Option<&Observed>, approval: bool) -> Value {
@@ -109,7 +111,21 @@ mod tests {
         assert_eq!(page["contactRemovals"], json!(["peer"]));
         assert_eq!(page["recalls"], json!([]));
         assert_eq!(page["messages"][0]["body"], "old text");
-        assert!(event(&p::bytes(1, &p::bytes(1, b"room@chatroom")), "self").is_none());
+        let leave = p::bytes(1, &p::bytes(1, b"room@chatroom"));
+        let page: Value = serde_json::from_slice(
+            &crate::decode_page(
+                &crate::pack_sync(&[(4, leave.clone()), (4, leave)], 1, 0).unwrap(),
+                &[],
+                crate::DEMO_ACCOUNT,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page["groupDepartures"], json!(["room@chatroom"]));
+        assert_eq!(page["contactRemovals"], json!([]));
+        assert_eq!(page["deferred"], json!([]));
+        assert!(event(&p::bytes(1, &p::bytes(1, b"@chatroom")), "self").is_none());
+        assert!(event(&p::bytes(1, &p::bytes(1, b"id@openim")), "self").is_none());
         assert!(event(&[0xff], "self").is_none());
     }
 

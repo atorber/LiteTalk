@@ -24,11 +24,46 @@ pub struct WxgfHevcStill<'a> {
 }
 
 pub fn validate_wxgf_container(bytes: &[u8]) -> Result<()> {
-    native_partition(bytes).map(|_| ())
+    wxgf_hevc_still(bytes).map(|_| ())
 }
 
-/// Select the first complete random-access picture, retaining all its slices.
+/// Accept standard frame records through upstream, retaining VideoToolbox limits.
+/// Older v2 mobile stills may instead contain a flat length-prefixed payload.
 pub fn wxgf_hevc_still(bytes: &[u8]) -> Result<WxgfHevcStill<'_>> {
+    match wechat_media::wxgf_hevc_still(bytes) {
+        Ok(still) => {
+            ensure!(
+                still.parameter_sets.len() + still.slices.len() <= MAX_NAL_UNITS
+                    && still
+                        .parameter_sets
+                        .iter()
+                        .all(|nal| nal.len() <= 64 * 1024),
+                "wxgf_partition_limit"
+            );
+            Ok(WxgfHevcStill {
+                width: still.width,
+                height: still.height,
+                parameter_sets: still.parameter_sets,
+                slices: still.slices,
+            })
+        }
+        Err(err) => {
+            let Ok((header, width, height)) = canvas(bytes) else {
+                return Err(err);
+            };
+            let flat = bytes.get(header..header + 4).is_some_and(|len| {
+                u32::from_be_bytes(len.try_into().unwrap()) as usize == bytes.len() - header - 4
+                    && bytes[11..13] == [0, 0]
+            });
+            if !flat && width <= 4096 && height <= 4096 {
+                return Err(err);
+            }
+            legacy_still(bytes)
+        }
+    }
+}
+
+fn legacy_still(bytes: &[u8]) -> Result<WxgfHevcStill<'_>> {
     let WxgfPartition {
         range,
         width,

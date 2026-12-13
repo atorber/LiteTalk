@@ -525,6 +525,7 @@ private struct RootView: View {
                 else { ContentUnavailableView("收藏需要授权账号", systemImage: "bookmark") }
             }
             .tabItem { Label("收藏", systemImage: "bookmark") }
+            .badge(native?.cloudFavoritesHint == nil ? nil : Text("新"))
             .tag(WorkspaceTab.favorites)
 
             NavigationStack {
@@ -1059,6 +1060,14 @@ private struct ConversationInbox: View {
             if let workspace {
                 ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink {
+                        PendingTransfersPanel(store: store, workspace: workspace)
+                    } label: {
+                        Label("待处理转账", systemImage: "arrow.left.arrow.right.circle")
+                    }
+                    .disabled(workspace.inbox !== store || !store.hasOpenLiveInbox)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
                         NewConversationPanel(store: store, workspace: workspace)
                     } label: {
                         Label(AppLanguage.text("新建聊天"), systemImage: "square.and.pencil")
@@ -1382,66 +1391,84 @@ private struct ConversationInbox: View {
         messageLimit = 20
     }
 
+    @ViewBuilder
     private func conversationRows(_ listing: ConversationListing) -> some View {
-        ForEach(listing.chats) { chat in
-            NavigationLink {
-                Conversation(chat: chat, store: store, native: workspace)
-            } label: {
-                ChatRow(chat: chat, latest: listing.latest[chat.id], unread: store.unread(in: chat.id),
-                        pinned: store.isPinned(chat.id), muted: store.isMuted(chat.id),
-                        store: store, workspace: workspace)
-            }
-            .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                if workspace == nil, store.unread(in: chat.id) > 0 {
-                    Button { store.markRead(chat.id) } label: {
-                        Label(AppLanguage.text("标为已读"), systemImage: "checkmark.bubble")
-                    }
-                    .tint(.teal)
-                }
-            }
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                if workspace == nil {
-                    Button { store.togglePin(chat.id) } label: {
-                        Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶"),
-                              systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
-                    }
-                    .tint(.indigo)
-                } else if let workspace, store.canMessageIdentity(chat.id) {
-                    Button {
-                        Task { await toggleLivePin(for: chat.id, workspace: workspace) }
-                    } label: {
-                        Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶"),
-                              systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
-                    }
-                    .tint(.indigo)
-                    .disabled(pinBusyChatID != nil || workspace.phase != .connected)
-                }
-            }
-            .contextMenu {
-                if workspace == nil {
-                    Button {
-                        store.togglePin(chat.id)
-                    } label: {
-                        Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶聊天"),
-                              systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
-                    }
-                } else if let workspace, store.canMessageIdentity(chat.id) {
-                    Button {
-                        Task { await toggleLivePin(for: chat.id, workspace: workspace) }
-                    } label: {
-                        Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶聊天"),
-                              systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
-                    }
-                    .disabled(pinBusyChatID != nil || workspace.phase != .connected)
-                }
-                Divider()
-                Button(role: .destructive) {
-                    confirmDeleteChat = chat
+        let folded = listing.chats.filter { store.isFolded($0.id) }
+        // The listing already sorts pinned rows first and then by latest
+        // message. Replace the first folded row in place instead of prepending.
+        let ids = Set(folded.map(\.id))
+        ForEach(listing.chats.filter { !ids.contains($0.id) || $0.id == folded.first?.id }) { chat in
+            if chat.id == folded.first?.id {
+                NavigationLink {
+                    FoldedConversations(store: store, workspace: workspace, categories: categories)
                 } label: {
-                    Label(AppLanguage.text("删除会话"), systemImage: "trash")
+                    FoldedSummaryRow(store: store, chat: chat, latest: listing.latest[chat.id],
+                                     count: folded.count, unread: folded.reduce(0) { $0 + store.unread(in: $1.id) })
                 }
-                .disabled(deleteBusyChatID != nil)
+            } else {
+                ordinaryConversationRow(chat, listing: listing)
             }
+        }
+    }
+
+    private func ordinaryConversationRow(_ chat: Chat, listing: ConversationListing) -> some View {
+        NavigationLink {
+            Conversation(chat: chat, store: store, native: workspace)
+        } label: {
+            ChatRow(chat: chat, latest: listing.latest[chat.id], unread: store.unread(in: chat.id),
+                    pinned: store.isPinned(chat.id), muted: store.isMuted(chat.id),
+                    store: store, workspace: workspace)
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if workspace == nil, store.unread(in: chat.id) > 0 {
+                Button { store.markRead(chat.id) } label: {
+                    Label(AppLanguage.text("标为已读"), systemImage: "checkmark.bubble")
+                }
+                .tint(.teal)
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if workspace == nil {
+                Button { store.togglePin(chat.id) } label: {
+                    Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶"),
+                          systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
+                }
+                .tint(.indigo)
+            } else if let workspace, store.canMessageIdentity(chat.id) {
+                Button {
+                    Task { await toggleLivePin(for: chat.id, workspace: workspace) }
+                } label: {
+                    Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶"),
+                          systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
+                }
+                .tint(.indigo)
+                .disabled(pinBusyChatID != nil || workspace.phase != .connected)
+            }
+        }
+        .contextMenu {
+            if workspace == nil {
+                Button {
+                    store.togglePin(chat.id)
+                } label: {
+                    Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶聊天"),
+                          systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
+                }
+            } else if let workspace, store.canMessageIdentity(chat.id) {
+                Button {
+                    Task { await toggleLivePin(for: chat.id, workspace: workspace) }
+                } label: {
+                    Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶聊天"),
+                          systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
+                }
+                .disabled(pinBusyChatID != nil || workspace.phase != .connected)
+            }
+            Divider()
+            Button(role: .destructive) {
+                confirmDeleteChat = chat
+            } label: {
+                Label(AppLanguage.text("删除会话"), systemImage: "trash")
+            }
+            .disabled(deleteBusyChatID != nil)
         }
     }
 
@@ -1752,6 +1779,95 @@ struct Avatar: View {
                     catch { return }
                 }
             }
+    }
+}
+
+@MainActor
+private struct FoldedSummaryRow: View {
+    @Environment(\.timeZone) private var timeZone
+    let store: DemoStore
+    let chat: Chat
+    let latest: ChatMessage?
+    let count: Int
+    let unread: Int
+
+    private var summary: String {
+        let title = store.currentTitle(chat)
+        guard let latest else { return title }
+        let text = store.isRecalled(latest.serviceKey) ? AppLanguage.text("消息已撤回") : store.displayBody(latest)
+        let sender = chat.group && !latest.outgoing ? store.verifiedSender(latest)?.displayName : nil
+        return [title, sender, String(text.prefix(160))].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "tray.2.fill").font(.title2)
+                .frame(width: 46, height: 46).foregroundStyle(.tint)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(alignment: .topTrailing) {
+                    if unread > 0 {
+                        Circle().fill(.secondary).frame(width: 9, height: 9)
+                            .accessibilityHidden(true)
+                    }
+                }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("折叠会话").font(.body.weight(.semibold))
+                    Text(verbatim: String(count)).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if let latest {
+                        Text(latest.date, format: ConversationTimestamp.style(in: timeZone))
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+                Text(verbatim: WeChatEmojiDisplay.bundled.render(summary))
+                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .padding(.vertical, 7).accessibilityElement(children: .combine)
+        .accessibilityValue(Text("\(unread) 条未读"))
+    }
+}
+
+@MainActor
+private struct FoldedConversations: View {
+    let store: DemoStore
+    @State private var settings: Chat?
+    let workspace: NativeWorkspace?
+    let categories: Set<ConversationCategory>
+
+    var body: some View {
+        let listing = store.conversationListing("", categories: categories)
+        let rows = listing.chats.filter { store.isFolded($0.id) }
+        List {
+            ForEach(rows) { chat in
+                NavigationLink {
+                    Conversation(chat: chat, store: store, native: workspace)
+                } label: {
+                    ChatRow(chat: chat, latest: listing.latest[chat.id], unread: store.unread(in: chat.id),
+                            pinned: false, muted: true, store: store, workspace: workspace)
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if workspace != nil {
+                        Button { settings = chat } label: {
+                            Label("会话设置", systemImage: "slider.horizontal.3")
+                        }.tint(.indigo)
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .overlay { if rows.isEmpty { ContentUnavailableView("暂无折叠会话", systemImage: "tray") } }
+        .navigationTitle("折叠会话")
+        .sheet(item: $settings) { chat in
+            if let workspace {
+                NavigationStack {
+                    ThreadPreferencesPanel(chat: chat, store: store, workspace: workspace)
+                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { settings = nil } } }
+                }
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

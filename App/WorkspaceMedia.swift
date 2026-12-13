@@ -1974,6 +1974,22 @@ extension NativeWorkspace {
         } catch { return .needsReview }
     }
 
+    func restoreCachedChannels(_ source: ChannelsVideoSource, permits: () -> Bool) async -> StagedChannelsVideo? {
+        guard let owner = link, let inbox else { return nil }
+        let request = lease, generation = receptionGeneration, cache = automaticMediaToken
+        func valid() -> Bool {
+            permits() && receiving(owner, request, generation) && self.inbox === inbox &&
+                automaticMediaToken == cache &&
+                source.matches(account: account, key: source.key, card: inbox.channelsCard(for: source.key))
+        }
+        guard valid(), let stage = try? StagedChannelsVideo.makeStaging() else { return nil }
+        let slot = accountMediaSlot(source.key, "channels-video", source.packet)
+        guard let hit = await AccountMediaCache.shared.restore(slot, to: stage, formats: ["mp4"]), valid() else { return nil }
+        let receipt = AttachmentReceipt(byteCount: hit.bytes, sha256: hit.sha256)
+        guard let copy = try? await StagedChannelsVideo.validate(stage, receipt: receipt, source: source), valid() else { return nil }
+        return copy
+    }
+
     func downloadChannels(_ key: MessageKey, onBytes: ((UInt64) -> Void)? = nil,
                           permits: @escaping () -> Bool = { true }) async throws -> StagedChannelsVideo {
         guard permits(), !Task.isCancelled, appInForeground, phase == .connected, let owner = link, let inbox,
@@ -1987,15 +2003,7 @@ extension NativeWorkspace {
                 source.matches(account: account, key: key, card: inbox.channelsCard(for: key))
         }
         let disk = accountMediaSlot(key, "channels-video", source.packet)
-        if let stage = try? StagedChannelsVideo.makeStaging(),
-           let hit = await AccountMediaCache.shared.restore(disk, to: stage, formats: ["mp4"]) {
-            guard ownsCopy(), !Task.isCancelled else { throw NativeIssue.unavailable }
-            let receipt = AttachmentReceipt(byteCount: hit.bytes, sha256: hit.sha256)
-            if let copy = try? await StagedChannelsVideo.validate(stage, receipt: receipt, source: source) {
-                guard ownsCopy(), !Task.isCancelled else { throw NativeIssue.unavailable }
-                return copy
-            }
-        }
+        if let copy = await restoreCachedChannels(source, permits: ownsCopy) { return copy }
         guard ownsCopy(), !Task.isCancelled, !syncing, activeScopedSends == 0 else { throw NativeIssue.unavailable }
         let stage = try StagedChannelsVideo.makeStaging()
         let tracked = trackDownload(.channels(key), staging: stage)

@@ -94,6 +94,14 @@ enum PhoneWorkspaceEntry: Equatable {
     var canOpenAfterPairing: Bool { self == .liveInbox }
 }
 
+/// The workspace owns one account. Only acceptance of the rejected operation
+/// proves a renewal worked; a successful heartbeat is not a successful sync.
+struct SessionRenewalEvidence {
+    private var unproven = Set<String>()
+    mutating func claim(_ source: String) -> Bool { unproven.insert(source).inserted }
+    mutating func accepted(_ source: String) { unproven.remove(source) }
+}
+
 /// At most one bounded restore cycle per activation or network recovery.
 /// A closing owner or locked Keychain can defer the cycle.
 struct ForegroundReturnRestore {

@@ -747,6 +747,28 @@ struct SQLiteInbox: Sendable {
         }
     }
 
+    /// Read-only, on demand. Project only payment candidates on the database
+    /// worker instead of materializing the account's entire deferred history.
+    func pendingTransfers(account: String, generation: Int64, now: Date,
+                          observations: [String: PaymentUpdate], recalled: Set<MessageKey>,
+                          deleted: Set<String>) throws -> [PendingTransfer] {
+        try read(account, generation) { db in
+            let query = try db.prepare("""
+                SELECT m.value FROM message_timeline t JOIN messages m USING(thread,message)
+                WHERE t.local=0 AND t.visible=1
+                  AND instr(m.value, CAST('"paymentKey"' AS BLOB)) > 0
+                  AND json_extract(CAST(m.value AS TEXT),'$.applicationMessage.subtype')=2000
+                """)
+            return try PendingTransfer.collect(account: account, now: now, observations: observations,
+                                               recalled: recalled, deleted: deleted) { accept in
+                while try query.step() {
+                    try Task.checkCancellation()
+                    accept(try db.row(query, 0))
+                }
+            }
+        }
+    }
+
     func pending(_ flag: Int64, account: String, generation: Int64) throws -> [ChatMessage] {
         try read(account, generation) { db in
             let query = try db.prepare("""

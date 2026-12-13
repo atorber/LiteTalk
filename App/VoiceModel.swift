@@ -160,8 +160,7 @@ struct ImportedVoice: Sendable {
         let handle = try FileHandle(forReadingFrom: url)
         let prefix = try handle.read(upToCount: 10) ?? Data()
         try handle.close()
-        let magic = Array("#!SILK_V3".utf8)
-        let isSILK = prefix.starts(with: magic) || prefix.dropFirst().starts(with: magic)
+        let isSILK = VoiceWave.hasSilkHeader(prefix)
         let recording: VoiceRecording
         if isSILK {
             guard staged.staging.expectedBytes <= maxSILKBytes else { throw VoiceImportIssue.fileTooLarge }
@@ -349,27 +348,22 @@ enum VoiceWave {
     /// The bridge validates and decodes the stream before returning its
     /// untouched original. This check also rejects a mismatched WAV reply.
     static func acceptsEncoded(_ bytes: Data) -> Bool {
-        let marker = Data("#!SILK_V3".utf8)
-        return (11...maxEncodedBytes).contains(bytes.count) &&
-            (bytes.starts(with: marker) || bytes.dropFirst().starts(with: marker))
+        (11...maxEncodedBytes).contains(bytes.count) && hasSilkHeader(bytes)
+    }
+
+    static func hasSilkHeader(_ data: Data) -> Bool {
+        data.withUnsafeBytes { bytes in
+            xm_is_silk_prefix(bytes.bindMemory(to: UInt8.self).baseAddress, min(10, bytes.count)) != 0
+        }
     }
 
     static func wrap(_ pcm: Data) -> Data {
-        var wave = Data()
-        func put16(_ number: UInt16) {
-            var value = number.littleEndian
-            withUnsafeBytes(of: &value) { wave.append(contentsOf: $0) }
+        let reply = pcm.withUnsafeBytes { bytes in
+            xm_voice_pcm_wav(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
         }
-        func put32(_ number: UInt32) {
-            var value = number.littleEndian
-            withUnsafeBytes(of: &value) { wave.append(contentsOf: $0) }
-        }
-        wave.append(contentsOf: "RIFF".utf8); put32(UInt32(36 + pcm.count))
-        wave.append(contentsOf: "WAVEfmt ".utf8); put32(16); put16(1); put16(1)
-        put32(16_000); put32(32_000); put16(2); put16(16)
-        wave.append(contentsOf: "data".utf8); put32(UInt32(pcm.count))
-        wave.append(pcm)
-        return wave
+        defer { xm_session_reply_free(reply) }
+        guard let bytes = reply.bytes, reply.len == pcm.count + 44, reply.len <= maxBytes else { return Data() }
+        return Data(bytes: bytes, count: reply.len)
     }
 
     /// Accept only canonical 16 kHz mono PCM returned by the upstream decoder.

@@ -1,22 +1,17 @@
-//! Short-link exchange for the Mini Program (`mmbiz-bin`) and payment (`mmpay-bin`) CGI families.
-//!
-//! The upstream `short_exchange_async` only admits `/cgi-bin/micromsg-bin/` routes. The wire
-//! format is identical for these families, so this module repeats the same exchange using the
-//! public upstream primitives, with its own strict route and host validation.
+//! Additional Mini Program and search routes absent from the upstream client.
+//! Payments, including red packets, go through the upstream route checks.
 
 use anyhow::{ensure, Result};
 use std::time::Duration;
 use wechat_protocol::crypto::{expand, hmac, random, sha256};
-use wechat_protocol::mmtls::{frame, open, seal, section, Cursor, Record, ShortSession, VERSION};
+use wechat_protocol::mmtls::{
+    frame, open, seal, section, validate_host, Cursor, Record, ShortSession, VERSION,
+};
 use wechat_protocol::transport::{Clock, HttpMethod, HttpRequest, HttpTransport};
 use wechat_protocol::MAX_MESSAGE_BYTES;
 
 const MAX_RECORD_PLAINTEXT: usize = u16::MAX as usize - 16;
-const ALLOWED_PREFIXES: [&str; 3] = [
-    "/cgi-bin/mmbiz-bin/",
-    "/cgi-bin/mmpay-bin/",
-    "/cgi-bin/mmsearch-bin/",
-];
+const ALLOWED_PREFIXES: [&str; 2] = ["/cgi-bin/mmbiz-bin/", "/cgi-bin/mmsearch-bin/"];
 
 pub(crate) fn is_extended_route(path: &str) -> bool {
     ALLOWED_PREFIXES.iter().any(|p| path.starts_with(p))
@@ -34,25 +29,14 @@ pub(crate) fn validate_extended_route(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_host(host: &str) -> Result<()> {
-    ensure!(
-        !host.is_empty()
-            && host.len() <= 253
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')),
-        "Invalid native host"
-    );
-    Ok(())
-}
-
 fn sized(b: &[u8]) -> Result<Vec<u8>> {
     ensure!(b.len() <= u16::MAX as usize, "Section too large");
     Ok([(b.len() as u16).to_be_bytes().as_slice(), b].concat())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 fn early_hello(session: &ShortSession, now: u32) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -282,12 +266,15 @@ mod tests {
             "/cgi-bin/mmbiz-bin/wxaattr/wxaattrsync",
             "/cgi-bin/mmbiz-bin/wxaapp/batchgetwxadownloadurl",
             "/cgi-bin/mmbiz-bin/wxaapp_getauthinfo",
-            "/cgi-bin/mmpay-bin/receivewxhb",
             "/cgi-bin/mmsearch-bin/searchsuggestion",
         ] {
             assert!(validate_extended_route(ok).is_ok(), "{ok}");
         }
         for bad in [
+            "/cgi-bin/mmpay-bin/receivewxhb",
+            "/cgi-bin/mmpay-bin/openwxhb",
+            "/cgi-bin/mmpay-bin/qrydetailwxhb",
+            "/cgi-bin/mmpay-bin/other",
             "/cgi-bin/mmbiz-bin/../micromsg-bin/x",
             "/cgi-bin/mmbiz-bin/a?b=1",
             "/cgi-bin/other-bin/x",
@@ -299,6 +286,8 @@ mod tests {
         assert!(validate_host("short.weixin.qq.com").is_ok());
         assert!(validate_host("a/b").is_err());
         assert!(validate_host("").is_err());
+        assert!(validate_host("bad..example").is_err());
+        assert!(validate_host("-bad.example").is_err());
     }
 
     #[test]

@@ -4,6 +4,32 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// AVFoundation can resume a data request partway through the original span.
+/// A finite request may extend past EOF, but cannot wrap or amplify the read.
+struct VideoReadRange: Equatable {
+    var next: Int64
+    let end: Int64
+
+    init?(start: Int64, current: Int64, count: Int, toEnd: Bool, total: Int64) {
+        guard total > 0, start >= 0, start <= total, current >= 0,
+              current == 0 || current >= start, count >= 0 else { return nil }
+        next = max(start, current)
+        end = toEnd ? total : start + min(total - start, Int64(count))
+        guard next <= end else { return nil }
+    }
+
+    func page(size: Int) -> Int64 { next / Int64(size) * Int64(size) }
+
+    mutating func consume(_ data: Data, at origin: Int64) -> Data? {
+        guard origin >= 0, origin <= next, next < end,
+              let skip = Int(exactly: next - origin), skip < data.count else { return nil }
+        let size = min(data.count - skip, Int(end - next))
+        let start = data.startIndex + skip
+        next += Int64(size)
+        return data.subdata(in: start..<(start + size))
+    }
+}
+
 enum VideoKind: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case standard, original
     var id: Self { self }

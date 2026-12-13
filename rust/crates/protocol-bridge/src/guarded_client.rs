@@ -84,7 +84,8 @@ pub trait NativeClientGuardedExt {
         &self,
         cursor: &[u8],
         message_cursor: &[u8],
-        continuation: bool,
+        scene: wechat_protocol::openim::ContactSyncScene,
+        notify: u64,
         before_submit: F,
     ) -> Result<ContactSyncBatch>;
     async fn cdn_config_guarded<F: FnOnce() -> Result<()>>(
@@ -264,6 +265,11 @@ pub trait NativeClientGuardedExt {
         notification: &SessionReadNotification,
         before_submit: F,
     ) -> Result<SessionReadReply>;
+    async fn notify_moment_notices_read_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        notification: &wechat_protocol::MomentNoticesReadNotification,
+        before_submit: F,
+    ) -> Result<SessionReadReply>;
     async fn search_contact_guarded<F: FnOnce() -> Result<()>>(
         &self,
         query: &str,
@@ -392,12 +398,23 @@ impl NativeClientGuardedExt for NativeClient {
         &self,
         cursor: &[u8],
         message_cursor: &[u8],
-        continuation: bool,
+        scene: wechat_protocol::openim::ContactSyncScene,
+        notify: u64,
         before_submit: F,
     ) -> Result<ContactSyncBatch> {
-        check_guard(self, before_submit)?;
-        self.contact_sync(cursor, message_cursor, continuation)
-            .await
+        let state = self.export_account_state().map_err(tag_not_submitted)?;
+        let request = wechat_protocol::contact_sync::sync_request(
+            &state,
+            scene,
+            notify,
+            cursor,
+            message_cursor,
+        )
+        .map_err(tag_not_submitted)?;
+        let raw = self
+            .contact_rpc_raw_guarded(&request, before_submit)
+            .await?;
+        wechat_protocol::contact_sync::decode(&raw)
     }
 
     async fn cdn_config_guarded<F: FnOnce() -> Result<()>>(
@@ -741,6 +758,15 @@ impl NativeClientGuardedExt for NativeClient {
         self.notify_read_session(notification).await
     }
 
+    async fn notify_moment_notices_read_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        notification: &wechat_protocol::MomentNoticesReadNotification,
+        before_submit: F,
+    ) -> Result<SessionReadReply> {
+        check_guard(self, before_submit)?;
+        self.notify_moment_notices_read(notification).await
+    }
+
     async fn search_contact_guarded<F: FnOnce() -> Result<()>>(
         &self,
         query: &str,
@@ -765,6 +791,15 @@ impl NativeClientGuardedExt for NativeClient {
         before_submit: F,
     ) -> Result<ContactRequestReply> {
         check_guard(self, before_submit)?;
+        if input.target.username.ends_with("@openim") {
+            let hide = input.privacy.as_ref().is_some_and(|p| p.hide_their_posts);
+            ensure!(input.privacy.as_ref().is_none_or(|p| !p.chats_only && !p.hide_my_posts),
+                tag_not_submitted(anyhow!("unsupported_wecom_privacy")));
+            let request = wechat_protocol::openim::accept_request(
+                &input.target.username, &input.target.ticket, hide,
+            ).map_err(tag_not_submitted)?;
+            return wechat_protocol::decode_contact_request(&self.contact_rpc_raw(&request).await?);
+        }
         self.accept_contact_request(input).await
     }
 
@@ -806,7 +841,21 @@ impl NativeClientGuardedExt for NativeClient {
         before_submit: F,
     ) -> Result<GroupMutationReply> {
         let state = self.export_account_state().map_err(tag_not_submitted)?;
-        let requests = group_mutation_requests(&state, action, false).map_err(tag_not_submitted)?;
+        let requests = if let GroupMutation::SetAnnouncement { group_id, .. } = action {
+            let build = || -> Result<_> {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                let source = wechat_protocol::group_announcement_source_id(
+                    group_id, &state.own_username, now.as_micros().try_into()?,
+                );
+                let data = hex::encode(wechat_protocol::crypto::random::<16>()?);
+                wechat_protocol::group_announcement_request(
+                    &state, action, now.as_secs().try_into()?, &source, &data,
+                )
+            };
+            vec![build().map_err(tag_not_submitted)?]
+        } else {
+            group_mutation_requests(&state, action, false).map_err(tag_not_submitted)?
+        };
         ensure!(
             requests.len() == 1,
             tag_not_submitted(anyhow!("unexpected_edit_steps"))
@@ -850,25 +899,57 @@ impl NativeClientGuardedExt for NativeClient {
         before_step: F,
     ) -> Result<GroupMutationReply> {
         let state = self.export_account_state().map_err(tag_not_submitted)?;
-        let _flags = thread_preference_flags(record).map_err(tag_not_submitted)?;
-        let requests = if record.username.ends_with("@chatroom") {
-            group_mutation_requests(&state, action, false).map_err(tag_not_submitted)?
-        } else {
-            match action {
-                GroupMutation::Pin { pinned, .. } => {
-                    contact_pinning_requests(record, *pinned).map_err(tag_not_submitted)?
+        let flags = thread_preference_flags(record).map_err(tag_not_submitted)?;
+        let requests = match action {
+            GroupMutation::Fold { folded, .. } => {
+                if *folded && flags.muted != Some(true) {
+                    return Err(anyhow!("fold_requires_mute").context(NativeRequestNotSubmitted));
                 }
-                GroupMutation::Mute { muted, .. } => {
-                    vec![contact_notification_request(record, *muted).map_err(tag_not_submitted)?]
-                }
-                _ => group_mutation_requests(&state, action, false).map_err(tag_not_submitted)?,
+                wechat_protocol::contact_folding_requests(record, *folded)
+                    .map_err(tag_not_submitted)?
             }
+            GroupMutation::Pin { pinned, .. } => {
+                contact_pinning_requests(record, *pinned).map_err(tag_not_submitted)?
+            }
+            GroupMutation::Mute { muted, .. } if !record.username.ends_with("@chatroom") => {
+                vec![contact_notification_request(record, *muted).map_err(tag_not_submitted)?]
+            }
+            GroupMutation::Mute { .. } => {
+                group_mutation_requests(&state, action, flags.group_folded == Some(true))
+                    .map_err(tag_not_submitted)?
+            }
+            _ => return Err(anyhow!("invalid_preference").context(NativeRequestNotSubmitted)),
         };
         let mut last = None;
         for rpc in &requests {
-            check_guard(self, &before_step)?;
-            let raw = self.group_mutation_raw(rpc).await?;
-            last = Some(decode_group_mutation(rpc, &raw, &[])?);
+            // After step one was accepted, any failure remains unconfirmed.
+            // Do not submit a dependent step on an uncertain/rejected reply.
+            if let Err(error) = check_guard(self, &before_step) {
+                return Err(if last.is_some() {
+                    anyhow!("partial_thread_preference")
+                } else {
+                    error
+                });
+            }
+            let raw = self.group_mutation_raw(rpc).await.map_err(|error| {
+                if last.is_some() && error.is::<NativeRequestNotSubmitted>() {
+                    anyhow!("partial_thread_preference")
+                } else {
+                    error
+                }
+            })?;
+            let reply = decode_group_mutation(rpc, &raw, &[])?;
+            if reply.uncertain
+                || !reply.accepted
+                || reply.service_code != 0
+                || reply.command_results.iter().any(|code| *code != 0)
+            {
+                if last.is_some() {
+                    return Err(anyhow!("partial_thread_preference"));
+                }
+                return Ok(reply);
+            }
+            last = Some(reply);
         }
         last.ok_or_else(|| anyhow!("thread_preference_no_steps"))
     }

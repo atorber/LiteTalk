@@ -14,6 +14,7 @@ use roxmltree::{Document, Node, ParsingOptions};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Cursor;
+use wechat_ext_compat::xml_read::child;
 use wechat_protocol::{
     media::{
         validate_tp_auth_key, validate_tp_media_url, DownloadReceipt, DownloadedMedia,
@@ -103,14 +104,6 @@ impl Variant {
             Self::Original => ("tphdurl", "aeskey", "tphdlength"),
         }
     }
-}
-
-fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
-    let mut found = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let first = found.next()?;
-    (found.next().is_none() && first.tag_name().namespace().is_none()).then_some(first)
 }
 
 fn from_xml(text: &str) -> Option<Document<'_>> {

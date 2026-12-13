@@ -1,5 +1,6 @@
 //! Pats (拍一拍) codec aligned with upstream `agent-wechat` 4.0.0-beta.2 (`#1000`).
 
+use crate::xml_read::{child, leaf, optional_child};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use wechat_protocol::wire::AddMessage;
@@ -28,30 +29,11 @@ fn identity(value: &str) -> bool {
         && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-fn child<'a, 'input>(
-    node: roxmltree::Node<'a, 'input>,
-    name: &str,
-) -> Option<roxmltree::Node<'a, 'input>> {
-    let mut found = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let first = found.next()?;
-    (found.next().is_none() && first.tag_name().namespace().is_none()).then_some(first)
-}
-
 fn leaf_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
-    let Some(first) = child(node, name) else {
-        return Some(String::new());
-    };
-    if first.children().any(|n| n.is_element()) {
-        return None;
+    match optional_child(node, name)? {
+        Some(value) => leaf(value),
+        None => Some(String::new()),
     }
-    let text: String = first
-        .children()
-        .filter(|n| n.is_text())
-        .filter_map(|n| n.text())
-        .collect();
-    Some(text)
 }
 
 pub fn parse_patinfo(node: roxmltree::Node<'_, '_>, own_username: &str) -> Option<PatInfo> {

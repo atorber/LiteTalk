@@ -91,7 +91,7 @@ struct PlainForwardPanel: View {
                 Text("合并转发").tag(ManualForwardMode.combine)
             }.pickerStyle(.segmented)
             if requiresCombine && mode == .separate { Text("所选应用卡片只能以公开内容收入合并转发，请选择合并转发。").font(.caption) }
-            if includesMedia { Text(mode == .combine ? "合并卡片只包含可分享的媒体。" : "逐条发送会读取完整媒体，未缓存时需要下载。图片和视频按本机发送格式处理，不会用缩略图或单帧替代原内容。").font(.caption) }
+            if includesMedia { Text(mode == .combine ? "企业微信媒体需在确认后复制到微信，单项上限 25 MB。无法完整复制时不发送合并卡片。" : "逐条发送会读取完整媒体，未缓存时需要下载。图片和视频按本机发送格式处理，不会用缩略图或单帧替代原内容。").font(.caption) }
             if mode == .combine { TextField("聊天记录标题", text: $title) }
             TextField("附言（选填，最后单独发送）", text: $note, axis: .vertical)
             Button("选择收件人") { choosingRecipient = true }
@@ -141,6 +141,12 @@ struct PlainForwardPanel: View {
                         if r.mode == .combine, let q = item.quote { Text(verbatim: "引用 · \(q.name) · #\(q.id)\n\(q.content)").font(.caption) }
                         else { Text("只发送回复正文，不附带引用内容。").font(.caption) }
                     }
+                }
+            }
+            if r.mode == .combine, r.items.contains(where: { $0.media != nil }) {
+                Section {
+                    Label("确认转发后，仅有企业微信来源的图片、视频或文件会先下载并重新上传到微信。原链接及凭据不会随卡片转发。",
+                          systemImage: "arrow.up.doc").font(.footnote).foregroundStyle(.secondary)
                 }
             }
             if !r.note.isEmpty { Section("附言") { Text(verbatim: r.note) } }

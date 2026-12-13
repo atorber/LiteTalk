@@ -7,7 +7,7 @@ struct FriendDiscovery: Codable, Equatable {
     let validForSeconds: UInt32
 
     var isValid: Bool {
-        guard Self.validQuery(query), Self.validIdentity(peer) else { return false }
+        guard Self.validIdentity(query), Self.validIdentity(peer) else { return false }
         guard let reference else { return validForSeconds == 0 }
         return validForSeconds == 600 && Self.targetKey(peer) != nil && reference.utf8.count == 32 &&
             reference.utf8.allSatisfy { Self.idByte($0) }
@@ -18,11 +18,15 @@ struct FriendDiscovery: Codable, Equatable {
     }
 
     static func validQuery(_ value: String) -> Bool {
-        validIdentity(value)
+        validIdentity(value) && value.utf8.allSatisfy(idByte)
     }
 
     static func targetKey(_ peer: String) -> String? {
         guard validIdentity(peer) else { return nil }
+        if peer.hasSuffix("@openim") {
+            let stem = peer.dropLast("@openim".count)
+            return !stem.isEmpty && !stem.contains("@") && peer.utf8.count <= 256 ? peer.lowercased() : nil
+        }
         let inner = peer.hasSuffix("@stranger") ? String(peer.dropLast(9)) : peer
         return inner.isEmpty || inner.contains("@") ? nil : inner.lowercased()
     }
@@ -47,6 +51,10 @@ struct FriendPrivacy: Codable, Equatable, Sendable {
     var hideMyPosts = false
     var hideTheirPosts = false
 
+    func valid(for peer: String) -> Bool {
+        !peer.hasSuffix("@openim") || (!chatsOnly && !hideMyPosts)
+    }
+
     var selectionWire: [String: Bool] {
         ["chatsOnly": chatsOnly, "hideMyPosts": hideMyPosts, "hideTheirPosts": hideTheirPosts]
     }
@@ -58,16 +66,17 @@ struct FriendPrivacy: Codable, Equatable, Sendable {
 }
 
 enum FriendRequestOutcome: String, Codable, Equatable {
-    case submitting, accepted, rejected, notSubmitted, needsReview
+    case submitting, accepted, added, rejected, notSubmitted, needsReview
 
     var blocksAnotherRequest: Bool {
-        self == .submitting || self == .accepted || self == .needsReview
+        self == .submitting || self == .accepted || self == .added || self == .needsReview
     }
 
     var title: String {
         switch self {
         case .submitting, .needsReview: AppLanguage.text("申请结果待确认")
         case .accepted: AppLanguage.text("微信已接受申请，等待对方处理")
+        case .added: AppLanguage.text("微信已确认添加，联系人资料以通讯录同步为准。")
         case .rejected: AppLanguage.text("微信未接受申请")
         case .notSubmitted: AppLanguage.text("申请未提交")
         }

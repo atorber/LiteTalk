@@ -1,113 +1,89 @@
 use super::*;
 
-fn first_page() -> TimelineFirstPageInput<'static> {
-    TimelineFirstPageInput {
-        cached_first_page_md5: "",
-        timeline_session_data: &[],
-        ad_request_data_json: r#"{"snsAdRequestDataType":1}"#,
-        weishang_session_data: &[],
-    }
-}
+use crate::moments_account_tests::fixture_state;
+const PROFILE: &str = r#"{"snsAdRequestDataType":1}"#;
 
 #[test]
-fn first_page_matches_independent_cold_wire_vector() {
-    // Manually written tags, wire types, presence and lengths, not an expected
-    // message constructed with the encoder under test. BaseRequest is synthetic.
-    let expected = [
-        &b"\x0a\x02\x08\x01\x12\x00\x18\x00\x20\x00\x28\x00\x30\x00\x3a\x04\x08\x00\x12\x00\x40\x01\x58\x00\x68\x00\x70\x00\x78\x00\x80\x01\x00\xa2\x01\x1e\x08\x1a\x12\x1a"[..],
-        &br#"{"snsAdRequestDataType":1}"#[..],
-        &b"\xea\x01\x04\x08\x00\x12\x00"[..],
-    ].concat();
-    let body = timeline_first_page_request(&[8, 1], &first_page()).unwrap();
-    assert_eq!(body, expected);
-    let fields = p::decode(&body).unwrap();
+fn first_page_extends_only_the_upstream_profile_field() {
+    let state = fixture_state();
+    let upstream = wechat_protocol::moments::timeline_request(
+        &state,
+        &wechat_protocol::moments::TimelineRequest {
+            network_type: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let body = timeline_request(&state, &TimelineCursor::default(), PROFILE).unwrap();
     assert_eq!(
-        fields.iter().map(|f| f.number).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 8, 11, 13, 14, 15, 16, 20, 29]
+        body.strip_prefix(upstream.as_slice()).unwrap(),
+        p::bytes(20, &p::buffer(PROFILE.as_bytes()))
     );
+    let fields = p::decode(&body).unwrap();
+    assert_eq!(fields.iter().filter(|field| field.number == 20).count(), 1);
+    assert_eq!(p::scalar(&fields, 8).unwrap(), 1);
     for number in [3, 4, 5, 6, 11, 13, 14, 15, 16] {
         assert_eq!(p::scalar(&fields, number).unwrap(), 0);
     }
-    assert_eq!(p::scalar(&fields, 8).unwrap(), 1);
 }
 
 #[test]
 fn first_page_keeps_inner_buffers_utf8_and_source_inputs() {
-    let timeline = [0xff, 0, 0x80];
-    let secondary = [0x08, 0x01, 0x12, 0x00];
-    let json = " {\"snsAdRequestDataType\":1,\"label\":\"中文\"}\n";
-    let input = TimelineFirstPageInput {
-        cached_first_page_md5: "same-account-cache",
-        timeline_session_data: &timeline,
-        ad_request_data_json: json,
-        weishang_session_data: &secondary,
+    let json = r#" {"snsAdRequestDataType":1,"label":"中文"} "#;
+    let input = TimelineCursor {
+        md5: "same-account-cache".into(),
+        session: vec![255, 0, 128],
+        secondary_session: vec![8, 1, 18, 0],
+        ..Default::default()
     };
-    let fields = p::decode(&timeline_first_page_request(&[8, 1], &input).unwrap()).unwrap();
+    let fields = p::decode(&timeline_request(&fixture_state(), &input, json).unwrap()).unwrap();
     assert_eq!(p::data(&fields, 2).unwrap(), b"same-account-cache");
     for (number, bytes) in [
-        (7, timeline.as_slice()),
+        (7, input.session.as_slice()),
         (20, json.as_bytes()),
-        (29, secondary.as_slice()),
+        (29, input.secondary_session.as_slice()),
     ] {
-        let nested = p::decode(p::data(&fields, number).unwrap()).unwrap();
-        assert_eq!(nested.len(), 2);
-        assert_eq!(p::scalar(&nested, 1).unwrap(), bytes.len() as u64);
-        assert_eq!(p::data(&nested, 2).unwrap(), bytes);
+        assert_eq!(
+            p::unbuffer(p::data(&fields, number).unwrap()).unwrap(),
+            bytes
+        );
     }
-    assert_eq!(input.timeline_session_data, &[0xff, 0, 0x80]);
-    assert_eq!(input.weishang_session_data, &[0x08, 0x01, 0x12, 0x00]);
-    assert_eq!(input.ad_request_data_json, json);
 }
 
 #[test]
-fn first_page_refuses_missing_malformed_or_unbounded_inputs() {
-    let mut input = first_page();
-    for base in [&[][..], &[0][..], &[8, 0x80][..], &[0x0a, 3, 0][..]] {
-        assert!(timeline_first_page_request(base, &input).is_err());
-    }
-    for blank in ["", " \n\t", "\u{3000}"] {
-        input.ad_request_data_json = blank;
-        assert!(timeline_first_page_request(&[8, 1], &input).is_err());
-    }
-    let oversized = "x".repeat(64 * 1024 + 1);
-    input.ad_request_data_json = &oversized;
-    assert!(timeline_first_page_request(&[8, 1], &input).is_err());
-    input = first_page();
-    let hash = "x".repeat(4097);
-    input.cached_first_page_md5 = &hash;
-    assert!(timeline_first_page_request(&[8, 1], &input).is_err());
+fn first_page_rejects_unbound_filter_and_oversized_hash() {
+    let mut cursor = TimelineCursor {
+        filter_id: 1,
+        ..Default::default()
+    };
+    assert!(timeline_request(&fixture_state(), &cursor, PROFILE).is_err());
+    cursor.filter_id = 0;
+    cursor.md5 = "x".repeat(4097);
+    assert!(timeline_request(&fixture_state(), &cursor, PROFILE).is_err());
 }
 
 #[test]
-fn first_page_checks_aggregate_and_encoded_budgets_separately() {
-    let bytes = vec![0; MAX_BODY];
-    let mut input = first_page();
-    input.timeline_session_data = &bytes;
-    assert!(timeline_first_page_request(&[8, 1], &input)
-        .unwrap_err()
-        .to_string()
-        .contains("input too large"));
-    // Raw inputs exactly fit; the protobuf tags/lengths must still cause refusal.
-    input.timeline_session_data = &bytes[..MAX_BODY - 2 - input.ad_request_data_json.len()];
-    assert!(timeline_first_page_request(&[8, 1], &input)
-        .unwrap_err()
-        .to_string()
-        .contains("encoded request too large"));
-    // Same aggregate guard across the two independent caches.
-    input.timeline_session_data = &bytes[..MAX_BODY / 2];
-    input.weishang_session_data = &bytes[..MAX_BODY / 2];
-    assert!(timeline_first_page_request(&[8, 1], &input).is_err());
+fn first_page_rejects_oversized_inputs_before_copying() {
+    let mut input = TimelineCursor {
+        session: vec![0; 65537],
+        ..Default::default()
+    };
+    assert!(timeline_request(&fixture_state(), &input, PROFILE).is_err());
+    std::mem::swap(&mut input.session, &mut input.secondary_session);
+    assert!(timeline_request(&fixture_state(), &input, PROFILE).is_err());
+    assert!(timeline_request(
+        &fixture_state(),
+        &TimelineCursor::default(),
+        &"x".repeat(65537)
+    )
+    .is_err());
 }
 
 #[test]
-fn first_page_encoder_does_not_invent_or_approve_an_ad_profile() {
-    let mut input = first_page();
-    input.ad_request_data_json = "caller-must-validate-json";
-    let fields = p::decode(&timeline_first_page_request(&[8, 1], &input).unwrap()).unwrap();
-    assert_eq!(
-        buffer(p::data(&fields, 20).unwrap()).unwrap(),
-        input.ad_request_data_json.as_bytes()
-    );
+fn first_page_requires_valid_feature_profile() {
+    for invalid in ["", " ", "not-json", "{}", r#"{"snsAdRequestDataType":2}"#] {
+        assert!(timeline_request(&fixture_state(), &TimelineCursor::default(), invalid).is_err());
+    }
 }
 
 fn post(id: u64, xml: &str, extra: &[Vec<u8>]) -> Vec<u8> {
@@ -210,6 +186,52 @@ fn object_retains_full_ids_and_signed_own_comment_ids_without_raw_ui_data() {
 }
 
 #[test]
+fn reply_uses_fresh_wide_id_source_kind_and_timestamp() {
+    let comment = p::message(&[
+        p::bytes(1, b"fixture_other"),
+        p::bytes(2, b"Other"),
+        p::uint(3, 17),
+        p::uint(4, 2),
+        p::bytes(5, b"text"),
+        p::uint(6, 101),
+        p::uint(12, u64::MAX),
+    ])
+    .unwrap();
+    let raw = post(42, xml(), &[p::bytes(12, &comment)]);
+    let post = decode_post(&raw, "fixture_self").unwrap();
+    let target = post.comments[0].reply_target().unwrap();
+    assert_eq!(target.comment_id, 0);
+    let body = action_request(
+        &fixture_state(),
+        &MomentAction {
+            object_id: 42,
+            publisher: "fixture_self",
+            own_display_name: "Self",
+            content: "reply",
+            action_type: 2,
+            created_at: 120,
+            sequence: 1,
+            reply_to: Some(target),
+        },
+    )
+    .unwrap();
+    let outer = p::decode(&body).unwrap();
+    let group = p::decode(p::data(&outer, 2).unwrap()).unwrap();
+    let action = p::decode(p::data(&group, 3).unwrap()).unwrap();
+    let reference = p::decode(p::data(&group, 4).unwrap()).unwrap();
+    for (fields, number, value) in [
+        (&action, 7, 101),
+        (&action, 12, u64::MAX),
+        (&reference, 5, 2),
+        (&reference, 6, 17),
+    ] {
+        assert!(
+            matches!(p::optional(fields,number).unwrap(),Some(p::Value::Varint(v)) if *v == value)
+        );
+    }
+}
+
+#[test]
 fn object_rejects_publisher_mismatch_dtd_and_truncated_or_ambiguous_id() {
     for xml in [
         "<TimeLineObject><username>other_user</username></TimeLineObject>",
@@ -298,11 +320,34 @@ fn detail_requires_explicit_zero_ret_and_exact_target() {
         .err()
         .unwrap();
     assert_eq!(
-        wechat_ext_rpc::ExtensionServiceRejected::find(&error),
-        Some(wechat_ext_rpc::ExtensionServiceRejected::new(
-            wechat_ext_rpc::ExtensionService::Moments,
+        wechat_protocol::ServiceRejected::find(&error),
+        Some(&wechat_protocol::ServiceRejected::new(
+            wechat_protocol::Service::Moments,
             -9
         ))
+    );
+}
+
+#[test]
+fn sparse_details_are_not_deletions_and_comment_ack_only_requires_readback() {
+    for received in [42, 43] {
+        let raw = success(&[p::bytes(2, &p::uint(1, received))]);
+        assert!(decode_detail_or_deleted(&raw, 43, "fixture_self").is_err());
+        assert!(decode_comment_reply(&raw, 43, "fixture_self")
+            .unwrap()
+            .is_none());
+    }
+    assert!(decode_comment_reply(&success(&[]), 43, "fixture_self")
+        .unwrap()
+        .is_none());
+    assert!(decode_comment_reply(&p::bytes(1, &p::int32(1, -9)), 43, "fixture_self").is_err());
+    let raw = success(&[p::bytes(2, &post(43, xml(), &[]))]);
+    assert_eq!(
+        decode_comment_reply(&raw, 43, "fixture_self")
+            .unwrap()
+            .unwrap()
+            .id,
+        "43"
     );
 }
 
@@ -318,9 +363,9 @@ fn operation_ack_checks_packed_unpacked_counts_and_signed_errors() {
     let rejected = success(&[p::uint(2, 1), p::int32(3, -1)]);
     let err = decode_operation(&rejected).unwrap_err();
     assert_eq!(
-        wechat_ext_rpc::ExtensionServiceRejected::find(&err),
-        Some(wechat_ext_rpc::ExtensionServiceRejected::new(
-            wechat_ext_rpc::ExtensionService::Moments,
+        wechat_protocol::ServiceRejected::find(&err),
+        Some(&wechat_protocol::ServiceRejected::new(
+            wechat_protocol::Service::Moments,
             -1
         ))
     );
@@ -413,6 +458,8 @@ fn user_page_response_decodes_ret_tips_and_cursor() {
         let page = decode_user_page(&terminal, &UserPageCursor::default(), "fixture_self").unwrap();
         assert!(page.posts.is_empty());
         assert!(page.reached_end);
+        assert_eq!(page.prunes_older, matches!(code, 202 | 207));
+        assert_eq!(page.oldest_regular, None);
     }
 
     let top_obj = post(100, xml(), &[]);
@@ -430,6 +477,7 @@ fn user_page_response_decodes_ret_tips_and_cursor() {
     assert_eq!(page.posts.len(), 2);
     assert_eq!(page.posts[0].id, "100");
     assert_eq!(page.posts[1].id, "555");
+    assert_eq!(page.oldest_regular, Some(555));
     assert_eq!(page.cursor.max_id, 555);
     assert_eq!(page.continue_id, Some(444));
 
@@ -516,6 +564,59 @@ fn decode_detail_or_deleted_treats_absent_empty_or_zero_id_object_as_none() {
 }
 
 #[test]
+fn comment_images_use_standard_sns_fields_without_mixing_mobile_aliases() {
+    let image = [
+        p::bytes(1, b"https://mmsns.qpic.cn/standard/orig"),
+        p::bytes(2, b"orig_token"),
+        p::bytes(3, b"12345"),
+        p::bytes(4, b"1"),
+        p::bytes(5, b"https://mmsns.qpic.cn/standard/thumb"),
+        p::bytes(6, b"thumb_token"),
+        p::bytes(7, b"67890"),
+        p::bytes(8, b"2"),
+        p::uint(9, 640),
+        p::uint(10, 480),
+    ]
+    .concat();
+    let conflict = [image.clone(), p::uint(3, 320)].concat();
+    let bad_token = [image.clone(), p::bytes(6, b"other")].concat();
+    let comment = [
+        p::bytes(1, b"friend_a"),
+        p::bytes(5, b"text"),
+        p::uint(6, 1700000000),
+        p::uint(7, 4),
+        p::bytes(21, &conflict),
+        p::bytes(21, &image),
+        p::bytes(21, &bad_token),
+    ]
+    .concat();
+    let post = decode_post(&post(123, xml(), &[p::bytes(12, &comment)]), "fixture_self").unwrap();
+    let images = &post.comments[0].images;
+    assert_eq!(images.len(), 1);
+    let projected = &images[0];
+    assert_eq!(
+        (projected.index, projected.width, projected.height),
+        (1, Some(640), Some(480))
+    );
+    assert_eq!(
+        projected.cache_key,
+        hex::encode(wechat_protocol::crypto::sha256(&image))
+    );
+    assert!(projected
+        .material(false)
+        .unwrap()
+        .url()
+        .contains("token=orig_token"));
+    assert!(projected
+        .material(true)
+        .unwrap()
+        .url()
+        .contains("token=thumb_token"));
+    let json = serde_json::to_string(projected).unwrap();
+    assert!(!json.contains("_token") && !json.contains("/standard/"));
+}
+
+#[test]
 fn comment_decodes_images_and_emojis_without_exposing_secrets() {
     let inner_emoji = p::message(&[
         p::bytes(1, b"0123456789abcdef0123456789abcdef"),
@@ -583,6 +684,189 @@ fn comment_decodes_images_and_emojis_without_exposing_secrets() {
 }
 
 #[test]
+fn plain_post_extends_only_the_upstream_platform_report() {
+    use super::post::*;
+    use wechat_protocol::moments as up;
+    let state = fixture_state();
+    let mut intent = MomentPostIntent {
+        created_at: 1_790_000_000,
+        visibility: MomentPostVisibility::OnlyMe,
+        with_users: vec![],
+        location: None,
+        wc_report: vec![1, 2, 3],
+        payload: MomentPostPayload::PlainText {
+            content: "Hello & 世界".into(),
+        },
+    };
+    let object = up::PostObject::new(
+        state.own_username.clone(),
+        intent.created_at,
+        "Hello & 世界".into(),
+        up::PostContent::Text,
+    );
+    let mut expected = up::post_request(
+        &state,
+        &up::PostRequest::new(
+            object,
+            up::post_client_id(intent.created_at, &up::PostContent::Text),
+            up::PostVisibility::OnlyMe,
+            vec![],
+        ),
+    )
+    .unwrap();
+    expected.extend(p::bytes(
+        28,
+        &p::buffer(&p::bytes(3, &p::buffer(&intent.wc_report))),
+    ));
+    assert_eq!(post_request(&state, &intent).unwrap(), expected);
+    intent.with_users.push("wxid_peer".into());
+    assert!(post_request(&state, &intent).is_err());
+    intent.with_users.clear();
+    for peer in ["room@qy_g", "broken@chatroom.extra", "bad user"] {
+        intent.visibility = MomentPostVisibility::VisibleTo {
+            users: vec![peer.into()],
+            tag_ids: vec![],
+        };
+        assert!(post_request(&state, &intent).is_err());
+    }
+    intent.visibility = MomentPostVisibility::VisibleTo {
+        users: vec!["wxid_peer".into()],
+        tag_ids: vec![17],
+    };
+    intent.payload = MomentPostPayload::Images {
+        images: vec![MomentUploadedImage {
+            url: "https://mmsns.qpic.cn/photo".into(),
+            thumb_url: "https://mmsns.qpic.cn/thumb".into(),
+            width: 320,
+            height: 240,
+            total_size: 4096,
+        }],
+    };
+    let fields = p::decode(&post_request(&state, &intent).unwrap()).unwrap();
+    assert_eq!(p::scalar(&fields, 16).unwrap(), 1);
+    assert_eq!(p::scalar(&fields, 38).unwrap(), 1);
+    assert!(p::optional(&fields, 14).unwrap().is_none());
+    assert!(p::optional(&fields, 28).unwrap().is_some());
+    intent.location = Some(MomentPostLocation {
+        city: "City".into(),
+        latitude: 1.0,
+        longitude: 2.0,
+        poi_name: "A & B".into(),
+        poi_address: String::new(),
+        poi_scale: 0.0,
+        poi_info_url: String::new(),
+        poi_classify_id: String::new(),
+        poi_classify_type: 0,
+        poi_clickable_status: 0,
+        country: String::new(),
+        poi_address_name: String::new(),
+    });
+    let located = p::decode(&post_request(&state, &intent).unwrap()).unwrap();
+    assert!(fields
+        .iter()
+        .filter(|f| f.number != 2)
+        .eq(located.iter().filter(|f| f.number != 2)));
+    let xml = String::from_utf8(p::unbuffer(p::data(&located, 2).unwrap()).unwrap()).unwrap();
+    assert!(xml.contains("<location ") && xml.contains("A &amp; B"));
+    intent.payload = MomentPostPayload::Images { images: vec![] };
+    assert!(post_request(&state, &intent).is_err());
+}
+
+#[test]
+fn mobile_post_keeps_upstream_card_shape_and_video_extensions() {
+    use wechat_protocol::moments as up;
+    let state = fixture_state();
+    let mut intent = MomentPostIntent {
+        created_at: 1700000000,
+        visibility: MomentPostVisibility::Friends,
+        with_users: vec![],
+        location: None,
+        wc_report: vec![1, 2, 3],
+        payload: MomentPostPayload::ShareCard {
+            content: "hello".into(),
+            card: MomentPostShareCard::Link {
+                title: "T".into(),
+                url: "https://example.com/a".into(),
+                description: String::new(),
+                source_name: String::new(),
+                thumb_url: String::new(),
+            },
+        },
+    };
+    let xml = |post: &MomentPostIntent| {
+        let fields = p::decode(&post_request(&state, post).unwrap()).unwrap();
+        assert!(p::optional(&fields, 28).unwrap().is_some());
+        String::from_utf8(p::unbuffer(p::data(&fields, 2).unwrap()).unwrap()).unwrap()
+    };
+    let envelope = |post: &MomentPostIntent| {
+        let mut fields = p::decode(&post_request(&state, post).unwrap()).unwrap();
+        fields.retain(|field| field.number != 2);
+        fields
+    };
+    let plain = envelope(&intent);
+    let object = up::PostObject::new(
+        state.own_username.clone(),
+        intent.created_at,
+        "hello".into(),
+        up::PostContent::Link(up::PostLink::new(
+            "T".into(),
+            "https://example.com/a".into(),
+        )),
+    );
+    assert_eq!(
+        p::data(&plain, 7).unwrap(),
+        up::post_client_id(intent.created_at, &object.content).as_bytes()
+    );
+    assert_ne!(
+        p::data(&plain, 7).unwrap(),
+        up::post_client_id(intent.created_at, &up::PostContent::Text).as_bytes()
+    );
+    assert_eq!(
+        xml(&intent),
+        up::post_timeline_object(&object, &up::PostVisibility::Everyone).unwrap()
+    );
+    if let MomentPostPayload::ShareCard {
+        card:
+            MomentPostShareCard::Link {
+                description,
+                thumb_url,
+                ..
+            },
+        ..
+    } = &mut intent.payload
+    {
+        *description = "a & <tag>".into();
+        *thumb_url = "https://example.com/thumbnail".into();
+    }
+    let link = xml(&intent);
+    assert!(plain == envelope(&intent));
+    assert!(link.contains("<description>a &amp; &lt;tag&gt;</description>"));
+    assert!(link.contains("<contentDescScene>3</contentDescScene>"));
+    intent.payload = MomentPostPayload::SingleVideoText {
+        content: "<videoDuration>0</videoDuration>".into(),
+        video: MomentUploadedVideo {
+            url: "https://mmsns.qpic.cn/v".into(),
+            thumb_url: "https://mmsns.qpic.cn/t".into(),
+            md5: "a".repeat(32),
+            width: 320,
+            height: 240,
+            total_size: 4096,
+            duration_seconds: 7,
+        },
+        multi_spec: Some(MomentVideoMultiSpec {
+            quality_level: 2,
+            raw_multi_spec: "abc".into(),
+        }),
+    };
+    let movie = xml(&intent);
+    assert!(movie.contains("<videoDuration>7</videoDuration>"));
+    assert!(movie.contains("<value>YWJj</value>"));
+    assert!(movie.contains("&lt;videoDuration&gt;0&lt;/videoDuration&gt;"));
+    assert!(movie.contains("<contentStyle>15</contentStyle>"));
+    assert!(movie.contains("<size width=\"320\" height=\"240\" totalSize=\"4096\"/>"));
+}
+
+#[test]
 fn post_request_builds_rich_share_cards_and_validates_urls() {
     use super::post::{
         post_request, MomentPostIntent, MomentPostPayload, MomentPostShareCard,
@@ -611,7 +895,6 @@ fn post_request_builds_rich_share_cards_and_validates_urls() {
     };
     let base_intent = |card| MomentPostIntent {
         created_at: 1_790_000_000,
-        client_id: "0123456789abcdef0123456789abcdef".into(),
         visibility: MomentPostVisibility::OnlyMe,
         with_users: vec![],
         location: None,
@@ -622,7 +905,24 @@ fn post_request_builds_rich_share_cards_and_validates_urls() {
         },
     };
 
+    let photo = |cover| MomentPostShareCard::PhotoArticle {
+        title: "photo set".into(),
+        url: "https://mp.weixin.qq.com/s/example".into(),
+        source_username: "gh_fixture".into(),
+        source_name: "Test".into(),
+        photo_count: 5,
+        uploaded: cover,
+    };
+    assert!(post_request(&state, &base_intent(photo(None))).is_err());
+    let cover = wechat_protocol::moments::PostMedia::new(
+        "https://example.com/1".into(),
+        "https://example.com/t".into(),
+        String::new(),
+        (400, 600),
+        123,
+    );
     for card in [
+        photo(Some(Box::new(cover))),
         MomentPostShareCard::Link {
             title: "Example <1>".into(),
             description: "Desc".into(),
@@ -714,8 +1014,40 @@ fn post_request_builds_rich_share_cards_and_validates_urls() {
             thumb_url: String::new(),
         },
     ] {
-        let req = post_request(&state, &base_intent(card)).unwrap();
-        assert!(!req.is_empty());
+        let req = post_request(&state, &base_intent(card.clone())).unwrap();
+        let fields = p::decode(&req).unwrap();
+        let xml = String::from_utf8(p::unbuffer(p::data(&fields, 2).unwrap()).unwrap()).unwrap();
+        roxmltree::Document::parse(&xml).unwrap();
+        match card {
+            MomentPostShareCard::ChannelsVideo { .. } => {
+                assert!(xml.contains("<finderFeed>"));
+                assert!(xml.contains("<contentDescScene>3</contentDescScene>"));
+            }
+            MomentPostShareCard::ChannelsLive {
+                as_invite: true, ..
+            } => {
+                assert!(xml.contains("<finderLiveInvite>"));
+                let mut ordinary = card;
+                if let MomentPostShareCard::ChannelsLive { as_invite, .. } = &mut ordinary {
+                    *as_invite = false;
+                }
+                let body = post_request(&state, &base_intent(ordinary)).unwrap();
+                let decoded = p::decode(&body).unwrap();
+                let xml =
+                    String::from_utf8(p::unbuffer(p::data(&decoded, 2).unwrap()).unwrap()).unwrap();
+                assert!(
+                    xml.contains("<finderLive>")
+                        && xml.contains("<contentDescScene>3</contentDescScene>")
+                );
+            }
+            MomentPostShareCard::PhotoArticle { .. } => {
+                assert!(
+                    xml.contains("<piccount>5</piccount>") && xml.contains("https://example.com/1")
+                );
+            }
+            MomentPostShareCard::LiteApp { .. } => assert!(xml.contains("<liteApp>")),
+            _ => {}
+        }
     }
 
     let extract_xml = |req: &[u8]| -> String {
@@ -751,8 +1083,37 @@ fn post_request_builds_rich_share_cards_and_validates_urls() {
     .unwrap();
     let mp_xml = extract_xml(&mp_article_req);
     assert!(mp_xml.contains("<ispaysubscribe>0</ispaysubscribe>"));
-    assert!(mp_xml.contains("<sourceUserName/><sourceNickName/><publicPhotoAccountUserName/><publicPhotoAccountNickName/>"));
-    assert!(mp_xml.contains("<title>Fixture Article</title><description/>"));
+    let mp_doc = roxmltree::Document::parse(&mp_xml).unwrap();
+    let root = mp_doc.root_element();
+    for name in [
+        "sourceUserName",
+        "sourceNickName",
+        "publicPhotoAccountUserName",
+        "publicPhotoAccountNickName",
+    ] {
+        assert!(!root
+            .children()
+            .find(|n| n.has_tag_name(name))
+            .unwrap()
+            .has_children());
+    }
+    let object = root
+        .children()
+        .find(|n| n.has_tag_name("ContentObject"))
+        .unwrap();
+    assert_eq!(
+        object
+            .children()
+            .find(|n| n.has_tag_name("title"))
+            .unwrap()
+            .text(),
+        Some("Fixture Article")
+    );
+    assert!(!object
+        .children()
+        .find(|n| n.has_tag_name("description"))
+        .unwrap()
+        .has_children());
     assert!(!mp_xml.contains("<ispaysubscribe>false</ispaysubscribe>"));
     assert!(!mp_xml.contains("<contentSubStyle>"));
 
@@ -1071,6 +1432,82 @@ fn ordinary_photo_text_video_posts_with_boilerplate_tags_do_not_produce_share_ca
     assert_eq!(music_share.kind, "music");
 }
 
+fn parse_test_emoji(raw: &[u8]) -> anyhow::Result<MomentCommentEmoji> {
+    let info = wechat_protocol::moments::SnsEmojiInfo::decode(raw)?;
+    super::media::parse_comment_emoji(0, raw, &info)
+}
+
+#[test]
+fn comment_emoji_raw_mobile_record_and_checked_standard_buffer_are_equivalent() {
+    let id = "0123456789abcdef0123456789abcdef";
+    let inner = [
+        p::bytes(1, id.as_bytes()),
+        p::bytes(2, b"https://wxapp.tc.qq.com/orig"),
+    ]
+    .concat();
+    for data in [p::buffer(&inner), inner.clone()] {
+        let emoji = parse_test_emoji(
+            &[
+                p::bytes(2, &data),
+                p::uint(3, 123),
+                p::uint(4, 456),
+                p::uint(5, 789),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(emoji.md5, id);
+        assert_eq!(
+            (emoji.width, emoji.height, emoji.size),
+            (Some(123), Some(456), Some(789))
+        );
+        assert_eq!(emoji.url(), Some("https://wxapp.tc.qq.com/orig"));
+    }
+    let bad = [p::uint(1, 999), p::bytes(2, &inner)].concat();
+    assert!(parse_test_emoji(&p::bytes(2, &bad)).is_err());
+}
+
+#[test]
+fn comment_emoji_requires_matching_metadata_and_separates_external_digest() {
+    use wechat_protocol::custom_stickers::CustomStickerMetadata;
+    let id = "0123456789abcdef0123456789abcdef";
+    let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let inner = p::message(&[
+        p::bytes(1, other.as_bytes()),
+        p::bytes(2, b"https://wxapp.tc.qq.com/mixed"),
+    ])
+    .unwrap();
+    let raw = p::message(&[p::bytes(1, id.as_bytes()), p::bytes(2, &p::buffer(&inner))]).unwrap();
+    let mut emoji = parse_test_emoji(&raw).unwrap();
+    assert_eq!(emoji.md5, id);
+    assert!(emoji.available && emoji.url().is_none());
+    let mut meta = CustomStickerMetadata {
+        id: id.to_owned(),
+        original_url: None,
+        thumbnail_url: None,
+        raw: [
+            p::bytes(8, b"https://wxapp.tc.qq.com/alt"),
+            p::bytes(9, other.to_ascii_uppercase().as_bytes()),
+        ]
+        .concat(),
+    };
+    assert!(emoji.bind_metadata(&meta));
+    assert_eq!(emoji.extern_md5(), Some(other));
+    assert!(emoji.extern_url().is_some());
+    let json = serde_json::to_string(&emoji).unwrap();
+    assert!(!json.contains(other) && !json.contains("wxapp"));
+    meta.raw = [
+        p::bytes(8, b"https://wxapp.tc.qq.com/alt"),
+        p::bytes(9, b"invalid"),
+    ]
+    .concat();
+    assert!(emoji.bind_metadata(&meta));
+    assert!(emoji.extern_url().is_none() && emoji.extern_md5().is_none());
+    meta.id = other.into();
+    assert!(!emoji.bind_metadata(&meta));
+    assert!(parse_test_emoji(&[raw, p::bytes(1, id.as_bytes())].concat()).is_err());
+}
+
 #[test]
 fn md5_only_comment_emoji_is_marked_available() {
     use wechat_protocol::protobuf as p;
@@ -1081,11 +1518,11 @@ fn md5_only_comment_emoji_is_marked_available() {
         p::uint(4, 120),
     ])
     .unwrap();
-    let emoji = super::media::parse_comment_emoji(0, &raw).unwrap();
+    let emoji = parse_test_emoji(&raw).unwrap();
     assert_eq!(emoji.md5, "0123456789abcdef0123456789abcdef");
     assert!(emoji.available);
 
     let invalid = p::message(&[p::bytes(1, b"not_an_md5")]).unwrap();
-    let emoji_invalid = super::media::parse_comment_emoji(0, &invalid).unwrap();
+    let emoji_invalid = parse_test_emoji(&invalid).unwrap();
     assert!(!emoji_invalid.available);
 }

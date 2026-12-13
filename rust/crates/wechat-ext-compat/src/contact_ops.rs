@@ -1,6 +1,6 @@
 //! Non-upstream contact preference & login stage helpers.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 use std::borrow::Cow;
 use wechat_ext_rpc::{ExtensionRpcSession, ExtensionService, ExtensionServiceRejected};
 use wechat_protocol::{
@@ -56,39 +56,90 @@ pub struct ThreadPreferenceFlags {
     pub pinned: Option<bool>,
     pub muted: Option<bool>,
     pub group_folded: Option<bool>,
+    pub direct_folded: Option<bool>,
+}
+
+// Field 8 is only authoritative for bits covered by field 7. Upstream
+// decodes the authenticated identity and field-89 controls; local readers
+// decide which bits are required for their particular operation.
+struct ContactFields {
+    fields: Vec<p::Field>,
+    controlled: Vec<u32>,
+}
+
+impl ContactFields {
+    fn read(record: &ContactRecord) -> Result<Self> {
+        ordinary_identity(&record.username)?;
+        ensure!(
+            record.raw.len() <= MAX_MESSAGE_BYTES,
+            "Contact exceeds bound"
+        );
+        ensure!(
+            wire::decode_contact_record(&record.raw)?.username == record.username,
+            "contact_identity_mismatch"
+        );
+        Ok(Self {
+            fields: p::decode(&record.raw)?,
+            controlled: controlled_contact_fields(&record.raw)?,
+        })
+    }
+
+    fn varint(&self, number: u32) -> Result<Option<u64>> {
+        Ok(match p::optional(&self.fields, number)? {
+            Some(p::Value::Varint(v)) => Some(*v),
+            _ => None,
+        })
+    }
+
+    fn flag(&self, number: u32) -> Result<Option<u32>> {
+        Ok(self.varint(number)?.map(u32::try_from).transpose()?)
+    }
+
+    fn primary(&self) -> Result<Option<u32>> {
+        if self.controlled.contains(&8) {
+            Ok(None)
+        } else {
+            self.flag(8)
+        }
+    }
+
+    fn covering(&self, required: u32) -> Result<Option<u32>> {
+        if self
+            .flag(7)?
+            .is_some_and(|mask| mask & required == required)
+        {
+            self.primary()
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+pub fn primary_flags_covering(record: &ContactRecord, required: u32) -> Option<u32> {
+    ContactFields::read(record).ok()?.covering(required).ok()?
 }
 
 /// Read known conversation flags without interpreting omitted or controlled fields as false.
 pub fn thread_preference_flags(record: &ContactRecord) -> Result<ThreadPreferenceFlags> {
-    ordinary_identity(&record.username)?;
-    let group = record.username.ends_with("@chatroom");
+    let group = record.username.ends_with("@chatroom")
+        && crate::peer_identity::is_group_peer(&record.username);
     ensure!(
         group || !record.username.contains('@'),
         "ordinary_contact_required"
     );
-    ensure!(
-        wire::decode_contact_record(&record.raw)?.username == record.username,
-        "contact_identity_mismatch"
-    );
-    let fields = p::decode(&record.raw)?;
-    let controlled = controlled_contact_fields(&record.raw)?;
-    let value = |number| match p::optional(&fields, number)? {
-        Some(p::Value::Varint(value)) => Ok(Some(u32::try_from(*value)?)),
-        _ => Ok::<Option<u32>, anyhow::Error>(None),
-    };
-    let mask = value(7)?;
-    let primary = if controlled.contains(&8) {
-        None
-    } else {
-        value(8)?
-    };
+    let snapshot = ContactFields::read(record)?;
+    let mask = snapshot.flag(7)?;
+    let primary = snapshot.primary()?;
     let pinned = if matches!(mask, Some(u32::MAX | 0x800)) || (!group && mask == Some(0xa00)) {
         primary.map(|flag| flag & 0x800 != 0)
     } else {
         None
     };
     let muted = if group {
-        match value(17)?.filter(|_| !controlled.contains(&17)) {
+        match snapshot
+            .flag(17)?
+            .filter(|_| !snapshot.controlled.contains(&17))
+        {
             Some(0) => Some(true),
             Some(1) => Some(false),
             _ => None,
@@ -101,14 +152,25 @@ pub fn thread_preference_flags(record: &ContactRecord) -> Result<ThreadPreferenc
     let group_folded = (group && mask == Some(u32::MAX))
         .then(|| primary.map(|flag| flag & 0x10000000 != 0))
         .flatten();
+    let direct_folded = if !group
+        && mask == Some(u32::MAX)
+        && !snapshot.controlled.contains(&83)
+        && matches!(snapshot.varint(82)?, Some(v) if v == u64::MAX || v == u64::from(u32::MAX))
+    {
+        snapshot.flag(83)?.map(|flag| flag & 0x80 != 0)
+    } else {
+        None
+    };
     Ok(ThreadPreferenceFlags {
         pinned,
         muted,
         group_folded,
+        direct_folded,
     })
 }
 
-const FRIEND_PRIVACY_MASK: u32 = 0x810100;
+const FRIEND_PRIVACY_MASK: u32 =
+    ContactPrivacySettings::from_contact_flags(u32::MAX).contact_flags();
 
 /// Extended profile details extracted from a `ModContact` protobuf record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -140,35 +202,32 @@ fn clean_contact_text(bytes: &[u8], max_bytes: usize) -> Option<String> {
 /// Extract optional gender, region, signature, add-source, and friend privacy
 /// settings from an authenticated `ModContact` record.
 pub fn contact_profile_extras(record: &ContactRecord) -> Result<ContactProfileExtras> {
-    ordinary_identity(&record.username)?;
     ensure!(
-        !record.username.ends_with("@chatroom"),
+        !crate::peer_identity::is_group_or_ambiguous(&record.username),
         "non_group_contact_required"
     );
-    ensure!(
-        wire::decode_contact_record(&record.raw)?.username == record.username,
-        "contact_identity_mismatch"
-    );
-    let fields = p::decode(&record.raw)?;
-    let controlled = controlled_contact_fields(&record.raw)?;
-
-    let varint = |number| match p::optional(&fields, number)? {
-        Some(p::Value::Varint(v)) => Ok::<Option<u64>, anyhow::Error>(Some(*v)),
-        _ => Ok(None),
-    };
-    let text = |number, max_bytes| -> Result<Option<String>> {
-        Ok(p::optional_data(&fields, number)?.and_then(|b| clean_contact_text(b, max_bytes)))
-    };
-
-    let sex = varint(5)?
-        .and_then(|v| u32::try_from(v).ok())
+    let snapshot = ContactFields::read(record)?;
+    // An unreadable optional card field (e.g. obsolete pinyin data) must
+    // not discard separately validated mobile fields or the flag mask.
+    let profile = wechat_protocol::contact_card::decode_contact_card_profile(&record.raw).ok();
+    let sex = profile
+        .as_ref()
+        .map(|p| p.sex)
         .filter(|v| matches!(v, 1 | 2));
-    let province = text(19, 128)?;
-    let city = text(20, 128)?;
-    let signature = text(21, 512)?;
-    let country = text(38, 128)?;
+    let province = profile
+        .as_ref()
+        .and_then(|p| clean_contact_text(p.province.as_bytes(), 128));
+    let city = profile
+        .as_ref()
+        .and_then(|p| clean_contact_text(p.city.as_bytes(), 128));
+    let signature = profile
+        .as_ref()
+        .and_then(|p| clean_contact_text(p.signature.as_bytes(), 512));
+    // The card API only exposes a joined region_code, not the raw country.
+    let country =
+        p::optional_data(&snapshot.fields, 38)?.and_then(|raw| clean_contact_text(raw, 128));
     let signed_varint = |number| -> Result<Option<i32>> {
-        Ok(varint(number)?.and_then(|v| {
+        Ok(snapshot.varint(number)?.and_then(|v| {
             let signed = v as u32 as i32;
             if v <= u32::MAX as u64 || (signed < 0 && v == signed as i64 as u64) {
                 Some(signed).filter(|&s| s != 0)
@@ -181,22 +240,14 @@ pub fn contact_profile_extras(record: &ContactRecord) -> Result<ContactProfileEx
         Some(v) => Some(v),
         None => signed_varint(18)?,
     };
-    let contact_create_time = varint(87)?
+    let contact_create_time = snapshot
+        .varint(87)?
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&t| t > 0);
 
-    let mask = varint(7)?.and_then(|v| u32::try_from(v).ok());
-    let primary = if controlled.contains(&8) {
-        None
-    } else {
-        varint(8)?.and_then(|v| u32::try_from(v).ok())
-    };
-    let friend_privacy = match (mask, primary) {
-        (Some(m), Some(flags)) if (m & FRIEND_PRIVACY_MASK) == FRIEND_PRIVACY_MASK => {
-            Some(ContactPrivacySettings::from_contact_flags(flags))
-        }
-        _ => None,
-    };
+    let friend_privacy = snapshot
+        .covering(FRIEND_PRIVACY_MASK)?
+        .map(ContactPrivacySettings::from_contact_flags);
 
     Ok(ContactProfileExtras {
         sex,
@@ -219,20 +270,19 @@ pub fn decode_mobile_heartbeat(input: &[u8]) -> Result<Heartbeat> {
     let f = p::decode(input)?;
     let code = p::base_code(&f)?;
     ExtensionServiceRejected::check(ExtensionService::NativeEnvelope, code)?;
-    let next_interval = match p::optional(&f, 2)? {
-        Some(p::Value::Varint(v)) => u32::try_from(*v)?,
-        None => 0,
-        _ => bail!("Invalid heartbeat next_interval field"),
-    };
-    let selector = match p::optional(&f, 3)? {
-        Some(p::Value::Varint(v)) => u32::try_from(*v)?,
-        None => 0,
-        _ => bail!("Invalid heartbeat selector field"),
-    };
-    Ok(Heartbeat {
-        next_interval,
-        selector,
-    })
+    let missing_interval = p::optional(&f, 2)?.is_none();
+    let missing_selector = p::optional(&f, 3)?.is_none();
+    if !missing_interval && !missing_selector {
+        return wire::decode_heartbeat(input);
+    }
+    let mut normalized = input.to_vec();
+    if missing_interval {
+        normalized.extend(p::uint(2, 0));
+    }
+    if missing_selector {
+        normalized.extend(p::uint(3, 0));
+    }
+    wire::decode_heartbeat(&normalized)
 }
 
 /// Send CGI `518` (`/cgi-bin/micromsg-bin/heartbeat`) via [`ExtensionRpcSession`]
@@ -272,6 +322,55 @@ mod tests {
         let beat = decode_mobile_heartbeat(&raw).unwrap();
         assert_eq!(beat.next_interval, 0);
         assert_eq!(beat.selector, 0);
+        let partial = p::message(&[raw.clone(), p::uint(3, 17)]).unwrap();
+        assert_eq!(decode_mobile_heartbeat(&partial).unwrap().selector, 17);
+        let complete = p::message(&[partial, p::uint(2, 44)]).unwrap();
+        assert_eq!(
+            decode_mobile_heartbeat(&complete).unwrap().next_interval,
+            44
+        );
+        for malformed in [
+            p::bytes(2, b"x"),
+            p::uint(3, u64::MAX),
+            [p::uint(2, 1), p::uint(2, 2)].concat(),
+        ] {
+            assert!(decode_mobile_heartbeat(&[raw.clone(), malformed].concat()).is_err());
+        }
+        let err = decode_mobile_heartbeat(&p::bytes(1, &p::int32(1, -13)))
+            .err()
+            .unwrap();
+        assert!(ExtensionServiceRejected::find(&err).is_some());
+    }
+
+    #[test]
+    fn contact_card_fields_keep_mobile_limits_and_raw_country() {
+        let raw = [
+            p::bytes(1, &p::bytes(1, b"peer")),
+            p::uint(5, 2),
+            p::bytes(19, &[b'a'; 129]),
+            p::bytes(20, "city\u{202e}".as_bytes()),
+            p::bytes(21, b"one\ntwo"),
+            p::bytes(38, b"A_B"),
+            p::uint(18, 9),
+            p::uint(7, u32::MAX.into()),
+            p::uint(8, 1),
+            p::bytes(89, &p::bytes(2, &p::bytes(4, &p::uint(1, 8)))),
+        ]
+        .concat();
+        let mut record = wire::decode_contact_record(&raw).unwrap();
+        let extras = contact_profile_extras(&record).unwrap();
+        assert_eq!(extras.sex, Some(2));
+        assert!(extras.province.is_none() && extras.city.is_none() && extras.signature.is_none());
+        assert_eq!(extras.country.as_deref(), Some("A_B"));
+        assert_eq!(extras.source, Some(9));
+        assert!(extras.friend_privacy.is_none());
+        record.raw.extend(p::bytes(4, &p::bytes(1, &[0xff])));
+        let partial = contact_profile_extras(&record).unwrap();
+        assert_eq!(partial.source, Some(9));
+        assert_eq!(partial.country.as_deref(), Some("A_B"));
+        assert!(partial.friend_privacy.is_none());
+        record.username = "other".into();
+        assert!(contact_profile_extras(&record).is_err());
     }
 
     #[test]

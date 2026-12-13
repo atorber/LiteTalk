@@ -56,48 +56,25 @@ private extension KeyedDecodingContainer {
     }
 }
 
-struct PaymentServiceRecord: Decodable, Identifiable {
-    var id: String { "\(receiveOpenId ?? "")-\(receiveName ?? "")-\(receiveTime ?? "")-\(receiveAmount ?? 0)" }
-    let receiveName: String?
-    let receiveHeadImg: String?
-    let receiveAmount: Int64?
-    let receiveTime: String?
-    let receiveOpenId: String?
+enum RedPacketAction {
+    case check, open, detail(RedPacketReply.Page?)
 
-    private enum CodingKeys: String, CodingKey {
-        case receiveName, receiveHeadImg, receiveAmount, receiveTime, receiveOpenId
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        receiveName = c.decodeFlexString(forKey: .receiveName)
-        receiveHeadImg = c.decodeFlexString(forKey: .receiveHeadImg)
-        receiveAmount = c.decodeFlexInt64(forKey: .receiveAmount)
-        receiveTime = c.decodeFlexString(forKey: .receiveTime)
-        receiveOpenId = c.decodeFlexString(forKey: .receiveOpenId)
+    var command: [String: Any] {
+        switch self {
+        case .check: return ["kind": "check"]
+        case .open: return ["kind": "open"]
+        case .detail(nil): return ["kind": "detail"]
+        case .detail(let page?):
+            return ["kind": "detail", "page": ["offset": page.offset, "beforeTimestamp": page.beforeTimestamp]]
+        }
     }
 }
 
 struct PaymentServiceReply: Decodable {
     let retcode: Int?
     let retmsg: String?
-    let sendId: String?
-    let wishing: String?
-    let isSender: Int?
-    let sendUserName: String?
-    let sendNick: String?
-    let receiveStatus: Int?
-    let hbStatus: Int?
-    let statusMess: String?
-    let hbType: Int?
-    let timingIdentifier: String?
-    let recNum: Int?
-    let totalNum: Int?
-    let totalAmount: Int64?
-    let amount: Int64?
-    let recAmount: Int64?
-    let record: [PaymentServiceRecord]?
     let trans_status: Int?
+    let paySubType: Int?
     let status_desc: String?
     let fee: Int64?
     let payer_name: String?
@@ -106,9 +83,8 @@ struct PaymentServiceReply: Decodable {
     let modify_time: String?
 
     private enum CodingKeys: String, CodingKey {
-        case retcode, retmsg, sendId, wishing, isSender, sendUserName, sendNick
-        case receiveStatus, hbStatus, statusMess, hbType, timingIdentifier
-        case recNum, totalNum, totalAmount, amount, recAmount, record
+        case retcode, retmsg
+        case paySubType = "pay_sub_type"
         case trans_status, status_desc, fee, payer_name, receiver_name, pay_time, modify_time
     }
 
@@ -116,23 +92,8 @@ struct PaymentServiceReply: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         retcode = c.decodeFlexInt(forKey: .retcode)
         retmsg = c.decodeFlexString(forKey: .retmsg)
-        sendId = c.decodeFlexString(forKey: .sendId)
-        wishing = c.decodeFlexString(forKey: .wishing)
-        isSender = c.decodeFlexInt(forKey: .isSender)
-        sendUserName = c.decodeFlexString(forKey: .sendUserName)
-        sendNick = c.decodeFlexString(forKey: .sendNick)
-        receiveStatus = c.decodeFlexInt(forKey: .receiveStatus)
-        hbStatus = c.decodeFlexInt(forKey: .hbStatus)
-        statusMess = c.decodeFlexString(forKey: .statusMess)
-        hbType = c.decodeFlexInt(forKey: .hbType)
-        timingIdentifier = c.decodeFlexString(forKey: .timingIdentifier)
-        recNum = c.decodeFlexInt(forKey: .recNum)
-        totalNum = c.decodeFlexInt(forKey: .totalNum)
-        totalAmount = c.decodeFlexInt64(forKey: .totalAmount)
-        amount = c.decodeFlexInt64(forKey: .amount)
-        recAmount = c.decodeFlexInt64(forKey: .recAmount)
-        record = try? c.decodeIfPresent([PaymentServiceRecord].self, forKey: .record)
         trans_status = c.decodeFlexInt(forKey: .trans_status)
+        paySubType = c.decodeFlexInt(forKey: .paySubType)
         status_desc = c.decodeFlexString(forKey: .status_desc)
         fee = c.decodeFlexInt64(forKey: .fee)
         payer_name = c.decodeFlexString(forKey: .payer_name)
@@ -150,6 +111,7 @@ struct NativeReply: Decodable {
     let verifiedTranscodedPicture: OriginalPictureReceipt?
     let kind: String
     let cloudFavoritesPage: CloudFavoritesPage?
+    let cloudFavoriteCatalog: CloudFavoriteCatalog?
     let cloudFavoriteTagIndex: CloudFavoriteTagIndex?
     let cloudFavoriteDetail: CloudFavoriteRecord?
     let cloudFavoriteWrite: CloudFavoriteReceipt?
@@ -181,9 +143,16 @@ struct NativeReply: Decodable {
     let lanState: String?
     let page: SyncPage?
     let serverID: String?
+    let historyDigest: String?
     let accepted: Bool?
     let directory: DirectoryPage?
     let directoryNames: [ContactProfile]?
+    let directoryTools: DirectoryToolSnapshot?
+    let directoryOutcome: DirectoryToolOutcome?
+    let openIMDeleted: Set<String>?
+    let openIMContactCursor: [UInt8]?
+    let sharedCursor: [UInt8]?
+    let openIMRefresh: [String]?
     let labels: [ContactLabel]?
     let webA8Key: WeChatWebResolution?
     let sessionId: String?
@@ -219,6 +188,7 @@ struct NativeReply: Decodable {
     let groupNoteReply: GroupNoteSendReply?
     let paymentKey: String?
     let paymentReply: PaymentServiceReply?
+    let redPacketReply: RedPacketReply?
     let dataType: UInt32?
     let fileExt: String?
     let title: String?
@@ -248,8 +218,8 @@ struct NativeReply: Decodable {
     let voiceCall: VoiceCallReceipt?
 
     private enum CodingKeys: String, CodingKey {
-        case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteDetail, cloudFavoriteWrite
-        case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, rawXML, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedForwardStandard, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, accepted, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
+        case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteCatalog, cloudFavoriteDetail, cloudFavoriteWrite
+        case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, rawXML, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedForwardStandard, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, historyDigest, accepted, directory, directoryNames, directoryTools, directoryOutcome, openIMDeleted, openIMContactCursor, sharedCursor, openIMRefresh, labels, contact, roster, avatar, channelsCover, conversationContacts,
              webA8Key,
              sessionId, bootUrl, launchInfo, metadata, appConfig, mime, bodyBase64, ok, result, starred, recent, items,
              imagePreview, previewLimited, pictureMotion, mediaGroups, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
@@ -263,7 +233,7 @@ struct NativeReply: Decodable {
         case nextOffset = "next_offset"
         case hasMore = "has_more"
         case syncTransport
-        case patReply, groupNoteReply, paymentKey, paymentReply, dataType, fileExt, title, mediaBytes
+        case patReply, groupNoteReply, paymentKey, paymentReply, redPacketReply, dataType, fileExt, title, mediaBytes
     }
 }
 
@@ -426,6 +396,9 @@ struct ForegroundPushSnapshot: Decodable {
     var contactsPending: Bool? = nil
     var catchUpPending: Bool? = nil
     var momentsPending: Bool? = nil
+    var favoritesPending: Bool? = nil
+    var openIMSyncPending: Bool? = nil
+    var openIMContactSequence: UInt32? = nil
 
     private enum CodingKeys: String, CodingKey {
         case state
@@ -433,11 +406,15 @@ struct ForegroundPushSnapshot: Decodable {
         case contactsPending = "contacts_pending"
         case catchUpPending = "catch_up_pending"
         case momentsPending = "moments_pending"
+        case favoritesPending = "favorites_pending"
+        case openIMSyncPending = "openim_sync_pending"
+        case openIMContactSequence = "openim_contact_sequence"
     }
 }
 
 struct ForegroundHeartbeatReply: Decodable {
     let messagesPending: Bool
+    var openIMSyncPending: Bool? = nil
     var momentsPending: Bool? = nil
     let nextSeconds: Int
 }
@@ -459,6 +436,10 @@ struct ForegroundInboxPlan {
     var unregisteredCheckAt: ContinuousClock.Instant? { get { scheduling.unregisteredCheckAt } set { scheduling.unregisteredCheckAt = newValue } }
     var maintenanceAt: ContinuousClock.Instant? { get { scheduling.maintenanceAt } set { scheduling.maintenanceAt = newValue } }
     var contacts = ForegroundContactPlan()
+    var openIMContactHint: UInt32?
+    var openIMSyncHint = false
+    var openIMRetryAt: ContinuousClock.Instant?
+    var openIMFailures = 0
     var directoryNames = DirectoryNameSchedule()
     var groupRosters = ForegroundRosterSchedule()
     var groupDetails = ForegroundRosterSchedule()
@@ -478,6 +459,10 @@ struct ForegroundInboxPlan {
     mutating func observe(_ snapshot: ForegroundPushSnapshot, backlog: Bool = false, hasCursor: Bool = true,
                           at now: ContinuousClock.Instant) {
         if snapshot.contactsPending == true { contacts.hinted = true }
+        if let sequence = snapshot.openIMContactSequence, sequence != 0 || openIMContactHint == nil {
+            openIMContactHint = sequence
+        }
+        if snapshot.openIMSyncPending == true { openIMSyncHint = true }
         if snapshot.state == .listening, scheduling.previousPushState != .listening {
             stickerRefreshNeeded = true
             stickerRefreshFailures = 0
@@ -622,6 +607,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored private var localInboxOpenTask: Task<DemoStore?, Never>?
     @ObservationIgnored lazy var localFavorites = FavoritesLibrary(account: account)
     var cloudFavoritesWriting = false
+    var cloudFavoritesHint: UUID?
     @ObservationIgnored var libraryJournal: StickerLibraryJournal?
     @ObservationIgnored var libraryMutationRunning = false
     var refreshedStickerLibrary: StickerLibraryResult?
@@ -712,8 +698,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored private var directPathToken = UUID()
     @ObservationIgnored private var directPathInterfaces: [String]?
     @ObservationIgnored private var directRestorePaused = false
-    @ObservationIgnored var directRenewedAfterSessionRejection = false
     #endif
+    @ObservationIgnored var renewalEvidence = SessionRenewalEvidence()
     var receptionGeneration: UInt64 {
         get { accountSession.receptionGeneration }
         set { accountSession.receptionGeneration = newValue }
@@ -1315,6 +1301,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     vaultMessage = AppLanguage.text("未能保存本机授权")
                 }
             }
+            renewalEvidence = SessionRenewalEvidence() // fresh interactive authorization
             guard try await openConnectedInbox(owner, request: request, opening: .finishing) else { return .interrupted }
             // Opening the verified inbox does not wait for a potentially
             // long first history sync. Keep that work fenced to this owner.
@@ -1443,6 +1430,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     private func publishConnectedInbox() {
         inbox = accountStore
+        #if os(iOS)
+        if let inbox { applyMomentNoticeReads(in: inbox) }
+        #endif
         retainingMessageInboxForReconnect = false
         _ = inbox?.settlePendingVoices()
         directSyncUnreachable = false
@@ -1733,6 +1723,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard let owner = link, canAccessPairingData, receptionGeneration != 0, !Task.isCancelled else { return .notSubmitted }
         let generation = receptionGeneration
         let draft: [String: Any] = ["account": account, "source": review.source, "recipient": review.recipient,
+            "copy_wecom_media": combined && items.contains(where: { $0.media != nil }),
             "operation": intent.delivery.operation, "created_at": intent.delivery.createdAt,
             "title": combined ? review.title : "转发", "items": items.map(\.wire)]
         return await submitForwardControl(action:combined ? "send_combined_forward" : (card == .record ? "send_saved_record_forward" : (card == .rich ? "send_saved_rich_forward" : "send_saved_card_forward")),
@@ -1749,6 +1740,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             switch reply.kind {
             case "combined_forward_accepted":
                 guard let id = reply.serverID, TextDelivery.validServerID(id) else { return .needsReview }
+                if (action == "send_combined_forward" || action == "send_saved_record_forward"),
+                   let digest = reply.historyDigest, AttachedFile.validDigest(digest) {
+                    return .acceptedHistory(id, digest)
+                }
                 return .accepted(id)
             case "combined_forward_rejected": return .rejected
             case "combined_forward_not_submitted": return .notSubmitted
@@ -2190,20 +2185,18 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         startForegroundReception(catchUpOnReturn: catchUpOnReturn)
         #if os(iOS)
         monitorDirectPath()
-        directRenewedAfterSessionRejection = false
         foregroundReturnRestore.foreground()
         startAutomaticForegroundRestoreIfReady()
         #endif
     }
 
-    func endRejectedConnection(_ error: String?) {
+    func endRejectedConnection(_ error: String?, source: String = #function) {
         #if os(iOS)
         if isPhoneDirectSetup, error == "approval_required", savedOnDevice, logoutRecord == nil {
             // A rejected live session doesn't prove that the separately
             // saved renewal credential is invalid. Try that credential once
-            // per outage; a rejected renewal can still use remembered-device approval.
-            if !directRenewedAfterSessionRejection {
-                directRenewedAfterSessionRejection = true
+            // per rejected service until that same service succeeds.
+            if renewalEvidence.claim(source) {
                 foregroundReturnRestore.foreground()
                 retire(as: .failed(AppLanguage.text("正在重连")), keepingMessageInbox: true)
             } else {
@@ -2233,11 +2226,14 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
-    func acceptsRead(_ reply: NativeReply, owner: NativeLink, request: UUID) -> Bool {
+    func acceptsRead(_ reply: NativeReply, owner: NativeLink, request: UUID, source: String = #function) -> Bool {
         guard current(owner, request), phase == .connected, !Task.isCancelled else { return false }
         if reply.error == "approval_required" || reply.error == "account_mismatch" {
-            endRejectedConnection(reply.error)
+            endRejectedConnection(reply.error, source: source)
             return false
+        }
+        if reply.error == nil, reply.account == nil || reply.account == account {
+            renewalEvidence.accepted(source)
         }
         return true
     }
@@ -2403,35 +2399,59 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         return noteReply
     }
 
-    func redPacketCheck(peer: String, messageID: String, packet: Data) async throws -> (key: String, reply: PaymentServiceReply) {
-        try await callPaymentRPC([
-            "action": "red_packet_check",
-            "generation": receptionGeneration,
-            "peer": peer,
-            "message_id": messageID,
-            "packet": packet.base64EncodedString(),
+    func redPacket(_ action: RedPacketAction, message: ChatMessage, store: DemoStore) async throws -> RedPacketReply {
+        guard !Task.isCancelled else { throw CancellationError() }
+        guard phase == .connected else {
+            throw hasRetainedAuthorization ? RedPacketProblem.offline : RedPacketProblem.signedOut
+        }
+        guard appInForeground, canAccessPairingData, let owner = link,
+              receptionGeneration != 0, messageInboxForDisplay === store else { throw RedPacketProblem.offline }
+        guard let key = message.applicationMessage?.paymentKey, PaymentUpdate.validKey(key),
+              let packet = message.applicationMessage?.paymentCard?.protectedPacket,
+              store.matchesRedPacket(message, key: key, packet: packet) else { throw RedPacketProblem.unsupported }
+        let request = lease
+        let generation = receptionGeneration
+        let journal = RedPacketOpenJournal(directory: URL.applicationSupportDirectory
+            .appendingPathComponent("RedPacketClaims", isDirectory: true))
+        let opening: Bool
+        if case .open = action {
+            try journal.reserve(key)
+            opening = true
+        } else {
+            opening = false
+        }
+        let reply = try await owner.call([
+            "action": "red_packet", "generation": generation, "account": account,
+            "peer": message.threadID, "message_id": message.id, "payment_key": key,
+            "packet": packet.base64EncodedString(), "command": action.command
         ])
-    }
-
-    func redPacketOpen(peer: String, messageID: String, packet: Data, timingIdentifier: String) async throws -> (key: String, reply: PaymentServiceReply) {
-        try await callPaymentRPC([
-            "action": "red_packet_open",
-            "generation": receptionGeneration,
-            "peer": peer,
-            "message_id": messageID,
-            "packet": packet.base64EncodedString(),
-            "timing_identifier": timingIdentifier,
-        ])
-    }
-
-    func redPacketDetail(peer: String, messageID: String, packet: Data) async throws -> (key: String, reply: PaymentServiceReply) {
-        try await callPaymentRPC([
-            "action": "red_packet_detail",
-            "generation": receptionGeneration,
-            "peer": peer,
-            "message_id": messageID,
-            "packet": packet.base64EncodedString(),
-        ])
+        guard current(owner, request), !Task.isCancelled else { throw NativeIssue.unavailable }
+        let accepted = acceptsRead(reply, owner: owner, request: request)
+        if reply.error == "approval_required" || reply.error == "account_mismatch" {
+            throw RedPacketProblem.signedOut
+        }
+        guard accepted, appInForeground, generation == receptionGeneration,
+              messageInboxForDisplay === store, store.matchesRedPacket(message, key: key, packet: packet)
+        else { throw NativeIssue.unavailable }
+        if let error = reply.error {
+            let problem = RedPacketProblem(serviceError: error)
+            // Once handed off, never offer a retry for an ambiguous write.
+            if opening && problem != .signedOut { throw NativeIssue.invalidReply }
+            throw problem
+        }
+        guard reply.kind == "payment_reply", reply.account == account, reply.paymentKey == key,
+              var result = reply.redPacketReply else { throw NativeIssue.invalidReply }
+        switch result.outcome {
+        case .opened, .settled:
+            journal.resolve(key)
+        case .refused, .realName, .intercepted, .phone, .notSubmitted, .unavailable:
+            if opening { journal.resolve(key) }
+        case .available, .unknown, .detail: break
+        }
+        if journal.pending(key), result.outcome != .detail {
+            result.outcome = .unknown
+        }
+        return result
     }
 
     func transferQuery(peer: String, messageID: String, packet: Data, signingKey: String?) async throws -> (key: String, reply: PaymentServiceReply) {
@@ -2532,72 +2552,76 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     @MainActor
+    func applyMomentNoticeReads(in store: DemoStore) {
+        guard inbox === store, store.snapshot.account == account,
+              !account.isEmpty, momentsFeed.account == account else { return }
+        let checkpoint = store.snapshot
+        guard checkpoint.momentReadThrough != nil || checkpoint.momentReadReset != nil else { return }
+        var current = momentsFeed.interactionsState
+        guard current.reconcileRead(through: checkpoint.momentReadThrough, reset: checkpoint.momentReadReset) else { return }
+        if MomentsInteractionsLedger(account: account).write(current) { momentsFeed.interactionsState = current }
+    }
+
+    @MainActor
     func syncMomentsInteractionsInBackground(notify: Bool) async {
         let owner = account
-        guard !syncingMomentsInteractions, phase == .connected, !owner.isEmpty,
+        guard phase == .connected, !owner.isEmpty, let inbox, let link, inbox.hasOpenLiveInbox,
               appInForeground || passivePhoneReceive, canAccessPairingData else { return }
+        guard !syncingMomentsInteractions, !syncing, !updatingOpenIMContacts, !inbox.moreMessagesPending else {
+            momentsSyncHinted = true
+            return
+        }
         syncingMomentsInteractions = true
         defer { syncingMomentsInteractions = false }
-
-        if momentsFeed.account != owner {
-            momentsFeed.reset(for: owner)
-        }
+        if momentsFeed.account != owner { momentsFeed.reset(for: owner) }
         let storeLedger = MomentsInteractionsLedger(account: owner)
-        var current = storeLedger.read()
-        let hadSyncKey = !current.syncKey.isEmpty
-        var existingIds = Set(current.interactions.map(\.id))
-        var nextKey = current.syncKey
-        var newlyAdded: [MomentInteraction] = []
-        var updatedMoments: MomentsSnapshot?
-        var syncError: String?
-
-        for _ in 0..<4 {
-            guard phase == .connected, owner == account,
-                  appInForeground || passivePhoneReceive else { break }
-            do {
-                let reply = try await syncMomentsInteractions(keyBase64: nextKey)
-                syncError = nil
-                if let feed = reply.moments, feed.account == owner, feed.valid {
-                    updatedMoments = feed
-                }
-                for item in reply.interactions where !existingIds.contains(item.id) {
-                    existingIds.insert(item.id)
-                    newlyAdded.append(item)
-                    if item.fromUsername != owner {
-                        current.unreadIds.insert(item.id)
-                    }
-                }
-                nextKey = reply.nextKey
-                if !reply.hasMore { break }
-            } catch let failure as MomentsReadFailure {
-                syncError = failure.message
-                break
-            } catch {
-                syncError = error.localizedDescription
-                break
-            }
+        let request = lease, generation = receptionGeneration, prior = inbox.snapshot.cursor
+        let hadSyncKey = !momentsFeed.interactionsState.syncKey.isEmpty
+        let reply: MomentsSyncReply
+        do {
+            // Exactly one 214 read per trigger; its continuation is not a page request.
+            reply = try await syncMomentsInteractions(keyBase64: Data(prior).base64EncodedString())
+        } catch {
+            guard owner == account, request == lease, generation == receptionGeneration else { return }
+            momentsFeed.lastMomentsSyncError = (error as? MomentsReadFailure)?.message ?? error.localizedDescription
+            return
         }
-        guard owner == account else { return }
-        momentsFeed.lastMomentsSyncError = syncError
-        if let updatedMoments {
-            let retained = momentsFeed.retainingHistory(updatedMoments)
-            momentsFeed.snapshot = retained
+        guard owner == account, request == lease, generation == receptionGeneration, self.inbox === inbox,
+              momentsFeed.account == owner, !Task.isCancelled, inbox.snapshot.cursor == prior,
+              !inbox.moreMessagesPending, let key = Data(base64Encoded: reply.nextKey), key.count <= 4096,
+              !key.isEmpty || prior.isEmpty else { return }
+        if let feed = reply.moments {
+            guard feed.account == owner, feed.valid else { return }
+            momentsFeed.snapshot = momentsFeed.retainingHistory(feed)
         }
-        if !newlyAdded.isEmpty || nextKey != current.syncKey {
-            let sortedNew = newlyAdded.sorted { $0.createdAt > $1.createdAt }
-            current.interactions = Array((sortedNew + current.interactions).prefix(300))
-            current.syncKey = nextKey
-            storeLedger.write(current)
-            momentsFeed.interactionsState = current
+        // Reconcile against the latest local read boundary, not the pre-flight copy.
+        var current = momentsFeed.interactionsState
+        var seen = Set(current.interactions.map(\.id))
+        let newlyAdded = reply.interactions.filter { $0.action != nil && seen.insert($0.id).inserted }
+        for item in newlyAdded where item.fromUsername != owner { current.unreadIds.insert(item.id) }
+        current.interactions = Array((newlyAdded + current.interactions).sorted { $0.createdAt > $1.createdAt }.prefix(300))
+        current.syncKey = reply.nextKey // legacy ledger metadata only, never a request cursor
+        current.reconcileRead(through: inbox.snapshot.momentReadThrough, reset: inbox.snapshot.momentReadReset)
+        current.unreadIds.formIntersection(current.interactions.map(\.id))
+        guard current == momentsFeed.interactionsState || storeLedger.write(current) else {
+            momentsFeed.lastMomentsSyncError = AppLanguage.text("朋友圈互动保存失败，稍后重试。")
+            return
         }
-        if let updatedMoments {
+        momentsFeed.interactionsState = current
+        guard inbox.commitMomentsCursor(from: prior, to: Array(key)) else {
+            momentsFeed.lastMomentsSyncError = AppLanguage.text("同步进度未保存，稍后重试。")
+            return
+        }
+        link.updatePushCursor(inbox.snapshot.cursor, generation: generation)
+        momentsFeed.lastMomentsSyncError = nil
+        if let updatedMoments = reply.moments {
             reconcileMomentsFeedInteractions(updatedMoments.posts, notify: notify)
         }
         #if os(iOS)
         if notify {
             let cutoff = UInt32(max(0, Int(Date().timeIntervalSince1970) - 900))
             let alertable = newlyAdded.filter {
-                $0.fromUsername != owner && (hadSyncKey || $0.createdAt >= cutoff)
+                current.unreadIds.contains($0.id) && $0.fromUsername != owner && (hadSyncKey || $0.createdAt >= cutoff)
             }
             if !alertable.isEmpty {
                 deliverMomentsInteractionNotice(alertable)
@@ -2614,9 +2638,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             momentsFeed.reset(for: owner)
         }
         let storeLedger = MomentsInteractionsLedger(account: owner)
-        var current = storeLedger.read()
+        var current = momentsFeed.interactionsState
         var existingIds = Set(current.interactions.map(\.id))
         var newlyObserved: [MomentInteraction] = []
+        let previousBaseline = current.knownTimelineInteractionIds
         let initialized = current.timelineBaselineInitialized
 
         for post in posts where post.remoteDeleted != true && post.deleteAccepted != true {
@@ -2625,7 +2650,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     let tlID = "tl-like-\(post.id)-\(person.username)"
                     if current.knownTimelineInteractionIds.insert(tlID).inserted && initialized && !existingIds.contains(tlID) {
                         let dupFromSync = current.interactions.contains {
-                            $0.postId == post.id && $0.kind == 1 && $0.fromUsername == person.username
+                            $0.postId == post.id && $0.action == .like && $0.fromUsername == person.username
                         }
                         if !dupFromSync {
                             existingIds.insert(tlID)
@@ -2650,12 +2675,21 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             for comment in post.comments where comment.username != owner {
                 let involvesMe = post.publisher == owner || comment.replyUsername == owner
                 guard involvesMe else { continue }
-                let cid = comment.id.map(String.init) ?? "\(comment.createdAt)"
+                let legacyID = comment.id.map(String.init) ?? String(comment.createdAt)
+                let cid = comment.id2.map { "wide-\($0)" } ?? legacyID
                 let tlID = "tl-cmt-\(post.id)-\(cid)-\(comment.username)"
+                // Migrate the old baseline without alerting again on historical comments.
+                if comment.id2 != nil,
+                   current.knownTimelineInteractionIds.remove("tl-cmt-\(post.id)-\(legacyID)-\(comment.username)") != nil {
+                    current.knownTimelineInteractionIds.insert(tlID)
+                    continue
+                }
                 if current.knownTimelineInteractionIds.insert(tlID).inserted && initialized && !existingIds.contains(tlID) {
                     let dupFromSync = current.interactions.contains {
-                        $0.postId == post.id && $0.kind == 2 && $0.fromUsername == comment.username &&
-                        ((comment.id != nil && $0.commentId == comment.id) || ($0.createdAt == comment.createdAt && $0.content == comment.content))
+                        guard $0.postId == post.id, $0.action == .comment, $0.fromUsername == comment.username else { return false }
+                        if let wide = comment.id2, let seen = $0.commentId2 { return seen == wide }
+                        if let id = comment.id, let seen = $0.commentId { return seen == id }
+                        return $0.createdAt == comment.createdAt && $0.content == comment.content
                     }
                     if !dupFromSync {
                         existingIds.insert(tlID)
@@ -2671,7 +2705,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                             createdAt: comment.createdAt,
                             commentId: comment.id,
                             replyCommentId: comment.replyCommentId,
-                            refContent: nil
+                            refContent: nil,
+                            commentId2: comment.id2,
+                            replyCommentId2: comment.replyCommentId2
                         ))
                     }
                 }
@@ -2685,17 +2721,25 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             return
         }
 
-        guard !newlyObserved.isEmpty else { return }
+        guard !newlyObserved.isEmpty else {
+            if current.knownTimelineInteractionIds != previousBaseline {
+                storeLedger.write(current)
+                momentsFeed.interactionsState = current
+            }
+            return
+        }
         for item in newlyObserved {
             current.unreadIds.insert(item.id)
         }
         let sortedNew = newlyObserved.sorted { $0.createdAt > $1.createdAt }
         current.interactions = Array((sortedNew + current.interactions).prefix(300))
-        storeLedger.write(current)
+        current.reconcileRead(through: inbox?.snapshot.momentReadThrough, reset: inbox?.snapshot.momentReadReset)
+        current.unreadIds.formIntersection(current.interactions.map(\.id))
+        guard storeLedger.write(current) else { return }
         momentsFeed.interactionsState = current
         #if os(iOS)
         if notify {
-            deliverMomentsInteractionNotice(sortedNew)
+            deliverMomentsInteractionNotice(sortedNew.filter { current.unreadIds.contains($0.id) })
         }
         #endif
     }

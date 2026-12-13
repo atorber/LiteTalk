@@ -1,5 +1,5 @@
-use crate::crypto_helpers::{sha256_array, sns_xor};
 use serde::{Deserialize, Serialize};
+use wechat_protocol::moments::{SnsCommentImageInfo, SnsEmojiInfo, SnsMediaKind, SnsMediaSource};
 
 /// Non-secret display metadata. Source addresses are deliberately not serialized.
 #[derive(Clone, Serialize, Deserialize)]
@@ -53,34 +53,64 @@ impl MomentMediaSource {
         full: bool,
         prefix: Option<usize>,
     ) -> anyhow::Result<()> {
+        use wechat_protocol::moments::SnsEncryption;
+        let mode = match (full, prefix) {
+            (true, None) => SnsEncryption::Whole,
+            (false, None) => SnsEncryption::None,
+            (false, Some(n)) => SnsEncryption::Prefix(n),
+            (true, Some(_)) => anyhow::bail!("Conflicting Moments encryption"),
+        };
+        self.decode_encryption(bytes, mode)
+    }
+
+    /// Retain the mobile size and key checks before upstream decryption.
+    pub fn decode_encryption(
+        &self,
+        bytes: &mut [u8],
+        mode: wechat_protocol::moments::SnsEncryption,
+    ) -> anyhow::Result<()> {
+        use wechat_protocol::moments::SnsEncryption;
         anyhow::ensure!(
             bytes.len() <= 32 * 1024 * 1024 && !self.aes,
             "Unsupported Moments encryption"
         );
-        anyhow::ensure!(
-            !(full && prefix.is_some()),
-            "Conflicting Moments encryption"
-        );
-        let count = if full {
-            bytes.len()
-        } else {
-            prefix.unwrap_or(0)
-        };
-        anyhow::ensure!(
-            count <= bytes.len() && prefix != Some(0),
-            "Invalid Moments encrypted length"
-        );
-        if count > 0 {
-            let key = self
-                .key
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Missing Moments key"))?;
-            sns_xor(&mut bytes[..count], **key);
+        match mode {
+            SnsEncryption::None => return Ok(()),
+            SnsEncryption::Prefix(n) => anyhow::ensure!(
+                (1..=bytes.len()).contains(&n),
+                "Invalid Moments encrypted length"
+            ),
+            SnsEncryption::Whole => {}
         }
-        Ok(())
+        let key = self
+            .key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing Moments key"))?;
+        mode.decrypt(bytes, **key)
     }
 }
 impl MomentMedia {
+    /// Adapt the already-resolved, authenticated video source to upstream range
+    /// playback. Do not append idx/token a second time or infer keys from URLs.
+    pub fn video_range_source(&self) -> Option<SnsMediaSource> {
+        if self.media_type != Some(6) || self.channels.is_some() {
+            return None;
+        }
+        let source = self.material(false)?;
+        if source.aes {
+            return None;
+        }
+        Some(SnsMediaSource {
+            kind: SnsMediaKind::Video,
+            url: source.url().to_owned(),
+            key: 0,
+            enc_idx: 0,
+            token: String::new(),
+            enc_key: source.key.as_deref().copied(),
+            md5: None,
+        })
+    }
+
     /// Resolve only a source retained from this object's XML, not a UI URL.
     pub fn source(&self, preview: bool) -> Option<&str> {
         self.material(preview).map(MomentMediaSource::url)
@@ -103,6 +133,7 @@ impl MomentMedia {
 }
 
 fn source_material_from_parts(
+    kind: SnsMediaKind,
     raw: &str,
     token: &str,
     key_str: Option<&str>,
@@ -140,8 +171,7 @@ fn source_material_from_parts(
         token.len() <= 8192 && !token.chars().any(char::is_control),
         "Invalid Moments source token"
     );
-    let mut url = media_url(raw)?;
-    let mut url_key = 0;
+    let url = media_url(raw)?;
     // The source builder adds idx only for nonzero key/index, and token only
     // when present. It returns key zero unless both additions can be made.
     if key != 0 && index != 0 {
@@ -155,16 +185,28 @@ fn source_material_from_parts(
                 existing.len() <= 1 && existing.iter().all(|(_, v)| v == value),
                 "Conflicting Moments source query"
             );
-            if existing.is_empty() {
-                url.query_pairs_mut().append_pair(name, value);
-            }
-        }
-        if !token.is_empty() {
-            url_key = key;
         }
     }
+    // The mobile allowlist and conflict checks above are stricter than the
+    // protocol builder. Delegate URL/key precedence, including video without token.
+    let mut source = SnsMediaSource {
+        kind,
+        url: raw.to_owned(),
+        key,
+        enc_idx: index,
+        token: token.to_owned(),
+        enc_key: media_key,
+        md5: None,
+    };
+    let request = source.request();
+    use zeroize::Zeroize;
+    source.token.zeroize();
+    source.url.zeroize();
+    source.key.zeroize();
+    source.enc_key.zeroize();
+    let (url, resolved_key) = request?;
     anyhow::ensure!(url.as_str().len() <= 16384, "Moments source too large");
-    let key = media_key.or_else(|| (key != 0 && index >= 0).then_some(url_key));
+    let key = (media_key.is_some() || key != 0).then_some(resolved_key);
     Ok(MomentMediaSource {
         url: zeroize::Zeroizing::new(url.into()),
         key: key.map(zeroize::Zeroizing::new),
@@ -177,7 +219,18 @@ fn source_material(
     raw: &str,
     media_key: Option<u64>,
 ) -> anyhow::Result<MomentMediaSource> {
+    let video = node.has_tag_name("url")
+        && node
+            .parent_element()
+            .and_then(|media| child(media, "type"))
+            .and_then(|kind| kind.text())
+            .is_some_and(|v| v.trim() == "6");
     source_material_from_parts(
+        if video {
+            SnsMediaKind::Video
+        } else {
+            SnsMediaKind::Image
+        },
         raw,
         node.attribute("token").unwrap_or(""),
         node.attribute("key"),
@@ -246,6 +299,8 @@ pub struct MomentCommentEmoji {
     aes_key: Option<zeroize::Zeroizing<String>>,
     #[serde(skip)]
     extern_url: Option<zeroize::Zeroizing<String>>,
+    #[serde(skip)]
+    extern_md5: Option<String>,
 }
 
 impl MomentCommentEmoji {
@@ -264,6 +319,42 @@ impl MomentCommentEmoji {
     pub fn extern_url(&self) -> Option<&str> {
         self.extern_url.as_deref().map(String::as_str)
     }
+    pub fn extern_md5(&self) -> Option<&str> {
+        self.extern_md5.as_deref()
+    }
+
+    /// Bind inline EmojiInfo and refreshed CGI 697 records identically. Never
+    /// mix credentials from different records or accept conflicting IDs.
+    pub fn bind_metadata(
+        &mut self,
+        meta: &wechat_protocol::custom_stickers::CustomStickerMetadata,
+    ) -> bool {
+        if self.md5 != meta.id
+            || (!meta.id.is_empty() && wechat_protocol::StickerId::parse(&meta.id).is_err())
+        {
+            return false;
+        }
+        let extra = wechat_ext_compat::media_ext::sticker_sources(meta);
+        let bounded = |s: Option<&str>, max| {
+            s.filter(|x| x.len() <= max)
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_owned)
+        };
+        let url = |s: Option<&str>| admitted_emoji_url(bounded(s, 16384));
+        self.url = url(meta.original_url.as_deref());
+        self.thumb_url = url(meta.thumbnail_url.as_deref());
+        self.encrypt_url = url(extra.encrypt_url.as_deref());
+        self.aes_key = extra.aes_key.map(zeroize::Zeroizing::new);
+        self.extern_url = url(extra.extern_url.as_deref());
+        self.extern_md5 = extra.extern_md5;
+        self.available = self.url.is_some()
+            || self.thumb_url.is_some()
+            || self.extern_url.is_some()
+            || (self.encrypt_url.is_some() && self.aes_key.is_some())
+            || !self.md5.is_empty();
+        true
+    }
 }
 
 fn pb_opt_str(
@@ -281,14 +372,16 @@ fn pb_opt_str(
         .map(str::to_owned)
 }
 
-fn pb_opt_u32(fields: &[wechat_protocol::protobuf::Field], number: u32) -> Option<u32> {
-    match wechat_protocol::protobuf::optional(fields, number)
+// Numeric proto2 defaults and truncation must not manufacture a dimension.
+fn checked_dimension(
+    fields: &[wechat_protocol::protobuf::Field],
+    n: u32,
+    value: u32,
+) -> Option<u32> {
+    super::scalar32(fields, n)
         .ok()
         .flatten()
-    {
-        Some(wechat_protocol::protobuf::Value::Varint(v)) => u32::try_from(*v).ok(),
-        _ => None,
-    }
+        .filter(|v| *v == value && (1..=32768).contains(v))
 }
 
 fn admitted_emoji_url(raw: Option<String>) -> Option<zeroize::Zeroizing<String>> {
@@ -305,37 +398,91 @@ fn admitted_emoji_url(raw: Option<String>) -> Option<zeroize::Zeroizing<String>>
 pub(super) fn parse_comment_image(
     index: u32,
     raw_bytes: &[u8],
+    info: &SnsCommentImageInfo,
 ) -> anyhow::Result<MomentCommentImage> {
     anyhow::ensure!(
         raw_bytes.len() <= 64 * 1024,
         "Moments comment image too large"
     );
     let fields = wechat_protocol::protobuf::decode(raw_bytes)?;
-    let url = pb_opt_str(&fields, 1, 16384);
-    let token = pb_opt_str(&fields, 2, 8192).unwrap_or_default();
-    let width = pb_opt_u32(&fields, 3).filter(|v| (1..=32768).contains(v));
-    let height = pb_opt_u32(&fields, 4).filter(|v| (1..=32768).contains(v));
-    let thumb_url = pb_opt_str(&fields, 8, 16384);
-    let thumb_token = pb_opt_str(&fields, 9, 8192).unwrap_or_default();
-    let key = pb_opt_str(&fields, 10, 64);
-    let enc_idx = pb_opt_str(&fields, 11, 32);
-    let thumb_key = pb_opt_str(&fields, 12, 64);
-    let thumb_enc_idx = pb_opt_str(&fields, 13, 32);
-
+    use wechat_protocol::protobuf as p;
+    super::check_text(&fields, 1, &info.url, 16384)?;
+    super::check_text(&fields, 2, &info.url_token, 8192)?;
+    // The mobile layout puts dimensions at 3/4 and strings at 9..13;
+    // the standard layout reverses those wire types. Never splice keys
+    // and URLs across layouts, including the overloaded field 8.
+    let mobile = fields.iter().any(|f| {
+        matches!(
+            (f.number, &f.value),
+            (3 | 4, p::Value::Varint(_)) | (9..=13, p::Value::Bytes(_))
+        )
+    }) || info.thumb_enc_idx.trim_start().starts_with("https://")
+        || info.thumb_enc_idx.trim_start().starts_with("http://");
+    let standard = fields.iter().any(|f| {
+        matches!(
+            (f.number, &f.value),
+            (3..=7, p::Value::Bytes(_)) | (9..=13, p::Value::Varint(_))
+        )
+    });
+    anyhow::ensure!(!(standard && mobile), "Ambiguous Moments image layout");
+    let legacy;
+    let image = if mobile {
+        let text = |number, limit| -> anyhow::Result<String> {
+            let raw = p::optional_data(&fields, number)?.unwrap_or_default();
+            anyhow::ensure!(raw.len() <= limit, "Oversized comment image field");
+            Ok(std::str::from_utf8(raw)?.to_owned())
+        };
+        legacy = SnsCommentImageInfo {
+            width: super::scalar32(&fields, 3)?.unwrap_or_default(),
+            height: super::scalar32(&fields, 4)?.unwrap_or_default(),
+            thumb_url: text(8, 16384)?,
+            thumb_url_token: text(9, 8192)?,
+            key: text(10, 64)?,
+            enc_idx: text(11, 32)?,
+            thumb_key: text(12, 64)?,
+            thumb_enc_idx: text(13, 32)?,
+            ..Default::default()
+        };
+        &legacy
+    } else {
+        for (number, value, limit) in [
+            (3, &info.key, 64),
+            (4, &info.enc_idx, 32),
+            (5, &info.thumb_url, 16384),
+            (6, &info.thumb_url_token, 8192),
+            (7, &info.thumb_key, 64),
+            (8, &info.thumb_enc_idx, 32),
+        ] {
+            super::check_text(&fields, number, value, limit)?;
+        }
+        info
+    };
+    let width = checked_dimension(&fields, if mobile { 3 } else { 9 }, image.width);
+    let height = checked_dimension(&fields, if mobile { 4 } else { 10 }, image.height);
     let admit = |raw: Option<&str>, tok: &str, k: Option<&str>, idx: Option<&str>| {
         let host = raw
             .and_then(|v| url::Url::parse(v).ok())
             .and_then(|u| u.domain().filter(|h| h.len() <= 253).map(str::to_owned));
-        let source = raw.and_then(|v| source_material_from_parts(v, tok, k, idx, None, false).ok());
+        let source = raw.and_then(|v| {
+            source_material_from_parts(SnsMediaKind::Image, v, tok, k, idx, None, false).ok()
+        });
         (source, host)
     };
 
-    let (original, orig_host) = admit(url.as_deref(), &token, key.as_deref(), enc_idx.as_deref());
+    fn text(s: &str) -> Option<&str> {
+        (!s.trim().is_empty()).then_some(s.trim())
+    }
+    let (original, orig_host) = admit(
+        text(&info.url),
+        info.url_token.trim(),
+        text(&image.key),
+        text(&image.enc_idx),
+    );
     let (thumbnail, thumb_host) = admit(
-        thumb_url.as_deref(),
-        &thumb_token,
-        thumb_key.as_deref(),
-        thumb_enc_idx.as_deref(),
+        text(&image.thumb_url),
+        image.thumb_url_token.trim(),
+        text(&image.thumb_key),
+        text(&image.thumb_enc_idx),
     );
     let mut source_hosts = Vec::new();
     for host in [thumb_host, orig_host].into_iter().flatten() {
@@ -355,7 +502,7 @@ pub(super) fn parse_comment_image(
 
     Ok(MomentCommentImage {
         index,
-        cache_key: hex::encode(sha256_array(raw_bytes)),
+        cache_key: hex::encode(wechat_protocol::crypto::sha256(raw_bytes)),
         width,
         height,
         preview_available: thumbnail.is_some() || original.is_some(),
@@ -370,86 +517,78 @@ pub(super) fn parse_comment_image(
 pub(super) fn parse_comment_emoji(
     index: u32,
     raw_bytes: &[u8],
+    info: &SnsEmojiInfo,
 ) -> anyhow::Result<MomentCommentEmoji> {
     anyhow::ensure!(
         raw_bytes.len() <= 64 * 1024,
         "Moments comment emoji too large"
     );
     let fields = wechat_protocol::protobuf::decode(raw_bytes)?;
-    let mut md5 = pb_opt_str(&fields, 1, 128)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let width = pb_opt_u32(&fields, 3).filter(|v| (1..=32768).contains(v));
-    let height = pb_opt_u32(&fields, 4).filter(|v| (1..=32768).contains(v));
-    let size = pb_opt_u32(&fields, 5).filter(|v| *v <= 16 * 1024 * 1024);
-    let desc = pb_opt_str(&fields, 6, 512).unwrap_or_default();
-
-    let mut url = None;
-    let mut thumb_url = None;
-    let mut encrypt_url = None;
-    let mut aes_key = None;
-    let mut extern_url = None;
-
-    if let Ok(Some(buf_bytes)) = wechat_protocol::protobuf::optional_data(&fields, 2) {
-        if !buf_bytes.is_empty() && buf_bytes.len() <= 64 * 1024 {
-            let emoji_bytes = wechat_protocol::protobuf::unbuffer(buf_bytes)
-                .ok()
-                .unwrap_or_else(|| buf_bytes.to_vec());
-            if let Ok(inner) = wechat_protocol::protobuf::decode(&emoji_bytes) {
-                if md5.is_empty() {
-                    if let Some(inner_md5) = pb_opt_str(&inner, 1, 128) {
-                        md5 = inner_md5.to_ascii_lowercase();
-                    }
-                }
-                url = admitted_emoji_url(pb_opt_str(&inner, 2, 16384));
-                thumb_url = admitted_emoji_url(pb_opt_str(&inner, 3, 16384));
-                encrypt_url = admitted_emoji_url(pb_opt_str(&inner, 5, 16384));
-                aes_key = pb_opt_str(&inner, 6, 128).map(zeroize::Zeroizing::new);
-                extern_url = admitted_emoji_url(pb_opt_str(&inner, 8, 16384));
+    use wechat_protocol::protobuf as p;
+    super::check_text(&fields, 1, &info.md5, 128)?;
+    let md5 = info.md5.trim().to_ascii_lowercase();
+    let mut emoji = MomentCommentEmoji {
+        index,
+        available: wechat_protocol::StickerId::parse(&md5).is_ok(),
+        md5,
+        width: checked_dimension(&fields, 3, info.width as u32),
+        height: checked_dimension(&fields, 4, info.height as u32),
+        size: super::scalar32(&fields, 5)
+            .ok()
+            .flatten()
+            .filter(|v| *v == info.size as u32 && *v <= 16 * 1024 * 1024),
+        desc: if super::check_text(&fields, 6, &info.desc, 512).is_ok() {
+            info.desc.trim().to_owned()
+        } else {
+            String::new()
+        },
+        url: None,
+        thumb_url: None,
+        encrypt_url: None,
+        aes_key: None,
+        extern_url: None,
+        extern_md5: None,
+    };
+    if let Some(buf) = p::optional_data(&fields, 2)? {
+        // A raw iOS EmojiInfo has a string ID, not the numeric length
+        // of the standard buffer. Never reinterpret a broken length.
+        let envelope = p::decode(buf)?;
+        let raw = if matches!(p::optional(&envelope, 1)?, Some(p::Value::Varint(_))) {
+            anyhow::ensure!(
+                p::unbuffer(buf)? == info.info,
+                "Comment emoji buffer mismatch"
+            );
+            &info.info[..]
+        } else {
+            buf
+        };
+        if let Ok(inner) = p::decode(raw) {
+            let id = p::optional_data(&inner, 1)?.unwrap_or_default();
+            anyhow::ensure!(id.len() <= 128, "Invalid comment emoji identity");
+            let mut id = std::str::from_utf8(id)?.trim().to_ascii_lowercase();
+            if id.is_empty() {
+                id = emoji.md5.clone();
             }
+            if emoji.md5.is_empty() {
+                emoji.md5 = id.clone();
+            }
+            emoji.bind_metadata(&wechat_protocol::custom_stickers::CustomStickerMetadata {
+                id,
+                raw: raw.to_vec(),
+                original_url: pb_opt_str(&inner, 2, 16384),
+                thumbnail_url: pb_opt_str(&inner, 3, 16384),
+            });
         }
     }
-
-    let has_valid_md5 = md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit());
-    let available = url.is_some()
-        || thumb_url.is_some()
-        || extern_url.is_some()
-        || (encrypt_url.is_some() && aes_key.is_some())
-        || has_valid_md5;
-
-    Ok(MomentCommentEmoji {
-        index,
-        md5,
-        width,
-        height,
-        size,
-        desc,
-        available,
-        url,
-        thumb_url,
-        encrypt_url,
-        aes_key,
-        extern_url,
-    })
+    Ok(emoji)
 }
 
 /// Admit known Moments CDN names and standard ports only. An HTTP source can
 /// be upgraded on the same host/path to HTTPS, never downgraded on failure.
 pub fn media_url(value: &str) -> anyhow::Result<url::Url> {
-    anyhow::ensure!(
-        !value.is_empty() && value.len() <= 16384 && !value.bytes().any(|b| b.is_ascii_control()),
-        "Invalid Moments media address"
-    );
-    let mut url = url::Url::parse(value)?;
-    anyhow::ensure!(
-        url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
-        "Invalid Moments media authority"
-    );
-    anyhow::ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url.port_or_known_default() == Some(if url.scheme() == "http" { 80 } else { 443 }),
-        "Invalid Moments media transport"
-    );
+    use wechat_protocol::moments::media_url as upstream_url;
+    // Upstream upgrades both images and video to HTTPS; keep iOS host pinning.
+    let url = upstream_url(value, SnsMediaKind::Image)?;
     anyhow::ensure!(
         matches!(
             url.host_str(),
@@ -469,8 +608,6 @@ pub fn media_url(value: &str) -> anyhow::Result<url::Url> {
         ),
         "Unsupported Moments media host"
     );
-    url.set_scheme("https")
-        .map_err(|_| anyhow::anyhow!("Invalid Moments media scheme"))?;
     Ok(url)
 }
 
@@ -580,7 +717,7 @@ pub(super) fn parse(doc: &roxmltree::Document<'_>) -> Vec<MomentMedia> {
             };
             MomentMedia {
                 index: index as u32,
-                cache_key: hex::encode(sha256_array(
+                cache_key: hex::encode(wechat_protocol::crypto::sha256(
                     doc.input_text()[finder.unwrap_or(node).range()].as_bytes(),
                 )),
                 media_type,
@@ -670,36 +807,16 @@ pub struct MomentShare {
 }
 
 fn leaf(node: roxmltree::Node<'_, '_>, name: &str, maximum: usize) -> Option<String> {
-    let mut children = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().namespace().is_none() && n.has_tag_name(name));
-    let value = children.next()?;
-    if children.next().is_some() || value.children().any(|n| n.is_element()) {
-        return None;
-    }
-    let text: String = value
-        .children()
-        .filter(|n| n.is_text())
-        .filter_map(|n| n.text())
-        .collect();
+    use wechat_ext_compat::xml_read;
+    let text = xml_read::leaf(xml_read::child(node, name)?)?;
     let text = text.trim();
     (!text.is_empty() && text.len() <= maximum && !text.chars().any(char::is_control))
         .then(|| text.to_owned())
 }
 
 fn leaf_multiline(node: roxmltree::Node<'_, '_>, name: &str, maximum: usize) -> Option<String> {
-    let mut children = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().namespace().is_none() && n.has_tag_name(name));
-    let value = children.next()?;
-    if children.next().is_some() || value.children().any(|n| n.is_element()) {
-        return None;
-    }
-    let text: String = value
-        .children()
-        .filter(|n| n.is_text())
-        .filter_map(|n| n.text())
-        .collect();
+    use wechat_ext_compat::xml_read;
+    let text = xml_read::leaf(xml_read::child(node, name)?)?;
     let text = text.trim();
     (!text.is_empty()
         && text.len() <= maximum
@@ -1836,6 +1953,17 @@ mod tests {
         assert_eq!(media.len(), 2);
         assert_eq!(media[0].index, 0);
         assert_eq!(media[1].media_type, Some(6));
+        assert!(media[0].video_range_source().is_none());
+        assert_eq!(
+            media[1]
+                .video_range_source()
+                .unwrap()
+                .request()
+                .unwrap()
+                .0
+                .as_str(),
+            media[1].source(false).unwrap()
+        );
         assert!(media[0].source(false).unwrap().contains("token=private"));
         assert!(media[0].source(true).unwrap().ends_with("?a=1&b=2"));
         let view = serde_json::to_string(&media).unwrap();
@@ -1939,6 +2067,36 @@ mod tests {
         }
     }
     #[test]
+    fn moments_video_uses_upstream_tokenless_key_but_thumb_is_image() {
+        for idx in [0, 2] {
+            let xml = format!(
+                r#"<TimeLineObject><ContentObject><mediaList><media><type>6</type><url key="123" enc_idx="{idx}">https://mmsns.qpic.cn/v</url><thumb key="123" enc_idx="{idx}">https://mmsns.qpic.cn/t</thumb></media></mediaList></ContentObject></TimeLineObject>"#
+            );
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let media = parse(&doc);
+            let (url, key) = media[0].video_range_source().unwrap().request().unwrap();
+            assert_eq!(url.as_str(), media[0].source(false).unwrap());
+            assert_eq!(key, 123);
+            let mut bytes = [7; 16];
+            let mut expected = bytes;
+            wechat_protocol::moments::SnsEncryption::Whole
+                .decrypt(&mut expected, 123)
+                .unwrap();
+            media[0]
+                .material(false)
+                .unwrap()
+                .decode(&mut bytes, true, None)
+                .unwrap();
+            assert_eq!(bytes, expected);
+            assert!(media[0]
+                .material(true)
+                .unwrap()
+                .decode(&mut bytes, true, None)
+                .is_err());
+        }
+    }
+
+    #[test]
     fn moments_sns_source_conditions_conflicts_and_explicit_zero_key() {
         for (attributes, expected, key) in [
             (
@@ -1959,7 +2117,7 @@ mod tests {
             (
                 "key='7' enc_idx='-1' token='secret'",
                 "https://mmsns.qpic.cn/x?idx=-1&token=secret",
-                None,
+                Some(7),
             ),
         ] {
             let xml = format!("<url {attributes}>http://mmsns.qpic.cn/x</url>");

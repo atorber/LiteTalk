@@ -1,12 +1,12 @@
 //! Bounded Moments publication (CGI 209) request builders and response decoder.
 //!
 //! Callers must supply a fresh host-owned platform report (`wc_report`) and a
-//! frozen per-intent `client_id` / `created_at`. No function performs network
+//! frozen per-intent `created_at`. No function performs network
 //! I/O, uploads media, synthesizes missing reports or retries uncertain submits.
-use super::{decode_post, ret, MomentPost, MAX_BODY};
+use super::{project_post, ret, MomentPost, MAX_BODY};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use wechat_protocol::{protobuf as p, AccountState};
+use wechat_protocol::{moments as up, protobuf as p, AccountState};
 
 const MAX_POST_CONTENT_BYTES: usize = 16 * 1024;
 const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -15,7 +15,7 @@ const MAX_MULTI_SPEC_BYTES: usize = 16 * 1024;
 const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 32768;
 /// Maximum images accepted in one multi-image Moments post.
-pub const MAX_MOMENT_POST_IMAGES: usize = 9;
+pub const MAX_MOMENT_POST_IMAGES: usize = wechat_protocol::moments::MAX_POST_PHOTOS;
 
 const MAX_AUDIENCE_USERS: usize = 2000;
 const MAX_AUDIENCE_TAGS: usize = 200;
@@ -86,6 +86,28 @@ pub struct MomentVideoMultiSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MomentPostShareCard {
+    PhotoArticle {
+        title: String,
+        url: String,
+        #[serde(rename = "sourceUsername", default)]
+        source_username: String,
+        #[serde(rename = "sourceName", default)]
+        source_name: String,
+        #[serde(rename = "photoCount")]
+        photo_count: u32,
+        // Only the just-uploaded cover may be used as the photo set.
+        #[serde(skip)]
+        uploaded: Option<Box<up::PostMedia>>,
+    },
+    /// An opaque, reviewed Favorites revision. Only the owning session can
+    /// attach the newly-read material. It cannot be supplied over JSON.
+    FavoriteNote {
+        id: u32,
+        sequence: u32,
+        revision: String,
+        #[serde(skip)]
+        material: Option<Box<up::PostNote>>,
+    },
     /// Shared web link (`contentStyle = 3`).
     Link {
         /// Card title.
@@ -379,7 +401,6 @@ pub struct MomentPostLocation {
 #[derive(Clone)]
 pub struct MomentPostIntent {
     pub created_at: u32,
-    pub client_id: String,
     pub visibility: MomentPostVisibility,
     /// Friend usernames notified ("remind who to look") via `WithUserList`.
     pub with_users: Vec<String>,
@@ -394,12 +415,9 @@ fn validate_audience_users(users: &[String], own: &str, max: usize) -> Result<Ve
     let mut seen = std::collections::BTreeSet::new();
     for user in users {
         ensure!(
-            !user.is_empty()
-                && user.len() <= 256
+            wechat_protocol::ordinary_identity(user).is_ok()
                 && user != own
-                && !user.chars().any(|c| c.is_whitespace() || c.is_control())
-                && !user.ends_with("@chatroom")
-                && !user.ends_with("@im.chatroom"),
+                && !wechat_ext_compat::peer_identity::is_group_or_ambiguous(user),
             "Invalid Moments audience username"
         );
         if seen.insert(user.as_str()) {
@@ -435,18 +453,10 @@ fn encode_packed_u32(values: &[u32]) -> Vec<u8> {
 }
 
 /// Build one CGI 209 (`/cgi-bin/micromsg-bin/mmsnspost`) request body.
-/// Requires a fresh non-empty `wc_report` and frozen 32-char lowercase hex `client_id`.
+/// Derive the wire ID from the reserved time and actual upstream content.
 pub fn post_request(state: &AccountState, intent: &MomentPostIntent) -> Result<Vec<u8>> {
     wechat_protocol::ordinary_identity(&state.own_username)?;
     ensure!(intent.created_at != 0, "Missing Moments post timestamp");
-    ensure!(
-        intent.client_id.len() == 32
-            && intent
-                .client_id
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "Invalid Moments post client ID"
-    );
     ensure!(
         !intent.wc_report.is_empty() && intent.wc_report.len() <= MAX_REPORT_BYTES,
         "Missing or oversized Moments platform report"
@@ -484,8 +494,77 @@ pub fn post_request(state: &AccountState, intent: &MomentPostIntent) -> Result<V
         }
     };
 
-    let xml = build_post_xml(&state.own_username, intent)?;
     let wc_ext = p::message(&[p::bytes(3, &p::buffer(&intent.wc_report))])?;
+    use wechat_protocol::moments::{self as upstream, PostRequest, PostVisibility};
+    let standard = standard_post(&state.own_username, intent)?;
+    // Extended mobile share cards also use the shared-link composer.
+    let client_id = match &standard {
+        Some((object, _)) => upstream::post_client_id(intent.created_at, &object.content),
+        None => upstream::post_client_id(
+            intent.created_at,
+            &upstream::PostContent::Link(Default::default()),
+        ),
+    };
+    let xml = if let Some((object, extras)) = standard {
+        let visibility = match &intent.visibility {
+            MomentPostVisibility::Friends => PostVisibility::Everyone,
+            MomentPostVisibility::OnlyMe => PostVisibility::OnlyMe,
+            MomentPostVisibility::VisibleTo { .. } => PostVisibility::VisibleTo {
+                users: group_users.clone(),
+                tags: group_tags.clone(),
+            },
+            MomentPostVisibility::HiddenFrom { .. } => PostVisibility::HiddenFrom {
+                users: black_users.clone(),
+                tags: black_tags.clone(),
+            },
+        };
+        let extend_xml = |xml: &mut String| -> Result<()> {
+            extras.apply(xml)?;
+            if let Some(loc) = &intent.location {
+                let index = xml
+                    .find("<ContentObject>")
+                    .ok_or_else(|| anyhow::anyhow!("Missing Moments content"))?;
+                xml.insert_str(index, &location_xml(loc)?);
+            }
+            Ok(())
+        };
+        // Select once before submission. Keep every upstream envelope field,
+        // including visibility, lists, and future fields, byte-for-byte.
+        if with_users.len() <= upstream::MAX_POST_MENTIONS {
+            let request = PostRequest::new(object, client_id, visibility, with_users);
+            let mut body = upstream::post_request(state, &request)?;
+            let fields = p::decode(&body)?;
+            ensure!(
+                p::optional(&fields, 28)?.is_none(),
+                "Unexpected upstream platform report"
+            );
+            if !extras.is_empty() || intent.location.is_some() {
+                let base = p::bytes(1, p::data(&fields, 1)?);
+                let buffer = p::data(&fields, 2)?;
+                let original = p::bytes(2, buffer);
+                ensure!(
+                    body.strip_prefix(base.as_slice())
+                        .is_some_and(|tail| tail.starts_with(&original)),
+                    "Unexpected upstream Moments envelope"
+                );
+                let mut xml = String::from_utf8(p::unbuffer(buffer)?)?;
+                extend_xml(&mut xml)?;
+                body.splice(
+                    base.len()..base.len() + original.len(),
+                    p::bytes(2, &p::buffer(xml.as_bytes())),
+                );
+            }
+            body.extend(p::bytes(28, &p::buffer(&wc_ext)));
+            ensure!(body.len() <= MAX_BODY, "Moments post request too large");
+            return Ok(body);
+        }
+        // Extended iOS mention count is outside the upstream request contract.
+        let mut xml = upstream::post_timeline_object(&object, &visibility)?;
+        extend_xml(&mut xml)?;
+        xml
+    } else {
+        build_post_xml(&state.own_username, intent)?
+    };
     let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
 
     let mut fields = vec![
@@ -499,7 +578,7 @@ pub fn post_request(state: &AccountState, intent: &MomentPostIntent) -> Result<V
     fields.extend([
         p::uint(5, u64::from(intent.visibility.wire_private())),
         p::uint(6, 0),
-        p::bytes(7, intent.client_id.as_bytes()),
+        p::bytes(7, client_id.as_bytes()),
         p::uint(9, 0),
         p::uint(13, black_users.len() as u64),
     ]);
@@ -532,9 +611,10 @@ pub fn decode_post_response(raw: &[u8], own: &str) -> Result<MomentPost> {
     wechat_protocol::ordinary_identity(own)?;
     let fields = p::decode(raw)?;
     ret(&fields)?;
-    let post = decode_post(p::data(&fields, 2)?, own)?;
+    let receipt = wechat_protocol::moments::decode_post(raw)?;
+    let post = project_post(p::data(&fields, 2)?, &receipt, own)?;
     ensure!(
-        post.publisher == own,
+        post.publisher == own && receipt.username == own && receipt.id.to_string() == post.id,
         "Moments post reply publisher mismatch"
     );
     Ok(post)
@@ -602,38 +682,6 @@ fn xml_escape(input: &str) -> String {
             '\r' => out.push_str("&#xD;"),
             _ => out.push(ch),
         }
-    }
-    out
-}
-
-fn standard_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 63) as usize] as char
-        } else {
-            '='
-        });
     }
     out
 }
@@ -778,6 +826,65 @@ fn check_optional_http_url(value: &str, label: &str) -> Result<()> {
 /// Validate a rich share card before building `<TimelineObject>` XML or submitting.
 pub fn validate_share_card(card: &MomentPostShareCard) -> Result<()> {
     match card {
+        MomentPostShareCard::PhotoArticle {
+            title,
+            url,
+            source_username,
+            source_name,
+            photo_count,
+            ..
+        } => {
+            ensure!(
+                !title.trim().is_empty() && *photo_count > 0,
+                "Missing photo set"
+            );
+            check_share_text(title, 4096, "article.title")?;
+            check_share_text(source_username, 256, "article.sourceUsername")?;
+            check_share_text(source_name, 256, "article.sourceName")?;
+            check_http_url(url, "article.url")?;
+            let address = url::Url::parse(url)?;
+            ensure!(
+                address.scheme() == "https"
+                    && address.host_str() == Some("mp.weixin.qq.com")
+                    && address.port().is_none()
+                    && address.username().is_empty()
+                    && address.password().is_none()
+                    && address.query_pairs().all(|(name, _)| !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "pass_ticket"
+                            | "key"
+                            | "uin"
+                            | "wxtoken"
+                            | "token"
+                            | "exportkey"
+                            | "auth"
+                            | "cookie"
+                    )),
+                "Expected public article address"
+            );
+        }
+        MomentPostShareCard::FavoriteNote {
+            id,
+            sequence,
+            revision,
+            material,
+        } => {
+            ensure!(
+                *id != 0
+                    && *sequence != 0
+                    && revision.len() == 64
+                    && revision
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')),
+                "Invalid favorite version"
+            );
+            if let Some(note) = material {
+                ensure!(
+                    note.favorite_id == u64::from(*id) && !note.items.is_empty(),
+                    "Mismatched note"
+                );
+            }
+        }
         MomentPostShareCard::Link {
             title,
             description,
@@ -1069,80 +1176,6 @@ fn build_share_card_xml(card: &MomentPostShareCard) -> Result<ShareCardXmlParts>
     validate_share_card(card)?;
     let mut parts = ShareCardXmlParts::default();
     match card {
-        MomentPostShareCard::Link {
-            title,
-            description,
-            url,
-            thumb_url,
-            source_name,
-        } => {
-            parts.content_style = 3;
-            parts.source_nickname = source_name.clone();
-            parts.title = title.clone();
-            parts.description = description.clone();
-            parts.content_url = url.clone();
-            parts.media_xml = thumb_media_xml(thumb_url);
-        }
-        MomentPostShareCard::Article {
-            title,
-            digest,
-            url,
-            cover_url,
-            source_username,
-            source_name,
-        } => {
-            parts.content_style = 3;
-            parts.source_username = source_username.clone();
-            parts.source_nickname = source_name.clone();
-            parts.title = title.clone();
-            parts.description = digest.clone();
-            parts.content_url = url.clone();
-            parts.media_xml = thumb_media_xml(cover_url);
-            if is_mp_article_url(url) {
-                let mut rs = String::from(
-                    "<mmreadershare><itemshowtype>0</itemshowtype><nativepage>0</nativepage>",
-                );
-                tag_if(&mut rs, "digest", digest);
-                tag_if(&mut rs, "cover", cover_url);
-                rs.push_str("<duration>0</duration><width>0</width><height>0</height><funcflag>0</funcflag>");
-                tag_or_empty(&mut rs, "cover_pic_image_url", cover_url);
-                rs.push_str("<cover_pic_image_local_path/><piccount>0</piccount><cover_pic_width>0</cover_pic_width><cover_pic_height>0</cover_pic_height><ispaysubscribe>0</ispaysubscribe></mmreadershare>");
-                parts.content_extra_xml = rs;
-            }
-        }
-        MomentPostShareCard::ChannelsVideo {
-            object_id,
-            object_nonce_id,
-            nickname,
-            username,
-            avatar,
-            desc,
-            cover_url,
-            media_url,
-        } => {
-            parts.content_style = 28;
-            parts.title = desc.clone();
-            let has_media = !cover_url.is_empty() || !media_url.is_empty();
-            let mut ff = String::from("<finderFeed>");
-            tag_if(&mut ff, "objectId", object_id);
-            tag_if(&mut ff, "objectNonceId", object_nonce_id);
-            ff.push_str("<feedType>4</feedType>");
-            tag_if(&mut ff, "nickname", nickname);
-            tag_if(&mut ff, "avatar", avatar);
-            tag_if(&mut ff, "desc", desc);
-            tag_if(&mut ff, "mediaCount", if has_media { "1" } else { "0" });
-            tag_if(&mut ff, "username", username);
-            if has_media {
-                ff.push_str("<mediaList><media><mediaType>4</mediaType>");
-                tag_if(&mut ff, "url", media_url);
-                tag_if(&mut ff, "coverUrl", cover_url);
-                ff.push_str("</media></mediaList>");
-            } else {
-                ff.push_str("<mediaList/>");
-            }
-            ff.push_str("</finderFeed>");
-            parts.content_extra_xml = ff;
-        }
         MomentPostShareCard::ChannelsLive {
             live_id,
             object_id,
@@ -1289,32 +1322,7 @@ fn build_share_card_xml(card: &MomentPostShareCard) -> Result<ShareCardXmlParts>
             wp.push_str("</weappInfo>");
             parts.timeline_extra_xml = wp;
         }
-        MomentPostShareCard::LiteApp {
-            title,
-            description,
-            url,
-            app_id,
-            path,
-            query,
-            thumb_url,
-        } => {
-            parts.content_style = 41;
-            parts.title = title.clone();
-            parts.description = description.clone();
-            parts.content_url = url.clone();
-            parts.media_xml = thumb_media_xml(thumb_url);
-            let mut la = String::from("<liteApp>");
-            la.push_str("<appId>");
-            la.push_str(&xml_escape(app_id));
-            la.push_str("</appId><path>");
-            la.push_str(&xml_escape(path));
-            la.push_str("</path><query>");
-            la.push_str(&xml_escape(query));
-            la.push_str("</query>");
-            tag_if(&mut la, "thumburl", thumb_url);
-            la.push_str("</liteApp>");
-            parts.timeline_extra_xml = la;
-        }
+        _ => anyhow::bail!("Expected mobile-only Moments card"),
     }
     Ok(parts)
 }
@@ -1323,8 +1331,6 @@ fn build_share_card_xml(card: &MomentPostShareCard) -> Result<ShareCardXmlParts>
 struct ShareCardXmlParts {
     content_style: u32,
     content_sub_style: u32,
-    source_username: String,
-    source_nickname: String,
     title: String,
     description: String,
     content_url: String,
@@ -1356,8 +1362,7 @@ fn build_post_xml(username: &str, intent: &MomentPostIntent) -> Result<String> {
         xml.push_str("</contentDesc><contentDescShowType>0</contentDescShowType><contentDescScene>0</contentDescScene><private>");
         xml.push_str(&intent.visibility.wire_private().to_string());
         xml.push_str("</private>");
-        tag_or_empty(&mut xml, "sourceUserName", &parts.source_username);
-        tag_or_empty(&mut xml, "sourceNickName", &parts.source_nickname);
+        xml.push_str("<sourceUserName/><sourceNickName/>");
         xml.push_str("<publicPhotoAccountUserName/><publicPhotoAccountNickName/>");
         xml.push_str("<sightFolded>0</sightFolded><showFlag>0</showFlag>");
         xml.push_str(&location_element);
@@ -1386,130 +1391,333 @@ fn build_post_xml(username: &str, intent: &MomentPostIntent) -> Result<String> {
         return Ok(xml);
     }
 
-    let (content_desc, content_style, media_xml, experiments_xml) = match &intent.payload {
-        MomentPostPayload::PlainText { content } => {
-            validate_content(content)?;
-            (xml_escape(content), 2u32, String::new(), String::new())
+    anyhow::bail!("Expected mobile-only Moments payload")
+}
+
+// Extend only the fields that the public serializer cannot express. All
+// insertion points are in upstream-generated markup, never in user input.
+#[derive(Default)]
+struct MobileFields {
+    description: String,
+    source_name: String,
+    duration: u32,
+    after_media: String,
+    lite_thumb: String,
+}
+
+impl MobileFields {
+    fn is_empty(&self) -> bool {
+        self.description.is_empty()
+            && self.source_name.is_empty()
+            && self.duration == 0
+            && self.after_media.is_empty()
+            && self.lite_thumb.is_empty()
+    }
+
+    fn apply(&self, xml: &mut String) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
         }
-        MomentPostPayload::SingleImage { image } => {
-            validate_locator(&image.url)?;
-            validate_locator(&image.thumb_url)?;
-            validate_dimensions(image.width, image.height, image.total_size)?;
-            (String::new(), 1, image_media_xml(image), String::new())
+        let doc = roxmltree::Document::parse(xml)?;
+        let root = doc.root_element();
+        let child = |node: roxmltree::Node<'_, '_>, name: &str| {
+            let mut nodes = node.children().filter(|n| n.has_tag_name(name));
+            let first = nodes
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Missing Moments field: {name}"))?;
+            ensure!(nodes.next().is_none(), "Ambiguous Moments field");
+            Ok::<_, anyhow::Error>(first.range())
+        };
+        let content = root
+            .children()
+            .find(|n| n.has_tag_name("ContentObject"))
+            .ok_or_else(|| anyhow::anyhow!("Missing Moments content"))?;
+        let mut edits = Vec::new();
+        if !self.description.is_empty() {
+            edits.push((
+                child(content, "description")?,
+                format!(
+                    "<description>{}</description>",
+                    xml_escape(&self.description)
+                ),
+            ));
         }
-        MomentPostPayload::SingleImageText { content, image } => {
-            validate_content(content)?;
-            validate_locator(&image.url)?;
-            validate_locator(&image.thumb_url)?;
-            validate_dimensions(image.width, image.height, image.total_size)?;
-            (
-                xml_escape(content),
-                1,
-                image_media_xml(image),
-                String::new(),
-            )
+        if !self.source_name.is_empty() {
+            edits.push((
+                child(root, "sourceNickName")?,
+                format!(
+                    "<sourceNickName>{}</sourceNickName>",
+                    xml_escape(&self.source_name)
+                ),
+            ));
         }
-        MomentPostPayload::Images { images } => {
-            let media = images_media_xml(images)?;
-            (String::new(), 1, media, String::new())
+        if self.duration != 0 {
+            let node = content
+                .descendants()
+                .find(|n| n.has_tag_name("videoDuration"))
+                .ok_or_else(|| anyhow::anyhow!("Missing Moments video duration"))?;
+            edits.push((
+                node.range(),
+                format!("<videoDuration>{}</videoDuration>", self.duration),
+            ));
         }
-        MomentPostPayload::ImagesText { content, images } => {
-            validate_content(content)?;
-            let media = images_media_xml(images)?;
-            (xml_escape(content), 1, media, String::new())
+        if !self.after_media.is_empty() {
+            let end = child(content, "mediaList")?.end;
+            edits.push((end..end, self.after_media.clone()));
         }
-        MomentPostPayload::SingleVideo { video, multi_spec } => {
-            let (media, exp) = video_media_and_experiments_xml(video, multi_spec.as_ref())?;
-            (String::new(), 15, media, exp)
+        if !self.lite_thumb.is_empty() {
+            let lite = root
+                .children()
+                .find(|n| n.has_tag_name("liteApp"))
+                .ok_or_else(|| anyhow::anyhow!("Missing Moments LiteApp"))?;
+            let end = child(lite, "query")?.end;
+            edits.push((
+                end..end,
+                format!("<thumburl>{}</thumburl>", xml_escape(&self.lite_thumb)),
+            ));
         }
-        MomentPostPayload::SingleVideoText {
-            content,
-            video,
-            multi_spec,
-        } => {
-            validate_content(content)?;
-            let (media, exp) = video_media_and_experiments_xml(video, multi_spec.as_ref())?;
-            (xml_escape(content), 15, media, exp)
+        edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        for (range, value) in edits {
+            xml.replace_range(range, &value);
         }
-        MomentPostPayload::ShareCard { .. } => unreachable!(),
+        Ok(())
+    }
+}
+
+fn standard_card(
+    card: &MomentPostShareCard,
+    extra: &mut MobileFields,
+) -> Result<Option<up::PostContent>> {
+    use MomentPostShareCard::*;
+    validate_share_card(card)?;
+    let cover = |url: &str| {
+        (!url.is_empty())
+            .then(|| up::PostMedia::new(url.into(), url.into(), String::new(), (0, 0), 0))
     };
+    let content = match card {
+        PhotoArticle {
+            title,
+            url,
+            source_username,
+            source_name,
+            photo_count,
+            uploaded,
+        } => {
+            let Some(cover) = uploaded else {
+                anyhow::bail!("Missing verified photo set cover");
+            };
+            let mut link = up::PostLink::new(title.clone(), url.clone());
+            link.source_username = source_username.clone();
+            link.source_nickname = source_name.clone();
+            link.brand_contact_type = up::PUBLIC_PHOTO_ACCOUNT_BRAND;
+            up::PostContent::PhotoArticle(up::PostPhotoArticle::new(
+                link,
+                (**cover).clone(),
+                *photo_count,
+            ))
+        }
+        FavoriteNote { material, .. } => {
+            let Some(note) = material else {
+                anyhow::bail!("Missing verified note");
+            };
+            up::PostContent::Note((**note).clone())
+        }
+        Link {
+            title,
+            description,
+            url,
+            thumb_url,
+            source_name,
+        }
+        | Article {
+            title,
+            digest: description,
+            url,
+            cover_url: thumb_url,
+            source_name,
+            ..
+        } => {
+            let mut link = up::PostLink::new(title.clone(), url.clone());
+            link.cover = cover(thumb_url);
+            // The mobile profile permits a longer display label, never a longer identity.
+            if source_name.len() <= 256 {
+                link.source_nickname = source_name.clone();
+            } else {
+                extra.source_name = source_name.clone();
+            }
+            extra.description = description.clone();
+            if let Article {
+                source_username,
+                digest,
+                cover_url,
+                ..
+            } = card
+            {
+                link.source_username = source_username.clone();
+                if is_mp_article_url(url) {
+                    let mut rs = String::from(
+                        "<mmreadershare><itemshowtype>0</itemshowtype><nativepage>0</nativepage>",
+                    );
+                    tag_if(&mut rs, "digest", digest);
+                    tag_if(&mut rs, "cover", cover_url);
+                    rs.push_str("<duration>0</duration><width>0</width><height>0</height><funcflag>0</funcflag>");
+                    tag_or_empty(&mut rs, "cover_pic_image_url", cover_url);
+                    rs.push_str("<cover_pic_image_local_path/><piccount>0</piccount><cover_pic_width>0</cover_pic_width><cover_pic_height>0</cover_pic_height><ispaysubscribe>0</ispaysubscribe></mmreadershare>");
+                    extra.after_media = rs;
+                }
+            }
+            up::PostContent::Link(link)
+        }
+        ChannelsVideo {
+            object_id,
+            object_nonce_id,
+            nickname,
+            username,
+            avatar,
+            desc,
+            cover_url,
+            media_url,
+        } => {
+            let mut feed = up::PostChannelsVideo::new(object_id.clone(), object_nonce_id.clone());
+            feed.feed_type = "4".into();
+            feed.nickname = nickname.clone();
+            feed.username = username.clone();
+            feed.avatar = avatar.clone();
+            feed.desc = desc.clone();
+            if !cover_url.is_empty() || !media_url.is_empty() {
+                let mut media = up::PostChannelsMedia::new();
+                media.media_type = "4".into();
+                media.url = media_url.clone();
+                media.cover_url = cover_url.clone();
+                feed.media.push(media);
+            }
+            feed.media_count = feed.media.len().to_string();
+            up::PostContent::ChannelsVideo(feed)
+        }
+        ChannelsLive {
+            live_id,
+            object_id,
+            nonce_id,
+            finder_username,
+            nickname,
+            head_url,
+            desc,
+            cover_url,
+            as_invite: false,
+        } if !finder_username.is_empty() && !nonce_id.is_empty() => {
+            let mut live = up::PostChannelsLive::new(
+                live_id.clone(),
+                finder_username.clone(),
+                object_id.clone(),
+                nonce_id.clone(),
+            );
+            live.nickname = nickname.clone();
+            live.head_url = head_url.clone();
+            live.desc = desc.clone();
+            live.cover_url = cover_url.clone();
+            up::PostContent::ChannelsLive(live)
+        }
+        LiteApp {
+            title,
+            description,
+            url,
+            app_id,
+            path,
+            query,
+            thumb_url,
+        } => {
+            let mut lite = up::PostLiteApp::new(title.clone(), app_id.clone());
+            lite.url = url.clone();
+            lite.path = path.clone();
+            lite.query = query.clone();
+            lite.cover = cover(thumb_url);
+            extra.description = description.clone();
+            extra.lite_thumb = thumb_url.clone();
+            up::PostContent::LiteApp(lite)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(content))
+}
 
-    let location_element = intent
-        .location
-        .as_ref()
-        .map(location_xml)
-        .transpose()?
-        .unwrap_or_default();
+impl MomentUploadedImage {
+    pub fn as_post_media(&self) -> Result<up::PostMedia> {
+        validate_locator(&self.url)?;
+        validate_locator(&self.thumb_url)?;
+        validate_dimensions(self.width, self.height, self.total_size)?;
+        Ok(up::PostMedia::new(
+            self.url.clone(),
+            self.thumb_url.clone(),
+            String::new(),
+            (self.width, self.height),
+            self.total_size,
+        ))
+    }
+}
 
-    let mut xml = String::with_capacity(
-        512 + content_desc.len() + location_element.len() + media_xml.len() + experiments_xml.len(),
-    );
-    xml.push_str("<TimelineObject>");
-    xml.push_str("<id>0</id>");
-    xml.push_str("<username>");
-    xml.push_str(&xml_escape(username));
-    xml.push_str("</username>");
-    xml.push_str("<createTime>");
-    xml.push_str(&intent.created_at.to_string());
-    xml.push_str("</createTime>");
-    xml.push_str("<contentDesc>");
-    xml.push_str(&content_desc);
-    xml.push_str("</contentDesc>");
-    xml.push_str("<contentDescShowType>0</contentDescShowType>");
-    xml.push_str("<contentDescScene>0</contentDescScene>");
-    xml.push_str("<private>");
-    xml.push_str(&intent.visibility.wire_private().to_string());
-    xml.push_str("</private>");
-    xml.push_str("<sourceUserName/><sourceNickName/><publicPhotoAccountUserName/><publicPhotoAccountNickName/>");
-    xml.push_str("<sightFolded>0</sightFolded><showFlag>0</showFlag>");
-    xml.push_str(&location_element);
-    xml.push_str("<ContentObject>");
-    xml.push_str("<contentStyle>");
-    xml.push_str(&content_style.to_string());
-    xml.push_str("</contentStyle>");
-    xml.push_str("<title/><description/>");
-    if media_xml.is_empty() {
-        xml.push_str("<mediaList/>");
+fn standard_post(
+    username: &str,
+    intent: &MomentPostIntent,
+) -> Result<Option<(up::PostObject, MobileFields)>> {
+    use wechat_protocol::moments::{PostContent, PostObject};
+    use MomentPostPayload::*;
+    let mut extras = MobileFields::default();
+    let object =
+        |text, content| PostObject::new(username.to_owned(), intent.created_at, text, content);
+    let (caption, photos): (_, Option<&[MomentUploadedImage]>) = match &intent.payload {
+        ShareCard { content, card } => {
+            if !content.trim().is_empty() {
+                validate_content(content)?;
+            }
+            return Ok(standard_card(card, &mut extras)?
+                .map(|kind| (object(content.clone(), kind), extras)));
+        }
+        SingleVideo { video, multi_spec }
+        | SingleVideoText {
+            video, multi_spec, ..
+        } => {
+            let text = if let SingleVideoText { content, .. } = &intent.payload {
+                validate_content(content)?;
+                content.clone()
+            } else {
+                String::new()
+            };
+            let media = video_media(video, multi_spec.as_ref(), &mut extras)?;
+            return Ok(Some((object(text, PostContent::Video(media)), extras)));
+        }
+        PlainText { content } => (Some(content), None),
+        SingleImage { image } => (None, Some(std::slice::from_ref(image))),
+        SingleImageText { content, image } => (Some(content), Some(std::slice::from_ref(image))),
+        Images { images } => (None, Some(images)),
+        ImagesText { content, images } => (Some(content), Some(images)),
+    };
+    if let Some(text) = caption {
+        validate_content(text)?;
+    }
+    let content = if let Some(images) = photos {
+        ensure!(
+            (1..=MAX_MOMENT_POST_IMAGES).contains(&images.len()),
+            "Invalid Moments image count"
+        );
+        let media = images
+            .iter()
+            .map(MomentUploadedImage::as_post_media)
+            .collect::<Result<Vec<_>>>()?;
+        PostContent::Photos(media)
     } else {
-        xml.push_str("<mediaList>");
-        xml.push_str(&media_xml);
-        xml.push_str("</mediaList>");
-    }
-    xml.push_str(&experiments_xml);
-    xml.push_str("</ContentObject></TimelineObject>");
-    Ok(xml)
+        PostContent::Text
+    };
+    Ok(Some((
+        object(caption.cloned().unwrap_or_default(), content),
+        extras,
+    )))
 }
 
-fn image_media_xml(image: &MomentUploadedImage) -> String {
-    format!(
-        "<media><id>0</id><type>2</type><title/><description/><private>0</private><userData/><subType>0</subType><videoSize width=\"{w}\" height=\"{h}\"/><url type=\"1\">{url}</url><thumb type=\"1\">{thumb}</thumb><size width=\"{w}\" height=\"{h}\" totalSize=\"{size}\"/></media>",
-        w = image.width,
-        h = image.height,
-        url = xml_escape(&image.url),
-        thumb = xml_escape(&image.thumb_url),
-        size = image.total_size,
-    )
-}
-
-fn images_media_xml(images: &[MomentUploadedImage]) -> Result<String> {
-    ensure!(
-        !images.is_empty() && images.len() <= MAX_MOMENT_POST_IMAGES,
-        "Invalid Moments image count"
-    );
-    let mut out = String::with_capacity(images.len() * 256);
-    for image in images {
-        validate_locator(&image.url)?;
-        validate_locator(&image.thumb_url)?;
-        validate_dimensions(image.width, image.height, image.total_size)?;
-        out.push_str(&image_media_xml(image));
-    }
-    Ok(out)
-}
-
-fn video_media_and_experiments_xml(
+fn video_media(
     video: &MomentUploadedVideo,
     multi_spec: Option<&MomentVideoMultiSpec>,
-) -> Result<(String, String)> {
+    extras: &mut MobileFields,
+) -> Result<up::PostMedia> {
     validate_locator(&video.url)?;
     validate_locator(&video.thumb_url)?;
     validate_dimensions(video.width, video.height, video.total_size)?;
@@ -1517,31 +1725,28 @@ fn video_media_and_experiments_xml(
         video.md5.len() == 32 && video.md5.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid Moments video MD5"
     );
-    let media = format!(
-        "<media><id>0</id><type>6</type><title/><description/><private>0</private><userData/><subType>0</subType><videoSize width=\"{w}\" height=\"{h}\"/><url type=\"1\" md5=\"{md5}\">{url}</url><thumb type=\"1\">{thumb}</thumb><size width=\"{w}\" height=\"{h}\" totalSize=\"{size}\"/><videoDuration>{dur}</videoDuration></media>",
-        w = video.width,
-        h = video.height,
-        md5 = xml_escape(&video.md5),
-        url = xml_escape(&video.url),
-        thumb = xml_escape(&video.thumb_url),
-        size = video.total_size,
-        dur = video.duration_seconds,
-    );
-    let experiments = if let Some(spec) = multi_spec {
+    extras.duration = video.duration_seconds;
+    if let Some(spec) = multi_spec {
         ensure!(
             spec.quality_level > 0
                 && !spec.raw_multi_spec.is_empty()
                 && spec.raw_multi_spec.len() <= MAX_MULTI_SPEC_BYTES,
             "Invalid Moments video multi-spec config"
         );
-        let encoded_spec = standard_base64(spec.raw_multi_spec.as_bytes());
-        format!(
+        use base64::Engine as _;
+        let encoded_spec =
+            base64::engine::general_purpose::STANDARD.encode(spec.raw_multi_spec.as_bytes());
+        extras.after_media = format!(
             "<snsExperiments><experiment><id>clicfg_sns_video_improve_quality_multi</id><value>{q}</value></experiment><experiment><id>clicfg_sns_video_multi_spec</id><value>{spec}</value></experiment></snsExperiments>",
             q = spec.quality_level,
             spec = encoded_spec,
-        )
-    } else {
-        String::new()
-    };
-    Ok((media, experiments))
+        );
+    }
+    Ok(up::PostMedia::new(
+        video.url.clone(),
+        video.thumb_url.clone(),
+        video.md5.clone(),
+        (video.width, video.height),
+        video.total_size,
+    ))
 }

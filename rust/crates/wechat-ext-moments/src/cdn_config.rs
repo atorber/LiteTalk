@@ -80,19 +80,6 @@ fn repeated_varints(fields: &[p::Field], tag: u32, limit: usize) -> Result<Vec<u
     Ok(out)
 }
 
-fn public_ipv4(ip: Ipv4Addr) -> bool {
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
-        || (ip.octets()[0] == 192 && ip.octets()[1] == 0 && ip.octets()[2] == 0)
-        || (ip.octets()[0] == 198 && matches!(ip.octets()[1], 18 | 19)))
-}
-
 /// Decode one normal-domain Moments route from `GetCDNDnsResponse` field 5 (`CDNDnsRoute`),
 /// bound to the authenticated account's normal CDN group (field 2).
 pub fn decode_sns_normal_cdn_config(
@@ -171,7 +158,10 @@ pub fn decode_sns_normal_cdn_config(
         let mut server_ips = Vec::new();
         for value in repeated_varints(&config, 3, 32)? {
             let ip = Ipv4Addr::from(wire_u32(value)?.to_le_bytes());
-            ensure!(public_ipv4(ip), "CDN endpoint is not public IPv4");
+            ensure!(
+                wechat_ext_compat::media_ext::is_public_ip(ip.into()),
+                "CDN endpoint is not public IPv4"
+            );
             ensure!(!server_ips.contains(&ip), "Duplicate CDN endpoint");
             server_ips.push(ip);
         }

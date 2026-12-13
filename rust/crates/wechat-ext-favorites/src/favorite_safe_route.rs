@@ -3,15 +3,29 @@
 use anyhow::{ensure, Result};
 use std::{collections::BTreeMap, net::Ipv4Addr};
 use wechat_ext_rpc::ExtensionService;
-use wechat_protocol::{media, protobuf as p, AccountState};
+use wechat_protocol::{
+    favorites::{
+        FavoriteFileType, FAVORITE_DOWNLOAD_FILETYPE_DATA, FAVORITE_DOWNLOAD_FILETYPE_SIGHT,
+        FAVORITE_DOWNLOAD_FILETYPE_VIDEO,
+    },
+    media, protobuf as p, AccountState,
+};
 
 const MAX_BOOTSTRAP: usize = 512 * 1024;
 const MAX_TABLE: usize = 256 * 1024;
-const UPLOAD: [u32; 4] = [2, 10, 10001, 1];
-const VIDEO_UPLOAD: [u32; 4] = [2, 10, 10002, 1];
-const DOWNLOAD: [u32; 4] = [2, 10, 10001, 2];
-const VIDEO_DOWNLOAD: [u32; 4] = [2, 10, 10002, 2];
-const SIGHT_DOWNLOAD: [u32; 4] = [2, 10, 6, 2];
+const UPLOAD: u32 = 1;
+const DOWNLOAD: u32 = 2;
+const SIGHT_DOWNLOAD: [u32; 4] = [2, 10, FAVORITE_DOWNLOAD_FILETYPE_SIGHT, DOWNLOAD];
+
+pub(super) fn upload_selector(video: bool) -> [u32; 4] {
+    let format = if video {
+        FavoriteFileType::Video
+    } else {
+        FavoriteFileType::Image
+    };
+    [2, 10, format.code(), UPLOAD]
+}
+
 const DEFAULT_TLS_NAME: &str = "wxapp.tc.qq.com";
 // Built-in certificate name policy of the desktop CDN transport. These
 // are service namespaces, not an allowlist for DNS lookups or new peers.
@@ -178,7 +192,7 @@ fn decode_upload_tracked(
 ) -> Result<FavoriteSafeRoute> {
     // Zero is the SDK's match-any file type in a returned rule. Route the
     // *video* request independently; never send its payload as generic HTML.
-    let expected = if video { VIDEO_UPLOAD } else { UPLOAD };
+    let expected = upload_selector(video);
     let (config, predicates, tls_name) = decode_for_tracked(raw, account, expected, stage)?;
     Ok(FavoriteSafeRoute {
         config,
@@ -216,7 +230,12 @@ pub(crate) fn decode_read(
     account: &AccountState,
     video: bool,
 ) -> Result<FavoriteReadRoute> {
-    let selector = if video { VIDEO_DOWNLOAD } else { DOWNLOAD };
+    let filetype = if video {
+        FAVORITE_DOWNLOAD_FILETYPE_VIDEO
+    } else {
+        FAVORITE_DOWNLOAD_FILETYPE_DATA
+    };
+    let selector = [2, 10, filetype, DOWNLOAD];
     let (config, predicates, tls_name) = decode_for(raw, account, selector)?;
     Ok(FavoriteReadRoute {
         config,
@@ -357,7 +376,7 @@ fn decode_for_tracked(
         number(&table, 1)? == version && number(&table, 2)? == uin,
         "Favorite table identity mismatch"
     );
-    let upload = expected[3] == UPLOAD[3];
+    let upload = expected[3] == UPLOAD;
     // The SDK stores field 10's IPv6 resources separately from field 7's
     // IPv4 resources. Check the bounded envelope without using IPv6 endpoints,
     // credentials, TLS flags or IDs to populate the IPv4 route.
@@ -603,7 +622,10 @@ fn address_list(fields: &[p::Field], number: u32) -> Result<Vec<Ipv4Addr>> {
         // The SDK copies exactly the first two slots from each list. The
         // slots may coincide. Never promote a later address into either slot.
         if count <= 2 {
-            ensure!(public_ipv4(address), "Invalid favorite safe endpoint");
+            ensure!(
+                wechat_ext_compat::media_ext::is_public_ip(address.into()),
+                "Invalid favorite safe endpoint"
+            );
             addresses.push(address);
         }
         Ok(())
@@ -622,17 +644,4 @@ fn address_list(fields: &[p::Field], number: u32) -> Result<Vec<Ipv4Addr>> {
     }
     ensure!(addresses.len() >= 2, "Incomplete favorite safe endpoints");
     Ok(addresses)
-}
-
-fn public_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
-        || (ip.octets()[0] == 192 && ip.octets()[1] == 0 && ip.octets()[2] == 0)
-        || (ip.octets()[0] == 198 && matches!(ip.octets()[1], 18 | 19)))
 }

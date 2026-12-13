@@ -159,12 +159,18 @@ struct ContactsDirectory: View {
                         ContentUnavailableView(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             ? AppLanguage.text("此分类暂无记录") : AppLanguage.text("没有匹配结果"),
                             systemImage: query.isEmpty ? "person.2" : "magnifyingglass")
+                    } else if category == .direct || category == .wecom {
+                        let blocked = rows.filter { store.snapshot.directory?.contacts[$0.id]?.blocked == true }
+                        let friends = rows.filter { store.snapshot.directory?.contacts[$0.id]?.blocked != true }
+                        section(AppLanguage.text("星标朋友"), friends.filter { store.snapshot.directory?.contacts[$0.id]?.starred == true })
+                        section(title(for: category), friends.filter { store.snapshot.directory?.contacts[$0.id]?.starred != true })
+                        section(AppLanguage.text("黑名单"), blocked)
                     } else {
                         section(title(for: category), rows)
                     }
                 }
                 .listStyle(.insetGrouped)
-                .searchable(text: $query, prompt: AppLanguage.text("搜索此分类的名称或账号"))
+                .searchable(text: $query, prompt: AppLanguage.text("名称、拼音、账号、标签或描述"))
                 .onAppear {
                     prioritizeCategory()
                     Task { await workspace?.syncOpenIMContacts() }
@@ -186,6 +192,11 @@ struct ContactsDirectory: View {
                         HStack(spacing: 11) {
                             Avatar(chat: chat, size: 36, store: store, workspace: workspace)
                             Text(store.currentTitle(chat)).lineLimit(2)
+                            if store.snapshot.directory?.contacts[chat.id]?.blocked == true {
+                                Image(systemName: "nosign").font(.caption).foregroundStyle(.secondary).accessibilityLabel("已加入黑名单")
+                            } else if store.snapshot.directory?.contacts[chat.id]?.starred == true {
+                                Image(systemName: "star.fill").font(.caption).foregroundStyle(.orange).accessibilityLabel("已星标")
+                            }
                             if chat.id.hasSuffix("@openim") {
                                 WeComBadge(corpName: store.snapshot.directory?.contacts[chat.id]?.corpName)
                             }
@@ -321,6 +332,16 @@ struct DirectoryDetail: View {
                             }
                         }
                     } else {
+                        if let workspace, DirectoryCache.validOpenIM(chat.id), !isSelf,
+                           store.canOpenDirectoryTools(chat.id) {
+                            Section {
+                                NavigationLink {
+                                    DirectoryToolsPanel(peer: chat.id, store: store, workspace: workspace)
+                                } label: {
+                                    Label("企业微信联系人设置", systemImage: "person.crop.circle.badge.gearshape")
+                                }
+                            }
+                        }
                         if chat.id.hasSuffix("@openim") {
                             let hasRemark = (profile?.remark?.isEmpty == false)
                             if hasRemark || !contactLabels.isEmpty {
@@ -384,13 +405,24 @@ struct DirectoryDetail: View {
                                             .foregroundStyle(profile?.remark == nil ? .secondary : .primary)
                                     }
                                 }
+                                .disabled(store.pendingDirectoryTool(chat.id) != nil)
                                 NavigationLink {
-                                    ContactLabelsPanel(store: store, workspace: workspace)
+                                    DirectoryToolsPanel(peer: chat.id, store: store, workspace: workspace)
                                 } label: {
-                                    LabeledContent(AppLanguage.text("标签")) {
-                                        Text(contactLabels.isEmpty ? AppLanguage.text("未设置") : contactLabels.map(\.name).joined(separator: "、"))
-                                            .foregroundStyle(contactLabels.isEmpty ? .secondary : .primary)
-                                            .lineLimit(2)
+                                    LabeledContent(AppLanguage.text("标签、星标与黑名单")) {
+                                        if store.pendingDirectoryTool(chat.id) != nil {
+                                            Label("更改结果待核对", systemImage: "clock").foregroundStyle(.orange)
+                                        } else {
+                                            Text(contactLabels.isEmpty ? AppLanguage.text("未设置") : contactLabels.map(\.name).joined(separator: "、"))
+                                                .foregroundStyle(contactLabels.isEmpty ? .secondary : .primary)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                }
+                                if let note = profile?.contactDescription, !note.isEmpty {
+                                    LabeledContent(AppLanguage.text("联系人描述")) {
+                                        Text(verbatim: note).foregroundStyle(.secondary)
+                                            .multilineTextAlignment(.trailing).textSelection(.enabled)
                                     }
                                 }
                                 NavigationLink {
@@ -401,6 +433,7 @@ struct DirectoryDetail: View {
                                             .foregroundStyle(.secondary)
                                     }
                                 }
+                                .disabled(store.pendingDirectoryTool(chat.id) != nil)
                             }
                         } else if !chat.id.hasSuffix("@openim"), !contactLabels.isEmpty {
                             Section(AppLanguage.text("朋友资料")) {
@@ -550,6 +583,7 @@ struct DirectoryDetail: View {
                                     Label(AppLanguage.text("删除联系人"), systemImage: "person.crop.circle.badge.minus")
                                         .foregroundStyle(.red)
                                 }
+                                .disabled(store.pendingDirectoryTool(chat.id) != nil)
                             }
                         }
                     }
@@ -731,7 +765,7 @@ struct NewConversationPanel: View {
                                 .disabled(store.directoryStatus == .loading)
                             } else {
                                 ContentUnavailableView(AppLanguage.text("没有匹配联系人"), systemImage: "magnifyingglass",
-                                                       description: Text(AppLanguage.text("试试备注、昵称或账号标识。")))
+                                                       description: Text(AppLanguage.text("试试备注、昵称、拼音或账号标识。")))
                             }
                         }
                         ForEach(matches.prefix(limit)) { row in
@@ -760,7 +794,7 @@ struct NewConversationPanel: View {
                     }
                 }
                 .listStyle(.insetGrouped)
-                .searchable(text: $query, prompt: AppLanguage.text("备注、昵称或账号"))
+                .searchable(text: $query, prompt: AppLanguage.text("备注、昵称、拼音或账号"))
             } else {
                 ContentUnavailableView(AppLanguage.text("账户已断开"), systemImage: "lock",
                                        description: Text(AppLanguage.text("重新连接当前账号后可新建聊天。")))
@@ -806,7 +840,7 @@ struct ContactLabelsPanel: View {
                         ContentUnavailableView(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             ? "暂无联系人标签" : "没有匹配的标签",
                             systemImage: "tag",
-                            description: Text("点击右上角刷新，从微信同步标签和联系人标签映射。"))
+                            description: Text("通过右上角的标签按钮新建或管理标签，也可以刷新微信上的列表。"))
                         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Button {
                                 Task { await reloadLabels(forceContacts: true) }
@@ -850,6 +884,12 @@ struct ContactLabelsPanel: View {
                 .listStyle(.insetGrouped)
                 .searchable(text: $query, prompt: "搜索标签名称")
                 .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        NavigationLink {
+                            DirectoryToolsPanel(peer: "", store: store, workspace: workspace)
+                        } label: { Label("管理标签", systemImage: "tag.circle") }
+                        .disabled(refreshing || scene != .active)
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             Task { await reloadLabels(forceContacts: true) }

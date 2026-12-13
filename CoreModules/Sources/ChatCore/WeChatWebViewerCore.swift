@@ -491,7 +491,7 @@ private struct WeChatPlatformWebView: NSViewRepresentable {
 }
 #endif
 
-private struct WeChatImagePreview: View {
+struct WeChatImagePreview: View {
     let urls: [URL]
     let initial: URL
     @Environment(\.dismiss) private var dismiss
@@ -527,10 +527,16 @@ public struct WeChatWebViewer: View {
     @Environment(\.dismiss) private var dismiss
     @State private var controller: WeChatWebController
     @State private var host: WeChatWebHost
+    @State private var article: OfficialArticle?
+    @State private var reading = false
+    @State private var unavailable = false
+    @State private var prefersReader: Bool
+    public static func supportsReader(_ url: URL) -> Bool { OfficialArticle.accepts(url) }
     private let initialTitle: String?
 
     public init(initialURL: URL, initialTitle: String? = nil, accountID: String? = nil,
-                accountDisplayName: String? = nil, resolver: WeChatWebResolver? = nil) {
+                accountDisplayName: String? = nil, prefersReader: Bool = false, resolver: WeChatWebResolver? = nil) {
+        _prefersReader = State(initialValue: prefersReader && Self.supportsReader(initialURL))
         let controller = WeChatWebController(url: initialURL)
         _controller = State(initialValue: controller)
         _host = State(initialValue: WeChatWebHost(controller: controller, initialURL: initialURL,
@@ -572,6 +578,10 @@ public struct WeChatWebViewer: View {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
+                        if OfficialArticle.accepts(controller.currentURL) {
+                            Button { readArticle() } label: { Label("阅读模式", systemImage: "book.pages") }
+                                .disabled(reading || controller.isLoading)
+                        }
                         Button { controller.reload() } label: { Label("刷新", systemImage: "arrow.clockwise") }
                         Button { controller.reauthenticate() } label: {
                             Label("重新获取微信身份", systemImage: "person.crop.circle.badge.checkmark")
@@ -580,10 +590,21 @@ public struct WeChatWebViewer: View {
                         if !controller.authStatusText.isEmpty {
                             Text(verbatim: controller.authStatusText)
                         }
-                        ShareLink(item: controller.currentURL)
+                        ShareLink(item: shareAddress)
                     } label: { Image(systemName: "ellipsis.circle") }
                 }
             }
+        }
+        .sheet(item: $article) { OfficialArticleReader(article: $0) }
+        .alert("暂无可读正文", isPresented: $unavailable) {
+            Button("返回网页", role: .cancel) {}
+        } message: { Text("请确认文章已加载，或在原网页完成验证。") }
+        .onChange(of: controller.currentURL) { _, _ in article = nil }
+        .onChange(of: controller.isLoading) { _, loading in
+            guard !loading, prefersReader else { return }
+            prefersReader = false
+            guard OfficialArticle.accepts(controller.currentURL), controller.errorMessage == nil else { return }
+            readArticle()
         }
         .onChange(of: controller.shouldDismiss) { _, value in if value { dismiss() } }
         .onDisappear { host.teardown() }
@@ -628,8 +649,32 @@ public struct WeChatWebViewer: View {
         .background(.bar)
     }
 
+    private var shareAddress: URL {
+        OfficialArticle.publicLink(controller.currentURL) ?? controller.currentURL
+    }
+
+    private func readArticle() {
+        let url = controller.currentURL
+        guard !reading, !controller.isLoading, OfficialArticle.accepts(url), host.webView.url == url else { return }
+        reading = true
+        Task { @MainActor in
+            defer { reading = false }
+            let value: String? = await withCheckedContinuation { continuation in
+                host.webView.evaluateJavaScript(OfficialArticle.visitor, in: nil, in: .defaultClient) { result in
+                    continuation.resume(returning: (try? result.get()) as? String)
+                }
+            }
+            guard controller.currentURL == url, host.webView.url == url, !controller.isLoading else { return }
+            guard let text = value, let page = OfficialArticle.decode(text) else {
+                unavailable = true
+                return
+            }
+            article = page
+        }
+    }
+
     private func copyLink() {
-        let text = controller.currentURL.absoluteString
+        let text = shareAddress.absoluteString
         #if os(iOS)
         UIPasteboard.general.string = text
         #elseif os(macOS)

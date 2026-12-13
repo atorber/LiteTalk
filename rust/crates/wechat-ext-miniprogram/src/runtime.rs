@@ -237,7 +237,7 @@ pub fn build_wx_config_json(
     val
 }
 
-fn collect_separated_plugins(pkg: &MiniProgramPackage) -> Vec<serde_json::Value> {
+pub fn collect_separated_plugins(pkg: &MiniProgramPackage) -> Vec<serde_json::Value> {
     let mut providers: Vec<String> = pkg
         .files
         .keys()
@@ -309,8 +309,13 @@ pub fn build_official_wx_config_json(
 
     let entry = pkg.config.normalized_entry_page();
     let (resolved_route, merged_query) = launch.resolved_route_and_query(&entry);
-    let is_lazy_load = pkg.config.lazy_code_loading.as_deref() == Some("requiredComponents")
-        || (pkg.get_file("/common.app.js").is_some() && pkg.get_file("/webview.app.js").is_some());
+    // A mixed archive can use a classic app-service and split view scripts.
+    // Select the service entry by what is actually present, not a view filename.
+    let nonempty = |path| pkg.get_file(path).is_some_and(|v| !v.is_empty());
+    let is_lazy_load = (nonempty("/common.app.js") && nonempty("/appservice.app.js"))
+        || (!nonempty("/app-service.js")
+            && (pkg.config.lazy_code_loading.as_deref() == Some("requiredComponents")
+                || (nonempty("/common.app.js") && nonempty("/webview.app.js"))));
     let env_version = match launch.version_type {
         1 => "develop",
         2 => "trial",
@@ -358,7 +363,38 @@ pub fn build_official_wx_config_json(
         obj.insert("isIsolateContext".to_string(), json!(true));
         obj.insert("isLazyLoad".to_string(), json!(is_lazy_load));
         obj.insert("nativeBufferEnabled".to_string(), json!(false));
+        // This host runs WAWebview, not the native Skyline engine. Keep the
+        // manifest preference in the plan and consistently select a web view
+        // in page-level overrides when the archive supplies fallback scripts.
         obj.insert("renderer".to_string(), json!("webview"));
+        fn use_webview(entry: &mut serde_json::Value) {
+            if let Some(renderer) = entry.get_mut("renderer") {
+                if renderer == "skyline" || renderer.get("default").is_some_and(|r| r == "skyline")
+                {
+                    *renderer = json!("webview");
+                }
+            }
+        }
+        for key in ["window", "global"] {
+            if let Some(item) = obj.get_mut(key) {
+                use_webview(item);
+                if let Some(window) = item.get_mut("window") {
+                    use_webview(window);
+                }
+            }
+        }
+        let pages = obj.entry("page".to_string()).or_insert_with(|| json!({}));
+        if let Some(pages) = pages.as_object_mut() {
+            for (name, page) in &pkg.config.page {
+                pages.entry(name.clone()).or_insert_with(|| json!(page));
+            }
+            for page in pages.values_mut() {
+                use_webview(page);
+                if let Some(window) = page.get_mut("window") {
+                    use_webview(window);
+                }
+            }
+        }
         obj.insert("preload".to_string(), json!(false));
         obj.insert("debug".to_string(), json!(false));
         obj.insert("expt".to_string(), json!({}));
@@ -434,57 +470,74 @@ pub fn collect_dual_page_scripts(pkg: &MiniProgramPackage, raw_route: &str) -> s
         pkg_roots.push("/".to_string());
     }
 
-    let is_lazy =
-        pkg.get_file("/common.app.js").is_some() && pkg.get_file("/webview.app.js").is_some();
     let has_non_empty = |path: &str| pkg.get_file(path).is_some_and(|b| !b.is_empty());
+    let has_inline = |path: &str| {
+        pkg.get_file(path)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .is_some_and(|html| !extract_html_scripts(html).is_empty())
+    };
     let mut scripts: Vec<String> = Vec::new();
     let push_unique = |list: &mut Vec<String>, item: String| {
         if !list.contains(&item) {
             list.push(item);
         }
     };
-
-    if is_lazy {
-        for p in &pkg_roots {
-            let wxss = format!("{p}app-wxss.js");
-            let pf_html = format!("{p}page-frame.html");
-            if has_non_empty(&wxss) {
-                push_unique(&mut scripts, wxss);
-            } else if has_non_empty(&pf_html) {
-                push_unique(&mut scripts, format!("/__dual__/html_script{pf_html}"));
+    let mut is_lazy = false;
+    // Resolve every package independently. Mixed classic/split archives are
+    // common, and an independent subpackage must never import a main template.
+    for p in &pkg_roots {
+        let common = format!("{p}common.app.js");
+        let view = format!("{p}webview.app.js");
+        let html = format!("{p}page-frame.html");
+        let style = format!("{p}app-wxss.js");
+        let frame = ["page-frame.js", "pageframe.js"]
+            .map(|name| format!("{p}{name}"))
+            .into_iter()
+            .find(|path| has_non_empty(path));
+        let split = has_non_empty(&view);
+        let uses_common = has_non_empty(&common);
+        let has_frame = frame.is_some();
+        if !split || !uses_common {
+            if let Some(path) = frame {
+                push_unique(&mut scripts, path);
+            } else if has_inline(&html) {
+                push_unique(&mut scripts, format!("/__dual__/html_script{html}"));
             }
-            let common = format!("{p}common.app.js");
-            let webview = format!("{p}webview.app.js");
-            if has_non_empty(&common) {
+        } else if !has_non_empty(&style) && has_inline(&html) {
+            push_unique(&mut scripts, format!("/__dual__/html_script{html}"));
+        }
+        if has_non_empty(&style) {
+            push_unique(&mut scripts, style);
+        }
+        if split && (uses_common || !has_frame) {
+            if uses_common {
                 push_unique(&mut scripts, common);
+                is_lazy = true;
             }
-            if has_non_empty(&webview) {
-                push_unique(&mut scripts, webview);
-            }
-        }
-    } else {
-        for p in &pkg_roots {
-            let pf_js = format!("{p}page-frame.js");
-            let pf_html = format!("{p}page-frame.html");
-            let wxss = format!("{p}app-wxss.js");
-            if has_non_empty(&pf_js) {
-                push_unique(&mut scripts, pf_js);
-            }
-            if has_non_empty(&pf_html) {
-                push_unique(&mut scripts, format!("/__dual__/html_script{pf_html}"));
-            }
-            if has_non_empty(&wxss) {
-                push_unique(&mut scripts, wxss);
+            push_unique(&mut scripts, view);
+            // Standalone view chunks have no lazy loader to request them.
+            if !uses_common {
+                let prefix = format!("{p}chunk_");
+                for (key, data) in &pkg.files {
+                    if !data.is_empty()
+                        && key.starts_with(&prefix)
+                        && key.ends_with(".webview.js")
+                        && !key[prefix.len()..].contains('/')
+                    {
+                        push_unique(&mut scripts, key.clone());
+                    }
+                }
             }
         }
-        if !route.is_empty() {
-            let page_html = format!("/{route}.html");
-            let page_wv = format!("/{route}.webview.js");
-            if has_non_empty(&page_html) {
-                push_unique(&mut scripts, format!("/__dual__/html_script{page_html}"));
-            } else if has_non_empty(&page_wv) {
-                push_unique(&mut scripts, page_wv);
-            }
+    }
+    // An HTML shell with no inline view code must not mask a real view script.
+    if !route.is_empty() {
+        let html = format!("/{route}.html");
+        let view = format!("/{route}.webview.js");
+        if has_inline(&html) {
+            push_unique(&mut scripts, format!("/__dual__/html_script{html}"));
+        } else if has_non_empty(&view) {
+            push_unique(&mut scripts, view);
         }
     }
 
@@ -519,8 +572,30 @@ pub fn collect_dual_page_scripts(pkg: &MiniProgramPackage, raw_route: &str) -> s
         }
     }
 
+    let page = pkg
+        .config
+        .page
+        .get(&format!("{route}.html"))
+        .or_else(|| pkg.config.page.get(&route));
+    let global = pkg.config.global.as_ref();
+    let requested_renderer = [
+        page.and_then(|p| p.extra.get("renderer")),
+        page.and_then(|p| p.window.as_ref()?.extra.get("renderer")),
+        pkg.config.renderer.as_ref(),
+        global.and_then(|g| g.extra.get("renderer")),
+        global.and_then(|g| g.window.as_ref()?.extra.get("renderer")),
+        pkg.config
+            .window
+            .as_ref()
+            .and_then(|w| w.extra.get("renderer")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|r| r.as_str().or_else(|| r.get("default")?.as_str()))
+    .unwrap_or("webview");
     json!({
         "route": route,
+        "requestedRenderer": requested_renderer,
         "isLazy": is_lazy,
         "subpackageRoot": matched_root.map(|r| format!("/{r}/")).unwrap_or_default(),
         "scripts": scripts,

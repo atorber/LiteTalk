@@ -54,6 +54,9 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
         XCTAssertTrue(html.contains("wx_demo_app"))
         XCTAssertTrue(html.contains("pages\\/detail\\/index") || html.contains("pages/detail/index"))
         XCTAssertTrue(html.contains("1154"))
+        XCTAssertTrue(html.contains("post('firstPaint'"))
+        XCTAssertTrue(html.contains("childElementCount"))
+        XCTAssertFalse(html.contains("innerHTML = launchInfo"))
     }
 
     @MainActor
@@ -128,13 +131,31 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
         XCTAssertTrue((trav["errMsg"] as? String)?.contains(":fail") == true)
     }
 
-    func testServiceRuntimeBootsOfficialPublicLib() async throws {
-        let libDir = "/Users/mac/.gemini/antigravity/brain/e29fbab8-59de-4d68-bdc7-8d133609ac5b/scratch/rea_audit/publiclib"
-        guard FileManager.default.fileExists(atPath: "\(libDir)/WAServiceMainContext.js") else {
-            return
+    #if os(macOS)
+    static func libraryResource(_ name: String) throws -> Data {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("rust/crates/wechat-ext-miniprogram/assets/publiclib")
+        guard name == (name as NSString).lastPathComponent, name != ".", name != ".." else {
+            throw CocoaError(.fileReadInvalidFileName)
         }
-        let svcJS = try String(contentsOfFile: "\(libDir)/WAServiceMainContext.js", encoding: .utf8)
-        let subJS = try String(contentsOfFile: "\(libDir)/WASubContext.js", encoding: .utf8)
+        let file = root.appendingPathComponent(name)
+        if !name.hasSuffix(".js") { return try Data(contentsOf: file) }
+        let decoder = Process()
+        decoder.executableURL = URL(fileURLWithPath: "/usr/bin/gzip")
+        decoder.arguments = ["-dc", file.appendingPathExtension("gz").path]
+        let pipe = Pipe()
+        decoder.standardOutput = pipe
+        try decoder.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        decoder.waitUntilExit()
+        guard decoder.terminationStatus == 0, !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        return data
+    }
+
+    func testServiceRuntimeBootsOfficialPublicLib() async throws {
+        let svcJS = String(decoding: try Self.libraryResource("WAServiceMainContext.js"), as: UTF8.self)
+        let subJS = String(decoding: try Self.libraryResource("WASubContext.js"), as: UTF8.self)
         let cfgJSON = #"{"appId":"wx_unit","SDKVersion":"3.17.5","isIsolateContext":true,"isLazyLoad":false,"platform":"ios","preload":false,"debug":false,"host":{"env":"WeChat","version":402670880},"accountInfo":{"appId":"wx_unit","nickname":"Unit"},"appLaunchInfo":{"path":"pages/index/index","query":{},"scene":1001},"expt":{},"pages":["pages/index/index"],"page":{"pages/index/index.html":{}},"global":{"window":{}}}"#
 
         let exp = expectation(description: "subcontext evaluated app-service")
@@ -158,35 +179,339 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
             },
             readLibTextSync: { _ in nil }
         )
-        await svc.boot(wxConfigJSON: cfgJSON, serviceLibJS: svcJS, subContextLibJS: subJS)
+        let ready = await svc.boot(wxConfigJSON: cfgJSON, serviceLibJS: svcJS, subContextLibJS: subJS)
+        XCTAssertTrue(ready)
         svc.subscribeHandler(event: "onSubPackageReady", paramsJSON: #"{"moduleName":"__APP__","separatedPlugins":[]}"#, webviewId: 0)
         await fulfillment(of: [exp], timeout: 5.0)
         svc.teardown()
     }
 
-    #if os(macOS)
     @MainActor
-    func testDualRuntimeCoordinatorE2EOnRealCommercialMiniPrograms() async throws {
-        let libDir = "/Users/mac/.gemini/antigravity/brain/e29fbab8-59de-4d68-bdc7-8d133609ac5b/scratch/rea_audit/publiclib"
-        guard FileManager.default.fileExists(atPath: "\(libDir)/WAServiceMainContext.js"),
-              FileManager.default.fileExists(atPath: "\(libDir)/WAWebview.js") else {
-            return
+    func testDualRuntimeOfficialLibraryRouteFailureAndUpdate() async throws {
+        let launch = MiniProgramLaunchInfo(appId: "wx_unit", accountUsername: "unit_" + UUID().uuidString)
+        let session = MiniProgramSessionHandle(sessionId: "offline_contract", bootUrl: "wxapp://wx_unit/page-frame.html",
+            launchInfo: launch, metadata: MiniProgramMetadata(appId: launch.appId, appVersion: 1),
+            appConfig: .init(entryPagePath: "pages/index/index.html", pages: ["pages/index/index", "pages/detail/index","pages/ok/index"]))
+        let state = MiniProgramRuntimeState(launch: launch)
+        state.session = session
+        let loader: MiniProgramAssetLoader = { _, path in
+            if path.hasPrefix("/__publiclib__/") {
+                let data = try Self.libraryResource(String(path.dropFirst("/__publiclib__/".count)))
+                return .init(mime: "application/javascript", bodyBase64: data.base64EncodedString())
+            }
+            let text: String
+            switch path {
+            case "/__dual__/wx_config.json":
+                text = #"{"appId":"wx_unit","SDKVersion":"3.17.5","isIsolateContext":true,"isLazyLoad":false,"platform":"ios","preload":false,"debug":false,"host":{"env":"WeChat","version":402670880},"accountInfo":{"appId":"wx_unit","nickname":"Unit"},"appLaunchInfo":{"path":"pages/index/index","query":{},"scene":1001},"expt":{},"pages":["pages/index/index","pages/detail/index","pages/ok/index"],"subPackages":[{"root":"extra/","pages":["item"]},{"root":"feed/","name":"news","pages":["item"]}],"page":{"pages/index/index.html":{},"pages/detail/index.html":{},"pages/ok/index.html":{}},"global":{"window":{}}}"#
+            case "/app-service.js", "app-service.js":
+                text = """
+                App({onHide:function(){wx.setStorageSync("hidden","yes")},
+                  onShow:function(){if(wx.getStorageSync("hidden")==="yes") wx.setStorageSync("foreground","yes")},
+                  onLaunch:function() {
+                  wx.openSetting({withSubscriptions:true,success:function(r){
+                    wx.setStorageSync("settings_result",r.authSetting["scope.userInfo"] ? "yes" : "no");
+                    var items = (r.subscriptionsSetting || {}).itemSettings || {};
+                    wx.setStorageSync("sub_settings",items.notice==="acceptWithAudio" && items.blocked==="ban" &&
+                      items.SYS_MSG_TYPE_INTERACTIVE==="reject" ? "converted" : "bad");
+                    wx.getSetting({withSubscriptions:true,success:function(s){
+                      wx.setStorageSync("get_settings",s.authSetting["scope.camera"]===false &&
+                        s.authSetting["scope.userInfo"]===true && s.subscriptionsSetting.mainSwitch ? "merged" : "bad")
+                    },fail:function(){wx.setStorageSync("get_settings","fail")}});
+                    wx.hideShareMenu({success:function(){wx.setStorageSync("menu","hidden")},
+                                      fail:function(e){wx.setStorageSync("menu",e.errMsg)}});
+                    wx.authorize({scope:"scope.werun",success:function(){wx.setStorageSync("auth","granted")},
+                                 fail:function(e){wx.setStorageSync("auth",e.errMsg)}});
+                    wx.request({url:"https://not-allowed.invalid/",success:function(){wx.setStorageSync("net","unexpected")},
+                                fail:function(e){wx.setStorageSync("net",e.errMsg.indexOf("domain")>=0?"blocked":e.errMsg)}});
+                    var loaded=0;
+                    try {
+                      define("loader.js",function(require,module,exports) {
+                        module.exports=function(){return require.async("./feed/thing.js")};
+                      });
+                      var load=require("loader.js");
+                      function preload(){
+                        load().then(function(val){wx.setStorageSync("package_result",val==="feed" ? String(++loaded) : "bad")},
+                                    function(e){wx.setStorageSync("package_result",e.errMsg||e.message||"failed")})
+                      }
+                      preload();preload();
+                    } catch(e) {wx.setStorageSync("package_result",e.message||"unsupported")}
+                    wx.requestSubscribeMessage({tmplIds:["fixture_tpl"],success:function(s){
+                      wx.setStorageSync("subscription",s.fixture_tpl)
+                    },fail:function(){wx.setStorageSync("subscription",/TAP/.test(arguments[0].errMsg)?"gesture_required":"fail")}});
+                  }});
+                  var m=wx.getUpdateManager();
+                  m.onCheckForUpdate(function(r){wx.setStorageSync("version_result",r.hasUpdate?"new":"old")});
+                  m.onUpdateReady(function(){wx.setStorageSync("ready_result","ready");m.applyUpdate()});
+                }});
+                """
+            case "/visible.js":
+                text = #"var t=document.createElement("div"); t.innerText="offline fixture";document.body.append(t);"#
+            case "/feed/app-service.js", "feed/app-service.js":
+                text = #"define("feed/thing.js",function(require,module,exports){module.exports="feed"}); wx.setStorageSync("feed_service",String(Number(wx.getStorageSync("feed_service")||0)+1))"#
+            case "/broken.js": text = #"throw new Error("fixture failure")"#
+            default:
+                guard path.hasPrefix("/__dual__/page_scripts.json?") else { return nil }
+                text = path.contains("detail") ? #"{"scripts":["/broken.js"]}"# : #"{"scripts":["/visible.js"]}"#
+            }
+            return .init(mime: "application/javascript", bodyBase64: Data(text.utf8).base64EncodedString())
         }
-
-        let apps: [(name: String, appId: String, dir: String)] = [
-            ("Mutong", "wx3cfb04cf8eac2c37", "/Users/mac/.gemini/antigravity/brain/e29fbab8-59de-4d68-bdc7-8d133609ac5b/scratch/unpacked_all11/wx3cfb04cf8eac2c37"),
-            ("Luckin", "wx21c7506e98a2fe75", "/Users/mac/.gemini/antigravity/brain/e29fbab8-59de-4d68-bdc7-8d133609ac5b/scratch/unpacked_luckin"),
-            ("Meituan", "wx2c348cf579069f99", "/Users/mac/.gemini/antigravity/brain/e29fbab8-59de-4d68-bdc7-8d133609ac5b/scratch/iphone_mp_cache_v2/unpacked_meituan"),
-            ("TencentAnimation", "wxcfa496c3eca687e7", "/Users/mac/.gemini/antigravity/brain/e29fbab8-59de-4d68-bdc7-8d133609ac5b/scratch/unpacked_all11/wxcfa496c3eca687e7"),
-            ("ClassicPageFrame", "wxc3615ba7c5ae2ea2", "/Users/mac/.gemini/antigravity/brain/e29fbab8-59de-4d68-bdc7-8d133609ac5b/scratch/unpacked_all11/wxc3615ba7c5ae2ea2"),
-            ("TencentMeeting", "wx33fd6cdc62520063", "/Users/mac/.gemini/antigravity/brain/e29fbab8-59de-4d68-bdc7-8d133609ac5b/scratch/unpacked_all11/wx33fd6cdc62520063"),
-            ("FakeCouple", "wx82c71dba14b15acc", "/Users/mac/.gemini/antigravity/brain/e29fbab8-59de-4d68-bdc7-8d133609ac5b/scratch/iphone_mp_cache_v2/unpacked_cp_main"),
-        ]
-        for entry in apps {
-            guard FileManager.default.fileExists(atPath: "\(entry.dir)/app-config.json") else {
-                return
+        let checked = expectation(description: "single update check")
+        checked.assertForOverFulfill = true
+        let packageLoad = expectation(description: "one native load for duplicate preload and subsequent navigation")
+        packageLoad.assertForOverFulfill = true
+        let authorized = expectation(description: "one normalized scope sent to the bridge")
+        authorized.assertForOverFulfill = true
+        let applied = expectation(description: "single apply from updateApp")
+        applied.assertForOverFulfill = true
+        let bridge: MiniProgramBridgeHandler = { _, method, raw in
+            switch method {
+            case "getSetting": return .init(ok: true, resultJSON: #"{"errMsg":"getSetting:ok","authSetting":{"scope.userInfo":true}}"#)
+            case "loadSubPackage":
+                let body = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+                if body?["moduleName"] as? String == "/feed/" {
+                    packageLoad.fulfill()
+                    try? await Task.sleep(for:.milliseconds(20))
+                    return .init(ok:true,resultJSON:#"{"errMsg":"loadSubPackage:ok","moduleName":"/feed/","root":"feed","serviceScripts":["/feed/app-service.js"],"pageConfigs":{"feed/item.html":{"window":{"navigationBarTitleText":"Feed"}}}}"#)
+                }
+                return .init(ok: false, resultJSON: #"{"errMsg":"loadSubPackage:fail unavailable"}"#)
+            case "authorize":
+                let body = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+                XCTAssertEqual(body?["scope"] as? String, "scope.werun")
+                authorized.fulfill()
+                return .init(ok: true, resultJSON: #"{"errMsg":"authorize:ok"}"#)
+            case "operateWXData":
+                let params = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+                let envelope = (params?["data"] as? [String: Any]) ?? (params?["data"] as? String).flatMap {
+                    try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+                }
+                if envelope?["api_name"] as? String == "webapi_getuserallappauth" {
+                    return .init(ok: true, resultJSON: #"{"errMsg":"operateWXData:ok","data":"{\"err_code\":0,\"data\":{\"auth_item\":[{\"scope\":\"scope.userInfo\",\"state\":1},{\"scope\":\"scope.camera\",\"state\":1}],\"sub_msg_switch\":1,\"sub_msg_list\":[{\"template_id\":\"notice\",\"setting_status\":1,\"is_accept_with_audio\":1},{\"template_id\":\"blocked\",\"ban_flag\":1},{\"sys_msg_type\":1,\"setting_status\":0}]}}"}"#)
+                }
+                XCTAssertNotEqual(envelope?["api_name"] as? String, "webapi_subscribe_msg",
+                                  "no RPC is allowed without a user tap")
+                return .init(ok: false, resultJSON: #"{"errMsg":"operateWXData:fail offline fixture"}"#)
+            case "checkUpdate":
+                checked.fulfill()
+                return .init(ok: true, resultJSON: #"{"errMsg":"checkUpdate:ok","hasUpdate":true,"version":2}"#)
+            default: return .init(ok: false, resultJSON: #"{"errMsg":"\#(method):fail offline fixture"}"#)
             }
         }
+        let coord = MiniProgramDualRuntimeCoordinator(session: session, state: state, assetLoader: loader,
+            bridgeHandler: bridge, onClose: {}, onApplyUpdate: { applied.fulfill() })
+        let root = MiniProgramKVStore.accountRootDirectory(accountUsername: launch.accountUsername)
+        let win = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 390, height: 844),
+                           styleMask: [.borderless], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        defer { coord.teardown(); win.close(); try? FileManager.default.removeItem(at: root) }
+        await coord.launch()
+        let page = try XCTUnwrap(coord.currentPage, state.errorMessage ?? "missing initial page")
+        win.contentView?.addSubview(page.webView)
+        let appliedPolicy = try await page.webView.evaluateJavaScript(
+            #"document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content || ''"#) as? String
+        XCTAssertEqual(appliedPolicy,MiniProgramNetworkPolicy(.init()).pageContentPolicy)
+        // A data URL is a valid image source, but never executable page code.
+        // This exercises the actual WebKit policy without opening a connection.
+        let checkPolicy = """
+            return await new Promise(resolve=>{
+              const s = document.createElement("script");
+              s.onerror=()=>{s.remove(); resolve(!window.offlineExternalScript)};
+              s.onload=()=>{s.remove(); resolve(false)};
+              s.src="data:text/javascript,window.offlineExternalScript%3Dtrue";
+              document.head.appendChild(s);
+              setTimeout(()=>resolve(false),1000);
+            })
+            """
+        let blocked: Bool = await withCheckedContinuation { waiter in
+            page.webView.callAsyncJavaScript(checkPolicy, arguments:[:], in:nil, in:.page) { result in
+                if case .success(let value) = result {
+                    waiter.resume(returning:(value as? NSNumber)?.boolValue == true)
+                } else { waiter.resume(returning:false) }
+            }
+        }
+        XCTAssertTrue(blocked)
+        for _ in 0..<100 where !state.showPermissionsSheet || state.permissionsLoading {
+            try await Task.sleep(for: .milliseconds(35))
+        }
+        XCTAssertTrue(state.showPermissionsSheet, "\(state.diagnosticLogs.suffix(3))")
+        XCTAssertEqual(state.subscriptionSnapshot?.items.count,3)
+        state.localScopeOverrides["scope.camera"] = false
+        coord.permissions.closeSettings()
+        XCTAssertNil(state.subscriptionSnapshot)
+        // Automatic subscriptions must be rejected by the real JS gesture
+        // gate. The host tests cover a reviewed choice and its server receipt.
+        await fulfillment(of: [checked, authorized, packageLoad], timeout: 5)
+        for _ in 0..<60 where state.modalAlert == nil { try await Task.sleep(for: .milliseconds(35)) }
+        if let modal = state.modalAlert {
+            XCTAssertFalse(modal.showCancel)
+            state.modalAlert = nil
+            coord.resolveModal(callbackId: modal.callbackId, confirm: true, content: nil)
+        }
+        await fulfillment(of: [applied], timeout: 2)
+        XCTAssertNil(state.hostConsent)
+        for _ in 0..<60 {
+            let value = coord.handleSyncJSAPI(event: "getStorage", params: ["key":"ready_result"])
+            if value?["data"] as? String == "ready", state.webContentReady,
+               coord.handleSyncJSAPI(event: "getStorage", params: ["key":"subscription"])?["data"] != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        for (key, expected) in [("settings_result","yes"), ("version_result","new"), ("ready_result","ready"),
+                                ("get_settings","merged"), ("subscription","gesture_required"), ("sub_settings","converted"),
+                                ("auth","granted"), ("net","blocked"), ("menu","hidden"), ("package_result","2")] {
+            let value = coord.handleSyncJSAPI(event: "getStorage", params: ["key":key])
+            XCTAssertEqual(value?["data"] as? String, expected, "\(key): \(state.diagnosticLogs.suffix(3))")
+        }
+        XCTAssertTrue(state.webContentReady)
+        XCTAssertFalse(state.menu.conversation)
+        XCTAssertFalse(state.menu.timeline)
+        XCTAssertFalse(state.diagnosticLogs.contains { $0.contains("reduce is not a function") })
+        let badScript = await coord.redirectTo(url: "pages/detail/index")
+        let missing = await coord.navigateTo(url: "/missing")
+        let missingModule = await coord.navigateTo(url: "/extra/item")
+        XCTAssertFalse(badScript)
+        XCTAssertFalse(missing)
+        XCTAssertFalse(missingModule)
+        XCTAssertTrue(coord.currentPage === page)
+        XCTAssertEqual(state.pageDepth, 1)
+        XCTAssertFalse(coord.navigateBack())
+        let pushed = await coord.navigateTo(url: "pages/ok/index?k=a=b")
+        XCTAssertTrue(pushed)
+        XCTAssertEqual(state.pageDepth, 2)
+        XCTAssertTrue(state.menu.conversation)
+        XCTAssertTrue(coord.navigateBack())
+        XCTAssertTrue(coord.currentPage === page)
+        XCTAssertFalse(state.menu.conversation)
+        XCTAssertEqual(state.pageDepth, 1)
+        let news = await coord.navigateTo(url: "feed/item")
+        XCTAssertTrue(news)
+        XCTAssertEqual(state.navigationTitle,"Feed")
+        XCTAssertTrue(coord.navigateBack())
+        XCTAssertTrue(coord.currentPage === page)
+        XCTAssertEqual(coord.handleSyncJSAPI(event:"getStorage",params:["key":"feed_service"])?["data"] as? String,"1")
+        coord.notifyAppBackground()
+        coord.notifyAppForeground()
+        for key in ["hidden","foreground"] {
+            for _ in 0..<40 {
+                if coord.handleSyncJSAPI(event: "getStorage", params: ["key":key])?["data"] as? String == "yes" { break }
+                try await Task.sleep(for: .milliseconds(35))
+            }
+            XCTAssertEqual(coord.handleSyncJSAPI(event: "getStorage", params: ["key":key])?["data"] as? String, "yes", key)
+        }
+    }
+
+    private struct UnpackedFixture: Sendable {
+        let dir: URL
+        var appID: String { dir.lastPathComponent }
+
+        static func find(in root: URL) throws -> [Self] {
+            let dirs = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
+                                                                    options: .skipsHiddenFiles)
+            return dirs.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap { dir in
+                guard dir.lastPathComponent.range(of: #"^wx[0-9a-f]{16}$"#, options: .regularExpression) != nil,
+                      let flags = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                      flags.isDirectory == true, flags.isSymbolicLink == false else { return nil }
+                let candidate = Self(dir: dir)
+                return candidate.file("app-config.json") == nil ? nil : candidate
+            }
+        }
+
+        /// An unpacked app must not cause the test loader to read adjacent
+        /// files, including through symlinks below an otherwise permitted root.
+        func file(_ path: String, folder: Bool = false) -> URL? {
+            guard !path.isEmpty, path.utf8.count <= 2048, !path.contains("\0"), !path.contains("\\"),
+                  !path.contains(":") else { return nil }
+            let parts = path.split(separator: "/")
+            guard !parts.isEmpty, parts.count <= 64 else { return nil }
+            var url = dir
+            for part in parts {
+                guard part != "..", part != "." else { return nil }
+                url.appendPathComponent(String(part))
+                guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return nil }
+            }
+            if folder {
+                return (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true ? url : nil
+            }
+            guard let flags = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  flags.isRegularFile == true, let length = flags.fileSize, length <= 100 * 1024 * 1024 else { return nil }
+            return url
+        }
+
+        func children(_ parent: String) -> [String] {
+            guard let base = parent == "/" ? dir : file(parent, folder: true) else { return [] }
+            return ((try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []).sorted()
+        }
+
+        func nonempty(_ name: String) -> Bool {
+            guard let url = file(name), let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+                return false
+            }
+            return size > 0
+        }
+    }
+
+    @MainActor
+    func testUnpackedFixtureDiscoveryIsolationAndMixedRendererOffline() async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dir = root.appendingPathComponent("wx0011223344556677", isDirectory: true)
+        try manager.createDirectory(at: dir.appendingPathComponent("pages/entry"), withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let files = [
+            "app-config.json": """
+                {"entryPagePath":"pages/entry/main.html","renderer":"skyline","pages":["pages/entry/main"],
+                 "page":{"pages/entry/main.html":{}},"global":{"window":{}}}
+                """,
+            "app-service.js": """
+                App({});
+                __wxRoute="pages/entry/main";__wxRouteBegin=true;
+                Page({data:{message:"Fixture page is using an actual component rather than a mock success document."}});
+                """,
+            "webview.app.js": "window.fixtureParts = ['app'];",
+            "chunk_example.webview.js": "window.fixtureParts.push('chunk');",
+            "pages/entry/main.html": "<html><body></body></html>",
+            "pages/entry/main.webview.js": """
+                if (window.fixtureParts.join() === 'app,chunk') {
+                  window.__wxAppCode__["pages/entry/main.wxml"] = function(env){
+                    return {tag:"wx-page",attr:{},children:[{tag:"wx-view",attr:{class:"offline"},
+                            children:[String(env.message?.__value__??env.message)]}]}
+                  };
+                  window.__wxAppCode__["pages/entry/main.wxss"] = function(){};
+                }
+                """
+        ]
+        for (path, data) in files { try Data(data.utf8).write(to: dir.appendingPathComponent(path)) }
+        try manager.createSymbolicLink(at: root.appendingPathComponent("wx1122334455667788"), withDestinationURL: dir)
+        try manager.createSymbolicLink(at: dir.appendingPathComponent("alias"), withDestinationURL: dir)
+        let found = try UnpackedFixture.find(in: root)
+        XCTAssertEqual(found.map(\.appID), ["wx0011223344556677"])
+        let fixture = try XCTUnwrap(found.first)
+        XCTAssertNil(fixture.file("alias/app-config.json"))
+        XCTAssertNil(fixture.file("../wx0011223344556677/app-config.json"))
+        XCTAssertNil(fixture.file("file:///untouched.txt"))
+        try await runUnpackedFixtures(at: root)
+    }
+
+    @MainActor
+    func testDualRuntimeCoordinatorE2EOnRealCommercialMiniPrograms() async throws {
+        // External commercial fixtures are opt-in. Each child is named by its app id.
+        guard let root = ProcessInfo.processInfo.environment["MINIPROGRAM_FIXTURE_ROOT"], !root.isEmpty else {
+            throw XCTSkip("Set MINIPROGRAM_FIXTURE_ROOT to an authorized unpacked fixture directory")
+        }
+        try await runUnpackedFixtures(at: URL(fileURLWithPath: root, isDirectory: true))
+    }
+
+    @MainActor
+    private func runUnpackedFixtures(at root: URL) async throws {
+        let catalogue = [
+            ("Mutong", "wx3cfb04cf8eac2c37"), ("Luckin", "wx21c7506e98a2fe75"),
+            ("Meituan", "wx2c348cf579069f99"), ("TencentAnimation", "wxcfa496c3eca687e7"),
+            ("ClassicPageFrame", "wxc3615ba7c5ae2ea2"), ("TencentMeeting", "wx33fd6cdc62520063"),
+            ("FakeCouple", "wx82c71dba14b15acc")
+        ]
+        let apps = try UnpackedFixture.find(in: root).map { fixture in
+            let name = catalogue.first { $0.1 == fixture.appID }?.0 ?? fixture.appID
+            return (name: name, appId: fixture.appID, fixture: fixture)
+        }
+        XCTAssertFalse(apps.isEmpty, "Expected an authorized wx<AppID>/app-config.json below the fixture root")
 
         @Sendable nonisolated func extractHtmlScripts(_ html: String) -> String {
             var bodies: [String] = []
@@ -203,17 +528,15 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
             return bodies.joined(separator: "\n")
         }
 
-        func makeAssetLoader(dir: String, appId: String, appConfigObj: [String: Any]) -> MiniProgramAssetLoader {
+        func makeAssetLoader(fixture: UnpackedFixture, appId: String, appConfigObj: [String: Any]) -> MiniProgramAssetLoader {
             return { _, path in
                 let parts = path.split(separator: "?", maxSplits: 1)
-                let clean = String(parts[0])
+                guard let first = parts.first else { return nil }
+                let clean = String(first)
                 let queryStr = parts.count > 1 ? String(parts[1]) : ""
                 if clean.hasPrefix("/__publiclib__/") {
                     let name = String(clean.dropFirst("/__publiclib__/".count))
-                    let primary = "\(libDir)/\(name)"
-                    let fallback = "/Users/mac/Documents/wechat/litetalk-ios/rust/crates/wechat-ext-miniprogram/assets/publiclib/\(name)"
-                    let chosen = FileManager.default.fileExists(atPath: primary) ? primary : fallback
-                    let data = try Data(contentsOf: URL(fileURLWithPath: chosen))
+                    let data = try Self.libraryResource(name)
                     return MiniProgramAssetPayload(
                         mime: name.hasSuffix(".html") ? "text/html" : "application/javascript",
                         bodyBase64: data.base64EncodedString()
@@ -227,7 +550,10 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
                     cfg["appId"] = appId
                     cfg["SDKVersion"] = "3.17.5"
                     cfg["isIsolateContext"] = true
-                    cfg["isLazyLoad"] = FileManager.default.fileExists(atPath: "\(dir)/common.app.js") || FileManager.default.fileExists(atPath: "\(dir)/appservice.app.js")
+                    let common = fixture.nonempty("common.app.js")
+                    cfg["isLazyLoad"] = (common && fixture.nonempty("appservice.app.js")) ||
+                        (!fixture.nonempty("app-service.js") && (appConfigObj["lazyCodeLoading"] as? String == "requiredComponents"
+                            || (common && fixture.nonempty("webview.app.js"))))
                     cfg["preload"] = false
                     cfg["debug"] = false
                     cfg["host"] = ["env": "WeChat", "version": 402670880]
@@ -271,60 +597,61 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
                         pkgRoots.append("/")
                     }
 
-                    let hasNonEmpty: (String) -> Bool = { p in
-                        let rel = p.hasPrefix("/") ? String(p.dropFirst()) : p
-                        if let attrs = try? FileManager.default.attributesOfItem(atPath: "\(dir)/\(rel)"),
-                           let sz = attrs[.size] as? NSNumber {
-                            return sz.intValue > 0
-                        }
-                        return false
-                    }
-                    let isLazy = FileManager.default.fileExists(atPath: "\(dir)/common.app.js")
-                        && FileManager.default.fileExists(atPath: "\(dir)/webview.app.js")
                     var scripts: [String] = []
-                    let pushUnique: (String) -> Void = { item in
-                        if !scripts.contains(item) { scripts.append(item) }
+                    func push(_ name: String) { if !scripts.contains(name) { scripts.append(name) } }
+                    func inline(_ name: String) -> Bool {
+                        guard let file = fixture.file(name), let html = try? String(contentsOf: file, encoding: .utf8)
+                        else { return false }
+                        return !extractHtmlScripts(html).isEmpty
                     }
 
-                    if isLazy {
-                        for p in pkgRoots {
-                            let wxss = "\(p)app-wxss.js"
-                            let pfHtml = "\(p)page-frame.html"
-                            if hasNonEmpty(wxss) { pushUnique(wxss) }
-                            else if hasNonEmpty(pfHtml) { pushUnique("/__dual__/html_script\(pfHtml)") }
-                            let common = "\(p)common.app.js"
-                            let webview = "\(p)webview.app.js"
-                            if hasNonEmpty(common) { pushUnique(common) }
-                            if hasNonEmpty(webview) { pushUnique(webview) }
-                        }
-                    } else {
-                        for p in pkgRoots {
-                            let pfJs = "\(p)page-frame.js"
-                            let pfHtml = "\(p)page-frame.html"
-                            let wxss = "\(p)app-wxss.js"
-                            if hasNonEmpty(pfJs) { pushUnique(pfJs) }
-                            if hasNonEmpty(pfHtml) { pushUnique("/__dual__/html_script\(pfHtml)") }
-                            if hasNonEmpty(wxss) { pushUnique(wxss) }
-                        }
-                        if !route.isEmpty {
-                            let pageHtml = "/\(route).html"
-                            let pageWv = "/\(route).webview.js"
-                            if hasNonEmpty(pageHtml) { pushUnique("/__dual__/html_script\(pageHtml)") }
-                            else if hasNonEmpty(pageWv) { pushUnique(pageWv) }
+                    // Mirror collect_dual_page_scripts: decide per package, not
+                    // from the presence of common.app.js at the top level.
+                    var lazy = false
+                    for p in pkgRoots {
+                        let style = p + "app-wxss.js", html = p + "page-frame.html"
+                        let common = p + "common.app.js", view = p + "webview.app.js"
+                        let frame = [p + "page-frame.js", p + "pageframe.js"].first(where: fixture.nonempty)
+                        let split = fixture.nonempty(view), shared = fixture.nonempty(common)
+                        if !split || !shared {
+                            if let frame { push(frame) }
+                            else if inline(html) { push("/__dual__/html_script" + html) }
+                        } else if !fixture.nonempty(style), inline(html) { push("/__dual__/html_script" + html) }
+                        if fixture.nonempty(style) { push(style) }
+                        if split && (shared || frame == nil) {
+                            if shared { push(common); lazy = true }
+                            push(view)
+                            if !shared {
+                                for name in fixture.children(p) where name.hasPrefix("chunk_") &&
+                                    name.hasSuffix(".webview.js") && fixture.nonempty(p + name) { push(p + name) }
+                            }
                         }
                     }
-
+                    let html = "/\(route).html", view = "/\(route).webview.js"
+                    if inline(html) { push("/__dual__/html_script" + html) }
+                    else if fixture.nonempty(view) { push(view) }
+                    for provider in fixture.children("/__plugins__") {
+                        let prefix = "/__plugins__/\(provider)/"
+                        let names = ["app-wxss.js", "page-frame.js", "pageframe.js"].map { prefix + $0 }
+                            .filter(fixture.nonempty)
+                        for name in names { push(name) }
+                        if names.isEmpty {
+                            if inline(prefix + "page-frame.html") { push("/__dual__/html_script" + prefix + "page-frame.html") }
+                            else if fixture.nonempty(prefix + "webview.app.js") { push(prefix + "webview.app.js") }
+                        }
+                    }
+                    let base = matchedRoot.map { "/\($0)/" } ?? ""
+                    let renderer = MiniProgramWebRenderer(route: route, root: base, requested: nil, config: appConfigObj)
                     let plan: [String: Any] = [
-                        "subpackageRoot": matchedRoot.map { "/\($0)/" } ?? "",
-                        "scripts": scripts
+                        "subpackageRoot": base, "route": route, "isLazy": lazy,
+                        "requestedRenderer": renderer.skyline ? "skyline" : "webview", "scripts": scripts
                     ]
                     let data = try JSONSerialization.data(withJSONObject: plan)
                     return MiniProgramAssetPayload(mime: "application/json", bodyBase64: data.base64EncodedString())
                 }
                 if clean.hasPrefix("/__dual__/html_script/") {
                     let relPath = String(clean.dropFirst("/__dual__/html_script/".count))
-                    let full = URL(fileURLWithPath: dir).appendingPathComponent(relPath)
-                    if let raw = try? Data(contentsOf: full),
+                    if let full = fixture.file(relPath), let raw = try? Data(contentsOf: full),
                        let html = String(data: raw, encoding: .utf8) {
                         let js = extractHtmlScripts(html)
                         return MiniProgramAssetPayload(mime: "application/javascript", bodyBase64: Data(js.utf8).base64EncodedString())
@@ -332,8 +659,7 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
                     return MiniProgramAssetPayload(mime: "application/javascript", bodyBase64: "")
                 }
                 let rel = clean.hasPrefix("/") ? String(clean.dropFirst()) : clean
-                let full = URL(fileURLWithPath: dir).appendingPathComponent(rel)
-                if let data = try? Data(contentsOf: full) {
+                if let full = fixture.file(rel), let data = try? Data(contentsOf: full) {
                     let mime = clean.hasSuffix(".js") ? "application/javascript" : (clean.hasSuffix(".json") ? "application/json" : "application/octet-stream")
                     return MiniProgramAssetPayload(mime: mime, bodyBase64: data.base64EncodedString())
                 }
@@ -342,8 +668,8 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
         }
 
         for entry in apps {
-            let cfgData = try Data(contentsOf: URL(fileURLWithPath: "\(entry.dir)/app-config.json"))
-            let cfgObj = (try JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] ?? [:]
+            let cfgData = try Data(contentsOf: XCTUnwrap(entry.fixture.file("app-config.json")))
+            let cfgObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: cfgData) as? [String: Any])
             let pages = cfgObj["pages"] as? [String] ?? ["pages/index/index"]
             let entryPath = (cfgObj["entryPagePath"] as? String) ?? pages.first ?? "pages/index/index"
 
@@ -367,8 +693,10 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
                 pagePath: entryPath,
                 scene: 1001,
                 title: entry.name,
-                accountUsername: "wxid_e2e_test"
+                accountUsername: "offline_fixture_" + UUID().uuidString
             )
+            let storageRoot = MiniProgramKVStore.accountRootDirectory(accountUsername: launch.accountUsername)
+            defer { try? FileManager.default.removeItem(at: storageRoot) }
             let session = MiniProgramSessionHandle(
                 sessionId: "e2e_\(entry.appId)",
                 bootUrl: "wxapp://\(entry.appId)/page-frame.html",
@@ -377,18 +705,13 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
                 appConfig: appConfig
             )
             let state = MiniProgramRuntimeState(launch: launch)
-            let loader = makeAssetLoader(dir: entry.dir, appId: entry.appId, appConfigObj: cfgObj)
+            let loader = makeAssetLoader(fixture: entry.fixture, appId: entry.appId, appConfigObj: cfgObj)
             let bridge: MiniProgramBridgeHandler = { _, method, _ in
-                if method == "login" {
-                    return MiniProgramBridgeResult(ok: true, resultJSON: #"{"errMsg":"login:ok","code":"e2e_code"}"#)
-                }
+                // No live session or blanket :ok for unimplemented business APIs.
                 if method == "getSetting" {
-                    return MiniProgramBridgeResult(ok: true, resultJSON: #"{"errMsg":"getSetting:ok","authSetting":{"scope.userInfo":true},"subscriptionsSetting":{"mainSwitch":true,"itemSettings":{}}}"#)
+                    return MiniProgramBridgeResult(ok: true, resultJSON: #"{"errMsg":"getSetting:ok","authSetting":{}}"#)
                 }
-                if method == "checkSession" {
-                    return MiniProgramBridgeResult(ok: true, resultJSON: #"{"errMsg":"checkSession:ok"}"#)
-                }
-                return MiniProgramBridgeResult(ok: true, resultJSON: #"{"errMsg":"\#(method):ok"}"#)
+                return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"\#(method):fail offline fixture"}"#)
             }
 
             let coord = MiniProgramDualRuntimeCoordinator(
@@ -407,11 +730,11 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
                 defer: false
             )
             win.isReleasedWhenClosed = false
+            defer { coord.teardown(); win.close() }
             await coord.launch()
 
             guard let initialWV = coord.currentPage?.webView else {
                 XCTFail("[\(entry.name)] missing currentPage, error: \(state.errorMessage ?? "nil"), logs: \(state.diagnosticLogs)")
-                coord.teardown()
                 continue
             }
             initialWV.frame = NSRect(x: 0, y: 0, width: 390, height: 844)
@@ -518,7 +841,7 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
                 coord.navigateBack(delta: 1)
                 XCTAssertEqual(state.pageDepth, 1)
 
-                let kvDir = MiniProgramKVStore.defaultRootDirectory(accountUsername: "wxid_e2e_test", appId: entry.appId)
+                let kvDir = MiniProgramKVStore.defaultRootDirectory(accountUsername: launch.accountUsername, appId: entry.appId)
                 let kv = MiniProgramKVStore(rootDirectory: kvDir, fileName: "kv_storage.json")
                 kv.set(storageId: 0, key: "e2e_persist", data: "ok_123", dataType: "String")
                 kv.flushSync()
@@ -546,8 +869,6 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
                 XCTAssertEqual(state.activeRoute, secondTab)
             }
 
-            coord.teardown()
-            win.close()
         }
     }
 
@@ -1016,10 +1337,12 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
         let fs = MiniProgramFileSystem(rootDirectory: tmp) { _ in nil }
-        let nm = MiniProgramNetworkManager(fileSystem: fs, appId: "wxdefertest", appVersion: 1) { _, _ in }
+        var meta = MiniProgramMetadata(appId: "wxdefertest")
+        meta.requestDomains = ["https://test.invalid"]
+        let nm = MiniProgramNetworkManager(fileSystem: fs, appId: "wxdefertest", appVersion: 1, metadata: meta) { _, _ in }
         let payload = Data([0x08, 0x96, 0x01, 0xFF]).base64EncodedString()
         let res = nm.createRequestTask(params: [
-            "url": "https://kimi.moonshot.cn/api/chat",
+            "url": "https://test.invalid/api/chat",
             "method": "POST",
             "enableChunked": true,
             "__nativeBuffers__": [
@@ -1030,7 +1353,7 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
         XCTAssertEqual(res["errMsg"] as? String, "createRequestTask:ok")
         let tid = res["requestTaskId"] as? String ?? ""
         XCTAssertFalse(tid.isEmpty)
-        nm.resumeRequestTask(taskId: tid)
+        // This test must stay offline; cancel while suspended.
         _ = nm.operateRequestTask(params: ["requestTaskId": tid, "operationType": "abort"])
         nm.cancelAll()
     }

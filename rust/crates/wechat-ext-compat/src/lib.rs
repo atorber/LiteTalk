@@ -1,5 +1,4 @@
-//! Decoupled non-upstream helpers and upstream `4.0.0-beta.2` desktop-aligned
-//! codecs/projections.
+//! iOS-specific projections and guarded adapters for upstream protocol operations.
 
 pub mod app_msg_types;
 pub mod business_contacts;
@@ -21,6 +20,7 @@ pub mod still_image;
 pub mod upload_reconcile;
 pub mod webview_a8key;
 pub mod wxgf_ext;
+pub mod xml_read;
 
 #[cfg(test)]
 mod tests {

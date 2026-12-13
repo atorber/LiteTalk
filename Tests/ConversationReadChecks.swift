@@ -34,6 +34,8 @@ private final class ReadDriver: ConversationReadDriver {
 @MainActor @main
 private enum ConversationReadChecks {
     static func main() async {
+        precondition(!ConversationReadBoundary.validThread("colleague@openim"))
+        precondition(ConversationReadBoundary.validThread("team@im.chatroom"))
         let peer = "peer"
         let room = "team@im.chatroom"
         let account = "self_user"

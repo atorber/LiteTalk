@@ -1,4 +1,3 @@
-use crate::guarded_client::NativeClientGuardedExt;
 use crate::native_session::SessionError;
 use serde::Deserialize;
 use std::io::Cursor;
@@ -71,6 +70,7 @@ pub(crate) struct Job {
     profile: HttpProfile,
     source: Option<wechat_ext_moments::MomentMediaSource>,
     channels: Option<(
+        Arc<crate::channels_playback::TicketCache>,
         wechat_protocol::ChannelsPost,
         wechat_protocol::NativeClient,
         Arc<wechat_ext_rpc::ExtensionRpcSession>,
@@ -101,6 +101,7 @@ impl Job {
         }
     }
     pub fn channels(
+        tickets: Arc<crate::channels_playback::TicketCache>,
         post: wechat_protocol::ChannelsPost,
         client: wechat_protocol::NativeClient,
         rpc: Arc<wechat_ext_rpc::ExtensionRpcSession>,
@@ -110,7 +111,7 @@ impl Job {
     ) -> Self {
         Self {
             source: None,
-            channels: Some((post, client, rpc, transport)),
+            channels: Some((tickets, post, client, rpc, transport)),
             comment_emoji: None,
             preview: false,
             lease,
@@ -158,92 +159,22 @@ impl Job {
             MAX_BYTES
         };
         let fetch = async {
-            if let Some((post, client, rpc, transport)) = &self.channels {
+            if let Some((tickets, post, client, rpc, transport)) = &self.channels {
                 let fence_current = current.clone();
                 let fence = move || {
                     anyhow::ensure!(fence_current(), "Moments Channels scope ended");
                     Ok(())
                 };
-                let page = client
-                    .channels_page_guarded(post, fence.clone())
+                let limit = crate::channels_playback::MAX_BYTES;
+                let video = crate::channels_playback::resolve_video(tickets, client, rpc, post, &fence)
                     .await
-                    .map_err(|_| Failure::new("media_channels", "resolve"))?;
-                let upstream_material = match client.channels_ticket_guarded(fence.clone()).await {
-                    Ok(ticket) => {
-                        match client
-                            .channels_media_guarded(post, &ticket, &page, fence.clone())
-                            .await
-                        {
-                            Ok(material) => Ok(material),
-                            Err(err) => Err(err),
-                        }
-                    }
-                    Err(err) => Err(err),
-                };
-                drop(page);
-                match upstream_material {
-                    Ok(material) => {
-                        match wechat_protocol::media::fetch_channels_video_async(
-                            &material,
-                            crate::channels_playback::MAX_BYTES,
-                            transport.http.as_ref(),
-                            |_, _| fence(),
-                        )
-                        .await
-                        {
-                            Ok(video) => {
-                                fence().map_err(|_| Failure::from(SessionError::Terminal))?;
-                                Ok::<_, Failure>(video.bytes)
-                            }
-                            Err(err) if is_lenient_channels_fallback_error(&err) => {
-                                let lenient =
-                                    wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
-                                        rpc,
-                                        post,
-                                        crate::channels_playback::MAX_BYTES,
-                                        &fence,
-                                    )
-                                    .await
-                                    .map_err(classify_channels_resolve_error)?;
-                                let bytes =
-                                    wechat_ext_compat::channels_ext::fetch_lenient_channels_video_async(
-                                        &lenient,
-                                        crate::channels_playback::MAX_BYTES,
-                                        transport.http.as_ref(),
-                                        |_, _| fence(),
-                                    )
-                                    .await
-                                    .map_err(classify_channels_download_error)?;
-                                fence().map_err(|_| Failure::from(SessionError::Terminal))?;
-                                Ok(bytes)
-                            }
-                            Err(err) => Err(classify_channels_download_error(err)),
-                        }
-                    }
-                    Err(err) if is_lenient_channels_fallback_error(&err) => {
-                        let lenient =
-                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
-                                rpc,
-                                post,
-                                crate::channels_playback::MAX_BYTES,
-                                &fence,
-                            )
-                            .await
-                            .map_err(classify_channels_resolve_error)?;
-                        let bytes =
-                            wechat_ext_compat::channels_ext::fetch_lenient_channels_video_async(
-                                &lenient,
-                                crate::channels_playback::MAX_BYTES,
-                                transport.http.as_ref(),
-                                |_, _| fence(),
-                            )
-                            .await
-                            .map_err(classify_channels_download_error)?;
-                        fence().map_err(|_| Failure::from(SessionError::Terminal))?;
-                        Ok(bytes)
-                    }
-                    Err(err) => Err(classify_channels_resolve_error(err)),
-                }
+                    .map_err(classify_channels_resolve_error)?;
+                let bytes = video
+                    .fetch(limit, transport.http.as_ref(), |_, _| fence())
+                    .await
+                    .map_err(classify_channels_download_error)?;
+                fence().map_err(|_| Failure::from(SessionError::Terminal))?;
+                Ok::<_, Failure>(bytes)
             } else {
                 Err(Failure::new("media_channels", "resolve"))
             }
@@ -299,7 +230,7 @@ impl Job {
         scope: Arc<AtomicBool>,
         transfer: Arc<AtomicBool>,
     ) -> Result<(u64, String, &'static str), Failure> {
-        if let Some((post, client, rpc, transport)) = &self.channels {
+        if let Some((tickets, post, client, rpc, transport)) = &self.channels {
             let lease = self.lease.clone();
             let current = move || {
                 lease.current()
@@ -316,74 +247,11 @@ impl Job {
                 Ok(())
             };
             let resolve = async {
-                let page = client
-                    .channels_page_guarded(post, fence.clone())
+                crate::channels_playback::resolve_video(tickets, client, rpc, post, &fence)
                     .await
-                    .map_err(|_| Failure::new("media_channels", "resolve"))?;
-                let upstream_material = match client.channels_ticket_guarded(fence.clone()).await {
-                    Ok(ticket) => {
-                        client
-                            .channels_media_guarded(post, &ticket, &page, fence.clone())
-                            .await
-                    }
-                    Err(err) => Err(err),
-                };
-                drop(page);
-                match upstream_material {
-                    Ok(material) => {
-                        let (raw_url, token) = material.transport();
-                        match wechat_ext_compat::channels_ext::normalize_channels_video_url(
-                            raw_url, token,
-                        ) {
-                            Ok(url) => {
-                                let advertised = material.file_size.or(material.cdn_file_size);
-                                if advertised.is_some_and(|sz| {
-                                    sz > crate::channels_playback::MAX_BYTES as u64
-                                }) {
-                                    let lenient =
-                                        wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
-                                            rpc,
-                                            post,
-                                            crate::channels_playback::MAX_BYTES,
-                                            &fence,
-                                        )
-                                        .await
-                                        .map_err(classify_channels_resolve_error)?;
-                                    Ok((lenient.url, lenient.decode_key, lenient.file_size))
-                                } else {
-                                    Ok((url, material.decode_key(), advertised))
-                                }
-                            }
-                            Err(_) => {
-                                let lenient =
-                                    wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
-                                        rpc,
-                                        post,
-                                        crate::channels_playback::MAX_BYTES,
-                                        &fence,
-                                    )
-                                    .await
-                                    .map_err(classify_channels_resolve_error)?;
-                                Ok((lenient.url, lenient.decode_key, lenient.file_size))
-                            }
-                        }
-                    }
-                    Err(err) if is_lenient_channels_fallback_error(&err) => {
-                        let lenient =
-                            wechat_ext_compat::channels_ext::resolve_channels_media_lenient(
-                                rpc,
-                                post,
-                                crate::channels_playback::MAX_BYTES,
-                                &fence,
-                            )
-                            .await
-                            .map_err(classify_channels_resolve_error)?;
-                        Ok((lenient.url, lenient.decode_key, lenient.file_size))
-                    }
-                    Err(err) => Err(classify_channels_resolve_error(err)),
-                }
+                    .map_err(classify_channels_resolve_error)
             };
-            let (url, decode_key, advertised) = tokio::select! {
+            let video = tokio::select! {
                 res = tokio::time::timeout(std::time::Duration::from_secs(60), resolve) => {
                     res.map_err(|_| Failure::new("media_channels", "resolve"))??
                 }
@@ -396,9 +264,7 @@ impl Job {
                 .await
                 .map_err(|_| Failure::from(SessionError::MediaStorage))?;
             let stream_fut = wechat_ext_compat::channels_ext::stream_channels_video_to_file_async(
-                &url,
-                decode_key,
-                advertised,
+                &video,
                 crate::channels_playback::MAX_BYTES,
                 transport.http.as_ref(),
                 std_file,
@@ -460,15 +326,6 @@ impl Job {
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_SOURCE: usize = 12 * 1024 * 1024;
 
-fn is_lenient_channels_fallback_error(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}");
-    text.contains("channels_route_unsupported")
-        || text.contains("channels_unsupported_media")
-        || text.contains("channels_detail_unreadable")
-        || text.contains("channels_post_unavailable")
-        || text.contains("channels_media_too_large")
-}
-
 fn classify_channels_resolve_error(error: anyhow::Error) -> Failure {
     let text = format!("{error:#}");
     if text.contains("channels_media_too_large") {
@@ -523,151 +380,111 @@ fn decode_comment_emoji_bytes(bytes: Vec<u8>) -> Option<(Vec<u8>, &'static str)>
     display(bytes, true)
 }
 
-fn decrypt_comment_emoji_candidates(
-    ciphertext: &[u8],
-    aes_hex: &str,
-) -> Option<(Vec<u8>, &'static str)> {
-    let key = crate::moments::decode_hex_bytes(aes_hex, 16)?;
-    if key.len() != 16 {
-        return None;
-    }
-    if let Ok(plain) = wechat_protocol::crypto::cbc_decrypt(ciphertext, &key) {
-        if let Some(decoded) = decode_comment_emoji_bytes(plain) {
-            return Some(decoded);
-        }
-    }
-    {
-        use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
-        type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
-        if let Ok(dec) = Aes128CbcDec::new_from_slices(&key, &[0u8; 16]) {
-            if let Ok(plain) = dec.decrypt_padded_vec_mut::<Pkcs7>(ciphertext) {
-                if let Some(decoded) = decode_comment_emoji_bytes(plain) {
-                    return Some(decoded);
-                }
-            }
-        }
-    }
-    {
-        use aes::cipher::{BlockDecrypt, KeyInit};
-        if !ciphertext.is_empty() && ciphertext.len().is_multiple_of(16) {
-            if let Ok(cipher) = aes::Aes128::new_from_slice(&key) {
-                let mut buf = ciphertext.to_vec();
-                for chunk in buf.as_chunks_mut::<16>().0 {
-                    cipher.decrypt_block(aes::Block::from_mut_slice(chunk));
-                }
-                if let Some(&pad) = buf.last() {
-                    let pad_len = pad as usize;
-                    if (1..=16).contains(&pad_len) && buf.len() >= pad_len {
-                        let end = buf.len() - pad_len;
-                        if buf[end..].iter().all(|&b| b as usize == pad_len) {
-                            buf.truncate(end);
-                            if let Some(decoded) = decode_comment_emoji_bytes(buf) {
-                                return Some(decoded);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    decode_comment_emoji_bytes(ciphertext.to_vec())
-}
+const COMMENT_EMOJI_LIMIT: usize = 8 * 1024 * 1024;
 
-async fn fetch_emoji_http_bytes(
-    raw_url: &str,
-    http: &dyn wechat_protocol::transport::HttpTransport,
-) -> Result<Vec<u8>, Failure> {
-    use wechat_protocol::transport::{HttpMethod, HttpRequest};
-    let mut candidates = vec![raw_url.to_owned()];
-    if let Some(rest) = raw_url.strip_prefix("http://") {
-        candidates.push(format!("https://{rest}"));
-    } else if let Some(rest) = raw_url.strip_prefix("https://") {
-        candidates.push(format!("http://{rest}"));
-    }
-    let mut last_error = Failure::new("media_no_source", "url");
-    for candidate in candidates {
-        let parsed = wechat_ext_compat::media_ext::validate_ios_sticker_url(&candidate)
-            .or_else(|_| wechat_ext_moments::media_url(&candidate));
-        let Ok(url) = parsed else {
-            continue;
-        };
-        let host = url.host_str().map(str::to_owned);
-        let resp = http
-            .send(HttpRequest {
-                method: HttpMethod::Get,
-                url,
-                headers: vec![("Accept-Encoding".into(), "identity".into())],
-                body: Vec::new(),
-                timeout: std::time::Duration::from_secs(20),
-                max_response_bytes: 8 * 1024 * 1024,
-            })
-            .await;
-        let Ok(response) = resp else {
-            let mut f = Failure::new("media_transport", "connect");
-            f.host = host;
-            last_error = f;
-            continue;
-        };
-        if response.status != 200 {
-            let mut f = Failure::new("media_http", "http");
-            f.host = host;
-            f.http_status = Some(response.status);
-            last_error = f;
-            continue;
-        }
-        if response.body.is_empty() {
-            last_error = Failure::new("media_decode", "decode");
-            continue;
-        }
-        return Ok(response.body);
-    }
-    Err(last_error)
+fn decode_emoji_source(
+    raw: Vec<u8>,
+    key: Option<&str>,
+    digest: Option<&str>,
+) -> Result<(Vec<u8>, &'static str), crate::stickers::ReadError> {
+    crate::stickers::decode_mobile_source(raw, key, digest, decode_comment_emoji_bytes)
 }
 
 async fn try_emoji_sources(
-    url: Option<&str>,
-    encrypt_url: Option<&str>,
-    aes_key: Option<&str>,
-    extern_url: Option<&str>,
-    thumb_url: Option<&str>,
+    emoji: &wechat_ext_moments::MomentCommentEmoji,
     http: &dyn wechat_protocol::transport::HttpTransport,
     current: &impl Fn() -> bool,
+    attempts: &mut crate::stickers::SourceAttempts,
 ) -> Result<(Vec<u8>, &'static str), Failure> {
-    let mut candidates: Vec<(&str, Option<&str>)> = Vec::new();
-    if let Some(u) = url {
-        candidates.push((u, None));
-    }
-    if let (Some(enc_url), Some(key)) = (encrypt_url, aes_key) {
-        candidates.push((enc_url, Some(key)));
-    }
-    if let Some(ext_url) = extern_url {
-        candidates.push((ext_url, aes_key));
-    }
-    if let Some(thumb) = thumb_url {
-        candidates.push((thumb, None));
-    }
+    use crate::stickers::{self, ReadError};
+    use wechat_protocol::transport::{HttpMethod, HttpRequest};
+    let id = wechat_protocol::StickerId::parse(&emoji.md5).ok();
+    let digest = id.as_ref().map(wechat_protocol::StickerId::as_str);
+    let key = emoji.aes_key();
     let mut last_error = Failure::new("media_no_source", "url");
-    for (raw_url, maybe_aes) in candidates {
+    for (raw, key, expected) in [
+        (emoji.url(), None, digest),
+        (emoji.encrypt_url().filter(|_| key.is_some()), key, digest),
+        (emoji.extern_url(), key, emoji.extern_md5()),
+        (emoji.thumb_url(), None, None),
+    ] {
+        let Some(raw) = raw else { continue };
         if !current() {
             return Err(SessionError::Terminal.into());
         }
-        let body = match fetch_emoji_http_bytes(raw_url, http).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                last_error = err;
-                continue;
+        let sticker = wechat_ext_compat::media_ext::validate_ios_sticker_url(raw);
+        let standard = sticker.is_ok();
+        let Ok(mut url) = sticker.or_else(|_| wechat_ext_moments::media_url(raw)) else {
+            continue;
+        };
+        // Comments have no legacy plaintext authorization.
+        if url.set_scheme("https").is_err() || !attempts.admit(url.as_str(), expected) {
+            continue;
+        }
+        let host = url.host_str().map(str::to_owned);
+        let result = if let (true, Some(id), None) = (standard, expected, key) {
+            let bounded = stickers::BoundedRead {
+                inner: http,
+                exact_length: COMMENT_EMOJI_LIMIT,
+            };
+            stickers::PlainSticker::Saved {
+                url: url.as_str(),
+                id,
+                compatibility_key: None,
+            }
+            .fetch(&bounded, current)
+            .await
+            .and_then(|bytes| {
+                if bytes.starts_with(b"wxgf") {
+                    display(bytes, true).ok_or(ReadError::Format)
+                } else {
+                    Ok((bytes, "sticker"))
+                }
+            })
+        } else {
+            // Non-sticker SNS hosts, encrypted copies and thumbnails are
+            // outside fetch_sticker_original_async's contract.
+            let response = http
+                .send(HttpRequest {
+                    method: HttpMethod::Get,
+                    url,
+                    headers: vec![("Accept-Encoding".into(), "identity".into())],
+                    body: Vec::new(),
+                    timeout: std::time::Duration::from_secs(20),
+                    max_response_bytes: COMMENT_EMOJI_LIMIT,
+                })
+                .await;
+            if !current() {
+                return Err(SessionError::Terminal.into());
+            }
+            match response {
+                Ok(response) if response.status != 200 => {
+                    last_error = Failure::new("media_http", "http");
+                    last_error.host = host;
+                    last_error.http_status = Some(response.status);
+                    continue;
+                }
+                Ok(response) => stickers::checked_body(response, COMMENT_EMOJI_LIMIT)
+                    .and_then(|bytes| decode_emoji_source(bytes, key, expected)),
+                Err(err) => Err(stickers::transport_error(&err)),
             }
         };
-        let decoded = if let Some(hex_key) = maybe_aes {
-            decrypt_comment_emoji_candidates(&body, hex_key)
-                .or_else(|| decode_comment_emoji_bytes(body))
-        } else {
-            decode_comment_emoji_bytes(body)
-        };
-        if let Some(result) = decoded {
-            return Ok(result);
+        if !current() {
+            return Err(SessionError::Terminal.into());
         }
-        last_error = Failure::new("media_decode", "decode");
+        match result {
+            Ok(decoded) => return Ok(decoded),
+            Err(ReadError::Cancelled) => return Err(SessionError::Terminal.into()),
+            Err(err) => {
+                attempts.integrity_failed |= err == ReadError::Integrity;
+                last_error = match err {
+                    ReadError::Integrity => Failure::new("media_decode", "integrity"),
+                    ReadError::Format => Failure::new("media_decode", "decode"),
+                    _ => Failure::new("media_transport", "connect"),
+                };
+                last_error.host = host;
+            }
+        }
     }
     Err(last_error)
 }
@@ -678,85 +495,30 @@ async fn fetch_comment_emoji(
     http: &dyn wechat_protocol::transport::HttpTransport,
     current: &impl Fn() -> bool,
 ) -> Result<(Vec<u8>, &'static str), Failure> {
-    let first_err = match try_emoji_sources(
-        emoji.url(),
-        emoji.encrypt_url(),
-        emoji.aes_key(),
-        emoji.extern_url(),
-        emoji.thumb_url(),
-        http,
-        current,
-    )
-    .await
-    {
+    let mut attempts = crate::stickers::SourceAttempts::default();
+    let first_err = match try_emoji_sources(emoji, http, current, &mut attempts).await {
         Ok(result) => return Ok(result),
         Err(err) => err,
     };
-
     if !current() {
         return Err(SessionError::Terminal.into());
     }
-
-    let valid_md5 = emoji.md5.len() == 32 && emoji.md5.bytes().all(|b| b.is_ascii_hexdigit());
-    if valid_md5 {
-        if let Ok(req) = wechat_protocol::custom_stickers::custom_sticker_metadata_request(
-            std::slice::from_ref(&emoji.md5),
-        ) {
-            if let Ok(Ok(raw)) = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                client.custom_stickers_raw(&req),
-            )
-            .await
-            {
-                if let Ok(page) = wechat_protocol::custom_stickers::decode_custom_stickers(&raw) {
-                    if let Some(meta) = page
-                        .metadata
-                        .iter()
-                        .find(|m| m.id.eq_ignore_ascii_case(&emoji.md5))
-                    {
-                        let item = wechat_protocol::protobuf::decode(&meta.raw).ok();
-                        let field_str = |num: u32| -> Option<String> {
-                            let fields = item.as_ref()?;
-                            let bytes =
-                                wechat_protocol::protobuf::optional_data(fields, num).ok()??;
-                            std::str::from_utf8(bytes)
-                                .ok()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        };
-                        let fresh_url = meta
-                            .original_url
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let fresh_thumb = meta
-                            .thumbnail_url
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let fresh_enc = field_str(5);
-                        let fresh_aes = field_str(6);
-                        let fresh_ext = field_str(8);
-                        if let Ok(result) = try_emoji_sources(
-                            fresh_url,
-                            fresh_enc.as_deref(),
-                            fresh_aes.as_deref(),
-                            fresh_ext.as_deref(),
-                            fresh_thumb,
-                            http,
-                            current,
-                        )
-                        .await
-                        {
-                            return Ok(result);
-                        }
-                    }
+    if wechat_protocol::StickerId::parse(&emoji.md5).is_ok() {
+        let rows =
+            crate::stickers::metadata(client, std::slice::from_ref(&emoji.md5), current).await;
+        if !current() {
+            return Err(SessionError::Terminal.into());
+        }
+        if let Some(meta) = rows.ok().and_then(|rows| rows.into_iter().next()) {
+            let mut fresh = emoji.clone();
+            if fresh.bind_metadata(&meta) {
+                match try_emoji_sources(&fresh, http, current, &mut attempts).await {
+                    Err(failure) if failure.code == "media_no_source" => {}
+                    result => return result,
                 }
             }
         }
     }
-
     Err(first_err)
 }
 
@@ -972,6 +734,89 @@ mod tests {
     }
 
     #[test]
+    fn comment_emoji_verified_read_is_bounded_https_and_revocable() {
+        use wechat_protocol::transport::{
+            HttpRequest, HttpResponse, HttpTransport, TransportFuture,
+        };
+        struct Reply {
+            calls: std::sync::atomic::AtomicUsize,
+            data: Vec<u8>,
+        }
+        impl HttpTransport for Reply {
+            fn send<'a>(
+                &'a self,
+                request: HttpRequest,
+            ) -> TransportFuture<'a, anyhow::Result<HttpResponse>> {
+                assert_eq!(request.url.scheme(), "https");
+                assert_eq!(request.url.path(), "/original");
+                assert_eq!(request.max_response_bytes, COMMENT_EMOJI_LIMIT);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: self.data.clone(),
+                    })
+                })
+            }
+        }
+        let http = Reply {
+            calls: Default::default(),
+            data: crate::stickers::builtin(0).unwrap().to_vec(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let make = |id: String| {
+            let mut emoji: wechat_ext_moments::MomentCommentEmoji =
+                serde_json::from_value(serde_json::json!({"index":0,"md5":id,"available":true}))
+                    .unwrap();
+            assert!(emoji.bind_metadata(
+                &wechat_protocol::custom_stickers::CustomStickerMetadata {
+                    id,
+                    original_url: Some("http://wxapp.tc.qq.com/original".into()),
+                    thumbnail_url: Some("https://wxapp.tc.qq.com/thumb".into()),
+                    raw: vec![],
+                }
+            ));
+            emoji
+        };
+        let wrong = make("0123456789abcdef0123456789abcdef".into());
+        let mut attempts = Default::default();
+        let error = rt
+            .block_on(try_emoji_sources(&wrong, &http, &|| true, &mut attempts))
+            .unwrap_err();
+        assert_eq!(error.stage, "integrity");
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+        assert!(rt
+            .block_on(try_emoji_sources(&wrong, &http, &|| true, &mut attempts))
+            .is_err());
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+        let ok = make(crate::stickers::digest(&http.data));
+        let result = rt
+            .block_on(try_emoji_sources(
+                &ok,
+                &http,
+                &|| true,
+                &mut Default::default(),
+            ))
+            .unwrap();
+        assert_eq!(result.0, http.data);
+        let revoked = || http.calls.load(Ordering::SeqCst) < 3;
+        let error = rt
+            .block_on(try_emoji_sources(
+                &ok,
+                &http,
+                &revoked,
+                &mut Default::default(),
+            ))
+            .unwrap_err();
+        assert_eq!(error.code, "cancelled");
+        assert_eq!(http.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
     fn comment_emoji_aes_decrypt_supports_zero_iv_and_ecb() {
         use aes::cipher::{
             block_padding::Pkcs7, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
@@ -987,12 +832,36 @@ mod tests {
 
         // 1. Zero-IV CBC
         type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+        let unsupported = b"authenticated but not an image";
+        let encrypted = wechat_protocol::crypto::cbc_encrypt(unsupported, &key).unwrap();
+        assert_eq!(
+            decode_emoji_source(
+                encrypted,
+                Some(key_hex),
+                Some(&crate::stickers::digest(unsupported))
+            ),
+            Err(crate::stickers::ReadError::Format)
+        );
+
         let cbc_zero = Aes128CbcEnc::new_from_slices(&key, &[0u8; 16])
             .unwrap()
             .encrypt_padded_vec_mut::<Pkcs7>(&plain);
-        let (dec_cbc, kind_cbc) = decrypt_comment_emoji_candidates(&cbc_zero, key_hex).unwrap();
+        let (dec_cbc, kind_cbc) = decode_emoji_source(
+            cbc_zero.clone(),
+            Some(key_hex),
+            Some(&crate::stickers::digest(&plain)),
+        )
+        .unwrap();
         assert_eq!(kind_cbc, "sticker");
         assert_eq!(dec_cbc, plain);
+        assert_eq!(
+            decode_emoji_source(
+                cbc_zero,
+                Some(key_hex),
+                Some("0123456789abcdef0123456789abcdef")
+            ),
+            Err(crate::stickers::ReadError::Integrity)
+        );
 
         // 2. ECB with PKCS7 padding
         let pad = 16 - (plain.len() % 16);
@@ -1002,7 +871,7 @@ mod tests {
         for chunk in ecb_buf.as_chunks_mut::<16>().0 {
             cipher.encrypt_block(aes::Block::from_mut_slice(chunk));
         }
-        let (dec_ecb, kind_ecb) = decrypt_comment_emoji_candidates(&ecb_buf, key_hex).unwrap();
+        let (dec_ecb, kind_ecb) = decode_emoji_source(ecb_buf, Some(key_hex), None).unwrap();
         assert_eq!(kind_ecb, "sticker");
         assert_eq!(dec_ecb, plain);
     }

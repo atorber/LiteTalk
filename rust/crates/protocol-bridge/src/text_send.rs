@@ -24,10 +24,7 @@ impl PersistedText<'_> {
     pub(crate) fn valid_for(self, account: &str) -> bool {
         self.account == account
             && self.confirmed_recipient == self.recipient
-            && !self.recipient.is_empty()
-            && self.recipient.len() <= 256
-            && self.recipient.trim() == self.recipient
-            && !self.recipient.chars().any(char::is_control)
+            && wechat_protocol::ordinary_identity(self.recipient).is_ok()
             && !self.content.trim().is_empty()
             && self.content.len() <= 4096
             && !self.content.contains('\0')
@@ -46,8 +43,7 @@ pub(crate) fn member_identity(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-@.".contains(&b))
-        && !id.ends_with("@chatroom")
-        && !id.ends_with("@im.chatroom")
+        && !wechat_ext_compat::peer_identity::is_group_or_ambiguous(id)
 }
 
 fn valid_mentions(ids: &[String]) -> bool {
@@ -83,15 +79,24 @@ fn wire_mention_source(targets: &str) -> String {
     format!("<msgsource><atuserlist>{targets}</atuserlist><alnode><fr>1</fr></alnode></msgsource>")
 }
 
-/// Generate a protocol correlation ID for a canonical lowercase app UUID.
-/// Even a valid correlation ID is not a server idempotency key.
-pub(crate) fn client_id(task: &[u8]) -> u32 {
-    if task.len() != 36
-        || !task.iter().enumerate().all(|(i, byte)| match i {
+/// Canonical app UUID spelling is independent of the correlation hash.
+/// Some local records reserve the nil UUID; only those callers exclude it.
+pub(crate) fn canonical_operation(task: &[u8]) -> bool {
+    task.len() == 36
+        && task.iter().enumerate().all(|(i, byte)| match i {
             8 | 13 | 18 | 23 => *byte == b'-',
             _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(byte),
         })
-    {
+}
+
+pub(crate) fn non_nil_operation(id: &str) -> bool {
+    canonical_operation(id.as_bytes()) && id != "00000000-0000-0000-0000-000000000000"
+}
+
+/// Generate a protocol correlation ID for a canonical lowercase app UUID.
+/// Even a valid correlation ID is not a server idempotency key.
+pub(crate) fn client_id(task: &[u8]) -> u32 {
+    if !canonical_operation(task) {
         return 0;
     }
     wire::client_message_id(task)
@@ -145,7 +150,7 @@ impl ShareFields {
 }
 
 fn default_music_subtype() -> u32 {
-    3
+    wechat_protocol::music_card::SUBTYPE_MUSIC
 }
 
 #[derive(serde::Deserialize)]
@@ -223,8 +228,10 @@ fn valid_music_url(value: Option<&str>) -> Option<Option<String>> {
 impl MusicCardFields {
     pub(crate) fn build(&self, account: &str) -> Option<String> {
         use crate::message_projection::{canonical_web, safe_link_text};
-        use quick_xml::events::{BytesEnd, BytesStart, Event};
-        if !matches!(self.subtype, 3 | 76)
+        use wechat_protocol::music_card::{
+            music_card_xml, MusicCardDraft, SUBTYPE_MUSIC, SUBTYPE_MUSIC_VIDEO,
+        };
+        if !matches!(self.subtype, SUBTYPE_MUSIC | SUBTYPE_MUSIC_VIDEO)
             || account.is_empty()
             || account.len() > 256
             || account.chars().any(char::is_control)
@@ -273,114 +280,56 @@ impl MusicCardFields {
         let mv_maker_nickname = valid_music_text(self.mv_maker_nickname.as_deref(), 256)?;
         let mv_operation_url = valid_music_url(self.mv_operation_url.as_deref())?;
 
-        let emit_music_share_item = self.subtype == 76
-            || mid.is_some()
-            || singer.is_some()
-            || album.is_some()
-            || self.duration_ms.is_some()
-            || cover_url.is_some()
-            || genre.is_some()
-            || issue_date.is_some()
-            || identification.is_some()
-            || ext_info.is_some()
-            || mv_object_id.is_some()
-            || mv_nonce_id.is_some()
-            || mv_maker_nickname.is_some()
-            || mv_operation_url.is_some();
-
-        let mut writer = quick_xml::Writer::new(Vec::new());
-        let mut appmsg = BytesStart::new("appmsg");
-        appmsg.push_attribute(("appid", app_id.unwrap_or("")));
-        appmsg.push_attribute(("sdkver", "0"));
-        writer.write_event(Event::Start(appmsg)).ok()?;
-
-        let subtype_str = self.subtype.to_string();
-        let cover = cover_url.as_deref().unwrap_or("");
-        write_xml_text(&mut writer, "title", &self.title).ok()?;
-        write_xml_text(&mut writer, "des", singer.unwrap_or("")).ok()?;
-        write_xml_text(&mut writer, "action", "view").ok()?;
-        write_xml_text(&mut writer, "type", &subtype_str).ok()?;
-        write_xml_text(&mut writer, "showtype", "0").ok()?;
-        write_xml_text(&mut writer, "soundtype", "0").ok()?;
-        write_xml_text(&mut writer, "mediatagname", "").ok()?;
-        write_xml_text(&mut writer, "messageext", "").ok()?;
-        write_xml_text(&mut writer, "messageaction", "").ok()?;
-        write_xml_text(&mut writer, "content", "").ok()?;
-        write_xml_text(&mut writer, "contentattr", "0").ok()?;
-        write_xml_text(&mut writer, "url", &url).ok()?;
-        write_xml_text(&mut writer, "lowurl", low_url.as_deref().unwrap_or("")).ok()?;
-        write_xml_text(&mut writer, "dataurl", data_url.as_deref().unwrap_or("")).ok()?;
-        write_xml_text(
-            &mut writer,
-            "lowdataurl",
-            low_data_url.as_deref().unwrap_or(""),
-        )
-        .ok()?;
-        write_xml_text(&mut writer, "songalbumurl", cover).ok()?;
-        write_xml_text(&mut writer, "songlyric", lyric.unwrap_or("")).ok()?;
-        write_xml_text(&mut writer, "thumburl", cover).ok()?;
-        write_xml_text(&mut writer, "sourcedisplayname", app_name.unwrap_or("")).ok()?;
-
-        if emit_music_share_item {
-            writer
-                .write_event(Event::Start(BytesStart::new("musicShareItem")))
-                .ok()?;
-            write_xml_text(&mut writer, "mid", mid.unwrap_or("")).ok()?;
-            write_xml_text(&mut writer, "mvSingerName", singer.unwrap_or("")).ok()?;
-            write_xml_text(&mut writer, "mvAlbumName", album.unwrap_or("")).ok()?;
-            if let Some(duration) = self.duration_ms {
-                write_xml_text(&mut writer, "musicDuration", &duration.to_string()).ok()?;
+        let draft = MusicCardDraft {
+            subtype: self.subtype,
+            title: self.title.clone(),
+            url,
+            singer: singer.map(str::to_owned),
+            album: album.map(str::to_owned),
+            cover_url,
+            data_url,
+            low_data_url,
+            low_url,
+            app_id: app_id.map(str::to_owned),
+            mid: mid.map(str::to_owned),
+            duration: self.duration_ms,
+            lyric: lyric.map(str::to_owned),
+            mv_object_id: mv_object_id.map(str::to_owned),
+            mv_nonce_id: mv_nonce_id.map(str::to_owned),
+            mv_maker_nickname: mv_maker_nickname.map(str::to_owned),
+            mv_operation_url,
+            ..Default::default()
+        };
+        // Extend only the locally generated, escaped XML, never received card XML.
+        let mut xml = music_card_xml(account, &draft).ok()?;
+        let mut extras = quick_xml::Writer::new(Vec::new());
+        for (tag, value) in [
+            ("mvMusicGenre", genre),
+            ("mvIssueDate", issue_date),
+            ("mvIdentification", identification),
+            ("mvExtInfo", ext_info),
+        ] {
+            if let Some(value) = value {
+                write_xml_text(&mut extras, tag, value).ok()?;
             }
-            write_xml_text(&mut writer, "mvCoverUrl", cover).ok()?;
-            if let Some(genre) = genre {
-                write_xml_text(&mut writer, "mvMusicGenre", genre).ok()?;
-            }
-            if let Some(issue_date) = issue_date {
-                write_xml_text(&mut writer, "mvIssueDate", issue_date).ok()?;
-            }
-            if let Some(identification) = identification {
-                write_xml_text(&mut writer, "mvIdentification", identification).ok()?;
-            }
-            if let Some(ext_info) = ext_info {
-                write_xml_text(&mut writer, "mvExtInfo", ext_info).ok()?;
-            }
-            if let Some(mv_object_id) = mv_object_id {
-                write_xml_text(&mut writer, "mvObjectId", mv_object_id).ok()?;
-            }
-            if let Some(mv_nonce_id) = mv_nonce_id {
-                write_xml_text(&mut writer, "mvNonceId", mv_nonce_id).ok()?;
-            }
-            if let Some(mv_maker_nickname) = mv_maker_nickname {
-                write_xml_text(&mut writer, "mvMakerFinderNickname", mv_maker_nickname).ok()?;
-            }
-            if let Some(mv_operation_url) = mv_operation_url.as_deref() {
-                write_xml_text(&mut writer, "mvOperationUrl", mv_operation_url).ok()?;
-            }
-            if let Some(app_id) = app_id {
-                write_xml_text(&mut writer, "appIdForSourceDisplay", app_id).ok()?;
-            }
-            writer
-                .write_event(Event::End(BytesEnd::new("musicShareItem")))
-                .ok()?;
         }
-
-        writer
-            .write_event(Event::End(BytesEnd::new("appmsg")))
-            .ok()?;
-        write_xml_text(&mut writer, "fromusername", account).ok()?;
-
-        if let Some(app_name) = app_name {
-            writer
-                .write_event(Event::Start(BytesStart::new("appinfo")))
-                .ok()?;
-            write_xml_text(&mut writer, "version", "1").ok()?;
-            write_xml_text(&mut writer, "appname", app_name).ok()?;
-            writer
-                .write_event(Event::End(BytesEnd::new("appinfo")))
-                .ok()?;
+        let extra = String::from_utf8(extras.into_inner()).ok()?;
+        if !extra.is_empty() {
+            if let Some(end) = xml.find("</musicShareItem>") {
+                xml.insert_str(end, &extra);
+            } else {
+                xml.insert_str(
+                    xml.find("</appmsg>")?,
+                    &format!("<musicShareItem>{extra}</musicShareItem>"),
+                );
+            }
         }
-
-        let xml = String::from_utf8(writer.into_inner()).ok()?;
+        if let Some(name) = app_name {
+            let escaped = quick_xml::escape::escape(name);
+            xml.push_str(&format!(
+                "<appinfo><version>1</version><appname>{escaped}</appname></appinfo>"
+            ));
+        }
         (xml.len() <= 128 * 1024 && !xml.contains('\0')).then_some(xml)
     }
 }
@@ -698,10 +647,59 @@ mod tests {
     }
 
     #[test]
+    fn persisted_text_binds_the_exact_ordinary_recipient_before_any_submit() {
+        let operation_id = "550e8400-e29b-41d4-a716-446655440000";
+        let intent = PersistedText {
+            operation_id,
+            client_id: client_id(operation_id.as_bytes()),
+            created_at: 1,
+            account: "self",
+            recipient: "peer",
+            confirmed_recipient: "peer",
+            content: "text",
+            mentions: &[],
+        };
+        assert!(intent.valid_for("self"));
+        assert!(!intent.valid_for("other"));
+        assert!(!PersistedText {
+            confirmed_recipient: "other",
+            ..intent
+        }
+        .valid_for("self"));
+        for value in [
+            "",
+            "space inside",
+            "line\nbreak",
+            "bad\u{2005}id",
+            &"a".repeat(257),
+        ] {
+            assert!(!PersistedText {
+                recipient: value,
+                confirmed_recipient: value,
+                ..intent
+            }
+            .valid_for("self"));
+        }
+        for value in ["room@chatroom", "member@openim", &"z".repeat(256)] {
+            assert!(PersistedText {
+                recipient: value,
+                confirmed_recipient: value,
+                ..intent
+            }
+            .valid_for("self"));
+        }
+    }
+
+    #[test]
     fn upstream_hash_uses_a_stable_nonempty_local_operation_id() {
         let task = b"550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(client_id(task), wire::client_message_id(task));
         assert_ne!(client_id(task), 0);
         assert_eq!(client_id(b"bad-task-id"), 0);
+        assert!(canonical_operation(task));
+        assert!(!canonical_operation(&task.to_ascii_uppercase()));
+        let nil = "00000000-0000-0000-0000-000000000000";
+        assert!(canonical_operation(nil.as_bytes()));
+        assert!(!non_nil_operation(nil));
     }
 }

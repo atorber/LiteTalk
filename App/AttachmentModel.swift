@@ -318,7 +318,7 @@ final class AttachmentStaging: @unchecked Sendable, Identifiable {
         return data
     }
 
-    func openSendHandles() throws -> AttachmentSendHandles {
+    private func openReadOnlySource() throws -> Int32 {
         guard ready else { throw FileChoiceError.changed }
         let source = url.withUnsafeFileSystemRepresentation { path in
             guard let path else { return Int32(-1) }
@@ -334,6 +334,15 @@ final class AttachmentStaging: @unchecked Sendable, Identifiable {
             _ = Darwin.close(source)
             throw FileChoiceError.changed
         }
+        return source
+    }
+
+    func openVerifiedReadHandle() throws -> FileHandle {
+        FileHandle(fileDescriptor: try openReadOnlySource(), closeOnDealloc: true)
+    }
+
+    func openSendHandles() throws -> AttachmentSendHandles {
+        let source = try openReadOnlySource()
         let journalURL = directory.appendingPathComponent(".xiaomei-transfer-" + UUID().uuidString)
         let journal = journalURL.withUnsafeFileSystemRepresentation { path in
             guard let path else { return Int32(-1) }

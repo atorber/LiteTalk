@@ -1,5 +1,29 @@
 import SwiftUI
 
+struct FriendPrivacyOptions: View {
+    let peer: String
+    @Binding var privacy: FriendPrivacy
+    var body: some View {
+        DisclosureGroup("朋友圈权限（可选）") {
+            if peer.hasSuffix("@openim") {
+                Toggle("不看对方的朋友圈", isOn: $privacy.hideTheirPosts)
+            } else {
+                Toggle("仅聊天", isOn: $privacy.chatsOnly)
+                if !privacy.chatsOnly {
+                    Toggle("不让对方看我的朋友圈", isOn: $privacy.hideMyPosts)
+                    Toggle("不看对方的朋友圈", isOn: $privacy.hideTheirPosts)
+                }
+            }
+        }
+        .onChange(of: peer, initial: true) { _, next in
+            if !privacy.valid(for: next) { privacy = FriendPrivacy() }
+        }
+        .onChange(of: privacy.chatsOnly) { _, value in
+            if value { privacy.hideMyPosts = false; privacy.hideTheirPosts = false }
+        }
+    }
+}
+
 @MainActor
 struct FriendRequestPanel: View {
     let workspace: NativeWorkspace
@@ -129,15 +153,9 @@ struct FriendRequestPanel: View {
                 Text("这个结果目前不能发送好友申请。").font(.footnote).foregroundStyle(.secondary)
             } else {
                 TextField("验证消息（可选）", text: $greeting)
-                DisclosureGroup("朋友圈权限（可选）") {
-                    Toggle("仅聊天", isOn: $privacy.chatsOnly)
-                    if !privacy.chatsOnly {
-                        Toggle("不让对方看我的朋友圈", isOn: $privacy.hideMyPosts)
-                        Toggle("不看对方的朋友圈", isOn: $privacy.hideTheirPosts)
-                    }
-                }
-                .onChange(of: privacy.chatsOnly) { _, value in
-                    if value { privacy.hideMyPosts = false; privacy.hideTheirPosts = false }
+                FriendPrivacyOptions(peer: match.peer, privacy: $privacy)
+                if match.peer.hasSuffix("@openim") {
+                    Text("企业微信会先尝试直接添加，仅在对方需要验证时发送验证消息。").font(.footnote).foregroundStyle(.secondary)
                 }
                 Button {
                     draft = .init(match: match, greeting: greeting, privacy: privacy)

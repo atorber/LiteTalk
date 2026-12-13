@@ -2,6 +2,7 @@
 //! extraction aligned with upstream `agent-wechat` 4.0.0-beta.2 (`#994`).
 
 use crate::app_msg_types::subtype;
+use crate::xml_read::child;
 
 pub const RECALL_REDIRECT_SECONDS: i64 = 300;
 
@@ -14,17 +15,6 @@ pub fn is_upload_notice(subtype: i32) -> bool {
 
 pub fn is_upload_file(subtype: i32) -> bool {
     matches!(subtype, subtype::FILE | subtype::FILE_VARIANT)
-}
-
-fn child<'a, 'input>(
-    node: roxmltree::Node<'a, 'input>,
-    name: &str,
-) -> Option<roxmltree::Node<'a, 'input>> {
-    let mut found = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let first = found.next()?;
-    (found.next().is_none() && first.tag_name().namespace().is_none()).then_some(first)
 }
 
 fn text<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {

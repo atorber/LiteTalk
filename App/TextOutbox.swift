@@ -305,7 +305,7 @@ struct TextDelivery: Codable, Equatable {
         case .rejected: phase = .rejected
         case .notSubmitted: phase = .notSubmitted
         case .completedFileUpload: phase = .notSubmitted; completedUploadPending = true
-        case .needsReview: phase = .needsReview
+        case .needsReview, .acceptedHistory: phase = .needsReview
         }
     }
 }
@@ -412,7 +412,7 @@ struct KeywordForwardRule: Codable, Equatable {
               !text.contains("[关键词推送测试]") else { return nil }
         if forwardAll { return "forward_all" }
         if sources.contains(row.threadID) {
-            return (row.threadID.hasSuffix("@chatroom") ? "chatroom:" : "contact:") + row.threadID
+            return (ConversationCategory.peerFamily(row.threadID) == 2 ? "chatroom:" : "contact:") + row.threadID
         }
         return words.first { text.range(of: $0, options: [.caseInsensitive]) != nil }
     }
@@ -616,8 +616,9 @@ enum MentionScope {
     static let everyonePrefix = "@all\u{2005}"
 
     static func validID(_ id: String) -> Bool {
-        !id.isEmpty && id.utf8.count <= 256 && id != "notify@all" && !id.hasSuffix("@chatroom") &&
-            !id.hasSuffix("@im.chatroom") && id.utf8.allSatisfy {
+        let family = ConversationCategory.peerFamily(id)
+        return family != 0 && family != 2 && id.utf8.count <= 256 && id != "notify@all" &&
+            id.utf8.allSatisfy {
                 (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) ||
                     [45, 46, 64, 95].contains($0)
             }
@@ -633,6 +634,7 @@ enum MentionScope {
 }
 
 enum TextSubmissionOutcome: Equatable {
+    case acceptedHistory(String, String)
     case simulated, accepted(String), rejected, notSubmitted, needsReview, completedFileUpload
 }
 

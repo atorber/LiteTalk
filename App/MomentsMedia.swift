@@ -32,6 +32,12 @@ private struct MomentMediaFailure: Error {
 
 extension NativeWorkspace {
     func fetchMomentMedia(post: MomentPost, media: MomentMedia, preview: Bool) async throws -> MomentDownloaded {
+        guard let file = try await readMomentMedia(post: post, media: media, preview: preview, cacheOnly: false)
+        else { throw NativeIssue.unavailable }
+        return file
+    }
+
+    fileprivate func readMomentMedia(post: MomentPost, media: MomentMedia, preview: Bool, cacheOnly: Bool) async throws -> MomentDownloaded? {
         guard !Task.isCancelled, appInForeground, canAccessPairingData,
               messageInboxForDisplay != nil, post.valid else { throw NativeIssue.unavailable }
         let request = lease
@@ -53,6 +59,8 @@ extension NativeWorkspace {
             guard lease == request, appInForeground, !Task.isCancelled else { throw NativeIssue.unavailable }
             return .init(staging: staging, kind: receipt.format == "moments-mp4" ? "video" : "image", byteCount: receipt.bytes)
         }
+        guard lease == request, appInForeground, !Task.isCancelled else { throw NativeIssue.unavailable }
+        if cacheOnly { return nil }
         guard phase == .connected, let owner = link, receptionGeneration != 0 else { throw NativeIssue.unavailable }
         let generation = receptionGeneration
         let tracked = trackDownload(.moments(post: post.id, index: media.index, preview: preview), staging: staging)
@@ -170,7 +178,7 @@ struct MomentMediaTile: View {
     let media: MomentMedia
     var presentation: MomentMediaPresentation = .grid
     var coverOnly = false
-    let open: (MomentDownloaded) -> Void
+    let open: (MomentDownloaded?) -> Void
     @Environment(\.scenePhase) private var scene
     @State private var thumbnail: UIImage?
     @State private var loading = false
@@ -251,7 +259,12 @@ struct MomentMediaTile: View {
     }
 
     private func openMedia() async {
-        guard active, !opening else { return }
+        guard active, !opening, !Task.isCancelled else { return }
+        if media.mediaType == 6 {
+            issue = nil
+            open(nil) // Enter the selected page before starting any video I/O.
+            return
+        }
         opening = true
         defer { opening = false }
         do {
@@ -270,7 +283,7 @@ struct MomentGallery: Identifiable {
     let post: MomentPost
     let media: [MomentMedia]
     let selected: UInt32
-    let initial: MomentDownloaded
+    let initial: MomentDownloaded?
 }
 
 @MainActor
@@ -279,6 +292,7 @@ struct MomentMediaViewer: View {
     let gallery: MomentGallery
     @Environment(\.dismiss) private var dismiss
     @State private var selected: UInt32
+    @State private var initialSelection = true
 
     init(workspace: NativeWorkspace, gallery: MomentGallery) {
         self.workspace = workspace; self.gallery = gallery
@@ -290,13 +304,14 @@ struct MomentMediaViewer: View {
             TabView(selection: $selected) {
                 ForEach(gallery.media) { media in
                     MomentGalleryPage(workspace: workspace, account: gallery.account, lease: gallery.lease, post: gallery.post, media: media,
-                        selected: selected == media.index,
+                        selected: selected == media.index, tapped: initialSelection && media.index == gallery.selected,
                         initial: media.index == gallery.selected ? gallery.initial : nil)
                         .tag(media.index)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .onChange(of: workspace.lease) { _, next in if next != gallery.lease { dismiss() } }
+            .onChange(of: selected) { _, _ in initialSelection = false }
             .navigationTitle("\(position + 1) / \(gallery.media.count)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -323,13 +338,16 @@ private struct MomentGalleryPage: View {
     let post: MomentPost
     let media: MomentMedia
     let selected: Bool
+    let tapped: Bool
     let initial: MomentDownloaded?
+    @State private var offerStream = false
+    @State private var downloadFull = false
     @State private var file: MomentDownloaded?
     @State private var player: AVPlayer?
     @State private var failure: String?
     @State private var retry = 0
     private var active: Bool { selected && workspace.account == account && workspace.lease == lease && workspace.appInForeground }
-    private var taskKey: String { "\(workspace.lease)-\(active)-\(retry)" }
+    private var taskKey: String { "\(workspace.lease)-\(active)-\(retry)-\(downloadFull)" }
     var body: some View {
         VStack(spacing: 0) {
             Group {
@@ -340,6 +358,11 @@ private struct MomentGalleryPage: View {
                             Image(uiImage: image).resizable().scaledToFit().containerRelativeFrame(.horizontal)
                         }
                     } else { ContentUnavailableView("媒体不可用", systemImage: "photo") }
+                } else if offerStream, active, !downloadFull {
+                    VideoStreamPreview(workspace: workspace, source: .moments(post, media), autoStart: tapped,
+                        permits: { active && post.remoteDeleted != true && post.deleteAccepted != true },
+                        download: { downloadFull = true })
+                        .padding(.horizontal)
                 } else if let failure {
                     ContentUnavailableView {
                         Label("媒体暂不可用", systemImage: "exclamationmark.triangle")
@@ -357,13 +380,17 @@ private struct MomentGalleryPage: View {
         }
         .task(id: taskKey) {
             player?.pause(); player?.replaceCurrentItem(with: nil); player = nil
-            file = nil; failure = nil
-            guard active else { return } // TabView's adjacent pages must not download.
+            file = nil; failure = nil; offerStream = false
+            guard active else { downloadFull = false; return } // Adjacent pages never fetch.
             do {
-                let loaded: MomentDownloaded
+                let cachedOnly = media.mediaType == 6 && !downloadFull
+                let loaded: MomentDownloaded?
                 if let initial, initial.staging.ready(at: initial.staging.url, confirmedBytes: initial.byteCount) { loaded = initial }
-                else { loaded = try await workspace.fetchMomentMedia(post: post, media: media, preview: false) }
+                else {
+                    loaded = try await workspace.readMomentMedia(post: post, media: media, preview: false, cacheOnly: cachedOnly)
+                }
                 guard active, !Task.isCancelled else { return }
+                guard let loaded else { offerStream = cachedOnly; return }
                 file = loaded
                 if loaded.kind == "video" {
                     player = AVPlayer(playerItem: AVPlayerItem(asset: PrivateClip.localAsset(loaded.staging.url)))

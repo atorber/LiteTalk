@@ -41,13 +41,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uses your camera only when you turn it on during a video call."
+            "value": "Uses the camera when you enable it during a video call or allow a Mini Program to preview, scan codes, take photos or record video."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仅在你主动开启视频通话的本机镜头时使用摄像头。"
+            "value": "仅在你主动开启视频通话镜头，或允许小程序预览、扫码、拍照和录像时使用摄像头。"
           }
         }
       }
@@ -58,13 +58,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Used only for WeChat login confirmation over the local network when you enable it."
+            "value": "Uses the local network for QR sign-in confirmation and Mini Program device discovery when you enable these features."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "用于你明确启用的微信扫码局域网确认。"
+            "value": "用于你明确启用的微信扫码局域网确认和小程序设备发现。"
           }
         }
       }
@@ -75,13 +75,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Used to record voice messages you choose to record and for calls you approve. The microphone starts muted on calls."
+            "value": "Uses the microphone for voice messages, calls you approve and Mini Program recordings you authorize. Calls start muted."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "用于你选择录制的语音消息，以及你确认的通话。接通后默认静音。"
+            "value": "用于你选择录制的语音消息、确认的通话及你授权的小程序录音。通话接通后默认静音。"
           }
         }
       }
@@ -92,13 +92,98 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adds only photos or videos you choose to save. The app does not read your photo library."
+            "value": "Adds only photos, videos or QR codes you choose to save. This does not grant read access to your library."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仅将你确认保存的图片或视频添加到「照片」，不会读取相册。"
+            "value": "仅将你确认保存的图片、视频或二维码添加到「照片」，不会获取相册读取权限。"
+          }
+        }
+      }
+    },
+    "NSLocationWhenInUseUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finds nearby places when you choose a location for Moments. With your approval, Mini Programs can use your location for maps, nearby beacons and current Wi-Fi information."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用于你选择朋友圈位置时查找附近地点，以及你授权的小程序定位、地图、附近信标和当前 Wi-Fi 信息。"
+          }
+        }
+      }
+    },
+    "NSBluetoothAlwaysUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allows a Mini Program to discover and connect to Bluetooth devices when you choose to use this feature."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在你主动使用小程序蓝牙设备连接功能时访问蓝牙。"
+          }
+        }
+      }
+    },
+    "NSMotionUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses motion sensors for Mini Program interactions you authorize."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用于你授权的小程序体感交互。"
+          }
+        }
+      }
+    },
+    "NSContactsUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adds a contact to your address book only when you confirm."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在你确认保存联系人到系统通讯录时使用。"
+          }
+        }
+      }
+    },
+    "NSCalendarsWriteOnlyAccessUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adds an event to your calendar only when you confirm."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在你确认将日程添加到系统日历时使用。"
           }
         }
       }

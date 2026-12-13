@@ -24,7 +24,9 @@ struct ThreadPreferencesPanel: View {
         workspace.phase == .connected && workspace.inbox === store && store.canMessageIdentity(chat.id)
     }
     private var pending: ThreadPreferenceAttempt? { store.pendingThreadPreference(chat.id) }
-    private var canEdit: Bool { available && scene == .active && !busy && pending == nil }
+    private var canEdit: Bool {
+        available && scene == .active && !busy && pending == nil && store.pendingDirectoryTool(chat.id) == nil
+    }
 
     var body: some View {
         Group {
@@ -51,10 +53,17 @@ struct ThreadPreferencesPanel: View {
                         }
                     }
                     Section {
-                        row(.mute)
                         row(.pin)
+                        row(.mute)
+                        row(.fold)
                     } footer: {
-                        Text(fresh == nil ? AppLanguage.text("先读取微信当前设置，再进行更改。") : AppLanguage.text("置顶和免打扰写入微信账号，不只是更改本机显示。"))
+                        if store.pendingDirectoryTool(chat.id) != nil {
+                            Text("请先在联系人设置中核对上次更改。").foregroundStyle(.orange)
+                        } else if fresh == nil { Text("先读取微信当前设置，再进行更改。") }
+                        else if fresh?.muted == false { Text("开启消息免打扰后，才可以折叠会话。") }
+                        else if fresh?.folded == true { Text("会话已收进消息页的折叠会话。关闭免打扰也会将它移出。") }
+                        else if fresh?.canFold != true { Text("当前资料不足以核对折叠状态，请稍后重新读取。") }
+                        else { Text("设置同步到微信。折叠不会删除聊天记录，已置顶的会话会同时取消置顶。") }
                     }
                     if let pending {
                         Section("待核对的更改") {
@@ -83,12 +92,18 @@ struct ThreadPreferencesPanel: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .alert(selection?.title ?? AppLanguage.text("确认更改"), isPresented: $confirmation, presenting: selection) { choice in
-            Button("确认" + choice.title) { submit(choice) }
+            Button("确认更改") { submit(choice) }
             Button("取消", role: .cancel) {}
         } message: { choice in
-            Text(choice.baseline.unfolds(choice.kind, to: choice.value)
-                 ? AppLanguage.text("thread.preferences.unfold", defaultValue: "「\(store.currentTitle(chat))」也将从折叠的群聊移出。")
+            if choice.kind == .fold && choice.value {
+                Text(choice.baseline.pinned == true
+                    ? AppLanguage.text("折叠后会同时取消这条会话的置顶，聊天记录保留。")
+                    : AppLanguage.text("此会话将移入消息页的折叠会话，聊天记录保留。"))
+            } else {
+                Text(choice.baseline.unfolds(choice.kind, to: choice.value)
+                 ? AppLanguage.text("thread.preferences.unfold", defaultValue: "「\(store.currentTitle(chat))」也将移出折叠会话。")
                  : AppLanguage.text("thread.preferences.scope", defaultValue: "仅更改「\(store.currentTitle(chat))」的微信端设置。"))
+            }
         }
         .onChange(of: scene) { _, phase in
             if phase != .active {

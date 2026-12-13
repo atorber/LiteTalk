@@ -19,36 +19,11 @@ pub(crate) struct Intent {
 
 pub(crate) fn valid_peer(peer: &str, own: &str) -> bool {
     wechat_protocol::ordinary_identity(peer).is_ok()
-        && crate::friends::target_key(peer).is_some()
         && !peer.eq_ignore_ascii_case(own)
         && !peer.contains('@')
-        && !peer.starts_with("gh_")
-        && !matches!(
-            peer,
-            "filehelper"
-                | "weixin"
-                | "weibo"
-                | "fmessage"
-                | "floatbottle"
-                | "medianote"
-                | "qmessage"
-                | "tmessage"
-                | "masssendapp"
-                | "newsapp"
-                | "blogapp"
-                | "qqmail"
-                | "qqsync"
-                | "lbsapp"
-                | "shakeapp"
-                | "brandsessionholder"
-                | "brandservicesessionholder"
-                | "appbrandcustomerservicemsg"
-                | "service_officialaccounts"
-                | "notifymessage"
-                | "notification_messages"
-                | "wa_app_kefu_message"
-                | "wxzhifu"
-        )
+        && crate::friends::target_key(peer).is_some_and(|key| {
+            !key.starts_with("gh_") && !wechat_ext_compat::peer_identity::is_builtin_peer(&key)
+        })
 }
 
 pub(crate) fn valid_remark(value: &str) -> bool {
@@ -80,21 +55,15 @@ pub(crate) fn flags_covering(record: &ContactRecord, own: &str, required: u32) -
         return None;
     }
     let fields = p::decode(&record.raw).ok()?;
-    let flags = u32::try_from(p::scalar(&fields, 8).ok()?).ok()?;
     let verified_service = match p::optional(&fields, 24).ok()? {
         Some(p::Value::Varint(value)) => u32::try_from(*value).ok()? & 8 != 0,
         None => false,
         _ => return None,
     };
-    if verified_service
-        || (u32::try_from(p::scalar(&fields, 7).ok()?).ok()? & required) != required
-        || wechat_protocol::controlled_contact_fields(&record.raw)
-            .ok()?
-            .contains(&8)
-    {
+    if verified_service {
         return None;
     }
-    Some(flags)
+    wechat_ext_compat::contact_ops::primary_flags_covering(record, required)
 }
 
 pub(crate) fn eligible_flags(record: &ContactRecord, own: &str) -> Option<u32> {
@@ -240,6 +209,8 @@ mod tests {
         for peer in [
             "self",
             "filehelper",
+            "FileHelper",
+            "GH_Official",
             "peer@chatroom",
             "peer@openim",
             "gh_service",
@@ -251,6 +222,9 @@ mod tests {
             );
         }
         assert!(observe(&fixture_record("peer", "", 0, b""), "self").is_none());
+        let mut mismatch = fixture_record("peer", "", 1, b"");
+        mismatch.username = "different".into();
+        assert_eq!(relationship_flags(&mismatch, "self"), None);
         let mut verified = fixture_record("peer", "Old", 1, b"");
         verified.raw.extend(p::uint(24, 8));
         assert!(observe(&verified, "self").is_none());

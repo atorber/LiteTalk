@@ -61,8 +61,9 @@ pub const CGI_GET_RUNTIME_SESSION: u16 = 3540;
 pub const PATH_GET_RUNTIME_SESSION: &str = "/cgi-bin/mmbiz-bin/wxabusiness/getruntimesession";
 pub const WXA_RUNTIME_APP_ID: &str = "wxd7f003a9a2679061";
 
-pub const CGI_H5_AUTH: u16 = 5805;
-pub const PATH_H5_AUTH: &str = "/cgi-bin/micromsg-bin/h5auth";
+pub use wechat_ext_rpc::{
+    H5_AUTH_CGI as CGI_H5_AUTH, H5_AUTH_CONTEXT, H5_AUTH_PATH as PATH_H5_AUTH,
+};
 
 pub const CGI_H5_EXT_TRANSFER: u16 = 6673;
 pub const PATH_H5_EXT_TRANSFER: &str = "/cgi-bin/micromsg-bin/transfer/h5exttransfer";
@@ -87,8 +88,6 @@ pub const WXA_SEARCH_SCENE_GLOBAL: u32 = 3;
 pub const WXA_SEARCH_SCENE_WXAPP: u32 = 201;
 pub const WXA_SEARCH_SCENE_S1S_VERTICAL: u32 = 22;
 pub const WXA_SEARCH_CLI_VERSION: u32 = 80214302;
-/// `H5AuthRequest` field 2 context (`wechat.arm64.dylib` `0x20f5b98`, `channels.rs:16`).
-pub const H5_AUTH_CONTEXT: u64 = 0xe100_1000;
 /// `H5ExtTransferRequest` field 6 `jsapi_control_byte` (`channels.rs:23`).
 pub const H5_TRANSFER_CONTROL_DEFAULT: u64 = 400;
 /// `H5ExtTransferRequest` field 5 `h5_url` for WebSearch (`wechat.arm64.dylib` `0x20fa6d4`).
@@ -161,6 +160,12 @@ pub struct MiniProgramMetadata {
     pub upload_domains: Vec<String>,
     #[serde(default)]
     pub download_domains: Vec<String>,
+    #[serde(default)]
+    pub biz_domains: Vec<String>,
+    #[serde(default)]
+    pub tcp_domains: Vec<String>,
+    #[serde(default)]
+    pub udp_domains: Vec<String>,
     #[serde(default)]
     pub open_id: Option<String>,
     #[serde(default)]
@@ -550,26 +555,31 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                 {
                     meta.app_id = aid.to_string();
                 }
-                if let Some(domains) = json.get("RequestDomain").and_then(|v| v.as_array()) {
-                    meta.request_domains.clear();
-                    for d in domains {
-                        if let Some(s) = d.as_str() {
-                            meta.request_domains.push(s.to_string());
-                        }
-                    }
-                }
-                for (key_name, target) in [
+                // Some payloads flatten Network; incremental updates must preserve
+                // omitted lists, but a supplied empty list explicitly revokes access.
+                for (key, target) in [
+                    ("RequestDomain", &mut meta.request_domains),
                     ("WsRequestDomain", &mut meta.ws_request_domains),
                     ("UploadDomain", &mut meta.upload_domains),
                     ("DownloadDomain", &mut meta.download_domains),
+                    ("BizDomain", &mut meta.biz_domains),
+                    ("TcpDomain", &mut meta.tcp_domains),
+                    ("UdpDomain", &mut meta.udp_domains),
                 ] {
-                    if let Some(domains) = json.get(key_name).and_then(|v| v.as_array()) {
-                        target.clear();
-                        for d in domains {
-                            if let Some(s) = d.as_str() {
-                                target.push(s.to_string());
-                            }
-                        }
+                    if let Some(value) = json
+                        .get("Network")
+                        .and_then(|net| net.get(key))
+                        .or_else(|| json.get(key))
+                    {
+                        *target = value
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|entry| entry.as_str())
+                            .map(str::trim)
+                            .filter(|entry| !entry.is_empty())
+                            .map(str::to_owned)
+                            .collect();
                     }
                 }
             }
@@ -1509,18 +1519,14 @@ pub async fn rpc_js_operate_wx_data(
     .context("js-operatewxdata RPC failed")
 }
 
-fn phone_result_usable(res: &JsOperateWxDataResult) -> bool {
-    (res.errcode == 0 && !res.data_utf8.trim().is_empty()) || res.errcode == -12000
-}
-
-/// Request the user's WeChat-bound phone number via `CGI 1141` (`/cgi-bin/mmbiz-bin/js-getuserwxphone`),
-/// falling back to the `WeChatAppEx` Mac profile on `CGI 1141` and then `CGI 1133` (`opt = 0`).
+/// Request once using the active account. Never retry a phone request with a
+/// different device identity or endpoint on denial, timeout or an empty reply.
 pub async fn rpc_js_get_user_wx_phone_ex(
     rpc: &ExtensionRpcSession,
     app_id: &str,
     is_realtime: bool,
-    version_type: u32,
-    scene: u32,
+    _version_type: u32,
+    _scene: u32,
 ) -> Result<JsOperateWxDataResult> {
     let payload: &'static [u8] = if is_realtime {
         br#"{"api_name":"webapi_getuserwxphone_realtime","with_credentials":true}"#
@@ -1528,108 +1534,21 @@ pub async fn rpc_js_get_user_wx_phone_ex(
         br#"{"api_name":"webapi_getuserwxphone","with_credentials":true}"#
     };
 
-    let mut first_ok: Option<JsOperateWxDataResult> = None;
-    let mut last_err: Option<anyhow::Error> = None;
-
-    // Attempt 1: CGI 1141 with default account BaseRequest (3 fields only).
-    {
-        let aid = app_id.to_owned();
-        match rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let body = encode_js_get_user_wx_phone_request(state, &aid, payload)?;
-                    Ok((
-                        CGI_JS_GET_USER_WX_PHONE,
-                        Cow::Borrowed(PATH_JS_GET_USER_WX_PHONE),
-                        body,
-                    ))
-                },
-                |_state, reply| decode_js_operate_wx_data_response(reply),
-                || Ok(()),
-            )
-            .await
-        {
-            Ok(res) if phone_result_usable(&res) => return Ok(res),
-            Ok(res) => {
-                first_ok.get_or_insert(res);
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    // Attempt 2: CGI 1141 with WeChatAppEx Mac BaseRequest profile.
-    {
-        let aid = app_id.to_owned();
-        let profile = DownloadRequestProfile {
-            client_version: Some(WXA_MAC_CLIENT_VERSION),
-            device_type: Some(WXA_MAC_DEVICE_TYPE.to_string()),
-            session_key_mode: SessionKeyMode::Literal,
-            ..Default::default()
-        };
-        match rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let body = encode_js_get_user_wx_phone_request_with_profile(
-                        state, &aid, payload, &profile,
-                    )?;
-                    Ok((
-                        CGI_JS_GET_USER_WX_PHONE,
-                        Cow::Borrowed(PATH_JS_GET_USER_WX_PHONE),
-                        body,
-                    ))
-                },
-                |_state, reply| decode_js_operate_wx_data_response(reply),
-                || Ok(()),
-            )
-            .await
-        {
-            Ok(res) if phone_result_usable(&res) => return Ok(res),
-            Ok(res) => {
-                first_ok.get_or_insert(res);
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    // Attempt 3: CGI 1133 (/cgi-bin/mmbiz-bin/js-operatewxdata) with opt = 0.
-    {
-        let aid = app_id.to_owned();
-        match rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let body = encode_js_operate_wx_data_request(
-                        state,
-                        &aid,
-                        payload,
-                        None,
-                        version_type,
-                        scene,
-                    )?;
-                    Ok((
-                        CGI_JS_OPERATE_WX_DATA,
-                        Cow::Borrowed(PATH_JS_OPERATE_WX_DATA),
-                        body,
-                    ))
-                },
-                |_state, reply| decode_js_operate_wx_data_response(reply),
-                || Ok(()),
-            )
-            .await
-        {
-            Ok(res) if phone_result_usable(&res) => return Ok(res),
-            Ok(res) => {
-                first_ok.get_or_insert(res);
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    if let Some(res) = first_ok {
-        return Ok(res);
-    }
-    Err(last_err
-        .unwrap_or_else(|| anyhow::anyhow!("unknown error"))
-        .context("js-getuserwxphone RPC failed"))
+    let aid = app_id.to_owned();
+    rpc.call_cgi_guarded(
+        move |state| {
+            let body = encode_js_get_user_wx_phone_request(state, &aid, payload)?;
+            Ok((
+                CGI_JS_GET_USER_WX_PHONE,
+                Cow::Borrowed(PATH_JS_GET_USER_WX_PHONE),
+                body,
+            ))
+        },
+        |_state, reply| decode_js_operate_wx_data_response(reply),
+        || Ok(()),
+    )
+    .await
+    .context("js-getuserwxphone RPC failed")
 }
 
 /// Request the user's WeChat-bound phone number via `CGI 1141` (`/cgi-bin/mmbiz-bin/js-getuserwxphone`).
@@ -1776,8 +1695,6 @@ pub async fn rpc_js_authorize_confirm(
 
 /// Download a `.wxapkg` from WeChat CDN over HTTPS and verify optional MD5.
 pub async fn download_wxapkg_from_cdn(url: &str, expected_md5: Option<&str>) -> Result<Vec<u8>> {
-    use md5::{Digest, Md5};
-
     let parsed = url::Url::parse(url).context("Invalid CDN download URL")?;
     ensure!(
         parsed.scheme() == "https" || parsed.scheme() == "http",
@@ -1797,13 +1714,10 @@ pub async fn download_wxapkg_from_cdn(url: &str, expected_md5: Option<&str>) -> 
     let status = resp.status();
     anyhow::ensure!(status.is_success(), "[cdn_download] {host} HTTP {status}");
     let bytes = resp.bytes().await.context("[cdn_download] body")?.to_vec();
-    if let Some(expected) = expected_md5.filter(|m| !m.is_empty()) {
-        let actual = hex::encode(Md5::digest(&bytes));
-        ensure!(
-            actual.eq_ignore_ascii_case(expected),
-            "Downloaded .wxapkg MD5 mismatch: expected {expected}, got {actual}"
-        );
-    }
+    ensure!(
+        crate::crypto::package_digest_matches(&bytes, expected_md5),
+        "Downloaded .wxapkg MD5 mismatch"
+    );
     Ok(bytes)
 }
 
@@ -2257,7 +2171,7 @@ pub fn encode_h5_auth_request_with_profile(
     } else {
         wxa_base_request(account, profile)?
     };
-    p::message(&[p::bytes(1, &base), p::uint(2, H5_AUTH_CONTEXT)])
+    wechat_ext_rpc::h5_auth_body(&base)
 }
 
 /// Decode `H5AuthResponse` (`CGI 5805`).

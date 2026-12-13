@@ -327,6 +327,30 @@ impl MiniProgramPackage {
         })
     }
 
+    pub fn module_root(&self, name: &str) -> Option<&str> {
+        let name = name.trim().trim_matches('/');
+        self.config.sub_packages.iter().find_map(|sp| {
+            let root = sp.root.trim().trim_matches('/');
+            let alias = sp.name.as_deref().map(|s| s.trim().trim_matches('/'));
+            (!name.is_empty()
+                && !root.is_empty()
+                && !root.contains('\\')
+                && root.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                && (root == name || alias == Some(name)))
+            .then_some(root)
+        })
+    }
+
+    pub fn contains_module_code(&self, root: &str) -> bool {
+        let prefix = format!("/{}/", root.trim_matches('/'));
+        self.files
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .any(|(key, value)| {
+                !value.is_empty() && (key.ends_with(".js") || key.ends_with(".html"))
+            })
+    }
+
     pub fn merge_subpackage(&mut self, sub: MiniProgramPackage) {
         for (k, v) in sub.config.page {
             self.config.page.entry(k).or_insert(v);
@@ -342,17 +366,31 @@ impl MiniProgramPackage {
     /// Merge a downloaded plugin `.wxapkg` (`__PLUGINCODE__`) under `/__plugins__/<provider>/`.
     pub fn merge_plugin(&mut self, provider: &str, plugin: MiniProgramPackage) {
         let provider = provider.trim().trim_matches('/');
-        if provider.is_empty() {
+        if provider.is_empty()
+            || !provider
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
             return;
         }
         for (path, bytes) in plugin.files {
             let trimmed = path.trim_start_matches('/');
-            let prefixed = if trimmed.starts_with("__plugins__/") {
-                format!("/{trimmed}")
-            } else {
-                format!("/__plugins__/{provider}/{trimmed}")
+            let relative = match trimmed
+                .strip_prefix("__plugins__/")
+                .or_else(|| trimmed.strip_prefix("__plugin__/"))
+            {
+                Some(value) => match value.split_once('/') {
+                    Some((actual, rest)) if actual == provider => rest,
+                    _ => continue,
+                },
+                None => trimmed,
             };
-            self.files.insert(prefixed, bytes);
+            if relative.contains('\\') || relative.split('/').any(|s| matches!(s, "" | "." | ".."))
+            {
+                continue;
+            }
+            self.files
+                .insert(format!("/__plugins__/{provider}/{relative}"), bytes);
         }
     }
 

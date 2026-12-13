@@ -33,8 +33,7 @@ fn valid_id(id: &str) -> bool {
 fn classify(message: &wire::AddMessage, account: &str) -> Option<(FriendMessage, bool, bool)> {
     if !matches!(message.message_type, 37 | 65)
         || (message.to != account && message.from != account)
-        || message.peer.ends_with("@chatroom")
-        || message.peer.ends_with("@im.chatroom")
+        || wechat_ext_compat::peer_identity::is_group_or_ambiguous(&message.peer)
     {
         return None;
     }
@@ -91,6 +90,8 @@ pub(crate) fn packet_target(intent: &Intent, now: u32) -> Option<AcceptContactRe
     if !actionable
         || friend.server_id != intent.server_id
         || friend.row_username != intent.peer
+        || (intent.peer.ends_with("@openim") && intent.privacy.as_ref().and_then(Privacy::settings)
+            .is_some_and(|p| p.chats_only || p.hide_my_posts))
         || at > now
         || now - at > MAX_AGE
     {
@@ -152,8 +153,24 @@ mod tests {
     }
 
     #[test]
+    fn incoming_friend_wecom_preserves_target_without_exporting_ticket() {
+        let raw = packet("fmessage", "owner", "peer@openim", 2, 100, 42);
+        let msg = wire::decode_add_message(&raw, "owner").unwrap();
+        let row = project(&msg, "owner").unwrap();
+        assert_eq!(row["peer"], "peer@openim");
+        assert_eq!(row["eligible"], true);
+        assert!(row.get("ticket").is_none());
+    }
+
+    #[test]
     fn incoming_friend_rows_do_not_turn_into_conversation_or_expose_a_ticket_field() {
         let accepted = packet("fmessage", crate::DEMO_ACCOUNT, "the_peer", 2, 200, 101);
+        let mut message = wire::decode_add_message(&accepted, crate::DEMO_ACCOUNT).unwrap();
+        assert!(classify(&message, crate::DEMO_ACCOUNT).is_some());
+        for peer in ["room@qy_g", "room@im.chatroom.extra", "@chatroom"] {
+            message.peer = peer.into();
+            assert!(classify(&message, crate::DEMO_ACCOUNT).is_none());
+        }
         let closure = packet("fmessage", crate::DEMO_ACCOUNT, "the_peer", 3, 201, 102);
         let outgoing = packet(
             crate::DEMO_ACCOUNT,

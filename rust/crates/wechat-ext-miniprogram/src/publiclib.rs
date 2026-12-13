@@ -21,6 +21,8 @@ const WA_WORKER_SUB_CONTEXT_GZ: &[u8] =
 const WA_PAGE_FRAME_HTML: &[u8] = include_bytes!("../assets/publiclib/WAPageFrame.html");
 const VERSION_JSON: &[u8] = include_bytes!("../assets/publiclib/version.json");
 
+const OPTIONAL: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/optional_public_lib.rs"));
+
 static WA_SERVICE_MAIN_CONTEXT: OnceLock<Vec<u8>> = OnceLock::new();
 static WA_SUB_CONTEXT: OnceLock<Vec<u8>> = OnceLock::new();
 static WA_WEBVIEW: OnceLock<Vec<u8>> = OnceLock::new();
@@ -28,9 +30,9 @@ static WA_WORKER: OnceLock<Vec<u8>> = OnceLock::new();
 static WA_WORKER_SUB_CONTEXT: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn gunzip(gz: &[u8]) -> Vec<u8> {
-    let mut decoder = GzDecoder::new(gz);
+    let mut decoder = GzDecoder::new(gz).take(32 * 1024 * 1024 + 1);
     let mut out = Vec::with_capacity(gz.len().saturating_mul(4));
-    if decoder.read_to_end(&mut out).is_ok() {
+    if decoder.read_to_end(&mut out).is_ok() && out.len() <= 32 * 1024 * 1024 {
         out
     } else {
         Vec::new()
@@ -83,6 +85,13 @@ pub fn read_public_lib_file(path: &str) -> Option<(&'static str, Vec<u8>)> {
         )),
         "WAPageFrame.html" => Some(("text/html; charset=utf-8", WA_PAGE_FRAME_HTML.to_vec())),
         "version.json" => Some(("application/json; charset=utf-8", VERSION_JSON.to_vec())),
-        _ => None,
+        _ => {
+            let (_, compressed) = OPTIONAL.iter().find(|(name, _)| *name == clean)?;
+            let body = gunzip(compressed);
+            if body.is_empty() || std::str::from_utf8(&body).is_err() {
+                return None;
+            }
+            Some(("application/javascript; charset=utf-8", body))
+        }
     }
 }

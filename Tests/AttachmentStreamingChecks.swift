@@ -35,7 +35,11 @@ private enum AttachmentStreamingChecks {
             .init(cursor: [3], hasMore: false, messages: [], deferred: [], recalls: [initial.key])
         }
         precondition(reopen.file(for: initial.key) == nil)
-        precondition(reopen.snapshot.messages.first?.protectedAttachmentBytes == 0)
+        // A recalled row remains locally viewable, never a fresh transfer offer.
+        precondition(reopen.isRecalled(initial.key) && reopen.retainedRecalledMessage(initial.key)?.attachedFile == offer)
+        let afterRecall = DemoStore(liveAccount: account, disk: disk)
+        precondition(afterRecall.file(for: initial.key) == nil && afterRecall.reviewedMedia(enriched) == nil)
+        precondition(afterRecall.isRecalled(initial.key))
 
         // A real private staging file is empty, not preallocated to the advertised size.
         var pending: AttachmentStaging? = try AttachmentStaging(file: offer)

@@ -299,6 +299,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "des"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1300,6 +1309,9 @@ name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+dependencies = [
+ "getrandom 0.2.17",
+]
 
 [[package]]
 name = "rand_core"
@@ -1990,8 +2002,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-calls"
-version = "4.0.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=90baeb1002cf9ec213f9c27367e248b13fab45de#90baeb1002cf9ec213f9c27367e248b13fab45de"
+version = "4.7.0"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=e53e1a06a26a78d87c66d5eafd254fec8753ee56#e53e1a06a26a78d87c66d5eafd254fec8753ee56"
 dependencies = [
  "anyhow",
  "opusic-c",
@@ -2008,8 +2020,6 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "image",
- "md-5",
- "quick-xml",
  "roxmltree",
  "serde",
  "serde_json",
@@ -2029,18 +2039,12 @@ dependencies = [
  "aes",
  "anyhow",
  "base64 0.22.1",
- "getrandom 0.4.3",
  "hex",
  "image",
  "md-5",
- "quick-xml",
  "roxmltree",
  "serde",
- "serde_json",
- "sha2",
  "subtle",
- "tokio",
- "url",
  "wechat-ext-compat",
  "wechat-ext-moments",
  "wechat-ext-rpc",
@@ -2056,17 +2060,14 @@ dependencies = [
  "aes",
  "anyhow",
  "base64 0.22.1",
- "block-padding",
  "cbc",
  "flate2",
  "hex",
- "hmac",
- "md-5",
  "reqwest",
+ "ring",
  "roxmltree",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "url",
  "wechat-ext-rpc",
@@ -2081,16 +2082,12 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "cbc",
- "flate2",
- "getrandom 0.4.3",
  "hex",
- "quick-xml",
  "rand_core 0.6.4",
  "roxmltree",
  "rsa",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "url",
  "wechat-ext-compat",
@@ -2105,11 +2102,13 @@ name = "wechat-ext-payments"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "md-5",
+ "des",
+ "hex",
  "serde",
  "serde_json",
  "wechat-ext-rpc",
  "wechat-protocol",
+ "zeroize",
 ]
 
 [[package]]
@@ -2118,15 +2117,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
- "tokio",
+ "subtle",
  "url",
  "wechat-protocol",
 ]
 
 [[package]]
 name = "wechat-media"
-version = "4.0.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=90baeb1002cf9ec213f9c27367e248b13fab45de#90baeb1002cf9ec213f9c27367e248b13fab45de"
+version = "4.7.0"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=e53e1a06a26a78d87c66d5eafd254fec8753ee56#e53e1a06a26a78d87c66d5eafd254fec8753ee56"
 dependencies = [
  "anyhow",
  "gif",
@@ -2144,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "wechat-platform"
-version = "4.0.0"
+version = "4.7.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -2152,8 +2151,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-protocol"
-version = "4.0.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=90baeb1002cf9ec213f9c27367e248b13fab45de#90baeb1002cf9ec213f9c27367e248b13fab45de"
+version = "4.7.0"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=e53e1a06a26a78d87c66d5eafd254fec8753ee56#e53e1a06a26a78d87c66d5eafd254fec8753ee56"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2162,6 +2161,7 @@ dependencies = [
  "cbc",
  "cc",
  "chacha20 0.9.1",
+ "des",
  "digest",
  "flate2",
  "getrandom 0.4.3",
@@ -2178,12 +2178,15 @@ dependencies = [
  "reqwest",
  "roxmltree",
  "rsa",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "url",
+ "webpki-roots",
  "wechat-media",
  "wechat-platform",
  "zeroize",
@@ -2310,9 +2313,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
- "tokio-rustls",
  "url",
- "webpki-roots",
  "wechat-calls",
  "wechat-ext-compat",
  "wechat-ext-favorites",

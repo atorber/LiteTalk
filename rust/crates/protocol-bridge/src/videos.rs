@@ -20,7 +20,7 @@ pub(crate) const MAX_SECONDS: u32 = 120;
 pub(crate) const DEMO_CLIP: &[u8] = include_bytes!("../../../../Fixtures/sample.mp4");
 pub(crate) const MAX_PACKET: usize = 24 * 1024;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CopyKind {
     Standard,

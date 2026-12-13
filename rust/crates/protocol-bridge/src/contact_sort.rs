@@ -35,12 +35,20 @@ fn fold_latin_base(ch: char) -> Option<char> {
 
 /// Convert either a server-supplied pinyin value or display text into a
 /// space-stripped, lowercase sort string whose leading byte determines bucket.
-fn normalize_primary(stored_pinyin: Option<&str>, fallback_text: &str) -> (u8, String) {
+fn normalize_primary(
+    stored_pinyin: Option<&str>,
+    fallback_text: &str,
+    initials: bool,
+) -> (u8, String) {
     let source = non_empty(stored_pinyin).unwrap_or_else(|| fallback_text.trim());
     let mut primary = String::with_capacity(source.len());
     for ch in source.chars() {
         if let Some(py) = ch.to_pinyin() {
-            primary.push_str(py.plain());
+            if initials {
+                primary.extend(py.plain().chars().next());
+            } else {
+                primary.push_str(py.plain());
+            }
         } else if ch.is_whitespace() {
             continue;
         } else if let Some(base) = fold_latin_base(ch) {
@@ -76,15 +84,50 @@ pub unsafe extern "C" fn xm_contact_sort_primary(
     output: *mut u8,
     capacity: usize,
 ) -> usize {
+    unsafe { write_phonetic(input, len, output, capacity, false) }
+}
+
+/// Compact initials for a missing server column. Same bucket prefix as sort.
+/// # Safety
+/// Pointers must be valid for the supplied lengths and must not alias.
+#[no_mangle]
+pub unsafe extern "C" fn xm_contact_search_initials(
+    input: *const u8,
+    len: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> usize {
+    unsafe { write_phonetic(input, len, output, capacity, true) }
+}
+
+unsafe fn write_phonetic(
+    input: *const u8,
+    len: usize,
+    output: *mut u8,
+    capacity: usize,
+    initials: bool,
+) -> usize {
     if input.is_null() || !(1..=512).contains(&len) {
         return 0;
     }
     let Ok(text) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(input, len) }) else {
         return 0;
     };
-    let (bucket, primary) = normalize_primary(None, text);
+    let (bucket, primary) = normalize_primary(None, text, initials);
     let mut bytes = Vec::with_capacity(1 + primary.len());
     bytes.push(bucket);
     bytes.extend_from_slice(primary.as_bytes());
     unsafe { crate::export(Some(bytes), output, capacity) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_search_keeps_names_and_initials_independent() {
+        assert_eq!(normalize_primary(None, "张 三A", true).1, "zsa");
+        assert_eq!(normalize_primary(None, "张 三A", false).1, "zhangsana");
+        assert_eq!(normalize_primary(Some("C Q"), "重庆", true).1, "cq");
+    }
 }

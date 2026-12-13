@@ -197,6 +197,38 @@ private enum SQLiteInboxChecks {
 
     @MainActor
     private static func paymentStatus() async throws {
+        func receipt(_ json: String) throws -> RedPacketReply {
+            try JSONDecoder().decode(RedPacketReply.self, from: Data(json.utf8))
+        }
+        let first = try receipt(#"{"outcome":"opened","amount":500,"received":4,"receivedAmount":800,"total":6,"totalAmount":1200,"headTitle":"progress","changeWording":"credited","page":{"offset":1,"beforeTimestamp":"123"},"records":[{"id":"a","name":"A","time":"123","amount":500}]}"#)
+        let next = try receipt(#"{"outcome":"detail","amount":0,"received":0,"headTitle":"","records":[{"id":"a","name":"A","time":"123","amount":500},{"id":"b","name":"","time":"120","amount":100,"gameTips":"best"}]}"#)
+        let merged = first.mergingDetail(next, append: true)
+        precondition(merged.amount == 500 && merged.received == 4 && merged.total == 6)
+        precondition(merged.receivedAmount == 800 && merged.totalAmount == 1200)
+        precondition(merged.headTitle == "progress" && merged.changeWording == "credited")
+        precondition(merged.records?.count == 2 && merged.records?.last?.gameTips == "best")
+        precondition(merged.page == .init(offset: 3, beforeTimestamp: "120"))
+        precondition(merged.mergingDetail(next, append: true).page == nil)
+        let done = try receipt(#"{"outcome":"settled","hbStatus":4,"receiveStatus":0}"#)
+        precondition(done.statusLabel(group: true, outgoing: false) == "已领完")
+        precondition(done.statusLabel(group: false, outgoing: false) == "已领取")
+        let availableCover = try receipt(#"{"outcome":"available","hbStatus":3,"status":"open","canViewDetail":true}"#)
+        let expiredPage = try receipt(#"{"outcome":"detail","hbStatus":6,"sender":"Mei"}"#)
+        let expiredCover = availableCover.applyingReceipt(expiredPage)
+        precondition(expiredCover.outcome == .settled && expiredCover.status == nil && expiredCover.sender == "Mei")
+        precondition(expiredCover.statusLabel(group: true, outgoing: false) == "已过期")
+        let emptyPage = try receipt(#"{"outcome":"detail","hbStatus":4,"receiveStatus":0}"#)
+        precondition(availableCover.applyingReceipt(emptyPage).outcome == .settled)
+        let claimedPage = try receipt(#"{"outcome":"detail","hbStatus":3,"receiveStatus":2}"#)
+        precondition(availableCover.applyingReceipt(claimedPage).outcome == .opened)
+        let incomplete = try receipt(#"{"outcome":"detail","hbStatus":0}"#)
+        precondition(expiredCover.applyingReceipt(incomplete).outcome == .settled)
+        let unknown = try receipt(#"{"outcome":"unknown"}"#)
+        precondition(unknown.applyingReceipt(claimedPage).outcome == .unknown)
+        precondition(!RedPacketProblem(serviceError: "invalid_configuration").allowsRefresh)
+        precondition(!RedPacketProblem(serviceError: "approval_required").allowsRefresh)
+        precondition(RedPacketProblem(serviceError: "invalid_state") == .offline)
+        precondition(RedPacketProblem(serviceError: "transport_unavailable").allowsRefresh)
         let account = "payment_fixture"
         let peer = "fixture_peer"
         let other = "other_peer"
@@ -209,7 +241,10 @@ private enum SQLiteInboxChecks {
         let packet = String(repeating: "b", count: 64)
         let body = "转账消息\n原消息状态：等待收款"
         let original = ChatMessage(id: "41", threadID: peer, body: body, outgoing: false, timestamp: 100,
-                                   applicationMessage: .init(subtype: 2000, placeholder: false, paymentKey: transfer))
+                                   applicationMessage: .init(subtype: 2000, placeholder: false, paymentKey: transfer,
+                                       paymentCard: .init(kind: "transfer", amountText: "5.00", title: nil, subtitle: nil,
+                                                          initialStatus: 1, beginTime: 100, invalidTime: 120,
+                                                          groupAARole: nil, payerCount: nil, protectedPacket: nil)))
         let unrelated = ChatMessage(id: "41", threadID: other, body: body, outgoing: false, timestamp: 100,
                                     applicationMessage: .init(subtype: 2000, placeholder: false, paymentKey: transfer))
         func update(_ thread: String, _ key: String, _ id: String, _ stamp: UInt32, _ status: UInt8,
@@ -226,10 +261,31 @@ private enum SQLiteInboxChecks {
         func stored(_ target: DemoStore, _ thread: String, _ id: String) throws -> ChatMessage {
             try target.timelinePage(thread).rows.first { $0.id == id }!
         }
+        let folder = root.appendingPathComponent("claims")
+        let journal = RedPacketOpenJournal(directory: folder)
+        try journal.reserve(packet)
+        let restored = RedPacketOpenJournal(directory: folder)
+        precondition(restored.pending(packet) && !restored.pending(transfer))
+        do {
+            try restored.reserve(packet)
+            preconditionFailure("duplicate open")
+        } catch { precondition(restored.pending(packet)) }
+        restored.resolve(packet)
+        precondition(!journal.pending(packet))
+        let available = update(peer, packet, "51", 130, 3, receive: 0)
+        let claimed = update(peer, packet, "51", 130, 3, receive: 2)
+        precondition(available.merging(claimed) == claimed)
+        precondition(claimed.merging(update(peer, packet, "52", 131, 5, receive: 1)).receive == 2)
         await receive(store, 1, [original, unrelated])
         precondition(store.snapshot.cursor == [1])
+        let pending = try await store.pendingTransfers(at: Date(timeIntervalSince1970: 109))
+        precondition(pending.count == 1 && pending.first?.id == original.key && pending.first?.sent == false)
+        let deadline = try await store.pendingTransfers(at: Date(timeIntervalSince1970: 120))
+        precondition(deadline.isEmpty)
         // Update an already-persisted payment with no incoming message row.
         await receive(store, 2, [], [update(peer, transfer, "42", 110, 2)])
+        let afterSettlement = try await store.pendingTransfers(at: Date(timeIntervalSince1970: 111))
+        precondition(afterSettlement.isEmpty)
         let expired = try stored(store, peer, "41")
         let foreign = try stored(store, other, "41")
         precondition(expired.body == body && store.displayBody(expired) == "转账消息\n同步状态：已过期")
@@ -258,6 +314,16 @@ private enum SQLiteInboxChecks {
         await receive(reopened, 5, [], [update(peer, transfer, "53", 140, 3)])
         let settled = try stored(reopened, peer, "41")
         precondition(reopened.displayBody(settled) == "转账消息\n同步状态：已收款")
+        // Local checks and claims share a source ID and may arrive in the same second.
+        let another = String(repeating: "c", count: 64)
+        let fresh = ChatMessage(id: "54", threadID: peer, body: "红包消息", outgoing: false, timestamp: 145,
+                                applicationMessage: .init(subtype: 2001, placeholder: false, paymentKey: another))
+        await receive(reopened, 6, [fresh])
+        reopened.recordLocalPaymentObservation(update(peer, another, "54", 150, 3, receive: 0))
+        reopened.recordLocalPaymentObservation(update(peer, another, "54", 150, 3, receive: 2))
+        let verified = await DemoStore.openLiveInbox(account: account, disk: legacy, sqlite: db) { true }!
+        let savedClaim = try stored(verified, peer, "54")
+        precondition(savedClaim.applicationMessage?.paymentState?.receive == 2)
         print("Payment status checks passed: account/thread scope, out-of-order replay, unread preservation, SQLite atomicity and reopening.")
     }
 

@@ -4,60 +4,24 @@ use wechat_protocol::ChannelsPost;
 
 /// Select a single-video post from a received `finderFeed` XML node.
 pub fn from_video_feed(finder: roxmltree::Node<'_, '_>) -> Option<ChannelsPost> {
-    fn child<'a, 'input>(
-        node: roxmltree::Node<'a, 'input>,
-        name: &str,
-    ) -> Option<roxmltree::Node<'a, 'input>> {
-        let mut found = node
-            .children()
-            .filter(|node| node.is_element() && node.tag_name().name() == name);
-        let first = found.next()?;
-        (found.next().is_none() && first.tag_name().namespace().is_none()).then_some(first)
-    }
-    fn field(node: roxmltree::Node<'_, '_>, name: &str, max: usize) -> Option<String> {
-        let leaf = child(node, name)?;
-        if leaf.children().any(|node| node.is_element()) {
-            return None;
-        }
-        let contents: String = leaf
-            .children()
-            .filter(|n| n.is_text())
-            .filter_map(|n| n.text())
-            .collect();
-        let value = contents.trim();
-        (!value.is_empty() && value.len() <= max && !value.chars().any(char::is_control))
-            .then(|| value.to_owned())
-    }
-    if !finder.is_element()
-        || finder.tag_name().namespace().is_some()
-        || finder.tag_name().name() != "finderFeed"
-    {
+    if finder.tag_name().name() != "finderFeed" || finder.tag_name().namespace().is_some() {
         return None;
     }
-    let media = child(child(finder, "mediaList")?, "media")?;
-    if field(finder, "feedType", 20)?.parse::<u64>().ok()? != 4
-        || field(finder, "mediaCount", 20)?.parse::<u64>().ok()? != 1
-        || field(media, "mediaType", 20)?.parse::<u64>().ok()? != 4
-    {
+    let xml = finder.document().input_text().get(finder.range())?;
+    if xml.len() > 256 * 1024 {
         return None;
     }
-    let id = field(finder, "objectId", 20)?;
-    let object_id = id.parse::<u64>().ok()?;
-    if object_id == 0 || object_id.to_string() != id {
-        return None;
-    }
-    let post = ChannelsPost {
-        object_id,
-        nonce: field(finder, "objectNonceId", 256)?,
-    };
-    post.nonce_number().ok()?;
-    Some(post)
+    wechat_protocol::channels_card::parse_channels_post_card(&format!(
+        "<msg><appmsg><type>{}</type>{xml}</appmsg></msg>",
+        wechat_protocol::channels_card::CHANNELS_POST_SUBTYPE
+    ))?
+    .video
 }
 
 use anyhow::{bail, ensure, Result};
 use std::borrow::Cow;
 use std::time::Duration;
-use wechat_ext_rpc::ExtensionRpcSession;
+use wechat_ext_rpc::{h5_auth_body, ExtensionRpcSession, H5_AUTH_CGI, H5_AUTH_PATH};
 use wechat_media::channels::{apply_channels_prefix, channels_prefix_keystream};
 use wechat_protocol::protobuf as p;
 use wechat_protocol::transport::{
@@ -66,9 +30,6 @@ use wechat_protocol::transport::{
 use wechat_protocol::wire;
 use zeroize::Zeroizing;
 
-const H5_AUTH_CGI: u16 = 5805;
-const H5_AUTH_PATH: &str = "/cgi-bin/micromsg-bin/h5auth";
-const H5_AUTH_CONTEXT: u64 = 0xe100_1000;
 const PAGE_CGI: u16 = 233;
 const PAGE_PATH: &str = "/cgi-bin/micromsg-bin/geta8key";
 const TRANSFER_CGI: u16 = 6673;
@@ -254,7 +215,7 @@ pub fn parse_lenient_detail(
     })
 }
 
-pub async fn resolve_channels_media_lenient<F>(
+async fn resolve_channels_media_lenient<F>(
     rpc: &ExtensionRpcSession,
     post: &ChannelsPost,
     max_bytes: usize,
@@ -268,10 +229,7 @@ where
         .call_cgi_guarded(
             |state| {
                 state.validate()?;
-                let body = p::message(&[
-                    p::bytes(1, &wire::base_request(&state.device, state.uin, 0)?),
-                    p::uint(2, H5_AUTH_CONTEXT),
-                ])?;
+                let body = h5_auth_body(&wire::base_request(&state.device, state.uin, 0)?)?;
                 Ok((H5_AUTH_CGI, Cow::Borrowed(H5_AUTH_PATH), body))
             },
             |_state, reply| {
@@ -471,9 +429,107 @@ pub async fn fetch_lenient_channels_video_async(
     Ok(sink.bytes)
 }
 
+pub enum FileVideo {
+    Standard(wechat_protocol::ChannelsMedia),
+    Extended(LenientChannelsMedia),
+}
+
+use wechat_protocol::{media, transport::TransportFuture};
+
+fn mobile_detail_needed(error: &anyhow::Error) -> bool {
+    // Never retry account, authorization, network or integrity errors.
+    matches!(
+        error.root_cause().to_string().as_str(),
+        "channels_route_unsupported"
+            | "channels_unsupported_media"
+            | "channels_detail_unreadable"
+            | "channels_media_too_large"
+    )
+}
+
+impl FileVideo {
+    fn from_material(material: wechat_protocol::ChannelsMedia, cap: usize) -> Result<Self> {
+        let file_size = material.file_size.or(material.cdn_file_size);
+        ensure!(
+            file_size.is_none_or(|n| n <= cap as u64),
+            "channels_media_too_large"
+        );
+        if media::channels_video_url(&material).is_ok() {
+            return Ok(Self::Standard(material));
+        }
+        // An additional mobile CDN host does not require a second ticket.
+        let (raw, token) = material.transport();
+        Ok(Self::Extended(LenientChannelsMedia {
+            url: normalize_channels_video_url(raw, token)?,
+            decode_key: material.decode_key(),
+            file_size,
+        }))
+    }
+
+    pub async fn resolve(
+        upstream: Result<wechat_protocol::ChannelsMedia>,
+        rpc: &ExtensionRpcSession,
+        post: &ChannelsPost,
+        cap: usize,
+        fence: impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        fence()?;
+        match upstream.and_then(|material| Self::from_material(material, cap)) {
+            Err(err) if mobile_detail_needed(&err) => {
+                resolve_channels_media_lenient(rpc, post, cap, fence)
+                    .await
+                    .map(Self::Extended)
+            }
+            result => result,
+        }
+    }
+
+    pub async fn fetch(
+        &self,
+        cap: usize,
+        http: &dyn HttpTransport,
+        progress: impl FnMut(u64, Option<u64>) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Standard(media) => Ok(media::fetch_channels_video_async(
+                media, cap, http, progress,
+            )
+            .await?
+            .bytes),
+            Self::Extended(media) => {
+                fetch_lenient_channels_video_async(media, cap, http, progress).await
+            }
+        }
+    }
+}
+
+impl media::ChannelsRangeSink for StreamingFileChannelsSink {
+    fn head<'a>(&'a mut self, head: media::ChannelsRangeHead) -> TransportFuture<'a, Result<()>> {
+        Box::pin(async move {
+            ensure!(
+                head.status == 200 && head.start == 0,
+                "Expected complete Channels video"
+            );
+            ensure!(
+                head.total_bytes
+                    .into_iter()
+                    .chain(head.content_length)
+                    .all(|size| size > 0 && size <= self.cap),
+                "channels_media_too_large"
+            );
+            self.total = head.total_bytes.or(head.content_length);
+            Ok(())
+        })
+    }
+
+    fn chunk<'a>(&'a mut self, data: Vec<u8>) -> TransportFuture<'a, Result<()>> {
+        Box::pin(async move { HttpBodySink::chunk(self, &data) })
+    }
+}
+
 struct StreamingFileChannelsSink {
     cap: u64,
-    stream: wechat_media::channels::ChannelsPrefixStream,
+    stream: Option<wechat_media::channels::ChannelsPrefixStream>,
     writer: std::io::BufWriter<std::fs::File>,
     digest: sha2::Sha256,
     written: u64,
@@ -511,9 +567,9 @@ impl HttpBodySink for StreamingFileChannelsSink {
             ensure!(next <= total, "channels_integrity_failed");
         }
         if !chunk.is_empty() {
-            if self.written < (128 * 1024) as u64 {
+            if let Some(stream) = self.stream.as_ref().filter(|_| self.written < 128 * 1024) {
                 let mut decoded = chunk.to_vec();
-                apply_channels_prefix(&mut decoded, self.written, &self.stream);
+                apply_channels_prefix(&mut decoded, self.written, stream);
                 self.writer.write_all(&decoded)?;
                 self.digest.update(&decoded);
             } else {
@@ -527,9 +583,7 @@ impl HttpBodySink for StreamingFileChannelsSink {
 }
 
 pub async fn stream_channels_video_to_file_async(
-    url: &url::Url,
-    decode_key: u64,
-    advertised_size: Option<u64>,
+    video: &FileVideo,
     max_bytes: usize,
     http: &dyn HttpTransport,
     file: std::fs::File,
@@ -539,31 +593,45 @@ pub async fn stream_channels_video_to_file_async(
     use std::io::{Seek, SeekFrom, Write};
 
     let cap = max_bytes as u64;
+    let (advertised_size, stream) = match video {
+        FileVideo::Standard(media) => (media.file_size.or(media.cdn_file_size), None),
+        FileVideo::Extended(media) => (
+            media.file_size,
+            Some(channels_prefix_keystream(media.decode_key)),
+        ),
+    };
     if let Some(sz) = advertised_size {
         ensure!(sz <= cap, "channels_media_too_large");
     }
     progress(0, advertised_size)?;
     let mut sink = StreamingFileChannelsSink {
         cap,
-        stream: channels_prefix_keystream(decode_key),
+        stream,
         writer: std::io::BufWriter::with_capacity(256 * 1024, file),
         digest: sha2::Sha256::new(),
         written: 0,
         total: None,
     };
-    let request = HttpRequest {
-        method: HttpMethod::Get,
-        url: url.clone(),
-        headers: vec![
-            ("Accept-Encoding".into(), "identity".into()),
-            ("User-Agent".into(), USER_AGENT.into()),
-            ("Referer".into(), REFERER.into()),
-        ],
-        body: Vec::new(),
-        timeout: Duration::from_secs(300),
-        max_response_bytes: max_bytes,
-    };
-    let _head = http.send_streaming(request, &mut sink).await?;
+    match video {
+        FileVideo::Standard(media) => {
+            media::stream_channels_video_range_async(media, None, http, &mut sink).await?;
+        }
+        FileVideo::Extended(material) => {
+            let request = HttpRequest {
+                method: HttpMethod::Get,
+                url: material.url.clone(),
+                headers: vec![
+                    ("Accept-Encoding".into(), "identity".into()),
+                    ("User-Agent".into(), USER_AGENT.into()),
+                    ("Referer".into(), REFERER.into()),
+                ],
+                body: Vec::new(),
+                timeout: Duration::from_secs(300),
+                max_response_bytes: max_bytes,
+            };
+            let _head = http.send_streaming(request, &mut sink).await?;
+        }
+    }
     ensure!(sink.written > 0, "channels_integrity_failed");
     if let Some(total) = sink.total {
         ensure!(sink.written == total, "channels_integrity_failed");
@@ -585,6 +653,37 @@ pub async fn stream_channels_video_to_file_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_material_only_extends_mobile_hosts() {
+        let material = |host: &str| {
+            wechat_protocol::ChannelsMedia::for_tests(
+                &format!("https://{host}/file"),
+                "?t=fixture",
+                7,
+                Some(40),
+            )
+        };
+        assert!(matches!(
+            FileVideo::from_material(material("finder.video.qq.com"), 50),
+            Ok(FileVideo::Standard(_))
+        ));
+        assert!(matches!(
+            FileVideo::from_material(material("media.video.qq.com"), 50),
+            Ok(FileVideo::Extended(_))
+        ));
+        assert!(FileVideo::from_material(material("unapproved.invalid"), 50).is_err());
+        assert!(FileVideo::from_material(material("finder.video.qq.com"), 20).is_err());
+        assert!(!mobile_detail_needed(&anyhow::anyhow!(
+            "channels_auth_rejected"
+        )));
+        assert!(!mobile_detail_needed(&anyhow::anyhow!(
+            "channels_integrity_failed"
+        )));
+        assert!(!mobile_detail_needed(&anyhow::anyhow!(
+            "channels_post_unavailable"
+        )));
+    }
 
     #[test]
     fn lenient_detail_handles_missing_decode_key_multi_media_and_spec_fallback() {
@@ -678,6 +777,26 @@ mod tests {
             ) -> TransportFuture<'a, Result<wechat_protocol::transport::HttpResponse>> {
                 unreachable!()
             }
+            fn send_streaming_async<'a>(
+                &'a self,
+                _request: HttpRequest,
+                sink: &'a mut dyn wechat_protocol::transport::AsyncHttpBodySink,
+            ) -> TransportFuture<'a, Result<HttpResponseHead>> {
+                Box::pin(async move {
+                    let head = HttpResponseHead {
+                        status: 200,
+                        headers: vec![
+                            ("Content-Length".into(), self.0.len().to_string()),
+                            ("Content-Type".into(), "video/mp4".into()),
+                        ],
+                    };
+                    sink.head(&head).await?;
+                    for chunk in self.0.chunks(1024) {
+                        sink.chunk(chunk).await?;
+                    }
+                    Ok(head)
+                })
+            }
             fn send_streaming<'a>(
                 &'a self,
                 _request: HttpRequest,
@@ -720,11 +839,34 @@ mod tests {
             .build()
             .unwrap();
         let url = url::Url::parse("https://finder.video.qq.com/video?token=t").unwrap();
+        let standard = FileVideo::Standard(wechat_protocol::ChannelsMedia::for_tests(
+            "https://finder.video.qq.com/video",
+            "?token=t",
+            decode_key,
+            Some(plain.len() as u64),
+        ));
+        let upstream_file = file.try_clone().unwrap();
+        let (count, hash) = rt
+            .block_on(stream_channels_video_to_file_async(
+                &standard,
+                1024 * 1024,
+                &FakeHttp(encoded.clone()),
+                upstream_file,
+                |_, _| Ok(()),
+            ))
+            .expect("upstream stream should yield a verified MP4");
+        assert_eq!((count, hash), (plain.len() as u64, expected_sha.clone()));
+        use std::io::Seek;
+        let mut file = file;
+        file.rewind().unwrap();
+        file.set_len(0).unwrap();
         let (written, sha) = rt
             .block_on(stream_channels_video_to_file_async(
-                &url,
-                decode_key,
-                Some(plain.len() as u64),
+                &FileVideo::Extended(LenientChannelsMedia {
+                    url,
+                    decode_key,
+                    file_size: Some(plain.len() as u64),
+                }),
                 1024 * 1024,
                 &FakeHttp(encoded),
                 file,

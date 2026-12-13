@@ -20,6 +20,7 @@ use tokio::{
 };
 use wechat_ext_compat::media_ext::{validate_tp_media_endpoint, TP_CHUNK_BYTES, TP_USER_AGENT};
 use wechat_protocol::media::{validate_tp_auth_key, CdnClient, CdnConfig, TP_MEDIA_HOSTS};
+use wechat_protocol::moments::{SnsEncryption, SnsMediaKind};
 use wechat_protocol::transport::{
     AsyncByteStream, HttpBodySink, HttpMethod, HttpOverStream, HttpRequest, HttpResponse,
     HttpResponseHead, HttpTransport, ProtocolTransport, ReadOutcome, StreamTransport, SystemClock,
@@ -438,11 +439,9 @@ impl ApprovedTcp {
         self.endpoints.iter().any(|((host, port), address)| {
             *port == 443
                 && wechat_ext_compat::media_ext::AVATAR_HOSTS.contains(&host.as_str())
-                && wechat_protocol::media::validate_avatar_url(&format!("https://{host}/"))
-                    .is_ok_and(|url| {
-                        wechat_ext_compat::media_ext::validate_avatar_endpoint(&url, *address)
-                            .is_ok()
-                    })
+                && url::Url::parse(&format!("https://{host}/")).is_ok_and(|url| {
+                    wechat_ext_compat::media_ext::validate_avatar_endpoint(&url, *address).is_ok()
+                })
         })
     }
 
@@ -622,7 +621,70 @@ struct AuthenticatedSnsCdnStreams {
     current: CdnFence,
 }
 
+// The standard Moments uploader opens TLS itself via StreamTransport. Do not
+// expose an unrestricted transport or let a revoked lease send the next chunk.
+struct ScopedSnsStream {
+    inner: Box<dyn AsyncByteStream>,
+    current: CdnFence,
+}
+
+impl AsyncByteStream for ScopedSnsStream {
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+        timeout: Duration,
+    ) -> TransportFuture<'a, anyhow::Result<ReadOutcome>> {
+        Box::pin(async move {
+            anyhow::ensure!((self.current)(), EndpointError::NotApproved);
+            self.inner.read(buf, timeout.min(MAX_CALL)).await
+        })
+    }
+
+    fn write_all<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+        timeout: Duration,
+    ) -> TransportFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            anyhow::ensure!((self.current)(), EndpointError::NotApproved);
+            self.inner.write_all(buf, timeout.min(MAX_CALL)).await
+        })
+    }
+
+    fn close<'a>(&'a mut self) -> TransportFuture<'a, anyhow::Result<()>> {
+        self.inner.close()
+    }
+}
+
 impl StreamTransport for AuthenticatedSnsCdnStreams {
+    fn connect_tls<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        server_name: &'a str,
+        timeout: Duration,
+    ) -> TransportFuture<'a, anyhow::Result<Box<dyn AsyncByteStream>>> {
+        Box::pin(async move {
+            anyhow::ensure!(
+                (self.current)() && port == 443 && server_name == "sni.wxapp.tc.qq.com",
+                EndpointError::NotApproved
+            );
+            let address = self.routes.resolve(host, port)?;
+            anyhow::ensure!(
+                address.ip().to_string() == host && address.port() == port,
+                EndpointError::NotApproved
+            );
+            let inner = wechat_protocol::transport::TokioStreamTransport::new()
+                .connect_tls(host, port, server_name, timeout.min(MAX_CALL))
+                .await?;
+            anyhow::ensure!((self.current)(), EndpointError::NotApproved);
+            Ok(Box::new(ScopedSnsStream {
+                inner,
+                current: self.current.clone(),
+            }) as Box<dyn AsyncByteStream>)
+        })
+    }
+
     fn connect<'a>(
         &'a self,
         host: &'a str,
@@ -689,7 +751,13 @@ impl AuthenticatedCdnHttp {
         let path = url.path();
         if matches!(
             path,
-            "/download" | "/downloadbig" | "/downloadstorage" | "/uploadv3"
+            "/download"
+                | "/downloadbig"
+                | "/downloadstorage"
+                | "/downloadstoragev4"
+                | "/uploadv3"
+                | "/uploadstorage"
+                | "/uploadstoragev4"
         ) {
             return true;
         }
@@ -743,6 +811,141 @@ fn admit_moments_addresses(
         }
     }
     addresses
+}
+
+fn next_moments_sequence() -> Option<u32> {
+    static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    #[allow(deprecated)]
+    SEQUENCE
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
+        .ok()?
+        .checked_add(1)
+}
+
+// Explicit, single, bounded byte windows only. The upstream Channels decoder
+// may expand a window back to zero for the encrypted 128 KiB leading prefix.
+fn media_window(request: &HttpRequest, cap: usize) -> anyhow::Result<Option<(u64, usize)>> {
+    let mut values = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("range"));
+    let Some((_, value)) = values.next() else {
+        return Ok(None);
+    };
+    let (start, end) = value
+        .strip_prefix("bytes=")
+        .and_then(|v| v.split_once('-'))
+        .filter(|(a, b)| {
+            values.next().is_none()
+                && [a, b]
+                    .iter()
+                    .all(|n| (1..=20).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .ok_or(EndpointError::NotApproved)?;
+    let start = start.parse::<u64>()?;
+    let span = end
+        .parse::<u64>()?
+        .checked_sub(start)
+        .filter(|span| *span < cap as u64)
+        .ok_or(EndpointError::NotApproved)?;
+    Ok(Some((start, span as usize + 1)))
+}
+
+fn channels_response(request: &HttpRequest) -> anyhow::Result<MediaResponse> {
+    let cap =
+        crate::native_session::video_stream::WINDOW + wechat_media::channels::CHANNELS_PREFIX_BYTES;
+    Ok(match media_window(request, cap)? {
+        Some((start, length)) => {
+            anyhow::ensure!(
+                start
+                    .checked_add(length as u64)
+                    .is_some_and(|end| end <= crate::channels_playback::MAX_BYTES as u64),
+                EndpointError::NotApproved
+            );
+            MediaResponse::VideoRange(length)
+        }
+        None => MediaResponse::ChannelsFull(crate::channels_playback::MAX_BYTES),
+    })
+}
+
+/// A regular Moments video is pinned to one post URL, never a general-purpose
+/// HTTP client. Only the range is copied; headers come from the session.
+pub(crate) struct MomentsRangeHttp {
+    url: url::Url,
+    profile: crate::moments_media::HttpProfile,
+}
+
+impl MomentsRangeHttp {
+    pub(crate) fn new(
+        source: &wechat_protocol::moments::SnsMediaSource,
+        profile: crate::moments_media::HttpProfile,
+    ) -> anyhow::Result<Self> {
+        let url = wechat_ext_moments::media_url(&source.url)?;
+        anyhow::ensure!(source.request()?.0 == url, EndpointError::NotApproved);
+        Ok(Self { url, profile })
+    }
+
+    fn admit(&self, request: &mut HttpRequest) -> anyhow::Result<usize> {
+        anyhow::ensure!(
+            request.url == self.url
+                && matches!(request.method, HttpMethod::Get)
+                && request.body.is_empty()
+                && request.headers.len() == 4
+                && [
+                    ("Accept", "*/*"),
+                    ("Accept-Encoding", "identity"),
+                    ("User-Agent", "MicroMessenger Client")
+                ]
+                .iter()
+                .all(|(key, value)| request
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && v == value)),
+            EndpointError::NotApproved
+        );
+        let (start, len) = media_window(request, crate::native_session::video_stream::WINDOW)?
+            .ok_or(EndpointError::NotApproved)?;
+        anyhow::ensure!(
+            start
+                .checked_add(len as u64)
+                .is_some_and(|end| end <= crate::moments_media::MAX_BYTES as u64),
+            EndpointError::NotApproved
+        );
+        request.headers = self
+            .profile
+            .headers(next_moments_sequence().ok_or(EndpointError::NotApproved)?)
+            .ok_or(EndpointError::NotApproved)?;
+        request.headers.push((
+            "Range".into(),
+            format!("bytes={start}-{}", start + len as u64 - 1),
+        ));
+        request.max_response_bytes = request.max_response_bytes.min(len);
+        Ok(len)
+    }
+}
+
+impl HttpTransport for MomentsRangeHttp {
+    fn send<'a>(
+        &'a self,
+        mut request: HttpRequest,
+    ) -> TransportFuture<'a, anyhow::Result<HttpResponse>> {
+        Box::pin(async move {
+            let cap = self.admit(&mut request)?;
+            let host = self.url.host_str().ok_or(EndpointError::NotApproved)?;
+            let answers = resolve_public_route(host.to_owned(), 443, ROUTE_DNS_LIMIT).await?;
+            let addresses = admit_moments_addresses(host, answers);
+            let address = *addresses.first().ok_or(EndpointError::NotApproved)?;
+            // The default streaming adapter delivers at most one bounded window.
+            media_get(
+                &request,
+                host,
+                address,
+                MediaResponse::VideoRange(cap),
+                None,
+            )
+            .await
+        })
+    }
 }
 
 /// Read a locator already bound to an authenticated Moments object. No caller
@@ -801,12 +1004,7 @@ pub(crate) async fn moments_get(
     if addresses.is_empty() {
         return Err(last_route_err.unwrap_or_else(|| failure("not_approved", "route")));
     }
-    static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    #[allow(deprecated)]
-    let sequence = SEQUENCE
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
-        .map_err(|_| failure("media_limit", "local"))?
-        + 1;
+    let sequence = next_moments_sequence().ok_or_else(|| failure("media_limit", "local"))?;
     let headers = profile
         .headers(sequence)
         .ok_or_else(|| failure("not_approved", "local"))?;
@@ -851,7 +1049,7 @@ pub(crate) async fn moments_get(
             .and_then(|(_, value)| value.parse().ok());
         return Err(f);
     }
-    let (full, prefix) =
+    let encryption =
         moments_crypto_hints(&head.headers).ok_or_else(|| failure("media_decode", "decode"))?;
     let Some((reply, limit)) = stream else {
         return Err(failure("media_transport", "headers"));
@@ -870,7 +1068,7 @@ pub(crate) async fn moments_get(
         }
     })?;
     source
-        .decode(&mut bytes, full, prefix)
+        .decode_encryption(&mut bytes, encryption)
         .map_err(|_| failure("media_decode", "decode"))?;
     Ok(bytes)
 }
@@ -878,7 +1076,7 @@ pub(crate) async fn moments_get(
 // Parse only the observed full-buffer/prefix ISAAC flags. No defaults for a
 // missing prefix length, no repeated-value ambiguity, and no guessed codec.
 // The legacy full-buffer flag takes precedence, as in the native receiver.
-fn moments_crypto_hints(headers: &[(String, String)]) -> Option<(bool, Option<usize>)> {
+fn moments_crypto_hints(headers: &[(String, String)]) -> Option<SnsEncryption> {
     let integer = |name: &str| -> Option<u32> {
         let mut result = None;
         for (_, value) in headers
@@ -906,7 +1104,19 @@ fn moments_crypto_hints(headers: &[(String, String)]) -> Option<(bool, Option<us
     {
         return None;
     }
-    Some((full == 1, (full == 0 && prefix == 1).then_some(length)))
+    // The mobile route also supports explicitly advertised prefix encryption
+    // on previews. Select the upstream prefix-capable mode only for that flag.
+    let mode = if prefix == 1 {
+        SnsMediaKind::Video
+    } else {
+        SnsMediaKind::Image
+    };
+    Some(SnsEncryption::from_headers(mode, |name| {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }))
 }
 
 struct MediaIoClassification(TraceStage, TraceCause);
@@ -1018,11 +1228,16 @@ impl MediaHttp {
             })
     }
 
-    fn channels_endpoint(&self, request: &HttpRequest) -> anyhow::Result<SocketAddr> {
+    fn validate_channels(&self, request: &HttpRequest) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(request.method, HttpMethod::Get)
                 && request.body.is_empty()
-                && request.headers.len() == 3
+                && request.headers.len()
+                    == if matches!(channels_response(request)?, MediaResponse::VideoRange(_)) {
+                        4
+                    } else {
+                        3
+                    }
                 && request
                     .headers
                     .iter()
@@ -1062,6 +1277,12 @@ impl MediaHttp {
                 && request.url.fragment().is_none(),
             EndpointError::NotApproved
         );
+        Ok(())
+    }
+
+    fn channels_endpoint(&self, request: &HttpRequest) -> anyhow::Result<SocketAddr> {
+        self.validate_channels(request)?;
+        let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
         let address = self.tcp.resolve(host, 443)?;
         if self.tcp.phone_regions.is_some() {
             anyhow::ensure!(sticker_pin(host, address, 443), EndpointError::NotApproved);
@@ -1076,18 +1297,8 @@ impl MediaHttp {
             return Ok(address);
         }
         if self.tcp.phone_regions.is_some() {
+            self.validate_channels(request)?;
             let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
-            anyhow::ensure!(
-                self.is_channels_video_host(request, host)
-                    && request.url.scheme() == "https"
-                    && matches!(request.method, HttpMethod::Get)
-                    && request.body.is_empty()
-                    && request.url.username().is_empty()
-                    && request.url.password().is_none()
-                    && request.url.port().is_none()
-                    && request.url.fragment().is_none(),
-                EndpointError::NotApproved
-            );
             let answers = resolve_public_route(host.to_owned(), 443, ROUTE_DNS_LIMIT).await?;
             if let Some(addr) = answers
                 .into_iter()
@@ -1353,23 +1564,7 @@ impl MediaHttp {
         );
         let invalid = || anyhow::anyhow!("Invalid attachment request headers");
         validate_tp_auth_key(header("authkey").ok_or_else(invalid)?)?;
-        let (start, end) = header("range")
-            .and_then(|value| value.strip_prefix("bytes="))
-            .and_then(|range| range.split_once('-'))
-            .filter(|(a, b)| {
-                !a.is_empty()
-                    && !b.is_empty()
-                    && a.bytes().all(|c| c.is_ascii_digit())
-                    && b.bytes().all(|c| c.is_ascii_digit())
-            })
-            .ok_or_else(invalid)?;
-        let start: u64 = start.parse().map_err(|_| invalid())?;
-        let end: u64 = end.parse().map_err(|_| invalid())?;
-        anyhow::ensure!(
-            end.checked_sub(start)
-                .is_some_and(|span| span < TP_CHUNK_BYTES as u64),
-            "Invalid attachment range"
-        );
+        let (start, _) = media_window(request, TP_CHUNK_BYTES)?.ok_or_else(invalid)?;
         let address = self.tcp.resolve(
             request.url.host_str().ok_or(EndpointError::NotApproved)?,
             443,
@@ -1409,7 +1604,7 @@ impl HttpTransport for MediaHttp {
             let (address, response) = if self.is_channels_video_host(&request, host) {
                 (
                     self.channels_address(&request).await?,
-                    MediaResponse::ChannelsFull(crate::channels_playback::MAX_BYTES),
+                    channels_response(&request)?,
                 )
             } else if TP_MEDIA_HOSTS.contains(&host) {
                 self.tp_endpoint(&request)?
@@ -1478,6 +1673,17 @@ impl HttpTransport for MediaHttp {
         sink: &'a mut dyn HttpBodySink,
     ) -> TransportFuture<'a, anyhow::Result<HttpResponseHead>> {
         Box::pin(async move {
+            let mut adapter = ImmediateSink(sink);
+            self.send_streaming_async(request, &mut adapter).await
+        })
+    }
+
+    fn send_streaming_async<'a>(
+        &'a self,
+        request: HttpRequest,
+        sink: &'a mut dyn wechat_protocol::transport::AsyncHttpBodySink,
+    ) -> TransportFuture<'a, anyhow::Result<HttpResponseHead>> {
+        Box::pin(async move {
             if request.url.scheme() == "https"
                 && request
                     .url
@@ -1490,13 +1696,13 @@ impl HttpTransport for MediaHttp {
                     &request,
                     host,
                     address,
-                    MediaResponse::ChannelsFull(crate::channels_playback::MAX_BYTES),
+                    channels_response(&request)?,
                     self.tcp.phone_regions.as_deref(),
                 )
                 .await?;
-                sink.head(&head)?;
+                sink.head(&head).await?;
                 if let Some((reply, cap)) = stream {
-                    read_media_body(reply, cap, |chunk| sink.chunk(chunk)).await?;
+                    read_media_body_async(reply, cap, BodyConsumer::Async(sink)).await?;
                 }
                 return Ok(head);
             }
@@ -1505,9 +1711,9 @@ impl HttpTransport for MediaHttp {
                 status: response.status,
                 headers: response.headers,
             };
-            sink.head(&head)?;
+            sink.head(&head).await?;
             if !response.body.is_empty() {
-                sink.chunk(&response.body)?;
+                sink.chunk(&response.body).await?;
             }
             Ok(head)
         })
@@ -1518,6 +1724,7 @@ impl HttpTransport for MediaHttp {
 enum MediaResponse {
     Full(usize),
     ChannelsFull(usize),
+    VideoRange(usize),
     StickerHttps,
     Tp { first: bool },
 }
@@ -1525,7 +1732,9 @@ enum MediaResponse {
 impl MediaResponse {
     fn allows_pin(self, host: &str, address: SocketAddr) -> bool {
         match self {
-            Self::StickerHttps | Self::ChannelsFull(_) => sticker_pin(host, address, 443),
+            Self::StickerHttps | Self::ChannelsFull(_) | Self::VideoRange(_) => {
+                sticker_pin(host, address, 443)
+            }
             _ => valid_public_pin(host, address, 443),
         }
     }
@@ -1533,6 +1742,7 @@ impl MediaResponse {
     fn body_limit(&self, status: u16) -> Option<usize> {
         match (self, status) {
             (Self::Full(cap) | Self::ChannelsFull(cap), 200) => Some(*cap),
+            (Self::VideoRange(cap), 206) => Some(*cap),
             (Self::StickerHttps, 200) => Some(crate::stickers::MAX_WIRE_DOWNLOAD),
             (Self::Tp { .. }, 206) => Some(TP_CHUNK_BYTES),
             // Some servers answer the first range with a complete 200.
@@ -1886,10 +2096,38 @@ fn record_media_downlink(bytes: usize) {
     });
 }
 
+// Keep one pinned, bounded streaming implementation for both upstream sink APIs.
+struct ImmediateSink<'a>(&'a mut dyn HttpBodySink);
+
+impl wechat_protocol::transport::AsyncHttpBodySink for ImmediateSink<'_> {
+    fn head<'a>(
+        &'a mut self,
+        head: &'a HttpResponseHead,
+    ) -> TransportFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move { self.0.head(head) })
+    }
+    fn chunk<'a>(&'a mut self, bytes: &'a [u8]) -> TransportFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move { self.0.chunk(bytes) })
+    }
+}
+
 async fn read_media_body(
+    reply: reqwest::Response,
+    cap: usize,
+    mut accept: impl FnMut(&[u8]) -> anyhow::Result<()> + Send,
+) -> anyhow::Result<()> {
+    read_media_body_async(reply, cap, BodyConsumer::Sync(&mut accept)).await
+}
+
+enum BodyConsumer<'a> {
+    Sync(&'a mut (dyn FnMut(&[u8]) -> anyhow::Result<()> + Send)),
+    Async(&'a mut dyn wechat_protocol::transport::AsyncHttpBodySink),
+}
+
+async fn read_media_body_async(
     mut reply: reqwest::Response,
     cap: usize,
-    mut accept: impl FnMut(&[u8]) -> anyhow::Result<()>,
+    mut consumer: BodyConsumer<'_>,
 ) -> anyhow::Result<()> {
     let mut received = 0usize;
     trace_phase(TraceStage::Body, TraceCause::Started, 0);
@@ -1908,7 +2146,10 @@ async fn read_media_body(
             anyhow::bail!(TransportError::ResponseTooLarge);
         }
         if !chunk.is_empty() {
-            accept(&chunk)?;
+            match &mut consumer {
+                BodyConsumer::Sync(accept) => accept(&chunk)?,
+                BodyConsumer::Async(sink) => sink.chunk(&chunk).await?,
+            }
             received += chunk.len();
         }
     }
@@ -2392,6 +2633,52 @@ mod tests {
     }
 
     #[test]
+    fn moments_upload_tls_only_allows_scoped_numeric_destinations_and_fixed_sni() {
+        let enabled = Arc::new(AtomicBool::new(true));
+        let gate = enabled.clone();
+        let routes =
+            ApprovedTcp::new([("1.1.1.1".to_owned(), "1.1.1.1:443".parse().unwrap())]).unwrap();
+        let adapter = AuthenticatedSnsCdnStreams {
+            routes,
+            current: Arc::new(move || gate.load(Ordering::Acquire)),
+        };
+        let sni = "sni.wxapp.tc.qq.com";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for (host, port, name) in [
+                ("1.1.1.2", 443, sni),
+                ("1.1.1.1", 80, sni),
+                ("1.1.1.1", 443, "other.invalid"),
+            ] {
+                assert!(adapter
+                    .connect_tls(host, port, name, Duration::ZERO)
+                    .await
+                    .err()
+                    .unwrap()
+                    .is::<EndpointError>());
+            }
+            enabled.store(false, Ordering::Release);
+            assert!(adapter
+                .connect_tls("1.1.1.1", 443, sni, Duration::ZERO)
+                .await
+                .err()
+                .unwrap()
+                .is::<EndpointError>());
+            let mut stream = ScopedSnsStream {
+                inner: Box::new(NativeSocket(None)),
+                current: adapter.current,
+            };
+            assert!(stream
+                .write_all(b"fixture", Duration::ZERO)
+                .await
+                .unwrap_err()
+                .is::<EndpointError>());
+        });
+    }
+
+    #[test]
     fn authenticated_direct_cdn_is_a_revocable_transfer_capability() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let transport =
@@ -2426,6 +2713,9 @@ mod tests {
             "/download",
             "/downloadbig",
             "/downloadstorage",
+            "/downloadstoragev4",
+            "/uploadstorage",
+            "/uploadstoragev4",
             "/uploadv3",
             "/cdn/1234/7/5/apply",
             "/cdn/1234/7/5/uploadblock",
@@ -2714,6 +3004,35 @@ mod tests {
         let url = "https://finder.video.qq.com/watch?token=example";
         let public = driver(address);
         assert_eq!(public.channels_endpoint(&request(url)).unwrap(), address);
+        let mut window = request(url);
+        window
+            .headers
+            .push(("Range".into(), "bytes=500-1023".into()));
+        assert_eq!(public.channels_endpoint(&window).unwrap(), address);
+        let reply = channels_response(&window).unwrap();
+        assert_eq!(reply.body_limit(206), Some(524));
+        assert_eq!(reply.body_limit(200), None);
+        assert_eq!(reply.body_limit(302), None);
+        assert_eq!(
+            channels_response(&request(url)).unwrap().body_limit(206),
+            None
+        );
+        for value in [
+            "bytes=0-",
+            "bytes=-2",
+            "bytes=2-1",
+            "bytes=0-9999999999",
+            "bytes=536870912-536870913",
+            "bytes=18446744073709551615-18446744073709551615",
+            "bytes=0-1,4-5",
+            "bytes=0-1\r\n",
+        ] {
+            window.headers[3].1 = value.into();
+            assert!(public.channels_endpoint(&window).is_err());
+        }
+        window.headers[3].1 = "bytes=1-2".into();
+        window.headers.push(("range".into(), "bytes=0-2".into()));
+        assert!(public.channels_endpoint(&window).is_err());
         for rejected in [
             "http://finder.video.qq.com/watch",
             "https://finder.video.qq.com:444/watch",
@@ -3506,6 +3825,49 @@ mod tests {
 mod moments_retry_tests {
     use super::*;
     #[test]
+    fn video_stream_moments_pins_source_and_uses_only_session_headers() {
+        let url: url::Url = "https://wxsnsdy.wxs.qq.com/fixture?token=original"
+            .parse()
+            .unwrap();
+        let http = MomentsRangeHttp {
+            url: url.clone(),
+            profile: crate::moments_media::HttpProfile {
+                version: 42,
+                os: "iOS".into(),
+            },
+        };
+        let request = || HttpRequest {
+            method: HttpMethod::Get,
+            url: url.clone(),
+            body: vec![],
+            timeout: Duration::from_secs(5),
+            max_response_bytes: usize::MAX,
+            headers: vec![
+                ("Accept".into(), "*/*".into()),
+                ("Accept-Encoding".into(), "identity".into()),
+                ("User-Agent".into(), "MicroMessenger Client".into()),
+                ("Range".into(), "bytes=0-131071".into()),
+            ],
+        };
+        let mut valid = request();
+        assert_eq!(http.admit(&mut valid).unwrap(), 131072);
+        assert_eq!(valid.max_response_bytes, 131072);
+        assert!(valid
+            .headers
+            .iter()
+            .any(|(k, v)| k == "X-Client-Version" && v == "2A"));
+        let mut wrong = request();
+        wrong.url.set_query(Some("token=other"));
+        assert!(http.admit(&mut wrong).is_err());
+        let mut extra = request();
+        extra.headers[0] = ("Cookie".into(), "private".into());
+        assert!(http.admit(&mut extra).is_err());
+        let mut out = request();
+        out.headers[3].1 = "bytes=33554432-33554433".into();
+        assert!(http.admit(&mut out).is_err());
+    }
+
+    #[test]
     fn moments_comparison_cdn_hosts_keep_pinned_address_boundaries() {
         for host in ["szzjwxsns.video.qq.com", "mmsns.c2c.wechat.com"] {
             assert!(wechat_ext_moments::media_url(&format!("https://{host}/synthetic")).is_ok());
@@ -3531,18 +3893,18 @@ mod moments_retry_tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(moments_crypto_hints(&[]), Some((false, None)));
+        assert_eq!(moments_crypto_hints(&[]), Some(SnsEncryption::None));
         assert_eq!(
             moments_crypto_hints(&h(&[("X-Enc", "1")])),
-            Some((true, None))
+            Some(SnsEncryption::Whole)
         );
         assert_eq!(
             moments_crypto_hints(&h(&[("X-encflag", "1"), ("X-enclen", "1024")])),
-            Some((false, Some(1024)))
+            Some(SnsEncryption::Prefix(1024))
         );
         assert_eq!(
             moments_crypto_hints(&h(&[("x-enc", "1"), ("x-encflag", "1"), ("x-enclen", "8")])),
-            Some((true, None))
+            Some(SnsEncryption::Whole)
         );
         for values in [
             vec![("x-enc", "2")],

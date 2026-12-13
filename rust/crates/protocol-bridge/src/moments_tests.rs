@@ -54,14 +54,14 @@ fn own_post_delete_requires_owned_selected_and_fresh_object_without_comment_payl
     assert!(state.accepts(&selected, "fixture_self"));
     assert!(write_preflight(&selected, &own, "fixture_self").is_ok());
     assert_eq!(
-        write_preflight(&selected, &post(100), "fixture_self"),
-        Err("post_not_owned")
+        write_preflight(&selected, &post(100), "fixture_self").err(),
+        Some("post_not_owned")
     );
     selected.comment = Some(7);
     assert!(!state.accepts(&selected, "fixture_self"));
     assert_eq!(
-        write_preflight(&selected, &own, "fixture_self"),
-        Err("invalid_action")
+        write_preflight(&selected, &own, "fixture_self").err(),
+        Some("invalid_action")
     );
     selected.comment = None;
     selected.content = "not a comment".into();
@@ -69,8 +69,8 @@ fn own_post_delete_requires_owned_selected_and_fresh_object_without_comment_payl
     selected.content.clear();
     selected.post = "90".into();
     assert_eq!(
-        write_preflight(&selected, &own, "fixture_self"),
-        Err("target_changed")
+        write_preflight(&selected, &own, "fixture_self").err(),
+        Some("target_changed")
     );
 }
 
@@ -117,18 +117,23 @@ fn intent(kind: &str) -> Intent {
         } else {
             None
         },
+        reply_comment_id2: None,
         reply_comment_id: None,
         reply_username: None,
     }
 }
 fn comment(id: i32, author: &str, content: &str) -> MomentComment {
     MomentComment {
+        id2: None,
+        kind: 2,
+        source: 0,
         id: Some(id),
         username: author.into(),
         nickname: author.into(),
         content: content.into(),
         created_at: 10,
         reply_username: None,
+        reply_comment_id2: None,
         reply_comment_id: None,
         images: Vec::new(),
         emojis: Vec::new(),
@@ -199,9 +204,11 @@ fn unchanged_refresh_keeps_all_loaded_pages_and_paging_anchor() {
 #[test]
 fn more_merges_overlap_without_changing_the_server_boundary() {
     let mut state = loaded();
+    assert_eq!(state.view("fixture_self")["nextMaxId"], "90");
     state.apply_page(ReadMode::More, page(&[90, 80])).unwrap();
     assert_eq!(state.posts.len(), 3);
     assert_eq!(state.cursor.max_id, 80);
+    assert_eq!(state.view("fixture_self")["nextMaxId"], "80");
     assert_eq!(state.cursor.session, [0xff]);
     assert_eq!(state.visited.len(), 2);
 }
@@ -496,6 +503,7 @@ fn post_owner_can_delete_other_users_comment_and_reply_validates_target() {
         kind: "delete_comment".into(),
         content: String::new(),
         comment: Some(-7),
+        reply_comment_id2: None,
         reply_comment_id: None,
         reply_username: None,
     };
@@ -510,16 +518,36 @@ fn post_owner_can_delete_other_users_comment_and_reply_validates_target() {
         kind: "comment".into(),
         content: "回复你".into(),
         comment: None,
+        reply_comment_id2: None,
         reply_comment_id: Some(-7),
         reply_username: Some("fixture_other".into()),
     };
     assert!(state.accepts(&reply_ok, "fixture_self"));
     assert!(write_preflight(&reply_ok, &own_post, "fixture_self").is_ok());
 
+    reply_ok.reply_comment_id = None;
+    reply_ok.reply_comment_id2 = Some(u64::MAX.to_string());
+    assert!(write_preflight(&reply_ok, &own_post, "fixture_self").is_err());
+    own_post.comments[0].id = None;
+    own_post.comments[0].id2 = reply_ok.reply_comment_id2.clone();
+    let target = write_preflight(&reply_ok, &own_post, "fixture_self")
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.comment_id2, u64::MAX);
+    let mut after = own_post.clone();
+    let mut row = comment(88, "fixture_self", &reply_ok.content);
+    row.reply_username = reply_ok.reply_username.clone();
+    after.comments.push(row);
+    assert!(!reconciled(&reply_ok, &own_post, &after, "fixture_self"));
+    after.comments[1].reply_comment_id2 = reply_ok.reply_comment_id2.clone();
+    assert!(reconciled(&reply_ok, &own_post, &after, "fixture_self"));
+    own_post.comments.push(own_post.comments[0].clone());
+    assert!(write_preflight(&reply_ok, &own_post, "fixture_self").is_err());
+    own_post.comments.pop();
     reply_ok.reply_comment_id = Some(-99);
     assert_eq!(
-        write_preflight(&reply_ok, &own_post, "fixture_self"),
-        Err("reply_target_missing")
+        write_preflight(&reply_ok, &own_post, "fixture_self").err(),
+        Some("reply_target_missing")
     );
 }
 
@@ -538,6 +566,8 @@ fn user_page_deletion_check_marks_missing_posts_only_when_not_restricted() {
     state.remote_deleted.remove(&50);
 
     let restricted = MomentsUserPage {
+        prunes_older: false,
+        oldest_regular: None,
         posts: vec![],
         cursor: UserPageCursor::default(),
         total_count: None,
@@ -551,7 +581,9 @@ fn user_page_deletion_check_marks_missing_posts_only_when_not_restricted() {
     assert!(!state.remote_deleted.contains(&50));
     assert!(!state.remote_deleted.contains(&100));
 
-    let unrestricted = MomentsUserPage {
+    let mut unrestricted = MomentsUserPage {
+        prunes_older: false,
+        oldest_regular: Some(100),
         posts: vec![user_post_new],
         cursor: UserPageCursor::default(),
         total_count: Some(1),
@@ -561,6 +593,10 @@ fn user_page_deletion_check_marks_missing_posts_only_when_not_restricted() {
         reached_end: true,
         visibility_restricted: false,
     };
+    // An end-of-list response (203) does not authorize pruning older history.
+    assert!(!state.apply_user_page_deletion_check("friend_a", 0, &unrestricted, "fixture_self"));
+    assert!(!state.remote_deleted.contains(&50));
+    unrestricted.prunes_older = true;
     let _ = state.apply_user_page_deletion_check("friend_a", 0, &unrestricted, "fixture_self");
     assert!(state.remote_deleted.contains(&50));
     assert!(!state.remote_deleted.contains(&100));
@@ -576,7 +612,7 @@ fn accepts_publish_validates_share_card_payload() {
     let valid: PublishIntent = serde_json::from_value(serde_json::json!({
         "account": "fixture_self",
         "operation": "11111111-1111-4111-8111-111111111111",
-        "clientId": "0123456789abcdef0123456789abcdef",
+        "createdAt": 1700000000,
         "visibility": "only_me",
         "mediaKind": "share_card",
         "shareCard": {
@@ -587,15 +623,30 @@ fn accepts_publish_validates_share_card_payload() {
     }))
     .unwrap();
     assert!(state.accepts_publish(&valid, 0, "fixture_self").is_ok());
+    let mut consumed = state.clone();
+    consumed.last_publish_time = valid.created_at;
+    assert!(consumed.accepts_publish(&valid, 0, "fixture_self").is_err());
+    let mut next = valid.clone();
+    next.created_at += 1;
+    assert!(consumed.accepts_publish(&next, 0, "fixture_self").is_ok());
     assert_eq!(
         state.accepts_publish(&valid, 1, "fixture_self"),
         Err("invalid_media_payload")
     );
 
+    let mut article:PublishIntent = serde_json::from_value(serde_json::json!({
+        "account":"fixture_self","operation":"11111111-1111-4111-8111-111111111111",
+        "createdAt": 1700000000,"visibility":"only_me","mediaKind":"photo_article",
+        "shareCard":{"kind":"photo_article","title":"photo","url":"https://mp.weixin.qq.com/s/example","photoCount":4}
+    })).unwrap();
+    assert!(state.accepts_publish(&article, 1, "fixture_self").is_ok());
+    assert!(state.accepts_publish(&article, 0, "fixture_self").is_err());
+    article.media_kind = "share_card".into();
+    assert!(state.accepts_publish(&article, 0, "fixture_self").is_err());
     let missing_card: PublishIntent = serde_json::from_value(serde_json::json!({
         "account": "fixture_self",
         "operation": "11111111-1111-4111-8111-111111111111",
-        "clientId": "0123456789abcdef0123456789abcdef",
+        "createdAt": 1700000000,
         "visibility": "only_me",
         "mediaKind": "share_card"
     }))

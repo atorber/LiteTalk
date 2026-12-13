@@ -4,18 +4,17 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::SeekFrom,
     os::unix::fs::{MetadataExt, PermissionsExt},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::Mutex,
+use tokio::io::AsyncWriteExt;
+use wechat_protocol::{
+    media::{AsyncUploadSource, FileUploadSource},
+    transport::TransportFuture,
 };
-use wechat_protocol::{media::AsyncUploadSource, transport::TransportFuture};
 
 use crate::attachments::MAX_BYTES;
 use wechat_protocol::media::{
@@ -76,16 +75,16 @@ fn private_file(file: &File, length: u64) -> anyhow::Result<()> {
 }
 
 pub(crate) struct Source {
-    file: Mutex<tokio::fs::File>,
+    reader: FileUploadSource,
+    file: tokio::fs::File,
     length: u64,
 }
 impl Source {
     pub(crate) fn new(file: File, length: u64) -> anyhow::Result<Self> {
         private_file(&file, length)?;
-        let mut file = tokio::fs::File::from_std(file);
-        file.set_max_buf_size(512 * 1024);
         Ok(Self {
-            file: Mutex::new(file),
+            reader: FileUploadSource::new(file.try_clone()?, length)?,
+            file: tokio::fs::File::from_std(file),
             length,
         })
     }
@@ -123,20 +122,12 @@ impl AsyncUploadSource for Source {
         buf: &'a mut [u8],
     ) -> TransportFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            // Upstream bounds reads but does not reject growth of the staging file.
             anyhow::ensure!(
-                offset
-                    .checked_add(buf.len() as u64)
-                    .is_some_and(|end| end <= self.length),
-                "Read outside file staging scope"
-            );
-            let mut file = self.file.lock().await;
-            anyhow::ensure!(
-                file.metadata().await?.len() == self.length,
+                self.file.metadata().await?.len() == self.length,
                 "File staging length changed"
             );
-            file.seek(SeekFrom::Start(offset)).await?;
-            file.read_exact(buf).await?;
-            Ok(())
+            self.reader.read_at(offset, buf).await
         })
     }
 }
@@ -210,6 +201,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
+            let writer = input.try_clone().unwrap();
             let source = Source::new(input, 6).unwrap();
             let mut bytes = [0u8; 3];
             source.read_at(3, &mut bytes).await.unwrap();
@@ -219,6 +211,10 @@ mod tests {
             assert_eq!(md5, format!("{:x}", Md5::digest(b"foobar")));
             assert_eq!(sha, format!("{:x}", Sha256::digest(b"foobar")));
             assert!(source.hashes(|| false, |_| {}).await.is_err());
+            for changed in [7, 5] {
+                writer.set_len(changed).unwrap();
+                assert!(source.read_at(0, &mut bytes).await.is_err());
+            }
 
             let mut journal = Journal::new(journal).unwrap();
             journal.record(&("prepared", sha)).await.unwrap();

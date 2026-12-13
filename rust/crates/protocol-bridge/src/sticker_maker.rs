@@ -40,7 +40,7 @@ pub(crate) fn prepare(data: &[u8], mut options: MakerOptions) -> Result<Vec<u8>>
         },
     )?;
     ensure!(
-        prepared.duration_ms <= 10_000 && crate::stickers::valid_image(&prepared.bytes, true),
+        crate::stickers::valid_prepared(&prepared),
         "Output exceeds mobile sticker budget"
     );
     Ok(prepared.bytes)
