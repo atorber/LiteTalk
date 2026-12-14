@@ -330,7 +330,7 @@ struct LocalMentionHistory<Destination: View>: View {
                     } label: {
                         item(hit)
                     }
-                    .accessibilityHint("定位原消息，不改变已读状态")
+                    .accessibilityHint("定位原消息")
                 }
                 if page.count > limit { Button("显示更早的提及") { limit += 30 } }
             }

@@ -11,9 +11,10 @@ final class MiniProgramLiveEffects {
     private var pool: CVPixelBufferPool?
     private var size: (Int, Int)?
     private let color = CGColorSpaceCreateDeviceRGB()
+    var filter: MiniProgramLiveFilter?
 
     func process(_ source: CVPixelBuffer, options: MiniProgramLiveOptions) -> CVPixelBuffer? {
-        guard options.beauty != 0 || options.whiteness != 0 else { return source }
+        guard options.beauty != 0 || options.whiteness != 0 || filter != nil else { return source }
         let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
         guard (16...1920).contains(width), (16...1920).contains(height) else { return nil }
         if pool == nil || size?.0 != width || size?.1 != height {
@@ -48,6 +49,17 @@ final class MiniProgramLiveEffects {
                 parameters: [
                     kCIInputBrightnessKey: 0.018 * Double(options.whiteness)
                 ])
+        }
+        if let filter {
+            guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                let effect = CIFilter(
+                    name: "CIColorCubeWithColorSpace",
+                    parameters: [
+                        kCIInputImageKey: image, "inputCubeDimension": filter.dimension, "inputCubeData": filter.cube,
+                        "inputColorSpace": cs,
+                    ]), let result = effect.outputImage
+            else { return nil }
+            image = result.cropped(to: extent)
         }
         context.render(image, to: target, bounds: extent, colorSpace: color)
         return target

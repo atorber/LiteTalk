@@ -2002,8 +2002,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-calls"
-version = "4.7.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=e53e1a06a26a78d87c66d5eafd254fec8753ee56#e53e1a06a26a78d87c66d5eafd254fec8753ee56"
+version = "4.7.2"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=95619eef0e298560aa93f904eb2955a5fa685f72#95619eef0e298560aa93f904eb2955a5fa685f72"
 dependencies = [
  "anyhow",
  "opusic-c",
@@ -2124,8 +2124,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-media"
-version = "4.7.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=e53e1a06a26a78d87c66d5eafd254fec8753ee56#e53e1a06a26a78d87c66d5eafd254fec8753ee56"
+version = "4.7.2"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=95619eef0e298560aa93f904eb2955a5fa685f72#95619eef0e298560aa93f904eb2955a5fa685f72"
 dependencies = [
  "anyhow",
  "gif",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "wechat-platform"
-version = "4.7.0"
+version = "4.7.2"
 dependencies = [
  "libc",
  "tempfile",
@@ -2151,8 +2151,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-protocol"
-version = "4.7.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=e53e1a06a26a78d87c66d5eafd254fec8753ee56#e53e1a06a26a78d87c66d5eafd254fec8753ee56"
+version = "4.7.2"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=95619eef0e298560aa93f904eb2955a5fa685f72#95619eef0e298560aa93f904eb2955a5fa685f72"
 dependencies = [
  "aes",
  "aes-gcm",

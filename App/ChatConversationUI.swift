@@ -43,14 +43,13 @@ private struct ReturnToLatestOverlay: View {
     let historyNewer: Bool
     let jumping: Bool
     let hasLatest: Bool
-    let unreadCount: Int
     let action: () -> Void
 
     var body: some View {
         if initialized && !readingSearchTarget && (historyNewer || !scrollState.nearLatest),
            !jumping, hasLatest {
             Button(action: action) {
-                Label(unreadCount > 0 ? "\(unreadCount) 条新消息" : AppLanguage.text("回到最新"), systemImage: "arrow.down")
+                Label(AppLanguage.text("回到最新"), systemImage: "arrow.down")
                     .font(.footnote.weight(.semibold))
                     .padding(.horizontal, 13)
                     .frame(minHeight: 44)
@@ -121,57 +120,6 @@ private struct VisibleHistoryMedia: ViewModifier {
     }
 }
 
-/// A measured row must remain visible in the active conversation before it is read.
-@MainActor
-private struct VisibleMessageRead: ViewModifier {
-    @Environment(\.timelineRowVisibility) private var rowVisibility
-    let row: ChatMessage
-    let enabled: Bool
-    let unread: Bool
-    let read: () -> Void
-    @State private var visible = false
-    struct Demand: Equatable { let key: MessageKey; let visible: Bool; let enabled: Bool; let unread: Bool }
-    @ViewBuilder
-    private func measured(_ content: Content) -> some View {
-        if let rowVisibility {
-            content.onChange(of: rowVisibility.isHalfVisible, initial: true) { _, isHalfVisible in
-                visible = isHalfVisible
-            }
-        } else if #available(iOS 18, macOS 15, *) {
-            content.onScrollVisibilityChange(threshold: 0.5) { visible = $0 }
-        } else {
-            content.onGeometryChange(for: Bool.self) { proxy in
-                guard let bounds = proxy.bounds(of: .scrollView(axis: .vertical)) else { return false }
-                let frame = proxy.frame(in: .scrollView(axis: .vertical))
-                let overlap = frame.intersection(CGRect(origin: .zero, size: bounds.size))
-                return !overlap.isNull && overlap.width > 0 && overlap.height >= min(frame.height, bounds.height) * 0.5
-            } action: { visible = $0 }
-        }
-    }
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if !unread || !enabled {
-            content
-        } else {
-            measured(content)
-                .task(id: Demand(key: row.key, visible: visible, enabled: enabled, unread: unread)) {
-                    guard visible, enabled else { return }
-                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-                    // Do not read through presented sheets; resume only if this
-                    // same measured row is still visible after the sheet closes.
-                    while UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
-                        .flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController?.presentedViewController != nil {
-                        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-                        guard !Task.isCancelled, visible, enabled else { return }
-                    }
-                    guard !Task.isCancelled, visible, enabled else { return }
-                    read()
-                }
-                .onDisappear { visible = false }
-        }
-    }
-}
-
 fileprivate enum TimelineDisplayItem: Identifiable, Equatable {
     case single(index: Int, message: ChatMessage, showDateHeader: Bool)
     case imageGroup(firstIndex: Int, groupID: String, messages: [ChatMessage], showDateHeader: Bool)
@@ -179,7 +127,11 @@ fileprivate enum TimelineDisplayItem: Identifiable, Equatable {
 
     var id: String {
         switch self {
-        case .single(_, let message, _): return "s-" + message.key.serverOrLocalID
+        case .single(_, let message, _):
+            if message.attachedFile?.uploading == true || message.uploadPosition != nil {
+                return "upload-" + (message.uploadPosition?.id ?? message.id) + ":" + (message.uploadSender ?? "")
+            }
+            return "s-" + message.key.serverOrLocalID
         case .imageGroup(_, let groupID, _, _): return "g-" + groupID
         case .imageGroupCollapse(let groupID, _, _): return "gc-" + groupID
         }
@@ -220,7 +172,6 @@ private final class TimelineHostingCell: UITableViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         visibility.isVisible = false
-        visibility.isHalfVisible = false
         boundRowID = nil
     }
 }
@@ -301,7 +252,6 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
     let onLoadNewer: () -> Void
     let onReachedTop: () -> Void
     let onScrollChanged: (Bool) -> Void
-    let onReadVisible: (ChatMessage) -> Void
     let onAlignedSearchTarget: (MessageKey) -> Void
     let onFinishedJump: (UUID) -> Void
     let onCollapseImageGroup: (String) -> Void
@@ -371,7 +321,6 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                 recalled: Bool,
                 recallPhase: RecallPhase?,
                 deliveryPhase: DeliveryPhase?,
-                unread: Bool,
                 senderName: String?
             )
             case imageGroup(
@@ -382,7 +331,6 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                 readingNotif: Bool,
                 highlighted: Bool,
                 saving: Bool,
-                unreadMask: [Bool],
                 senderName: String?
             )
             case imageGroupCollapse(TimelineDisplayItem)
@@ -591,7 +539,6 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                     recalled: parent.store.isRecalled(message.serviceKey),
                     recallPhase: parent.store.displayRecall(message.serviceKey),
                     deliveryPhase: parent.store.displayPhase(message),
-                    unread: parent.store.isUnreadMessage(message.key),
                     senderName: parent.store.verifiedSender(message)?.displayName
                 )
             case .imageGroup(_, let groupID, let groupMessages, _):
@@ -605,7 +552,6 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                     readingNotif: parent.isReadingForNotification,
                     highlighted: highlighted,
                     saving: parent.savingImageGroupID == groupID,
-                    unreadMask: groupMessages.map { parent.store.isUnreadMessage($0.key) },
                     senderName: parent.store.verifiedSender(first)?.displayName
                 )
             case .imageGroupCollapse:
@@ -617,6 +563,7 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
             let singleID = "s-" + key.serverOrLocalID
             if itemsByID[singleID] != nil { return .item(singleID) }
             for (itemID, item) in itemsByID {
+                if item.primaryKey == key { return .item(itemID) }
                 if case .imageGroup(_, _, let groupMessages, _) = item,
                    groupMessages.contains(where: { $0.key == key }) {
                     return .item(itemID)
@@ -719,12 +666,10 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
             let store = parent.store
             let native = parent.native
             let scrollState = parent.scrollState
-            let onReadVisible = parent.onReadVisible
             let onCollapseImageGroup = parent.onCollapseImageGroup
-            let readEnabled = parent.canView && parent.isReadingForNotification && parent.sceneActive
+            let mediaEnabled = parent.canView && parent.isReadingForNotification && parent.sceneActive
             switch item {
             case .single(_, let message, let showDateHeader):
-                let unread = store.isUnreadMessage(message.key)
                 let needsMediaWatch = native != nil &&
                     (AutomaticMediaItem.supportsVisibleHistory(message) || message.attachedImage?.protectedPacket != nil)
                 let bodyContent = VStack(spacing: 12) {
@@ -740,27 +685,11 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                         .accessibilityElement(children: .contain)
                         .accessibilityLabel(message.isSystemNotice ? AppLanguage.text("系统提示") : (message.outgoing ? "我" : parent.chat.title))
                 }
-                if unread && readEnabled && needsMediaWatch {
-                    return AnyView(
-                        bodyContent
-                            .modifier(VisibleMessageRead(row: message, enabled: true, unread: true) {
-                                onReadVisible(message)
-                            })
-                            .modifier(VisibleHistoryMedia(row: message, store: store, workspace: native,
-                                                          baseEnabled: true, scrollState: scrollState))
-                    )
-                } else if unread && readEnabled {
-                    return AnyView(
-                        bodyContent
-                            .modifier(VisibleMessageRead(row: message, enabled: true, unread: true) {
-                                onReadVisible(message)
-                            })
-                    )
-                } else if needsMediaWatch {
+                if needsMediaWatch {
                     return AnyView(
                         bodyContent
                             .modifier(VisibleHistoryMedia(row: message, store: store, workspace: native,
-                                                          baseEnabled: readEnabled, scrollState: scrollState))
+                                                          baseEnabled: mediaEnabled, scrollState: scrollState))
                     )
                 } else {
                     return AnyView(bodyContent)
@@ -779,18 +708,11 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                         }
                         parent.renderImageGroup(groupID, groupMessages, parent.searchAnchor)
                             .background {
-                                ForEach(groupMessages, id: \.key) { member in
-                                    Color.clear
-                                        .frame(width: 1, height: 1)
-                                        .modifier(VisibleMessageRead(row: member,
-                                            enabled: readEnabled,
-                                            unread: store.isUnreadMessage(member.key)) { onReadVisible(member) })
-                                }
                                 ForEach(Array(groupMessages.prefix(3)), id: \.key) { member in
                                     Color.clear
                                         .frame(width: 1, height: 1)
                                         .modifier(VisibleHistoryMedia(row: member, store: store, workspace: native,
-                                                                      baseEnabled: readEnabled,
+                                                                      baseEnabled: mediaEnabled,
                                                                       scrollState: scrollState))
                                 }
                             }
@@ -854,7 +776,6 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
         func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
             guard let hostingCell = cell as? TimelineHostingCell else { return }
             hostingCell.visibility.isVisible = true
-            updateHalfVisibility(for: hostingCell, in: tableView)
             if let rowID = hostingCell.boundRowID {
                 let h = cell.frame.height
                 if h > 1 { recordHeight(h, for: rowID) }
@@ -878,7 +799,6 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
         func tableView(_ tableView: UITableView, didEndDisplaying cell: UITableViewCell, forRowAt indexPath: IndexPath) {
             guard let hostingCell = cell as? TimelineHostingCell else { return }
             hostingCell.visibility.isVisible = false
-            hostingCell.visibility.isHalfVisible = false
             if let rowID = hostingCell.boundRowID {
                 let h = cell.frame.height
                 if h > 1 { recordHeight(h, for: rowID) }
@@ -906,25 +826,16 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
 
         func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
             syncScrollMetrics(scrollView)
-            if let tableView = scrollView as? UITableView {
-                updateVisibleCellsHalfVisibility(tableView)
-            }
         }
 
         private func finishScrolling(_ scrollView: UIScrollView) {
             syncScrollMetrics(scrollView)
-            if let tableView = scrollView as? UITableView {
-                updateVisibleCellsHalfVisibility(tableView)
-            }
             parent.onScrollChanged(false)
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard !isApplyingProgrammaticScroll else { return }
             syncScrollMetrics(scrollView)
-            if let tableView = scrollView as? UITableView {
-                updateVisibleCellsHalfVisibility(tableView)
-            }
         }
 
         private func syncScrollMetrics(_ scrollView: UIScrollView) {
@@ -954,22 +865,6 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
             }
         }
 
-        private func updateVisibleCellsHalfVisibility(_ tableView: UITableView) {
-            for case let cell as TimelineHostingCell in tableView.visibleCells {
-                updateHalfVisibility(for: cell, in: tableView)
-            }
-        }
-
-        private func updateHalfVisibility(for cell: TimelineHostingCell, in tableView: UITableView) {
-            let visibleBounds = tableView.bounds.inset(by: tableView.adjustedContentInset)
-            let frame = cell.frame
-            let overlap = frame.intersection(visibleBounds)
-            let halfVisible = !overlap.isNull && overlap.width > 0 && frame.height > 0
-                && overlap.height >= min(frame.height, visibleBounds.height) * 0.5
-            if cell.visibility.isHalfVisible != halfVisible {
-                cell.visibility.isHalfVisible = halfVisible
-            }
-        }
     }
 }
 
@@ -985,14 +880,37 @@ private final class ComposerDraftState {
 private struct AutomaticMediaActivitySection: View {
     let key: MessageKey
     let workspace: NativeWorkspace
+    let store: DemoStore
+    @Environment(\.scenePhase) private var scene
+    @State private var reader = UUID()
+    @State private var retryUnavailable = false
 
     var body: some View {
-        let rows = workspace.automaticMediaActivity.rows(for: key)
-        if !rows.isEmpty {
+        let rows = workspace.automaticMediaActivity.rows(for: key).filter {
+            !$0.id.isPicturePreview || workspace.cachedConversationPicture(key, in: store, cachedOnly: true) == nil
+        }
+        Group {
             ForEach(rows) { row in
-                AutomaticMediaStatusRow(status: row)
-                    .frame(maxWidth: 220, alignment: .leading)
+                HStack(spacing: 8) {
+                    AutomaticMediaStatusRow(status: row)
+                    if row.id.isPicturePreview, row.phase == .unavailable {
+                        Button("重试") {
+                            guard scene == .active else { return }
+                            retryUnavailable = !workspace.retryPicturePreview(key, reader: reader, in: store)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.semibold))
+                        .accessibilityLabel("重试下载图片预览")
+                    }
+                }
+                .frame(maxWidth: 240, alignment: .leading)
             }
+        }
+        .onDisappear { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
+        .alert("暂时无法重试", isPresented: $retryUnavailable) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请检查网络和自动下载设置，或轻点图片手动获取。")
         }
     }
 }
@@ -1275,6 +1193,12 @@ private struct ConversationScreen: View {
     @State private var readFeedback: String?
     @State private var showReadFeedback = false
     @State private var syncingRead = false
+    private struct AutomaticRead: Equatable {
+        let operation: String
+        let boundary: ConversationReadBoundary
+        let lease: UUID
+    }
+    @State private var attemptedRead: AutomaticRead?
     @State private var invalid = false
     @State private var confirmEveryoneSend = false
     @State private var queuedCancellationError: String?
@@ -1447,25 +1371,49 @@ private struct ConversationScreen: View {
         Task { @MainActor in
             defer { syncingRead = false }
             guard canSend, scenePhase == .active else { return }
-            let status = await store.syncConversationRead(boundary, confirmedThread: chat.id, using: native)
+            guard let lease = native.foregroundInboxScope(store: store) else { return }
+            let status = await store.syncConversationRead(boundary, confirmedThread: chat.id, permitted: {
+                canSend && isReadingForNotification && scenePhase == .active &&
+                    native.foregroundInboxScope(store: store) == lease
+            }, using: native)
             guard canView, scenePhase == .active else { return }
             readFeedback = status.message
             showReadFeedback = true
         }
     }
 
-    private func readVisible(_ row: ChatMessage) {
-        guard canView, isReadingForNotification, scenePhase == .active else { return }
-        _ = store.markVisibleMessageRead(row.key)
-        guard !syncingRead, canSend, let native, store.unread(in: chat.id) == 0,
-              let boundary = store.conversationReadBoundary(chat.id), boundary.serverID == row.id,
-              store.lastConversationRead(chat.id)?.boundary != boundary else { return }
-        let ownerLease = native.lease
-        syncingRead = true
+    private var activeUnread: Int {
+        store.openConversationUnread(chat.id, active: isReadingForNotification && scenePhase == .active && canView)
+    }
+
+    private func readOpenConversation() {
+        guard activeUnread > 0 else { return }
+        store.markRead(chat.id, queueSync: native != nil)
+    }
+
+    // A durable queued operation can resume only in this same authorized,
+    // foreground chat. Waiting for reception never loses the local read.
+    private var readyRead: AutomaticRead? {
+        guard !syncingRead, isReadingForNotification, scenePhase == .active,
+              let native, !native.syncing, let lease = native.foregroundInboxScope(store: store),
+              store.canStartConversationRead, store.unread(in: chat.id) == 0, canSend,
+              let pending = store.snapshot.queuedReads?[chat.id] else { return nil }
+        let request = AutomaticRead(operation: pending.operation, boundary: pending.boundary, lease: lease)
+        return request == attemptedRead ? nil : request
+    }
+
+    private func submitAutomaticRead(_ request: AutomaticRead) {
+        guard let native else { return }
         Task { @MainActor in
+            guard readyRead == request else { return }
+            attemptedRead = request
+            syncingRead = true
             defer { syncingRead = false }
-            _ = await store.syncConversationRead(boundary, confirmedThread: chat.id,
-                permitted: { canView && isReadingForNotification && scenePhase == .active && native.lease == ownerLease && store.unread(in: chat.id) == 0 }, using: native)
+            _ = await store.syncConversationRead(request.boundary, confirmedThread: chat.id,
+                                                 queuedOperation: request.operation, permitted: {
+                isReadingForNotification && scenePhase == .active && canView &&
+                    native.foregroundInboxScope(store: store) == request.lease && store.unread(in: chat.id) == 0
+            }, using: native)
         }
     }
 
@@ -1672,7 +1620,7 @@ private struct ConversationScreen: View {
         }
         historyNeedsRefresh = false
         if !historyLoaded {
-            if let target = initialSearchTarget, !store.isRecalled(target) {
+            if let target = initialSearchTarget ?? store.savedReadingTarget(in: chat.id), !store.isRecalled(target) {
                 requestHistory(.around(target)) { window in
                     history.reset(window.rows, older: window.hasOlder, newer: window.hasNewer)
                     didLoadFirstHistory()
@@ -1791,7 +1739,7 @@ private struct ConversationScreen: View {
                 .foregroundStyle(found ? Color.teal : Color.secondary)
             Spacer(minLength: 2)
             Button(action: newest) {
-                Label(store.unread(in: chat.id) > 0 ? "\(store.unread(in: chat.id)) 条新消息" : AppLanguage.text("回到最新"), systemImage: "arrow.down")
+                Label(AppLanguage.text("回到最新"), systemImage: "arrow.down")
                     .font(.footnote.weight(.semibold))
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
@@ -1817,6 +1765,12 @@ private struct ConversationScreen: View {
         .task(id: historyDemand) {
             if historyDemand.available { updateHistory() }
             else { cancelHistoryRead() }
+        }
+        .onChange(of: activeUnread) { _, count in
+            if count > 0 { readOpenConversation() }
+        }
+        .onChange(of: readyRead) { _, request in
+            if let request { submitAutomaticRead(request) }
         }
     }
 
@@ -1876,7 +1830,6 @@ private struct ConversationScreen: View {
             onLoadNewer: revealStoredNewer,
             onReachedTop: revealStoredOlder,
             onScrollChanged: historyScrollChanged,
-            onReadVisible: readVisible,
             onAlignedSearchTarget: { alignedSearchTarget = $0 },
             onFinishedJump: { finishedID in
                 if timelineJump?.id == finishedID {
@@ -1958,8 +1911,7 @@ private struct ConversationScreen: View {
                 readingSearchTarget: readingSearchTarget,
                 historyNewer: historyNewer,
                 jumping: timelineJump != nil,
-                hasLatest: latest != nil,
-                unreadCount: store.unread(in: chat.id)
+                hasLatest: latest != nil
             ) {
                 returnToLatest(history, endingSearch: false)
             }
@@ -1997,12 +1949,14 @@ private struct ConversationScreen: View {
             if !restoredComposerDraft { restoreComposerDraft() }
             isReadingForNotification = true
             updateNotificationReader()
+            readOpenConversation()
         }
         .onDisappear {
             cancelHistoryRead()
             saveComposerDraft()
             saveReadingPosition()
             isReadingForNotification = false
+            attemptedRead = nil
             cloudFavoriteSelection = nil
             unavailableCloudFavorite = false
             store.removeNotificationReader(notificationReader)
@@ -2013,6 +1967,7 @@ private struct ConversationScreen: View {
         .onChange(of: scenePhase) {
             updateNotificationReader()
             if scenePhase != .active {
+                attemptedRead = nil
                 if isReadingForNotification { saveComposerDraft() }
                 saveReadingPosition()
                 pending = nil
@@ -2070,10 +2025,10 @@ private struct ConversationScreen: View {
                         }
                     }
                     if native != nil, canSend, let boundary = store.cachedConversationReadBoundary(chat.id) {
-                        if let prior = store.lastConversationRead(chat.id), prior.boundary.throughTime >= boundary.throughTime,
-                           prior.status != .notSubmitted {
+                        if let result = store.lastConversationRead(chat.id)?.result(for: boundary),
+                           result != .notSubmitted {
                             Button {
-                                readFeedback = prior.status.message
+                                readFeedback = result.message
                                 showReadFeedback = true
                             } label: { Label("查看已读同步结果", systemImage: "info.circle") }
                             .disabled(syncingRead)
@@ -3164,7 +3119,7 @@ private struct ConversationScreen: View {
                 if !message.outgoing, !message.isLocal, !store.isRecalled(message.serviceKey),
                    let native, message.attachedFile != nil || message.attachedImage != nil ||
                     message.attachedVideo != nil || message.attachedVoice != nil || message.attachedSticker != nil {
-                    AutomaticMediaActivitySection(key: message.key, workspace: native)
+                    AutomaticMediaActivitySection(key: message.key, workspace: native, store: store)
                 }
                 if let phase = store.displayRecall(message.serviceKey) {
                     Label(phase.title, systemImage: phase == .submitting ? "clock" : "exclamationmark.circle")
@@ -4016,31 +3971,63 @@ private struct ConversationMediaGallery: View {
         scene != .background && (workspace.map { $0.phase == .connected && $0.inbox === store } ?? true)
     }
 
+    private struct GalleryRequest: Equatable {
+        let store: ObjectIdentifier
+        let thread: String
+        let revision: UUID
+        let channels: Bool
+        let authorized: Bool
+        let retry: UUID
+    }
+    @State private var galleryRetry = UUID()
+    @State private var failedRequest: GalleryRequest?
+    private var request: GalleryRequest {
+        .init(store: ObjectIdentifier(store), thread: chat.id, revision: store.galleryRevision(in: chat.id),
+              channels: workspace != nil, authorized: authorized, retry: galleryRetry)
+    }
+    @State private var loaded: GalleryRequest?
+    @State private var items: [ConversationMediaEntry] = []
+
     private func permits(_ candidate: ConversationMediaEntry) -> Bool {
         authorized && entry == candidate &&
             store.conversationGalleryEntry(for: candidate.key, in: chat.id, allowChannels: workspace != nil) == candidate
     }
 
     var body: some View {
+        let scope = request
         Group {
-            if let entry, permits(entry) {
-                let items = store.conversationGallery(in: chat.id, allowChannels: workspace != nil)
-                if let index = items.firstIndex(of: entry) {
-                    media(entry, controls: .init(position: index, count: items.count, move: { direction in
-                        guard scene == .active, permits(entry) else { return }
-                        // Resolve the current neighbors again at the moment of action.
-                        let current = store.conversationGallery(in: chat.id, allowChannels: workspace != nil)
-                        guard let from = current.firstIndex(of: entry) else { return }
-                        let target = from + direction.rawValue
-                        guard current.indices.contains(target) else { return }
-                        self.entry = current[target]
-                    }, locate: {
-                        if scene == .active, permits(entry) { locate(entry.key) }
-                    }))
-                    .id(entry.key)
-                } else { unavailable }
+            if let entry, permits(entry), let controls = controls(for: entry, scope: scope) {
+                media(entry, controls: controls).id(entry.key)
             } else { unavailable }
         }
+        .task(id: scope) {
+            guard scope.authorized else { items = []; loaded = nil; return }
+            let result = try? await store.conversationGallery(in: scope.thread, allowChannels: scope.channels)
+            guard !Task.isCancelled, request == scope else { return }
+            items = result ?? []
+            loaded = result == nil ? nil : scope
+            failedRequest = result == nil ? scope : nil
+        }
+    }
+
+    private func controls(for current: ConversationMediaEntry, scope: GalleryRequest) -> ConversationGalleryControls? {
+        // Keep the toolbar inset stable while the index loads. A transient
+        // index error must not blank an independently verified single item.
+        let index = loaded == scope ? items.firstIndex(of: current) : nil
+        guard loaded != scope || index != nil else { return nil }
+        return .init(position: index ?? 0, count: index == nil ? 0 : items.count,
+                     retry: failedRequest == scope ? { galleryRetry = UUID() } : nil, move: { direction in
+            guard let index else { return }
+            let target = index + direction.rawValue
+            guard scene == .active, request == scope, loaded == scope, permits(current),
+                  items.indices.contains(target) else { return }
+            let next = items[target]
+            guard store.conversationGalleryEntry(for: next.key, in: scope.thread, allowChannels: scope.channels) == next
+            else { return }
+            entry = next
+        }, locate: {
+            if scene == .active, permits(current) { locate(current.key) }
+        })
     }
 
     @ViewBuilder
@@ -4072,16 +4059,23 @@ private struct ConversationMediaGallery: View {
 private struct ConversationGalleryControls: View {
     let position: Int
     let count: Int
+    let retry: (() -> Void)?
     let move: (ConversationMediaEntry.Direction) -> Void
     let locate: () -> Void
 
     var body: some View {
         HStack(spacing: 2) {
             arrow(.previous, enabled: position > 0, title: "上一项", symbol: "chevron.backward")
-            Text("\(position + 1) / \(count)")
-                .font(.subheadline.monospacedDigit().weight(.medium))
-                .foregroundStyle(.secondary)
-                .accessibilityLabel(AppLanguage.text("media.item.position", defaultValue: "第 \(position + 1) 项，共 \(count) 项"))
+            if count > 0 {
+                Text("\(position + 1) / \(count)")
+                    .font(.subheadline.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(AppLanguage.text("media.item.position", defaultValue: "第 \(position + 1) 项，共 \(count) 项"))
+            } else if let retry {
+                Button("重试加载图库", action: retry)
+            } else {
+                Text("…").accessibilityHidden(true)
+            }
             arrow(.next, enabled: position + 1 < count, title: "下一项", symbol: "chevron.forward")
             Spacer(minLength: 4)
             Button(action: locate) {
@@ -4188,10 +4182,7 @@ private struct SentMediaInline<Fallback: View>: View {
                 if let data, let image = await sentPictureThumbnail(data) { result = .image(image) }
                 else { result = .asset }
             case .sticker:
-                if let bytes = await cache.load(ref.slot(), format: "sticker", maximum: OutgoingSticker.maxBytes),
-                   let frames = await Task.detached(priority: .utility, operation: {
-                       try? StickerFrames.decode(bytes, onlyGIF: true)
-                   }).value {
+                if let frames = await ref.stickerFrames(in: cache) {
                     result = .sticker(frames)
                 } else { result = .asset }
             case .file, .voice:
@@ -5464,30 +5455,24 @@ private struct PicturePreviewPanel: View {
                     } else if let picture = transcodedPreview ?? picture ?? (previewVariant == nil && scene == .active && !quoted
                                 ? workspace?.cachedConversationPicture(key, in: store) : nil) {
                         GeometryReader { proxy in
-                            let firstImage = picture.images.first
-                            let isTallStill = !picture.isAnimated
-                                && firstImage.map { CGFloat($0.height) / CGFloat(max(1, $0.width)) > 2.2 } == true
+                            let canvas = ConversationPictureCanvas(viewport: proxy.size,
+                                pixels: picture.images.first.map { CGSize(width: $0.width, height: $0.height) } ?? .zero,
+                                animated: picture.isAnimated, zoom: zoom, pinch: pinch)
                             ScrollView([.vertical, .horizontal]) {
-                                let factor = min(max(zoom * pinch, 1), 4)
-                                let frameWidth = proxy.size.width * factor
-                                let frameHeight: CGFloat = {
-                                    guard isTallStill, let firstImage else { return proxy.size.height * factor }
-                                    return max(proxy.size.height * factor, frameWidth * CGFloat(firstImage.height) / CGFloat(max(1, firstImage.width)))
-                                }()
                                 pictureCanvas(picture)
-                                    .frame(width: frameWidth, height: frameHeight)
+                                    .frame(width: canvas.size.width, height: canvas.size.height)
                                     .contentShape(Rectangle())
                                     .accessibilityLabel(picture.isAnimated ? AppLanguage.text("动图预览") : AppLanguage.text("图片预览"))
                             }
-                            .scrollDisabled(!isTallStill && gallery != nil && zoom == 1 && pinch == 1)
+                            .scrollDisabled(!canvas.tallStill && gallery != nil && canvas.canPage)
                             .simultaneousGesture(DragGesture(minimumDistance: 30)
                                 .onEnded { drag in
-                                    guard zoom == 1, pinch == 1, scene == .active,
+                                    guard canvas.canPage, scene == .active,
                                           let gallery, let direction = ConversationMediaEntry.swipe(
                                             horizontal: Double(drag.translation.width),
                                             vertical: Double(drag.translation.height)) else { return }
                                     gallery.move(direction)
-                                }, including: gallery != nil && zoom == 1 && pinch == 1 ? .all : .none)
+                                }, including: gallery != nil && canvas.canPage ? .all : .none)
                             .simultaneousGesture(MagnificationGesture()
                                 .updating($pinch) { value, state, _ in state = value }
                                 .onEnded { scale in zoom = min(max(zoom * scale, 1), 4) })
@@ -6008,8 +5993,6 @@ private struct ImageGroupBubble: View {
     let onExpand: () -> Void
     let onQuote: (ChatMessage) -> Void
 
-    @State private var loadedSlides: [MessageKey: (presentation: PicturePresentation, isClear: Bool)] = [:]
-
     init(groupID: String, messages: [ChatMessage], initialIndex: Int, highlighted: Bool,
          saving: Bool, senderName: String?, store: DemoStore, workspace: NativeWorkspace?,
          canView: Bool, canSend: Bool,
@@ -6100,8 +6083,7 @@ private struct ImageGroupBubble: View {
                         message: cardMsg,
                         store: store,
                         workspace: workspace,
-                        canView: canView,
-                        loadedSlide: loadedSlides[cardMsg.key]
+                        canView: canView
                     )
                     .frame(width: 170, height: 220)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -6144,18 +6126,6 @@ private struct ImageGroupBubble: View {
             }
         }
         .buttonStyle(.plain)
-        .task(id: cards.map(\.key)) {
-            guard canView, let workspace else { return }
-            await withTaskGroup(of: Void.self) { group in
-                for card in cards where card.attachedImage != nil {
-                    group.addTask { @MainActor in
-                        await workspace.loadImageGroupPicture(card.key, in: store) { presentation, isClear in
-                            loadedSlides[card.key] = (presentation, isClear)
-                        }
-                    }
-                }
-            }
-        }
         .contextMenu {
             Button {
                 onExpand()
@@ -6201,6 +6171,13 @@ private struct ImageGroupBubble: View {
                         expandPill
                     }
                 }
+                if let workspace, canView, !first.outgoing {
+                    ForEach(cards, id: \.key) { card in
+                        if card.attachedImage != nil {
+                            AutomaticMediaActivitySection(key: card.key, workspace: workspace, store: store)
+                        }
+                    }
+                }
                 Text(first.date, format: .dateTime.hour().minute())
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -6216,7 +6193,6 @@ private struct ImageGroupCardView: View {
     let store: DemoStore
     let workspace: NativeWorkspace?
     let canView: Bool
-    let loadedSlide: (presentation: PicturePresentation, isClear: Bool)?
 
     @Environment(\.scenePhase) private var scene
     @State private var sentPicture: PicturePresentation?
@@ -6233,8 +6209,7 @@ private struct ImageGroupCardView: View {
     }
 
     var body: some View {
-        let cachedPic = workspace?.cachedConversationPictureWithQuality(message.key, in: store, cachedOnly: true)
-        let resolvedPic = loadedSlide ?? cachedPic
+        let cachedPic = workspace?.cachedConversationPicture(message.key, in: store, cachedOnly: true)
         let videoPoster = isVideo ? workspace?.cachedVideoPoster(message.key, in: store, cachedOnly: true) : nil
         ZStack {
             Color(.secondarySystemBackground)
@@ -6242,7 +6217,7 @@ private struct ImageGroupCardView: View {
                 Image(decorative: poster, scale: 1)
                     .resizable()
                     .scaledToFill()
-            } else if let frame = (resolvedPic?.presentation ?? sentPicture)?.images.first {
+            } else if let frame = (cachedPic ?? sentPicture)?.images.first {
                 Image(decorative: frame, scale: 1)
                     .resizable()
                     .scaledToFill()

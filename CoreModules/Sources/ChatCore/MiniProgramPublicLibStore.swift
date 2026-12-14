@@ -1,6 +1,7 @@
 import Foundation
 
 #if canImport(SwiftUI) && canImport(WebKit)
+import JavaScriptCore
 
 /// Thread-safe in-memory cache of official WeChat Base Library (`publicLib` v3.17.5) assets
 /// loaded from Rust via `/__publiclib__/<name>`.
@@ -48,14 +49,33 @@ public final class MiniProgramPublicLibStore: @unchecked Sendable {
     /// Preflight just the optional SDKs used by canIUse. Absence is normal;
     /// never store a missing-library shim as a genuine script. Sources are
     /// exclusively the build-time /__publiclib__/ namespace.
-    static let capabilityLibraries: Set<String> = ["WACloud.js", "WAAppAd.js"]
+    static let rewardedVideoLibraries: Set<String> = [
+        "WAAppAd.js", "WARccEngineBaseFrontend.js", "WAAppRccEngine.js"
+    ]
+    static let capabilityLibraries = rewardedVideoLibraries.union(["WACloud.js"])
+    static let optionalLibraries = capabilityLibraries.union([
+        "WAMidasSDK.js", "WAOrderMidasSDK.js", "WAIdaas.js", "WAProgneService.js",
+        "WASplashAdFloatWindow.js", "WASubAppSclEngine.js",
+    ])
+
+    var supportsRewardedVideo: Bool {
+        Self.rewardedVideoLibraries.allSatisfy { getCached($0) != nil }
+    }
+
     static func optionalText(_ payload: MiniProgramAssetPayload, name: String) -> String? {
         let mime = payload.mime.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased()
-        guard capabilityLibraries.contains(name), ["application/javascript", "text/javascript"].contains(mime ?? ""),
+        guard optionalLibraries.contains(name), ["application/javascript", "text/javascript"].contains(mime ?? ""),
             payload.bodyBase64.utf8.count <= 45_000_000, let bytes = Data(base64Encoded: payload.bodyBase64),
             bytes.count <= 32 * 1024 * 1024, let value = String(data: bytes, encoding: .utf8),
             !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !value.contains("\0")
         else { return nil }
+        // Only parse: a broken optional SDK must not crash the application's
+        // first lazy load, and a probe must not run any top-level code.
+        guard let context = JSGlobalContextCreate(nil) else { return nil }
+        defer { JSGlobalContextRelease(context) }
+        guard let source = value.withCString({ JSStringCreateWithUTF8CString($0) }) else { return nil }
+        defer { JSStringRelease(source) }
+        guard JSCheckScriptSyntax(context, source, nil, 1, nil) else { return nil }
         return value
     }
 
@@ -95,7 +115,7 @@ public final class MiniProgramPublicLibStore: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "Missing publicLib/\(key)"]
             )
         }
-        if Self.capabilityLibraries.contains(key),Self.optionalText(payload,name:key) == nil {
+        if Self.optionalLibraries.contains(key), Self.optionalText(payload, name: key) == nil {
             throw CocoaError(.fileReadCorruptFile)
         }
         setCached(key, value: text)

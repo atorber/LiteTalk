@@ -149,6 +149,38 @@ struct MomentsInteractionsState: Codable, Equatable {
     var readThrough: UInt32?
     var appliedReadReset: UUID?
 
+    /// Timeline observation may precede the authenticated sync action.
+    /// Upgrade that synthetic row in place without resurrecting a read badge
+    /// or delivering a second notification. Never collapse two distinct
+    /// server actions just because their time and text happen to match.
+    mutating func mergeSync(_ incoming: [MomentInteraction], owner: String) -> [MomentInteraction] {
+        var seen = Set(interactions.map(\.id))
+        var added: [MomentInteraction] = []
+        for item in incoming where item.action != nil && seen.insert(item.id).inserted {
+            let replacement = interactions.firstIndex { old in
+                guard old.postId == item.postId, old.fromUsername == item.fromUsername,
+                      old.action == item.action else { return false }
+                if old.action == .like { return old.id.hasPrefix("tl-like-") }
+                guard old.action == .comment, old.id.hasPrefix("tl-cmt-") else { return false }
+                if let wide = old.commentId2, let other = item.commentId2 { return wide == other }
+                if let narrow = old.commentId, let other = item.commentId { return narrow == other }
+                return old.createdAt == item.createdAt && old.content == item.content &&
+                    old.replyCommentId == item.replyCommentId && old.replyCommentId2 == item.replyCommentId2
+            }
+            if let replacement {
+                let old = interactions[replacement]
+                if unreadIds.remove(old.id) != nil, item.fromUsername != owner { unreadIds.insert(item.id) }
+                interactions[replacement] = item
+            } else {
+                if item.fromUsername != owner { unreadIds.insert(item.id) }
+                added.append(item)
+            }
+        }
+        interactions = Array((added + interactions).sorted { $0.createdAt > $1.createdAt }.prefix(300))
+        unreadIds.formIntersection(interactions.map(\.id))
+        return added
+    }
+
     /// Explicit clear-all is a single event, not a permanent cutoff of UInt32.max.
     @discardableResult
     mutating func reconcileRead(through: UInt32?, reset: UUID?) -> Bool {
@@ -196,33 +228,49 @@ struct MomentsInteractionsState: Codable, Equatable {
 
 struct MomentsInteractionsLedger {
     private let url: URL
+    private let account: String
 
     init(account: String) {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        self.account = account
         let safe = account.utf8.map { String(format: "%02x", $0) }.joined()
         self.url = root.appendingPathComponent("MomentsInteractions.\(safe).v1.json")
     }
 
     func read() -> MomentsInteractionsState {
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url),
-              data.count <= 2 * 1024 * 1024,
-              let decoded = try? JSONDecoder().decode(MomentsInteractionsState.self, from: data) else {
-            return .init()
-        }
-        return decoded
+        do {
+            let db = SQLiteInbox(legacy: try DiskInbox.appSupport(for: account))
+            if try db.wasMigrated(), let data = try db.interactions(account) {
+                return try JSONDecoder().decode(MomentsInteractionsState.self, from: data)
+            }
+            // Legacy file is authoritative only until the first successful SQLite write.
+            guard FileManager.default.fileExists(atPath: url.path) else { return .init() }
+            let data = try Data(contentsOf: url)
+            guard data.count <= 2 * 1024 * 1024 else { return .init() }
+            return try JSONDecoder().decode(MomentsInteractionsState.self, from: data)
+        } catch { return .init() }
     }
 
-    @discardableResult
-    func write(_ state: MomentsInteractionsState) -> Bool {
+    static func encoded(_ state: MomentsInteractionsState) -> Data? {
         var trimmed = state
         if trimmed.interactions.count > 300 {
             trimmed.interactions = Array(trimmed.interactions.prefix(300))
         }
         let validIds = Set(trimmed.interactions.map(\.id))
         trimmed.unreadIds = trimmed.unreadIds.intersection(validIds)
-        guard let bytes = try? JSONEncoder().encode(trimmed), bytes.count <= 2 * 1024 * 1024 else { return false }
+        guard let bytes = try? JSONEncoder().encode(trimmed), bytes.count <= 2 * 1024 * 1024 else { return nil }
+        return bytes
+    }
+
+    @discardableResult
+    func write(_ state: MomentsInteractionsState) -> Bool {
+        guard let bytes = Self.encoded(state) else { return false }
         do {
+            let db = SQLiteInbox(legacy: try DiskInbox.appSupport(for: account))
+            if try db.wasMigrated() {
+                try db.saveInteractions(account, data: bytes)
+                return true
+            }
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             #if os(iOS)
             try bytes.write(to: url, options: [.atomic, .completeFileProtection])

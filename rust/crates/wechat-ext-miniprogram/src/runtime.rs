@@ -295,7 +295,82 @@ pub fn collect_separated_plugins(pkg: &MiniProgramPackage) -> Vec<serde_json::Va
         .collect()
 }
 
-/// Build official `__wxConfig` JSON consumed by `WAServiceMainContext.js`, `WASubContext.js`, and `WAWebview.js`.
+/// A compiled Mini Game can contain app-config.json and a root game.js
+/// without game.json. It is not an empty WXML application. Never infer this
+/// from a title, AppID, or missing page scripts, and prefer a real page app.
+pub fn is_mini_game(pkg: &MiniProgramPackage) -> bool {
+    if pkg.get_file("/game.js").is_none() {
+        return false;
+    }
+    let page_entry = pkg
+        .config
+        .entry_page_path
+        .as_deref()
+        .is_some_and(|p| !matches!(p.trim_matches('/'), "" | "game.js"));
+    if page_entry
+        || !pkg.config.pages.is_empty()
+        || !pkg.config.page.is_empty()
+        || [
+            "/app-service.js",
+            "/appservice.app.js",
+            "/page-frame.html",
+            "/page-frame.js",
+            "/webview.app.js",
+        ]
+        .iter()
+        .any(|path| pkg.get_file(path).is_some_and(|v| !v.is_empty()))
+    {
+        return false;
+    }
+    true
+}
+
+fn mini_game_plan(
+    pkg: &MiniProgramPackage,
+    metadata: Option<&MiniProgramMetadata>,
+) -> Option<serde_json::Value> {
+    if !is_mini_game(pkg) {
+        return None;
+    }
+    let entry = pkg.get_file("/game.js")?;
+    let (domains, excluded) = crate::game_resources::plan(pkg);
+    // Names only. Read code via the session-bound asset loader, never as
+    // part of HTML or an inline configuration value.
+    let modules: Vec<_> = pkg
+        .files
+        .iter()
+        .filter(|(key, bytes)| {
+            key.as_str() != "/game.js"
+                && !excluded.iter().any(|prefix| key.starts_with(prefix))
+                && key.ends_with(".js")
+                && !key.starts_with("/__")
+                && !bytes.is_empty()
+        })
+        .take(257)
+        .map(|(key, bytes)| json!({ "path": key, "bytes": bytes.len(), "sha256": crate::game_plugins::sha256(bytes) }))
+        .collect();
+    let orientation = ["/app-config.json", "/game.json"]
+        .iter()
+        .filter_map(|p| pkg.get_file(p))
+        .filter_map(|data| serde_json::from_slice::<serde_json::Value>(data).ok())
+        .find_map(|cfg| match cfg["deviceOrientation"].as_str() {
+            Some("landscape") => Some("landscape"),
+            Some("portrait") => Some("portrait"),
+            _ => None,
+        })
+        .unwrap_or("portrait");
+    Some(json!({
+        "entry": "/game.js",
+        "bytes": entry.len(),
+        "modules": modules,
+        "orientation": orientation,
+        "sha256": crate::game_plugins::sha256(entry),
+        "dependencies":crate::game_plugins::plan(pkg,metadata),
+        "domains": domains,
+    }))
+}
+
+/// Build official __wxConfig JSON for the page runtime or a Mini Game.
 pub fn build_official_wx_config_json(
     pkg: &MiniProgramPackage,
     launch: &MiniProgramLaunchContext,
@@ -430,6 +505,21 @@ pub fn build_official_wx_config_json(
             }),
         );
         obj.insert("separatedPlugins".to_string(), json!(separated_plugins));
+        obj.remove("__ltMiniGame");
+        if let Some(plan) = mini_game_plan(pkg, metadata) {
+            if pkg.get_file("/app-config.json").is_none()
+                && pkg.config.navigate_to_mini_program_app_id_list.is_empty()
+            {
+                if let Some(game) = pkg.get_file("/game.json").filter(|b| b.len() <= 256 * 1024)
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                {
+                    if let Some(ids) = game["navigateToMiniProgramAppIdList"].as_array() {
+                        obj.insert("navigateToMiniProgramAppIdList".to_string(), json!(ids));
+                    }
+                }
+            }
+            obj.insert("__ltMiniGame".to_string(), plan);
+        }
         if let Some(theme_bytes) = pkg.get_file("/theme.json") {
             if let Ok(theme_json) = serde_json::from_slice::<serde_json::Value>(theme_bytes) {
                 obj.insert("themeConfig".to_string(), theme_json);

@@ -8,6 +8,19 @@ private final class PreparedMomentsMedia: @unchecked Sendable {
     deinit { xm_moments_media_job_free(pointer) }
 }
 
+/// One already-decoded Mini Program, not a transport or a login credential.
+/// Dropping a suspended sheet releases the package without contacting the service.
+public final class RustMiniProgramPackage: @unchecked Sendable {
+    fileprivate let pointer: OpaquePointer
+    fileprivate init(_ pointer: OpaquePointer) { self.pointer = pointer }
+    deinit {
+        let address = UInt(bitPattern: pointer)
+        DispatchQueue.global(qos: .utility).async {
+            xm_miniprogram_package_free(OpaquePointer(bitPattern: address))
+        }
+    }
+}
+
 public final class RustTransferSignal: @unchecked Sendable {
     let pointer: OpaquePointer
 
@@ -291,6 +304,25 @@ extension RustSession {
         input.withUnsafeBytes {
             let raw = $0.bindMemory(to: UInt8.self)
             return xm_original_picture_offer(raw.baseAddress, raw.count)
+        }
+    }
+
+    public func takeMiniProgram(_ id: String) async -> RustMiniProgramPackage? {
+        try? await onSessionQueue { handle -> RustMiniProgramPackage? in
+            Array(id.utf8).withUnsafeBufferPointer {
+                xm_session_take_miniprogram(handle, $0.baseAddress, $0.count).map(RustMiniProgramPackage.init)
+            }
+        }
+    }
+
+    public func restoreMiniProgram(_ package: RustMiniProgramPackage, generation: UInt64) async -> MiniProgramRebindResult {
+        let code = try? await onSessionQueue { handle in
+            withExtendedLifetime(package) { xm_session_restore_miniprogram(handle, generation, package.pointer) }
+        }
+        switch code {
+        case 1: return .attached
+        case 2: return .rejected
+        default: return .interrupted
         }
     }
 

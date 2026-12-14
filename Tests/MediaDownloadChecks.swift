@@ -35,7 +35,9 @@ private enum MediaDownloadChecks {
         precondition(ConversationMediaTileSize.fitting(width: 1080, height: 1920) == CGSize(width: 145, height: 200))
         precondition(wifi.allows(home, foreground: true) && !wifi.allows(home, foreground: false))
         precondition(!wifi.allows(cellular, foreground: true) && !wifi.allows(hotspot, foreground: true))
-        precondition(!all.allows(cellular, foreground: true) && !all.allows(lowData, foreground: true) && all.wifiOnly == wifi)
+        // Explicit cellular opt-in is distinct from the default Wi-Fi-only policy.
+        precondition(all.allows(cellular, foreground: true) && !all.allows(lowData, foreground: true) && all.wifiOnly == wifi)
+        precondition(!all.wifiOnly.allows(cellular, foreground: true))
         precondition(!all.allows(.init(), foreground: true))
         precondition(!wifi.admits(nil) && !wifi.admits(0) && wifi.admits(unit) && !wifi.admits(unit + 1))
 
@@ -51,7 +53,7 @@ private enum MediaDownloadChecks {
         precondition(store.saveMediaDownloadPolicy(.init(mode: .off)))
         precondition(DemoStore(liveAccount: "account", disk: disk).mediaDownloadPolicy.mode == .off)
         precondition(store.saveMediaDownloadPolicy(all))
-        precondition(DemoStore(liveAccount: "account", disk: disk).mediaDownloadPolicy == wifi)
+        precondition(DemoStore(liveAccount: "account", disk: disk).mediaDownloadPolicy == all)
 
         let packet = Data([0x55])
         let photo = AttachedPicture(variants: [.original], protectedPacket: packet)
@@ -123,12 +125,67 @@ private enum MediaDownloadChecks {
         precondition(!cache.entries.contains { $0.item.key == stickerItem.key })
 
         let file = item(16, bytes: 12)!
+        checkPicturePreview(previews, policy: wifi, original: two[1])
         try checkActivity(file: file, preview: two[0], original: two[1], voice: voiceItem)
         checkVisibleHistory(policy: wifi, packet: packet, photo: previews, originalPhoto: picture, video: video,
                             voice: voiceRow, sticker: stickerRow, arrival: file, preview: two[0])
         try await checkAccountCache()
         try await checkCacheRecency()
         print("Media download checks passed: visible-history queue, policy, progress, and persistent account cache.")
+    }
+
+    private static func checkPicturePreview(_ row: ChatMessage, policy: MediaDownloadPolicy,
+                                            original: AutomaticMediaItem) {
+        func plans(_ trigger: AutomaticMediaItem.Trigger, standard: UInt64?, thumbnail: UInt64?) -> [AutomaticMediaItem] {
+            AutomaticMediaItem.plans(row, policy: policy, trigger: trigger, originalBytes: { nil }) { kind, _ in
+                kind == "standard" ? standard : thumbnail
+            }
+        }
+        let arrival = plans(.arrival, standard: 500, thumbnail: 60)
+        let visible = plans(.visibleHistory, standard: 500, thumbnail: 60)
+        precondition(visible == arrival && arrival.count == 1)
+        let primary = arrival[0]
+        let fallback = primary.thumbnailFallback!
+        precondition(primary.slot.kind == .preview(.standard) && primary.offer.bytes == 500)
+        precondition(fallback.slot.kind == .preview(.thumbnail) && fallback.offer.bytes == 60)
+        precondition(primary.workSlot == fallback.workSlot && primary.workSlot != original.workSlot)
+        precondition(primary.previewAction(for: .busy, cached: false) == .wait)
+        precondition(primary.previewAction(for: .cancelled, cached: false) == .stop)
+        precondition(primary.previewAction(for: .timeout, cached: false) == .fallback(fallback))
+        precondition(fallback.previewAction(for: .unsupported, cached: false) == .failed)
+        precondition(fallback.previewAction(for: .transport, cached: true) == .stop)
+        precondition(plans(.visibleHistory, standard: nil, thumbnail: 60) == [fallback])
+        precondition(plans(.arrival, standard: 500, thumbnail: policy.limitBytes + 1)[0].thumbnailFallback == nil)
+        precondition(plans(.visibleHistory, standard: nil, thumbnail: nil).isEmpty)
+
+        var queue = AutomaticMediaQueue()
+        let reader = UUID()
+        queue.enqueue(primary, visibleReader: reader)
+        queue.enqueue(fallback, visibleReader: reader)
+        precondition(queue.count == 1 && queue.takePreferred(maximum: 59) == nil)
+        precondition(queue.takePreferred(maximum: 60, excluding: [fallback.workSlot]) == nil && queue.count == 1)
+        precondition(queue.takePreferred(maximum: 60) == primary)
+        queue.enqueue(fallback, visibleReader: reader)
+        precondition(queue.count == 0)
+        queue.requeue(primary, visibleReader: reader)
+        precondition(queue.takeFirst() == primary)
+        var activity = AutomaticMediaActivity()
+        for (failure, restored) in [(primary, fallback), (fallback, primary)] {
+            activity.begin(failure)
+            activity.finish(failure, failed: true)
+            precondition(activity.issues.count == 1)
+            activity.clearIssue(restored.slot)
+            precondition(activity.rows(for: row.key).isEmpty)
+        }
+        activity.begin(primary)
+        activity.finish(primary, failed: false)
+        activity.begin(fallback)
+        precondition(activity.issues.isEmpty)
+        activity.finish(fallback, failed: true)
+        activity.skipForConnectionLimit(original)
+        activity.clearIssue(primary.slot)
+        precondition(activity.issues.map(\.id) == [original.slot])
+        print("Picture preview: priority, bounded fallback, busy, cancellation, deduplication, retry and issue isolation passed.")
     }
 
     private static func checkAccountCache() async throws {

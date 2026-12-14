@@ -27,6 +27,8 @@ extension NativeWorkspace {
         guard generation != 0 else { return }
         let request = lease
         receptionGeneration = generation
+        miniProgramBindings.foreground(owner)
+        restoreMiniProgramPackages(owner, request: request, generation: generation)
         #if os(iOS)
         if isPhoneDirectSetup, directPathMonitor != nil {
             owner.setPushNetworkPath(directNetworkAvailable, generation: generation)
@@ -74,6 +76,7 @@ extension NativeWorkspace {
     }
 
     func stopForegroundReception(preservingCall: Bool = false) {
+        miniProgramBindings.foreground(nil)
         passivePhoneReceive = false
         backgroundReceiveSince = nil
         catchUpOnReusedLinkAt = nil
@@ -282,19 +285,28 @@ extension NativeWorkspace {
             let requirements = (inbox.snapshot.directory?.rosterRefreshVersions ?? [:]).filter {
                 inbox.canReadLocalThread($0.key)
             }
-            if let room = plan.groupRosters.take(requirements, at: .now) {
+            if let room = plan.groupRosters.take(requirements, at: .now, failures: inbox.snapshot.directory?.rosterFailures ?? [:]) {
                 _ = await refreshRoster(room, foreground: generation)
+                guard mayContinue() else { return false }
+                inbox.recordGroupRefreshFailure(room, version: requirements[room], detail: false)
+                plan.groupRosters.completed(room, remaining: inbox.snapshot.directory?.rosterRefreshVersions?[room], at: .now)
                 plan.scheduleMaintenance(at: .now + .seconds(3))
                 return mayContinue()
             }
             let details = (inbox.snapshot.directory?.announcementRefreshVersions ?? [:]).filter {
-                inbox.canReadLocalThread($0.key) && inbox.snapshot.directory?.rosters[$0.key] != nil &&
+                inbox.canReadLocalThread($0.key) && inbox.snapshot.directory?.rosterVersion($0.key) != nil &&
                     inbox.snapshot.directory?.rosterRefreshVersions?[$0.key] == nil
             }
-            if let room = plan.groupDetails.take(details, at: .now) {
+            if let room = plan.groupDetails.take(details, at: .now, failures: inbox.snapshot.directory?.announcementFailures ?? [:]) {
                 await refreshGroupAnnouncement(room, owner: owner, inbox: inbox, lease: request, generation: generation)
+                guard mayContinue() else { return false }
+                inbox.recordGroupRefreshFailure(room, version: details[room], detail: true)
+                plan.groupDetails.completed(room, remaining: inbox.snapshot.directory?.announcementRefreshVersions?[room], at: .now)
                 plan.scheduleMaintenance(at: .now + .seconds(3))
                 return mayContinue()
+            }
+            for next in [plan.groupRosters.nextRetry, plan.groupDetails.nextRetry].compactMap({ $0 }) {
+                plan.scheduleMaintenance(at: max(next, .now + .seconds(1)))
             }
             if ownNickname == nil, plan.nicknameAttempts < 3 {
                 await fetchOwnNickname(owner, inbox: inbox, request: request, generation: generation, plan: &plan)
@@ -485,6 +497,16 @@ extension NativeWorkspace {
         _ work: ForegroundContactPlan.Work, owner: NativeLink, inbox: DemoStore, request: UUID, generation: UInt64
     ) async -> Bool {
         guard receiving(owner, request, generation), self.inbox === inbox else { return false }
+        updatingContactChanges = true
+        defer {
+            if current(owner, request), receptionGeneration == generation { updatingContactChanges = false }
+        }
+        // Recovery may retire a queued lookup. Recheck the exact peer before
+        // sending any read request, including after a response was staged.
+        let recovered = await inbox.receiveContactPage(nil, since: inbox.snapshot) {
+            self.receiving(owner, request, generation) && self.inbox === inbox
+        }
+        guard recovered, receiving(owner, request, generation), self.inbox === inbox else { return false }
         let baseline = inbox.snapshot
         let checkpoint = baseline.contactChanges ?? .init()
         let input: [String: Any]
@@ -494,22 +516,23 @@ extension NativeWorkspace {
                      "contact_cursor": checkpoint.cursor.base64EncodedString(),
                      "message_cursor": baseline.cursor, "continuation": checkpoint.more]
         case .lookup(let peer):
+            guard checkpoint.pending.contains(peer) else { return true }
             input = ["action": "contact_change_lookup", "generation": generation, "peer": peer]
-        }
-        updatingContactChanges = true
-        defer {
-            if current(owner, request), receptionGeneration == generation { updatingContactChanges = false }
         }
         guard let reply = try? await owner.call(input), receiving(owner, request, generation),
               acceptsRead(reply, owner: owner, request: request), self.inbox === inbox else { return false }
         switch work {
         case .page:
             guard reply.kind == "contact_changes", let page = reply.contactChanges else { return false }
-            return inbox.applyContactChanges(page, since: baseline)
+            return await inbox.receiveContactPage(page, since: baseline) {
+                self.receiving(owner, request, generation) && self.inbox === inbox
+            }
         case .lookup(let peer):
             guard reply.kind == "contact_observation", let row = reply.contactObservation else { return false }
             let previousDigest = baseline.directory?.contacts[peer]?.avatarDigest
-            let committed = inbox.applyContactChangeObservation(row, peer: peer, since: baseline)
+            let committed = await inbox.receiveContactObservation(row, peer: peer, since: baseline) {
+                self.receiving(owner, request, generation) && self.inbox === inbox
+            }
             #if os(iOS)
             if committed {
                 if inbox.isContactRemoved(peer) || invalidateAvatarIfDigestChanged(
@@ -621,14 +644,20 @@ extension NativeWorkspace {
             }
         }) { cursor in
             guard allowed() else { throw NativeIssue.unavailable }
+            self.lastSyncTransport = nil
             var input: [String: Any] = ["action": "sync", "cursor": cursor]
             if let foreground {
                 input["action"] = passive ? "passive_sync" : "foreground_sync"
                 input["generation"] = foreground
+                if !passive, inbox.pageRecovery.take(at: cursor, foreground: self.appInForeground) {
+                    input["recover_short"] = true
+                }
             }
             let reply: NativeReply
             do { reply = try await owner.call(input) }
-            catch { throw InboxReceiveCode.page }
+            catch is CancellationError { throw CancellationError() }
+            catch is DecodingError { throw InboxReceiveCode.decoding }
+            catch { throw InboxReceiveCode.bridge }
             guard allowed() else { throw NativeIssue.unavailable }
             self.lastSyncTransport = reply.syncTransport.flatMap { ["LONG", "SHORT"].contains($0) ? $0 : nil }
             if reply.error == "approval_required" || reply.error == "account_mismatch" {
@@ -642,9 +671,15 @@ extension NativeWorkspace {
                     throw InboxReceiveCode.transport
                 case "rejected": throw InboxReceiveCode.service
                 case "busy", "cancelled": throw InboxReceiveCode.busy
-                default: throw InboxReceiveCode.page
+                default:
+                    let failure = InboxReceiveCode.nativeFailure(reply.error)
+                    if !passive {
+                        inbox.pageRecovery.observe(failure, at: cursor, transport: self.lastSyncTransport)
+                    }
+                    throw failure
                 }
             }
+            inbox.pageRecovery = InboxPageRecovery()
             self.directSyncUnreachable = false
             self.renewalEvidence.accepted("newSync")
             if admitCallEvents, let arrivals = page.callEvents, arrivals.count <= 16 {
@@ -660,9 +695,21 @@ extension NativeWorkspace {
             return true
         case .caughtUp, .updated:
             if quietCatchUp && mediaCatchUpFrom?.account == account { mediaCatchUpFrom = nil }
+            if appInForeground {
+                let priorThrough = inbox.snapshot.momentReadThrough
+                let priorReset = inbox.snapshot.momentReadReset
+                await inbox.maintainProjection { allowed() && self.appInForeground && self.inbox === inbox }
+                guard allowed() else { return false }
+                #if os(iOS)
+                if appInForeground, self.inbox === inbox,
+                   priorThrough != inbox.snapshot.momentReadThrough || priorReset != inbox.snapshot.momentReadReset {
+                    applyMomentNoticeReads(in: inbox)
+                }
+                #endif
+            }
             trimAutomaticMedia(inbox)
             if queueNewMedia, !inbox.usesIndexedHistory {
-                enqueueAutomaticMedia(inbox.lastReceivedRows.filter {
+                enqueueAutomaticMedia(inbox.lastMediaArrivals.filter {
                     mediaArrivalWindow?.contains($0.timestamp) ?? true
                 }, inbox: inbox)
             }

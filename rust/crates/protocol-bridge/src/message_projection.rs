@@ -2173,6 +2173,32 @@ mod tests {
         assert_eq!(msgs[2]["countsAsUnread"], false);
         assert_eq!(msgs[2]["recallWindowSeconds"], 120);
         assert_eq!(msgs[2]["outgoing"], true);
+
+        let recall_xml = "<sysmsg type='revokemsg'><revokemsg><session>peer</session><newmsgid>801</newmsgid></revokemsg></sysmsg>";
+        let recall = |id| {
+            (
+                5,
+                crate::fixture_message_kind("peer", "self", recall_xml, id, 103, 10002),
+            )
+        };
+        let packet = crate::pack_sync(
+            &[
+                recall(804),
+                (
+                    5,
+                    crate::fixture_message_kind("peer", "self", file_xml, 802, 101, 49),
+                ),
+                recall(805),
+                recall(806),
+            ],
+            2,
+            0,
+        )
+        .unwrap();
+        let page: serde_json::Value =
+            serde_json::from_slice(&crate::decode_page(&packet, &[], "self").unwrap()).unwrap();
+        assert_eq!(page["recallOffsets"], serde_json::json!([0, 1, 1]));
+        assert_eq!(page["recalls"].as_array().unwrap().len(), 3);
     }
 
     #[test]

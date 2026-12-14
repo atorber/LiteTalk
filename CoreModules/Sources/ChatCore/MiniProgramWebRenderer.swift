@@ -10,13 +10,13 @@ struct MiniProgramWebRenderer {
     let block: Bool
     let contentBox: Bool
     let disableScroll: Bool
-    private let downloadOrigins: [String]
+    private let networkPolicy: MiniProgramNetworkPolicy?
 
     init(
         route: String, root: String, requested: String?, config: [String: Any],
         policy: MiniProgramNetworkPolicy? = nil
     ) {
-        downloadOrigins = policy?.pageDownloadOrigins ?? []
+        networkPolicy = policy
         self.route = route
         packageRoot = root.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let global = config["global"] as? [String: Any] ?? [:]
@@ -94,6 +94,205 @@ struct MiniProgramWebRenderer {
             """, arguments: ["css": baseStyle], in: nil, contentWorld: .page)
     }
 
+    /// Some classic Lin UI cards render a CSS background inside a clipped
+    /// avatar. Recover failed company images only, not personal avatars.
+    @MainActor func installCompanyImages(in view: WKWebView) async {
+        _ = try? await view.callAsyncJavaScript(Self.companyImages,
+            arguments: ["origins": networkPolicy?.pageDownloadOrigins ?? [],
+                        "publicImages": networkPolicy?.publicDisplayImages == true],
+            in: nil, contentWorld: .defaultClient)
+    }
+
+    static let companyImages = #"""
+        const selector = 'wx-l-avatar wx-image[mode="widthFix"]';
+        const active = new WeakMap(), reported = new Set();
+        const logos = new Map();
+        const publicLogo = window.webkit.messageHandlers.publicCompanyLogo;
+        const report = code => {
+          if (reported.has(code) || reported.size >= 8) return;
+          reported.add(code);
+          window.webkit.messageHandlers.companyImageStatus.postMessage(code);
+        };
+        const style = document.createElement('style');
+        style.textContent = '[data-lt-logo]{position:relative}' +
+          '[data-lt-logo]>img[data-lt-picture],[data-lt-initial]::after{' +
+          'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none}' +
+          '[data-lt-initial]::after{content:attr(data-lt-initial);display:grid;place-items:center;' +
+          'background:#e4f1ff;color:#3963bc;font-weight:600;font-size:15px}';
+        document.head.appendChild(style);
+        function check(node) {
+          const raw = (node.getAttribute('src') || '').trim();
+          const old = active.get(node);
+          if (old && old.raw === raw && node.matches(selector)) return;
+          if (old) {
+            old.img.remove();
+            active.delete(node);
+            node.removeAttribute('data-lt-logo');
+            node.removeAttribute('data-lt-initial');
+          }
+          if (!node.matches(selector)) return;
+          const box = node.closest('wx-l-avatar')?.parentElement;
+          const row = box?.closest('[class~="company"],[class$="--company"],[class~="cinfo"],[class$="--cinfo"]');
+          if (!row || !box.matches('.companylogo,.logo,[class$="--companylogo"],[class$="--logo"]')) return;
+          const img = new Image();
+          active.set(node, {raw,img});
+          const current = () => node.isConnected && active.get(node)?.img === img &&
+            (node.getAttribute('src') || '').trim() === raw;
+          function failed(code) {
+            if (!current()) return;
+            report(code);
+            const label = row.querySelector('.companyname,.ctitle,[class$="--companyname"],[class$="--ctitle"]');
+            const initial = Array.from(label?.textContent.trim() || '')[0];
+            if (initial) {
+              node.dataset.ltLogo = '';
+              node.dataset.ltInitial = initial;
+            }
+          }
+          if (!raw || /^(data:|wxfile:|blob:|wxapp:)/i.test(raw)) return;
+          let url;
+          try {
+            let src = raw;
+            if (/^https?%3a%2f%2f/i.test(src)) src = decodeURIComponent(src);
+            if (!/^(https?:)?\/\//i.test(src)) {
+              if (!origins.includes('https://' + src.split('/')[0].toLowerCase())) return report('relative');
+              src = 'https://' + src;
+            }
+            // Parse first so an explicit HTTP default port (:80) is removed
+            // before upgrading. Nonstandard ports must still match exactly.
+            url = new URL(src.startsWith('//') ? 'https:' + src : src);
+            if (url.protocol === 'http:') url.protocol = 'https:';
+          } catch (_) { return failed('invalid'); }
+          if (url.username || url.password) return failed('credentials');
+          if (publicLogo && url.origin === 'https://www.xumurc.com' &&
+              /^\/data\/logo\/[A-Za-z0-9_-]{1,128}\.(png|jpe?g|webp|gif)$/i.test(url.pathname)) {
+            // Only a path crosses this isolated bridge. Coalesce repeated
+            // listings and never reuse a response for a recycled card.
+            const key = url.pathname;
+            if (!logos.has(key)) {
+              if (logos.size >= 32) logos.delete(logos.keys().next().value);
+              const pending = publicLogo.postMessage(key).catch(() => null);
+              logos.set(key,pending);
+              pending.then(data => { if (!data && logos.get(key) === pending) logos.delete(key); });
+            }
+            logos.get(key).then(data => {
+              if (!current()) return;
+              if (!data) return failed('download');
+              img.onerror = () => failed('download');
+              img.onload = () => { if (current()) display(); };
+              img.src = data;
+            });
+            return;
+          }
+          // For release pages WebKit already owns the standard HTTPS image.
+          // Do not cover it with a placeholder or issue a second native request.
+          if (publicImages) return;
+          if (!origins.includes(url.origin)) {
+            // Never include the image path, search, fragment or user information.
+            const endpoint = url.hostname + ':' + (url.port || '443');
+            return failed('domain ' + endpoint);
+          }
+          // Use the existing image-only scheme handler for one retry. Native
+          // download policy verifies both the request and every redirect.
+          let retry = false;
+          img.referrerPolicy = 'no-referrer';
+          img.onerror = () => {
+            if (!current()) return;
+            if (retry) return failed('download');
+            retry = true;
+            img.src = 'webp' + url.href;
+          };
+          function display() {
+            node.dataset.ltLogo = '';
+            img.dataset.ltPicture = '';
+            img.alt = '';
+            node.appendChild(img);
+          }
+          img.onload = () => {
+            if (!current()) return;
+            if (retry) report('recovered');
+            display();
+          };
+          img.src = url.href;
+        }
+        function scan(node) {
+          if (node.nodeType !== 1) return;
+          if (node.matches(selector)) check(node);
+          node.querySelectorAll(selector).forEach(check);
+        }
+        // The view library may replace the entire body at first paint.
+        new MutationObserver(records => {
+          for (const r of records) {
+            if (r.type === 'attributes') {
+              if (r.target.localName === 'wx-image') check(r.target);
+            } else r.addedNodes.forEach(scan);
+          }
+        }).observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:['src','mode']});
+        scan(document.body);
+        """#
+
+    // Classic WXSS bundles may contain an external iconfont and a separate
+    // Lin UI WOFF2. Only use the package's own named glyph, and only when
+    // none of the original font sources is a permitted download origin.
+    func packagedServiceIcon(in script: String) -> (font: String, glyph: String)? {
+        guard script.contains("l-icon-customer-service:before"), script.contains("icon-kefu:before") else { return nil }
+        func rule(_ marker: String, limit: Int) -> String? {
+            guard let start = script.range(of: marker)?.upperBound else { return nil }
+            let tail = script[start...].prefix(limit)
+            guard let end = tail.firstIndex(of: "}") else { return nil }
+            return String(tail[..<end]).replacingOccurrences(of: #"\x22"#, with: "\"")
+        }
+        guard let primary = rule("@font-face{font-family:iconfont;src:", limit: 2048),
+              primary.hasPrefix("url(\""), !primary.contains("data:") else { return nil }
+        for part in primary.components(separatedBy: "url(\"").dropFirst() {
+            let path = String(part.prefix { $0 != "\"" })
+            guard let url = URL(string: path.hasPrefix("//") ? "https:" + path : path),
+                  url.scheme == "https", url.host != nil else { return nil }
+            if networkPolicy?.allows(url, for: .download) == true { return nil }
+        }
+        guard let local = rule("@font-face{font-family:l-iconfont;src:", limit: 128 * 1024),
+              local.hasPrefix("url(\"data:"), let start = local.range(of: ";base64,")?.upperBound,
+              let content = rule("l-icon-customer-service:before{content:", limit: 48) else { return nil }
+        let font = String(local[start...].prefix { $0 != "\"" })
+        let digits = content.trimmingCharacters(in: CharacterSet(charactersIn: "\"\\"))
+        guard digits.count == 4, let value = UInt32(digits, radix: 16), (0xE000...0xF8FF).contains(value),
+              let scalar = Unicode.Scalar(value), let bytes = Data(base64Encoded: font),
+              bytes.starts(with: "wOF2".utf8) else { return nil }
+        return (font, String(scalar))
+    }
+
+    @MainActor func installServiceIconIfNeeded(in view: WKWebView, script: String) async {
+        guard let icon = packagedServiceIcon(in: script) else { return }
+        _ = try? await view.callAsyncJavaScript("""
+            const face = new FontFace('lt-local-service', 'url(data:font/woff2;base64,' + font + ')');
+            await face.load();
+            document.fonts.add(face);
+            const style = document.createElement('style');
+            style.textContent = '.icon-kefu::before,[class$="--icon-kefu"]::before {' +
+                'font-family:lt-local-service!important;content:"' + glyph + '"!important}';
+            document.head.appendChild(style);
+            """, arguments: ["font": icon.font, "glyph": icon.glyph], in: nil, contentWorld: .defaultClient)
+    }
+
+    // Several components also declare a different "iconfont". Give the
+    // original face its own family and target only named glyphs in its WXSS.
+    @MainActor static func installIconFont(_ font: String, rules: String, in view: WKWebView) async throws {
+        _ = try await view.callAsyncJavaScript(#"""
+            const css = [];
+            for (const [,name,hex] of rules.matchAll(/"(icon-[a-z0-9_-]+):before\{content:\\x22\\\\([eE][a-fA-F0-9]{3})\\x22\}/g)) {
+                const glyph = String.fromCodePoint(parseInt(hex,16));
+                css.push('.'+name+'::before,[class$="--'+name+'"]::before,[class*="--'+name+' "]::before{' +
+                    'font-family:lt-package-icons!important;content:"'+glyph+'"!important;font-style:normal}');
+            }
+            if (!css.length) return;
+            const face = new FontFace('lt-package-icons','url(data:font/woff2;base64,' + font + ')');
+            await face.load();
+            document.fonts.add(face);
+            const style = document.createElement('style');
+            style.textContent = css.join('\n');
+            document.head.appendChild(style);
+            """#, arguments: ["font":font, "rules":rules], in:nil, contentWorld:.defaultClient)
+    }
+
     /// Register a real generate function, never a synthetic success document.
     /// Older packs register only a map entry; newer ones signal readiness
     /// themselves. Respect the latter, including delayed glass-easel setup.
@@ -103,7 +302,8 @@ struct MiniProgramWebRenderer {
     {
         let params: [String: Any] = [
             "roots": keys, "raw": template ?? [], "wxss": style, "units": units,
-            "downloads": template == nil ? [] : downloadOrigins,
+            "downloads": template == nil ? [] : (networkPolicy?.pageDownloadOrigins ?? []),
+            "publicImages": networkPolicy?.publicDisplayImages == true,
             "packageVideo": MiniProgramPageMedia.packageVideoPrefix, "packageRoot": packageRoot,
         ]
         return try await view.callAsyncJavaScript(Self.activation, arguments: params, in: nil, contentWorld: .page)
@@ -144,6 +344,72 @@ struct MiniProgramWebRenderer {
               if(typeof s==="string"&&(s.length>262144||(chars-=s.length)<0))throw new Error("page text too large");
               return s
             };
+            // Never call a method retrieved from page data. These bounded
+            // operations consume only scalar values or copied array elements.
+            function pure(name,args){
+              const [a,b]=args.map(scalar);
+              switch(name){
+                case "String":return check(print(a));
+                case "Number":return Number(a);
+                case "Boolean":return !!args[0];
+                case "parseFloat":return parseFloat(a);
+                case "parseInt":return parseInt(a,b);
+                case "isNaN":return isNaN(a);
+                case "isFinite":return isFinite(a);
+                case "min":return Math.min(...args.map(scalar));
+                case "max":return Math.max(...args.map(scalar));
+                case "pow":return Math.pow(a,b);
+                case "abs":return Math.abs(a);
+                case "floor":return Math.floor(a);
+                case "round":return Math.round(a);
+                case "ceil":return Math.ceil(a);
+                case "sqrt":return Math.sqrt(a);
+                case "trunc":return Math.trunc(a)
+              }
+            }
+            function method(v,k,values){
+              if(v==null)return;
+              const args=values.map(scalar),[a,b]=args;
+              if(k==="toFixed"&&typeof v==="number"&&(a==null||Number.isInteger(a)&&a>=0&&a<=20))
+                return v.toFixed(a);
+              if(k==="toString"&&["boolean","number","string"].includes(typeof v))return check(String(v));
+              if(Array.isArray(v)){
+                if(v.length>2000||(steps-=v.length)<0)throw new Error("module input too large");
+                const array=Array.from({length:v.length},(_,i)=>pick(v,i));
+                if(k==="slice")return array.slice(a,b);
+                if(k==="join"){
+                  const sep=a===undefined?",":print(a),text=array.map(print);
+                  if(text.reduce((n,s)=>n+s.length,0)+sep.length*Math.max(0,text.length-1)>262144)
+                    throw new Error("module output too large");
+                  return check(text.join(sep))
+                }
+                if(k==="includes")return array.includes(a,b);
+                if(k==="indexOf")return array.indexOf(...args);
+                if(k==="lastIndexOf")return array.lastIndexOf(...args);
+                return
+              }
+              if(typeof v!=="string"||v.length>262144||(steps-=Math.ceil(v.length/32))<0)throw new Error("invalid module value");
+              switch(k){
+                case "trim":return check(v.trim());
+                case "toLowerCase":return check(v.toLowerCase());
+                case "toUpperCase":return check(v.toUpperCase());
+                case "substring":return check(v.substring(a,b));
+                case "substr":return check(v.substr(a,b));
+                case "slice":return check(v.slice(a,b));
+                case "charAt":return check(v.charAt(a));
+                case "indexOf":return v.indexOf(...args);
+                case "lastIndexOf":return v.lastIndexOf(...args);
+                case "startsWith":return v.startsWith(a,b);
+                case "endsWith":return v.endsWith(a,b);
+                case "includes":return v.includes(a,b);
+                case "replace":return check(v.replace(print(a),()=>print(b)));
+                case "split":{
+                  const parts=v.split(a,Math.min(2001,b==null?2001:b>>>0));
+                  if(parts.length>2000)throw new Error("too many items");
+                  return parts
+                }
+              }
+            }
             function evaluate(t,scope,unit,h=0){
               if(--steps<0||h>72)throw new Error("expression too large");
               const [op,x,y,z]=t;
@@ -189,11 +455,25 @@ struct MiniProgramWebRenderer {
                   }
                   return obj
                 }
-                case "constant":return evaluate(unit.modules[x][y],null,unit,h+1);
+                case "let":{
+                  const nested={data:Object.create(null),outer:scope,module:scope.module};
+                  for(const [id,tree] of x)nested.data[id]=evaluate(tree,nested,unit,h+1);
+                  return evaluate(y,nested,unit,h+1)
+                }
+                case "builtin":return pure(x,y.map(run));
+                case "method":return method(run(x),y,z.map(run));
+                case "constant":
+                case "local":{
+                  const module=op==="local"?scope.module:unit.modules[x];
+                  return evaluate(module[op==="local"?"#"+x:y],{data:Object.create(null),module},unit,h+1)
+                }
+                case "localCall":
                 case "call":{
-                  const [,params,body]=unit.modules[x][y],data=Object.create(null);
-                  params.forEach((p,i)=>data[p]=i<z.length?run(z[i]):undefined);
-                  return evaluate(body,{data},unit,h+1)
+                  const module=op==="localCall"?scope.module:unit.modules[x];
+                  const [,params,body]=module[op==="localCall"?"#"+x:y],data=Object.create(null);
+                  const args=op==="localCall"?y:z;
+                  params.forEach((p,i)=>data[p]=i<args.length?run(args[i]):undefined);
+                  return evaluate(body,{data,module},unit,h+1)
                 }
               }
               const l=run(x),r=run(y);
@@ -231,15 +511,16 @@ struct MiniProgramWebRenderer {
                 if(alternate&&matched)continue;
                 if(!alternate)matched=false;
                 const repeated=own(a,"wx:for"),list=repeated?get("wx:for",scope):null;
-                if(repeated&&(!list||!["object","string"].includes(typeof list)))continue;
+                const range=Number.isSafeInteger(list)&&list>0;
+                if(repeated&&(!list||!range&&!["object","string"].includes(typeof list)))continue;
                 const keys=list&&typeof list==="object"&&!Array.isArray(list)?Object.keys(list):null;
-                const count=keys?keys.length:list?list.length:1;
+                const count=range?list:keys?keys.length:list?list.length:1;
                 if(count>2000)throw new Error("too many rows");
                 for(let i=0;i<count;i++){
                   if(--remaining<0)throw new Error("template too large");
                   const index=keys?keys[i]:i;
                   if(blocked(index))continue;
-                  const row=list?{data:{[a["wx:for-item"]||"item"]:pick(list,index),[a["wx:for-index"]||"index"]:index},outer:scope}:scope;
+                  const row=list?{data:{[a["wx:for-item"]||"item"]:range?i:pick(list,index),[a["wx:for-index"]||"index"]:index},outer:scope}:scope;
                   const condition=own(a,"wx:if")?"wx:if":own(a,"wx:elif")?"wx:elif":null;
                   if(condition&&!get(condition,row))continue;
                   if(condition)matched=true;
@@ -258,7 +539,10 @@ struct MiniProgramWebRenderer {
                     continue
                   }
                   if(n.tag==="slot"){
-                    const id=print(get("name",row)),items=slots?.nodes.filter(c=>(c.attr?.slot||"")===id);
+                    const id=print(get("name",row)),items=slots?.nodes.filter(c=>{
+                      const name=own(c.expr,"slot")?evaluate(c.expr.slot,slots.scope,slots.unit):c.attr?.slot;
+                      return print(name)===id
+                    });
                     const body=items?.length?render(items,slots.scope,slots.unit,slots.outer,depth+1):render(n.children,row,unit,slots,depth+1);
                     output.push(...body);
                     continue
@@ -275,11 +559,16 @@ struct MiniProgramWebRenderer {
                       const url=print(data);
                       if(url.length>8192||url.includes("\\")||url.trim()!==url||/[\u0000-\u001f]/.test(url))continue;
                       if((!url.includes(":")&&!url.startsWith("//"))||url.startsWith("wxfile://"))attr.src=url;
-                      else if(/^https:\/\//i.test(url)){
-                        try{
-                          const remote=new URL(url);
-                          if(!remote.username&&!remote.password&&downloads.includes(remote.origin))attr.src=remote.href
-                        }catch(_){}
+                      else {
+                        const image=publicImages && !n.ref && (n.tag==="image"||n.tag==="cover-image");
+                        if(/^https:\/\//i.test(url)||(image&&/^(http:)?\/\//i.test(url))){
+                          try{
+                            const remote=new URL(url.startsWith("//")?"https:"+url:url);
+                            if(image && remote.protocol==="http:")remote.protocol="https:";
+                            if(!remote.username&&!remote.password&&remote.protocol==="https:"&&
+                               (image||downloads.includes(remote.origin)))attr.src=remote.href
+                          }catch(_){}
+                        }
                       }
                     }else attr[k]=data
                   }
@@ -481,7 +770,7 @@ final class MiniProgramWXMLParser: NSObject, XMLParserDelegate {
         var normalized = [String: String]()
         for (raw, value) in attrs {
             if tag == "mp-root" && ["xmlns:wx", "xmlns:bind", "xmlns:catch"].contains(raw) { continue }
-            var key = raw
+            var key = raw == "wx:for-items" ? "wx:for" : raw
             if raw.hasPrefix("bind:") || raw.hasPrefix("catch:") {
                 guard raw.range(of: #"^(bind|catch):[a-zA-Z][a-zA-Z0-9_-]{0,63}$"#, options: .regularExpression) != nil
                 else {

@@ -615,6 +615,7 @@ impl NativeSession {
         }
         let next_key_b64 = base64::engine::general_purpose::STANDARD.encode(&next_key);
         let mut interactions = Vec::new();
+        let mut observed = std::collections::HashSet::new();
         // Validate the whole batch before changing the cache or exposing a cursor.
         let mut deletions = Vec::new();
         for cmd in &batch.commands {
@@ -655,6 +656,9 @@ impl NativeSession {
                     _ => return Err(SessionError::InvalidPage),
                 };
                 let id = format!("{:x}", Sha256::digest(&group.raw));
+                if !observed.insert(id.clone()) {
+                    continue;
+                }
                 let ref_content = group.reference.map(|r| r.content).filter(|s| !s.is_empty());
                 interactions.push(serde_json::json!({
                     "id": id,

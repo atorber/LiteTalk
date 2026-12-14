@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 enum DeliveryPhase: String, Codable, Equatable {
     case queued, submitting, simulated, accepted, rejected, notSubmitted, needsReview, cancelled
@@ -56,6 +57,20 @@ struct TextDelivery: Codable, Equatable {
     var completedUploadPending: Bool?
     /// On the failed parent only; written atomically with the new attempt.
     var retryOperation: String?
+    var requestDigest: String?
+
+    /// Bind one operation to the exact, ordered request. Equal text in a
+    /// second independently confirmed operation remains a legitimate send.
+    func digest(body: String, quote: String?, mentions: [String], everyone: Bool) -> String {
+        var hash = SHA256()
+        for field in ["text-v1", account, recipient, operation, String(clientID), String(createdAt),
+                      body, quote ?? "", everyone ? "1" : "0"] + mentions {
+            let bytes = Data(field.utf8)
+            withUnsafeBytes(of: UInt64(bytes.count).bigEndian) { hash.update(bufferPointer: $0) }
+            hash.update(data: bytes)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
 
     static func protocolID(for operation: String) -> UInt32 {
         let bytes = Array(operation.utf8)
@@ -610,6 +625,13 @@ struct TextSubmission {
     var quote: QuoteOriginal? = nil
     var mentions: [String] = []
     var mentionEveryone = false
+
+    var matchesRequest: Bool {
+        guard let digest = delivery.requestDigest else { return true } // legacy and separately reviewed handoffs
+        return delivery.recipient == confirmedRecipient && delivery.phase == .submitting &&
+            digest == delivery.digest(body: body, quote: quote?.key.serverOrLocalID,
+                                      mentions: mentions, everyone: mentionEveryone)
+    }
 }
 
 enum MentionScope {

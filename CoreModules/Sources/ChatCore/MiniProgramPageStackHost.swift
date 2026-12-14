@@ -1,6 +1,7 @@
 import Foundation
 #if canImport(SwiftUI) && canImport(WebKit)
 import SwiftUI
+import CryptoKit
 import WebKit
 import ImageIO
 import UniformTypeIdentifiers
@@ -21,6 +22,150 @@ private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame else { return }
         target?.handleScriptMessage(name: message.name, body: message.body)
+    }
+}
+
+/// Display-only resources, not grants for wx.request or wx.downloadFile.
+@MainActor
+enum MiniProgramMutongAssets {
+    static func permitted(_ session: MiniProgramSessionHandle) -> Bool {
+        let launch = session.launchInfo
+        return session.metadata.appId == "wxc3615ba7c5ae2ea2" && launch.appId == session.metadata.appId
+            && session.metadata.appVersion > 0 && launch.versionType == 0
+            && launch.localWxapkgBase64 == nil && !launch.isBuiltInDemo
+    }
+
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    static func anonymousClient() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.httpMaximumConnectionsPerHost = 4
+        config.timeoutIntervalForResource = 15
+        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+    }
+
+    private static let fontPath = "//at.alicdn.com/t/c/font_1629844_i7tvipn4lfq.woff2?t=1732196845915"
+    private static var fontLoad: Task<String?, Never>?
+
+    // Accept only the original declaration and its associated CSS rules.
+    // The application cannot supply a URL, request headers or executable JS.
+    static func iconRules(in script: String) -> String? {
+        let declaration = #"@font-face{font-family:iconfont;src:url(\x22"# +
+            fontPath.replacingOccurrences(of: "=", with: #"\x3d"#) + #"\x22)"#
+        guard let start = script.range(of: declaration)?.upperBound else { return nil }
+        let suffix = script[start...].prefix(8192)
+        guard let end = suffix.range(of: ");")?.lowerBound else { return nil }
+        let rules = String(suffix[..<end])
+        return rules.contains("icon-address:before") && rules.contains("icon-ej:before") ? rules : nil
+    }
+
+    static func iconFont() async -> String? {
+        if let fontLoad { return await fontLoad.value }
+        let task = Task<String?, Never> {
+            guard let url = URL(string: "https:" + fontPath) else { return nil }
+            let client = anonymousClient()
+            defer { client.invalidateAndCancel() }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            request.httpShouldHandleCookies = false
+            do {
+                let (bytes, response) = try await client.bytes(for: request)
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == url,
+                      http.expectedContentLength <= 9212 else { return nil }
+                var data = Data()
+                for try await byte in bytes {
+                    guard data.count < 9212 else { return nil }
+                    data.append(byte)
+                }
+                guard data.count == 9212, data.starts(with: "wOF2".utf8),
+                      SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined()
+                        == "aedf1f07d47247598a2d2c43858bd9dadae452497e1b38eb39da3266576d1141"
+                else { return nil }
+                return data.base64EncodedString()
+            } catch { return nil }
+        }
+        fontLoad = task
+        let result = await task.value
+        if result == nil { fontLoad = nil }
+        return result
+    }
+}
+
+/// A display-only source for public company logos, not a Mini Program
+/// download grant. Only the isolated view script receives a resized raster.
+@MainActor
+final class MiniProgramCompanyLogo: NSObject, WKScriptMessageHandlerWithReply {
+    nonisolated static func request(_ path: String) -> URLRequest? {
+        guard path.utf8.count <= 160,
+              path.range(of: #"^/data/logo/[A-Za-z0-9_-]{1,128}\.(?i:png|jpe?g|webp|gif)\z"#,
+                         options: .regularExpression) != nil,
+              let url = URL(string: "https://www.xumurc.com" + path) else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpShouldHandleCookies = false
+        return request
+    }
+
+    private let client: URLSession
+    private weak var view: WKWebView?
+
+    init(view: WKWebView) {
+        self.view = view
+        client = MiniProgramMutongAssets.anonymousClient()
+    }
+
+    func stop() {
+        view = nil
+        client.invalidateAndCancel()
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+        replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
+    ) {
+        guard message.frameInfo.isMainFrame, let view, message.webView === view,
+              let path = message.body as? String, let request = Self.request(path) else {
+            replyHandler(nil, nil)
+            return
+        }
+        Task { [weak self, client] in
+            let data = try? await Self.thumbnail(request, client: client)
+            replyHandler(self?.view == nil ? nil : data, nil)
+        }
+    }
+
+    private nonisolated static func thumbnail(_ request: URLRequest, client: URLSession) async throws -> String? {
+        let (bytes, response) = try await client.bytes(for: request)
+        defer { bytes.task.cancel() }
+        let limit = 2 * 1024 * 1024
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == request.url,
+              http.expectedContentLength <= limit,
+              ["image/png","image/jpeg","image/webp","image/gif"].contains(http.mimeType ?? "") else { return nil }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { return nil }
+            data.append(byte)
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) as String?,
+              [UTType.png, .jpeg, .webP, .gif].contains(where: { $0.identifier == type }),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 180,
+                kCGImageSourceCreateThumbnailWithTransform: true
+              ] as CFDictionary) else { return nil }
+        let png = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(png, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return "data:image/png;base64," + (png as Data).base64EncodedString()
     }
 }
 
@@ -276,7 +421,53 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
     }
     #endif
 
+    // In memory only. Never capture a form, credentials, HTML or pixels.
+    private(set) var awaitingRecoveredPaint = false
+    private(set) var packageEnded = false
+    private var savedScrollTop: Double = 0
+    private var scrollToRestore: Double?
+
+    func beginReattachment(from previous: MiniProgramPageViewInstance) {
+        guard previous.documentLost, previous.webviewId == webviewId, previous.sessionId == sessionId else { return }
+        awaitingRecoveredPaint = true
+        savedScrollTop = previous.scrollToRestore ?? previous.savedScrollTop
+        if savedScrollTop > 0 { scrollToRestore = savedScrollTop }
+    }
+
+    func abandonUnpaintedDocument() {
+        guard awaitingRecoveredPaint, acceptsDocumentEvents else { return }
+        documentLost = true
+        teardown()
+    }
+
+    func restoreViewportAfterPaint() {
+        awaitingRecoveredPaint = false
+        guard let top = scrollToRestore, acceptsDocumentEvents, isLoaded else { return }
+        scrollToRestore = nil
+        // An explicit position chosen by the page or the user takes priority.
+        webView.callAsyncJavaScript(
+            "if (window.scrollY === 0) window.scrollTo(0, topOffset);",
+            arguments: ["topOffset": top], in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
+    private func rememberViewport() {
+        guard acceptsDocumentEvents, isLoaded, scrollToRestore == nil, route != "game.js" else { return }
+        #if os(iOS)
+        let view = webView.scrollView
+        let top = Double((view.contentOffset.y + view.adjustedContentInset.top) / max(0.1, view.zoomScale))
+        if top.isFinite { savedScrollTop = max(0, min(10_000_000, top)) }
+        #else
+        webView.callAsyncJavaScript("return window.scrollY;", arguments: [:], in: nil,
+                                    in: .defaultClient) { [weak self] result in
+            guard let self, self.acceptsDocumentEvents, case .success(let raw) = result,
+                  let top = raw as? Double, top.isFinite else { return }
+            self.savedScrollTop = max(0, min(10_000_000, top))
+        }
+        #endif
+    }
+
     func suspendMedia() {
+        rememberViewport()
         mapLoads.removeAll()
         closePeripheral()
         stopFaceDetection()
@@ -327,6 +518,8 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
     }
     #endif
     public var isLoaded: Bool = false
+    var gameFileReply: (@MainActor (String) async -> String?)?
+    var gameStorageReply: (@MainActor (String) -> Bool)?
     public var pageWindowConfig: [String: Any] = [:]
 
     private let sessionId: String
@@ -334,6 +527,7 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
     private let assetLoader: MiniProgramAssetLoader
     private let fileSystem: MiniProgramFileSystem
     private let pageContentPolicy: String
+    var displayPolicy: MiniProgramNetworkPolicy?
     private let onViewInvoke: (_ webviewId: Int, _ event: String, _ paramsJSON: String, _ callbackId: Int) -> Void
     private let onViewPublish: (_ webviewId: Int, _ event: String, _ paramsJSON: String) -> Void
 
@@ -342,6 +536,10 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
     private var isWebViewReady = false
     private(set) var loadError: String?
     var onProcessFailure: ((Int) -> Void)?
+    var onCompanyImageStatus: ((String) -> Void)?
+    var isMutongRelease = false
+    private var iconTask: Task<Void, Never>?
+    private var companyLogo: MiniProgramCompanyLogo?
     #if os(iOS)
     var onCaptureChanged: ((Bool) -> Void)?
     var isScreenCaptured: Bool? {
@@ -438,6 +636,37 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         return result
     }
 
+    // Keep display-only traffic inside WebKit. Don't attach browser cookies,
+    // accept URL credentials, or contact literal IPs / local names via images.
+    private static let imageRules = Task { @MainActor in
+        try? await compileImageRules()
+    }
+
+    // On the two pages that use the anonymous logo bridge, suppress a
+    // duplicate browser fetch of the original URL (which may have a query).
+    private static let logoRules = Task { @MainActor in
+        try? await WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "LiteTalk.AnonymousLogos.v1", encodedContentRuleList: #"""
+            [{"trigger":{"url-filter":"^https://www\\.xumurc\\.com/data/logo/","resource-type":["image"]},"action":{"type":"block"}}]
+            """#)
+    }
+
+    static func compileImageRules() async throws -> WKContentRuleList? {
+        let blocked = [
+            #"^https://[^/]*@"#, #"^https://\["#, #"^https://[0-9.]+[:/]"#,
+            #"^https://[^./:]+[:/]"#, #"^https://[^/]*\.local\.?[:/]"#,
+            #"^https://[^/]*\.localhost\.?[:/]"#, #"^https://[^/]*\.internal\.?[:/]"#,
+            #"^https://[^/]*\.home\.arpa\.?[:/]"#
+        ]
+        func rule(_ filter: String, _ action: String) -> [String: Any] {
+            ["trigger": ["url-filter": filter, "resource-type": ["image"]] as [String: Any], "action": ["type": action]]
+        }
+        let rules = [rule("^https://", "block-cookies")] + blocked.map { rule($0, "block") }
+        let encoded = String(decoding: try JSONSerialization.data(withJSONObject: rules), as: UTF8.self)
+        return try await WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "LiteTalk.DisplayImages.v1", encodedContentRuleList: encoded)
+    }
+
     public func preload(
         pageFrameHTML: String,
         waWebviewJS: String,
@@ -456,6 +685,12 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         bootGeneration += 1
         let generation = bootGeneration
         self.waWebviewLibJS = waWebviewJS
+        var contentPolicy = pageContentPolicy
+        if let displayPolicy, displayPolicy.publicDisplayImages, let rules = await Self.imageRules.value {
+            guard !isTornDownFlag, generation == bootGeneration, !Task.isCancelled else { return }
+            webView.configuration.userContentController.add(rules)
+            contentPolicy = displayPolicy.pageContentPolicy
+        }
 
         self.deviceWidth = max(320, Int(viewportSize.width.rounded()))
         self.deviceHeight = max(480, Int(viewportSize.height.rounded()))
@@ -479,7 +714,7 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
                 self.resumeBootIfNeeded("小程序页面地址无效")
                 return
             }
-            let meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(self.pageContentPolicy)\">"
+            let meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(contentPolicy)\">"
             var html = pageFrameHTML
             html.insert(contentsOf: meta, at: head.upperBound)
             self.webView.loadHTMLString(html, baseURL: baseURL)
@@ -501,6 +736,14 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         cont.resume()
     }
 
+    private(set) var loadedViewEntries = Set<String>()
+    // Only the successful view plan belongs to this document. The service,
+    // Page instance and session stay alive if WebKit reclaims the renderer.
+    private(set) var routeScripts: [String] = []
+    private(set) var documentLost = false
+    private(set) var firstView = false
+    var acceptsDocumentEvents: Bool { !documentLost && !isTornDownFlag }
+
     public func loadRoute(
         route: String,
         rawPath: String,
@@ -509,11 +752,13 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         wxConfigDict: [String: Any],
         isFirstPage: Bool,
         scripts: [String],
-        fontFaceRecords: [String] = []
+        fontFaceRecords: [String] = [],
+        initialAssets: MiniProgramAssetLoader? = nil
     ) async {
         guard isPreloaded, !isTornDownFlag, !Task.isCancelled else { return }
         isLoaded = false
         self.route = route
+        loadedViewEntries.removeAll()
         self.rawPath = rawPath
         self.isTabBarPage = isTabBarPage
         self.pageWindowConfig = pageWindowConfig
@@ -554,23 +799,71 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
 
         do { try await renderer?.prepare(in:webView) }
         catch { loadError = "页面布局初始化失败"; return }
+        var waitsForComponentInjection = false
+        var observesCompanyImages = false
         for scriptPath in scripts {
             guard loadError == nil, !isTornDownFlag, !Task.isCancelled else { return }
-            guard let code = await loadAssetText(scriptPath) else {
-                loadError = "页面资源缺失：\(scriptPath.prefix(140))"
+            guard let code = await loadAssetText(scriptPath, using: initialAssets) else {
+                if loadError == nil { loadError = "页面资源缺失：\(scriptPath.prefix(140))" }
                 return
             }
-            if !code.isEmpty { await evalJS(code + "\n;void 0;", source: scriptPath) }
+            guard acceptsDocumentEvents, !Task.isCancelled else { return }
+            if !code.isEmpty {
+                if scriptPath == "/__dual__/html_script/\(route).html", let renderer {
+                    do {
+                        waitsForComponentInjection = try await prepareInlineTemplate(
+                            renderer, deferReady: !isFirstPage && !renderer.skyline
+                                && wxConfigDict["isLazyLoad"] as? Bool == true
+                                && Self.isCompiledPageBootstrap(code, route: route))
+                    } catch { loadError = "页面视图分块加载失败：\(route.prefix(120))"; return }
+                    guard !isTornDownFlag, !Task.isCancelled else { return }
+                    if waitsForComponentInjection { continue }
+                }
+                await evalJS(code + "\n;void 0;", source: scriptPath)
+                if loadError == nil, scriptPath.hasSuffix("/page-frame.html") {
+                    await renderer?.installServiceIconIfNeeded(in: webView, script: code)
+                    if isMutongRelease, iconTask == nil, let rules = MiniProgramMutongAssets.iconRules(in: code) {
+                        // A slow or unavailable font must not delay first paint.
+                        iconTask = Task { @MainActor [weak self] in
+                            guard let font = await MiniProgramMutongAssets.iconFont(),
+                                  let self, !self.isTornDownFlag, !Task.isCancelled else { return }
+                            try? await MiniProgramWebRenderer.installIconFont(font, rules: rules, in: self.webView)
+                        }
+                    }
+                    if !observesCompanyImages, code.contains("l-avatar-image"), code.contains("companylogo") {
+                        observesCompanyImages = true
+                        webView.configuration.userContentController.add(WeakScriptMessageProxy(target: self),
+                            contentWorld: .defaultClient, name: "companyImageStatus")
+                        if isMutongRelease, ["pages/home/home", "pages/company/company"].contains(route) {
+                            if let rules = await Self.logoRules.value {
+                                guard !isTornDownFlag, !Task.isCancelled else { return }
+                                webView.configuration.userContentController.add(rules)
+                            }
+                            let handler = MiniProgramCompanyLogo(view: webView)
+                            companyLogo = handler
+                            webView.configuration.userContentController.addScriptMessageHandler(
+                                handler, contentWorld: .defaultClient, name: "publicCompanyLogo")
+                        }
+                        await renderer?.installCompanyImages(in: webView)
+                    }
+                }
+                if loadError == nil, !code.allSatisfy(\.isWhitespace),
+                   scriptPath.hasSuffix("/common.app.js") || scriptPath.hasSuffix("/webview.app.js") {
+                    loadedViewEntries.insert(scriptPath)
+                }
+            }
         }
         guard loadError == nil, !isTornDownFlag, !Task.isCancelled else { return }
-        if let renderer {
+        // Non-initial lazy routes receive generateFuncReady from WAWebview
+        // after its component definitions arrive. Never race it with a second signal.
+        if let renderer, !waitsForComponentInjection {
             do {
                 let compiled = try await renderer.activate(in:webView)
                 if !compiled && renderer.skyline {
-                    let raw = await loadAssetText("/\(route).wxml")
+                    let raw = await loadAssetText("/\(route).wxml", using: initialAssets)
                     let package = MiniProgramTemplatePackage(renderer: renderer, config: wxConfigDict) { [weak self] path in
                         guard let self, !self.isTornDownFlag, !Task.isCancelled else { return nil }
-                        return await self.loadAssetText(path)
+                        return await self.loadAssetText(path, using: initialAssets)
                     }
                     if let raw, !raw.isEmpty, let page = try? await package.page(raw) {
                         guard !isTornDownFlag, !Task.isCancelled,
@@ -586,11 +879,14 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
             } catch { loadError = "页面模板初始化失败"; return }
         }
         guard !isTornDownFlag, !Task.isCancelled, loadError == nil else { return }
+        routeScripts = scripts
+        firstView = isFirstPage
         isLoaded = true
         flushPendingEvents()
     }
 
     public func subscribeHandler(event: String, paramsJSON: String) {
+        guard acceptsDocumentEvents else { return }
         if !isLoaded {
             pendingEvents.append((event, paramsJSON))
             return
@@ -601,18 +897,21 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
     }
 
     public func invokeCallbackHandler(callbackId: Int, resultJSON: String) {
-        guard callbackId > 0 else { return }
+        guard acceptsDocumentEvents, callbackId > 0 else { return }
         let body = resultJSON.isEmpty ? "{}" : resultJSON
         webView.evaluateJavaScript("WeixinJSBridge.invokeCallbackHandler(\(callbackId), \(body));void 0;", completionHandler: nil)
     }
 
     public func evaluateJS(_ script: String) {
+        guard acceptsDocumentEvents else { return }
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
     public func teardown() {
         guard !isTornDownFlag else { return }
         isTornDownFlag = true
+        gameFileReply = nil
+        gameStorageReply = nil
         closePeripheral()
         stopFaceDetection()
         pageNetwork?.cancelAll()
@@ -645,6 +944,15 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         bootTimeout?.cancel()
         bootTimeout = nil
         onProcessFailure = nil
+        onCompanyImageStatus = nil
+        iconTask?.cancel()
+        iconTask = nil
+        companyLogo?.stop()
+        companyLogo = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: "publicCompanyLogo", contentWorld: .defaultClient)
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: "companyImageStatus", contentWorld: .defaultClient)
         #if os(iOS)
         onCaptureChanged = nil
         #endif
@@ -659,7 +967,25 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
 
     // MARK: - Internal
 
+    static func companyImageDiagnostic(_ code: String) -> String? {
+        if ["relative", "invalid", "credentials", "download", "recovered"].contains(code) { return code }
+        guard code.hasPrefix("domain ") else { return nil }
+        let endpoint = String(code.dropFirst("domain ".count))
+        guard endpoint.utf8.count <= 259,
+              endpoint.range(of: #"^(?:[a-z0-9.-]+|\[[0-9a-f:]+\]):[0-9]{1,5}\z"#, options: .regularExpression) != nil,
+              let port = Int(endpoint.split(separator: ":").last ?? ""), (1...65535).contains(port)
+        else { return "domain" }
+        return code
+    }
+
     fileprivate func handleScriptMessage(name: String, body: Any) {
+        guard acceptsDocumentEvents else { return }
+        if name == "companyImageStatus" {
+            if let code = body as? String, let safe = Self.companyImageDiagnostic(code) {
+                onCompanyImageStatus?(safe)
+            }
+            return
+        }
         guard let dict = body as? [String: Any] else { return }
         if name == "invokeHandler" {
             let event = dict["event"] as? String ?? ""
@@ -704,17 +1030,16 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        guard !isTornDownFlag else { return }
-        #if os(iOS)
-        stopCamera(removing: true)
-        stopPusher(removing: true)
-        #endif
-        // Do not automatically replay app actions into a fresh document.
+        guard webView === self.webView, acceptsDocumentEvents else { return }
+        let wasLoaded = isLoaded
+        documentLost = true
         loadError = "页面进程已停止，请重新加载"
         isLoaded = false
         isPreloaded = false
+        pendingEvents.removeAll()
         resumeBootIfNeeded(loadError)
-        onProcessFailure?(webviewId)
+        if wasLoaded { onProcessFailure?(webviewId) }
+        teardown()
     }
 
     public func webView(
@@ -736,6 +1061,27 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         let trusted = url.scheme?.lowercased() == MiniProgramPolicy.urlScheme && url.host?.lowercased() == host
             && url.path == "/page-frame.html" && url.user == nil && url.password == nil && url.port == nil
         decisionHandler(bootContinuation != nil && (trusted || url.absoluteString == "about:blank") ? .allow : .cancel)
+    }
+
+    // A constrained synchronous return path for game files and storage. Other
+    // prompts keep WKWebView’s default cancellation behavior. No JS prompt can
+    // authorize a service call, a file picker or a system permission here.
+    public func webView(
+        _ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        guard !isTornDownFlag, isLoaded, self.webView === webView, frame.isMainFrame, frame.webView === webView,
+            let body = defaultText, body.utf8.count <= 2 * MiniGameFiles.limit, let url = webView.url,
+            url.scheme == MiniProgramPolicy.urlScheme, url.host?.lowercased() == appId.lowercased(),
+            url.path == "/page-frame.html", url.user == nil, url.password == nil, url.port == nil
+        else { completionHandler(nil); return }
+        if prompt == MiniGameStorage.channel {
+            completionHandler(gameStorageReply?(body) == true ? "ok" : nil)
+            return
+        }
+        guard prompt == MiniGameFiles.channel, let gameFileReply else { completionHandler(nil); return }
+        Task { @MainActor in completionHandler(await gameFileReply(body)) }
     }
 
     // Device access is brokered by the per-app permission and component host.
@@ -770,12 +1116,61 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         }
     }
 
-    private func loadAssetText(_ path: String) async -> String? {
-        guard let payload = try? await assetLoader(sessionId, path),
-              let data = Data(base64Encoded: payload.bodyBase64) else {
+    private func loadAssetText(_ path: String, using loader: MiniProgramAssetLoader?) async -> String? {
+        do {
+            guard let payload = try await (loader ?? assetLoader)(sessionId, path),
+                  let data = Data(base64Encoded: payload.bodyBase64) else { return nil }
+            return String(data: data, encoding: .utf8)
+        } catch MiniProgramAssetError.sessionEnded {
+            packageEnded = true
+            loadError = MiniProgramAssetError.sessionEnded.localizedDescription
             return nil
+        } catch { return nil }
+    }
+
+    /// Only defer the compiler's CSS + generateFuncReady wrapper. Pages
+    /// containing additional application scripts must still execute them.
+    static func isCompiledPageBootstrap(_ code: String, route: String) -> Bool {
+        let start = "var __setCssStartTime__=Date.now();if(typeof __insertRootCompCss__==='function')"
+            + "__insertRootCompCss__('\(route)');else __wxAppCode__['\(route).wxss']();;"
+            + "var __setCssEndTime__=Date.now();(function(){var gf=$gwx"
+        let end = "('./\(route).wxml');if(window.__wxAppCodeReadyCallback__)window.__wxAppCodeReadyCallback__(gf);"
+            + "else document.dispatchEvent(new CustomEvent('generateFuncReady',{detail:{generateFunc:gf}}));})();"
+        guard code.hasPrefix(start), code.hasSuffix(end) else { return false }
+        return code.dropFirst(start.count).dropLast(end.count).utf8.allSatisfy {
+            $0 == 95 || (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
         }
-        return String(data: data, encoding: .utf8)
+    }
+
+    /// A split package's HTML calls its WXSS and compiled $gwx immediately,
+    /// before onAppRoute triggers normal component loading. Use publicLib's
+    /// own loader so it serializes and deduplicates subsequent requests.
+    private func prepareInlineTemplate(_ renderer: MiniProgramWebRenderer, deferReady: Bool) async throws -> Bool {
+        let prefix = renderer.packageRoot.isEmpty ? "" : renderer.packageRoot + "/"
+        guard renderer.valid, loadedViewEntries.contains("/" + prefix + "common.app.js"),
+              loadedViewEntries.contains("/" + prefix + "webview.app.js") else { return false }
+        return try await webView.callAsyncJavaScript(#"""
+            const registered = () => window.__wxAppCode__?.[route + ".wxml"] != null;
+            const sdkReady = deferReady && typeof window.__pageFrameEndTime__ === "number" &&
+                (!prefix || typeof window.__subPageFrameEndTime__ === "number");
+            if (registered()) return sdkReady;
+            if (typeof __LAZY_CODE_LOADING_CHUNK_MAP__ !== "object") return false;
+            const map = __LAZY_CODE_LOADING_CHUNK_MAP__;
+            if (!map || !Object.prototype.hasOwnProperty.call(map, route)) return;
+            const name = map[route];
+            if (typeof name !== "string" || !name.startsWith(prefix) ||
+                !/^chunk_[0-9]+$/.test(name.slice(prefix.length))) return;
+            await new Promise((resolve, reject) => {
+                const timeout = setTimeout(() => reject(new Error("view chunk timeout")), 4000);
+                wx.loadJsFileToWebview([name + ".common.js", name + ".webview.js"], () => {
+                    clearTimeout(timeout);
+                    if (registered()) resolve();
+                    else reject(new Error("view chunk did not register template"));
+                });
+            });
+            return sdkReady;
+            """#, arguments: ["route": renderer.route, "prefix": prefix, "deferReady": deferReady],
+            in: nil, contentWorld: .page) as? Bool == true
     }
 
     private func evalJS(_ script: String, source: String = "页面初始化") async {
@@ -838,12 +1233,18 @@ public final class MiniProgramPageStackHostView: UIView {
     weak var edgePanGesture: UIScreenEdgePanGestureRecognizer?
 
     @objc func handlePullDownRefresh(_ sender: UIRefreshControl) {
+        guard let page = coordinator?.currentPage, page.isLoaded,
+              page.webView.scrollView.refreshControl === sender else { sender.endRefreshing(); return }
         coordinator?.triggerPullDownRefresh()
     }
 
     @objc func handleEdgeSwipeBack(_ gesture: UIScreenEdgePanGestureRecognizer) {
-        if gesture.state == .recognized {
-            coordinator?.navigateBack(delta: 1)
+        guard gesture.state == .recognized, let page = coordinator?.currentPage,
+              page.isLoaded, gesture.view === page.webView, activeWebView === page.webView else { return }
+        Task { @MainActor [weak coordinator, weak page] in
+            guard let coordinator, let page, coordinator.currentPage === page,
+                  await coordinator.confirmHostLeave(), coordinator.currentPage === page, page.isLoaded else { return }
+            await coordinator.backWhenReady()
         }
     }
 }
@@ -868,7 +1269,7 @@ public struct MiniProgramPageStackContainerView: UIViewRepresentable {
         let _ = state.pageStackRevision
         host.coordinator = coordinator
         let activePage = coordinator.currentPage
-        let allPages = coordinator.allLivePages
+        let allPages = coordinator.allLivePages.filter(\.acceptsDocumentEvents)
 
         let activeSet = Set(allPages.map { ObjectIdentifier($0.webView) })
         for sub in host.subviews where sub is WKWebView {
@@ -893,7 +1294,8 @@ public struct MiniProgramPageStackContainerView: UIViewRepresentable {
             }
         }
 
-        if let topWV = activePage?.webView {
+        if let activePage, activePage.acceptsDocumentEvents {
+            let topWV = activePage.webView
             if host.activeWebView !== topWV {
                 host.activeWebView = topWV
                 if let oldPan = host.edgePanGesture {
@@ -923,7 +1325,14 @@ public struct MiniProgramPageStackContainerView: UIViewRepresentable {
                 host.refreshControl = nil
                 if state.refreshControl != nil { state.refreshControl = nil }
             }
-            activePage?.applyBackground(state.pageAppearance)
+            activePage.applyBackground(state.pageAppearance)
+        } else {
+            if let pan = host.edgePanGesture { pan.view?.removeGestureRecognizer(pan) }
+            host.edgePanGesture = nil
+            host.activeWebView = nil
+            host.refreshControl?.endRefreshing()
+            host.refreshControl = nil
+            if state.refreshControl != nil { state.refreshControl = nil }
         }
     }
 }
@@ -946,7 +1355,7 @@ public struct MiniProgramPageStackContainerView: NSViewRepresentable {
     public func updateNSView(_ host: NSView, context: Context) {
         let _ = state.pageStackRevision
         let activePage = coordinator.currentPage
-        let allPages = coordinator.allLivePages
+        let allPages = coordinator.allLivePages.filter(\.acceptsDocumentEvents)
 
         let activeSet = Set(allPages.map { ObjectIdentifier($0.webView) })
         for sub in host.subviews where sub is WKWebView {

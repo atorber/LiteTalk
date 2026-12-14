@@ -74,13 +74,18 @@ enum MiniProgramPageText {
             el.autocomplete="off";
             el.style.cssText="box-sizing:border-box;margin:0;padding:0;outline:0;border:0;background:transparent;resize:none;min-width:0;-webkit-appearance:none;";
             el.addEventListener("focus",()=>show(f));
-            el.addEventListener("blur",()=>{
+            // A temporarily inactive WKWebView can drop the DOM blur event.
+            // Finish the same field once, even when a handler opens a new one.
+            f.finish=()=>{
+              if(fields.get(id)!==f)return;
               if(focused===f){
                 focused=null;
                 emit("onKeyboardComplete",f,value(f))
               }
-              if(f.temporary&&!f.pending)drop(f)
-            });
+              if(f.temporary&&!f.pending&&fields.get(id)===f)drop(f)
+            };
+            el.addEventListener("blur",f.finish);
+            f.dismiss=()=>{el.blur();if(focused===f)f.finish()};
             const change=e=>{
               if(focused!==f||e.isComposing)return;
               if(el.value.length>el.maxLength)el.value=el.value.slice(0,el.maxLength);
@@ -95,7 +100,7 @@ enum MiniProgramPageText {
               if(e.key!=="Enter"||e.isComposing||e.keyCode===229||focused!==f||f.multi&&f.returnKey)return;
               e.preventDefault();
               emit("onKeyboardConfirm",f,value(f));
-              if(!f.hold)el.blur()
+              if(!f.hold)f.dismiss()
             });
             fields.set(id,f);document.body.appendChild(el);
             return f
@@ -144,7 +149,7 @@ enum MiniProgramPageText {
             const id=p.inputId??p.viewId;
             if(command==="hideKeyboard"){
               if(id!=null&&id!==focused?.id)return null;
-              if(focused)focused.el.blur();
+              if(focused)focused.dismiss();
               else if(id==null)document.activeElement?.blur?.();
               return {}
             }
@@ -164,7 +169,7 @@ enum MiniProgramPageText {
             if(!f){
               if(!(insert||request)||fields.size>=64||!(p.style?.width>0)||
                  !(p.autoSize||p.style.height>0)||request&&(p.disabled||p.hidden||p.hide))return null;
-              f=make(id,command==="insertTextArea",request)
+              f=make(id,command==="insertTextArea"||request&&p.multiple===true,request)
             }
             const el=f.el;
             apply(f,p);
@@ -187,7 +192,7 @@ enum MiniProgramPageText {
             execute,
             activate(id){const f=fields.get(id);if(f){f.pending=false;show(f)}},
             keyboard(height,duration){keyboardHeight=height;if(focused)emit("onKeyboardHeightChange",focused,{height,duration})},
-            suspend(){for(const f of [...fields.values()]){f.pending=false;f.el.blur();if(f.temporary)drop(f)}}
+            suspend(){for(const f of [...fields.values()]){f.pending=false;f.dismiss();if(f.temporary&&fields.get(f.id)===f)drop(f)}}
           }
         }
         return window.__ltEditor.execute(command,p);

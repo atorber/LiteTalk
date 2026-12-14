@@ -13,6 +13,44 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX_BYTES: usize = 512 * 1024;
 static ACCESS: Mutex<()> = Mutex::new(());
+const RECORD_V2: &[u8] = b"XMV2\0";
+const REVISION_LEN: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Baseline {
+    Unseen,
+    Missing,
+    Record([u8; 32]),
+}
+
+// Keep only the verified routing decision for the eight supported commands.
+// Never copy the raw response, keys, profile, or Ax payload into storage.
+// Round-trip through the upstream selector; malformed input means no cache.
+fn compact_policy(source: &wechat_protocol::AuthSnapshot) -> Option<wechat_protocol::AuthSnapshot> {
+    use wechat_protocol::calls::host_policy::{selected_policy, CallHostPolicy, CallHostRoute::*};
+    use wechat_protocol::protobuf as p;
+    let routes = [ConferenceJoin, ConferenceAddMembers, AppAuth, RingingAck,
+                  Transfer, Invite, Cancel, LiveSync];
+    let mut entries = Vec::new();
+    for route in routes {
+        if selected_policy(source, route.command()).ok()? == CallHostPolicy::AxSelected {
+            entries.push(p::bytes(2, &p::uint(4, route.command().into())));
+        }
+    }
+    let mut fields = vec![p::bytes(1, &p::uint(1, 0)), p::uint(2, source.update_mask.into())];
+    if !entries.is_empty() {
+        fields.push(p::bytes(6, &p::message(&entries).ok()?));
+    }
+    let mut compact = wechat_protocol::AuthSnapshot::default();
+    compact.update_mask = source.update_mask;
+    compact.response = p::message(&fields).ok()?;
+    for route in routes {
+        if selected_policy(&compact, route.command()).ok()? != selected_policy(source, route.command()).ok()? {
+            return None;
+        }
+    }
+    Some(compact)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VaultError {
@@ -106,6 +144,7 @@ pub(crate) struct Remembered {
     backend: Arc<dyn Backend>,
     allowed: Arc<AtomicBool>,
     write_enabled: AtomicBool,
+    baseline: Mutex<Baseline>,
 }
 
 impl Remembered {
@@ -137,6 +176,7 @@ impl Remembered {
             backend,
             allowed,
             write_enabled: AtomicBool::new(false),
+            baseline: Mutex::new(Baseline::Unseen),
         }
     }
 
@@ -189,6 +229,44 @@ impl Remembered {
         self.backend.status(&self.slot)
     }
 
+    // ACCESS serializes observation and mutation across all owners in this app.
+    // A new random revision on every save catches even identical re-enrollment.
+    fn observe_locked(&self, current: Baseline) -> Result<(), VaultError> {
+        let mut prior = self.baseline.lock().map_err(|_| VaultError::Unavailable)?;
+        if *prior != Baseline::Unseen && *prior != current {
+            return Err(VaultError::Cancelled);
+        }
+        *prior = current;
+        Ok(())
+    }
+
+    fn pin_locked(&self) -> Result<(), VaultError> {
+        self.ensure_allowed()?;
+        let current = match self.backend.read(&self.slot) {
+            Ok(bytes) => Baseline::Record(Sha256::digest(&*bytes).into()),
+            Err(VaultError::Missing) => Baseline::Missing,
+            Err(error) => return Err(error),
+        };
+        self.observe_locked(current)
+    }
+
+    pub(crate) fn pin_before_qr(&self) -> Result<(), VaultError> {
+        let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
+        self.pin_locked()
+    }
+
+    /// Invalidate earlier writers without deleting the saved device. The
+    /// logout journal independently prevents automatic restoration.
+    pub(crate) fn fence_logout(&self) -> Result<bool, VaultError> {
+        let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
+        self.write_enabled.store(false, Ordering::Release);
+        match self.load_locked() {
+            Ok(state) => self.save(&state).map(|()| false),
+            Err(VaultError::Missing) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn load(&self) -> Result<AccountState, VaultError> {
         let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
         self.load_locked()
@@ -200,25 +278,30 @@ impl Remembered {
         if bytes.is_empty() || bytes.len() > MAX_BYTES {
             return Err(VaultError::Invalid);
         }
-        let state: AccountState =
-            serde_json::from_slice(&bytes).map_err(|_| VaultError::Invalid)?;
+        let versioned = bytes.starts_with(RECORD_V2);
+        let body = if versioned {
+            bytes.get(RECORD_V2.len() + REVISION_LEN..).ok_or(VaultError::Invalid)?
+        } else {
+            bytes.as_slice()
+        };
+        let state: AccountState = serde_json::from_slice(body).map_err(|_| VaultError::Invalid)?;
+        let snapshot = &state.auth_snapshot;
         if state.validate().is_err()
             || state.auto_auth_key.is_empty()
             || !state.database_password.is_empty()
-            || state.auth_snapshot.update_mask != 0
-            || [
-                &state.auth_snapshot.response,
-                &state.auth_snapshot.auth,
-                &state.auth_snapshot.account,
-                &state.auth_snapshot.network,
-                &state.auth_snapshot.ax_auth,
-            ]
-            .iter()
-            .any(|item| !item.is_empty())
+            || [&snapshot.auth, &snapshot.account, &snapshot.network, &snapshot.ax_auth]
+                .iter().any(|section| !section.is_empty())
+            || if snapshot.response.is_empty() {
+                snapshot.update_mask != 0
+            } else {
+                !versioned || snapshot.response.len() > 256
+                    || compact_policy(snapshot).is_none_or(|p| p.response != snapshot.response)
+            }
         {
             return Err(VaultError::Invalid);
         }
         self.ensure_allowed()?;
+        self.observe_locked(Baseline::Record(Sha256::digest(&*bytes).into()))?;
         Ok(state)
     }
 
@@ -231,6 +314,12 @@ impl Remembered {
     pub(crate) fn remember(&self, state: &AccountState) -> Result<(), VaultError> {
         let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
         self.ensure_allowed()?;
+        match self.load_locked() {
+            Ok(current) if !same_device(&current, state) => return Err(VaultError::Cancelled),
+            Ok(_) => (),
+            Err(VaultError::Missing) => self.observe_locked(Baseline::Missing)?,
+            Err(error) => return Err(error),
+        }
         self.save(state)?;
         self.enable_updates()
     }
@@ -296,13 +385,19 @@ impl Remembered {
     pub(crate) fn forget(&self) -> Result<(), VaultError> {
         let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
         self.ensure_allowed()?;
+        if *self.baseline.lock().map_err(|_| VaultError::Unavailable)? != Baseline::Unseen {
+            self.pin_locked()?;
+        }
         self.delete_locked()
     }
 
     fn delete_locked(&self) -> Result<(), VaultError> {
         self.write_enabled.store(false, Ordering::Release);
         match self.backend.delete(&self.slot) {
-            Ok(()) | Err(VaultError::Missing) => Ok(()),
+            Ok(()) | Err(VaultError::Missing) => {
+                *self.baseline.lock().map_err(|_| VaultError::Unavailable)? = Baseline::Missing;
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
@@ -313,14 +408,20 @@ impl Remembered {
         }
         let mut portable = state.clone();
         // The raw auth response can also contain the desktop database secret.
-        // A fresh accepted renewal supplies its own response and policy.
+        // Keep a versioned, canonical policy projection, not the raw snapshot.
         portable.database_password.zeroize();
         portable.database_password.clear();
-        portable.auth_snapshot = Default::default();
+        portable.auth_snapshot = compact_policy(&state.auth_snapshot).unwrap_or_default();
         let mut bytes = Bounded(Zeroizing::new(Vec::with_capacity(MAX_BYTES)));
+        bytes.0.extend_from_slice(RECORD_V2);
+        bytes.0.extend_from_slice(&wechat_protocol::crypto::random::<REVISION_LEN>()
+            .map_err(|_| VaultError::Unavailable)?);
         serde_json::to_writer(&mut bytes, &portable).map_err(|_| VaultError::Invalid)?;
         self.ensure_allowed()?;
-        self.backend.write(&self.slot, &bytes.0)
+        self.backend.write(&self.slot, &bytes.0)?;
+        *self.baseline.lock().map_err(|_| VaultError::Unavailable)? =
+            Baseline::Record(Sha256::digest(&*bytes.0).into());
+        Ok(())
     }
 }
 
@@ -344,6 +445,8 @@ impl AccountPersistence for Remembered {
             same_device(previous, accepted),
             "Device vault account changed"
         );
+        self.require_current(previous)
+            .map_err(|_| anyhow::anyhow!("Device vault revision changed"))?;
         self.save(accepted)
             .map_err(|_| anyhow::anyhow!("Device vault could not update"))
     }
@@ -597,6 +700,63 @@ pub(crate) mod tests {
             Err(VaultError::Missing)
         );
         assert_eq!(vault.status(), Err(VaultError::Missing));
+    }
+
+    #[test]
+    fn vault_rejects_stale_owner_including_same_bytes_and_forget_races() {
+        let backend = Arc::new(Memory::default());
+        let owner = || Remembered::with_backend(
+            b"same-slot", [7; 16], Arc::new(AtomicBool::new(true)), backend.clone(),
+        );
+        let initial = accepted();
+        let first = owner();
+        first.remember(&initial).unwrap();
+        let second = owner();
+        let saved = second.load().unwrap();
+        second.enable_updates().unwrap();
+        let mut next = initial.clone();
+        next.cookie = vec![6; 15];
+        first.remember(&initial).unwrap();
+        assert!(second.persist(&saved, &next).is_err());
+        assert_eq!(second.remember(&next), Err(VaultError::Cancelled));
+        assert_eq!(second.forget(), Err(VaultError::Cancelled));
+        assert_eq!(first.load().unwrap().cookie, initial.cookie);
+        let third = owner();
+        let before = third.load().unwrap();
+        third.enable_updates().unwrap();
+        assert!(!first.fence_logout().unwrap());
+        assert!(third.persist(&before, &next).is_err());
+        let login = owner();
+        login.pin_before_qr().unwrap();
+        first.forget().unwrap();
+        assert_eq!(login.remember(&initial), Err(VaultError::Cancelled));
+        assert_eq!(login.status(), Err(VaultError::Missing));
+    }
+
+    #[test]
+    fn vault_reads_legacy_and_stores_only_verified_minimal_call_policy() {
+        let backend = Arc::new(Memory::default());
+        let owner = Remembered::with_backend(
+            b"legacy", [8; 16], Arc::new(AtomicBool::new(true)), backend.clone(),
+        );
+        let mut old = accepted();
+        old.database_password.clear();
+        old.auth_snapshot = Default::default();
+        backend.write(&owner.slot, &serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut next = owner.load().unwrap();
+        assert!(crate::call_voice::phone_call_policy_missing(&next.auth_snapshot));
+        next.auth_snapshot.response = pb::message(&[
+            pb::bytes(1, &[8, 0]), pb::uint(2, 0), pb::bytes(3, &[99; 64]),
+        ]).unwrap();
+        next.auth_snapshot.auth = vec![99; 64];
+        owner.remember(&next).unwrap();
+        let saved = owner.load().unwrap();
+        assert!(saved.auth_snapshot.response.len() < 12);
+        assert!(saved.auth_snapshot.auth.is_empty());
+        assert!(!crate::call_voice::phone_call_policy_missing(&saved.auth_snapshot));
+        next.auth_snapshot.update_mask = 8;
+        owner.remember(&next).unwrap();
+        assert!(crate::call_voice::phone_call_policy_missing(&owner.load().unwrap().auth_snapshot));
     }
 
     #[test]

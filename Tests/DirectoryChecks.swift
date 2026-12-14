@@ -88,6 +88,14 @@ private enum DirectoryChecks {
         preference.folded = true
         preference.preferenceVersion = version
         precondition(restored.rememberOpenIMContacts([preference]) && restored.isFolded(preference.id))
+        preference.muted = false
+        preference.folded = false
+        precondition(restored.rememberOpenIMContacts([preference]))
+        precondition(restored.snapshot.unmutedObservedAt?[preference.id] != nil)
+        precondition(restored.rememberOpenIMContacts([], deleted: [preference.id], contactCursor: [9]))
+        precondition(restored.isContactRemoved(preference.id) && restored.snapshot.directory?.openIMContactCursor == [9])
+        precondition(restored.snapshot.threadPreferences?[preference.id] == nil &&
+                     restored.snapshot.unmutedObservedAt?[preference.id] == nil)
     }
 
     static func main() async throws {
@@ -225,7 +233,8 @@ private enum DirectoryChecks {
         let disk = DirectoryDisk()
         let store = DemoStore(liveAccount: account, disk: disk)
         await store.refreshDirectory(authorized: { true }) { _ in
-            .init(contacts: 0, rooms: 1, more: false, identities: [room, other])
+            // One known room; the other hint must not establish membership.
+            .init(contacts: 0, rooms: 1, more: false, identities: [room])
         }
         let roster = GroupRoster(room: room, version: 7, complete: true, members: [
             .init(id: account, displayName: "Owner", role: .owner)
@@ -271,7 +280,8 @@ private enum DirectoryChecks {
         let disk = DirectoryDisk()
         let store = DemoStore(liveAccount: account, disk: disk)
         await store.refreshDirectory(authorized: { true }) { _ in
-            .init(contacts: 0, rooms: 1, more: false, identities: [room, other])
+            // One known room; the other hint must not establish membership.
+            .init(contacts: 0, rooms: 1, more: false, identities: [room])
         }
         let members: [GroupMember] = [
             .init(id: account, displayName: "Owner", role: .owner),
@@ -303,6 +313,19 @@ private enum DirectoryChecks {
         await store.refreshLive(authorized: { true }) { _ in
             .init(cursor: [2], hasMore: false, messages: [], deferred: [], rosterVersions: [room: 5])
         }
+        // Only a still-pending version is retried. Newer metadata gets
+        // its own budget and failure in one room cannot starve another.
+        var retries = ForegroundRosterSchedule()
+        precondition(retries.take([room: 4], at: first) == room)
+        retries.completed(room, remaining: 4, at: first)
+        precondition(retries.take([room: 4], at: first + .seconds(4)) == nil)
+        precondition(retries.take([room: 4], at: first + .seconds(5)) == room)
+        retries.completed(room, remaining: 4, at: first + .seconds(5))
+        precondition(retries.take([room: 4], at: first + .seconds(14)) == nil)
+        precondition(retries.take([room: 4], at: first + .seconds(15)) == room)
+        retries.completed(room, remaining: 4, at: first + .seconds(15))
+        precondition(retries.take([room: 4], at: first + .seconds(60)) == nil)
+        precondition(retries.take([room: 5], at: first + .seconds(60)) == room)
         precondition(schedule.take([room: 5, other: 6], at: first.advanced(by: .seconds(9))) == room)
         precondition(!store.rememberRoster(roster(4), requested: room))
         let newer: [GroupMember] = [members[0], .init(id: "new_peer", displayName: "New Member")]
@@ -314,7 +337,13 @@ private enum DirectoryChecks {
             .init(cursor: [3], hasMore: false, messages: [], deferred: [], rosterVersions: [room: 4])
         }
         precondition(store.roster(for: room)?.complete == true && store.snapshot.directory?.rosterRefreshVersions?.isEmpty == true)
-        print("Roster refresh checks passed: durable version fence, stale and partial rejection, one scheduled attempt and exact complete restoration.")
+        await store.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [4], hasMore: false, messages: [], deferred: [], contactHints: [room, other, "unknown", account])
+        }
+        precondition(store.snapshot.contactChanges?.pending == [room])
+        let restored = DemoStore(liveAccount: account, disk: disk)
+        precondition(restored.snapshot.contactChanges?.pending == [room])
+        print("Roster: exact lookup scope and restart, version fence, bounded retries and complete restoration passed.")
     }
 
     private static func checkRosterEvidence() async throws {

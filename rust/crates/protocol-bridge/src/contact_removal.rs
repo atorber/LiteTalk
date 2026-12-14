@@ -109,6 +109,15 @@ mod tests {
         let page = crate::decode_page(&packet, &[], crate::DEMO_ACCOUNT).unwrap();
         let page: Value = serde_json::from_slice(&page).unwrap();
         assert_eq!(page["contactRemovals"], json!(["peer"]));
+        assert_eq!(
+            page["directoryEvents"],
+            json!([{"position":1,"peer":"peer","kind":"remove"}])
+        );
+        assert_eq!(page["directoryDigest"].as_str().unwrap().len(), 64);
+        let again: Value =
+            serde_json::from_slice(&crate::decode_page(&packet, &[], crate::DEMO_ACCOUNT).unwrap())
+                .unwrap();
+        assert_eq!(page["directoryDigest"], again["directoryDigest"]);
         assert_eq!(page["recalls"], json!([]));
         assert_eq!(page["messages"][0]["body"], "old text");
         let leave = p::bytes(1, &p::bytes(1, b"room@chatroom"));
@@ -122,6 +131,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(page["groupDepartures"], json!(["room@chatroom"]));
+        assert_eq!(page["directoryEvents"][0]["kind"], "depart");
+        assert_eq!(page["directoryEvents"][1]["position"], 1);
+        assert_ne!(page["directoryDigest"], again["directoryDigest"]);
         assert_eq!(page["contactRemovals"], json!([]));
         assert_eq!(page["deferred"], json!([]));
         assert!(event(&p::bytes(1, &p::bytes(1, b"@chatroom")), "self").is_none());

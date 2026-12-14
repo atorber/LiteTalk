@@ -577,6 +577,7 @@ struct DirectPhoneSetupPanel: View {
     @State private var started = false
     @State private var preparing = false
     @State private var scannerIP = ""
+    @State private var options = NativeLoginOptions(strategy: .qr)
     @State private var failure: String?
 
     var body: some View {
@@ -590,23 +591,10 @@ struct DirectPhoneSetupPanel: View {
                         case .requesting:
                             ProgressView("正在获取二维码…")
                         case .waiting:
-                            if let window = workspace.pairingWindow {
-                                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                                    let left = window.secondsLeft()
-                                    if left > 0, let qr = workspace.qr, let image = UIImage(data: qr) {
-                                        Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
-                                            .frame(maxWidth: 230).padding(12)
-                                            .background(.white, in: RoundedRectangle(cornerRadius: 12))
-                                            .frame(maxWidth: .infinity).accessibilityLabel("微信授权二维码")
-                                    }
-                                    if left > 0 {
-                                        LabeledContent("二维码有效至", value: AppLanguage.text("auth.qr.seconds", defaultValue: "\(left) 秒"))
-                                            .monospacedDigit()
-                                    }
-                                }
-                            }
+                            LoginChallengeView(workspace: workspace)
                         case .scanned:
                             ProgressView("请在扫码设备的微信中确认")
+                            LoginChallengeView(workspace: workspace)
                             if workspace.pairingLANStatus == "waiting_for_phone" {
                                 Text("正在等待扫码设备完成局域网确认。")
                             }
@@ -633,6 +621,13 @@ struct DirectPhoneSetupPanel: View {
                 }
                 if workspace?.phase != .scanned && workspace?.phase != .approved && workspace?.phase != .finishing {
                     Section {
+                        DisclosureGroup("登录选项") {
+                            LoginOptionsFields(options: $options, allowName: true)
+                            if workspace?.phase == .waiting {
+                                Button("应用选项并重新扫码") { start() }
+                                    .disabled(scenePhase != .active || flow != nil || !options.isValid)
+                            }
+                        }
                         DisclosureGroup("局域网扫码选项") {
                             TextField("扫码设备的 Wi-Fi IPv4 地址", text: $scannerIP)
                                 .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
@@ -640,7 +635,7 @@ struct DirectPhoneSetupPanel: View {
                             Button("用局域网确认重新扫码") {
                                 if let peer = lanCandidate { start(lan: peer) }
                             }
-                            .disabled(scenePhase != .active || flow != nil || lanCandidate == nil)
+                            .disabled(scenePhase != .active || flow != nil || !options.isValid || lanCandidate == nil)
                             Text("仅在微信要求局域网确认时使用。两台设备应连接可信的同一 Wi-Fi。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
@@ -660,6 +655,7 @@ struct DirectPhoneSetupPanel: View {
             await workspace.followPairing(id)
         }
         .onChange(of: workspace?.phase) { _, _ in finishIfReady() }
+        .onChange(of: workspace?.checking) { _, busy in if busy == false { finishIfReady() } }
         .onChange(of: scenePhase, initial: true) { _, phase in
             workspace?.setForeground(phase == .active, suspendingScene: phase != .active)
             if phase == .background { workspace?.enteredBackground() }
@@ -681,7 +677,7 @@ struct DirectPhoneSetupPanel: View {
     }
 
     private var retryButton: some View {
-        Button("重新获取二维码") { start() }.disabled(flow != nil || scenePhase != .active)
+        Button("重新获取二维码") { start() }.disabled(flow != nil || scenePhase != .active || !options.isValid)
     }
 
     private func invalidate() {
@@ -694,7 +690,8 @@ struct DirectPhoneSetupPanel: View {
     }
 
     private func start(lan: NativePairingLAN? = nil) {
-        guard flow == nil, permitted(), scenePhase == .active, UIApplication.shared.isProtectedDataAvailable else { return }
+        guard flow == nil, permitted(), scenePhase == .active, UIApplication.shared.isProtectedDataAvailable,
+              let budget = NativeLoginBudget(options: options, lan: lan) else { return }
         invalidate()
         let ticket = attempt
         started = true
@@ -715,7 +712,7 @@ struct DirectPhoneSetupPanel: View {
             }
             workspace = pending
             pending.setForeground(true)
-            await pending.begin(lan: lan, startedOnPhone: true)
+            await pending.signIn(budget)
         }
     }
 
@@ -741,7 +738,7 @@ struct DirectPhoneSetupPanel: View {
                 default:
                     failure = AppLanguage.text("未能保存新账号，请重新扫码。已有账号未改动。")
                 }
-                pending.close()
+                pending.finishFailedDiscovery()
             }
         }
     }

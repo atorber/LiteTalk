@@ -2,6 +2,114 @@ import XCTest
 @testable import ChatCore
 
 final class MiniProgramRunnerCoreTests: XCTestCase {
+    @MainActor
+    func testMiniProgramForegroundBindsAtLaunchAndWaitsForRealReattachment() async {
+        final class Link {}
+        final class Package {}
+        let bindings = MiniProgramSessionBindings<Link, Package>()
+        let old = Link(), fresh = Link(), package = Package()
+        func status(_ link: Link?, _ active: Bool = true) -> MiniProgramForegroundStatus {
+            bindings.status("page", account: "owner", owner: link, active: active)
+        }
+        XCTAssertFalse(bindings.register("page", account: "owner", owner: old))
+        bindings.foreground(old)
+        XCTAssertTrue(bindings.register("page", account: "owner", owner: old))
+        XCTAssertEqual(status(old), .ready)
+        XCTAssertEqual(status(old, false), .waiting)
+        bindings.foreground(nil)
+        XCTAssertEqual(status(old), .waiting)
+        bindings.foreground(old)
+        XCTAssertEqual(status(old), .ready)
+        bindings.foreground(fresh)
+        XCTAssertEqual(status(fresh), .ended, "A new live connection alone cannot take an old session")
+        bindings.foreground(nil)
+        await bindings.suspend(old) { id in
+            XCTAssertEqual(id, "page")
+            return package
+        }
+        XCTAssertEqual(status(nil), .waiting)
+        bindings.foreground(fresh)
+        XCTAssertEqual(status(fresh), .waiting)
+        XCTAssertTrue(bindings.beginRestore("page", package: package, owner: fresh))
+        XCTAssertFalse(bindings.beginRestore("page", package: package, owner: fresh))
+        XCTAssertFalse(bindings.finish("page", package: Package(), owner: fresh, result: .attached))
+        XCTAssertFalse(bindings.finish("page", package: package, owner: old, result: .attached))
+        XCTAssertTrue(bindings.finish("page", package: package, owner: fresh, result: .interrupted))
+        XCTAssertEqual(status(fresh), .retryable)
+        XCTAssertTrue(bindings.beginRestore("page", package: package, owner: fresh))
+        XCTAssertEqual(status(fresh), .waiting)
+        XCTAssertTrue(bindings.finish("page", package: package, owner: fresh, result: .attached))
+        XCTAssertEqual(status(fresh), .ready)
+        XCTAssertEqual(bindings.status("page", account: "other", owner: fresh, active: true), .ended)
+        XCTAssertFalse(bindings.finish("page", package: package, owner: old, result: .attached))
+        XCTAssertTrue(bindings.remove("page") === fresh)
+        XCTAssertEqual(status(fresh), .ended)
+    }
+
+    @MainActor
+    func testMiniProgramForegroundCloseAndLogoutBeatDelayedRestoration() async {
+        final class Link {}
+        final class Package {}
+        let bindings = MiniProgramSessionBindings<Link, Package>()
+        let old = Link(), current = Link(), saved = Package()
+        bindings.foreground(old)
+        for id in ["parent", "child", "denied", "missing"] {
+            XCTAssertTrue(bindings.register(id, account: "a", owner: old))
+        }
+        bindings.foreground(nil)
+        await bindings.suspend(old) { id in
+            if id == "child" { _ = bindings.remove(id) }
+            return id == "missing" ? nil : saved
+        }
+        XCTAssertEqual(Set(bindings.suspended.keys), ["parent", "denied"])
+        bindings.foreground(current)
+        XCTAssertTrue(bindings.beginRestore("denied", package: saved, owner: current))
+        XCTAssertTrue(bindings.beginRestore("parent", package: saved, owner: current))
+        XCTAssertTrue(bindings.finish("denied", package: saved, owner: current, result: .rejected))
+        XCTAssertEqual(bindings.status("denied", account: "a", owner: current, active: true), .ended)
+        bindings.invalidate()
+        XCTAssertFalse(bindings.finish("parent", package: saved, owner: current, result: .attached))
+        XCTAssertEqual(bindings.status("parent", account: "a", owner: current, active: true), .ended)
+    }
+
+    @MainActor
+    func testMiniProgramForegroundSecondRetirementOwnsOnlyCommittedMove() async throws {
+        final class Link {}
+        final class Package {}
+        let bindings = MiniProgramSessionBindings<Link, Package>()
+        let first = Link(), second = Link(), third = Link()
+        let before = Package(), after = Package(), busy = Package(), closed = Package()
+        bindings.foreground(first)
+        for id in ["committed", "busy", "closed"] {
+            XCTAssertTrue(bindings.register(id, account: "a", owner: first))
+        }
+        bindings.foreground(nil)
+        await bindings.suspend(first) { id in id == "committed" ? before : id == "busy" ? busy : closed }
+        bindings.foreground(second)
+        for (id, package) in bindings.suspended {
+            XCTAssertTrue(bindings.beginRestore(id, package: package, owner: second))
+        }
+        bindings.foreground(nil)
+        await bindings.suspend(second) { id in
+            if id == "closed" { _ = bindings.remove(id); return Package() }
+            return id == "committed" ? after : nil
+        }
+        bindings.foreground(third)
+        XCTAssertNil(bindings.suspended["closed"])
+        XCTAssertTrue(bindings.suspended["committed"] === after)
+        XCTAssertFalse(bindings.finish("committed", package: before, owner: second, result: .attached))
+        XCTAssertTrue(bindings.beginRestore("committed", package: after, owner: third))
+        XCTAssertTrue(bindings.finish("committed", package: after, owner: third, result: .attached))
+        XCTAssertEqual(bindings.status("committed", account: "a", owner: third, active: true), .ready)
+        XCTAssertFalse(bindings.beginRestore("busy", package: busy, owner: third))
+        XCTAssertTrue(bindings.finish("busy", package: busy, owner: second, result: .interrupted))
+        XCTAssertEqual(bindings.status("busy", account: "a", owner: third, active: true), .retryable)
+        XCTAssertTrue(bindings.beginRestore("busy", package: busy, owner: third))
+        XCTAssertTrue(bindings.finish("busy", package: busy, owner: third, result: .attached))
+        XCTAssertEqual(bindings.status("busy", account: "a", owner: third, active: true), .ready)
+        XCTAssertEqual(bindings.status("busy", account: "b", owner: third, active: true), .ended)
+    }
+
     func testLaunchInfoJSONRoundTripPreservesWeChatContext() throws {
         let info = MiniProgramLaunchInfo(
             appId: "wx1234567890abcdef",
@@ -308,7 +416,18 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
         win.contentView?.addSubview(page.webView)
         let appliedPolicy = try await page.webView.evaluateJavaScript(
             #"document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content || ''"#) as? String
-        XCTAssertEqual(appliedPolicy,MiniProgramNetworkPolicy(.init()).pageContentPolicy)
+        // This fixture is a release session. The WebKit display rule may broaden
+        // images only; it must never grant the page or bridge remote API access.
+        let display = MiniProgramNetworkPolicy(displaying: session)
+        XCTAssertEqual(appliedPolicy, display.pageContentPolicy)
+        let rendered = try XCTUnwrap(appliedPolicy).components(separatedBy: "; ")
+        let ordinary = MiniProgramNetworkPolicy(session.metadata).pageContentPolicy.components(separatedBy: "; ")
+        XCTAssertEqual(rendered.filter { !$0.hasPrefix("img-src ") }, ordinary.filter { !$0.hasPrefix("img-src ") })
+        XCTAssertEqual(rendered.filter { $0.hasPrefix("img-src ") }, ["img-src wxapp: wxfile: data: blob: https:"])
+        let unregistered = try XCTUnwrap(URL(string: "https://not-allowed.invalid/"))
+        for kind: MiniProgramNetworkPolicy.Kind in [.request, .upload, .download] {
+            XCTAssertFalse(display.allows(unregistered, for: kind))
+        }
         // A data URL is a valid image source, but never executable page code.
         // This exercises the actual WebKit policy without opening a connection.
         let checkPolicy = """

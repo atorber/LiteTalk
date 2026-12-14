@@ -67,6 +67,17 @@ struct MiniProgramSubscriptionSnapshot: Equatable {
     }
 }
 
+/// Local reminder preference, not a server grant. The containing store is
+/// scoped to the account, app and release channel.
+struct MiniProgramSubscriptionChoice: Identifiable, Codable, Equatable {
+    let id: String
+    let title: String
+    let type: Int
+    var allowed: Bool
+    var frequency: String { type == 3 ? "长期" : "一次性" }
+    var storageKey: String { "subscription." + id }
+}
+
 /// Decisions belong to the host, never to the app's JS-accessible storage.
 @MainActor
 final class MiniProgramHostPermissions {
@@ -85,7 +96,13 @@ final class MiniProgramHostPermissions {
     private let session: MiniProgramSessionHandle
     private let bridge: MiniProgramBridgeHandler
     private let store: MiniProgramKVStore
-    private var decision: (id: UUID, reply: CheckedContinuation<Bool?, Never>, owner: UUID?)?
+    private struct Answer {
+        let allowed: Bool
+        let selected: Set<String>?
+        let remember: Bool
+    }
+    private var decision: (id: UUID, reply: CheckedContinuation<Answer?, Never>, owner: UUID?)?
+    private var subscriptionRevision = UUID()
     private var settings: CheckedContinuation<String, Never>?
     private var requesting: Set<String> = []
     private var active = true
@@ -106,6 +123,15 @@ final class MiniProgramHostPermissions {
         state.localScopeOverrides = [:]
         for key in store.info().keys where key.hasPrefix("scope.") {
             state.localScopeOverrides[key] = store.get(key: key)?.data == "1"
+        }
+        state.rememberedSubscriptions = [:]
+        if canRememberSubscriptions {
+            for key in store.info().keys where key.hasPrefix("subscription.") {
+                guard let raw = store.get(key: key)?.data,
+                      let item = try? JSONDecoder().decode(MiniProgramSubscriptionChoice.self, from: Data(raw.utf8)),
+                      item.storageKey == key else { continue }
+                state.rememberedSubscriptions[item.id] = item
+            }
         }
     }
 
@@ -284,6 +310,8 @@ final class MiniProgramHostPermissions {
         for (name, granted) in state.localScopeOverrides where granted { onRevoke?(name) }
         guide = nil
         waitingFetch.removeAll()
+        subscriptionRevision = UUID()
+        state.rememberedSubscriptions = [:]
         let removed = store.clearAll()
         state.localScopeOverrides = [:]
         return removed
@@ -331,21 +359,25 @@ final class MiniProgramHostPermissions {
 
     private func decide(title: String, message: String, allow: String = "允许", deny: String = "拒绝",
                         owner: UUID?) async -> Bool? {
-        guard canPrompt else { return nil }
         let prompt = MiniProgramRuntimeState.HostConsent(
             title: title, message: message, allow: allow, deny: deny
         )
+        return await present(prompt, owner: owner)?.allowed
+    }
+
+    private func present(_ prompt: MiniProgramRuntimeState.HostConsent, owner: UUID? = nil) async -> Answer? {
+        guard canPrompt else { return nil }
         return await withCheckedContinuation { continuation in
             decision = (prompt.id, continuation, owner)
             state.hostConsent = prompt
         }
     }
 
-    func resolve(id: UUID, allowed: Bool) {
+    func resolve(id: UUID, allowed: Bool, selected: Set<String>? = nil, remember: Bool = false) {
         guard let pending = decision, pending.id == id else { return }
         decision = nil
         state.hostConsent = nil
-        pending.reply.resume(returning: allowed)
+        pending.reply.resume(returning: Answer(allowed: allowed, selected: selected, remember: remember))
     }
 
     func systemStatus(_ name: String) -> Bool? {
@@ -719,6 +751,31 @@ final class MiniProgramHostPermissions {
         return parts.url
     }
 
+    private var canRememberSubscriptions: Bool {
+        session.launchInfo.accountUsername?.isEmpty == false && !session.launchInfo.appId.isEmpty &&
+            !session.launchInfo.isBuiltInDemo && session.launchInfo.localWxapkgBase64 == nil
+    }
+
+    func forgetSubscription(_ id: String) {
+        guard let saved = state.rememberedSubscriptions.removeValue(forKey: id) else { return }
+        subscriptionRevision = UUID()
+        store.remove(key: saved.storageKey)
+        store.flushSync()
+    }
+
+    private func saveSubscriptions(_ choices: [MiniProgramSubscriptionChoice]) {
+        let writes = choices.compactMap { item -> (String, String, String)? in
+            guard let bytes = try? JSONEncoder().encode(item) else { return nil }
+            return (item.storageKey, String(decoding: bytes, as: UTF8.self), "Object")
+        }
+        guard writes.count == choices.count, store.setBatch(storageId: 0, values: writes) else {
+            state.permissionError = "未能保存订阅选择，下次将重新询问。"
+            return
+        }
+        store.flushSync()
+        for item in choices { state.rememberedSubscriptions[item.id] = item }
+    }
+
     private func subscriptionRPC(_ properties: [String: Any]) async -> [String: Any]? {
         var request = properties
         request["AppId"] = session.launchInfo.appId
@@ -772,30 +829,61 @@ final class MiniProgramHostPermissions {
             return fail("template lookup failed", 20001)
         }
         var result: [String: Any] = ["errMsg": "\(method):ok"]
-        var titles = [String](), reviewed = [String]()
+        var reviewed = [MiniProgramSubscriptionChoice]()
         for id in ids {
             let matches = info.filter { ($0["TemplateId"] as? String) == id }
-            if matches.isEmpty { result[id] = "ban"; continue }
+            if matches.isEmpty {
+                forgetSubscription(id)
+                result[id] = "ban"
+                continue
+            }
             guard matches.count == 1, let template = matches.first,
                   let title = (template["Title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !title.isEmpty, title.count <= 100, !title.unicodeScalars.contains(where: {
                       CharacterSet.controlCharacters.contains($0) || $0.properties.isBidiControl
                   }), let type = template["TemplateType"] as? Int else { return fail("invalid template", 20001) }
-            reviewed.append(id)
-            titles.append("• \(type == 3 ? "长期" : "一次性")：\(title)")
+            let saved = state.rememberedSubscriptions[id]
+            if let saved, saved.title != title || saved.type != type { forgetSubscription(id) }
+            reviewed.append(.init(id: id, title: title, type: type,
+                                  allowed: state.rememberedSubscriptions[id]?.allowed ?? true))
         }
         guard !reviewed.isEmpty else { return Self.json(result) }
         guard canPrompt else { return fail("busy", 10005) }
-        let allowed = await ask(title: "订阅小程序通知",
-                                message: "「\(session.launchInfo.displayTitle)」\n\(session.launchInfo.appId)\n" + titles.joined(separator: "\n"),
-                                allow: "全部允许", deny: "全部拒绝")
-        guard active, foreground, !Task.isCancelled else { return fail("cancel", 10005) }
-        let items: [[String: Any]] = reviewed.map { ["TemplateId": $0, "ChooseStatus": 1] }
-        let decision: [String: Any] = ["OpType": allowed ? 1 : 2, "UIItem": items]
+        var revision = subscriptionRevision
+        let allSaved = canRememberSubscriptions && reviewed.allSatisfy { state.rememberedSubscriptions[$0.id] == $0 }
+        var remember = false
+        if !allSaved {
+            let titles = reviewed.map { "• \($0.frequency)：\($0.title)" }.joined(separator: "\n")
+            let source = "「\(session.launchInfo.displayTitle)」\n\(session.launchInfo.appId)"
+            let prompt = MiniProgramRuntimeState.HostConsent(
+                title: "订阅小程序通知", message: source + "\n" + titles,
+                allow: "允许", deny: reviewed.count > 1 ? "全部拒绝" : "拒绝",
+                subscriptions: reviewed, subscriptionSource: source, canRemember: canRememberSubscriptions)
+            guard let answer = await present(prompt), canPrompt, revision == subscriptionRevision else {
+                return fail("cancel", 10005)
+            }
+            remember = answer.remember && canRememberSubscriptions
+            for i in reviewed.indices {
+                let id = reviewed[i].id
+                reviewed[i].allowed = answer.allowed && (answer.selected?.contains(id) ?? true)
+                // A changed decision invalidates the old preference even if
+                // the new submission fails. Never reuse a withdrawn approval.
+                if state.rememberedSubscriptions[id] != reviewed[i] { forgetSubscription(id) }
+            }
+            revision = subscriptionRevision
+        }
+        // Always submit exactly once, including remembered one-time templates.
+        // Reject-all uses the SDK's OpType=2; selection is per item on confirm.
+        let anyAllowed = reviewed.contains(where: \.allowed)
+        let items: [[String: Any]] = reviewed.map {
+            ["TemplateId": $0.id, "ChooseStatus": !anyAllowed || $0.allowed ? 1 : 0]
+        }
+        let decision: [String: Any] = ["OpType": anyAllowed ? 1 : 2, "UIItem": items]
         guard await subscriptionRPC(["ActionType": 2, "UIData": decision]) != nil else {
             return fail("subscription not confirmed", 10002)
         }
-        for id in reviewed { result[id] = allowed ? "accept" : "reject" }
+        if remember, revision == subscriptionRevision { saveSubscriptions(reviewed) }
+        for item in reviewed { result[item.id] = item.allowed ? "accept" : "reject" }
         return Self.json(result)
     }
 

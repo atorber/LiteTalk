@@ -65,7 +65,6 @@ struct VisibleAnimatedSticker: View {
 @MainActor
 final class TimelineRowVisibility {
     var isVisible = false
-    var isHalfVisible = false
 }
 
 private struct TimelineRowVisibilityKey: EnvironmentKey {
@@ -798,7 +797,7 @@ struct StickerComposePanel: View {
                 dismiss()
             } catch {
                 if !Task.isCancelled {
-                    message = AppLanguage.text("请选择 1 MiB 以内、每边不超过 512 像素的 GIF、PNG 或 JPEG。")
+                    message = AppLanguage.text("请选择不超过 1 MiB、每边不超过 512 像素的 GIF、PNG 或 JPEG。动画最多 60 帧，所有帧合计不超过 1200 万像素。")
                 }
             }
         }

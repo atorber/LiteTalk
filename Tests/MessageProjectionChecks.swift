@@ -32,10 +32,12 @@ private enum MessageProjectionChecks {
         precondition(store.status == .updated(1))
         precondition(store.preview(for: ids[2]) == .recalled)
         precondition(store.preview(for: ids[3]) == .available("10", peer.body))
-        precondition(store.history("A").filter { $0.body == "消息已撤回" }.count == 2)
+        // Retain only bodies committed before the recall, never a late plaintext replay.
+        precondition(store.retainedRecalledMessage(first.key) == first)
+        precondition(store.retainedRecalledMessage(notYetReceived.key) == notYetReceived.redacted())
         precondition(store.matchingChats("private older copy").isEmpty)
         let stored = String(data: disk.bytes!, encoding: .utf8)!
-        precondition(!stored.contains(first.body) && !stored.contains(notYetReceived.body))
+        precondition(!stored.contains(notYetReceived.body))
         let reopened = DemoStore(liveAccount: "projection_test", disk: disk)
         precondition(reopened.preview(for: ids[2]) == .recalled && reopened.snapshot.cursor == [2])
 
@@ -50,6 +52,7 @@ private enum MessageProjectionChecks {
         precondition(reopened.status == .failed)
         precondition(reopened.preview(for: ids[3]) == .available("10", peer.body) && disk.bytes == committed)
         await checkCardRecallAndInvalidReplay()
+        await desktopBeta2ProjectionChecks()
         print("Quote and recall checks passed: same-thread previews, missing targets, redaction, out-of-order replays, restart, atomic rollback.")
     }
 
@@ -89,10 +92,10 @@ private enum MessageProjectionChecks {
             .init(cursor: [2], hasMore: false, messages: [a], deferred: [], recalls: [a.key, b.key])
         }
         let reopened = DemoStore(liveAccount: "card_test", disk: disk)
-        precondition(reopened.history("A").first == a.redacted())
-        precondition(reopened.history("B").first == b.redacted())
+        precondition(reopened.retainedRecalledMessage(a.key) == a)
+        precondition(reopened.retainedRecalledMessage(b.key) == b)
         precondition(reopened.matchingChats("private_").isEmpty && reopened.matchingChats("Sample address").isEmpty)
-        precondition(!String(decoding: disk.bytes!, as: UTF8.self).contains("A private park"))
+        precondition(reopened.quoteOriginal(a.key) == nil && reopened.quoteOriginal(b.key) == nil)
         print("Static card checks passed: snapshot validation, search, recall and restart.")
     }
 
@@ -103,7 +106,7 @@ private enum MessageProjectionChecks {
 
     @MainActor
     static func desktopBeta2ProjectionChecks() async {
-        let disk = MemoryDisk()
+        let disk = MessageDisk()
         let store = DemoStore(liveAccount: "beta2_self", disk: disk)
         let uploading = ChatMessage(
             id: "801",
@@ -126,6 +129,13 @@ private enum MessageProjectionChecks {
                 canAddFriend: false
             )
         )
+        precondition(channelsCard.validStaticCard)
+        var forged = channelsCard
+        forged.attachedContact?.canAddFriend = true
+        precondition(!forged.validStaticCard)
+        forged = channelsCard
+        forged.attachedContact?.protectedPacket = Data([1])
+        precondition(!forged.validStaticCard)
         let groupNote = ChatMessage(
             id: "803",
             threadID: "room@chatroom",
@@ -163,8 +173,10 @@ private enum MessageProjectionChecks {
             .init(cursor: [2], hasMore: false, messages: [completed], deferred: [])
         }
         precondition(store.history("A").count == 2)
-        precondition(store.history("A")[0].id == "804")
-        precondition(store.history("A")[0].attachedFile?.uploading == nil)
+        var placed = completed
+        placed.uploadPosition = .init(id: uploading.id, timestamp: uploading.timestamp)
+        precondition(store.history("A") == [placed, channelsCard])
+        precondition(!store.history("A").contains { $0.key == uploading.key })
 
         // Late/out-of-order notice for already-completed file must be dropped.
         await store.refreshLive(authorized: { true }) { _ in
@@ -178,6 +190,7 @@ private enum MessageProjectionChecks {
         }
         precondition(store.isRecalled(completed.key))
 
+        #if canImport(UIKit)
         // Batch ZIP export (#921).
         if let zipURL = try? MessageBatchExporter.exportArchive(
             chatTitle: "TestChat",
@@ -188,5 +201,7 @@ private enum MessageProjectionChecks {
             precondition(FileManager.default.fileExists(atPath: zipURL.path))
             try? FileManager.default.removeItem(at: zipURL)
         }
+        #endif
+        print("Upload notice replacement, replay, recall and group note projection passed.")
     }
 }

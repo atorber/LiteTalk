@@ -258,8 +258,8 @@ struct ForegroundDirectorySchedule {
     }
 }
 
-struct ContactChangeEvent: Decodable {
-    enum Kind: String, Decodable { case lookup, remove, depart }
+struct ContactChangeEvent: Codable {
+    enum Kind: String, Codable { case lookup, remove, depart }
     let kind: Kind
     let peer: String
 }
@@ -269,13 +269,98 @@ struct DeferredContactChange: Codable, Hashable {
     let payload: Data
 }
 
-struct ContactChangePage: Decodable {
+/// Receipt namespaces are local to one account database. A marker covers
+/// the entire page even when *none* of its commands have a known projector.
+enum DirectoryReceipt {
+    private static let hex = Array("0123456789abcdef".utf8)
+    static func hash(_ bytes: Data) -> String {
+        var out: [UInt8] = []
+        out.reserveCapacity(64)
+        for byte in SHA256.hash(data: bytes) {
+            out.append(hex[Int(byte >> 4)])
+            out.append(hex[Int(byte & 15)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    static func key(_ value: String) -> String { hash(Data(value.utf8)) }
+
+    static func cursor(_ value: Data) -> String {
+        key("contact-cursor:" + value.base64EncodedString())
+    }
+}
+
+struct SyncDirectoryEvent: Codable {
+    let position: Int
+    let kind: ContactChangeEvent.Kind
+    let peer: String
+}
+
+struct ContactChangePage: Codable {
     let cursor: Data
     let more: Bool
     let events: [ContactChangeEvent]
     let deferred: [DeferredContactChange]
     var rosterVersions: [String: UInt32]? = nil
     var announcementVersions: [String: UInt32]? = nil
+    var batchDigest: String? = nil
+    var eventPositions: [Int]? = nil
+
+    static let maximumCommands = 10_000
+    static let maximumBytes = 16 * 1024 * 1024
+    static let archiveChunkBytes = 256 * 1024
+    static let archiveChunkCount = 256
+
+    func valid(own: String) -> Bool {
+        let versions = (rosterVersions ?? [:]).merging(announcementVersions ?? [:], uniquingKeysWith: min)
+        return cursor.count <= 65_536 && (!more || !cursor.isEmpty) &&
+            events.count + deferred.count <= Self.maximumCommands &&
+            deferred.allSatisfy { $0.payload.count <= Self.archiveChunkBytes } &&
+            deferred.reduce(0, { $0 + $1.payload.count }) <= Self.maximumBytes &&
+            versions.count <= Self.maximumCommands &&
+            versions.allSatisfy { $0.value > 0 && GroupCreationDraft.validRoom($0.key) } &&
+            events.allSatisfy { event in
+                ContactChangeCheckpoint.validTarget(event.peer, own: own) &&
+                    (event.kind != .remove || ContactRemarkSnapshot.validPeer(event.peer)) &&
+                    (event.kind != .depart || GroupCreationDraft.validRoom(event.peer))
+            }
+    }
+
+    struct Receipts {
+        let batch: String
+        let commands: [String]
+    }
+
+    // Preserve v6 event identities. Position is the original wire ordinal,
+    // not the index after separating unknown commands into the archive.
+    func receipts(prior: Data) -> Receipts? {
+        let digest: String
+        let positions: [Int]
+        if let batchDigest, let eventPositions {
+            guard AttachedFile.validDigest(batchDigest), eventPositions.count == events.count,
+                  eventPositions.allSatisfy({ (0..<(events.count + deferred.count)).contains($0) }),
+                  zip(eventPositions, eventPositions.dropFirst()).allSatisfy({ $0.0 < $0.1 })
+            else { return nil }
+            digest = batchDigest
+            positions = eventPositions
+        } else {
+            // Older projections have no raw packet. Use a canonical encoding,
+            // never a peer alone, as the recovery identity.
+            guard batchDigest == nil, eventPositions == nil else { return nil }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            guard let bytes = try? encoder.encode(self) else { return nil }
+            // Retrying a removal at its destination cursor changes the input
+            // cursor, not the operation. Only a pure, non-authorizing lookup
+            // may be reissued from a different checkpoint without a wire ID.
+            let recheck = deferred.isEmpty && !events.isEmpty && events.allSatisfy { $0.kind == .lookup }
+            let context = recheck ? Data((prior.base64EncodedString() + ":").utf8) : Data()
+            digest = DirectoryReceipt.hash(context + bytes)
+            positions = Array(events.indices)
+        }
+        return .init(batch: DirectoryReceipt.key("contact-batch:" + digest),
+                     commands: positions.map { DirectoryReceipt.key("contact:\(digest):\($0)") })
+    }
 }
 
 struct ContactChangeObservation: Decodable {
@@ -298,12 +383,23 @@ struct ContactChangeCheckpoint: Codable, Equatable {
     var more = false
     var pending: Set<String> = []
     var deferred: [DeferredContactChange] = []
+    // Inline commands are a legacy checkpoint or this transaction's batch.
+    var archivedCount: Int?
+    var ignoredCount: Int?
+    var receipts: [String: String]?
+    // Transient only: removed together with the durable staging rows by writeState.
+    var completingBatch: String?
 
-    func valid(own: String) -> Bool {
-        cursor.count <= 65_536 && (!more || !cursor.isEmpty) && pending.count <= 10_000 &&
+    func valid(own: String, staging: Bool = false) -> Bool {
+        cursor.count <= 65_536 && (!more || !cursor.isEmpty) && (staging || pending.count <= 10_000) &&
             pending.allSatisfy { Self.validTarget($0, own: own) } &&
-            deferred.count <= 256 && Set(deferred).count == deferred.count &&
-            deferred.reduce(0) { $0 + $1.payload.count } <= 256 * 1024
+            (archivedCount ?? 0) >= (ignoredCount ?? 0) && (ignoredCount ?? 0) >= 0 &&
+            (receipts == nil || staging) && (completingBatch == nil || staging) &&
+            deferred.count <= (staging ? ContactChangePage.maximumCommands + 256 : 256) &&
+            Set(deferred).count == deferred.count &&
+            deferred.allSatisfy { $0.payload.count <= ContactChangePage.archiveChunkBytes } &&
+            deferred.reduce(0) { $0 + $1.payload.count } <=
+                (staging ? ContactChangePage.maximumBytes + ContactChangePage.archiveChunkBytes : ContactChangePage.archiveChunkBytes)
     }
 
     static func validTarget(_ peer: String, own: String) -> Bool {
@@ -768,6 +864,12 @@ struct GroupRoster: Codable, Equatable {
     let complete: Bool
     let members: [GroupMember]
 
+    var validForStorage: Bool {
+        GroupCreationDraft.validRoom(room) && members.count <= 10_000 &&
+            Set(members.map(\.id)).count == members.count &&
+            members.allSatisfy { DirectoryCache.validID($0.id) && $0.hasValidNames && $0.nameNotReported == nil }
+    }
+
     func projectingNames(onto previous: GroupRoster?) -> GroupRoster? {
         guard previous.map({ $0.room == room && $0.version <= version }) ?? true,
               members.count <= 10_000, Set(members.map(\.id)).count == members.count,
@@ -796,22 +898,63 @@ struct GroupRoster: Codable, Equatable {
     }
 }
 
-/// Each authenticated version gets one background read per foreground
-/// session. A manual refresh is still possible after a failed attempt.
-struct ForegroundRosterSchedule {
-    private var attempted: [String: UInt32] = [:]
-    private var nextAt: ContinuousClock.Instant?
+/// Per-account, per-version read-only recovery. A new version or verified
+/// manual refresh releases a held job; restarting the app does not.
+struct GroupRefreshFailure: Codable, Equatable {
+    let version: UInt32
+    let attempts: Int
+    let next: Date?
+    var held: Bool { attempts >= 3 }
+    func due(at now: Date) -> Bool { !held && (next ?? .distantPast) <= now }
+}
 
-    mutating func take(_ requirements: [String: UInt32], at now: ContinuousClock.Instant) -> String? {
-        attempted = attempted.filter { requirements[$0.key] != nil }
-        guard nextAt.map({ now >= $0 }) ?? true,
-              let room = requirements.keys.sorted().first(where: {
-                  (requirements[$0] ?? 0) > (attempted[$0] ?? 0)
-              }) else { return nil }
-        attempted[room] = requirements[room]
+/// Only authorized foreground reads. Prefer untried rooms, then retry
+/// unresolved versions after 5s/10s. Never retry a group mutation.
+struct ForegroundRosterSchedule {
+    private struct Attempt {
+        var version: UInt32
+        var count: Int
+        var retryAt: ContinuousClock.Instant?
+    }
+    private var attempted: [String: Attempt] = [:]
+    private var nextAt: ContinuousClock.Instant?
+    var nextRetry: ContinuousClock.Instant? { attempted.values.compactMap(\.retryAt).min() }
+
+    mutating func take(_ requirements: [String: UInt32], at now: ContinuousClock.Instant,
+                       failures: [String: GroupRefreshFailure] = [:], wall: Date = .now) -> String? {
+        attempted = attempted.filter { requirements[$0.key] == $0.value.version }
+        for (room, job) in failures where requirements[room] == job.version && attempted[room] == nil {
+            let retry: ContinuousClock.Instant? = job.held ? nil :
+                now.advanced(by: .seconds(max(0, min(10, job.next?.timeIntervalSince(wall) ?? 0))))
+            attempted[room] = Attempt(version: job.version, count: job.attempts, retryAt: retry)
+        }
+        guard nextAt.map({ now >= $0 }) ?? true else { return nil }
+        let rooms = requirements.keys.sorted()
+        guard let room = rooms.first(where: { attempted[$0] == nil }) ?? rooms.first(where: {
+            attempted[$0]?.retryAt.map { $0 <= now } == true
+        }), let version = requirements[room] else { return nil }
+        attempted[room] = Attempt(version: version, count: (attempted[room]?.count ?? 0) + 1)
         nextAt = now.advanced(by: .seconds(3))
         return room
     }
+
+    mutating func completed(_ room: String, remaining: UInt32?, at now: ContinuousClock.Instant) {
+        guard let last = attempted[room] else { return }
+        guard last.version == remaining else { attempted.removeValue(forKey: room); return }
+        if last.count < 3 { attempted[room]?.retryAt = now.advanced(by: .seconds(last.count == 1 ? 5 : 10)) }
+    }
+}
+
+/// v6 keeps only counts and the wrapped checkpoint version on disk. The
+/// in-memory baselines share Set storage until a contact or room changes.
+struct DirectoryTables: Codable, Equatable, Sendable {
+    var baseVersion: Int
+    var pendingCount: Int
+    var roomCount: Int
+    var savedPending: Set<String> = []
+    var savedRooms: Set<String> = []
+
+    enum CodingKeys: String, CodingKey { case baseVersion, pendingCount, roomCount }
 }
 
 struct DirectoryCache: Codable, Equatable {
@@ -846,24 +989,34 @@ struct DirectoryCache: Codable, Equatable {
     var createdRooms: Set<String>?
     var departedRooms: Set<String>?
     var rosters: [String: GroupRoster] = [:]
+    // Inline rosters are legacy data or dirty rooms, never a partial roster.
+    var storedRosterVersions: [String: UInt32]?
+    func rosterVersion(_ room: String) -> UInt32? {
+        rosters[room]?.version ?? storedRosterVersions?[room]
+    }
     var rosterRefreshVersions: [String: UInt32]?
     var groupAnnouncements: [String: GroupAnnouncement]?
     var announcementRefreshVersions: [String: UInt32]?
+    var rosterFailures: [String: GroupRefreshFailure]?
+    var announcementFailures: [String: GroupRefreshFailure]?
     var contactLabels: [ContactLabel]? = nil
 
     func acceptsRoster(_ roster: GroupRoster) -> Bool {
-        guard roster.version >= (rosters[roster.room]?.version ?? 0) else { return false }
+        guard roster.version >= (rosterVersion(roster.room) ?? 0) else { return false }
         guard let required = rosterRefreshVersions?[roster.room] else { return true }
         return roster.complete && roster.version >= required
     }
 
     mutating func storeRoster(_ roster: GroupRoster) {
         rosters[roster.room] = roster
-        if roster.complete { rosterRefreshVersions?.removeValue(forKey: roster.room) }
+        if roster.complete {
+            rosterRefreshVersions?.removeValue(forKey: roster.room)
+            rosterFailures?.removeValue(forKey: roster.room)
+        }
     }
 
     func acceptsAnnouncement(_ detail: GroupAnnouncement) -> Bool {
-        rosters[detail.room] != nil && detail.isValid &&
+        rosterVersion(detail.room) != nil && detail.isValid &&
             detail.version >= (groupAnnouncements?[detail.room]?.version ?? 0) &&
             detail.version >= (announcementRefreshVersions?[detail.room] ?? 0)
     }
@@ -874,41 +1027,42 @@ struct DirectoryCache: Codable, Equatable {
         announcements[detail.room] = detail
         groupAnnouncements = announcements
         announcementRefreshVersions?.removeValue(forKey: detail.room)
+        announcementFailures?.removeValue(forKey: detail.room)
     }
 
-    func validate() throws {
-        guard identities.count <= 10_000, identities.allSatisfy(Self.validID),
-              (removedContacts?.count ?? 0) <= 10_000,
-              (createdRooms?.count ?? 0) <= 10_000,
+    func validate(sqlite: Bool = false) throws {
+        // The legacy monolithic file still has its historical limits. SQLite
+        // enforces page and record bounds, not an aggregate contact quota.
+        guard sqlite || (identities.count <= 10_000 && contacts.count <= 10_000 &&
+                         (removedContacts?.count ?? 0) <= 10_000 && (createdRooms?.count ?? 0) <= 10_000 &&
+                         (departedRooms?.count ?? 0) <= 10_000),
+              identities.allSatisfy(Self.validID),
               createdRooms?.allSatisfy(GroupCreationDraft.validRoom) ?? true,
-              (departedRooms?.count ?? 0) <= 10_000,
               departedRooms?.allSatisfy(GroupCreationDraft.validRoom) ?? true,
               departedRooms?.isDisjoint(with: createdRooms ?? []) ?? true,
               removedContacts?.allSatisfy({ ContactRemarkSnapshot.validPeer($0) || Self.validOpenIM($0) }) ?? true,
               (openIMContactCursor?.count ?? 0) <= 65_536, (openIMLegacyCursor?.count ?? 0) <= 65_536,
               Self.validOpenIMRefresh(openIMRefresh ?? []),
-              contacts.count <= 10_000, contacts.allSatisfy({ $0.key == $0.value.id && Self.validID($0.key) && $0.value.hasValidNames }),
+              contacts.allSatisfy({ $0.key == $0.value.id && Self.validID($0.key) && $0.value.hasValidNames }),
               (contactLabels?.count ?? 0) <= 4_096,
               contactLabels?.allSatisfy(\.isValid) ?? true,
-              rosters.count <= 64,
-              (rosterRefreshVersions?.count ?? 0) <= 256,
-              (announcementRefreshVersions?.count ?? 0) <= 256,
+              rosterFailures?.allSatisfy({ rosterRefreshVersions?[$0.key] == $0.value.version &&
+                  (1...3).contains($0.value.attempts) && $0.value.held == ($0.value.next == nil) }) ?? true,
+              announcementFailures?.allSatisfy({ announcementRefreshVersions?[$0.key] == $0.value.version &&
+                  (1...3).contains($0.value.attempts) && $0.value.held == ($0.value.next == nil) }) ?? true,
               rosterRefreshVersions?.allSatisfy({ room, version in
-                  GroupCreationDraft.validRoom(room) && version > (rosters[room]?.version ?? 0)
+                  GroupCreationDraft.validRoom(room) && version > (rosterVersion(room) ?? 0)
               }) ?? true,
               groupAnnouncements?.allSatisfy({
-                  $0.key == $0.value.room && $0.value.isValid && rosters[$0.key] != nil
+                  $0.key == $0.value.room && $0.value.isValid && rosterVersion($0.key) != nil
               }) ?? true,
               announcementRefreshVersions?.allSatisfy({
                   GroupCreationDraft.validRoom($0.key) &&
                       $0.value > (groupAnnouncements?[$0.key]?.version ?? 0)
               }) ?? true,
-              rosters.values.reduce(0, { $0 + $1.members.count }) <= 20_000,
+              storedRosterVersions?.keys.allSatisfy(GroupCreationDraft.validRoom) ?? true,
               rosters.allSatisfy({ room, roster in
-                  Self.validID(room) && room.hasSuffix("@chatroom") && room == roster.room &&
-                      roster.members.count <= 10_000 &&
-                      Set(roster.members.map(\.id)).count == roster.members.count &&
-                      roster.members.allSatisfy { Self.validID($0.id) && $0.hasValidNames && $0.nameNotReported == nil }
+                  room == roster.room && roster.validForStorage
               }) else { throw InboxError.invalidSnapshot }
     }
 
@@ -1698,9 +1852,27 @@ struct ConversationReadAttempt: Codable, Equatable {
     let operation: String
     let boundary: ConversationReadBoundary
     var status: ConversationReadStatus
+    // IDs are opaque. Keep every prior result at the high-water second,
+    // including uncertain submissions, not just the numerically largest ID.
+    var sameSecond: [String: ConversationReadStatus]? = nil
+
+    func result(for other: ConversationReadBoundary) -> ConversationReadStatus? {
+        guard boundary.thread == other.thread, boundary.throughTime == other.throughTime else { return nil }
+        return boundary.serverID == other.serverID ? status : sameSecond?[other.serverID]
+    }
+
+    func covers(_ other: ConversationReadBoundary) -> Bool {
+        guard boundary.thread == other.thread else { return false }
+        if boundary.throughTime != other.throughTime { return boundary.throughTime > other.throughTime }
+        return result(for: other) != nil
+    }
 
     func isValid(own: String) -> Bool {
-        boundary.valid(own: own) && TextDelivery.protocolID(for: operation) != 0
+        boundary.valid(own: own) && TextDelivery.protocolID(for: operation) != 0 &&
+        (sameSecond ?? [:]).allSatisfy { id, result in
+            id != boundary.serverID && result != .submitting &&
+                UInt64(id).map { $0 > 0 && String($0) == id } == true
+        }
     }
 }
 

@@ -128,10 +128,13 @@ struct AuthorizedSessionPanel: View {
     @Environment(\.dismiss) private var dismiss
     @State private var allowsPairingLAN = false
     @State private var scannerIP = ""
-    @State private var qrRenewals = 0
+    @State private var options = NativeLoginOptions()
+    @State private var automaticAllowsQR = true
     @State private var confirmRemember = false
     @State private var confirmForget = false
     @State private var confirmLogout = false
+    @State private var confirmLocalLogout = false
+    @State private var openedLogin = false
     @State private var logoutSelection: UUID?
     @State private var confirmingAccount = false
     @State private var authPanelVisible = false
@@ -176,58 +179,16 @@ struct AuthorizedSessionPanel: View {
                 }
                 switch workspace.phase {
                 case .idle, .failed:
-                    if workspace.offersSavedDeviceApproval {
-                        Button {
-                            pairingFailure = nil
-                            Task { await workspace.requestSavedDeviceApproval() }
-                        } label: {
-                            Label("请求其他设备确认", systemImage: "checkmark.shield")
-                        }
-                        .disabled(scenePhase != .active || !workspace.canRequestSavedDeviceApproval)
+                    if workspace.interruptedLogin {
+                        Label("上次登录已中断，请重新发起登录。", systemImage: "arrow.clockwise.circle")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if workspace.savedOnDevice, workspace.logoutRecord == nil, !workspace.prefersSavedDeviceApproval {
-                        Button {
-                            pairingFailure = nil
-                            explicitRestore?.cancel()
-                            explicitRestore = Task { await workspace.resume(userInitiated: true) }
-                        } label: {
-                            Label("恢复本机授权", systemImage: "arrow.clockwise.circle")
-                        }
-                        .disabled(scenePhase != .active || !workspace.canRestoreFromForeground)
-                    }
-                    if workspace.canRequestPairing {
-                        Picker("未扫码到期后换码", selection: $qrRenewals) {
-                            Text("不自动换码").tag(0)
-                            ForEach(1...NativePairingWindow.maxRenewals, id: \.self) { count in
-                                Text(AppLanguage.text("auth.qr.renewal.count", defaultValue: "\(count) 次")).tag(count)
-                            }
-                        }
-                        Toggle("允许本次局域网确认", isOn: $allowsPairingLAN)
-                        if allowsPairingLAN {
-                            TextField("扫码设备的 Wi-Fi IPv4 地址", text: $scannerIP)
-                                .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                            if let peer = lanCandidate {
-                                LabeledContent("这台 iPhone", value: peer.local)
-                            }
-                            Text("请使用可信的同一 Wi-Fi。可在扫码设备的 Wi-Fi 详情中查看 IP；只有微信要求额外确认时才启用临时接收。")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        Button(workspace.savedOnDevice ? AppLanguage.text("改用扫码授权") : AppLanguage.text("请求授权扫码")) {
-                            guard scenePhase == .active else { return }
-                            let peer = allowsPairingLAN ? lanCandidate : nil
-                            guard !allowsPairingLAN || peer != nil else { return }
-                            pairingFailure = nil
-                            let renewals = qrRenewals
-                            Task { await workspace.begin(lan: peer, qrRenewals: renewals, startedOnPhone: true) }
-                        }
-                        .disabled(scenePhase != .active || workspace.vaultBusy || (allowsPairingLAN && lanCandidate == nil))
-                    } else if !workspace.savedOnDevice, !workspace.vaultBusy {
-                        Button("检查本机授权") { Task { await workspace.readRememberedLogin() } }
-                            .disabled(scenePhase != .active)
-                    }
+                    loginControls
                 case .requesting, .finishing, .resuming, .loggingOut, .closing:
-                    ProgressView(workspace.connectionTitle)
+                    ProgressView(workspace.loginProgressTitle)
+                    if let deadline = workspace.explicitLoginUntil {
+                        LoginTimeRemaining(deadline: deadline)
+                    }
                 case .waiting, .scanned:
                     if workspace.phase == .waiting {
                         Text("用另一台已登录同一账号的设备打开微信扫一扫。").font(.subheadline)
@@ -243,66 +204,40 @@ struct AuthorizedSessionPanel: View {
                             Text("已回应扫码设备，正在等待微信服务端确认。").font(.footnote).foregroundStyle(.secondary)
                         }
                     }
-                    pairingCountdown
+                    LoginChallengeView(workspace: workspace)
                 case .approved:
                     LabeledContent("将核对的账号", value: workspace.account)
-                    pairingCountdown
+                    LoginChallengeView(workspace: workspace)
                     ProgressView("正在核对并打开账号…")
                 case .connected:
-                    LabeledContent("当前微信账号", value: workspace.accountDisplayName)
-                    if workspace.accountDisplayName != workspace.account {
-                        LabeledContent("账号标识", value: workspace.account)
-                    }
-                    Button {
-                        Task { await workspace.refresh() }
-                    } label: {
-                        if workspace.syncing { ProgressView("正在同步") }
-                        else { Label("同步此账户", systemImage: "arrow.clockwise") }
-                    }
-                    .disabled(workspace.syncing)
-                    if let state = workspace.receptionState {
-                        Label(state.title, systemImage: state == .listening ? "wave.3.right" : "arrow.clockwise")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let diagnostic = workspace.receiveDiagnostic {
-                        DisclosureGroup("高级诊断") {
-                            LabeledContent("诊断代码") { Text(verbatim: diagnostic).monospaced() }
-                        }
-                    }
+                    connectedDetails
                 }
                 switch workspace.phase {
-                case .requesting, .waiting, .scanned, .approved, .finishing, .resuming, .connected:
-                    if workspace.pairingUsesSavedDevice {
-                        Button("取消本次确认", role: .cancel) { workspace.cancelPairingIfActive() }
-                    } else {
-                        Button("断开授权连接", role: .destructive) { workspace.close() }
+                case .connected:
+                    Button("断开连接") { workspace.close() }
+                        .disabled(!workspace.canLogout)
+                case .requesting, .waiting, .scanned, .approved, .finishing, .resuming:
+                    if workspace.explicitLoginUntil != nil {
+                        Button("取消本次登录", role: .cancel) {
+                            explicitRestore?.cancel()
+                            workspace.cancelPairingIfActive()
+                        }
                     }
                 default: EmptyView()
                 }
             } footer: {
                 Text(workspace.isPhoneDirectSetup
-                     ? AppLanguage.text("自动恢复受支持的微信连接。仅在没有可用授权时，需要另一台已登录同一账号的设备扫码。")
+                     ? AppLanguage.text("自动恢复不会发起扫码或设备确认。取消登录不会删除本机授权。")
                      : AppLanguage.text("只连接构建时预先批准的服务，不会自动重连。"))
             }
 
-            if workspace.phase == .connected {
-                Section {
-                    Button("退出微信登录", role: .destructive) {
-                        logoutSelection = workspace.logoutSelection()
-                        confirmLogout = logoutSelection != nil
-                    }
-                    .disabled(!workspace.canLogout)
-                } footer: {
-                    Text("向微信提交退出请求，而不只是断开本机网络。聊天记录会保留。")
-                }
-            }
+            logoutControls
             if let result = workspace.logoutRecord,
                workspace.phase != .connected && workspace.phase != .loggingOut {
                 Section("上次退出") {
                     Label(result.title, systemImage: result.outcome == .confirmed ? "checkmark.circle" : "info.circle")
                     if !result.credentialsCleared {
-                        Text("本机恢复已禁用。若钥匙串记录未清除，可在下方删除。")
+                        Text("自动恢复已停用。可重新扫码登录，或在下方删除本机授权。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -315,7 +250,7 @@ struct AuthorizedSessionPanel: View {
                     Section("本机授权") {
                         if workspace.isPhoneDirectSetup, workspace.savedOnDevice {
                             Label("已保存到本机钥匙串", systemImage: "key.fill")
-                            Text("凭据仅保存在这台 iPhone。重新打开时会自动恢复；退出微信登录会清除凭据。")
+                            Text("授权仅保存在这台 iPhone 的钥匙串中。如需移除，请单独删除本机授权记录。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         if workspace.phase == .connected && (!workspace.isPhoneDirectSetup || !workspace.savedOnDevice) {
@@ -345,6 +280,11 @@ struct AuthorizedSessionPanel: View {
             if let inbox = workspace.inbox, inbox.hasOpenLiveInbox, workspace.phase == .connected {
                 if workspace.voiceAnswerConfigured {
                     Section {
+                        Toggle("切到后台时继续语音通话", isOn: Binding(
+                            get: { workspace.allowsBackgroundVoice },
+                            set: { workspace.allowsBackgroundVoice = $0 }))
+                        Text("仅本次使用期间有效。后台仍会收听并保持原有麦克风状态，锁定设备时停止。视频通话需开启系统画中画。")
+                            .font(.footnote).foregroundStyle(.secondary)
                         if workspace.callMicAllowed {
                             Label("通话麦克风已授权", systemImage: "mic")
                         } else {
@@ -358,7 +298,7 @@ struct AuthorizedSessionPanel: View {
                     } footer: {
                         Text(workspace.isPhoneDirectSetup
                              ? AppLanguage.text("通话前请授权麦克风。发起或接听后，小而美会自动选择本次通话可用的公网中继地址。")
-                             : AppLanguage.text("请在通话前完成授权。通话仅在前台可用，接通后默认静音和关闭镜头。权限也可在系统设置中修改。"))
+                             : AppLanguage.text("请在通话前完成授权。接通后默认静音和关闭镜头。权限也可在系统设置中修改。"))
                     }
                 }
                 Section {
@@ -376,10 +316,8 @@ struct AuthorizedSessionPanel: View {
         .task {
             guard let initialSignIn, !initialSignInStarted, scenePhase == .active, !Task.isCancelled else { return }
             initialSignInStarted = true
-            switch initialSignIn {
-            case .restore: await workspace.resume(userInitiated: true)
-            case .savedDevice: await workspace.requestSavedDeviceApproval()
-            }
+            options.strategy = initialSignIn == .savedDevice ? .savedDevice : .automatic
+            startLogin()
         }
         .task(id: workspace.activePairingPollID) {
             guard let id = workspace.activePairingPollID else { return }
@@ -387,6 +325,7 @@ struct AuthorizedSessionPanel: View {
         }
         .onAppear { authPanelVisible = true; confirmAndOpenInbox() }
         .onChange(of: workspace.phase) { _, _ in confirmAndOpenInbox() }
+        .onChange(of: workspace.checking) { _, busy in if !busy { confirmAndOpenInbox() } }
         .onChange(of: scenePhase) { _, _ in confirmAndOpenInbox() }
         .onDisappear {
             authPanelVisible = false
@@ -398,7 +337,8 @@ struct AuthorizedSessionPanel: View {
             workspace.cancelPairingIfActive()
             allowsPairingLAN = false
             scannerIP = ""
-            qrRenewals = 0
+            options = NativeLoginOptions()
+            automaticAllowsQR = true
         }
         .alert("记住此设备？", isPresented: $confirmRemember) {
             Button("存入本机钥匙串") { Task { await workspace.rememberLogin() } }
@@ -412,6 +352,16 @@ struct AuthorizedSessionPanel: View {
         } message: {
             Text("下次连接需要扫码。不会清除聊天记录，也不会结束当前已经连接的会话。")
         }
+        .alert("仅在这台 iPhone 上退出？", isPresented: $confirmLocalLogout) {
+            Button("仅在本机退出", role: .destructive) {
+                guard let selection = logoutSelection else { return }
+                logoutSelection = nil
+                workspace.localLogout(confirmedAccount: workspace.account, selection: selection)
+            }
+            Button("取消", role: .cancel) { logoutSelection = nil }
+        } message: {
+            Text("不向微信发送退出请求。自动恢复将停用，聊天记录和已保存的授权会保留。")
+        }
         .alert("退出此账户的微信登录？", isPresented: $confirmLogout) {
             Button("退出微信登录", role: .destructive) {
                 guard let selection = logoutSelection else { return }
@@ -421,12 +371,68 @@ struct AuthorizedSessionPanel: View {
             }
             Button("取消", role: .cancel) { logoutSelection = nil }
         } message: {
-            Text(AppLanguage.text("auth.logout.detail", defaultValue: "账户：\(workspace.account)\n将停止本机会话、清理本机恢复凭据，并提交一次退出请求。保留聊天记录；不会确认其他设备的登录状态。"))
+            Text(AppLanguage.text("auth.logout.detail", defaultValue: "账户：\(workspace.account)\n将停用自动恢复并向微信提交一次退出请求。保留聊天记录和已保存的授权，不会确认其他设备的登录状态。"))
         }
     }
 
     private var lanCandidate: NativePairingLAN? {
         NativePairingLAN.current(scanner: scannerIP.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    @ViewBuilder private var connectedDetails: some View {
+        LabeledContent("当前微信账号", value: workspace.accountDisplayName)
+        if workspace.accountDisplayName != workspace.account {
+            LabeledContent("账号标识", value: workspace.account)
+        }
+        Button {
+            Task { await workspace.refresh() }
+        } label: {
+            if workspace.syncing { ProgressView("正在同步") }
+            else { Label("同步此账户", systemImage: "arrow.clockwise") }
+        }
+        .disabled(workspace.syncing)
+        if let state = workspace.receptionState {
+            Label(state.title, systemImage: state == .listening ? "wave.3.right" : "arrow.clockwise")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        if let diagnostic = workspace.receiveDiagnostic {
+            DisclosureGroup("高级诊断") {
+                LabeledContent("诊断代码") { Text(verbatim: diagnostic).monospaced() }
+            }
+        }
+    }
+
+    @ViewBuilder private var logoutControls: some View {
+        if workspace.phase == .connected {
+            Section {
+                Button("仅在本机退出", role: .destructive) {
+                    logoutSelection = workspace.logoutSelection()
+                    confirmLocalLogout = logoutSelection != nil
+                }
+                .disabled(!workspace.canLogout)
+                Button("退出微信登录", role: .destructive) {
+                    logoutSelection = workspace.logoutSelection()
+                    confirmLogout = logoutSelection != nil
+                }
+                .disabled(!workspace.canLogout)
+            } header: {
+                Text("退出与授权")
+            } footer: {
+                Text("断开连接后仍可恢复。仅在本机退出会停用自动恢复；退出微信登录还会向微信提交一次退出请求。两者都保留聊天记录和已保存的设备授权。")
+            }
+        }
+    }
+
+    private func openAfterLogin() {
+        guard !openedLogin, authPanelVisible, scenePhase == .active, workspace.phase == .connected else { return }
+        guard workspace.inbox?.hasOpenLiveInbox == true else {
+            pairingFailure = .init(message: AppLanguage.text("微信已连接，但本机收件箱暂不可用。请重试同步。"))
+            return
+        }
+        openedLogin = true
+        if let onInboxOpened { onInboxOpened() }
+        else { dismiss() }
     }
 
     private func confirmAndOpenInbox() {
@@ -437,15 +443,13 @@ struct AuthorizedSessionPanel: View {
         Task {
             let result = await workspace.finish()
             confirmingAccount = false
-            guard scenePhase == .active else { return }
+            guard authPanelVisible, scenePhase == .active else { return }
             switch result {
-            case .opened:
-                if let onInboxOpened { onInboxOpened() }
-                else { dismiss() }
+            case .opened: openAfterLogin()
             case .inboxUnavailable:
                 pairingFailure = .init(message: AppLanguage.text("微信已连接，但本机收件箱暂不可用。请重试同步。"))
             case .interrupted:
-                if workspace.phase == .approved { return }
+                if workspace.phase == .approved || workspace.phase == .closing || workspace.phase == .idle { return }
                 if case .failed = workspace.phase { return }
                 pairingFailure = .init(message: AppLanguage.text("打开账户时连接中断。请查看连接状态或重新扫码。"))
             case .rejected(let message, let hint, let diagnostic):
@@ -454,7 +458,160 @@ struct AuthorizedSessionPanel: View {
         }
     }
 
-    @ViewBuilder private var pairingCountdown: some View {
+    private var needsLAN: Bool { options.permitsQR && allowsPairingLAN }
+
+    private func startLogin() {
+        guard scenePhase == .active, workspace.canStartLogin(options) else { return }
+        let peer = needsLAN ? lanCandidate : nil
+        guard !needsLAN || peer != nil, let budget = NativeLoginBudget(options: options, lan: peer) else { return }
+        pairingFailure = nil
+        explicitRestore?.cancel()
+        openedLogin = false
+        explicitRestore = Task {
+            await workspace.signIn(budget)
+            if !Task.isCancelled, workspace.phase == .connected { openAfterLogin() }
+        }
+    }
+
+    @ViewBuilder private var loginControls: some View {
+        if workspace.canRequestPairing || workspace.savedOnDevice {
+            Picker("登录方式", selection: $options.strategy) {
+                Text("自动").tag(NativeLoginOptions.Strategy.automatic)
+                if workspace.isPhoneDirectSetup {
+                    Text("仅设备确认").tag(NativeLoginOptions.Strategy.savedDevice)
+                }
+                Text("扫码登录").tag(NativeLoginOptions.Strategy.qr)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: options.strategy) { previous, strategy in
+                pairingFailure = nil
+                if previous == .automatic { automaticAllowsQR = options.allowQR }
+                options.allowQR = strategy == .automatic ? automaticAllowsQR : strategy == .qr
+            }
+            if options.strategy == .automatic {
+                if workspace.isPhoneDirectSetup {
+                    Toggle("允许回退到扫码", isOn: $options.allowQR)
+                }
+                Text("先恢复已保存的会话。只有授权缺失或失效时才切换登录方式。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if options.strategy == .savedDevice {
+                Text("仅请求另一台设备确认，不会显示二维码。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text("跳过会话恢复，直接请求新二维码。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            DisclosureGroup("登录选项") {
+                LoginOptionsFields(options: $options, allowName: workspace.isPhoneDirectSetup)
+                if options.permitsQR {
+                    Toggle("允许本次局域网确认", isOn: $allowsPairingLAN)
+                    if allowsPairingLAN {
+                        TextField("扫码设备的 Wi-Fi IPv4 地址", text: $scannerIP)
+                            .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        if let peer = lanCandidate { LabeledContent("这台 iPhone", value: peer.local) }
+                        Text("请使用可信的同一 Wi-Fi。只有微信要求额外确认时才启用临时接收。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if workspace.directNetworkAvailable == false && workspace.isPhoneDirectSetup {
+                Label("当前网络不可用，请联网后重试。", systemImage: "wifi.slash")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if workspace.loginEntry(options) == .needsLogin {
+                Text("没有可用的设备授权。请改用扫码登录，或允许自动回退到扫码。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("改用扫码授权") {
+                    options.strategy = .qr
+                    options.allowQR = true
+                }
+            } else {
+                Button(action: startLogin) {
+                    Group {
+                        switch workspace.loginEntry(options) {
+                        case .restore:
+                            if case .failed = workspace.phase { Label("重试登录", systemImage: "arrow.clockwise") }
+                            else { Label("登录", systemImage: "arrow.right.circle") }
+                        case .savedDevice: Label("请求其他设备确认", systemImage: "checkmark.shield")
+                        case .qr, .needsLogin: Label("请求授权扫码", systemImage: "qrcode.viewfinder")
+                        }
+                    }.frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(scenePhase != .active || !workspace.canStartLogin(options) || (needsLAN && lanCandidate == nil))
+            }
+        } else if !workspace.vaultBusy {
+            Button("检查本机授权") { Task { await workspace.readRememberedLogin() } }
+                .disabled(scenePhase != .active)
+        } else {
+            ProgressView("正在检查本机授权")
+        }
+    }
+}
+
+@MainActor
+struct LoginOptionsFields: View {
+    @Binding var options: NativeLoginOptions
+    let allowName: Bool
+
+    var body: some View {
+        LabeledContent("登录时限（秒）") {
+            TextField("10–900", text: Binding(
+                get: { options.timeoutSeconds == 0 ? "" : String(options.timeoutSeconds) },
+                set: { options.timeoutSeconds = Int($0) ?? 0 }
+            ))
+            .keyboardType(.numberPad).multilineTextAlignment(.trailing).monospacedDigit()
+            .frame(width: 94)
+        }
+        if !(10...900).contains(options.timeoutSeconds) {
+            Text("请输入 10 到 900 秒。").font(.footnote).foregroundStyle(.red)
+        }
+        if options.permitsQR {
+            Picker("未扫码到期后换码", selection: $options.qrRenewals) {
+                Text("不自动换码").tag(0)
+                ForEach(1...NativePairingWindow.maxRenewals, id: \.self) { count in
+                    Text(AppLanguage.text("auth.qr.renewal.count", defaultValue: "\(count) 次")).tag(count)
+                }
+            }
+            Text("换码不会延长本次登录时限。").font(.footnote).foregroundStyle(.secondary)
+        }
+        if allowName {
+            LabeledContent("登录设备名称") {
+                TextField("XiaoeMei", text: $options.computerName)
+                    .multilineTextAlignment(.trailing).autocorrectionDisabled()
+            }
+            if !options.validName {
+                Text("请使用不超过 100 字节的名称，不能只含空格或包含控制字符。")
+                    .font(.footnote).foregroundStyle(.red)
+            }
+        }
+    }
+}
+
+struct LoginTimeRemaining: View {
+    let deadline: ContinuousClock.Instant
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            Self.label(deadline: deadline, now: .now)
+        }
+    }
+
+    static func label(deadline: ContinuousClock.Instant, now: ContinuousClock.Instant) -> some View {
+        let left = max(Duration.zero, now.duration(to: deadline)).components
+        let seconds = Int(left.seconds) + (left.attoseconds > 0 ? 1 : 0)
+        return LabeledContent("登录剩余时间", value: AppLanguage.text("auth.qr.seconds", defaultValue: "\(seconds) 秒"))
+            .monospacedDigit()
+    }
+}
+
+@MainActor
+struct LoginChallengeView: View {
+    let workspace: NativeWorkspace
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
         if let window = workspace.pairingWindow {
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 let instant = ContinuousClock.now
@@ -464,10 +621,10 @@ struct AuthorizedSessionPanel: View {
                     Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
                         .frame(maxWidth: 220).padding(12)
                         .background(.white, in: RoundedRectangle(cornerRadius: 12))
-                        .frame(maxWidth: .infinity).accessibilityLabel("授权连接二维码")
+                        .frame(maxWidth: .infinity).accessibilityLabel("授权连接二维码").privacySensitive()
                 }
                 if seconds > 0 {
-                    let title: LocalizedStringKey = window.stage == .waiting ? "二维码有效至" : "确认剩余时间"
+                    let title: LocalizedStringKey = window.stage == .waiting ? "二维码剩余时间" : "确认剩余时间"
                     LabeledContent(title, value: AppLanguage.text("auth.qr.seconds", defaultValue: "\(seconds) 秒"))
                         .monospacedDigit()
                 } else if stillChecking {
@@ -477,9 +634,12 @@ struct AuthorizedSessionPanel: View {
                     Label("二维码已换新，请扫描当前二维码", systemImage: "arrow.clockwise")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                if window.stage == .waiting && window.renewalsRemaining > 0 {
-                    Text(AppLanguage.text("auth.qr.renewal.remaining", defaultValue: "未扫码到期后还可换码 \(window.renewalsRemaining) 次"))
+                if window.canOfferRenewal {
+                    Text(AppLanguage.text("auth.qr.renewal.remaining", defaultValue: "本次登录时限内，未扫码到期后最多还可换码 \(window.renewalsRemaining) 次"))
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+                if window.deadline < window.loginUntil {
+                    LoginTimeRemaining.label(deadline: window.loginUntil, now: instant)
                 }
                 if window.stage != .approved {
                     if window.transientFailures > 0 {

@@ -1,6 +1,38 @@
 import CryptoKit
 import Foundation
 
+struct ForwardedMediaKey: Hashable {
+    let account: String
+    let message: MessageKey
+    let variant: String
+}
+
+@MainActor
+final class ForwardedMediaMemory<Image> {
+    private var images: [ForwardedMediaKey: Image] = [:]
+    private var order: [ForwardedMediaKey] = []
+    private(set) var revision = UUID()
+
+    func image(for key: ForwardedMediaKey) -> Image? { images[key] }
+
+    func store(_ image: Image, for key: ForwardedMediaKey) {
+        if images[key] == nil {
+            order.append(key)
+            if order.count > 120 { images.removeValue(forKey: order.removeFirst()) }
+        }
+        images[key] = image
+    }
+
+    func clear(account: String, thread: String? = nil) {
+        revision = UUID() // Fence in-flight loads, even if the matching slot is not yet populated.
+        order.removeAll { key in
+            guard key.account == account, thread == nil || key.message.threadID == thread else { return false }
+            images.removeValue(forKey: key)
+            return true
+        }
+    }
+}
+
 struct ForwardedItem: Codable, Identifiable, Equatable, Sendable {
     var id: String { path }
     let path: String

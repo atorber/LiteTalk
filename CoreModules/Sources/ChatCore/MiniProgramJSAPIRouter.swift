@@ -3,6 +3,7 @@ import os
 #if canImport(SwiftUI) && canImport(WebKit)
 import SwiftUI
 import WebKit
+import CryptoKit
 #if canImport(UIKit)
 import Photos
 import PhotosUI
@@ -42,6 +43,7 @@ private final class MiniProgramBlockingValue<Value: Sendable>: @unchecked Sendab
 @MainActor
 public final class MiniProgramDualRuntimeCoordinator {
     public let session: MiniProgramSessionHandle
+    private lazy var displayPolicy = MiniProgramNetworkPolicy(displaying: session)
     public let state: MiniProgramRuntimeState
     public let assetLoader: MiniProgramAssetLoader
     public let bridgeHandler: MiniProgramBridgeHandler
@@ -61,6 +63,19 @@ public final class MiniProgramDualRuntimeCoordinator {
         var nativeTabBarVisible: Bool = false
         var deviceModel: String = "iPhone"
         var systemVersion: String = MiniProgramDeviceState.osVersion
+        private var cloud: (source: String, supported: Set<String>)?
+        func setCloud(_ binding: MiniProgramCloudBinding?) {
+            let mode = binding.map {
+                (
+                    MiniProgramCloudAPI.source(
+                        env: $0.endpoint.env, appID: $0.appID, snapshotWatch: $0.allowSnapshotWatch), $0.supported
+                )
+            }
+            lock.withLock { cloud = mode }
+        }
+        func cloudSource() -> String? { lock.withLock { cloud?.source } }
+        func supportsCloud(_ schema: String) -> Bool? { lock.withLock { cloud?.supported.contains(schema) } }
+
         private var audio: [String:[String:Any]] = [:]
         func updateAudio(_ key: String, _ values:[String:Any]?) {
             lock.withLock { audio[key] = values }
@@ -217,6 +232,9 @@ public final class MiniProgramDualRuntimeCoordinator {
     private var applyingUpdate = false
     private let kvStore: MiniProgramKVStore
     private let globalKVStore: MiniProgramKVStore
+    private let saveWindow = MiniProgramExitState.WriteWindow()
+    private var closeRequested = false
+    private var exitCheckpoint: MiniProgramExitState.Checkpoint?
     private let fileSystem: MiniProgramFileSystem
     private let snapshot = SharedSnapshot()
     #if os(iOS)
@@ -257,6 +275,100 @@ public final class MiniProgramDualRuntimeCoordinator {
     private var locationGeneration: UInt64 = 0
     private var networkManager: MiniProgramNetworkManager?
     private var serviceRuntime: MiniProgramServiceRuntime?
+    private(set) var isMiniGame = false
+    private struct GameFingerprint: Equatable {
+        let plan: Data
+        var legacyScripts: [String: Data] = [:]
+    }
+    private var gameFingerprint: GameFingerprint?
+    private var reentryFingerprint: GameFingerprint?
+    private var gameStartupWatchdog: Task<Void, Never>?
+    private var gameSurfaceDeadline: Task<Void, Never>?
+    private var checkingGameSurface = false
+    private var recheckGameSurface = false
+    private var gameSave: MiniGameStorage.Hide?
+    private var gameSaveDeadline: Task<Void, Never>?
+    private var gameInteractions: MiniGameInteractions?
+    private var gamePackages: MiniGamePackages?
+    #if os(iOS)
+    private let gameButtons = MiniGameUserButton.Presenter()
+    #endif
+    private var cloud: MiniProgramCloud?
+    var cloudEnvironment: String? { cloud?.binding.endpoint.env }
+    var canReviewCloud: Bool {
+        #if os(iOS)
+        if let page = currentPage,
+            page.livePusher != nil || page.livePusherRequest != nil || page.frameRequest != nil
+        {
+            return false
+        }
+        #endif
+        if isMiniGame {
+            guard session.launchInfo.versionType == 0, !MiniProgramCloudBinding.endpoints(session).isEmpty,
+                currentPage?.isLoaded == true, state.childLaunch == nil, state.embeddedChildLaunch == nil
+            else { return false }
+        }
+        return isBooted && !isTornDown && !enteredBackground && !preparingHostPrompt && state.embeddedWebView == nil
+            && permissions.canPrompt
+    }
+
+    /// Only called during native launch following the user's environment review.
+    @discardableResult
+    func configureCloud(
+        _ binding: MiniProgramCloudBinding, transport: MiniProgramCloudHTTP = .live,
+        owner: @escaping @MainActor () -> Bool
+    ) -> Bool {
+        guard !isBooted, !isTornDown, cloud == nil, owner(), binding.valid(for: session),
+            let pending = MiniProgramCloud(
+                binding: binding, session: session, files: fileSystem, transport: transport,
+                bridge: bridgeHandler,
+                current: { [weak self] in
+                    guard let self, !self.isTornDown, !self.enteredBackground,
+                        self.state.session?.sessionId == self.session.sessionId,
+                        self.state.embeddedWebView == nil, self.state.childLaunch == nil,
+                        self.state.embeddedChildLaunch == nil
+                    else { return false }
+                    return owner()
+                },
+                approve: { [weak self] title, message, id in
+                    guard let self, self.canReviewCloud, owner() else { return false }
+                    return await self.permissions.ask(
+                        title: title, message: message, allow: "本次允许", deny: "取消", owner: id)
+                }, cancelPrompt: { [weak self] id in self?.permissions.cancelDecision(owner: id) },
+                publishTransfer: { [weak self] info in
+                    self?.serviceRuntime?.subscribeHandler(
+                        event: "onLtCloudTransfer", paramsJSON: Self.jsonString(info))
+                },
+                publishSnapshot: { [weak self] frame in
+                    self?.deliverCloudEvent("onLtCloudSnapshot", json: Self.jsonString(frame))
+                },
+                publishSocket: { [weak self] frame in
+                    self?.serviceRuntime?.subscribeHandler(
+                        event: "onLtCloudSocket", paramsJSON: Self.jsonString(frame))
+                })
+        else { return false }
+        cloud = pending
+        snapshot.setCloud(binding)
+        return true
+    }
+
+    private func deliverCloudEvent(_ name: String, json: String) {
+        if isMiniGame {
+            currentPage?.subscribeHandler(event: name, paramsJSON: json)
+        } else {
+            serviceRuntime?.subscribeHandler(event: name, paramsJSON: json)
+        }
+    }
+
+    func revokeCloud() {
+        guard let cloud else { return }
+        snapshot.setCloud(nil)
+        self.cloud = nil
+        cloud.invalidate()
+        if !isTornDown {
+            deliverCloudEvent("onLtCloudRevoked", json: "{}")
+        }
+    }
     private var wxConfigDict: [String: Any] = [:]
     #if os(macOS)
     // Exercise the phone view layer in the offline WebKit fixture without changing OS permissions.
@@ -309,6 +421,12 @@ public final class MiniProgramDualRuntimeCoordinator {
     private var cropPanel: MiniProgramCropPanel?
     #endif
     private var enteredBackground = false
+    private var foregroundRequested = true
+    private var returnStatus = MiniProgramForegroundStatus.ready
+    var packageReadiness: (@MainActor (String) -> MiniProgramForegroundStatus)?
+    private var visibilityEpoch = UUID()
+    private var restoredThisReturn = Set<Int>()
+    private var visibleRecovery: Task<Void, Never>?
     private var lastOrientation: String?
     private var observedViewport: CGSize?
     #if canImport(UIKit)
@@ -326,14 +444,24 @@ public final class MiniProgramDualRuntimeCoordinator {
         appliedBrightness = nil
     }
     #endif
-    private var childReturn: (appId: String, extra: [String: Any])?
+    private var childReturn: (id: UUID, appId: String, extra: [String: Any]?)?
     private var pendingRouteTail: Task<Bool, Never>?
     private var renderCheck: Task<Void, Never>?
     private var stagingPage: MiniProgramPageViewInstance?
     private var transitionPending = false
+    private struct FirstPaintRedirect {
+        let url: String
+        let routeId: Any?
+        let reply: @Sendable (String) -> Void
+    }
+    private var firstPaintRedirect: FirstPaintRedirect?
     private var refreshingPage: Int?
     private var serviceEntries = Set<String>()
-    private var warmingPage = false
+    private var warmingPage: MiniProgramPageViewInstance?
+    private var suppressPreload = false
+    private var memoryWarningPending = false
+    private var lifecycleStarted = false
+    private var foregroundWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var nextModuleTaskId = 0
     private var pendingHTMLWebViewIdByPage: [Int: Int] = [:]
     private var themeVariables: [String: [String: String]] = [:]
@@ -483,28 +611,115 @@ public final class MiniProgramDualRuntimeCoordinator {
         }
     }
 
+    /// A suspended scene has no lease to read from. Do not poll it, burn a
+    /// foreground timeout or convert a temporary interruption into "missing".
+    /// All waiters live on the main actor and must recheck after resumption.
+    private func waitForForeground() async throws {
+        while true {
+            try Task.checkCancellation()
+            guard !isTornDown else { throw CancellationError() }
+            guard (packageReadiness?(session.sessionId) ?? .ready) != .ended else {
+                throw MiniProgramAssetError.sessionEnded
+            }
+            if canRestoreDocument { return }
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                    else { foregroundWaiters[id] = continuation }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.foregroundWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+                }
+            }
+        }
+    }
+
+    private func releaseForegroundWaiters() {
+        let pending = foregroundWaiters
+        foregroundWaiters.removeAll()
+        for waiter in pending.values { waiter.resume() }
+    }
+
+    /// Only immutable reads needed by an uncommitted launch use this loader.
+    /// Never put a bridge call, synchronous JS loader, business request or
+    /// script evaluation in the retry loop.
+    private var launchAssets: MiniProgramAssetLoader {
+        { [weak self] id, path in
+            guard let self else { throw CancellationError() }
+            return try await self.readLaunchAsset(id, path)
+        }
+    }
+
+    private func readLaunchAsset(_ id: String, _ path: String) async throws -> MiniProgramAssetPayload? {
+        guard id == session.sessionId else { throw MiniProgramAssetError.sessionEnded }
+        while true {
+            try await waitForForeground()
+            let epoch = visibilityEpoch
+            do {
+                let value = try await assetLoader(id, path)
+                try Task.checkCancellation()
+                guard epoch == visibilityEpoch, canRestoreDocument else { continue }
+                return value
+            } catch {
+                try Task.checkCancellation()
+                if case MiniProgramAssetError.sessionEnded = error { throw error }
+                guard epoch != visibilityEpoch || !canRestoreDocument else { throw error }
+            }
+        }
+    }
+
     public func launch() async {
         guard !isBooted, !isTornDown else { return }
         isBooted = true
         do {
-            try await MiniProgramPublicLibStore.shared.preloadEssential(
-                sessionId: session.sessionId,
-                assetLoader: assetLoader
-            )
-            guard !isTornDown else { return }
-            let store = MiniProgramPublicLibStore.shared
-            await store.loadCapabilities(sessionId:session.sessionId,assetLoader:assetLoader)
-            guard !isTornDown,!Task.isCancelled else { return }
-            let serviceJS = store.text(for: "WAServiceMainContext.js") ?? ""
-            let subContextJS = store.text(for: "WASubContext.js") ?? ""
-            self.waWebviewJS = store.text(for: "WAWebview.js") ?? ""
-            self.pageFrameHTML = store.text(for: "WAPageFrame.html") ?? "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><div></div></body></html>"
-
-            guard let cfgPayload = try await assetLoader(session.sessionId, "/__dual__/wx_config.json"),
+            guard let cfgPayload = try await readLaunchAsset(session.sessionId, "/__dual__/wx_config.json"),
                   let cfgData = Data(base64Encoded: cfgPayload.bodyBase64),
                   var cfgObj = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] else {
                 throw NSError(domain: "MiniProgramDual", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to load __wxConfig"])
             }
+            guard !isTornDown, !Task.isCancelled else { return }
+            if let plan = cfgObj.removeValue(forKey: "__ltMiniGame") {
+                let runtime = try MiniGameRuntime(plan: plan)
+                let encoded = try JSONSerialization.data(withJSONObject: plan, options: .sortedKeys)
+                gameFingerprint = GameFingerprint(plan: Data(SHA256.hash(data: encoded)))
+                if let expected = reentryFingerprint {
+                    guard expected.plan == gameFingerprint?.plan,
+                          cfgObj["appId"] == nil || cfgObj["appId"] as? String == session.launchInfo.appId
+                    else { throw HostLoadError("小游戏版本已变化，请重新打开。") }
+                    // A fresh entry must not re-submit a share, invitation or
+                    // parent task from the original one-time launch arguments.
+                    cfgObj["appLaunchInfo"] = ["path": "game.js", "query": [String: String](),
+                                               "scene": MiniProgramScene.discoveryRecent.rawValue] as [String: Any]
+                }
+                try await launchMiniGame(runtime, configuration: cfgObj)
+                return
+            }
+            guard reentryFingerprint == nil else { throw HostLoadError("小游戏入口已变化，请重新打开。") }
+            try await MiniProgramPublicLibStore.shared.preloadEssential(
+                sessionId: session.sessionId,
+                assetLoader: launchAssets
+            )
+            try await waitForForeground()
+            let store = MiniProgramPublicLibStore.shared
+            await store.loadCapabilities(sessionId: session.sessionId, assetLoader: launchAssets)
+            try await waitForForeground()
+            // A packaged SDK always wins. Never retry its failed operation via a different identity.
+            if store.text(for: "WACloud.js") != nil || cloud?.binding.game == true { revokeCloud() }
+            guard !isTornDown,!Task.isCancelled else { return }
+            let serviceJS = store.text(for: "WAServiceMainContext.js") ?? ""
+            let subContextJS = store.text(for: "WASubContext.js") ?? ""
+            self.waWebviewJS = store.text(for: "WAWebview.js") ?? ""
+            if displayPolicy.publicDisplayImages {
+                // The bundled view library prefixes WebP sources on pre-26 iOS.
+                // Our minimum WebKit decodes WebP natively; keep these images
+                // on the browser path instead of expanding native download grants.
+                self.waWebviewJS = self.waWebviewJS.replacingOccurrences(
+                    of: "this.webp&&a&&f&&ub<26&&(e=`webp${e}`),t(e)", with: "t(e)")
+            }
+            self.pageFrameHTML = store.text(for: "WAPageFrame.html") ?? "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><div></div></body></html>"
+
             let (vp, dpr) = currentViewportAndDPR()
             let supportsDarkMode = (cfgObj["darkmode"] as? Bool) ?? false
             let theme = currentTheme(supportsDarkMode: supportsDarkMode)
@@ -545,6 +760,7 @@ public final class MiniProgramDualRuntimeCoordinator {
             self.wxConfigDict = cfgObj
             let wxCfgJSON = Self.jsonString(cfgObj)
             await loadThemeConfig(from: cfgObj)
+            try await waitForForeground()
             refreshWindowMetrics()
 
             let sid = session.sessionId
@@ -655,6 +871,10 @@ public final class MiniProgramDualRuntimeCoordinator {
                 )
             }
 
+            if !session.launchInfo.isBuiltInDemo, session.launchInfo.localWxapkgBase64 == nil,
+               session.metadata.requestDomains?.isEmpty != false {
+                appendDiagnostic(kind: "warn", message: "WXA-NET：服务端请求域名列表为空，wx.request 将被拒绝。")
+            }
             let netMgr = MiniProgramNetworkManager(
                 fileSystem: fileSystem,
                 appId: session.launchInfo.appId,
@@ -691,35 +911,30 @@ public final class MiniProgramDualRuntimeCoordinator {
             }
 
             let entryRoute = normalizeRoute(rawLaunchPath)
-            let scriptPlan = try await fetchPageScriptPlan(route: entryRoute)
-            let page = await allocatePageInstance(isFirstPage: true)
-            guard !isTornDown, !Task.isCancelled else { page.teardown(); return }
-            guard page.isPreloaded else {
-                page.teardown()
-                throw HostLoadError(page.loadError ?? "小程序页面预加载失败")
-            }
+            let scriptPlan = try await fetchPageScriptPlan(route: entryRoute, launching: true)
             let normRoute = entryRoute
             let isTab = isTabBarRoute(normRoute)
-            pageStack = [page]
-            if isTab {
-                tabBarPages[normRoute] = page
+            var page = try await prepareEntryFrame()
+            for attempt in 0...1 {
+                pageStack = [page]
+                if isTab { tabBarPages[normRoute] = page }
+                updateNavigationUIState(route: normRoute, rawPath: fullLaunchURL, depth: 1)
+                page.renderer = scriptPlan.renderer
+                await page.loadRoute(
+                    route: normRoute, rawPath: fullLaunchURL, isTabBarPage: isTab,
+                    pageWindowConfig: pageWindowDict(for: normRoute), wxConfigDict: wxConfigDict,
+                    isFirstPage: true, scripts: scriptPlan.scripts, fontFaceRecords: globalFontFaceRecords,
+                    initialAssets: launchAssets
+                )
+                try await waitForForeground()
+                if page.isLoaded { break }
+                // The service has not seen this route yet. Rebuild only a
+                // reclaimed, uncommitted frame, never re-run App or Page.
+                guard attempt == 0, page.documentLost else {
+                    throw HostLoadError(page.loadError ?? "小程序入口加载失败")
+                }
+                page = try await prepareEntryFrame(id: page.webviewId)
             }
-            updateNavigationUIState(route: normRoute, rawPath: fullLaunchURL, depth: 1)
-
-            page.renderer = scriptPlan.renderer
-            await page.loadRoute(
-                route: normRoute,
-                rawPath: fullLaunchURL,
-                isTabBarPage: isTab,
-                pageWindowConfig: pageWindowDict(for: normRoute),
-                wxConfigDict: wxConfigDict,
-                isFirstPage: true,
-                scripts: scriptPlan.scripts,
-                fontFaceRecords: globalFontFaceRecords
-            )
-            guard !isTornDown else { return }
-
-            guard page.isLoaded else { throw HostLoadError(page.loadError ?? "小程序入口加载失败") }
             let separatedPlugins = wxConfigDict["separatedPlugins"] as? [[String: Any]] ?? []
             service.subscribeHandler(
                 event: "onSubPackageReady",
@@ -749,10 +964,11 @@ public final class MiniProgramDualRuntimeCoordinator {
                 routeId: nil
             )
             let routeJSON = Self.jsonString(routePayload)
+            lifecycleStarted = true
             service.subscribeHandler(event: "onAppRoute", paramsJSON: routeJSON, webviewId: page.webviewId)
             service.subscribeHandler(event: "onAppRouteDone", paramsJSON: routeJSON, webviewId: page.webviewId)
             deliverFetchEvents()
-
+            deliverMemoryWarningIfReady()
             monitorRender(page)
 
             Task { @MainActor [weak self] in
@@ -761,15 +977,335 @@ public final class MiniProgramDualRuntimeCoordinator {
                 await self.warmPreloadPage()
                 await self.triggerPreloadRuleIfNeeded(for: normRoute)
             }
-            updateTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(1500))
-                guard !Task.isCancelled else { return }
-                await self?.checkForBackgroundUpdate()
-            }
+            scheduleUpdateCheck()
         } catch {
             guard !isTornDown, !Task.isCancelled else { return }
             failLaunch(error.localizedDescription)
         }
+    }
+
+    private func prepareEntryFrame(id: Int? = nil) async throws -> MiniProgramPageViewInstance {
+        var pageID = id
+        for attempt in 0...1 {
+            try await waitForForeground()
+            let epoch = visibilityEpoch
+            let page = await allocatePageInstance(isFirstPage: true, restoringID: pageID)
+            do { try await waitForForeground() }
+            catch { page.teardown(); throw error }
+            if page.isPreloaded { return page }
+            page.teardown()
+            guard attempt == 0, epoch != visibilityEpoch || page.documentLost else {
+                throw HostLoadError(page.loadError ?? (isMiniGame ? "小游戏画布初始化失败。" : "小程序页面预加载失败"))
+            }
+            pageID = page.webviewId
+        }
+        throw CancellationError()
+    }
+
+    private func scheduleUpdateCheck() {
+        updateTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            await self?.checkForBackgroundUpdate()
+        }
+    }
+
+    /// A lost GPU surface does not imply that JS, workers or timers have
+    /// died. Re-read the private primary-canvas probe, never the message body.
+    /// Allow at most one outstanding check and one follow-up per document.
+    private func checkGameSurface(_ page: MiniProgramPageViewInstance) {
+        guard isMiniGame, lifecycleStarted, page.isLoaded, page === currentPage, page.acceptsDocumentEvents,
+              canRestoreDocument, !enteredBackground, state.webContentReady || state.gameSurfacePaused else { return }
+        if checkingGameSurface { recheckGameSurface = true; return }
+        checkingGameSurface = true
+        let epoch = visibilityEpoch
+        page.webView.evaluateJavaScript("globalThis.__ltGameProbe()") { [weak self, weak page] raw, _ in
+            guard let self, let page, self.currentPage === page, !self.isTornDown else { return }
+            self.checkingGameSurface = false
+            defer {
+                if self.recheckGameSurface {
+                    self.recheckGameSurface = false
+                    self.checkGameSurface(page)
+                }
+            }
+            guard epoch == self.visibilityEpoch, page.acceptsDocumentEvents,
+                  self.canRestoreDocument, !self.enteredBackground,
+                  let probe = MiniGameRuntime.FrameProbe(raw), probe.losses > 0 else { return }
+            if probe.needsRedraw {
+                self.waitForGameRedraw(page)
+            } else if probe.status == 1, self.state.gameSurfacePaused {
+                self.gameSurfaceDeadline?.cancel()
+                self.gameSurfaceDeadline = nil
+                self.state.gameReentryID = nil
+                self.state.gameSurfacePaused = false
+                self.state.webContentReady = true
+                #if os(iOS)
+                self.gameButtons.suspend(false)
+                #endif
+                self.appendDiagnostic(kind: "info", message: "小游戏已在原运行环境重新绘制画面。")
+            }
+        }
+    }
+
+    private func waitForGameRedraw(_ page: MiniProgramPageViewInstance) {
+        guard !state.gameSurfacePaused else { return }
+        state.gameSurfacePaused = true
+        state.webContentReady = false
+        #if os(iOS)
+        gameButtons.suspend(true)
+        #endif
+        appendDiagnostic(kind: "warn", message: "小游戏画布上下文丢失，等待原游戏重新绘制。")
+        // Keep accepting a late paint even after offering a manual restart.
+        gameSurfaceDeadline = Task { @MainActor [weak self, weak page] in
+            var seconds = 0
+            while seconds < 12 {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, let page, page === self.currentPage, !self.isTornDown,
+                      self.state.gameSurfacePaused, !Task.isCancelled else { return }
+                if self.canRestoreDocument, !self.enteredBackground { seconds += 1 }
+            }
+            guard let self, self.state.gameSurfacePaused, !Task.isCancelled else { return }
+            self.state.gameReentryID = UUID()
+        }
+    }
+
+    /// WebKit contained all game logic, workers and graphics. Retire those
+    /// objects immediately but keep the native package lease until the user
+    /// either closes the sheet or explicitly requests a fresh game instance.
+    private func offerGameReentry() {
+        guard isMiniGame, !isTornDown, gameFingerprint != nil else { return }
+        teardown()
+        state.loading = false
+        state.webContentReady = false
+        state.errorMessage = nil
+        state.gameReentryID = UUID()
+        appendDiagnostic(kind: "warn", message: "小游戏运行环境已停止，等待手动重新进入。")
+    }
+
+    /// No launcher, network retry, login or consent replay. Only the original
+    /// bound package may be read again. The replacement owns fresh UI state.
+    func replacementGame(for id: UUID, readiness: (@MainActor (String) -> MiniProgramForegroundStatus)?)
+        -> MiniProgramDualRuntimeCoordinator?
+    {
+        guard isMiniGame, isTornDown || (state.gameSurfacePaused && canRestoreDocument && !enteredBackground),
+              state.gameReentryID == id, state.session == session,
+              let gameFingerprint, !Task.isCancelled, !session.sessionId.isEmpty, !session.launchInfo.appId.isEmpty,
+              session.launchInfo.appId == session.metadata.appId, !closeRequested,
+              state.childLaunch == nil, state.embeddedChildLaunch == nil,
+              (readiness?(session.sessionId) ?? .ready) == .ready else { return nil }
+        state.gameReentryID = nil
+        if !isTornDown { teardown() }
+        let newState = MiniProgramRuntimeState(launch: session.launchInfo)
+        newState.session = session
+        newState.navigationTitle = state.navigationTitle
+        let next = MiniProgramDualRuntimeCoordinator(session: session, state: newState, assetLoader: assetLoader,
+                                                    bridgeHandler: bridgeHandler, onClose: onClose,
+                                                    onApplyUpdate: onApplyUpdate)
+        next.reentryFingerprint = gameFingerprint
+        next.packageReadiness = readiness
+        next.onChildReturnExtraData = onChildReturnExtraData
+        next.onOpenChannels = onOpenChannels
+        next.canChooseAttachments = canChooseAttachments
+        #if os(macOS)
+        next.usesPhoneViewForTesting = usesPhoneViewForTesting
+        #endif
+        return next
+    }
+
+    private func gameNetworkSnapshot() -> [String: Any] {
+        let current = snapshot.deviceState()
+        var fields: [String: Any] = ["networkType": current.network]
+        if let connected = current.connected { fields["isConnected"] = connected }
+        return fields
+    }
+
+    private func launchMiniGame(_ runtime: MiniGameRuntime, configuration: [String: Any]) async throws {
+        isMiniGame = true
+        if cloud?.binding.game != true || MiniProgramPublicLibStore.shared.text(for: "WACloud.js") != nil {
+            revokeCloud()
+        }
+        gameInteractions = MiniGameInteractions(session: session, configuration: configuration)
+        let scripts = try await runtime.sources(sessionID: session.sessionId, loader: launchAssets)
+        // Older plans bind only byte counts. Also bind their actual modules
+        // to this session, before loading plugins or executing any new code.
+        if !runtime.hasDigests {
+            gameFingerprint?.legacyScripts = scripts.mapValues { Data(SHA256.hash(data: Data($0.utf8))) }
+            if let expected = reentryFingerprint, expected != gameFingerprint {
+                throw HostLoadError("小游戏脚本已变化，请重新打开。")
+            }
+        }
+        try await waitForForeground()
+        let prepared = try await runtime.plugins.load(sessionID: session.sessionId, loader: launchAssets)
+        try await waitForForeground()
+        gamePackages = runtime.packages
+        let resources = try await runtime.packages.prepare(sessionID: session.sessionId, loader: launchAssets)
+        try await waitForForeground()
+        for message in prepared.warnings { appendDiagnostic(kind: "warn", message: message) }
+        let (vp, scale) = currentViewportAndDPR()
+        snapshot.setMetrics(viewport: vp, pixelRatio: scale, theme: currentTheme(supportsDarkMode: false))
+        refreshSystemStatus()
+        let sdk = configuration["SDKVersion"] as? String ?? ""
+        let version = configuration["envVersion"] as? String ?? "release"
+        let appId = session.launchInfo.appId
+        wxConfigDict = [
+            "appId": appId, "SDKVersion": sdk, "envVersion": version,
+            "global": [
+                "window": [
+                    "navigationStyle": "custom", "pageOrientation": runtime.orientation,
+                    "backgroundColor": "#000000", "navigationBarTextStyle": "white",
+                ]
+            ],
+        ]
+        pageFrameHTML = MiniGameRuntime.html
+        waWebviewJS = MiniGameBootstrap.source
+        networkManager = MiniProgramNetworkManager(
+            fileSystem: fileSystem, appId: appId, appVersion: session.metadata.appVersion, metadata: session.metadata
+        ) { [weak self] event, fields in
+            let json = Self.jsonString(fields)
+            Task { @MainActor [weak self] in
+                guard let self, !self.isTornDown, self.isMiniGame else { return }
+                self.currentPage?.subscribeHandler(event: event, paramsJSON: json)
+            }
+        }
+        let page = try await prepareEntryFrame()
+        page.route = "game.js"
+        page.rawPath = page.route
+        page.gameStorageReply = { [weak self, weak page] text in
+            guard let self, let page, self.currentPage === page, page.acceptsDocumentEvents, self.isMiniGame,
+                  !self.enteredBackground, self.canRestoreDocument, !Task.isCancelled else { return false }
+            return MiniGameStorage.apply(text, to: self.kvStore, duringHide: false)
+        }
+        page.gameFileReply = { [weak self, weak page] text in
+            guard let self, let page, self.currentPage === page, self.isMiniGame, !self.isTornDown,
+                !self.enteredBackground, !Task.isCancelled
+            else { return nil }
+            let reply = await self.fileSystem.gameFileReply(text)
+            guard self.currentPage === page, !self.enteredBackground, !self.isTornDown, !Task.isCancelled else {
+                return nil
+            }
+            return reply
+        }
+        page.pageNetwork = networkManager
+        page.pageWindowConfig = ["pageOrientation": runtime.orientation, "navigationStyle": "custom"]
+        pageStack = [page]
+        updateNavigationUIState(route: page.route, rawPath: page.rawPath, depth: 1)
+        state.showHomeButton = false
+        state.tabBarHidden = true
+        #if os(iOS)
+        page.webView.scrollView.isScrollEnabled = false
+        page.webView.isMultipleTouchEnabled = true
+        #endif
+        var launch = configuration["appLaunchInfo"] as? [String: Any] ?? [:]
+        launch["path"] = page.route
+        var system = buildSystemInfoDict(event: "getSystemInfoSync")
+        system["SDKVersion"] = sdk
+        var info: [String: Any] = [
+            "launch": launch, "system": system, "app": buildAppBaseInfoDict(event: "getAppBaseInfo"),
+            "device": buildDeviceInfoDict(event: "getDeviceInfo"),
+            "window": buildWindowInfoDict(event: "getWindowInfo"),
+            "menu": handleSyncJSAPI(event: "getMenuButtonBoundingClientRect", params: [:]) ?? [:],
+            "account": [
+                "miniProgram": ["appId": appId, "envVersion": version, "version": String(session.metadata.appVersion)]
+            ],
+            "hidden": enteredBackground, "network": gameNetworkSnapshot(),
+            "features": gameInteractions?.available.sorted() ?? [], "resources": resources,
+        ]
+        if let binding = cloud?.binding, binding.game {
+            info["cloud"] =
+                [
+                    "env": binding.endpoint.env, "features": binding.supported.sorted(),
+                    "snapshotWatch": binding.allowSnapshotWatch,
+                ] as [String: Any]
+        }
+        // A page process stuck evaluating a package can never answer a frame
+        // probe. Keep a separate deadline on the native side, paused when hidden.
+        gameStartupWatchdog = Task { @MainActor [weak self, weak page] in
+            var seconds = 0
+            while seconds < 20 {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, let page, self.currentPage === page, !self.isTornDown,
+                    !self.state.webContentReady
+                else { return }
+                if !self.enteredBackground, self.canRestoreDocument { seconds += 1 }
+            }
+            guard let self, let page, self.currentPage === page else { return }
+            self.failLaunch("小游戏启动超时，未收到画布响应。")
+        }
+        page.isLoaded = true
+        lifecycleStarted = true
+        try await runtime.start(page: page, scripts: scripts, info: info, storage: kvStore, prepared: prepared) {
+            [weak self] kind, message in
+            guard let self, !self.isTornDown else { return }
+            self.appendDiagnostic(kind: kind, message: message)
+        }
+        guard currentPage === page, !isTornDown, !Task.isCancelled else { return }
+        appendDiagnostic(kind: "info", message: "小游戏入口 game.js 已执行，等待画布首帧。")
+        deliverMemoryWarningIfReady()
+        monitorRender(page)
+        if !session.launchInfo.isBuiltInDemo && session.launchInfo.localWxapkgBase64 == nil {
+            scheduleUpdateCheck()
+        }
+    }
+
+    // One delayed sample, never a readiness gate. A new document, a pause,
+    // or a closed game invalidates it; do not log URLs or inspect image data.
+    private func checkStartupImages(_ page: MiniProgramPageViewInstance, first: String) {
+        let epoch = visibilityEpoch
+        Task { @MainActor [weak self, weak page] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let webView = page?.webView, self?.visibilityEpoch == epoch, self?.currentPage === page,
+                  self?.canRestoreDocument == true, self?.enteredBackground == false,
+                  page?.acceptsDocumentEvents == true else { return }
+            let data = try? await webView.evaluateJavaScript("globalThis.__ltGameProbe()")
+            guard let self, let page, self.visibilityEpoch == epoch, self.currentPage === page,
+                  self.canRestoreDocument, !self.enteredBackground, page.acceptsDocumentEvents,
+                  let sample = MiniGameRuntime.FrameProbe(data), sample.imageSummary != first else { return }
+            self.appendDiagnostic(kind: "info", message: "小游戏首帧后：\(sample.imageSummary)。")
+        }
+    }
+
+    private func awaitGameFrame(_ page: MiniProgramPageViewInstance) async -> RenderResult {
+        var attempts = 0
+        var last: MiniGameRuntime.FrameProbe?
+        while attempts < 60 {
+            guard !isTornDown, !Task.isCancelled, currentPage === page, page.isLoaded else {
+                return .failed("小游戏启动已中止。")
+            }
+            if !canRestoreDocument {
+                do { try await waitForForeground() } catch { return .failed("小游戏启动已中止。") }
+                continue
+            }
+            if !enteredBackground {
+                let epoch = visibilityEpoch
+                attempts += 1
+                let data = try? await page.webView.evaluateJavaScript("globalThis.__ltGameProbe()")
+                guard currentPage === page, !isTornDown, !Task.isCancelled else { return .failed("小游戏启动已中止。") }
+                if enteredBackground || epoch != visibilityEpoch { attempts -= 1; continue }
+                if let probe = MiniGameRuntime.FrameProbe(data) {
+                    last = probe
+                    if probe.needsRedraw, probe.losses > 0 {
+                        gameStartupWatchdog?.cancel()
+                        gameStartupWatchdog = nil
+                        waitForGameRedraw(page)
+                        checkGameSurface(page)
+                        return .paused
+                    }
+                    if probe.status < 0 { return .failed(MiniGameRuntime.message(for: probe.status)) }
+                    if probe.status == 1 {
+                        gameStartupWatchdog?.cancel()
+                        gameStartupWatchdog = nil
+                        appendDiagnostic(kind: "info", message: "小游戏画布已提交首帧。\(probe.summary)")
+                        if probe.hasUnsettledImages { checkStartupImages(page, first: probe.imageSummary) }
+                        return .ready
+                    }
+                    if attempts == 6 || attempts == 26 || attempts == 60 {
+                        appendDiagnostic(kind: "info", message: "小游戏等待首帧：\(probe.summary)")
+                    }
+                }
+            }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return .failed("小游戏启动已中止。") }
+        }
+        return .failed(last?.timeout ?? "小游戏入口已执行，但未收到画布状态。")
     }
 
     private struct HostLoadError: LocalizedError {
@@ -787,9 +1323,14 @@ public final class MiniProgramDualRuntimeCoordinator {
         teardown()
     }
 
+    private enum RenderResult {
+        case ready, redirect, paused, failed(String)
+    }
+
     /// A successful script evaluation is not sufficient: wait for a real
     /// service entry and a rendered view (or a positively completed web-view).
-    private func renderProblem(_ page: MiniProgramPageViewInstance) async -> String? {
+    private func awaitRender(_ page: MiniProgramPageViewInstance) async -> RenderResult {
+        if isMiniGame { return await awaitGameFrame(page) }
         let root = subpackages.compactMap { item -> String? in
             guard let name = (item["root"] as? String)?.trimmingCharacters(in:CharacterSet(charactersIn:"/")),
                   !name.isEmpty, page.route.hasPrefix(name + "/") else { return nil }
@@ -803,41 +1344,69 @@ public final class MiniProgramDualRuntimeCoordinator {
         let lazy = wxConfigDict["isLazyLoad"] as? Bool == true
         var attempts = 0
         while attempts < 60 {
-            guard currentPage === page, !isTornDown, !Task.isCancelled else { return "页面切换已取消" }
-            guard page.isLoaded, page.loadError == nil else { return page.loadError ?? "页面进程已停止" }
+            guard currentPage === page, !isTornDown, !Task.isCancelled else { return .failed("页面切换已取消") }
+            guard page.isLoaded, page.loadError == nil else { return .failed(page.loadError ?? "页面进程已停止") }
+            if !canRestoreDocument {
+                do { try await waitForForeground() } catch { return .failed("页面切换已取消") }
+                continue
+            }
             if !enteredBackground {
+                let epoch = visibilityEpoch
                 attempts += 1
                 if !serviceEntries.contains(entry) {
                     let status = await serviceRuntime?.packageState(root:entry, lazy:lazy)
-                    if status == false { return "小程序服务入口脚本缺失或执行失败，请重试。" }
+                    if epoch != visibilityEpoch || !canRestoreDocument { attempts -= 1; continue }
+                    if status == false { return .failed("小程序服务入口脚本缺失或执行失败，请重试。") }
                     if status == true { serviceEntries.insert(entry) }
                 }
                 if let root, !independent, !serviceEntries.contains(root) {
                     let status = await serviceRuntime?.packageState(root:root, lazy:moduleUsesLazyScripts["/\(root)/"] ?? lazy)
-                    if status == false { return "分包服务脚本执行失败：\(root.prefix(100))" }
+                    if epoch != visibilityEpoch || !canRestoreDocument { attempts -= 1; continue }
+                    if status == false { return .failed("分包服务脚本执行失败：\(root.prefix(100))") }
                     if status == true { serviceEntries.insert(root) }
                 }
                 if serviceEntries.contains(entry) {
+                    if firstPaintRedirect != nil { return .redirect }
                     let rendered = await page.hasRenderedContent()
+                    guard currentPage === page, page.isLoaded, !Task.isCancelled else { return .failed("页面切换已取消") }
+                    if epoch != visibilityEpoch || !canRestoreDocument { attempts -= 1; continue }
                     if let embedded = state.embeddedWebView, embedded.hostWebviewId == page.webviewId {
-                        if let error = embedded.loadFailure { return error }
-                        if embedded.finishedSuccessfully && !embedded.loading { return nil }
-                    } else if rendered { return nil }
+                        if embedded.processLost { return .paused }
+                        if let error = embedded.loadFailure { return .failed(error) }
+                        if embedded.finishedSuccessfully && !embedded.loading {
+                            page.restoreViewportAfterPaint()
+                            return .ready
+                        }
+                    } else if rendered {
+                        page.restoreViewportAfterPaint()
+                        return .ready
+                    }
                 }
             }
-            do { try await Task.sleep(for:.milliseconds(200)) } catch { return "页面切换已取消" }
+            do { try await Task.sleep(for:.milliseconds(200)) } catch { return .failed("页面切换已取消") }
         }
-        return serviceEntries.contains(entry) ? "页面未能完成渲染，请重试或打开备用网页。" : "小程序服务入口未能启动，请重试。"
+        if firstPaintRedirect != nil, serviceEntries.contains(entry) { return .redirect }
+        if page.awaitingRecoveredPaint, currentPage === page, page.isLoaded, !Task.isCancelled {
+            // Keep the original service even when a replacement document
+            // loaded its scripts successfully but produced no first paint.
+            page.abandonUnpaintedDocument()
+            documentWasLost(page, missedPaint: true)
+            return .paused
+        }
+        return .failed(serviceEntries.contains(entry) ? "页面未能完成渲染，请重试或打开备用网页。" : "小程序服务入口未能启动，请重试。")
     }
 
     private func monitorRender(_ page: MiniProgramPageViewInstance) {
         renderCheck?.cancel()
         renderCheck = Task { @MainActor [weak self, weak page] in
             guard let self, let page else { return }
-            let failure = await self.renderProblem(page)
+            let result = await self.awaitRender(page)
             guard !self.isTornDown, self.currentPage === page, !Task.isCancelled else { return }
-            if let failure { self.failLaunch(failure) }
-            else {
+            switch result {
+            case .failed(let failure): self.failLaunch(failure)
+            case .redirect: return
+            case .paused: self.state.loading = false
+            case .ready:
                 self.state.webContentReady = true
                 self.state.loading = false
             }
@@ -847,6 +1416,35 @@ public final class MiniProgramDualRuntimeCoordinator {
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        exitCheckpoint?.cancel()
+        exitCheckpoint = nil
+        saveWindow.cancel()
+        gameSurfaceDeadline?.cancel()
+        gameSurfaceDeadline = nil
+        state.gameSurfacePaused = false
+        state.gameReentryID = nil
+        gameSave?.finish()
+        gameSave = nil
+        gameSaveDeadline?.cancel()
+        gameSaveDeadline = nil
+        visibilityEpoch = UUID()
+        releaseForegroundWaiters()
+        visibleRecovery?.cancel()
+        visibleRecovery = nil
+        packageReadiness = nil
+        state.viewRecoveryPendingRetry = false
+        if isMiniGame {
+            gameInteractions = nil
+            gamePackages?.close()
+            gamePackages = nil
+            #if os(iOS)
+            gameButtons.clear()
+            #endif
+            currentPage?.webView.evaluateJavaScript("globalThis.__ltStopGame?.()", completionHandler: nil)
+        }
+        gameStartupWatchdog?.cancel()
+        gameStartupWatchdog = nil
+        revokeCloud()
         cancelAttachmentChoice()
         updateTask?.cancel()
         updateTask = nil
@@ -874,8 +1472,7 @@ public final class MiniProgramDualRuntimeCoordinator {
         for p in allLivePages {
             p.teardown()
         }
-        preloadedPage?.teardown()
-        preloadedPage = nil
+        discardSpareView()
         pageStack.removeAll()
         tabBarPages.removeAll()
         packageFileCache.removeAll()
@@ -926,11 +1523,15 @@ public final class MiniProgramDualRuntimeCoordinator {
     }
 
     @discardableResult
-    private func enqueueRouteTransition(_ operation: @escaping @MainActor () async -> Bool) async -> Bool {
+    private func enqueueRouteTransition(
+        restoring: Bool = false, _ operation: @escaping @MainActor () async -> Bool
+    ) async -> Bool {
         let previous = pendingRouteTail
+        let epoch = visibilityEpoch
         let current = Task { @MainActor in
             _ = await previous?.value
-            guard !self.isTornDown, !Task.isCancelled else { return false }
+            guard !self.isTornDown, !Task.isCancelled, self.visibilityEpoch == epoch,
+                  self.canRestoreDocument, restoring || !self.enteredBackground else { return false }
             return await operation()
         }
         pendingRouteTail = current
@@ -939,6 +1540,11 @@ public final class MiniProgramDualRuntimeCoordinator {
 
     @discardableResult
     public func clearAllCaches() -> Bool {
+        exitCheckpoint?.cancel()
+        exitCheckpoint = nil
+        let interruptedSave = gameSave
+        interruptedSave?.finish()
+        revokeCloud()
         networkManager?.clearCookies()
         for page in allLivePages { page.pageNetwork?.clearCookies() }
         workerManager?.clearCookies()
@@ -952,17 +1558,53 @@ public final class MiniProgramDualRuntimeCoordinator {
         let data = kvStore.clearAll()
         let sdk = globalKVStore.clearAll()
         let files = fileSystem.clearAll()
+        if isMiniGame {
+            // Clear the WebKit mirror, including the pre-hide rollback map,
+            // before sending a failure or allowing onShow to run again.
+            currentPage?.evaluateJS("globalThis.__ltClearGameStorage?.();void 0;")
+            if let interruptedSave { finishGameSave(interruptedSave, page: currentPage, cleared: true) }
+        }
         return grants && data && sdk && files
     }
 
     // MARK: - Host-Driven Actions
 
+    /// Native, script and embedded back actions wait for a reclaimed parent
+    /// before popping the child. An interrupted prepare never changes depth.
+    @discardableResult
+    func backWhenReady(delta: Int = 1, routeId: Any? = nil,
+                       source: MiniProgramRuntimeState.EmbeddedWebViewState? = nil) async -> Bool {
+        guard delta > 0, let origin = currentPage, !enteredBackground else { return false }
+        let epoch = visibilityEpoch
+        return await enqueueRouteTransition { [weak self] in
+            guard let self, self.currentPage === origin, self.pageStack.count > 1 else { return false }
+            if let source, !self.isActiveEmbed(source) { return false }
+            let position = self.pageStack.count - 1 - min(delta, self.pageStack.count - 1)
+            let target = self.pageStack[position]
+            let restoring = target.documentLost
+            if restoring {
+                guard await self.restoreDocument(target) != nil, epoch == self.visibilityEpoch,
+                      self.currentPage === origin else { return false }
+            }
+            if let source, !self.isActiveEmbed(source) { return false }
+            guard self.navigateBack(delta: delta, routeId: routeId) else { return false }
+            if restoring, let active = self.currentPage {
+                self.state.webContentReady = false
+                self.state.loading = true
+                self.monitorRender(active)
+            }
+            return true
+        }
+    }
+
     @discardableResult
     public func navigateBack(delta: Int = 1, routeId: Any? = nil) -> Bool {
-        guard !isTornDown, !transitionPending, delta > 0, pageStack.count > 1 else { return false }
+        guard canRestoreDocument, !enteredBackground, !transitionPending, delta > 0, pageStack.count > 1 else { return false }
         let count = min(delta, pageStack.count - 1)
         let destination = pageStack[pageStack.count - 1 - count]
         guard destination.isLoaded else { return false }
+        renderCheck?.cancel()
+        state.viewRecoveryPendingRetry = false
         cancelPicker()
         let removed = Array(pageStack.suffix(count))
         pageStack.removeLast(count)
@@ -995,6 +1637,7 @@ public final class MiniProgramDualRuntimeCoordinator {
     }
 
     private func releasePage(_ page: MiniProgramPageViewInstance) {
+        restoredThisReturn.remove(page.webviewId)
         state.nativeMaps.removeAll { $0.hostWebviewId == page.webviewId }
         pendingHTMLWebViewIdByPage.removeValue(forKey: page.webviewId)
         page.teardown()
@@ -1037,51 +1680,83 @@ public final class MiniProgramDualRuntimeCoordinator {
         return pages.isEmpty && configs.isEmpty
     }
 
+    private func prepareDestination(type: String, url: String) async -> MiniProgramPageViewInstance? {
+        guard !url.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("?") else { return nil }
+        let prior = currentPage
+        let epoch = visibilityEpoch
+        let resolved = MiniProgramPolicy.resolveRouteURL(url, relativeTo: prior?.route)
+        let route = normalizeRoute(resolved)
+        let isTab = isTabBarRoute(route)
+        guard Self.validDestination(type: type, route: route, isTab: isTab, depth: pageStack.count),
+              isDeclaredRoute(route) else {
+            appendDiagnostic(kind: "warn", message: "\(type): 无效页面、层级或标签页")
+            return nil
+        }
+        let raw = type == "switchTab" ? route : resolved
+        let page: MiniProgramPageViewInstance
+        if type == "switchTab", let cached = tabBarPages[route] {
+            if cached.documentLost { return await restoreDocument(cached) }
+            guard cached.isLoaded else { return nil }
+            page = cached
+        } else {
+            do {
+                try await ensureSubpackageReadyIfNeeded(for: route)
+                guard epoch == visibilityEpoch, canRestoreDocument, !enteredBackground else { return nil }
+                let plan = try await fetchPageScriptPlan(route: route)
+                guard epoch == visibilityEpoch, canRestoreDocument, !enteredBackground, !Task.isCancelled else { return nil }
+                let candidate = await allocatePageInstance(isFirstPage: false)
+                guard candidate.isPreloaded, epoch == visibilityEpoch, canRestoreDocument, !enteredBackground else {
+                    candidate.teardown()
+                    throw HostLoadError(candidate.loadError ?? "页面预加载失败")
+                }
+                stagingPage = candidate
+                defer { stagingPage = nil }
+                candidate.renderer = plan.renderer
+                await candidate.loadRoute(
+                    route: route, rawPath: raw, isTabBarPage: isTab,
+                    pageWindowConfig: pageWindowDict(for: route), wxConfigDict: wxConfigDict,
+                    isFirstPage: false, scripts: plan.scripts, fontFaceRecords: globalFontFaceRecords
+                )
+                if candidate.packageEnded {
+                    candidate.teardown()
+                    throw MiniProgramAssetError.sessionEnded
+                }
+                guard candidate.isLoaded, epoch == visibilityEpoch, canRestoreDocument, !enteredBackground,
+                      currentPage === prior, !Task.isCancelled else {
+                    candidate.teardown()
+                    throw HostLoadError(candidate.loadError ?? "页面切换已取消")
+                }
+                page = candidate
+            } catch MiniProgramAssetError.sessionEnded {
+                // A detached package cannot serve another route. Offer the
+                // existing explicit relaunch action instead of looping on taps.
+                if epoch == visibilityEpoch, canRestoreDocument { failLaunch(MiniProgramAssetError.sessionEnded.localizedDescription) }
+                return nil
+            } catch {
+                if epoch == visibilityEpoch, canRestoreDocument { appendDiagnostic(kind: "error", message: error.localizedDescription) }
+                return nil
+            }
+        }
+        return page
+    }
+
     /// Prepare off-stack. On failure the previous page, cached tabs and depth are untouched.
-    private func transition(type: String, url: String, routeId: Any?) async -> Bool {
+    private func transition(type: String, url: String, routeId: Any?,
+                            source: MiniProgramRuntimeState.EmbeddedWebViewState? = nil) async -> Bool {
         await enqueueRouteTransition { [weak self] in
-            guard let self, !url.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("?") else { return false }
+            guard let self else { return false }
+            if let source, !self.isActiveEmbed(source) { return false }
+            let epoch = self.visibilityEpoch
             let prior = self.currentPage
-            let resolved = MiniProgramPolicy.resolveRouteURL(url, relativeTo: prior?.route)
-            let route = self.normalizeRoute(resolved)
-            let isTab = self.isTabBarRoute(route)
-            guard Self.validDestination(type: type, route: route, isTab: isTab, depth: self.pageStack.count),
-                  self.isDeclaredRoute(route) else {
-                self.appendDiagnostic(kind: "warn", message: "\(type): 无效页面、层级或标签页")
+            guard prior?.documentLost != true,
+                  var page = await self.prepareDestination(type: type, url: url) else { return false }
+            guard epoch == self.visibilityEpoch, self.canRestoreDocument, !self.enteredBackground,
+                  self.currentPage === prior, prior?.documentLost != true else {
+                if !self.allLivePages.contains(where: { $0 === page }) { page.teardown() }
                 return false
             }
-            let raw = type == "switchTab" ? route : resolved
-            let page: MiniProgramPageViewInstance
-            if type == "switchTab", let cached = self.tabBarPages[route], cached.isLoaded {
-                page = cached
-            } else {
-                do {
-                    try await self.ensureSubpackageReadyIfNeeded(for: route)
-                    let plan = try await self.fetchPageScriptPlan(route: route)
-                    guard !self.isTornDown, !Task.isCancelled else { return false }
-                    let candidate = await self.allocatePageInstance(isFirstPage: false)
-                    guard candidate.isPreloaded, !self.isTornDown else {
-                        candidate.teardown()
-                        throw HostLoadError(candidate.loadError ?? "页面预加载失败")
-                    }
-                    self.stagingPage = candidate
-                    defer { self.stagingPage = nil }
-                    candidate.renderer = plan.renderer
-                    await candidate.loadRoute(
-                        route: route, rawPath: raw, isTabBarPage: isTab,
-                        pageWindowConfig: self.pageWindowDict(for: route), wxConfigDict: self.wxConfigDict,
-                        isFirstPage: false, scripts: plan.scripts, fontFaceRecords: self.globalFontFaceRecords
-                    )
-                    guard candidate.isLoaded, !self.isTornDown, self.currentPage === prior, !Task.isCancelled else {
-                        candidate.teardown()
-                        throw HostLoadError(candidate.loadError ?? "页面切换已取消")
-                    }
-                    page = candidate
-                } catch {
-                    if !self.isTornDown { self.appendDiagnostic(kind: "error", message: error.localizedDescription) }
-                    return false
-                }
-            }
+            let route = page.route
+            let isTab = page.isTabBarPage
             let old = self.allLivePages
             let previousStack = self.pageStack
             let previousTabs = self.tabBarPages
@@ -1090,7 +1765,15 @@ public final class MiniProgramDualRuntimeCoordinator {
             let wasReady = self.state.webContentReady
             self.renderCheck?.cancel()
             self.transitionPending = true
-            defer { self.transitionPending = false }
+            var redirects: [FirstPaintRedirect] = []
+            var committed = false
+            defer {
+                self.transitionPending = false
+                if let pending = self.firstPaintRedirect { redirects.append(pending) }
+                self.firstPaintRedirect = nil
+                let result = Self.jsonString(["errMsg": committed ? "redirectTo:ok" : "redirectTo:fail page unavailable"])
+                for redirect in redirects { redirect.reply(result) }
+            }
             if prior !== page {
                 self.cancelPicker()
                 prior?.suspendMedia()
@@ -1106,16 +1789,51 @@ public final class MiniProgramDualRuntimeCoordinator {
                 self.tabBarPages = isTab ? [route: page] : [:]
                 self.pageStack = [page]
             case "redirectTo":
-                _ = self.pageStack.popLast()
+                // redirectTo unloads the service Page, unlike switchTab which only
+                // hides it. Its old DOM must not satisfy a later first-paint check.
+                // previousTabs keeps the view alive for rollback until commit.
+                if let replaced = self.pageStack.popLast(), self.tabBarPages[replaced.route] === replaced {
+                    self.tabBarPages.removeValue(forKey: replaced.route)
+                }
                 self.pageStack.append(page)
             default:
                 self.pageStack.append(page)
             }
-            self.publishRoute(page, raw: raw, type: type, id: routeId)
-            // Keep the previous stack, including the replaced page on redirect,
-            // alive until the destination actually paints. Do not announce JS
-            // success or retire the prior web views on an empty document.
-            let failure = await self.renderProblem(page)
+            self.publishRoute(page, raw: type == "switchTab" ? route : page.rawPath, type: type, id: routeId)
+            // An empty landing page can redirect from onLoad. Waiting for its
+            // first paint before dequeuing redirectTo would deadlock. Replace
+            // only the provisional top; keep the original rollback snapshot.
+            var failure: String?
+            while true {
+                let result = await self.awaitRender(page)
+                if case .paused = result { break }
+                if page.documentLost, self.currentPage === page, !self.isTornDown {
+                    // onAppRoute has already committed in the SDK. A pop or a
+                    // replacement here would re-run the previous JS lifecycle.
+                    guard let restored = await self.recoverDuringTransition(page) else { break }
+                    page = restored
+                    continue
+                }
+                if case .failed(let message) = result {
+                    failure = message
+                    break
+                }
+                guard let redirect = self.firstPaintRedirect else { break }
+                // Bound chains even if a page redirects back to itself with new query parameters.
+                guard !self.isTornDown, !Task.isCancelled, redirects.count < 8,
+                      let target = await self.prepareDestination(type: "redirectTo", url: redirect.url) else {
+                    failure = "页面重定向失败，请重试。"
+                    break
+                }
+                redirects.append(redirect)
+                self.firstPaintRedirect = nil
+                self.cancelPicker()
+                self.currentRefreshEnded()
+                self.pageStack[self.pageStack.count - 1] = target
+                self.releasePage(page)
+                page = target
+                self.publishRoute(page, raw: page.rawPath, type: "redirectTo", id: redirect.routeId)
+            }
             guard !self.isTornDown else {
                 for item in old { self.releasePage(item) }
                 return false
@@ -1147,13 +1865,21 @@ public final class MiniProgramDualRuntimeCoordinator {
                 if !wasReady { self.monitorRender(prior) }
                 return false
             }
-            self.state.webContentReady = true
+            committed = true
+            self.suppressPreload = false
+            self.state.viewRecoveryPendingRetry = page.documentLost
+            self.state.webContentReady = !page.documentLost && self.state.embeddedWebView?.processLost != true
             self.state.loading = false
             let live = Set(self.allLivePages.map(ObjectIdentifier.init))
             for item in old where !live.contains(ObjectIdentifier(item)) { self.releasePage(item) }
+            guard !page.documentLost else {
+                self.appendDiagnostic(kind: "warn", message: "当前页视图恢复未完成，保留页面栈等待重试。")
+                return true
+            }
+            let finalRoute = page.route
             Task { @MainActor [weak self] in
                 await self?.warmPreloadPage()
-                await self?.triggerPreloadRuleIfNeeded(for: route)
+                await self?.triggerPreloadRuleIfNeeded(for: finalRoute)
             }
             return true
         }
@@ -1248,6 +1974,10 @@ public final class MiniProgramDualRuntimeCoordinator {
 
     public func notifyServiceEvent(event: String, paramsJSON: String) {
         guard !isTornDown, !enteredBackground || !["onUserCaptureScreen", "onKeyboardHeightChange"].contains(event) else { return }
+        if isMiniGame, event == "onNetworkStatusChange" || event == "onMemoryWarningReceive", !enteredBackground {
+            currentPage?.subscribeHandler(event: event, paramsJSON: paramsJSON)
+            return
+        }
         if event == "onKeyboardHeightChange", let page = currentPage {
             MiniProgramPageText.keyboardFrame(paramsJSON, page: page)
         }
@@ -1422,6 +2152,7 @@ public final class MiniProgramDualRuntimeCoordinator {
             return fail("cancelled")
         }
         let reader = MiniProgramNDEFReader(
+            filters: Set(params["filters"] as? [String] ?? []),
             current: { [weak self, weak page] in
                 guard let self, let page else { return false }
                 return !self.isTornDown && !self.enteredBackground && self.currentPage === page
@@ -1514,32 +2245,325 @@ public final class MiniProgramDualRuntimeCoordinator {
         #endif
     }
 
-    public func notifyAppForeground() {
+    // MARK: - Reattach a rendering document without relaunching the service
+
+    private var canRestoreDocument: Bool {
+        !isTornDown && foregroundRequested && returnStatus == .ready
+            && (packageReadiness?(session.sessionId) ?? .ready) == .ready
+            && state.childLaunch == nil && state.embeddedChildLaunch == nil
+    }
+
+    private func documentWasLost(_ page: MiniProgramPageViewInstance, missedPaint: Bool = false) {
+        guard !isTornDown, allLivePages.contains(where: { $0 === page }) else { return }
+        // Keep only the logical page in the SDK stack. A later JavaScript
+        // callback for the old document must not reach the same ID's new view.
+        state.nativeMaps.removeAll { $0.hostWebviewId == page.webviewId }
+        pendingHTMLWebViewIdByPage.removeValue(forKey: page.webviewId)
+        state.pageStackRevision &+= 1
+        guard lifecycleStarted, currentPage === page else { return }
+        guard !closeRequested else { return }
+        if isMiniGame { offerGameReentry(); return }
+        renderCheck?.cancel()
+        gameStartupWatchdog?.cancel()
+        state.webContentReady = false
+        if missedPaint {
+            state.viewRecoveryPendingRetry = true
+            state.loading = false
+            appendDiagnostic(kind: "warn", message: "未检测到恢复后的首帧，可单独重试当前页。")
+            return
+        }
+        state.loading = true
+        appendDiagnostic(kind: "warn", message: "页面视图已被系统回收，保留小程序服务和页面栈。")
+        scheduleVisibleRecovery()
+    }
+
+    func retryVisiblePage() {
+        guard canRestoreDocument, state.viewRecoveryPendingRetry, let page = currentPage, page.documentLost else { return }
+        restoredThisReturn.remove(page.webviewId)
+        state.viewRecoveryPendingRetry = false
+        scheduleVisibleRecovery()
+    }
+
+    private func scheduleVisibleRecovery() {
+        guard canRestoreDocument, let page = currentPage, page.documentLost, !transitionPending,
+              visibleRecovery == nil, !state.viewRecoveryPendingRetry else { return }
+        guard !isMiniGame, serviceRuntime != nil, page.renderer != nil else {
+            failLaunch("页面运行环境已停止，请手动重试以重新打开。")
+            return
+        }
+        guard restoredThisReturn.insert(page.webviewId).inserted else {
+            state.viewRecoveryPendingRetry = true
+            state.loading = false
+            return
+        }
+        let epoch = visibilityEpoch
+        state.loading = true
+        visibleRecovery = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let success = await self.enqueueRouteTransition(restoring: true) {
+                guard self.visibilityEpoch == epoch, self.currentPage === page else { return false }
+                return await self.restoreDocument(page) != nil
+            }
+            self.visibleRecovery = nil
+            guard !self.isTornDown, !Task.isCancelled else { return }
+            if success, let active = self.currentPage, active.webviewId == page.webviewId,
+               !active.documentLost, !self.transitionPending {
+                if self.canRestoreDocument { self.notifyAppForeground() }
+                self.monitorRender(active)
+            } else if self.currentPage === page {
+                if self.visibilityEpoch != epoch || !self.canRestoreDocument {
+                    self.restoredThisReturn.remove(page.webviewId)
+                    self.scheduleVisibleRecovery()
+                } else {
+                    self.state.viewRecoveryPendingRetry = true
+                    self.state.loading = false
+                    self.appendDiagnostic(kind: "warn", message: "页面视图暂时无法恢复，可单独重试当前页。")
+                }
+            } else {
+                self.scheduleVisibleRecovery()
+            }
+        }
+    }
+
+    // Called only while the route queue already belongs to transition().
+    // Never enqueue recursively. A second suspension invalidates just the
+    // in-flight document; a genuine failure leaves the retry to the user.
+    private func recoverDuringTransition(_ old: MiniProgramPageViewInstance) async -> MiniProgramPageViewInstance? {
+        while currentPage === old, !isTornDown, !Task.isCancelled {
+            do { try await waitForForeground() } catch { return nil }
+            let epoch = visibilityEpoch
+            guard restoredThisReturn.insert(old.webviewId).inserted else { return nil }
+            if let page = await restoreDocument(old) {
+                notifyAppForeground()
+                return page
+            }
+            if epoch == visibilityEpoch, canRestoreDocument { return nil }
+            restoredThisReturn.remove(old.webviewId)
+        }
+        return nil
+    }
+
+    /// Runs on the same queue as navigation. Keep the service's webviewId,
+    /// route, query and data. Never send onAppRoute/onLoad for this operation.
+    private func restoreDocument(_ old: MiniProgramPageViewInstance) async -> MiniProgramPageViewInstance? {
+        let epoch = visibilityEpoch
+        let top = currentPage
+        func valid() -> Bool {
+            canRestoreDocument && visibilityEpoch == epoch && !Task.isCancelled && currentPage === top
+                && allLivePages.contains(where: { $0 === old })
+        }
+        guard valid(), old.documentLost, !isMiniGame, let service = serviceRuntime,
+              let renderer = old.renderer, renderer.route == old.route, renderer.valid,
+              stagingPage == nil, !old.route.isEmpty else { return nil }
+        let page = await allocatePageInstance(isFirstPage: old.firstView, restoringID: old.webviewId)
+        guard valid(), page.isPreloaded, stagingPage == nil else { page.teardown(); return nil }
+        stagingPage = page
+        defer { if stagingPage === page { stagingPage = nil } }
+        page.renderer = renderer
+        page.menu = old.menu
+        page.beginReattachment(from: old)
+        page.appearance = old.appearance
+        page.unloadConfirmation = old.unloadConfirmation
+        await page.loadRoute(
+            route: old.route, rawPath: old.rawPath, isTabBarPage: old.isTabBarPage,
+            pageWindowConfig: old.pageWindowConfig, wxConfigDict: wxConfigDict, isFirstPage: old.firstView,
+            scripts: old.routeScripts, fontFaceRecords: globalFontFaceRecords
+        )
+        if valid(), page.packageEnded {
+            page.teardown()
+            failLaunch(MiniProgramAssetError.sessionEnded.localizedDescription)
+            return nil
+        }
+        guard valid(), page.isLoaded, page.loadError == nil, serviceRuntime === service else {
+            page.teardown()
+            return nil
+        }
+        for index in pageStack.indices where pageStack[index] === old { pageStack[index] = page }
+        if tabBarPages[old.route] === old { tabBarPages[old.route] = page }
+        old.teardown()
+        state.pageStackRevision &+= 1
+        state.viewRecoveryPendingRetry = false
+        service.subscribeHandler(event: "onPageReload", paramsJSON: Self.jsonString(["path": page.route]),
+                                 webviewId: page.webviewId)
+        appendDiagnostic(kind: "info", message: "已重建原页面视图，等待服务恢复页面数据。")
+        return page
+    }
+
+    // A spare document is disposable. The service, live pages and their
+    // storage are not caches. Coalesce warnings while the app is hidden.
+    func handleMemoryWarning() {
+        guard !isTornDown else { return }
+        suppressPreload = true
+        discardSpareView()
+        packageFileCache.removeAll()
+        memoryWarningPending = true
+        deliverMemoryWarningIfReady()
+    }
+
+    private func deliverMemoryWarningIfReady() {
+        guard memoryWarningPending, lifecycleStarted, canRestoreDocument, !enteredBackground,
+              currentPage?.isLoaded == true else { return }
+        memoryWarningPending = false
+        notifyServiceEvent(event: "onMemoryWarningReceive", paramsJSON: #"{"level":10}"#)
+    }
+
+    // System prompts can temporarily inactivate a scene without hiding
+    // the app. Invalidate outstanding reads but do not invent hide/show.
+    func notifySceneInactive() {
+        guard !isTornDown, foregroundRequested, returnStatus == .ready else { return }
+        returnStatus = .waiting
+        visibilityEpoch = UUID()
+        DispatchQueue.global(qos: .utility).async { [kvStore, globalKVStore] in
+            kvStore.flushPendingWrites()
+            globalKVStore.flushPendingWrites()
+        }
+    }
+
+    public func notifyAppForeground(when status: MiniProgramForegroundStatus = .ready) {
+        guard !closeRequested else { return }
+        if isTornDown, state.gameReentryID != nil, status == .ended {
+            state.gameReentryID = nil
+            state.errorMessage = MiniProgramAssetError.sessionEnded.localizedDescription
+        }
         guard !isTornDown, state.childLaunch == nil, state.embeddedChildLaunch == nil else { return }
+        foregroundRequested = true
+        if returnStatus != status && status != .ready { visibilityEpoch = UUID() }
+        returnStatus = status
+        switch status {
+        case .waiting, .retryable:
+            // Keep the stack, JS contexts and child return data intact. The host
+            // observes the binding and notifies us when the foreground permit exists.
+            return
+        case .ended:
+            failLaunch(MiniProgramAssetError.sessionEnded.localizedDescription)
+            return
+        case .ready: break
+        }
+        guard canRestoreDocument, gameSave == nil else { return }
+        releaseForegroundWaiters()
+        if lifecycleStarted, currentPage?.documentLost == true {
+            scheduleVisibleRecovery()
+            return
+        }
         refreshWindowMetrics()
         refreshSystemStatus()
-        guard enteredBackground || childReturn != nil else { return }
+        defer { deliverMemoryWarningIfReady() }
+        guard enteredBackground || childReturn != nil else {
+            // A transient interruption may not have sent onHide, but WebKit
+            // could still have lost or repainted its graphics context.
+            if isMiniGame, let page = currentPage { checkGameSurface(page) }
+            return
+        }
         enteredBackground = false
         permissions.foreground = true
+        guard lifecycleStarted else { return }
         updateOrientation(snapshot.readMetrics().viewport)
         let page = currentPage
         let info = formatAppRouteData(rawPath: page?.rawPath ?? "", openType: "appLaunch",
                                       webviewId: page?.webviewId ?? 0, routeId: nil)
         var event: [String: Any] = ["path": page?.route ?? "", "query": info["query"] ?? [:],
-                                    "scene": session.launchInfo.scene]
+                                    "scene": reentryFingerprint == nil ? session.launchInfo.scene : MiniProgramScene.discoveryRecent.rawValue]
         if let child = childReturn {
             event["scene"] = 1038
-            event["referrerInfo"] = ["appId": child.appId, "extraData": child.extra] as [String: Any]
+            event["referrerInfo"] = ["appId": child.appId, "extraData": child.extra ?? [:]] as [String: Any]
             childReturn = nil
         }
-        serviceRuntime?.subscribeHandler(event: "onAppEnterForeground", paramsJSON: Self.jsonString(event), webviewId: 0)
+        #if os(iOS)
+        if isMiniGame { gameButtons.suspend(state.gameSurfacePaused) }
+        #endif
+        if isMiniGame, let page {
+            page.subscribeHandler(event: "onAppEnterForeground", paramsJSON: Self.jsonString(event))
+            page.subscribeHandler(event: "onLtGameNetworkSnapshot", paramsJSON: Self.jsonString(gameNetworkSnapshot()))
+            checkGameSurface(page)
+        }
+        // The service public library publishes this to its views. Sending a
+        // second event directly to every WebView would double-deliver onShow.
+        serviceRuntime?.setApplicationHidden(false, paramsJSON: Self.jsonString(event))
         deliverFetchEvents()
     }
 
+    private func saveGameBeforeHide() {
+        gamePackages?.suspend()
+        let save = MiniGameStorage.Hide(saveWindow.begin())
+        gameSave = save
+        // Flush earlier writes even when WebKit has already stopped.
+        DispatchQueue.global(qos: .utility).async { [kvStore] in kvStore.flushPendingWrites() }
+        guard let page = currentPage, page.isLoaded, page.acceptsDocumentEvents else {
+            finishGameSave(save, page: nil)
+            return
+        }
+        gameSaveDeadline = Task { @MainActor [weak self, weak page] in
+            do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            self?.finishGameSave(save, page: page)
+        }
+        // Only this invocation can write after hide. Neither an ordinary
+        // prompt nor a script message can mint a ticket for a hidden write.
+        page.webView.evaluateJavaScript("WeixinJSBridge.subscribeHandler('onAppEnterBackground',{},0)") {
+            [weak self, weak page] result, _ in
+            guard let self, self.gameSave === save, !self.isTornDown else { return }
+            guard let page, self.currentPage === page, page.acceptsDocumentEvents, self.enteredBackground,
+                  (self.packageReadiness?(self.session.sessionId) ?? .ready) != .ended,
+                  let wire = result as? String, wire.utf8.count <= MiniGameStorage.limit else {
+                self.finishGameSave(save, page: page)
+                return
+            }
+            // An empty hide has no disk operation. Complete it on this turn
+            // so a rapid foreground + sync file call keeps WebKit FIFO order.
+            if wire == "[]" {
+                save.commit(wire, to: self.kvStore)
+                self.finishGameSave(save, page: page)
+                return
+            }
+            let store = self.kvStore
+            Task { @MainActor [weak self, weak page] in
+                await Task.detached(priority: .userInitiated) { save.commit(wire, to: store) }.value
+                self?.finishGameSave(save, page: page)
+            }
+        }
+    }
+
+    private func finishGameSave(_ save: MiniGameStorage.Hide, page: MiniProgramPageViewInstance?, cleared: Bool = false) {
+        guard gameSave === save, !isTornDown else { return }
+        gameSave = nil
+        gameSaveDeadline?.cancel()
+        gameSaveDeadline = nil
+        let accepted = save.finish() && !cleared
+        if let page, page === currentPage, page.acceptsDocumentEvents, isMiniGame, enteredBackground {
+            page.evaluateJS("globalThis.__ltFinishGameSave?.(\(accepted));void 0;")
+            if !accepted && !cleared {
+                appendDiagnostic(kind: "warn", message: "小游戏未完成后台存档，保留此前已写入的进度。")
+            }
+        }
+        DispatchQueue.global(qos: .utility).async { [kvStore, saveWindow] in
+            kvStore.flushPendingWrites()
+            Task { @MainActor in saveWindow.end(save.stamp) }
+        }
+        if canRestoreDocument { notifyAppForeground() }
+    }
+
     public func notifyAppBackground() {
-        guard !isTornDown, !enteredBackground else { return }
+        guard !isTornDown else { return }
+        // A disconnected transport can still own a parked package. Only an
+        // explicitly revoked binding forbids a final local lifecycle event.
+        if packageReadiness?(session.sessionId) == .ended {
+            failLaunch(MiniProgramAssetError.sessionEnded.localizedDescription)
+            return
+        }
+        if foregroundRequested {
+            foregroundRequested = false
+            visibilityEpoch = UUID()
+            stagingPage?.teardown()
+            restoredThisReturn.removeAll()
+        }
+        guard !enteredBackground else { return }
         cancelPicker()
         enteredBackground = true
+        discardSpareView()
+        #if os(iOS)
+        if isMiniGame { gameButtons.suspend(true) }
+        #endif
+        if isMiniGame, lifecycleStarted { saveGameBeforeHide() }
+        revokeCloud()
         cancelAttachmentChoice()
         permissions.foreground = false
         #if canImport(UIKit)
@@ -1555,16 +2579,36 @@ public final class MiniProgramDualRuntimeCoordinator {
         audioManager?.suspendCapture()
         #endif
         hardwareBridge?.suspendDiscovery()
-        serviceRuntime?.subscribeHandler(
-            event: "onAppEnterBackground",
-            paramsJSON: Self.jsonString(["mode": "hide"]),
-            webviewId: 0
-        )
+        if lifecycleStarted, let serviceRuntime {
+            let stamp = saveWindow.begin()
+            exitCheckpoint?.cancel()
+            exitCheckpoint = currentPage.map { page in
+                MiniProgramExitState.Checkpoint(
+                    appId: session.launchInfo.appId, version: session.metadata.appVersion,
+                    page: page.webviewId, route: page.route, strategy: restartStrategy(for: page.route),
+                    storage: globalKVStore)
+            }
+            serviceRuntime.setApplicationHidden(true, paramsJSON: Self.jsonString(["mode": "hide"]),
+                                                checkpoint: exitCheckpoint) {
+                [kvStore, globalKVStore, saveWindow] in
+                // Include synchronous storage written by Page/App.onHide, not
+                // just the snapshot from before the JS queue received the event.
+                kvStore.flushPendingWrites()
+                globalKVStore.flushPendingWrites()
+                Task { @MainActor in saveWindow.end(stamp) }
+            }
+        }
     }
 
     public func triggerShareAppMessage(timeline: Bool = false) {
         guard let page = currentPage, state.shareRequest == nil, page.menu.options,
               page.menu.conversation, !timeline || page.menu.timeline else { return }
+        if isMiniGame {
+            guard !timeline, !enteredBackground, !isTornDown, permissions.canPrompt,
+                gameInteractions?.available.contains("shareAppMessage") == true else { return }
+            page.subscribeHandler(event: "onShareAppMessage", paramsJSON: #"{"from":"menu"}"#)
+            return
+        }
         let title = state.navigationTitle.isEmpty ? session.launchInfo.displayTitle : state.navigationTitle
         serviceRuntime?.subscribeHandler(
             event: timeline ? "onShareTimeline" : "onShareAppMessage",
@@ -1577,6 +2621,26 @@ public final class MiniProgramDualRuntimeCoordinator {
             ]),
             webviewId: page.webviewId
         )
+    }
+
+    /// Only after an explicit close or a successful host confirmation.
+    /// Reuse the hide barrier; a process kill is never assumed to call this.
+    func closeAfterSaving() {
+        guard !closeRequested else { return }
+        closeRequested = true
+        guard !isTornDown, lifecycleStarted, let page = currentPage,
+              isMiniGame || restartStrategy(for: page.route) != nil,
+              (packageReadiness?(session.sessionId) ?? .ready) != .ended else {
+            onClose()
+            return
+        }
+        snapshot.setNetworkManager(nil)
+        networkManager?.cancelAll()
+        notifyAppBackground()
+        saveWindow.finishForClose { [weak self] in
+            guard let self, !self.isTornDown else { return }
+            self.onClose()
+        }
     }
 
     /// Only host controls consult the unload prompt. Scripted navigation is
@@ -1997,21 +3061,52 @@ public final class MiniProgramDualRuntimeCoordinator {
         replyCallbackToken(callbackId, json: resultJSON)
     }
 
+    private func isActiveEmbed(_ source: MiniProgramRuntimeState.EmbeddedWebViewState) -> Bool {
+        guard !isTornDown, !enteredBackground, let active = state.embeddedWebView else { return false }
+        return currentPage?.webviewId == source.hostWebviewId && active.hostWebviewId == source.hostWebviewId
+            && active.htmlId == source.htmlId && active.src == source.src && currentPage?.route == source.route
+    }
+
+    /// A dead embedded process may have been showing a form or a payment
+    /// result. Only a user tap can load the original declared URL, via a
+    /// fresh, policy-checked GET. Never replay history, POST or a redirect.
+    @discardableResult
+    func retryEmbeddedPage(_ source: MiniProgramRuntimeState.EmbeddedWebViewState) -> Bool {
+        guard canRestoreDocument, isActiveEmbed(source), source.processLost,
+              state.embeddedWebView?.processLost == true, let web = state.embeddedWebViewInstance,
+              let page = currentPage, page.isLoaded, let url = MiniProgramPolicy.parseEmbeddedWebViewURL(source.src),
+              MiniProgramNetworkPolicy(session.metadata).allows(url, for: .business) else { return false }
+        state.embeddedWebView?.processLost = false
+        state.embeddedWebView?.loading = true
+        state.embeddedWebView?.progress = 0
+        guard web.load(URLRequest(url: url)) != nil else {
+            state.embeddedWebView?.processLost = true
+            state.embeddedWebView?.loading = false
+            return false
+        }
+        if !state.webContentReady, !transitionPending { monitorRender(page) }
+        return true
+    }
+
+    func performEmbeddedNavigation(_ action: String, params: [String: Any],
+                                   source: MiniProgramRuntimeState.EmbeddedWebViewState) async -> Bool {
+        // Recheck ownership inside the queue: an earlier tap can have removed the web page.
+        guard isActiveEmbed(source), !source.processLost, state.embeddedWebView?.processLost != true else { return false }
+        if action == "navigateBack" {
+            let delta = params["delta"] as? Int ?? 1
+            return await backWhenReady(delta: delta, source: source)
+        }
+        guard ["navigateTo", "redirectTo", "switchTab", "reLaunch"].contains(action),
+              let url = params["url"] as? String, !url.isEmpty else { return false }
+        return await transition(type: action, url: url, routeId: nil, source: source)
+    }
+
     public func dispatchEmbeddedWebViewEvent(kind: String, detail: [String: Any]) {
-        if kind == "miniProgramAction",
-           let action = detail["action"] as? String {
+        if kind == "miniProgramAction" {
+            guard let action = detail["action"] as? String, let source = state.embeddedWebView else { return }
             let params = detail["params"] as? [String: Any] ?? [:]
-            let url = params["url"] as? String ?? ""
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                switch action {
-                case "navigateTo": if !url.isEmpty { await self.navigateTo(url: url) }
-                case "redirectTo": if !url.isEmpty { await self.redirectTo(url: url) }
-                case "switchTab": if !url.isEmpty { await self.switchTab(url: url) }
-                case "reLaunch": if !url.isEmpty { await self.reLaunch(url: url) }
-                case "navigateBack": self.navigateBack(delta: params["delta"] as? Int ?? 1)
-                default: break
-                }
+                _ = await self?.performEmbeddedNavigation(action, params: params, source: source)
             }
             return
         }
@@ -2140,6 +3235,7 @@ public final class MiniProgramDualRuntimeCoordinator {
     }
 
     private func routePublishFromView(webviewId: Int, event: String, paramsJSON: String) {
+        guard !isMiniGame else { return }
         guard let runtime = serviceRuntime, !isTornDown else { return }
         let name = event.hasPrefix("custom_event_") ? String(event.dropFirst("custom_event_".count)) : event
         if ["onBackgroundFetchData","onNFCDiscovered","onNdefMessageRead","onCameraFrame"].contains(name) { return }
@@ -2200,6 +3296,22 @@ public final class MiniProgramDualRuntimeCoordinator {
         callbackId: Int,
         reply: @escaping @Sendable (String) -> Void
     ) -> String? {
+        if event == "ltCloudOperation" {
+            guard paramsJSON.utf8.count <= 1_048_576 && callbackId > 0 else {
+                return MiniProgramCloud.errorJSON(.invalid)
+            }
+            Task { @MainActor [weak self] in
+                guard let self, !self.isTornDown, !self.enteredBackground, let client = self.cloud, !client.binding.game else {
+                    reply(MiniProgramCloud.errorJSON(.unavailable))
+                    return
+                }
+                let result = await client.call(paramsJSON, callback: callbackId)
+                reply(
+                    self.cloud === client && !self.enteredBackground ? result : MiniProgramCloud.errorJSON(.interrupted)
+                )
+            }
+            return nil
+        }
         let params = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) as? [String: Any] ?? [:]
 
         if event == "getAudioState", let id = params["audioId"] as? String, id.hasPrefix("audio_") {
@@ -2241,10 +3353,129 @@ public final class MiniProgramDualRuntimeCoordinator {
     }
 
     private func handleViewInvoke(webviewId: Int, event: String, paramsJSON: String, callbackId: Int) {
-        let params = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) as? [String: Any] ?? [:]
-        let reply: @Sendable (String) -> Void = { [weak self] resJSON in
-            Task { @MainActor [weak self] in
-                self?.findPage(webviewId: webviewId)?.invokeCallbackHandler(callbackId: callbackId, resultJSON: resJSON)
+        let params: [String: Any]
+        if isMiniGame {
+            guard !isTornDown, let page = currentPage, page.webviewId == webviewId else { return }
+            if event == "ltGameSurfaceChanged" {
+                if callbackId == 0, paramsJSON == "{}" { checkGameSurface(page) }
+                return
+            }
+            if event == "ltGameCloud" {
+                guard !enteredBackground, callbackId > 0, paramsJSON.utf8.count <= 1_048_576,
+                    let client = cloud, client.binding.game, page.isLoaded
+                else {
+                    page.invokeCallbackHandler(callbackId: callbackId, resultJSON: MiniProgramCloud.errorJSON(.denied))
+                    return
+                }
+                Task { @MainActor [weak self, weak page] in
+                    guard let self, let page, self.currentPage === page, !self.isTornDown else { return }
+                    let result = await client.call(paramsJSON, callback: callbackId)
+                    guard self.currentPage === page, !self.isTornDown else { return }
+                    let json =
+                        self.cloud === client && !self.enteredBackground
+                        ? result : MiniProgramCloud.errorJSON(.interrupted)
+                    page.invokeCallbackHandler(callbackId: callbackId, resultJSON: json)
+                }
+                return
+            }
+            guard !enteredBackground, callbackId > 0, paramsJSON.utf8.count <= 2 * 1024 * 1024,
+                MiniGameRuntime.allows(event),
+                let fields = try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8)) as? [String: Any],
+                fields["storageId"] == nil,
+                !MiniGameInteractions.gated.contains(event) || gameInteractions?.permits(event, fields) == true
+            else {
+                page.invokeCallbackHandler(callbackId: callbackId, resultJSON: #"{"errMsg":"game:fail unavailable"}"#)
+                return
+            }
+            params = fields
+            #if os(iOS)
+            if event == "ltGameProfileButton" {
+                let accepted = gameButtons.apply(
+                    fields, view: page.webView,
+                    request: { [weak self, weak page] lang in
+                        guard let self, let page, self.currentPage === page, self.permissions.canPrompt,
+                            !self.isTornDown, !self.enteredBackground, UIApplication.shared.applicationState == .active
+                        else { return nil }
+                        return await self.permissions.userProfile(
+                            "getUserProfile", params: ["desc": "在当前小游戏中显示头像和昵称", "lang": lang])
+                    },
+                    deliver: { [weak self, weak page] body in
+                        guard let self, let page, self.currentPage === page, !self.enteredBackground,
+                            !self.isTornDown, UIApplication.shared.applicationState == .active
+                        else { return }
+                        page.subscribeHandler(event: "onGameUserButton", paramsJSON: Self.jsonString(body))
+                    })
+                page.invokeCallbackHandler(
+                    callbackId: callbackId,
+                    resultJSON: Self.jsonString([
+                        "errMsg": accepted ? "ltGameProfileButton:ok" : "ltGameProfileButton:fail invalid button"
+                    ]))
+                return
+            }
+            #endif
+            if event == "ltGameLoadPackage" {
+                Task { @MainActor [weak self, weak page] in
+                    guard let self, let page, self.currentPage === page, !self.isTornDown else { return }
+                    let root = fields["root"] as? String ?? ""
+                    let loaded = await self.gamePackages?.package(
+                        root: root, session: self.session, loader: self.assetLoader, bridge: self.bridgeHandler
+                    ) { !self.isTornDown && !self.enteredBackground && self.currentPage === page }
+                    guard !self.isTornDown, self.currentPage === page else { return }
+                    guard let loaded, !self.enteredBackground else {
+                        page.invokeCallbackHandler(
+                            callbackId: callbackId, resultJSON: #"{"errMsg":"ltGameLoadPackage:fail unavailable"}"#)
+                        return
+                    }
+                    // Bind code as data. A package cannot inject a parent-world script through its filename.
+                    do {
+                        let accepted = try await page.webView.callAsyncJavaScript(
+                            "return WeixinJSBridge.invokeCallbackHandler(callback,value);",
+                            arguments: ["callback": callbackId, "value": loaded], in: nil, contentWorld: .page)
+                        if accepted as? Bool == false { self.gamePackages?.undelivered(root) }
+                    } catch {
+                        guard !self.isTornDown, self.currentPage === page else { return }
+                        page.invokeCallbackHandler(
+                            callbackId: callbackId, resultJSON: #"{"errMsg":"ltGameLoadPackage:fail delivery"}"#)
+                    }
+                }
+                return
+            }
+            if event == "login" {
+                Task { @MainActor [weak self, weak page] in
+                    guard let self, let page, self.currentPage === page, !self.isTornDown else { return }
+                    guard !self.enteredBackground, !self.session.launchInfo.isBuiltInDemo,
+                        self.session.launchInfo.localWxapkgBase64 == nil,
+                        await self.permissions.ask(title: "登录小游戏？", message: "仅向当前小游戏提供一次性登录凭证。"),
+                        self.currentPage === page, !self.isTornDown, !self.enteredBackground
+                    else {
+                        page.invokeCallbackHandler(
+                            callbackId: callbackId, resultJSON: #"{"errMsg":"login:fail cancel"}"#)
+                        return
+                    }
+                    let result = await self.bridgeHandler(self.session.sessionId, "login", "{}")
+                    guard self.currentPage === page, !self.isTornDown, !self.enteredBackground else { return }
+                    let login =
+                        (try? JSONSerialization.jsonObject(with: Data(result.resultJSON.utf8))) as? [String: Any]
+                    guard result.ok, login?["errMsg"] as? String == "login:ok", let code = login?["code"] as? String,
+                        !code.isEmpty, !code.hasPrefix("demo_code_")
+                    else {
+                        page.invokeCallbackHandler(
+                            callbackId: callbackId, resultJSON: #"{"errMsg":"login:fail unavailable"}"#)
+                        return
+                    }
+                    page.invokeCallbackHandler(
+                        callbackId: callbackId, resultJSON: Self.jsonString(["errMsg": "login:ok", "code": code]))
+                }
+                return
+            }
+        } else {
+            params = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) as? [String: Any] ?? [:]
+        }
+        guard let source = findPage(webviewId: webviewId), source.acceptsDocumentEvents else { return }
+        let reply: @Sendable (String) -> Void = { [weak self, weak source] resJSON in
+            Task { @MainActor [weak self, weak source] in
+                guard let self, let source, self.findPage(webviewId: webviewId) === source else { return }
+                source.invokeCallbackHandler(callbackId: callbackId, resultJSON: resJSON)
             }
         }
         if MiniProgramPageText.methods.contains(event) {
@@ -2267,7 +3498,7 @@ public final class MiniProgramDualRuntimeCoordinator {
         }
         // View calls always have a callback: never block the main actor waiting for a package asset.
         if MiniProgramFileSystem.handles(event) {
-            fileSystem.dispatch(event, json: paramsJSON, reply: reply)
+            fileSystem.dispatch(event, json: paramsJSON, game: isMiniGame, reply: reply)
             return
         }
         if MiniProgramNetworkManager.handles(event) {
@@ -2294,8 +3525,9 @@ public final class MiniProgramDualRuntimeCoordinator {
             reply(Self.jsonString(syncResult))
             return
         }
-        Task { @MainActor [weak self] in
-            guard let self, !self.isTornDown else { return }
+        Task { @MainActor [weak self, weak source] in
+            guard let self, let source, !self.isTornDown, source.acceptsDocumentEvents,
+                  self.findPage(webviewId: webviewId) === source else { return }
             await self.handleAsyncJSAPI(
                 token: "\(webviewId):\(callbackId)",
                 webviewId: webviewId,
@@ -2395,6 +3627,10 @@ public final class MiniProgramDualRuntimeCoordinator {
             guard let schema = params["schema"] as? String, !schema.isEmpty, schema.utf8.count <= 512 else {
                 return ["errMsg":"platformCanIUse:fail invalid schema"]
             }
+            let name = schema.hasPrefix("wx.") ? String(schema.dropFirst(3)) : schema
+            if name == "cloud" || name.hasPrefix("cloud."), let enabled = snapshot.supportsCloud(name) {
+                return ["errMsg": "platformCanIUse:ok", "result": enabled]
+            }
             if Self.unsupportedCapability(schema) { return ["errMsg":"platformCanIUse:ok", "result":false] }
             // Returning no override is intentional: a boolean here would bypass
             // the library's own component/field and version-specific checks.
@@ -2489,6 +3725,46 @@ public final class MiniProgramDualRuntimeCoordinator {
         }
     }
 
+    private func restartStrategy(for route: String) -> String? {
+        let window = (wxConfigDict["global"] as? [String: Any])?["window"] as? [String: Any]
+        let page = pageWindowDict(for: route)["restartStrategy"] as? String
+        let value = page?.isEmpty == false ? page : window?["restartStrategy"] as? String
+        guard let value, ["latestPage", "homePageAndLatestPage"].contains(value) else { return nil }
+        return value
+    }
+
+    // The SDK owns saveExitState/loadExitState, including scene selection,
+    // deletion after reading and the actual navigation. Do not invent a
+    // snapshot or redirect. An older record must still match this package
+    // and must not replace an explicit link, share or child launch.
+    private func canReadExitState(key: String, data: String) -> Bool {
+        let launch = session.launchInfo
+        guard !launch.appId.isEmpty, key == "exitState:\(launch.appId)::data",
+              launch.pagePath?.isEmpty != false, launch.query.isEmpty, launch.referrerInfo == nil,
+              launch.shareTicket?.isEmpty != false,
+              let record = try? JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any],
+              record["_ltAppVersion"] == nil || record["_ltAppVersion"] as? UInt32 == session.metadata.appVersion,
+              let type = record["type"] as? String, ["latestPage", "homePageAndLatestPage"].contains(type),
+              let expires = record["expireTimeStamp"] as? Double, expires.isFinite,
+              expires > Date.now.timeIntervalSince1970 * 1000,
+              let raw = record["path"] as? String, raw.hasPrefix("/"), !raw.hasPrefix("//"),
+              !raw.contains("#"), !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { return false }
+        let route = normalizeRoute(raw)
+        guard isDeclaredRoute(route), Self.validDestination(
+            type: type == "latestPage" ? "redirectTo" : "navigateTo", route: route,
+            isTab: isTabBarRoute(route), depth: 1
+        ) else { return false }
+        return restartStrategy(for: route) == type
+    }
+
+    private func flushExitState(_ key: String) {
+        // These view-layer writes can arrive after the service's onHide
+        // flush. Persist the save or consumption without blocking main.
+        guard key == "exitState:\(session.launchInfo.appId)::data" else { return }
+        DispatchQueue.global(qos: .utility).async { [globalKVStore] in globalKVStore.flushPendingWrites() }
+    }
+
     private func handleAsyncJSAPI(
         token: String,
         webviewId: Int,
@@ -2498,6 +3774,10 @@ public final class MiniProgramDualRuntimeCoordinator {
         reply: @escaping @Sendable (String) -> Void
     ) async {
         guard !isTornDown else { return }
+        if closeRequested, !["getStorageAsync", "setStorageAsync", "removeStorageAsync", "clearStorageAsync"].contains(event) {
+            reply(Self.jsonString(["errMsg": "\(event):fail session closing"]))
+            return
+        }
         if ["setTabBarBadge","removeTabBarBadge","showTabBarRedDot","hideTabBarRedDot","setTabBarItem",
             "showTabBar","hideTabBar","setTabBarStyle"].contains(event) {
             guard let tab = session.appConfig.tabBar, !tab.list.isEmpty, tab.custom != true else {
@@ -2541,7 +3821,7 @@ public final class MiniProgramDualRuntimeCoordinator {
         }
         // Host-only confirmations must originate in native UI, not a raw JS invoke.
         switch event {
-        case "authorizeConfirm", "getPhoneNumberPrepare", "getPhoneNumberConfirm",
+        case "ltCloudOperation", "authorizeConfirm", "getPhoneNumberPrepare", "getPhoneNumberConfirm",
              "requestPaymentPrepare", "requestPaymentPoll", "requestPaymentConfirm",
              "checkUpdate", "clearCache", "updateUsageRecord", "closeSession":
             reply(Self.jsonString(["errMsg": "\(event):fail host only"]))
@@ -2593,18 +3873,35 @@ public final class MiniProgramDualRuntimeCoordinator {
             reply(Self.jsonString(["errMsg": "getCurrentRoute:ok", "route": r, "currentRoute": r]))
 
         case "loadJsFiles", "loadLibFiles":
-            guard let paths = params["paths"] as? [String], !paths.isEmpty,
+            guard let paths = params["paths"] as? [String], (1...256).contains(paths.count),
                   let page = findPage(webviewId: webviewId) ?? (webviewId == 0 ? currentPage : nil) else {
                 reply(Self.jsonString(["errMsg": "\(event):fail invalid page or script list"]))
                 return
             }
+            var sources: [String?] = []
+            var budget = 32 * 1024 * 1024
             for path in paths {
+                guard !isTornDown, !Task.isCancelled else { return }
                 let script: String?
                 if event == "loadLibFiles" {
                     script = try? await MiniProgramPublicLibStore.shared.loadText(
                         name: path, sessionId: session.sessionId, assetLoader: assetLoader)
                 } else { script = await loadAssetText(path: path) }
-                guard let script, !isTornDown, await page.inject(script) else {
+                budget -= script?.utf8.count ?? 0
+                guard budget >= 0, event != "loadLibFiles" || script != nil else {
+                    reply(Self.jsonString(["errMsg": "\(event):fail cannot load script"]))
+                    return
+                }
+                sources.append(script)
+            }
+            guard let scripts = MiniProgramScriptBatch.resolve(
+                paths, sources: sources, layer: .view, loadedEntries: event == "loadJsFiles" ? page.loadedViewEntries : []
+            ) else {
+                reply(Self.jsonString(["errMsg": "\(event):fail cannot load script"]))
+                return
+            }
+            for (_, script) in scripts {
+                guard !isTornDown, await page.inject(script) else {
                     reply(Self.jsonString(["errMsg": "\(event):fail cannot load script"]))
                     return
                 }
@@ -2653,11 +3950,25 @@ public final class MiniProgramDualRuntimeCoordinator {
 
         // Navigation
         case "navigateTo", "redirectTo", "switchTab", "reLaunch", "navigateBack":
+            guard canRestoreDocument, !enteredBackground, currentPage?.documentLost != true else {
+                reply(Self.jsonString(["errMsg": "\(event):fail inactive page"]))
+                return
+            }
             let id = params["routeId"]
+            if event == "redirectTo", transitionPending, let page = currentPage, !page.isTabBarPage {
+                // Service calls use id zero. View calls must belong to the provisional page.
+                guard webviewId == 0 || webviewId == page.webviewId, firstPaintRedirect == nil,
+                      let url = params["url"] as? String, !url.isEmpty else {
+                    reply(Self.jsonString(["errMsg": "redirectTo:fail page unavailable"]))
+                    return
+                }
+                firstPaintRedirect = FirstPaintRedirect(url: url, routeId: id, reply: reply)
+                return
+            }
             let success: Bool
             if event == "navigateBack" {
                 let delta = params["delta"] as? Int ?? 1
-                success = await enqueueRouteTransition { self.navigateBack(delta: delta, routeId: id) }
+                success = await backWhenReady(delta: delta, routeId: id)
             } else {
                 success = await transition(type: event, url: params["url"] as? String ?? "", routeId: id)
             }
@@ -2666,16 +3977,21 @@ public final class MiniProgramDualRuntimeCoordinator {
             let targetAppId = (params["appId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if targetAppId.range(of: "^wx[0-9a-fA-F]{16}$", options: .regularExpression) != nil,
                targetAppId != session.launchInfo.appId, state.childLaunch == nil,
-               state.embeddedChildLaunch == nil, permissions.canPrompt, !enteredBackground {
+               state.embeddedChildLaunch == nil, childReturn == nil, permissions.canPrompt, !enteredBackground,
+               canRestoreDocument, let source = currentPage, source.isLoaded,
+               webviewId == 0 || webviewId == source.webviewId {
+                let phase = visibilityEpoch
                 guard await permissions.ask(title: "打开其他小程序",
                     message: "「\(session.launchInfo.displayTitle)」将跳转至 \(targetAppId)。",
-                    allow: "打开", deny: "取消"), !isTornDown, !enteredBackground else {
+                    allow: "打开", deny: "取消"), phase == visibilityEpoch, !enteredBackground,
+                      canRestoreDocument, currentPage === source, source.isLoaded, !Task.isCancelled else {
                     reply(Self.jsonString(["errMsg": "\(event):fail cancel"]))
                     return
                 }
                 let extraRaw = params["extraData"] as? [String: Any] ?? [:]
                 let extraMap = extraRaw.reduce(into: [String: String]()) { $0[$1.key] = "\($1.value)" }
                 let isEmbedded = (event == "openEmbeddedMiniProgram")
+                let returnID = UUID()
                 let childItem = MiniProgramRuntimeState.ChildLaunchItem(
                     launch: MiniProgramLaunchInfo(
                         appId: targetAppId,
@@ -2688,11 +4004,12 @@ public final class MiniProgramDualRuntimeCoordinator {
                     isEmbedded: isEmbedded,
                     onReturnExtraData: { [weak self] returnedExtra in
                         guard let self, !self.isTornDown else { return }
-                        guard self.childReturn?.appId == targetAppId else { return }
-                        self.childReturn = (targetAppId, returnedExtra)
+                        guard let pending = self.childReturn, pending.id == returnID,
+                              pending.appId == targetAppId, pending.extra == nil else { return }
+                        self.childReturn = (returnID, targetAppId, returnedExtra)
                     }
                 )
-                childReturn = (targetAppId, [:])
+                childReturn = (returnID, targetAppId, nil)
                 notifyAppBackground()
                 if isEmbedded {
                     state.embeddedChildLaunch = childItem
@@ -2711,10 +4028,10 @@ public final class MiniProgramDualRuntimeCoordinator {
             }
             onChildReturnExtraData(extra)
             reply(#"{"errMsg":"navigateBackMiniProgram:ok"}"#)
-            onClose()
+            closeAfterSaving()
         case "exitMiniProgram", "closeMiniProgram":
             reply(Self.jsonString(["errMsg": "\(event):ok"]))
-            onClose()
+            closeAfterSaving()
 
         // NavBar, TabBar, PullDown
         case "setNavigationBarTitle":
@@ -2938,15 +4255,25 @@ public final class MiniProgramDualRuntimeCoordinator {
         case "getGlobalStorage":
             let key = params["key"] as? String ?? ""
             if let entry = globalKVStore.get(storageId: 0, key: key) {
+                if key.hasPrefix("exitState:"), key.hasSuffix("::data"), !canReadExitState(key: key, data: entry.data) {
+                    globalKVStore.remove(storageId: 0, key: key)
+                    flushExitState(key)
+                    reply(#"{"errMsg":"getGlobalStorage:fail data not found"}"#)
+                    return
+                }
                 reply(Self.jsonString(["errMsg": "getGlobalStorage:ok", "data": entry.data]))
             } else {
                 reply(#"{"errMsg":"getGlobalStorage:fail data not found"}"#)
             }
         case "setGlobalStorage":
-            let ok = globalKVStore.set(storageId: 0, key: params["key"] as? String ?? "", data: "\(params["data"] ?? "")", dataType: "String")
+            let key = params["key"] as? String ?? ""
+            let ok = globalKVStore.set(storageId: 0, key: key, data: "\(params["data"] ?? "")", dataType: "String")
+            if ok { flushExitState(key) }
             reply(Self.jsonString(["errMsg": ok ? "\(event):ok" : "\(event):fail invalid data or storage limit exceeded"]))
         case "removeGlobalStorage":
-            globalKVStore.remove(storageId: 0, key: params["key"] as? String ?? "")
+            let key = params["key"] as? String ?? ""
+            globalKVStore.remove(storageId: 0, key: key)
+            flushExitState(key)
             reply(#"{"errMsg":"removeGlobalStorage:ok"}"#)
         case "getGlobalStorageInfo":
             let info = globalKVStore.info(storageId: 0)
@@ -2969,16 +4296,17 @@ public final class MiniProgramDualRuntimeCoordinator {
                 }
                 #endif
                 let hostRoute = findPage(webviewId: hostWvId)?.route ?? currentPage?.route ?? ""
-                state.embeddedWebView = MiniProgramRuntimeState.EmbeddedWebViewState(
-                    src: src,
-                    route: hostRoute,
-                    loading: true,
-                    progress: 0.1,
-                    canGoBack: false,
-                    pageTitle: nil,
-                    htmlId: htmlId,
-                    hostWebviewId: hostWvId
-                )
+                if let existing = state.embeddedWebView, existing.hostWebviewId == hostWvId,
+                   existing.route == hostRoute, existing.src == src {
+                    // Reattaching the parent can reinsert the same component.
+                    // Keep the live web page, history and completion state.
+                    state.embeddedWebView?.htmlId = htmlId
+                } else {
+                    state.embeddedWebView = MiniProgramRuntimeState.EmbeddedWebViewState(
+                        src: src, route: hostRoute, loading: true, progress: 0.1, canGoBack: false,
+                        pageTitle: nil, htmlId: htmlId, hostWebviewId: hostWvId
+                    )
+                }
             }
             reply(Self.jsonString(["errMsg": "insertHTMLWebView:ok", "webviewId": htmlId]))
         case "updateHTMLWebView":
@@ -3015,6 +4343,7 @@ public final class MiniProgramDualRuntimeCoordinator {
                 } else {
                     if state.embeddedWebView?.src != src {
                         state.embeddedWebView?.src = src
+                        state.embeddedWebView?.processLost = false
                         state.embeddedWebView?.loading = true
                         state.embeddedWebView?.finishedSuccessfully = false
                         state.embeddedWebView?.loadFailure = nil
@@ -3033,7 +4362,8 @@ public final class MiniProgramDualRuntimeCoordinator {
         case "removeHTMLWebView":
             let hostWvId = webviewId > 0 ? webviewId : (currentPage?.webviewId ?? 0)
             let htmlId = (params["htmlId"] as? Int) ?? (params["htmlId"] as? NSNumber)?.intValue
-            if htmlId == nil || state.embeddedWebView?.htmlId == htmlId {
+            if state.embeddedWebView?.hostWebviewId == hostWvId,
+               htmlId == nil || state.embeddedWebView?.htmlId == htmlId {
                 state.embeddedWebView = nil
                 state.embeddedWebViewInstance = nil
             }
@@ -3520,9 +4850,16 @@ public final class MiniProgramDualRuntimeCoordinator {
         case "saveImageToPhotosAlbum":
             #if canImport(UIKit) && canImport(Photos)
             let fp = params["filePath"] as? String ?? ""
+            let owner = currentPage
             if let data = await loadMediaData(fp), let img = UIImage(data: data) {
+                guard owner != nil, owner === currentPage, !isTornDown, !enteredBackground, !Task.isCancelled else {
+                    reply(#"{"errMsg":"saveImageToPhotosAlbum:fail inactive page"}"#)
+                    return
+                }
                 let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-                if status == .authorized || status == .limited {
+                if (status == .authorized || status == .limited), owner === currentPage,
+                    !isTornDown, !enteredBackground, !Task.isCancelled,
+                    state.localScopeOverrides["scope.writePhotosAlbum"] == true {
                     do {
                         try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.creationRequestForAsset(from: img) }
                         reply(#"{"errMsg":"saveImageToPhotosAlbum:ok"}"#)
@@ -4527,10 +5864,38 @@ public final class MiniProgramDualRuntimeCoordinator {
             audioManager?.hasRecorder != true
         }
         guard current() else { return fail("inactive page or capture busy") }
-        if let action, ["toggleTorch", "setZoom", "getMaxZoom", "snapshot", "snapshotView", "setMICVolume"].contains(action) {
+        if let action,
+            [
+                "toggleTorch", "setZoom", "getMaxZoom", "snapshot", "snapshotView", "setMICVolume", "applyFilter",
+                "clearFilters",
+            ].contains(action)
+        {
             guard page.livePusherRequest == nil, let pusher = page.livePusher, pusher.visible,
-                  state.localScopeOverrides["scope.camera"] == true else { return fail("preview unavailable") }
+                state.localScopeOverrides["scope.camera"] == true
+            else { return fail("preview unavailable") }
             if action == "getMaxZoom" { return ok(["maxZoom": pusher.maxZoom]) }
+            if action == "applyFilter" || action == "clearFilters" {
+                let ticket = UUID()
+                page.livePusherRequest = ticket
+                defer { if page.livePusherRequest == ticket { page.livePusherRequest = nil } }
+                var filter: MiniProgramLiveFilter?
+                if action == "applyFilter" {
+                    guard let request = MiniProgramLiveFilter.Request(params),
+                        let bytes = await readAnyPathDataAsync(request.path, limit: MiniProgramLiveFilter.byteLimit),
+                        current(), page.livePusher === pusher, page.livePusherRequest == ticket
+                    else { return fail("invalid local color table or inactive page") }
+                    filter = await Task.detached(priority: .userInitiated) {
+                        MiniProgramLiveFilter(bytes, request: request)
+                    }.value
+                    guard filter != nil else { return fail("invalid PNG color table or digest") }
+                }
+                guard current(), page.livePusher === pusher, page.livePusherRequest == ticket,
+                    state.localScopeOverrides["scope.camera"] == true,
+                    await pusher.setFilter(filter), current(), page.livePusher === pusher,
+                    page.livePusherRequest == ticket
+                else { return fail("preview unavailable") }
+                return ok()
+            }
             if action == "setMICVolume" {
                 guard page.livePusherMode == .broadcasting, old?.microphone == true,
                       state.localScopeOverrides["scope.record"] == true,
@@ -4819,14 +6184,15 @@ public final class MiniProgramDualRuntimeCoordinator {
     }
     #endif
 
-    private func allocatePageInstance(isFirstPage: Bool) async -> MiniProgramPageViewInstance {
-        if let spare = preloadedPage {
+    private func allocatePageInstance(isFirstPage: Bool, restoringID: Int? = nil,
+                                      speculative: Bool = false) async -> MiniProgramPageViewInstance {
+        if restoringID == nil, let spare = preloadedPage {
             preloadedPage = nil
             if spare.isPreloaded, spare.loadError == nil { return spare }
             spare.teardown()
         }
-        let pageId = nextWebViewId
-        nextWebViewId += 1
+        let pageId = restoringID ?? nextWebViewId
+        if restoringID == nil { nextWebViewId += 1 }
         let page = MiniProgramPageViewInstance(
             webviewId: pageId,
             sessionId: session.sessionId,
@@ -4836,13 +6202,17 @@ public final class MiniProgramDualRuntimeCoordinator {
             fileSystem: fileSystem,
             networkManager: networkManager,
             onViewInvoke: { [weak self] wvId, event, paramsJSON, cbId in
-                Task { @MainActor [weak self] in
-                    self?.handleViewInvoke(webviewId: wvId, event: event, paramsJSON: paramsJSON, callbackId: cbId)
+                guard let source = self?.findPage(webviewId: wvId) else { return }
+                Task { @MainActor [weak self, weak source] in
+                    guard let self, let source, source.acceptsDocumentEvents, self.findPage(webviewId: wvId) === source else { return }
+                    self.handleViewInvoke(webviewId: wvId, event: event, paramsJSON: paramsJSON, callbackId: cbId)
                 }
             },
             onViewPublish: { [weak self] wvId, event, paramsJSON in
-                Task { @MainActor [weak self] in
-                    self?.routePublishFromView(webviewId: wvId, event: event, paramsJSON: paramsJSON)
+                guard let source = self?.findPage(webviewId: wvId) else { return }
+                Task { @MainActor [weak self, weak source] in
+                    guard let self, let source, source.acceptsDocumentEvents, self.findPage(webviewId: wvId) === source else { return }
+                    self.routePublishFromView(webviewId: wvId, event: event, paramsJSON: paramsJSON)
                 }
             }
         )
@@ -4854,11 +6224,18 @@ public final class MiniProgramDualRuntimeCoordinator {
                                     paramsJSON: Self.jsonString(["state":active ? "on" : "off"]))
         }
         #endif
-        page.onProcessFailure = { [weak self] id in
-            guard let self, self.currentPage?.webviewId == id, !self.transitionPending else { return }
-            if !self.navigateBack() { self.failLaunch("页面进程已停止，请重新加载。") }
+        page.isMutongRelease = MiniProgramMutongAssets.permitted(session)
+        page.displayPolicy = isMiniGame ? nil : displayPolicy
+        page.onCompanyImageStatus = { [weak self, weak page] code in
+            guard let self, let page, self.currentPage === page, !self.isTornDown else { return }
+            self.appendDiagnostic(kind: code == "recovered" ? "info" : "warn", message: "WXA-IMG: \(code)")
+        }
+        page.onProcessFailure = { [weak self, weak page] id in
+            guard let self, let page, page.webviewId == id else { return }
+            self.documentWasLost(page)
         }
         let (vp, dpr) = currentViewportAndDPR()
+        if speculative { warmingPage = page }
         await page.preload(
             pageFrameHTML: pageFrameHTML,
             waWebviewJS: waWebviewJS,
@@ -4870,13 +6247,22 @@ public final class MiniProgramDualRuntimeCoordinator {
         return page
     }
 
+    private func discardSpareView() {
+        warmingPage?.teardown()
+        warmingPage = nil
+        preloadedPage?.teardown()
+        preloadedPage = nil
+    }
+
     private func warmPreloadPage() async {
-        guard !isTornDown, !warmingPage, preloadedPage == nil else { return }
-        warmingPage = true
-        defer { warmingPage = false }
-        let page = await allocatePageInstance(isFirstPage: false)
-        if !isTornDown, page.isPreloaded, preloadedPage == nil { preloadedPage = page }
-        else { page.teardown() }
+        guard lifecycleStarted, !isMiniGame, !suppressPreload, canRestoreDocument, !enteredBackground,
+              warmingPage == nil, preloadedPage == nil else { return }
+        let page = await allocatePageInstance(isFirstPage: false, speculative: true)
+        guard warmingPage === page else { page.teardown(); return }
+        warmingPage = nil
+        if canRestoreDocument, !enteredBackground, !suppressPreload, page.isPreloaded, preloadedPage == nil {
+            preloadedPage = page
+        } else { page.teardown() }
     }
 
     private func findPage(webviewId: Int) -> MiniProgramPageViewInstance? {
@@ -4884,19 +6270,38 @@ public final class MiniProgramDualRuntimeCoordinator {
         return allLivePages.first { $0.webviewId == webviewId }
     }
 
-    private func fetchPageScriptPlan(route: String) async throws -> (subpackageRoot: String, scripts: [String], renderer: MiniProgramWebRenderer) {
+    private func fetchPageScriptPlan(route: String, launching: Bool = false) async throws -> (subpackageRoot: String, scripts: [String], renderer: MiniProgramWebRenderer) {
         guard !route.isEmpty else { throw HostLoadError("小程序入口路径为空") }
-        let encoded = Self.urlEncode(route)
-        guard let payload = try await assetLoader(session.sessionId, "/__dual__/page_scripts.json?path=\(encoded)"),
-              let data = Data(base64Encoded: payload.bodyBase64),
+        let path = "/__dual__/page_scripts.json?path=" + Self.urlEncode(route)
+        let label = String(route.prefix(120))
+        var payload: MiniProgramAssetPayload?
+        // The plan is generated locally. Retry only an interrupted read,
+        // not navigation, package loading, or any app-provided JS.
+        for attempt in 0...2 {
+            if launching { try await waitForForeground() }
+            guard canRestoreDocument, !Task.isCancelled, !enteredBackground else { throw CancellationError() }
+            do {
+                payload = try await (launching ? launchAssets : assetLoader)(session.sessionId, path)
+                break
+            } catch MiniProgramAssetError.interrupted {
+                guard attempt < 2 else { throw HostLoadError("页面清单读取中断，请稍后重试：\(label)") }
+                try await Task.sleep(for: .milliseconds(attempt == 0 ? 100 : 300))
+            }
+        }
+        if launching { try await waitForForeground() }
+        guard canRestoreDocument, !Task.isCancelled, !enteredBackground else { throw CancellationError() }
+        guard let payload else { throw HostLoadError("页面脚本清单不存在：\(label)") }
+        guard let data = Data(base64Encoded: payload.bodyBase64),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              (obj["route"] as? String ?? route) == route,
               let scripts = obj["scripts"] as? [String] else {
-            throw HostLoadError("无法读取页面脚本清单：\(route.prefix(120))")
+            throw HostLoadError("页面脚本清单格式错误：\(label)")
+        }
+        guard obj["route"] == nil || obj["route"] as? String == route else {
+            throw HostLoadError("页面脚本清单与目标路径不符：\(label)")
         }
         let sp = obj["subpackageRoot"] as? String ?? ""
         let renderer = MiniProgramWebRenderer(route: route, root: sp, requested: obj["requestedRenderer"] as? String,
-                                              config: wxConfigDict, policy: MiniProgramNetworkPolicy(session.metadata))
+                                              config: wxConfigDict, policy: displayPolicy)
         guard renderer.valid, scripts.count <= 2048 else { throw HostLoadError("页面路径或资源清单无效") }
         if scripts.isEmpty && !renderer.skyline {
             throw HostLoadError("页面没有可用的视图脚本：\(route.prefix(120))")
@@ -4986,7 +6391,9 @@ public final class MiniProgramDualRuntimeCoordinator {
                 // this session's declared root, without contacting the RPC bridge.
                 for name in ["app-service.js","common.app.js","appservice.app.js"] {
                     let path = module + name
-                    if let text = await self.loadAssetText(path:path), !text.isEmpty { scripts.append(path) }
+                    if let text = await self.loadAssetText(path: path), text.contains(where: { !$0.isWhitespace }) {
+                        scripts.append(path)
+                    }
                 }
                 guard scripts.contains(module+"app-service.js") ||
                         (scripts.contains(module+"common.app.js") && scripts.contains(module+"appservice.app.js")) else { return false }
@@ -4997,9 +6404,21 @@ public final class MiniProgramDualRuntimeCoordinator {
                 scripts = (obj["serviceScripts"] as? [String] ?? []).map { $0.hasPrefix("./") ? String($0.dropFirst()) : $0 }
                 plugins = self.applySubPackageBridgeResult(res.resultJSON,fallbackModuleName:module).separatedPlugins
             }
+            // The legacy bridge advertises only app-service.js when both formats
+            // exist. On a lazy host the bundle eagerly requires unrelated modules
+            // from other packages. Prefer a complete split pair in this root only.
+            let classic = scripts.contains(module + "app-service.js")
+            let lazyHost = self.wxConfigDict["isLazyLoad"] as? Bool == true
+            var split = scripts.contains(module + "common.app.js") && scripts.contains(module + "appservice.app.js")
+            if lazyHost, classic, !split, launch.localWxapkgBase64 == nil, !launch.isBuiltInDemo,
+               let common = await self.loadAssetText(path: module + "common.app.js"),
+               common.contains(where: { !$0.isWhitespace }),
+               let service = await self.loadAssetText(path: module + "appservice.app.js"),
+               service.contains(where: { !$0.isWhitespace }) {
+                split = true
+            }
             guard !self.isTornDown, !Task.isCancelled else { return false }
-            let lazy = scripts.contains(module+"app-service.js") ? false :
-                (scripts.contains(module+"appservice.app.js") || self.wxConfigDict["isLazyLoad"] as? Bool == true)
+            let lazy = classic ? (lazyHost && split) : (split || lazyHost)
             self.moduleUsesLazyScripts[module] = lazy
             self.deliveredSubPackages.insert(module)
             self.snapshot.markSubPackageLoaded(module)
@@ -5075,7 +6494,7 @@ public final class MiniProgramDualRuntimeCoordinator {
         state.disableSwipeBack = disableSwipe
         state.showHomeButton = (depth == 1 && !isTab && route != normalizeRoute(session.appConfig.entryPagePath ?? ""))
         refreshWindowMetrics()
-        if state.embeddedWebView?.route != route {
+        if state.embeddedWebView?.route != route || state.embeddedWebView?.hostWebviewId != currentPage?.webviewId {
             state.embeddedWebView = nil
             state.embeddedWebViewInstance = nil
         }
@@ -5090,7 +6509,7 @@ public final class MiniProgramDualRuntimeCoordinator {
         }
         let loc = ((cfgObj["themeLocation"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "theme.json"
         let cleanLoc = loc.hasPrefix("/") ? loc : "/\(loc)"
-        guard let text = await loadAssetText(path: cleanLoc),
+        guard let text = await loadAssetText(path: cleanLoc, using: launchAssets),
               let data = text.data(using: .utf8),
               let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             themeVariables = [:]
@@ -5137,7 +6556,7 @@ public final class MiniProgramDualRuntimeCoordinator {
         let network = rule?["network"] as? String ?? "wifi"
         for rawMod in packages {
             let device = snapshot.deviceState()
-            guard !isTornDown, !Task.isCancelled, !enteredBackground, currentPage?.route == route,
+            guard canRestoreDocument, !suppressPreload, !Task.isCancelled, !enteredBackground, currentPage?.route == route,
                   device.connected == true, device.network != "none",
                   network == "all" || (network == "wifi" && device.network == "wifi") else { return }
             let module = resolveSubPackageModuleName(rawMod)
@@ -5208,20 +6627,21 @@ public final class MiniProgramDualRuntimeCoordinator {
         case "isSupportNFC","getNFCAdapter","startNFCDiscovery","NFCAdapter","Ndef":
             #if os(iOS)
             guard MiniProgramNDEFReader.available else { return true }
-            let parts = schema.split(separator:".")
-            if root == "NFCAdapter",parts.count > 1 {
-                return !["startDiscovery","stopDiscovery","onDiscovered","offDiscovered","getNdef"].contains(parts[1])
+            let parts = schema.split(separator: ".")
+            if root == "NFCAdapter", parts.count > 1 {
+                return !["startDiscovery", "stopDiscovery", "onDiscovered", "offDiscovered", "getNdef"].contains(
+                    parts[1])
             }
-            if root == "Ndef",parts.count > 1 { return !["onNdefMessage","offNdefMessage"].contains(parts[1]) }
+            if root == "Ndef", parts.count > 1 { return !["onNdefMessage", "offNdefMessage"].contains(parts[1]) }
             return false
             #else
             return true
             #endif
         case "startSoterAuthentication", "getWifiList", "setWifiList",
-             "requestVirtualPayment", "requestPaymentToBank", "startHCE", "sendHCEMessage", "stopHCE",
-             "setVisualEffectOnCapture", "setBLEMTU":
+            "requestVirtualPayment", "requestPaymentToBank", "startHCE", "sendHCEMessage", "stopHCE",
+            "setVisualEffectOnCapture", "setBLEMTU", "onBLEMTUChange", "offBLEMTUChange":
             return true
-        case "initFaceDetect","faceDetect","stopFaceDetect":
+        case "initFaceDetect", "faceDetect", "stopFaceDetect":
             #if canImport(Vision)
             return false
             #else
@@ -5234,7 +6654,8 @@ public final class MiniProgramDualRuntimeCoordinator {
              "shareVideoMessage","shareImageMessage": return true
         #endif
         case "cloud", "Cloud": return MiniProgramPublicLibStore.shared.text(for:"WACloud.js") == nil
-        case "ad", "ad-custom", "createRewardedVideoAd", "createInterstitialAd", "createBannerAd",
+        case "createRewardedVideoAd", "RewardedVideoAd": return !MiniProgramPublicLibStore.shared.supportsRewardedVideo
+        case "ad", "ad-custom", "createInterstitialAd", "createBannerAd",
              "createCustomAd", "createGridAd", "createNativeAd":
             return MiniProgramPublicLibStore.shared.text(for:"WAAppAd.js") == nil
         default: return false
@@ -5279,18 +6700,28 @@ public final class MiniProgramDualRuntimeCoordinator {
     }
 
     private func checkForBackgroundUpdate() async {
-        guard !isTornDown, !Task.isCancelled else { return }
+        do { try await waitForForeground() } catch { return }
+        guard !enteredBackground, currentPage?.isLoaded == true else { return }
+        let epoch = visibilityEpoch
         let result = await bridgeHandler(session.sessionId, "checkUpdate", "{}")
-        guard !isTornDown, !Task.isCancelled else { return }
+        guard canRestoreDocument, !enteredBackground, epoch == visibilityEpoch, !Task.isCancelled else { return }
         for item in Self.updateEvents(result, running: session.launchInfo.version ?? session.metadata.appVersion) {
             updateReady = item["state"] as? String == "updateReady"
-            serviceRuntime?.subscribeHandler(event: "onUpdateStatusChange", paramsJSON: Self.jsonString(item), webviewId: 0)
+            if isMiniGame {
+                currentPage?.subscribeHandler(event: "onUpdateStatusChange", paramsJSON: Self.jsonString(item))
+            } else {
+                serviceRuntime?.subscribeHandler(event: "onUpdateStatusChange", paramsJSON: Self.jsonString(item), webviewId: 0)
+            }
         }
     }
 
-    private func pageWindowDict(for route: String) -> [String: Any] {
+    private func pageConfiguration(for route: String) -> [String: Any] {
         let pages = wxConfigDict["page"] as? [String: Any] ?? [:]
-        let entry = (pages["\(route).html"] as? [String: Any]) ?? (pages[route] as? [String: Any]) ?? [:]
+        return (pages["\(route).html"] as? [String: Any]) ?? (pages[route] as? [String: Any]) ?? [:]
+    }
+
+    private func pageWindowDict(for route: String) -> [String: Any] {
+        let entry = pageConfiguration(for: route)
         return (entry["window"] as? [String: Any]) ?? entry
     }
 
@@ -5320,7 +6751,10 @@ public final class MiniProgramDualRuntimeCoordinator {
             "webviewId": webviewId,
             "notFound": false,
             "renderer": "webview",
-            "page": pageWindowDict(for: clean)
+            // 3.17.5 writes this object back into its route configuration.
+            // Sending only window erases page.window.restartStrategy and
+            // the other per-page settings before onSaveExitState can run.
+            "page": pageConfiguration(for: clean)
         ]
         if let routeId { out["routeId"] = routeId }
         return out
@@ -5330,8 +6764,8 @@ public final class MiniProgramDualRuntimeCoordinator {
         MiniProgramPolicy.normalizeRoute(raw)
     }
 
-    private func loadAssetText(path: String) async -> String? {
-        guard let payload = try? await assetLoader(session.sessionId, path),
+    private func loadAssetText(path: String, using loader: MiniProgramAssetLoader? = nil) async -> String? {
+        guard let payload = try? await (loader ?? assetLoader)(session.sessionId, path),
               let data = Data(base64Encoded: payload.bodyBase64) else {
             return nil
         }
@@ -5365,8 +6799,11 @@ public final class MiniProgramDualRuntimeCoordinator {
         if let cached = MiniProgramPublicLibStore.shared.text(for: name) {
             return cached
         }
-        if MiniProgramPublicLibStore.capabilityLibraries.contains(name) { return Self.lazyLibShim(for:name) }
-        if let data = Self.loadAssetDataBlocking(sessionId: session.sessionId, path: "/__publiclib__/\(name)", assetLoader: assetLoader),
+        if name == "WACloud.js", let source = snapshot.cloudSource() { return source }
+        if MiniProgramPublicLibStore.capabilityLibraries.contains(name) { return Self.lazyLibShim(for: name) }
+        if let data = Self.loadAssetDataBlocking(
+            sessionId: session.sessionId, path: "/__publiclib__/\(name)", assetLoader: assetLoader,
+            optionalSDK: MiniProgramPublicLibStore.optionalLibraries.contains(name) ? name : nil),
            let text = String(data: data, encoding: .utf8), !text.isEmpty {
             return text
         }
@@ -5378,63 +6815,12 @@ public final class MiniProgramDualRuntimeCoordinator {
         // the matching optional SDK is not present in the signed base library.
         switch name {
         case "WACloud.js":
-            return #"""
-            (function(g) {
-                if (g.__cloudSDKMain__ && g.__cloudSDKMain__.getCloudAPI) return;
-                function failed(method, options) {
-                    var error = {errMsg:'cloud.'+method+':fail WACloud SDK unavailable'};
-                    if (options && ['success','fail','complete'].some(function(key){return typeof options[key] === 'function';})) {
-                        Promise.resolve().then(function(){
-                            try { if (typeof options.fail === 'function') options.fail(error); }
-                            finally { if (typeof options.complete === 'function') options.complete(error); }
-                        });
-                        return;
-                    }
-                    return Promise.reject(error);
-                }
-                function database() {
-                    var chain = {};
-                    ['collection','doc','where','limit','skip','orderBy','field','aggregate','match','group','sort'].forEach(function(key){
-                        chain[key] = function(){ return chain; };
-                    });
-                    ['get','add','set','update','remove','count','end','runTransaction'].forEach(function(key){
-                        chain[key] = function(o){return failed('database.'+key, o);};
-                    });
-                    return chain;
-                }
-                function Gateway() {
-                    return {call:function(o){return failed('Gateway.call',o);},request:function(o){return failed('Gateway.request',o);}};
-                }
-                function cloud() {
-                    var api = {inited:false, services:{Gateway:Gateway}, Cloud:cloud, database:database,
-                        init:function(o){if(o && (o.fail || o.complete)) failed('init',o);},
-                        CloudID:function(id){return {cloudID:id};}, CDN:function(url){return url;}};
-                    ['callFunction','callContainer','uploadFile','downloadFile','getTempFileURL','deleteFile','connectContainer'].forEach(function(key){
-                        api[key] = function(o){return failed(key,o);};
-                    });
-                    return api;
-                }
-                var sdk = {getCloudAPI:cloud, services:{Gateway:Gateway}, getRequestMiddleware:function(){return function(){};}};
-                g.__cloudSDK__ = g.__cloudSDKMain__ = sdk;
-            })(globalThis);
-            """#
+            return MiniProgramCloudAPI.source()
         case "WAAppAd.js":
             return #"""
             (function(g) {
                 if (g.AD) return;
-                function create() {
-                    var listeners = new Set(), closed = false;
-                    function fail() {
-                        var err = {errMsg:'ad:fail WAAppAd SDK unavailable'};
-                        if (!closed) listeners.forEach(function(fn){ try { fn(err); } catch (_) {} });
-                        return Promise.reject(err);
-                    }
-                    return {load:fail, show:fail, hide:function(){},
-                        onError:function(f){ if (typeof f === 'function') listeners.add(f); },
-                        offError:function(f){ if(f)listeners.delete(f);else listeners.clear(); },
-                        onLoad:function(){}, offLoad:function(){}, onClose:function(){}, offClose:function(){},
-                        destroy:function(){closed=true;listeners.clear();}};
-                }
+                \#(MiniProgramServiceRuntime.unavailableAdFactory)
                 g.AD = {createRewardedVideoAd:create,createInterstitialAd:create,createCustomAd:create};
             })(globalThis);
             """#
@@ -5445,15 +6831,21 @@ public final class MiniProgramDualRuntimeCoordinator {
     private nonisolated static func loadAssetDataBlocking(
         sessionId: String,
         path: String,
-        assetLoader: @escaping MiniProgramAssetLoader
+        assetLoader: @escaping MiniProgramAssetLoader,
+        optionalSDK: String? = nil
     ) -> Data? {
         if Thread.isMainThread { return nil }
         let sem = DispatchSemaphore(value: 0)
         let result = MiniProgramBlockingValue<Data>()
         Task.detached(priority: .userInitiated) {
-            if let payload = try? await assetLoader(sessionId, path),
-               let data = Data(base64Encoded: payload.bodyBase64) {
-                result.set(data)
+            if let payload = try? await assetLoader(sessionId, path) {
+                if let optionalSDK {
+                    if let text = MiniProgramPublicLibStore.optionalText(payload, name: optionalSDK) {
+                        result.set(Data(text.utf8))
+                    }
+                } else if let data = Data(base64Encoded: payload.bodyBase64) {
+                    result.set(data)
+                }
             }
             sem.signal()
         }
@@ -5701,21 +7093,24 @@ public final class MiniProgramDualRuntimeCoordinator {
             switch res {
             case .local(let url, _):
                 return await Task.detached(priority: .userInitiated) { () -> Data? in
-                    guard let props = try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]),
-                          props.isRegularFile == true, let size = props.fileSize, size <= limit,
-                          let bytes = try? Data(contentsOf:url), bytes.count == size else { return nil }
+                    guard let props = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                        props.isRegularFile == true, let size = props.fileSize, size <= limit,
+                        let bytes = try? Data(contentsOf: url), bytes.count == size
+                    else { return nil }
                     return bytes
                 }.value
             case .package(let pkgPath):
                 if let payload = try? await assetLoader(session.sessionId, pkgPath),
-                   let data = Data(base64Encoded: payload.bodyBase64), !data.isEmpty {
+                   payload.bodyBase64.utf8.count <= ((limit + 2) / 3) * 4,
+                   let data = Data(base64Encoded: payload.bodyBase64), !data.isEmpty, data.count <= limit {
                     return data
                 }
                 if !rawPath.hasPrefix("/"), let route = currentPage?.route, !route.isEmpty {
                     let resolved = MiniProgramPolicy.resolveRouteURL(rawPath, relativeTo: route)
                     let relPkg = resolved.hasPrefix("/") ? resolved : "/\(resolved)"
                     if let payload = try? await assetLoader(session.sessionId, relPkg),
-                       let data = Data(base64Encoded: payload.bodyBase64), !data.isEmpty {
+                       payload.bodyBase64.utf8.count <= ((limit + 2) / 3) * 4,
+                   let data = Data(base64Encoded: payload.bodyBase64), !data.isEmpty, data.count <= limit {
                         return data
                     }
                 }

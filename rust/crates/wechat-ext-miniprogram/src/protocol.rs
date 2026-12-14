@@ -127,6 +127,11 @@ pub struct WxaPluginInfo {
     pub md5: String,
     #[serde(default)]
     pub prefix_path: String,
+    /// Only set for an explicit, well-formed automatic assignment in a game widget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolve_latest: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version_desc: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -152,6 +157,19 @@ pub struct MiniProgramMetadata {
     pub widgets: Vec<WxaWidgetInfo>,
     #[serde(default)]
     pub plugins: Vec<WxaPluginInfo>,
+    /// Only a version-metadata response can set this field. None marks an old
+    /// cache; Some([]) is a current response without game plugin assignments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_plugin_grants: Option<Vec<WxaPluginInfo>>,
+    /// None also covers old caches that wrote gamePluginGrants:[] without
+    /// ever inspecting the integrated game widget's separated_plugin_list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_widget_plugins: Option<Vec<WxaPluginInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_service_type: Option<u32>,
+    /// Local, allowlisted outcomes for the host. Never serialize into the attr cache.
+    #[serde(skip)]
+    pub game_plugin_status: std::collections::BTreeMap<String, &'static str>,
     #[serde(default)]
     pub request_domains: Vec<String>,
     #[serde(default)]
@@ -172,6 +190,20 @@ pub struct MiniProgramMetadata {
     pub use_module: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_attr_version_b64: Option<String>,
+    /// Older caches discarded nested WxaAppInfo.Network lists. Distinguish
+    /// them from a current, legitimately empty authorization response.
+    #[serde(default)]
+    pub network_policy_synced: bool,
+}
+
+impl MiniProgramMetadata {
+    pub(crate) fn needs_network_sync(&self) -> bool {
+        !self.network_policy_synced
+            && self.request_domains.is_empty()
+            && self.ws_request_domains.is_empty()
+            && self.download_domains.is_empty()
+            && self.upload_domains.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -195,6 +227,10 @@ pub struct DownloadUrlItem {
     pub is_zstd: bool,
     pub module_name: String,
     pub package_type: u32,
+    #[serde(default)]
+    pub package_app_id: String,
+    #[serde(default)]
+    pub package_version_type: Option<u32>,
     #[serde(default)]
     pub extra_fields: String,
 }
@@ -371,20 +407,54 @@ pub fn decode_wxa_attr_sync_response_merging(
             meta.app_id = a;
         }
     }
+    if base.is_none() && meta.app_version > 0 {
+        meta.network_policy_synced = true;
+    }
     Ok(meta)
 }
 
+fn uint32(value: &serde_json::Value) -> Option<u32> {
+    let n = value.as_u64().or_else(|| value.as_str()?.parse().ok())?;
+    n.try_into().ok()
+}
+
+fn widget_list(v: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    v.get("widget_list")
+        .or_else(|| v.get("widgetList"))
+        .or_else(|| v.get("WidgetList"))?
+        .as_array()
+}
+
+fn widget_type(widget: &serde_json::Value) -> Option<u32> {
+    let mut values = ["package_type", "packageType", "PackageType"]
+        .iter()
+        .filter_map(|key| widget.get(*key));
+    let kind = uint32(values.next()?)?;
+    values.all(|v| uint32(v) == Some(kind)).then_some(kind)
+}
+
+fn game_widget_plugins(v: &serde_json::Value) -> Vec<WxaPluginInfo> {
+    let records: Vec<_> = widget_list(v)
+        .into_iter()
+        .flatten()
+        .filter(|widget| widget_type(widget) == Some(22))
+        .flat_map(|widget| parse_plugin_rows(widget, PluginRows::GameWidget))
+        .take(129)
+        .collect();
+    if records.len() <= 128 {
+        records
+    } else {
+        Vec::new()
+    }
+}
+
 fn parse_widgets(v: &serde_json::Value) -> Vec<WxaWidgetInfo> {
-    let Some(list) = v.get("widget_list").and_then(|x| x.as_array()) else {
+    let Some(list) = widget_list(v) else {
         return Vec::new();
     };
     list.iter()
         .map(|w| WxaWidgetInfo {
-            package_type: w
-                .get("package_type")
-                .or_else(|| w.get("PackageType"))
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0) as u32,
+            package_type: widget_type(w).unwrap_or(0),
             md5: w
                 .get("wxapkg_md5")
                 .or_else(|| w.get("md5"))
@@ -403,59 +473,168 @@ fn json_truthy(v: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
-fn parse_plugins(val: &serde_json::Value) -> Vec<WxaPluginInfo> {
+#[derive(Clone, Copy)]
+enum PluginRows {
+    Page,
+    Game,
+    GameWidget,
+}
+
+fn parse_plugin_rows(val: &serde_json::Value, kind: PluginRows) -> Vec<WxaPluginInfo> {
+    let game = !matches!(kind, PluginRows::Page);
+    let widget = matches!(kind, PluginRows::GameWidget);
     let mut out = Vec::new();
-    for key in [
-        "separated_plugin_list",
-        "SeparatedPluginList",
-        "plugin_info_list",
-        "PluginInfoList",
-    ] {
-        if let Some(items) = val.get(key).and_then(|v| v.as_array()) {
-            for item in items {
-                let provider = item
-                    .get("provider")
-                    .or_else(|| item.get("Provider"))
-                    .or_else(|| item.get("plugin_id"))
+    let fields: &[&str] = if widget {
+        &[
+            "separated_plugin_list",
+            "separatedPluginList",
+            "SeparatedPluginList",
+        ]
+    } else if game {
+        &[
+            "game_plugin_list",
+            "gamePluginList",
+            "GamePluginList",
+            "gamePlugins",
+        ]
+    } else {
+        &[
+            "separated_plugin_list",
+            "SeparatedPluginList",
+            "plugin_info_list",
+            "PluginInfoList",
+        ]
+    };
+    for &key in fields {
+        let items: Vec<_> = match val.get(key) {
+            Some(serde_json::Value::Array(values)) => values.iter().collect(),
+            Some(serde_json::Value::Object(values)) if game => values.values().collect(),
+            _ => continue,
+        };
+        if game && items.len() > 128 {
+            continue;
+        }
+        for item in items {
+            let provider = item
+                .get("provider")
+                .or_else(|| item.get("Provider"))
+                .or_else(|| item.get("plugin_id"))
+                .or_else(|| {
+                    if game {
+                        item.get("pluginId")
+                            .or_else(|| item.get("appid"))
+                            .or_else(|| item.get("appId"))
+                            .or_else(|| item.get("app_id"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if provider.is_empty() {
+                continue;
+            }
+            let inner_version = item
+                .get("inner_version")
+                .or_else(|| item.get("innerVersion"))
+                .or_else(|| item.get("InnerVersion"))
+                .or_else(|| item.get("version"))
+                .or_else(|| item.get("Version"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let md5 = item
+                .get("md5")
+                .or_else(|| item.get("Md5"))
+                .or_else(|| item.get("MD5"))
+                .or_else(|| {
+                    game.then(|| item.get("PackageMD5").or_else(|| item.get("wxapkg_md5")))
+                        .flatten()
+                })
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            // A release may spell these fields as in its other package
+            // descriptors. Never use field order to resolve conflicting pins.
+            let conflict = game
+                && ([
+                    "provider",
+                    "Provider",
+                    "plugin_id",
+                    "pluginId",
+                    "appid",
+                    "appId",
+                    "app_id",
+                ]
+                .iter()
+                .filter_map(|key| item.get(*key))
+                .any(|v| v.as_str() != Some(provider.as_str()))
+                    || ["md5", "Md5", "MD5", "PackageMD5", "wxapkg_md5"]
+                        .iter()
+                        .filter_map(|key| item.get(*key))
+                        .any(|v| !v.as_str().is_some_and(|d| d.eq_ignore_ascii_case(&md5)))
+                    || ["inner_version", "innerVersion", "InnerVersion"]
+                        .iter()
+                        .filter_map(|key| item.get(*key))
+                        .any(|v| {
+                            v.as_u64().or_else(|| v.as_str()?.parse().ok())
+                                != Some(inner_version as u64)
+                        }));
+            let prefix_path = item
+                .get("prefix_path")
+                .or_else(|| item.get("prefixPath"))
+                .or_else(|| item.get("PrefixPath"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let conflict = conflict
+                || (widget
+                    && (!["inner_version", "innerVersion", "InnerVersion"]
+                        .iter()
+                        .any(|key| item.get(*key).and_then(uint32).is_some())
+                        || ["prefix_path", "prefixPath", "PrefixPath"]
+                            .iter()
+                            .filter_map(|key| item.get(*key))
+                            .any(|v| v.as_str() != Some(prefix_path.as_str()))
+                        || item.get("contexts").is_some_and(|v| {
+                            !v.as_array().is_some_and(|list| {
+                                list.len() <= 16 && list.iter().all(|n| uint32(n).is_some())
+                            })
+                        })));
+            // A missing or malformed version is never an implicit "latest".
+            // A declared automatic slot still requires an authenticated package
+            // echo, a concrete version and a digest before any CDN request.
+            let resolve_latest = widget
+                && !conflict
+                && md5.is_empty()
+                && item.get("plugin_id").and_then(|v| v.as_str()) == Some(provider.as_str())
+                && item.get("inner_version").and_then(uint32) == Some(inner_version)
+                && item
+                    .get("auto_update")
+                    .is_some_and(|v| v.as_bool() == Some(true) || uint32(v) == Some(1));
+            let version_desc = if widget {
+                item.get("version_desc")
                     .and_then(|v| v.as_str())
+                    .filter(|v| v.len() <= 32 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
                     .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if provider.is_empty() {
-                    continue;
-                }
-                let inner_version = item
-                    .get("inner_version")
-                    .or_else(|| item.get("innerVersion"))
-                    .or_else(|| item.get("version"))
-                    .or_else(|| item.get("Version"))
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .unwrap_or(0) as u32;
-                let md5 = item
-                    .get("md5")
-                    .or_else(|| item.get("Md5"))
-                    .or_else(|| item.get("MD5"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let prefix_path = item
-                    .get("prefix_path")
-                    .or_else(|| item.get("prefixPath"))
-                    .or_else(|| item.get("PrefixPath"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                if !out.iter().any(|p: &WxaPluginInfo| p.provider == provider) {
-                    out.push(WxaPluginInfo {
-                        provider,
-                        inner_version,
-                        md5,
-                        prefix_path,
-                    });
-                }
+                    .to_owned()
+            } else {
+                String::new()
+            };
+            if game || !out.iter().any(|p: &WxaPluginInfo| p.provider == provider) {
+                out.push(WxaPluginInfo {
+                    provider,
+                    inner_version: if conflict { 0 } else { inner_version },
+                    md5,
+                    prefix_path,
+                    resolve_latest,
+                    version_desc,
+                });
             }
         }
     }
@@ -482,6 +661,8 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                 meta.modules.clear();
                 meta.widgets.clear();
                 meta.plugins.clear();
+                meta.game_plugin_status.clear();
+                meta.game_widget_plugins = Some(game_widget_plugins(&json));
                 if let Some(ver) = json
                     .get("AppVersion")
                     .or_else(|| json.get("Version"))
@@ -490,16 +671,19 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                     })
                 {
-                    meta.app_version = ver as u32;
+                    meta.app_version = u32::try_from(ver).unwrap_or(0);
                 }
-                if let Some(md5) = json.get("VersionMD5").and_then(|v| v.as_str()) {
-                    meta.version_md5 = md5.to_string();
-                }
+                meta.version_md5 = json
+                    .get("VersionMD5")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
                 if let Some(u) = json.get("UseModule") {
                     meta.use_module = json_truthy(u);
                 }
                 meta.widgets = parse_widgets(&json);
-                meta.plugins = parse_plugins(&json);
+                meta.plugins = parse_plugin_rows(&json, PluginRows::Page);
+                meta.game_plugin_grants = Some(parse_plugin_rows(&json, PluginRows::Game));
                 let list = json
                     .get("module_list")
                     .or_else(|| json.get("NewPackageList"))
@@ -525,7 +709,15 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         let widgets = parse_widgets(item);
-                        for pl in parse_plugins(item) {
+                        if name.is_empty() || name == "__APP__" {
+                            if let Some(grants) = &mut meta.game_plugin_grants {
+                                grants.extend(parse_plugin_rows(item, PluginRows::Game));
+                            }
+                            if let Some(grants) = &mut meta.game_widget_plugins {
+                                grants.extend(game_widget_plugins(item));
+                            }
+                        }
+                        for pl in parse_plugin_rows(item, PluginRows::Page) {
                             if !meta.plugins.iter().any(|p| p.provider == pl.provider) {
                                 meta.plugins.push(pl);
                             }
@@ -544,6 +736,17 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
         }
         "WxaAppInfo" => {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(value) {
+                let mut services = ["AppServiceType", "app_service_type", "appServiceType"]
+                    .iter()
+                    .filter_map(|key| json.get(*key));
+                if let Some(service) = services.next() {
+                    let value = uint32(service);
+                    meta.app_service_type = Some(
+                        value
+                            .filter(|_| services.all(|v| uint32(v) == value))
+                            .unwrap_or(0),
+                    );
+                }
                 if let Some(aid) = json
                     .get("Appid")
                     .or_else(|| json.get("AppID"))
@@ -802,6 +1005,13 @@ pub fn encode_batch_get_download_url_requests(
 }
 
 pub fn decode_batch_get_download_url_response(raw: &[u8]) -> Result<Vec<DownloadUrlItem>> {
+    fn number(fields: &[p::Field], id: u32) -> Result<Option<u64>> {
+        match p::optional(fields, id)? {
+            Some(p::Value::Varint(n)) => Ok(Some(*n)),
+            None => Ok(None),
+            _ => anyhow::bail!("invalid download metadata"),
+        }
+    }
     ensure!(raw.len() <= MAX_MESSAGE_BYTES, "wxa_reply_too_large");
     let fields = p::decode(raw)?;
     ExtensionServiceRejected::check(ExtensionService::MiniProgram, p::base_code(&fields)?)?;
@@ -810,23 +1020,29 @@ pub fn decode_batch_get_download_url_response(raw: &[u8]) -> Result<Vec<Download
     for field in fields.iter().filter(|f| f.number == 2) {
         if let p::Value::Bytes(item_raw) = &field.value {
             let f = p::decode(item_raw)?;
+            // GetDownloadUrlRespItem is NOT the request layout. The 4.2.1
+            // serializer maps tag 0x28 (field 5) to the value consumed as
+            // DownloadUrlInfo.version. Field 4 is independent, never a pin.
+            let _ = u32::try_from(number(&f, 4)?.unwrap_or(0))?;
             let mut item = DownloadUrlItem {
-                errcode: opt_u64(&f, 1)?.unwrap_or(0) as i64,
+                errcode: number(&f, 1)?.unwrap_or(0) as i64,
                 url: opt_str(&f, 2)?.unwrap_or_default(),
                 md5: opt_str(&f, 3)?.unwrap_or_default(),
-                app_version: opt_u64(&f, 4)?.unwrap_or(0) as u32,
-                is_patch: opt_u64(&f, 6)?.unwrap_or(0) != 0,
-                is_zstd: opt_u64(&f, 7)?.unwrap_or(0) != 0,
+                app_version: u32::try_from(number(&f, 5)?.unwrap_or(0))?,
+                is_patch: number(&f, 6)?.unwrap_or(0) != 0,
+                is_zstd: number(&f, 7)?.unwrap_or(0) != 0,
                 ..Default::default()
             };
             if let Some(pkg_raw) = p::optional_data(&f, 20)? {
                 let pf = p::decode(pkg_raw)?;
                 item.module_name = opt_str(&pf, 3)?.unwrap_or_default();
-                item.package_type = opt_u64(&pf, 4)?.unwrap_or(0) as u32;
+                item.package_type = u32::try_from(number(&pf, 4)?.unwrap_or(0))?;
+                item.package_app_id = opt_str(&pf, 1)?.unwrap_or_default();
+                item.package_version_type = number(&pf, 5)?.map(u32::try_from).transpose()?;
             }
             item.extra_fields = f
                 .iter()
-                .filter(|x| !matches!(x.number, 1..=4 | 6 | 7 | 20))
+                .filter(|x| !matches!(x.number, 1..=7 | 20))
                 .map(|x| match &x.value {
                     p::Value::Varint(v) => format!("{}={}", x.number, v),
                     p::Value::Bytes(b) => format!("{}=<{}B>", x.number, b.len()),
@@ -1302,7 +1518,15 @@ pub async fn rpc_wxa_attr_sync_incremental(
 
     let user = username.map(str::to_owned);
     let aid = app_id.map(str::to_owned);
-    let base_owned = base.cloned();
+    // A delta may omit unchanged network grants even when the package
+    // version is current. Only a full response can repair this cache.
+    let base_owned = base
+        .filter(|m| !m.needs_network_sync())
+        .filter(|m| {
+            aid.as_deref()
+                .is_none_or(|id| id.is_empty() || id == m.app_id)
+        })
+        .cloned();
     let last_ver = base_owned
         .as_ref()
         .filter(|m| !m.app_id.is_empty() && m.app_version > 0)
@@ -1323,6 +1547,12 @@ pub async fn rpc_wxa_attr_sync_incremental(
         },
         move |_state, reply| {
             let mut meta = decode_wxa_attr_sync_response_merging(reply, base_owned.as_ref())?;
+            if let Some(expected) = aid.as_deref().filter(|s| !s.is_empty()) {
+                ensure!(
+                    meta.app_id.is_empty() || meta.app_id == expected,
+                    "attr identity mismatch"
+                );
+            }
             if meta.username.is_empty() {
                 if let Some(ref u) = user {
                     meta.username = u.clone();

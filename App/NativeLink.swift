@@ -1,3 +1,4 @@
+import ChatCore
 import Foundation
 import WeChatTransport
 
@@ -179,6 +180,14 @@ final class NativeLink: @unchecked Sendable {
                   momentsPending: $0.momentsPending, favoritesPending: $0.favoritesPending,
                   openIMSyncPending: $0.openIMSyncPending, openIMContactSequence: $0.openIMContactSequence)
         }
+    }
+
+    func takeMiniProgram(_ id: String) async -> RustMiniProgramPackage? {
+        await session.takeMiniProgram(id)
+    }
+
+    func restoreMiniProgram(_ package: RustMiniProgramPackage, generation: UInt64) async -> MiniProgramRebindResult {
+        await session.restoreMiniProgram(package, generation: generation)
     }
 
     func revoke() { session.revoke() }

@@ -667,7 +667,7 @@ pub(crate) fn expanded_message(
         id: 5,
         payload: p::message(&parts).ok()?,
     };
-    let (mut messages, ..) = crate::project_commands(vec![cmd], own)?;
+    let (mut messages, ..) = crate::project_commands(vec![cmd], own).ok()?;
     if messages.len() != 1 {
         return None;
     }

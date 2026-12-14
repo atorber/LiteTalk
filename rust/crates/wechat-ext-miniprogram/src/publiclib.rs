@@ -21,7 +21,8 @@ const WA_WORKER_SUB_CONTEXT_GZ: &[u8] =
 const WA_PAGE_FRAME_HTML: &[u8] = include_bytes!("../assets/publiclib/WAPageFrame.html");
 const VERSION_JSON: &[u8] = include_bytes!("../assets/publiclib/version.json");
 
-const OPTIONAL: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/optional_public_lib.rs"));
+const OPTIONAL: &[(&str, &[u8], bool)] =
+    include!(concat!(env!("OUT_DIR"), "/optional_public_lib.rs"));
 
 static WA_SERVICE_MAIN_CONTEXT: OnceLock<Vec<u8>> = OnceLock::new();
 static WA_SUB_CONTEXT: OnceLock<Vec<u8>> = OnceLock::new();
@@ -37,6 +38,19 @@ fn gunzip(gz: &[u8]) -> Vec<u8> {
     } else {
         Vec::new()
     }
+}
+
+fn optional_script(data: &[u8], gzip: bool) -> Option<Vec<u8>> {
+    let body = if gzip {
+        gunzip(data)
+    } else {
+        if data.len() > 32 * 1024 * 1024 {
+            return None;
+        }
+        data.to_vec()
+    };
+    let text = std::str::from_utf8(&body).ok()?;
+    (!text.trim().is_empty() && !text.contains('\0')).then_some(body)
 }
 
 /// Read an official `publicLib` resource by file name or `/__publiclib__/<name>` path.
@@ -86,12 +100,24 @@ pub fn read_public_lib_file(path: &str) -> Option<(&'static str, Vec<u8>)> {
         "WAPageFrame.html" => Some(("text/html; charset=utf-8", WA_PAGE_FRAME_HTML.to_vec())),
         "version.json" => Some(("application/json; charset=utf-8", VERSION_JSON.to_vec())),
         _ => {
-            let (_, compressed) = OPTIONAL.iter().find(|(name, _)| *name == clean)?;
-            let body = gunzip(compressed);
-            if body.is_empty() || std::str::from_utf8(&body).is_err() {
-                return None;
-            }
+            let (_, input, gzip) = OPTIONAL.iter().find(|(name, _, _)| *name == clean)?;
+            let body = optional_script(input, *gzip)?;
             Some(("application/javascript; charset=utf-8", body))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::optional_script;
+    #[test]
+    fn optional_library_rejects_invalid_plain_or_mislabeled_sources() {
+        for invalid in [&b"   "[..], &[0xff], b"test\0more"] {
+            assert!(optional_script(invalid, false).is_none());
+        }
+        let source = b"void 0";
+        assert!(optional_script(source, true).is_none());
+        assert_eq!(optional_script(source, false).as_deref(), Some(&source[..]));
+        assert!(optional_script(super::WA_WORKER_SUB_CONTEXT_GZ, true).is_some());
     }
 }

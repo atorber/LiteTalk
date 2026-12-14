@@ -1,6 +1,695 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "通话音频已暂停，恢复后请手动取消静音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call audio paused. Unmute manually after recovery."
+          }
+        }
+      }
+    },
+    "点麦克风恢复通话音频，再点一次取消静音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap the microphone to resume audio. Tap again to unmute."
+          }
+        }
+      }
+    },
+    "音频已恢复，麦克风仍静音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio resumed. The microphone is still muted."
+          }
+        }
+      }
+    },
+    "切到后台时继续语音通话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue voice calls in the background"
+          }
+        }
+      }
+    },
+    "仅本次使用期间有效。后台仍会收听并保持原有麦克风状态，锁定设备时停止。视频通话需开启系统画中画。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For this session only. Audio continues with your current microphone setting until the device locks. Video calls require Picture in Picture."
+          }
+        }
+      }
+    },
+    "请在通话前完成授权。接通后默认静音和关闭镜头。权限也可在系统设置中修改。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grant access before calling. Calls start muted with the camera off. You can change permissions in Settings."
+          }
+        }
+      }
+    },
+    "已在本机退出，未向微信发送退出请求。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signed out on this iPhone. No sign-out request was sent to WeChat."
+          }
+        }
+      }
+    },
+    "登录正在进行或登录记录不可用，请稍后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in is in progress or its record is unavailable. Try again later."
+          }
+        }
+      }
+    },
+    "登录记录已改变，请重新登录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The sign-in record changed. Sign in again."
+          }
+        }
+      }
+    },
+    "未能保存登录结果，不会自动重发请求。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the sign-in result. The request will not be sent again automatically."
+          }
+        }
+      }
+    },
+    "正在验证已保存的会话…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the saved session…"
+          }
+        }
+      }
+    },
+    "正在请求另一台设备确认…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Requesting confirmation on another device…"
+          }
+        }
+      }
+    },
+    "正在更新会话授权…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Renewing the session…"
+          }
+        }
+      }
+    },
+    "上次登录已中断，请重新发起登录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The last sign-in was interrupted. Start again."
+          }
+        }
+      }
+    },
+    "断开连接": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect"
+          }
+        }
+      }
+    },
+    "退出与授权": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-out and Authorization"
+          }
+        }
+      }
+    },
+    "仅在本机退出": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign Out on This iPhone Only"
+          }
+        }
+      }
+    },
+    "断开连接后仍可恢复。仅在本机退出会停用自动恢复；退出微信登录还会向微信提交一次退出请求。两者都保留聊天记录和已保存的设备授权。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can reconnect after disconnecting. Signing out locally turns off automatic restoration. Signing out of WeChat also sends one sign-out request to WeChat. Both keep chat history and saved device authorization."
+          }
+        }
+      }
+    },
+    "自动恢复已停用。可重新扫码登录，或在下方删除本机授权。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic restoration is off. Scan a new QR code to sign in or delete the saved authorization below."
+          }
+        }
+      }
+    },
+    "授权仅保存在这台 iPhone 的钥匙串中。如需移除，请单独删除本机授权记录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorization is saved only in this iPhone’s Keychain. Delete the saved authorization separately to remove it."
+          }
+        }
+      }
+    },
+    "仅在这台 iPhone 上退出？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign out only on this iPhone?"
+          }
+        }
+      }
+    },
+    "不向微信发送退出请求。自动恢复将停用，聊天记录和已保存的授权会保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No sign-out request will be sent to WeChat. Automatic restoration will be turned off. Chat history and saved authorization will be kept."
+          }
+        }
+      }
+    },
+    "当前网络不可用，请联网后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No network connection. Connect and try again."
+          }
+        }
+      }
+    },
+    "重试登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Sign-in"
+          }
+        }
+      }
+    },
+    "自动恢复不会发起扫码或设备确认。取消登录不会删除本机授权。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic recovery never starts QR sign-in or device approval. Cancelling sign-in does not delete saved authorization."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动恢复不会发起扫码或设备确认。取消登录不会删除本机授权。"
+          }
+        }
+      }
+    },
+    "无法核对登录状态，本次登录已停止。请重新发起登录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not verify sign-in status. Start a new sign-in attempt."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核对登录状态，本次登录已停止。请重新发起登录。"
+          }
+        }
+      }
+    },
+    "登录选项无效，请检查后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the sign-in options and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录选项无效，请检查后重试。"
+          }
+        }
+      }
+    },
+    "没有可用的设备授权。请改用扫码登录，或允许自动回退到扫码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No saved authorization is available. Choose QR sign-in or allow QR fallback."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有可用的设备授权。请改用扫码登录，或允许自动回退到扫码。"
+          }
+        }
+      }
+    },
+    "取消本次登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel sign-in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消本次登录"
+          }
+        }
+      }
+    },
+    "登录方式": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in method"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录方式"
+          }
+        }
+      }
+    },
+    "自动": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动"
+          }
+        }
+      }
+    },
+    "仅设备确认": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅设备确认"
+          }
+        }
+      }
+    },
+    "扫码登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "QR code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫码登录"
+          }
+        }
+      }
+    },
+    "允许回退到扫码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow QR fallback"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许回退到扫码"
+          }
+        }
+      }
+    },
+    "先恢复已保存的会话。只有授权缺失或失效时才切换登录方式。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore the saved session first. Switch methods only if authorization is missing or no longer valid."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先恢复已保存的会话。只有授权缺失或失效时才切换登录方式。"
+          }
+        }
+      }
+    },
+    "仅请求另一台设备确认，不会显示二维码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request approval on another device only. No QR code will be displayed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅请求另一台设备确认，不会显示二维码。"
+          }
+        }
+      }
+    },
+    "跳过会话恢复，直接请求新二维码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip session recovery and request a new QR code."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳过会话恢复，直接请求新二维码。"
+          }
+        }
+      }
+    },
+    "登录选项": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录选项"
+          }
+        }
+      }
+    },
+    "登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录"
+          }
+        }
+      }
+    },
+    "登录时限（秒）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in timeout (seconds)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录时限（秒）"
+          }
+        }
+      }
+    },
+    "请输入 10 到 900 秒。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a value between 10 and 900 seconds."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入 10 到 900 秒。"
+          }
+        }
+      }
+    },
+    "换码不会延长本次登录时限。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replacing a QR code does not extend this sign-in time limit."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "换码不会延长本次登录时限。"
+          }
+        }
+      }
+    },
+    "登录设备名称": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录设备名称"
+          }
+        }
+      }
+    },
+    "请使用不超过 100 字节的名称，不能只含空格或包含控制字符。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a nonblank name of up to 100 bytes without control characters."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请使用不超过 100 字节的名称，不能只含空格或包含控制字符。"
+          }
+        }
+      }
+    },
+    "登录剩余时间": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Time left to sign in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录剩余时间"
+          }
+        }
+      }
+    },
+    "二维码剩余时间": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "QR code expires in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "二维码剩余时间"
+          }
+        }
+      }
+    },
+    "应用选项并重新扫码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apply and request a new QR code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用选项并重新扫码"
+          }
+        }
+      }
+    },
+    "10–900": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "10–900"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "10–900"
+          }
+        }
+      }
+    },
+    "XiaoeMei": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "XiaoeMei"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "XiaoeMei"
+          }
+        }
+      }
+    },
     "重试加载更多动态": {
       "extractionState": "manual",
       "localizations": {
@@ -9223,13 +9912,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Account: %@\nThis closes the local session, removes saved authorization, and sends one sign-out request. Chat history is kept. The sign-in status of other devices is not verified."
+            "value": "Account: %@\nThis turns off automatic restoration and sends one sign-out request to WeChat. Chat history and saved authorization are kept. The sign-in status of other devices is not verified."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "账户：%@\n将停止本机会话、清理本机恢复凭据，并提交一次退出请求。保留聊天记录；不会确认其他设备的登录状态。"
+            "value": "账户：%@\n将停用自动恢复并向微信提交一次退出请求。保留聊天记录和已保存的授权，不会确认其他设备的登录状态。"
           }
         }
       }
@@ -9291,13 +9980,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Replacements left (unscanned QR codes only): %lld"
+            "value": "Up to %lld replacements for unscanned codes within this sign-in time limit"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未扫码到期后还可换码 %lld 次"
+            "value": "本次登录时限内，未扫码到期后最多还可换码 %lld 次"
           }
         }
       }
@@ -19516,6 +20205,17 @@
         }
       }
     },
+    "主动登录时，如本机授权缺失或设备信任已失效，将转为扫码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When you start sign-in, a QR code will appear if the saved login is missing or this device is no longer trusted."
+          }
+        }
+      }
+    },
     "改用扫码授权": {
       "extractionState": "manual",
       "localizations": {
@@ -19978,13 +20678,13 @@
         }
       }
     },
-    "无法生成合规 GIF。试试缩短片段、降低帧率或选更小的边长（最多 60 帧、512 KiB）。": {
+    "无法生成 GIF。请缩短片段、降低帧率或缩小尺寸。上限为 1 MiB、60 帧，所有帧合计不超过 1200 万像素。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Couldn't create a valid GIF. Shorten the clip or reduce frame rate or size. Limits: 60 frames and 512 KiB."
+            "value": "Couldn't create a GIF. Shorten the clip, lower the frame rate, or reduce the dimensions. Limits: 1 MiB, 60 frames, and 12 million pixels across all frames."
           }
         }
       }
@@ -27975,13 +28675,13 @@
         }
       }
     },
-    "请选择 512 KiB 以内、每边不超过 512 像素且不超过 60 帧的 GIF。": {
+    "请选择不超过 1 MiB、每边不超过 512 像素的 GIF、PNG 或 JPEG。动画最多 60 帧，所有帧合计不超过 1200 万像素。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose a GIF no larger than 512 KiB, with edges no longer than 512 pixels and at most 60 frames."
+            "value": "Choose a GIF, PNG, or JPEG up to 1 MiB and 512 pixels per side. Animations are limited to 60 frames and 12 million pixels across all frames."
           }
         }
       }

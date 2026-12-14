@@ -62,8 +62,25 @@ final class MiniProgramBluetooth: NSObject, @preconcurrency CBCentralManagerDele
         return result.count == filters.count ? result : nil
     }
 
+    // iOS exposes the per-mode maximum value length, not the negotiated ATT
+    // packet size. Do not invent a header size or a fixed link MTU.
+    static func writeMode(_ raw: Any?) -> CBCharacteristicWriteType? {
+        switch (raw ?? "write") as? String {
+        case "write": return .withResponse
+        case "writeNoResponse": return .withoutResponse
+        default: return nil
+        }
+    }
+
+    static func writeLimit(_ raw: Any?, maximum: (CBCharacteristicWriteType) -> Int) -> Result {
+        guard let type = writeMode(raw) else { return failure("getBLEMTU", "invalid write type", 10007) }
+        let bytes = maximum(type)
+        guard bytes > 0 else { return failure("getBLEMTU", "write limit unavailable", 10007) }
+        return ok("getBLEMTU", ["mtu": bytes, "maximumWriteValueLength": bytes])
+    }
+
     static func writePayload(_ params: Result) -> Data? {
-        if let mode = params["writeType"], !["write", "writeNoResponse"].contains(mode as? String ?? "") { return nil }
+        guard writeMode(params["writeType"]) != nil else { return nil }
         let buffers = params["__nativeBuffers__"] as? [[String: Any]]
         guard
             let text = params["value"] as? String ?? buffers?.first(where: { $0["key"] as? String == "value" })?[
@@ -265,8 +282,7 @@ final class MiniProgramBluetooth: NSObject, @preconcurrency CBCentralManagerDele
         case "getBLEDeviceServices":
             return await execute(event, peripheral: p, action: .services) { p.discoverServices(nil) }
         case "getBLEMTU":
-            // CoreBluetooth exposes a write limit, not the negotiated link MTU.
-            return Self.failure(event, "link MTU unavailable", 10007)
+            return Self.writeLimit(params["writeType"]) { p.maximumWriteValueLength(for: $0) }
         default: break
         }
         guard let serviceId = Self.normalizedUUID(params["serviceId"]),
@@ -301,8 +317,8 @@ final class MiniProgramBluetooth: NSObject, @preconcurrency CBCentralManagerDele
         case "writeBLECharacteristicValue":
             guard let value = Self.writePayload(params) else { return Self.failure(event, "invalid value") }
             let mode = params["writeType"] as? String ?? (properties.contains(.write) ? "write" : "writeNoResponse")
-            let type: CBCharacteristicWriteType = mode == "write" ? .withResponse : .withoutResponse
-            guard properties.contains(type == .withResponse ? .write : .writeWithoutResponse),
+            guard let type = Self.writeMode(mode),
+                properties.contains(type == .withResponse ? .write : .writeWithoutResponse),
                 value.count <= p.maximumWriteValueLength(for: type)
             else {
                 return Self.failure(event, "unsupported write or data too large", 10007)
@@ -311,6 +327,8 @@ final class MiniProgramBluetooth: NSObject, @preconcurrency CBCentralManagerDele
                 "写入 \(value.count) 字节\n服务：\(serviceId)\n特征：\(cid)" + (type == .withoutResponse ? "\n此模式不提供设备签收回执。" : "")
             guard await review(p, title: "确认向蓝牙设备写入", detail: detail, ask: ask),
                 p.state == .connected, connected.contains(id), characteristic.service === service,
+                p.services?.contains(where: { $0 === service }) == true,
+                value.count <= p.maximumWriteValueLength(for: type),
                 service.characteristics?.contains(where: { $0 === characteristic }) == true
             else {
                 return Self.failure(event, "cancel or disconnected")

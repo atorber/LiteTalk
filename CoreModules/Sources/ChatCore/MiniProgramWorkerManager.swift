@@ -20,6 +20,7 @@ public final class MiniProgramWorkerManager: @unchecked Sendable {
     private let lock = NSLock()
     private var nextId = 1
     private var stopped = false
+    private var hidden = false
     private var slots: [Int:WorkerSlot] = [:]
     private let readPackageTextSync: MiniProgramServiceRuntime.ReadPackageTextSync
     private let readLibTextSync: MiniProgramServiceRuntime.ReadLibTextSync
@@ -75,7 +76,7 @@ public final class MiniProgramWorkerManager: @unchecked Sendable {
               !scriptPath.contains(":"), !scriptPath.contains("\\"), !scriptPath.contains("\0"),
               !scriptPath.split(separator:"/").contains("..") else { return -1 }
         let id = lock.withLock { () -> Int in
-            guard !stopped, slots.count < 2 else { return -1 }
+            guard !stopped, !hidden, slots.count < 2 else { return -1 }
             defer { nextId += 1 }
             return nextId
         }
@@ -91,7 +92,7 @@ public final class MiniProgramWorkerManager: @unchecked Sendable {
         }
         let slot = WorkerSlot(runtime:runtime,network:network)
         let installed = lock.withLock { () -> Bool in
-            guard !stopped, slots.count < 2 else { return false }
+            guard !stopped, !hidden, slots.count < 2 else { return false }
             slots[id] = slot
             return true
         }
@@ -115,6 +116,15 @@ public final class MiniProgramWorkerManager: @unchecked Sendable {
 
     public func terminate(workerId: Int) {
         lock.withLock { slots.removeValue(forKey:workerId) }?.stop()
+    }
+
+    func setApplicationHidden(_ value: Bool, paramsJSON: String) {
+        let existing = lock.withLock { () -> [WorkerSlot] in
+            guard !stopped, value != hidden else { return [] }
+            hidden = value
+            return Array(slots.values)
+        }
+        for slot in existing { slot.runtime.setApplicationHidden(value, paramsJSON: paramsJSON) }
     }
 
     func clearCookies() {

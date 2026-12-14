@@ -81,7 +81,11 @@ const DEMO_ACCOUNT: &str = "demo_self";
 const MAX_PACKET: usize = 256 * 1024;
 const MAX_CURSOR: usize = 4096;
 const MAX_ACCOUNT: usize = 512;
-const MAX_COMMANDS: usize = 256;
+// Deferred repair is a separate, smaller ABI. A live server page is atomic:
+// never truncate commands to fit the repair window.
+const MAX_REPAIR_COMMANDS: usize = 256;
+const MAX_SYNC_COMMANDS: usize = 1024;
+const LARGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 fn fixture_message(from: &str, to: &str, body: &str, id: u64, timestamp: u32) -> Vec<u8> {
     fixture_message_kind(from, to, body, id, timestamp, 1)
@@ -301,20 +305,39 @@ fn decode_page(packet: &[u8], prior: &[u8], account: &str) -> Option<Vec<u8>> {
 }
 
 fn project_batch(batch: wire::SyncBatch, account: &str) -> Option<Vec<u8>> {
-    project_batch_with_calls(batch, account, |_| Vec::new())
+    project_batch_with_calls(batch, account, |_| Vec::new()).ok()
 }
 
 fn project_batch_with_calls(
     batch: wire::SyncBatch,
     account: &str,
     call_events: impl FnOnce(&wire::SyncBatch) -> Vec<call_notifications::Event>,
-) -> Option<Vec<u8>> {
-    if batch.commands.len() > MAX_COMMANDS || batch.cursor.len() > MAX_CURSOR {
-        return None;
+) -> Result<Vec<u8>, &'static str> {
+    if batch.commands.len() > MAX_SYNC_COMMANDS {
+        return Err("sync_count");
+    }
+    if batch.cursor.len() > MAX_CURSOR {
+        return Err("sync_cursor_size");
+    }
+    if batch.commands.len() > MAX_REPAIR_COMMANDS
+        && batch.commands.iter().map(|cmd| cmd.payload.len()).sum::<usize>() > LARGE_PAGE_BYTES
+    {
+        return Err("sync_size");
     }
     let call_events = call_events(&batch);
     let moments_pending = batch.requests_moments_sync();
     let open_im_pending = batch.flags & wechat_protocol::openim::OPENIM_SELECTOR != 0;
+    // Retain the identity of the authenticated page and the original command
+    // ordinals. Aggregated sets alone cannot identify a replay after a rejoin.
+    let directory_digest = if batch
+        .commands
+        .iter()
+        .any(|cmd| matches!(sync_kind(cmd.id), SyncKind::Removal | SyncKind::Contact))
+    {
+        Some(contact_changes::batch_digest(&batch).ok_or("sync_encode")?)
+    } else {
+        None
+    };
     let (
         messages,
         recalls,
@@ -325,22 +348,59 @@ fn project_batch_with_calls(
         group_departures,
         moment_read,
         read_cutoffs,
-        roster_versions,
-        announcement_versions,
+        contact_hints,
         sticker_library_changed,
         payment_updates,
+        read_controls,
+        recall_offsets,
     ) = project_commands(batch.commands, account)?;
     serde_json::to_vec(&json!({
         "cursor": batch.cursor, "hasMore": batch.continuation,
         "momentsPending": moments_pending, "openIMSyncPending": open_im_pending,
-        "messages": messages, "recalls": recalls, "deferred": deferred, "quoteBlockedThreads": quote_blocked,
+        "messages": messages, "recalls": recalls, "recallOffsets": recall_offsets,
+        "deferred": deferred, "quoteBlockedThreads": quote_blocked,
         "friendRequests":friend_requests, "contactRemovals":contact_removals, "readCutoffs":read_cutoffs,
         "groupDepartures":group_departures,"momentNoticesRead": moment_read,
-        "callEvents":call_events, "rosterVersions":roster_versions,
-        "announcementVersions":announcement_versions, "stickerLibraryChanged":sticker_library_changed,
-        "paymentUpdates":payment_updates
+        "directoryDigest":directory_digest, "directoryEvents":contact_hints.directory_events,
+        "callEvents":call_events, "rosterVersions":contact_hints.rosters,
+        "announcementVersions":contact_hints.announcements, "contactHints":contact_hints.peers,
+        "stickerLibraryChanged":sticker_library_changed,
+        "paymentUpdates":payment_updates, "readControls":read_controls
     }))
-    .ok()
+    .map_err(|_| "sync_encode")
+}
+
+/// Native NewSync dispatch. Keep raw, unprojected commands, including
+/// the explicit ignore (23); it is not a message or an unknown opcode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum SyncKind {
+    Unknown = 0,
+    Account = 1,
+    Contact = 2,
+    Removal = 4,
+    Message = 5,
+    Ignored = 23,
+    AccountImage = 35,
+    AccountExtra = 44,
+}
+
+fn sync_kind(id: i32) -> SyncKind {
+    match id {
+        1 => SyncKind::Account,
+        2 | 17 => SyncKind::Contact,
+        4 => SyncKind::Removal,
+        5 => SyncKind::Message,
+        23 => SyncKind::Ignored,
+        35 => SyncKind::AccountImage,
+        44 => SyncKind::AccountExtra,
+        _ => SyncKind::Unknown,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xm_sync_command_family(id: i32) -> u8 {
+    sync_kind(id) as u8
 }
 
 type ProjectedCommands = (
@@ -353,61 +413,93 @@ type ProjectedCommands = (
     std::collections::BTreeSet<String>,
     Option<u32>,
     std::collections::BTreeMap<String, u32>,
-    std::collections::BTreeMap<String, u32>,
-    std::collections::BTreeMap<String, u32>,
+    contact_changes::Hints,
     bool,
     Vec<Value>,
+    Vec<Value>,
+    Vec<usize>,
 );
 
-/// Field 53 and 64 are the member and detail versions already consumed
-/// by the upstream incoming-group queue. Neither field grants membership.
-fn group_versions(payload: &[u8]) -> Option<(String, Option<u32>, Option<u32>)> {
-    let record = wire::decode_contact_record(payload).ok()?;
-    if !group_management::valid_room(&record.username) {
-        return None;
+// Only an omitted default on a structurally intact ordinary inbound message
+// may be quarantined. Validate using the pinned decoder; never display or
+// persist a synthesized message. Corrupt buffers, controls and foreign rows fail closed.
+fn check_deferred_add(payload: &[u8], account: &str) -> Result<(), &'static str> {
+    if payload.len() > 512 * 1024 {
+        return Err("sync_size");
     }
-    let fields = p::decode(&record.raw).ok()?;
-    let version = |field| {
-        let p::Value::Varint(value) = p::optional(&fields, field).ok()?? else {
-            return None;
-        };
-        u32::try_from(*value).ok().filter(|v| *v != 0)
+    let fields = p::decode(payload).map_err(|_| "sync_add")?;
+    // Upstream also rejects a foreign direct message before returning AddMessage.
+    // Classify it separately so it cannot trigger a transport recovery.
+    let party = |number| {
+        let nested = p::decode(p::data(&fields, number).ok()?).ok()?;
+        let id = p::data(&nested, 1).ok()?;
+        (!id.is_empty()).then_some(id == account.as_bytes())
     };
-    Some((record.username, version(53), version(64)))
+    if party(2) == Some(false) && party(3) == Some(false) {
+        return Err("sync_recipient");
+    }
+    let mut check = payload.to_vec();
+    for number in [6, 7] {
+        if p::optional(&fields, number).map_err(|_| "sync_add")?.is_none() {
+            check.extend(p::uint(number, 0));
+        }
+    }
+    if p::optional(&fields, 8).map_err(|_| "sync_add")?.is_none() {
+        check.extend(p::bytes(8, &p::buffer(&[])));
+    }
+    if check.len() == payload.len() {
+        return Err("sync_add");
+    }
+    let msg = wire::decode_add_message(&check, account).map_err(|_| "sync_add")?;
+    (msg.to == account
+        && msg.from != account
+        && matches!(msg.message_type, 1 | 3 | 34 | 43 | 47)
+        && msg.server_message_id.is_some()
+        && msg.created_at > 0
+        && !msg.content.is_empty())
+    .then_some(())
+    .ok_or("sync_add")
 }
 
-fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<ProjectedCommands> {
+fn project_commands(
+    commands: Vec<wire::SyncCommand>,
+    account: &str,
+) -> Result<ProjectedCommands, &'static str> {
     let mut messages = Vec::new();
     let mut recalls = Vec::new();
+    // Ordinal between projected messages, not the index in the filtered
+    // recall list. A file can replace an upload notice within this batch.
+    let mut recall_offsets = Vec::new();
     let mut deferred = Vec::new();
     let mut quote_blocked = std::collections::BTreeSet::new();
     let mut friend_requests = Vec::new();
     let mut contact_removals = std::collections::BTreeSet::new();
     let mut group_departures = std::collections::BTreeSet::new();
     let mut moment_read: Option<u32> = None;
+    let mut read_controls = Vec::new();
     let mut read_cutoffs = std::collections::BTreeMap::<String, u32>::new();
-    let mut roster_versions = std::collections::BTreeMap::<String, u32>::new();
-    let mut announcement_versions = std::collections::BTreeMap::<String, u32>::new();
+    let mut contact_hints = contact_changes::Hints::default();
     let mut sticker_library_changed = false;
     let mut payment_updates = Vec::new();
-    for command in commands {
-        if command.id == 2 {
-            if let Some((room, members, detail)) = group_versions(&command.payload) {
-                if let Some(version) = members {
-                    let wanted = roster_versions.entry(room.clone()).or_default();
-                    *wanted = (*wanted).max(version);
-                }
-                if let Some(version) = detail {
-                    let wanted = announcement_versions.entry(room).or_default();
-                    *wanted = (*wanted).max(version);
-                }
+    for (position, command) in commands.into_iter().enumerate() {
+        let family = sync_kind(command.id);
+        if family == SyncKind::Contact {
+            // Only queue an exact lookup. A sparse contact is never proof of
+            // membership, permission or a rename. Preserve its original bytes.
+            if let Some(peer) = contact_hints.observe(&command.payload, account) {
+                contact_hints
+                    .directory_events
+                    .push(json!({"position":position,"kind":"lookup","peer":peer}));
             }
-            // The same record may carry unrelated contact metadata the
-            // phone cannot project yet. Preserve the original command.
         }
-        if command.id == 4 {
+        if family == SyncKind::Removal {
             if let Some(peer) = contact_removal::event(&command.payload, account) {
-                if group_management::valid_room(&peer) {
+                let room = group_management::valid_room(&peer);
+                let kind = if room { "depart" } else { "remove" };
+                contact_hints
+                    .directory_events
+                    .push(json!({"position":position,"kind":kind,"peer":peer}));
+                if room {
                     group_departures.insert(peer);
                 } else {
                     contact_removals.insert(peer);
@@ -415,10 +507,17 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 continue;
             }
         }
-        if command.id == 5 {
-            let msg = wire::decode_add_message(&command.payload, account).ok()?;
+        if family == SyncKind::Message {
+            let msg = match wire::decode_add_message(&command.payload, account) {
+                Ok(msg) => msg,
+                Err(_) => {
+                    check_deferred_add(&command.payload, account)?;
+                    deferred.push(json!({"kind":command.id, "payload":command.payload}));
+                    continue;
+                }
+            };
             if msg.from != account && msg.to != account {
-                return None;
+                return Err("sync_recipient");
             }
             if let Some(update) = message_projection::payment_update(&msg, account) {
                 if payment_updates.len() < 256 {
@@ -437,16 +536,21 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 wechat_protocol::read_control::parse_remote_moment_notices_read(&msg, account)
             {
                 // Zero is the explicit clear-all marker, not a missing notification.
+                read_controls.push(json!({"receipt":read_sync::receipt(&command.payload),
+                    "op":7,"time":read.up_to.unwrap_or(0)}));
                 moment_read = Some(match (moment_read, read.up_to) {
                     (Some(0), _) | (_, None) => 0,
                     (prior, Some(up_to)) => prior.unwrap_or_default().max(up_to),
                 });
                 continue;
             }
-            if let Some((thread, time, partial)) = read_sync::remote(&msg, account) {
-                let cutoff = read_cutoffs.entry(thread).or_default();
-                *cutoff = (*cutoff).max(time);
-                if partial {
+            if let Some(control) = read_sync::remote(&msg, account) {
+                read_controls.push(control.control(&command.payload));
+                if control.clears() {
+                    let cutoff = read_cutoffs.entry(control.thread.clone()).or_default();
+                    *cutoff = (*cutoff).max(control.time);
+                }
+                if control.incomplete() {
                     deferred.push(json!({"kind":command.id, "payload":command.payload}));
                 }
                 continue;
@@ -456,6 +560,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 continue;
             }
             if let Some(recall) = message_projection::recall(&msg, account) {
+                recall_offsets.push(messages.len());
                 recalls.push(json!({"threadID":msg.peer, "serverOrLocalID":recall}));
                 continue;
             }
@@ -784,7 +889,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
         }
         deferred.push(json!({"kind":command.id, "payload":command.payload}));
     }
-    Some((
+    Ok((
         messages,
         recalls,
         deferred,
@@ -794,10 +899,11 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
         group_departures,
         moment_read,
         read_cutoffs,
-        roster_versions,
-        announcement_versions,
+        contact_hints,
         sticker_library_changed,
         payment_updates,
+        read_controls,
+        recall_offsets,
     ))
 }
 
@@ -945,7 +1051,7 @@ pub unsafe extern "C" fn xm_reproject_deferred(
             return None;
         }
         let commands: Vec<StoredCommand> = serde_json::from_slice(data).ok()?;
-        if commands.len() > MAX_COMMANDS
+        if commands.len() > MAX_REPAIR_COMMANDS
             || commands.iter().map(|cmd| cmd.payload.len()).sum::<usize>() > 512 * 1024
         {
             return None;
@@ -1003,7 +1109,9 @@ mod tests {
         let commands = [
             (2, detail),
             (2, wrong_detail),
-            (2, contact(valid, 8)),
+            (17, contact(valid, 8)),
+            (17, contact("other_peer", 1)),
+            (23, contact(valid, 88)),
             (2, contact(valid, 5)),
             (2, contact("direct_peer", 99)),
             (2, contact("enterprise@im.chatroom", 99)),
@@ -1014,6 +1122,13 @@ mod tests {
         let packet = pack_sync(&commands, 1, 0).unwrap();
         let decoded: Value =
             serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
+        assert_eq!(xm_sync_command_family(17), 2);
+        assert_eq!(xm_sync_command_family(23), 23);
+        assert_eq!(xm_sync_command_family(999), 0);
+        let hints = decoded["contactHints"].as_array().unwrap();
+        assert!(hints.contains(&json!("other_peer")));
+        assert_eq!(hints.iter().filter(|p| **p == "direct_peer").count(), 1);
+        assert!(!hints.contains(&json!("enterprise@im.chatroom")));
         assert_eq!(
             decoded["rosterVersions"],
             json!({"member_fixture@chatroom":8})
@@ -1766,6 +1881,76 @@ mod tests {
         assert!(!String::from_utf8(result)
             .unwrap()
             .contains("private-signature"));
+    }
+
+    #[test]
+    fn sync_projection_large_page_is_whole_or_rejected() {
+        let page = |count| wire::SyncBatch {
+            code: 0,
+            flags: 0,
+            cursor: vec![],
+            continuation: false,
+            commands: (1..=count)
+                .map(|id| wire::SyncCommand {
+                    id: 5,
+                    payload: fixture_message("friend", "self", "test", id, 100),
+                })
+                .collect(),
+        };
+        for count in [256, 257, 1024] {
+            let bytes = project_batch_with_calls(page(count), "self", |_| vec![]).unwrap();
+            let view: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(view["messages"].as_array().unwrap().len(), count as usize);
+            assert_eq!(view["messages"][count as usize - 1]["id"], count.to_string());
+        }
+        assert_eq!(
+            project_batch_with_calls(page(1025), "self", |_| vec![]).unwrap_err(),
+            "sync_count"
+        );
+        let mut oversized = page(257);
+        oversized.commands[0].payload = vec![0; LARGE_PAGE_BYTES];
+        assert_eq!(
+            project_batch_with_calls(oversized, "self", |_| vec![]).unwrap_err(),
+            "sync_size"
+        );
+    }
+
+    #[test]
+    fn sync_projection_keeps_omitted_defaults_but_rejects_untrusted_envelopes() {
+        let missing = |to: &str, kind| {
+            let mut raw = fixture_message_kind("friend", to, "body", 2, 10, kind);
+            let empty = p::bytes(8, &p::buffer(&[]));
+            let pos = raw.windows(empty.len()).position(|w| w == empty).unwrap();
+            raw.drain(pos..pos + empty.len());
+            raw
+        };
+        let check = |payload| {
+            let packet = pack_sync(
+                &[
+                    (5, fixture_message("friend", "self", "first", 1, 9)),
+                    (5, payload),
+                    (5, fixture_message("friend", "self", "last", 3, 11)),
+                ],
+                1,
+                0,
+            )
+            .unwrap();
+            project_batch_with_calls(wire::decode_sync(&packet, &[]).unwrap(), "self", |_| vec![])
+        };
+        let raw = missing("self", 1);
+        let view: Value = serde_json::from_slice(&check(raw.clone()).unwrap()).unwrap();
+        assert_eq!(view["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(view["deferred"], json!([{"kind":5, "payload":raw}]));
+        assert_eq!(check(vec![0xff]).unwrap_err(), "sync_add");
+        assert_eq!(check(missing("other", 1)).unwrap_err(), "sync_recipient");
+        assert_eq!(check(missing("self", 10002)).unwrap_err(), "sync_add");
+        let mut corrupt = missing("self", 1);
+        corrupt.extend(p::bytes(8, &p::uint(1, 10)));
+        assert_eq!(check(corrupt).unwrap_err(), "sync_add");
+        assert_eq!(
+            check(fixture_message("room@chatroom", "other", "body", 2, 10)).unwrap_err(),
+            "sync_recipient"
+        );
     }
 
     #[test]

@@ -2177,8 +2177,12 @@ private struct MomentsInteractionsPanel: View {
                         Button {
                             var updated = state
                             updated.unreadIds.remove(item.id)
+                            guard !workspace.account.isEmpty, workspace.momentsFeed.account == workspace.account,
+                                  MomentsInteractionsLedger(account: workspace.account).write(updated) else {
+                                readFeedback = AppLanguage.text("未能保存互动记录，请稍后再试。")
+                                return
+                            }
                             state = updated
-                            MomentsInteractionsLedger(account: workspace.account).write(updated)
                             onJump(item)
                         } label: {
                             HStack(alignment: .top, spacing: 10) {
@@ -2245,8 +2249,12 @@ private struct MomentsInteractionsPanel: View {
                             var updated = state
                             updated.interactions = []
                             updated.unreadIds = []
+                            guard !workspace.account.isEmpty, workspace.momentsFeed.account == workspace.account,
+                                  MomentsInteractionsLedger(account: workspace.account).write(updated) else {
+                                readFeedback = AppLanguage.text("未能保存互动记录，请稍后再试。")
+                                return
+                            }
                             state = updated
-                            MomentsInteractionsLedger(account: workspace.account).write(updated)
                         }
                     }
                 }

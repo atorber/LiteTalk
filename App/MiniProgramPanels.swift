@@ -57,10 +57,8 @@ struct MiniProgramLaunchSheet: View {
                 if sessionId == "offline_demo" {
                     return MiniProgramBuiltInDemo.asset(for: path, launch: enrichedLaunch)
                 }
-                if let remoteAssetLoader {
-                    return try await remoteAssetLoader(sessionId, path)
-                }
-                return try await workspace?.readMiniProgramAsset(sessionId: sessionId, path: path)
+                guard let remoteAssetLoader else { throw MiniProgramAssetError.sessionEnded }
+                return try await remoteAssetLoader(sessionId, path)
             },
             bridgeHandler: { sessionId, method, paramsJSON in
                 if sessionId == "offline_demo" {
@@ -93,6 +91,18 @@ struct MiniProgramLaunchSheet: View {
                 return AnyView(MiniProgramAttachmentPanel(workspace:workspace,store:store,lease:lease,
                                                           request:request,finish:finish).id(request.id))
             },
+            onCloudSessionIsCurrent: { [weak workspace, weak owner = workspace?.link,
+                                        lease = workspace?.lease, generation = workspace?.receptionGeneration,
+                                        revision = workspace?.miniProgramBindings.foregroundRevision] account in
+                guard let workspace, let owner, let lease, let generation, generation != 0,
+                      workspace.miniProgramBindings.foregroundRevision == revision,
+                      workspace.account == account, workspace.canAccessPairingData else { return false }
+                return workspace.receiving(owner, lease, generation)
+            },
+            foregroundStatus: { [weak workspace] id in
+                workspace?.miniProgramForegroundStatus(id) ?? .ended
+            },
+            retryForeground: { [weak workspace] id in workspace?.retryMiniProgramReturn(id) },
             onDismiss: { dismiss() }
         )
     }
@@ -456,6 +466,7 @@ struct MiniProgramDirectoryPanel: View {
     @State private var recent: [MiniProgramUsageItem] = []
     @State private var loading = false
     @State private var showAllRecent = false
+    @State private var resumeHint: MiniProgramResumeHint?
     @State private var showAllStarred = false
     @State private var showManualLauncher = false
     @State private var searchText = ""
@@ -566,6 +577,7 @@ struct MiniProgramDirectoryPanel: View {
                         )
                     }
                 } else {
+                    resumeCard
                     if !filteredRecent.isEmpty || loading {
                         usageGridCard(
                             title: "最近使用",
@@ -713,6 +725,7 @@ struct MiniProgramDirectoryPanel: View {
             }
         }
         .task {
+            refreshResumeHint()
             if let cached = workspace?.cachedMiniProgramUsageList() {
                 starred = cached.starred
                 recent = cached.recent
@@ -735,8 +748,10 @@ struct MiniProgramDirectoryPanel: View {
                 await triggerOnlineSearch(reset: true)
             }
         }
+        .onChange(of: workspace?.account) { _, _ in refreshResumeHint() }
         .onChange(of: activeLaunch) { _, current in
             if current == nil {
+                refreshResumeHint()
                 if let cached = workspace?.cachedMiniProgramUsageList() {
                     starred = cached.starred
                     recent = cached.recent
@@ -807,20 +822,78 @@ struct MiniProgramDirectoryPanel: View {
     }
 
     @ViewBuilder
+    private func refreshResumeHint() {
+        resumeHint = workspace.flatMap { MiniProgramResumeHint.pending(account: $0.account) }
+    }
+
+    /// The marker cannot supply launch parameters. Resolve the display item
+    /// again against this account's usage list, including on a delayed tap.
+    private func unfinishedItem(_ hint: MiniProgramResumeHint) -> MiniProgramUsageItem? {
+        guard let workspace, workspace.phase == .connected, workspace.appInForeground,
+              workspace.canAccessPairingData, workspace.logoutRecord == nil,
+              let current = workspace.cachedMiniProgramUsageList() else { return nil }
+        return current.recent.first { hint.matches($0, account: workspace.account) }
+    }
+
+    @ViewBuilder
+    private var resumeCard: some View {
+        if let hint = resumeHint, let item = unfinishedItem(hint) {
+            HStack(spacing: 14) {
+                Button {
+                    guard let workspace, activeLaunch == nil,
+                          MiniProgramResumeHint.pending(account: workspace.account) == hint,
+                          let current = unfinishedItem(hint), current.id == item.id else {
+                        refreshResumeHint()
+                        return
+                    }
+                    openRecent(current)
+                } label: {
+                    HStack(spacing: 10) {
+                        MiniProgramAppIconView(iconUrl: item.iconUrl.isEmpty ? nil : item.iconUrl,
+                                               fallbackName: item.displayName, size: 38)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.displayName).lineLimit(1)
+                            Text("上次未关闭").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("重新打开").font(.subheadline.weight(.medium)).foregroundStyle(.tint)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button {
+                    hint.dismiss()
+                    refreshResumeHint()
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        .frame(minWidth: 32, minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("不再提示重新打开")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(adaptiveCardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    private func openRecent(_ item: MiniProgramUsageItem) {
+        activeLaunch = MiniProgramLaunchInfo(
+            appId: item.appId,
+            username: item.username.isEmpty ? nil : item.username,
+            scene: MiniProgramScene.discoveryRecent.rawValue,
+            version: item.appVersion == 0 ? nil : item.appVersion,
+            versionType: item.versionType,
+            title: item.displayName,
+            sourceDisplayName: item.displayName,
+            iconUrl: item.iconUrl.isEmpty ? nil : item.iconUrl,
+            accountUsername: workspace?.account,
+            accountDisplayName: workspace?.accountDisplayName
+        )
+    }
+
     private func usageGridItem(_ item: MiniProgramUsageItem) -> some View {
         Button {
-            activeLaunch = MiniProgramLaunchInfo(
-                appId: item.appId,
-                username: item.username.isEmpty ? nil : item.username,
-                scene: MiniProgramScene.discoveryRecent.rawValue,
-                version: item.appVersion == 0 ? nil : item.appVersion,
-                versionType: item.versionType,
-                title: item.displayName,
-                sourceDisplayName: item.displayName,
-                iconUrl: item.iconUrl.isEmpty ? nil : item.iconUrl,
-                accountUsername: workspace?.account,
-                accountDisplayName: workspace?.accountDisplayName
-            )
+            openRecent(item)
         } label: {
             VStack(spacing: 7) {
                 MiniProgramAppIconView(
@@ -865,9 +938,14 @@ struct MiniProgramDirectoryPanel: View {
 
     private func removeRecent(_ item: MiniProgramUsageItem) async {
         guard let workspace, !item.username.isEmpty else { return }
+        let account = workspace.account
         let payload = "{\"username\":\"\(item.username)\",\"versionType\":\(item.versionType),\"recordType\":1,\"isDelete\":true}"
         let res = await workspace.invokeMiniProgramBridge(sessionId: "", method: "updateUsageRecord", paramsJSON: payload)
-        if res.ok {
+        if res.ok, workspace.account == account {
+            if let hint = resumeHint, hint.matches(item, account: account) {
+                hint.dismiss()
+                refreshResumeHint()
+            }
             recent.removeAll { $0.id == item.id }
             workspace.miniProgramLocalLaunchTimes.removeValue(forKey: "\(workspace.account)|\(item.id)")
             if var cached = workspace.miniProgramUsageCache, cached.account == workspace.account {

@@ -247,6 +247,15 @@ impl MiniProgramPackage {
     }
 
     pub fn from_plain_wxapkg(data: &[u8], app_id: &str) -> Result<Self> {
+        Self::parse_plain(data, app_id, false)
+    }
+
+    pub(crate) fn from_game_plugin(raw: &[u8], provider: &str) -> Result<Self> {
+        let plain = decrypt_wxapkg_if_needed(raw, provider)?;
+        Self::parse_plain(&plain, provider, true)
+    }
+
+    fn parse_plain(data: &[u8], app_id: &str, game_plugin: bool) -> Result<Self> {
         ensure!(
             data.len() <= MAX_PACKAGE_BYTES,
             ".wxapkg exceeds size limit"
@@ -271,6 +280,10 @@ impl MiniProgramPackage {
         let mut cursor = 18usize;
         let table_end = HEADER_LEN + info_len;
         let mut files = BTreeMap::new();
+        let mut decoded = 0usize;
+        if game_plugin {
+            ensure!(file_count <= 1024, "plugin file count exceeds limit");
+        }
 
         for _ in 0..file_count {
             ensure!(
@@ -312,6 +325,22 @@ impl MiniProgramPackage {
                 "Out-of-bounds .wxapkg entry `{name_raw}`"
             );
             let normalized = normalize_asset_path(name_raw);
+            if game_plugin {
+                // Reject aliases before the ordinary asset URL normalizer can
+                // erase a query, duplicate root, or duplicate file name.
+                let path = name_raw.strip_prefix('/').unwrap_or(name_raw);
+                decoded = decoded.saturating_add(length);
+                ensure!(
+                    path.len() <= 768 && normalized.strip_prefix('/') == Some(path)
+                        && !path.contains(['\\', ':', '%', '?', '#'])
+                        && !path.chars().any(char::is_control)
+                        && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+                        && !files.contains_key(&normalized)
+                        && offset >= table_end && offset + length <= table_end + body_len
+                        && decoded <= body_len,
+                    "invalid plugin package entry"
+                );
+            }
             files.insert(normalized, data[offset..offset + length].to_vec());
         }
 

@@ -80,6 +80,8 @@ pub(crate) fn encode_video_send_with_group(
 pub enum SessionError {
     InvalidConfiguration,
     Terminal,
+    PairingExpired,
+    LoginPollFailed,
     NotApproved,
     AccountMismatch,
     TransportUnavailable,
@@ -88,6 +90,7 @@ pub enum SessionError {
     UnsupportedConfirmation,
     LanConfirmationFailed,
     InvalidPage,
+    SyncPage(&'static str),
     MediaUnavailable,
     MediaExpired,
     MediaIntegrity,
@@ -206,7 +209,12 @@ fn classify_login_poll(error: anyhow::Error) -> SessionError {
     {
         return SessionError::TransportUnavailable;
     }
-    classify(error)
+    match classify(error) {
+        // Only the protocol poll predicate permits a retry, not a generic
+        // transport-looking message on an unrelated terminal failure.
+        SessionError::TransportUnavailable | SessionError::Rejected => SessionError::LoginPollFailed,
+        other => other,
+    }
 }
 
 fn classify(error: anyhow::Error) -> SessionError {
@@ -368,60 +376,70 @@ fn classify_media_error(error: anyhow::Error) -> SessionError {
 }
 
 fn classify_saved_device_start(error: anyhow::Error) -> SessionError {
-    classify_saved_device_start_ref(&error)
-}
-
-fn classify_saved_device_start_ref(error: &anyhow::Error) -> SessionError {
-    if is_session_rejected(error)
-        || ServiceRejected::find(error)
+    if is_session_rejected(&error)
+        || ServiceRejected::find(&error)
             == Some(&ServiceRejected::new(Service::SavedDeviceLogin, -2017))
     {
         SessionError::SavedDeviceTrustRejected
     } else {
-        classify_error(error)
+        classify(error)
     }
+}
+
+// Same authorization boundary as wechat-core: ordinary cookie rotation
+// is not proof of renewal and cannot reopen an already rejected service.
+fn verify_renewal(before: &AccountState, after: &AccountState) -> Result<(), SessionError> {
+    if !crate::session_vault::same_device(before, after) {
+        return Err(SessionError::AccountMismatch);
+    }
+    if before.session_key == after.session_key
+        && before.request_key == after.request_key
+        && before.response_key == after.response_key
+        && before.auto_auth_key == after.auto_auth_key
+        && before.long_host == after.long_host
+        && before.short_host == after.short_host
+    {
+        return Err(SessionError::ServiceRequiresApproval);
+    }
+    Ok(())
 }
 
 /// Publish a restored session only after this preflight has finished.
 async fn prepare_restored_connection(
-    probe_cursor: Option<&[u8]>,
+    cursor: &[u8],
     call_policy_missing: bool,
     step: &std::cell::Cell<ConnectionStep>,
     mut heartbeat: impl AsyncFnMut(&[u8]) -> Result<(), SessionError>,
     renew: impl AsyncFnOnce() -> Result<(), SessionError>,
 ) -> Result<(), (SessionError, ConnectionStep)> {
-    let mut verified_cursor = None;
-    if let Some(cursor) = probe_cursor {
-        match heartbeat(cursor).await {
-            Ok(()) if !call_policy_missing => return Ok(()),
-            Ok(()) => verified_cursor = Some(cursor),
-            Err(SessionError::ServiceRequiresApproval | SessionError::Rejected) => {}
-            Err(error) => return Err((error, ConnectionStep::RestoreHeartbeat)),
-        }
-    }
+    let verified = match heartbeat(cursor).await {
+        Ok(()) if !call_policy_missing => return Ok(()),
+        // The iOS vault omits raw auth policy needed for the first call.
+        Ok(()) => true,
+        Err(SessionError::ServiceRequiresApproval) => false,
+        Err(error) => return Err((error, ConnectionStep::RestoreHeartbeat)),
+    };
     step.set(ConnectionStep::RestoreRenew);
-    if let Err(error) = renew().await {
-        if let Some(cursor) = verified_cursor {
-            if !matches!(
-                error,
-                SessionError::Terminal | SessionError::AccountMismatch
-            ) {
-                // A renewal might have reached WeChat despite a lost reply.
-                // Don't publish a chat-only session without a fresh heartbeat.
-                step.set(ConnectionStep::RestoreHeartbeat);
-                return heartbeat(cursor).await.map_err(|error| {
-                    let step = if error == SessionError::ServiceRequiresApproval {
-                        ConnectionStep::RestoreRenew
-                    } else {
-                        ConnectionStep::RestoreHeartbeat
-                    };
-                    (error, step)
-                });
-            }
+    match renew().await {
+        Ok(()) => Ok(()),
+        Err(error) if verified && !matches!(
+            error,
+            SessionError::Terminal | SessionError::AccountMismatch | SessionError::PairingExpired
+        ) => {
+            // If policy refresh lost its reply, recheck the previously valid
+            // connection before publishing a chat-only session.
+            step.set(ConnectionStep::RestoreHeartbeat);
+            heartbeat(cursor).await.map_err(|error| {
+                let step = if error == SessionError::ServiceRequiresApproval {
+                    ConnectionStep::RestoreRenew
+                } else {
+                    ConnectionStep::RestoreHeartbeat
+                };
+                (error, step)
+            })
         }
-        return Err((error, ConnectionStep::RestoreRenew));
+        Err(error) => Err((error, ConnectionStep::RestoreRenew)),
     }
-    Ok(())
 }
 
 fn valid_account(account: &str) -> bool {
@@ -434,6 +452,9 @@ fn valid_account(account: &str) -> bool {
 /// Constructible only with an explicit device configuration and a caller-owned
 /// authorized transport. Creating a connector performs no I/O.
 pub struct NativeConnector {
+    // A Ready connector survives resume retries and automatic fallbacks.
+    login_deadline: Option<PairingDeadline>,
+    fallback_uin: Option<u32>,
     options: NativeOptions,
     transport: ProtocolTransport,
     approved_tcp: Option<ApprovedTcp>,
@@ -458,6 +479,8 @@ impl NativeConnector {
             options,
             transport,
             approved_tcp: None,
+            login_deadline: None,
+            fallback_uin: None,
             device,
             expected_account,
         })
@@ -488,27 +511,64 @@ impl NativeConnector {
         Ok(connector)
     }
 
+    fn login_deadline(&mut self) -> PairingDeadline {
+        *self.login_deadline.get_or_insert_with(PairingDeadline::start)
+    }
+
+    /// Account for preparation and sleep on the phone. The caller can only
+    /// shorten the native budget, never restart it by omitting or raising it.
+    pub(crate) fn limit_login(&mut self, seconds: u16, remaining_ms: Option<u32>) -> Result<(), SessionError> {
+        if !(10..=900).contains(&seconds) {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let deadline = self.login_deadline.get_or_insert_with(|| PairingDeadline::after(seconds));
+        if let Some(ms) = remaining_ms {
+            let limit = std::time::Instant::now() + std::time::Duration::from_millis(ms.into());
+            deadline.0 = deadline.0.min(limit);
+        }
+        deadline.check()
+    }
+
     /// Make one request for a private user-approved QR challenge. This
     /// initial request is never retried on failure.
     pub async fn request_pairing(self, label: &str) -> Result<NativePairing, SessionError> {
-        self.request_pairing_diagnosed(label)
+        self.request_pairing_diagnosed(label, None)
             .await
             .map_err(|(error, _)| error)
     }
 
     pub(crate) async fn request_pairing_diagnosed(
+        mut self,
+        label: &str,
+        previous: Option<AccountState>,
+    ) -> Result<NativePairing, (SessionError, String)> {
+        let deadline = self.login_deadline();
+        deadline
+            .run(self.begin_qr(label, previous, deadline))
+            .await
+            .map_err(|error| (error, "AUTH-QR-EXPIRED".to_string()))?
+    }
+
+    async fn begin_qr(
         self,
         label: &str,
+        previous: Option<AccountState>,
+        deadline: PairingDeadline,
     ) -> Result<NativePairing, (SessionError, String)> {
-        let client = NativeClient::with_transport(self.options.clone(), self.transport.clone())
+        let (options, key_info) = self
+            .qr_context(previous.as_ref())
+            .await
+            .map_err(|error| (error, "AUTH-QR-IDENTITY".to_string()))?;
+        let client = NativeClient::with_transport(options.clone(), self.transport.clone())
             .map_err(|_| {
                 (
                     SessionError::InvalidConfiguration,
                     "AUTH-QR-CONFIG".to_string(),
                 )
             })?;
+        deadline.check().map_err(|error| (error, "AUTH-QR-EXPIRED".to_string()))?;
         let attempt = client
-            .start_qr_login_async(self.device, label)
+            .start_profile_qr_login_async(self.device, label, key_info)
             .await
             .map_err(|error| {
                 let failure = classify_error(&error);
@@ -516,15 +576,49 @@ impl NativeConnector {
                 (failure, diagnostic)
             })?;
         Ok(NativePairing {
+            deadline,
             client,
-            options: self.options,
+            options,
             transport: self.transport,
             expected_account: self.expected_account,
             attempt: Some(attempt),
-            saved_device: None,
+            saved_device: previous,
+            fallback_uin: self.fallback_uin,
             lan_peer: None,
             renewal: PairingRenewal::default(),
         })
+    }
+
+    // Only the installation's validated vault state may supply QR context.
+    // A fresh QR still uses the upstream empty-key path.
+    async fn qr_context<'a>(
+        &self,
+        previous: Option<&'a AccountState>,
+    ) -> Result<(NativeOptions, &'a [u8]), SessionError> {
+        let mut options = self.options.clone();
+        let Some(state) = previous else {
+            return Ok((options, &[]));
+        };
+        if !self.matches_saved_device(state) {
+            return Err(SessionError::AccountMismatch);
+        }
+        // Choose the pair before issuing the one QR request. A missing route
+        // keeps both bootstrap hosts, never a mix or a second login attempt.
+        if let Some(tcp) = &self.approved_tcp {
+            let (long, short) = (&state.long_host, &state.short_host);
+            if wechat_protocol::mmtls::validate_host(long).is_ok()
+                && wechat_protocol::mmtls::validate_host(short).is_ok()
+                && tcp.prepare_authenticated_region(long, short).await.is_ok()
+                && tcp.permits(long, 80)
+                && tcp.permits(short, 80)
+            {
+                options.long_host.clone_from(long);
+                options.short_host.clone_from(short);
+            } else if !tcp.permits(&options.long_host, 80) || !tcp.permits(&options.short_host, 80) {
+                return Err(SessionError::Terminal);
+            }
+        }
+        Ok((options, &state.key_info))
     }
 
     fn matches_saved_device(&self, accepted: &AccountState) -> bool {
@@ -534,17 +628,48 @@ impl NativeConnector {
             && accepted.device.client_version == self.device.client_version
     }
 
+    /// Never carry a rejected cookie, key_info or renewal key into the QR
+    /// request. The same owner can retain only identity and approved routing.
+    pub(crate) fn retain_qr_route(&mut self, state: &AccountState) -> Result<(), SessionError> {
+        if !self.matches_saved_device(state) {
+            return Err(SessionError::AccountMismatch);
+        }
+        self.fallback_uin = Some(state.uin);
+        if let Some(tcp) = &self.approved_tcp {
+            if wechat_protocol::mmtls::validate_host(&state.long_host).is_ok()
+                && wechat_protocol::mmtls::validate_host(&state.short_host).is_ok()
+                && tcp.permits(&state.long_host, 80)
+                && tcp.permits(&state.short_host, 80)
+            {
+                self.options.long_host.clone_from(&state.long_host);
+                self.options.short_host.clone_from(&state.short_host);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn request_saved_device(
-        &self,
+        &mut self,
         accepted: &AccountState,
         label: &str,
         allowed: Arc<AtomicBool>,
     ) -> Result<NativePairing, (SessionError, ConnectionStep)> {
+        let deadline = self.login_deadline();
+        deadline
+            .run(self.begin_saved_device(accepted, label, allowed, deadline))
+            .await
+            .map_err(|error| (error, ConnectionStep::DeviceRequest))?
+    }
+
+    async fn begin_saved_device(
+        &self,
+        accepted: &AccountState,
+        label: &str,
+        allowed: Arc<AtomicBool>,
+        deadline: PairingDeadline,
+    ) -> Result<NativePairing, (SessionError, ConnectionStep)> {
         if !self.matches_saved_device(accepted) {
             return Err((SessionError::AccountMismatch, ConnectionStep::DeviceState));
-        }
-        if !allowed.load(Ordering::Acquire) {
-            return Err((SessionError::Terminal, ConnectionStep::DeviceState));
         }
         if !allowed.load(Ordering::Acquire) {
             return Err((SessionError::Terminal, ConnectionStep::DeviceState));
@@ -564,87 +689,49 @@ impl NativeConnector {
                     ConnectionStep::DeviceState,
                 )
             })?;
-        let first = client.start_saved_device_login_async(accepted, label).await;
-        let attempt = match first {
-            Ok(attempt) => attempt,
-            Err(error) => {
-                let classified = classify_saved_device_start_ref(&error);
-                let has_alt_hosts = accepted.long_host != self.options.long_host
-                    || accepted.short_host != self.options.short_host;
-                let redirected = ServiceRejected::find(&error)
-                    == Some(&ServiceRejected::new(Service::SavedDeviceLogin, -301));
-                if (redirected || has_alt_hosts)
-                    && !matches!(
-                        classified,
-                        SessionError::SavedDeviceTrustRejected
-                            | SessionError::Terminal
-                            | SessionError::TransportUnavailable
-                    )
-                    && allowed.load(Ordering::Acquire)
-                {
-                    client
-                        .start_profile_saved_device_login_async(
-                            &accepted.device,
-                            &accepted.own_username,
-                            &accepted.auto_auth_key,
-                            &accepted.cookie,
-                            &accepted.key_info,
-                            label,
-                        )
-                        .await
-                        .map_err(|fallback_err| {
-                            if let Some(block) = fallback_err
-                                .downcast_ref::<crate::native_transport::PhoneRegionBlock>()
-                                .copied()
-                            {
-                                (
-                                    classify(fallback_err),
-                                    ConnectionStep::DeviceRoute(Some(block)),
-                                )
-                            } else {
-                                (
-                                    classify_saved_device_start(fallback_err),
-                                    ConnectionStep::DeviceRequest,
-                                )
-                            }
-                        })?
-                } else if let Some(block) = error
+        deadline.check().map_err(|e| (e, ConnectionStep::DeviceRequest))?;
+        // A vault record is an AccountState, not a second desktop profile.
+        // Never repeat a rejected request using the same credentials.
+        let attempt = client
+            .start_saved_device_login_async(accepted, label)
+            .await
+            .map_err(|error| {
+                if let Some(block) = error
                     .downcast_ref::<crate::native_transport::PhoneRegionBlock>()
                     .copied()
                 {
-                    return Err((classify(error), ConnectionStep::DeviceRoute(Some(block))));
+                    (classify(error), ConnectionStep::DeviceRoute(Some(block)))
                 } else {
-                    return Err((classified, ConnectionStep::DeviceRequest));
+                    (classify_saved_device_start(error), ConnectionStep::DeviceRequest)
                 }
-            }
-        };
+            })?;
         if !attempt.qr_png.is_empty() {
             return Err((SessionError::Rejected, ConnectionStep::DeviceRequest));
         }
         Ok(NativePairing {
+            deadline,
             client,
             options: self.options.clone(),
             transport: self.transport.clone(),
             expected_account: self.expected_account.clone(),
             attempt: Some(attempt),
             saved_device: Some(accepted.clone()),
+            fallback_uin: None,
             lan_peer: None,
             renewal: PairingRenewal::default(),
         })
     }
 
     pub(crate) async fn resume(
-        &self,
+        &mut self,
         accepted: AccountState,
         label: &str,
         persistence: Arc<dyn AccountPersistence>,
         allowed: Arc<AtomicBool>,
-        probe_cursor: Option<&[u8]>,
+        cursor: &[u8],
+        phone_direct: bool,
     ) -> Result<NativeSession, (SessionError, ConnectionStep)> {
-        if probe_cursor.is_some_and(|cursor| {
-            cursor.len() > MAX_CURSOR
-                || (!cursor.is_empty() && wire::decode_cursor(cursor).is_err())
-        }) {
+        if cursor.len() > MAX_CURSOR || (!cursor.is_empty() && wire::decode_cursor(cursor).is_err()) {
             return Err((SessionError::InvalidPage, ConnectionStep::RestoreState));
         }
         if !self.matches_saved_device(&accepted) {
@@ -653,17 +740,21 @@ impl NativeConnector {
         if !allowed.load(Ordering::Acquire) {
             return Err((SessionError::Terminal, ConnectionStep::RestoreState));
         }
+        let deadline = self.login_deadline();
         // These names came from the Keychain record for this exact account
         // and device, not from editable profile fields or an HTTP redirect.
         if let Some(tcp) = &self.approved_tcp {
-            tcp.prepare_authenticated_region(&accepted.long_host, &accepted.short_host)
+            deadline
+                .run(tcp.prepare_authenticated_region(&accepted.long_host, &accepted.short_host))
                 .await
+                .map_err(|e| (e, ConnectionStep::RestoreState))?
                 .map_err(|error| ConnectionStep::classify_route(error, false))?;
         }
+        deadline.check().map_err(|e| (e, ConnectionStep::RestoreState))?;
         if !allowed.load(Ordering::Acquire) {
             return Err((SessionError::Terminal, ConnectionStep::RestoreState));
         }
-        let call_policy_missing = probe_cursor.is_some()
+        let call_policy_missing = phone_direct
             && crate::call_voice::phone_call_policy_missing(&accepted.auth_snapshot);
         let session = NativeSession::bind_with_persistence(
             accepted,
@@ -674,10 +765,11 @@ impl NativeConnector {
         )
         .map_err(|error| (error, ConnectionStep::RestoreState))?;
         let step = std::cell::Cell::new(ConnectionStep::RestoreHeartbeat);
-        let checked = tokio::time::timeout(
-            std::time::Duration::from_secs(35),
+        // Transport still enforces each request's own timeout.
+        let checked = tokio::time::timeout_at(
+            deadline.0.into(),
             prepare_restored_connection(
-                probe_cursor,
+                cursor,
                 call_policy_missing,
                 &step,
                 async |cursor| {
@@ -688,22 +780,26 @@ impl NativeConnector {
                 },
                 async || {
                     let permit = allowed.clone();
+                    let previous = session.client.export_account_state().map_err(classify)?;
                     session
                         .client
                         .renew_session_guarded(label, move || {
                             anyhow::ensure!(
-                                permit.load(Ordering::Acquire),
+                                permit.load(Ordering::Acquire) && deadline.check().is_ok(),
                                 "Account restore cancelled"
                             );
                             Ok(())
                         })
                         .await
-                        .map_err(classify)
+                        .map_err(classify)?;
+                    let renewed = session.client.export_account_state().map_err(classify)?;
+                    verify_renewal(&previous, &renewed)
                 },
             ),
         )
         .await;
         let result = match checked {
+            _ if deadline.check().is_err() => Err((SessionError::PairingExpired, step.get())),
             Ok(Ok(())) if allowed.load(Ordering::Acquire) => session
                 .ensure_identity()
                 .map_err(|error| (error, ConnectionStep::RestoreState)),
@@ -719,13 +815,46 @@ impl NativeConnector {
     }
 }
 
+/// A single monotonic budget from restore through approval, including fallbacks.
+#[derive(Clone, Copy)]
+struct PairingDeadline(std::time::Instant);
+
+impl PairingDeadline {
+    fn start() -> Self {
+        Self::after(300)
+    }
+
+    fn after(seconds: u16) -> Self {
+        Self(std::time::Instant::now() + std::time::Duration::from_secs(seconds.into()))
+    }
+
+    fn check(self) -> Result<(), SessionError> {
+        if std::time::Instant::now() >= self.0 {
+            return Err(SessionError::PairingExpired);
+        }
+        Ok(())
+    }
+
+    async fn run<F: std::future::Future>(self, work: F) -> Result<F::Output, SessionError> {
+        self.check()?;
+        let reply = tokio::time::timeout_at(self.0.into(), work)
+            .await
+            .map_err(|_| SessionError::PairingExpired)?;
+        // A ready future may win the timer race even after a slow final poll.
+        self.check()?;
+        Ok(reply)
+    }
+}
+
 pub struct NativePairing {
+    deadline: PairingDeadline,
     client: NativeClient,
     options: NativeOptions,
     transport: ProtocolTransport,
     expected_account: String,
     attempt: Option<LoginAttempt>,
     saved_device: Option<AccountState>,
+    fallback_uin: Option<u32>,
     lan_peer: Option<LanLoginPeer>,
     renewal: PairingRenewal,
 }
@@ -804,22 +933,19 @@ impl PairingDiagnostic {
 #[derive(Default)]
 pub(crate) struct PairingRenewal {
     remaining: u8,
-    uncertain: bool,
 }
 
 impl PairingRenewal {
     pub(crate) fn new(remaining: u8) -> Option<Self> {
-        (remaining <= 3).then_some(Self {
-            remaining,
-            uncertain: false,
-        })
+        (remaining <= 3).then_some(Self { remaining })
     }
 
     fn observe(&mut self, result: Result<LoginStatus, SessionError>) -> bool {
         match result {
-            Ok(LoginStatus::Pending) => self.uncertain = false,
-            Err(SessionError::TransportUnavailable) => self.uncertain = true,
-            Ok(LoginStatus::Expired) if !self.uncertain && self.remaining > 0 => {
+            // Keep the issued challenge on a failed read. Only a later,
+            // definite Expired status can spend the remaining QR budget.
+            Ok(LoginStatus::Pending) | Err(SessionError::TransportUnavailable) => {}
+            Ok(LoginStatus::Expired) if self.remaining > 0 => {
                 self.remaining -= 1;
                 return true;
             }
@@ -842,14 +968,17 @@ impl NativePairing {
         transport: ProtocolTransport,
         options: NativeOptions,
         attempt: LoginAttempt,
+        deadline: std::time::Instant,
     ) -> Self {
         Self {
+            deadline: PairingDeadline(deadline),
             client,
             options,
             transport,
             expected_account: String::new(),
             attempt: Some(attempt),
             saved_device: None,
+            fallback_uin: None,
             lan_peer: None,
             renewal: PairingRenewal::default(),
         }
@@ -857,6 +986,11 @@ impl NativePairing {
 
     pub(crate) fn saved_device(&self) -> Option<&AccountState> {
         self.saved_device.as_ref()
+    }
+
+    pub(crate) fn is_device_approval(&self) -> bool {
+        self.saved_device.is_some()
+            && self.attempt.as_ref().is_some_and(|attempt| attempt.qr_png.is_empty())
     }
 
     pub(crate) fn allow_renewal(&mut self, renewal: PairingRenewal) {
@@ -888,7 +1022,12 @@ impl NativePairing {
         let now = wire::unix_time().ok()?;
         let approval = attempt.created_at.saturating_add(900);
         let qr = attempt.expires_at.min(approval);
-        Some((qr.saturating_sub(now), approval.saturating_sub(now)))
+        let left = self.deadline.0.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let budget = left.as_secs() as u32 + u32::from(left.subsec_nanos() != 0);
+        Some((qr.saturating_sub(now).min(budget), approval.saturating_sub(now).min(budget)))
     }
 
     /// Borrow the private challenge. Do not log or persist this image.
@@ -904,6 +1043,17 @@ impl NativePairing {
         &mut self,
         allowed: Arc<AtomicBool>,
     ) -> Result<PairingObservation, SessionError> {
+        let result = self.deadline.run(self.poll_once(allowed)).await.and_then(|r| r);
+        if matches!(result, Err(SessionError::PairingExpired)) {
+            self.cancel();
+        }
+        result
+    }
+
+    async fn poll_once(
+        &mut self,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<PairingObservation, SessionError> {
         let attempt = self.attempt.as_mut().ok_or(SessionError::Terminal)?;
         if matches!(attempt.status, LoginStatus::Scanned | LoginStatus::Approved) {
             self.renewal.remaining = 0;
@@ -912,19 +1062,27 @@ impl NativePairing {
             return Ok(PairingObservation::State(LoginStatus::Approved));
         }
         let result = match self.lan_peer {
-            Some(_peer) => {
+            #[cfg(not(target_os = "ios"))]
+            Some(_) => return Err(SessionError::LanConfirmationFailed),
+            #[cfg(target_os = "ios")]
+            Some(peer) => {
+                let (std::net::IpAddr::V4(local), std::net::IpAddr::V4(scanner)) =
+                    (peer.local, peer.scanner) else { return Err(SessionError::LanConfirmationFailed) };
                 let permit = allowed.clone();
-                self.client
+                wechat_protocol::IOS_LOGIN_PAIR.scope((local, scanner), self.client
                     .poll_login_guarded_async(
                         attempt,
-                        std::time::Instant::now() + std::time::Duration::from_secs(120),
+                        self.deadline.0.min(
+                            std::time::Instant::now() + std::time::Duration::from_secs(120),
+                        ),
                         move || !permit.load(Ordering::Acquire),
-                    )
+                    ))
                     .await
             }
             None => self.client.poll_login_async(attempt).await,
         }
         .map_err(classify_login_poll);
+        self.deadline.check()?;
         if self.renewal.observe(result) && !attempt.qr_png.is_empty() {
             let expired = self.attempt.take().ok_or(SessionError::Terminal)?;
             if !allowed.load(Ordering::Acquire) {
@@ -966,6 +1124,9 @@ impl NativePairing {
             Ok(state) => state,
             Err(error) => return Ok(PairingCompletion::ExchangeFailed(error)),
         };
+        if self.fallback_uin.is_some_and(|uin| uin != accepted.uin) {
+            return Err(SessionError::AccountMismatch);
+        }
         if accepted.own_username != self.expected_account {
             return Ok(PairingCompletion::DifferentAccount(
                 accepted.own_username.clone(),
@@ -984,10 +1145,14 @@ impl NativePairing {
         }
         let mut attempt = self.attempt.take().ok_or(SessionError::Terminal)?;
         Ok(self
-            .client
-            .complete_login_async(&mut attempt)
-            .await
+            .deadline
+            .run(self.client.complete_login_async(&mut attempt))
+            .await?
             .map_err(|error| PairingDiagnostic::from_exchange(&error)))
+    }
+
+    pub(crate) fn check_deadline(&self) -> Result<(), SessionError> {
+        self.deadline.check()
     }
 
     pub(crate) fn bind_verified(
@@ -996,6 +1161,7 @@ impl NativePairing {
         account: &str,
         persistence: Option<Arc<dyn AccountPersistence>>,
     ) -> Result<NativeSession, SessionError> {
+        self.check_deadline()?;
         NativeSession::bind_with_persistence(
             accepted,
             self.options.clone(),
@@ -1465,6 +1631,48 @@ impl NativeSession {
     pub(crate) fn bound_account(&self) -> Result<&str, SessionError> {
         self.ensure_identity()?;
         Ok(&self.expected_account)
+    }
+
+    pub(crate) async fn renew_rejected(
+        &self,
+        vault: &crate::session_vault::Remembered,
+        allowed: Arc<AtomicBool>,
+    ) -> &'static str {
+        let Ok(before) = self.client.export_account_state() else { return "not_submitted" };
+        if self.ensure_identity().is_err() || vault.check_device_approval(&before).is_err() {
+            return "stale";
+        }
+        let permit = allowed.clone();
+        let result = self.client.renew_session_guarded("XiaoeMei", move || {
+            anyhow::ensure!(permit.load(Ordering::Acquire), "Cancelled");
+            Ok(())
+        }).await;
+        if !allowed.load(Ordering::Acquire) {
+            return "stale";
+        }
+        if let Err(error) = result {
+            // A rejection belongs only to the authorization that sent the request.
+            return if vault.check_device_approval(&before).is_err() {
+                "stale"
+            } else if error.downcast_ref::<NativeRequestNotSubmitted>().is_some() {
+                "not_submitted"
+            } else if ServiceRejected::find(&error).is_some() || is_session_rejected(&error) {
+                "rejected"
+            } else {
+                "failed"
+            };
+        }
+        let Ok(after) = self.client.export_account_state() else {
+            return if vault.check_device_approval(&before).is_err() { "stale" } else { "failed" };
+        };
+        if vault.check_device_approval(&after).is_err() {
+            return "stale";
+        }
+        match verify_renewal(&before, &after) {
+            Ok(()) => "accepted",
+            Err(SessionError::ServiceRequiresApproval) => "unchanged",
+            Err(_) => "stale",
+        }
     }
 
     pub(crate) fn reserve_logout(&self) -> Result<wechat_protocol::PendingLogout, SessionError> {
@@ -2009,7 +2217,7 @@ impl NativeSession {
             }
             events
         })
-        .ok_or(SessionError::InvalidPage)?;
+        .map_err(SessionError::SyncPage)?;
         if !current() {
             return Err(SessionError::Terminal);
         }
@@ -6950,7 +7158,7 @@ impl NativeSession {
         }))
     }
 
-    fn resolve_miniprogram_cache(
+    pub(crate) fn resolve_miniprogram_cache(
         &self,
         cache_dir: Option<&str>,
     ) -> Option<wechat_ext_miniprogram::MiniProgramDiskCache> {
@@ -7247,16 +7455,23 @@ impl NativeSession {
                         "pageConfigs": {},
                     }))
                 } else {
-                    let (resolved_root, embedded) = {
+                    let (resolved_root, embedded, game) = {
                         let guard = self.miniprogram_sessions.lock().await;
                         let package = &guard
                             .get(session_id)
                             .ok_or(SessionError::InvalidPage)?
                             .package;
-                        let root = package
-                            .module_root(trimmed_root)
-                            .ok_or(SessionError::InvalidPage)?;
-                        (root.to_owned(), package.contains_module_code(root))
+                        if wechat_ext_miniprogram::runtime::is_mini_game(package) {
+                            let (root, ready) = wechat_ext_miniprogram::game_resources::resolve(
+                                package, trimmed_root,
+                            ).ok_or(SessionError::InvalidPage)?;
+                            (root, ready, true)
+                        } else {
+                            let root = package
+                                .module_root(trimmed_root)
+                                .ok_or(SessionError::InvalidPage)?;
+                            (root.to_owned(), package.contains_module_code(root), false)
+                        }
                     };
                     let root = resolved_root.as_str();
                     let disk_cache = self.resolve_miniprogram_cache(None);
@@ -7270,6 +7485,10 @@ impl NativeSession {
                             files: Default::default(),
                             config: Default::default(),
                         })
+                    } else if game {
+                        wechat_ext_miniprogram::fetch_game_subpackage_cached(
+                            &self.rpc, &launch, &metadata, pkg_version, root, disk_cache.as_ref(),
+                        ).await
                     } else {
                         wechat_ext_miniprogram::fetch_subpackage_cached(
                             &self.rpc,
@@ -7282,6 +7501,31 @@ impl NativeSession {
                         .await
                     };
                     match fetched {
+                        Ok(sub) if game => {
+                            let mut guard = self.miniprogram_sessions.lock().await;
+                            if !current() { return Err(SessionError::Terminal); }
+                            let session = guard.get_mut(session_id).ok_or(SessionError::InvalidPage)?;
+                            if session.launch.account_username.as_deref() != Some(self.moments_account())
+                                || session.launch.app_id != launch.app_id
+                                || session.metadata.app_version != metadata.app_version
+                            {
+                                return Err(SessionError::InvalidPage);
+                            }
+                            match wechat_ext_miniprogram::game_resources::install(
+                                &mut session.package, root, sub,
+                            ) {
+                                Some(plan) => wechat_ext_miniprogram::BridgeInvokeResult::ok(
+                                    serde_json::json!({
+                                        "errMsg": "loadSubPackage:ok",
+                                        "moduleName": format!("/{root}/"),
+                                        "gamePackage": plan,
+                                    }),
+                                ),
+                                None => wechat_ext_miniprogram::BridgeInvokeResult::err(
+                                    "loadSubPackage:fail invalid game package",
+                                ),
+                            }
+                        }
                         Ok(sub) => {
                             let page_configs = sub.config.page.clone();
                             let mut loaded_plugins = Vec::new();
@@ -9639,10 +9883,13 @@ mod tests {
             ),
             SessionError::ServiceRequiresApproval
         );
-        assert_eq!(
-            classify_login_poll(anyhow::anyhow!("Invalid shortlink sequence")),
-            SessionError::TransportUnavailable
-        );
+        // Login polling has a narrower retry contract than general transport.
+        for message in ["Invalid shortlink sequence", "Empty transport stream read"] {
+            let error = anyhow::anyhow!(message);
+            assert!(!wechat_protocol::is_retryable_login_poll_error(&error));
+            assert_eq!(classify_login_poll(error), SessionError::LoginPollFailed);
+            assert_eq!(classify(anyhow::anyhow!(message)), SessionError::TransportUnavailable);
+        }
         assert_eq!(
             classify(TransportError::Interrupted.into()),
             SessionError::TransportUnavailable
@@ -9705,7 +9952,7 @@ mod tests {
             AccountMismatch, ServiceRequiresApproval, Terminal, TransportUnavailable,
         };
 
-        let probe = Some(&[4, 2][..]);
+        let probe = &[4, 2][..];
         assert_eq!(
             run(probe, true, Ok(()), Ok(()), Err(Terminal)),
             (Ok(()), vec!["heartbeat", "renew"])
@@ -9755,32 +10002,15 @@ mod tests {
             (Ok(()), vec!["heartbeat", "renew"])
         );
         assert_eq!(
-            run(None, false, Err(Terminal), Ok(()), Err(Terminal)),
-            (Ok(()), vec!["renew"])
+            run(probe, false, Err(Terminal), Ok(()), Err(Terminal)),
+            (Err((Terminal, RestoreHeartbeat)), vec!["heartbeat"])
         );
-        assert_eq!(
-            run(
-                probe,
-                false,
-                Err(SessionError::Rejected),
-                Ok(()),
-                Err(Terminal)
-            ),
-            (Ok(()), vec!["heartbeat", "renew"])
-        );
-        assert_eq!(
-            run(
-                probe,
-                false,
-                Err(SessionError::Rejected),
-                Err(ServiceRequiresApproval),
-                Err(Terminal)
-            ),
-            (
-                Err((ServiceRequiresApproval, RestoreRenew)),
-                vec!["heartbeat", "renew"]
-            )
-        );
+        for missing in [false, true] {
+            assert_eq!(
+                run(probe, missing, Err(SessionError::Rejected), Ok(()), Err(Terminal)),
+                (Err((SessionError::Rejected, RestoreHeartbeat)), vec!["heartbeat"])
+            );
+        }
     }
 
     /// A closed test boundary, not a socket: count any request the real crate
@@ -9969,11 +10199,180 @@ mod tests {
         }
         let mut disconnected = PairingRenewal::new(1).unwrap();
         assert!(!disconnected.observe(Err(SessionError::TransportUnavailable)));
-        assert!(!disconnected.observe(Ok(Expired)));
+        assert_eq!(disconnected.remaining, 1);
+        assert!(disconnected.observe(Ok(Expired)));
         let mut recovered = PairingRenewal::new(1).unwrap();
         assert!(!recovered.observe(Err(SessionError::TransportUnavailable)));
         assert!(!recovered.observe(Ok(Pending)));
         assert!(recovered.observe(Ok(Expired)));
+    }
+
+    #[test]
+    fn pairing_qr_context_is_scoped_to_the_same_account_and_device() {
+        let mut saved = crate::session_vault::tests::accepted();
+        let closed = Arc::new(ClosedTransport::default());
+        let connector = NativeConnector::new(
+            NativeOptions::default(),
+            transport(closed.clone()),
+            saved.device.clone(),
+            saved.own_username.clone(),
+        )
+        .unwrap();
+        let rt = runtime();
+        assert!(rt.block_on(connector.qr_context(None)).unwrap().1.is_empty());
+        assert!(!saved.key_info.is_empty());
+        let (_, key) = rt.block_on(connector.qr_context(Some(&saved))).unwrap();
+        assert!(key == saved.key_info.as_slice());
+        let mut foreign = saved.clone();
+        foreign.own_username = "different_fixture".into();
+        assert!(matches!(
+            rt.block_on(connector.qr_context(Some(&foreign))),
+            Err(SessionError::AccountMismatch)
+        ));
+        saved.device.device_id[0] ^= 1;
+        assert!(matches!(
+            rt.block_on(connector.request_pairing_diagnosed("fixture", Some(saved))),
+            Err((SessionError::AccountMismatch, _))
+        ));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pairing_region_requires_both_approved_hosts_and_a_matching_saved_device() {
+        let mut state = fixture_state();
+        state.long_host = "sglong.wechat.com".into();
+        state.short_host = "sgshort.wechat.com".into();
+        state.key_info = vec![7, 8];
+        let base = NativeOptions::default();
+        let connector = |include_short: bool| {
+            let mut pins = vec![
+                (base.long_host.clone(), "192.0.2.1:80".parse().unwrap()),
+                (base.short_host.clone(), "192.0.2.2:80".parse().unwrap()),
+                (state.long_host.clone(), "192.0.2.3:80".parse().unwrap()),
+            ];
+            if include_short {
+                pins.push((state.short_host.clone(), "192.0.2.4:80".parse().unwrap()));
+            }
+            NativeConnector::with_approved_tcp(
+                base.clone(),
+                ApprovedTcp::new(pins).unwrap(),
+                state.device.clone(),
+                state.own_username.clone(),
+            )
+            .unwrap()
+        };
+        runtime().block_on(async {
+            let mut fallback = connector(true);
+            fallback.retain_qr_route(&state).unwrap();
+            let (fresh_route, no_keys) = fallback.qr_context(None).await.unwrap();
+            assert!(no_keys.is_empty());
+            assert_eq!(fallback.fallback_uin, Some(state.uin));
+            assert_eq!(fresh_route.long_host, state.long_host);
+            assert_eq!(fresh_route.short_host, state.short_host);
+            let full = connector(true);
+            let (options, key) = full.qr_context(Some(&state)).await.unwrap();
+            assert_eq!(options.long_host, state.long_host);
+            assert_eq!(options.short_host, state.short_host);
+            assert!(key == state.key_info);
+            let (fresh, key) = full.qr_context(None).await.unwrap();
+            assert!(key.is_empty());
+            assert_eq!(fresh.long_host, base.long_host);
+            assert_eq!(fresh.short_host, base.short_host);
+            let (partial, _) = connector(false).qr_context(Some(&state)).await.unwrap();
+            assert_eq!(partial.long_host, base.long_host);
+            assert_eq!(partial.short_host, base.short_host);
+            let mut other = state.clone();
+            other.device.device_id[0] ^= 1;
+            assert!(matches!(
+                full.qr_context(Some(&other)).await,
+                Err(SessionError::AccountMismatch)
+            ));
+        });
+    }
+
+    #[test]
+    fn renewal_verification_ignores_cookies_and_rejects_foreign_accounts() {
+        let original = fixture_state();
+        let mut state = original.clone();
+        state.cookie = vec![42; 15];
+        assert_eq!(verify_renewal(&original, &state), Err(SessionError::ServiceRequiresApproval));
+        state.session_key[0] ^= 1;
+        assert_eq!(verify_renewal(&original, &state), Ok(()));
+        state.uin += 1;
+        assert_eq!(verify_renewal(&original, &state), Err(SessionError::AccountMismatch));
+    }
+
+    #[test]
+    fn pairing_login_budget_survives_retries_and_fallbacks_without_reopening() {
+        let saved = crate::session_vault::tests::accepted();
+        let closed = Arc::new(ClosedTransport::default());
+        let make = || {
+            NativeConnector::new(
+                NativeOptions::default(),
+                transport(closed.clone()),
+                saved.device.clone(),
+                saved.own_username.clone(),
+            )
+            .unwrap()
+        };
+        for seconds in [9, 901] {
+            assert_eq!(make().limit_login(seconds, None), Err(SessionError::InvalidConfiguration));
+        }
+        let mut extended = make();
+        extended.limit_login(900, None).unwrap();
+        assert!(extended.login_deadline().0 > PairingDeadline::start().0);
+        let mut connector = make();
+        connector.limit_login(300, Some(60_000)).unwrap();
+        let initial = connector.login_deadline().0;
+        for remaining in [None, Some(300_000), Some(u32::MAX)] {
+            connector.limit_login(300, remaining).unwrap();
+            assert_eq!(connector.login_deadline().0, initial);
+        }
+        connector.limit_login(300, Some(10_000)).unwrap();
+        assert!(connector.login_deadline().0 < initial);
+        assert_eq!(connector.limit_login(300, Some(0)), Err(SessionError::PairingExpired));
+        assert_eq!(connector.limit_login(300, None), Err(SessionError::PairingExpired));
+        let rt = runtime();
+        assert!(matches!(
+            rt.block_on(connector.request_saved_device(
+                &saved,
+                "fixture",
+                Arc::new(AtomicBool::new(true))
+            )),
+            Err((SessionError::PairingExpired, _))
+        ));
+        assert!(matches!(
+            rt.block_on(connector.request_pairing_diagnosed("fixture", Some(saved.clone()))),
+            Err((SessionError::PairingExpired, _))
+        ));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        let mut fresh = make();
+        fresh.limit_login(300, None).unwrap();
+        assert!(fresh.login_deadline().0 > initial);
+    }
+
+    #[test]
+    fn pairing_deadline_blocks_expired_work_and_discards_late_success() {
+        use std::time::{Duration, Instant};
+        runtime().block_on(async {
+            let past = PairingDeadline(Instant::now());
+            let result = past.run(async { panic!("expired work started") }).await;
+            assert!(matches!(result, Err(SessionError::PairingExpired)));
+            let end = Instant::now() + Duration::from_millis(10);
+            let late = PairingDeadline(end)
+                .run(async {
+                    // Simulate a non-yielding last poll returning after expiry.
+                    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                    LoginStatus::Approved
+                })
+                .await;
+            assert!(matches!(late, Err(SessionError::PairingExpired)));
+            let soon = PairingDeadline(Instant::now() + Duration::from_millis(10));
+            assert!(matches!(
+                soon.run(std::future::pending::<()>()).await,
+                Err(SessionError::PairingExpired)
+            ));
+        });
     }
 
     #[test]

@@ -146,7 +146,7 @@ struct MiniProgramLiveOptions: Equatable, Sendable {
         [
             "start", "stop", "startPreview", "stopPreview", "pause", "resume", "switchCamera", "snapshot",
             "snapshotView",
-            "toggleTorch", "setZoom", "getMaxZoom", "setMICVolume",
+            "toggleTorch", "setZoom", "getMaxZoom", "setMICVolume", "applyFilter", "clearFilters",
         ].contains(name)
     }
 }
@@ -264,6 +264,16 @@ private final class LiveCapture: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
     func update(_ options: MiniProgramLiveOptions) {
         queue.async { [weak self] in self?.rendering = options }
+    }
+
+    func setFilter(_ filter: MiniProgramLiveFilter?) async -> Bool {
+        await perform { [self] in
+            guard active, session.isRunning else { return false }
+            effects.filter = filter
+            // A snapshot taken immediately after the change must not reuse an old frame.
+            lastPixel = nil
+            return true
+        }
     }
 
     func reconnect() async -> Bool {
@@ -495,6 +505,11 @@ final class MiniProgramLivePusher {
     func volume(_ value: Float) async -> Bool {
         guard visible, publishing, let pipeline else { return false }
         return await pipeline.volume(value) && visible
+    }
+
+    func setFilter(_ filter: MiniProgramLiveFilter?) async -> Bool {
+        guard visible, let pipeline else { return false }
+        return await pipeline.setFilter(filter) && visible
     }
 
     func update(_ value: MiniProgramLiveOptions) -> Bool {

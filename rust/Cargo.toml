@@ -17,9 +17,9 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-wechat-protocol = { git = "https://github.com/thisnick/agent-wechat.git", rev = "e53e1a06a26a78d87c66d5eafd254fec8753ee56", default-features = false, features = ["voice-silk"] }
-wechat-media = { git = "https://github.com/thisnick/agent-wechat.git", rev = "e53e1a06a26a78d87c66d5eafd254fec8753ee56" }
-wechat-calls = { git = "https://github.com/thisnick/agent-wechat.git", rev = "e53e1a06a26a78d87c66d5eafd254fec8753ee56" }
+wechat-protocol = { git = "https://github.com/thisnick/agent-wechat.git", rev = "95619eef0e298560aa93f904eb2955a5fa685f72", default-features = false, features = ["voice-silk"] }
+wechat-media = { git = "https://github.com/thisnick/agent-wechat.git", rev = "95619eef0e298560aa93f904eb2955a5fa685f72" }
+wechat-calls = { git = "https://github.com/thisnick/agent-wechat.git", rev = "95619eef0e298560aa93f904eb2955a5fa685f72" }
 
 anyhow = "1"
 base64 = "0.22"

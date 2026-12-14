@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -143,6 +144,8 @@ struct VerifiedStickerCache: Sendable {
             var info = stat()
             guard Darwin.fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
                   info.st_size == Int64(length) else { continue }
+            let written = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+            guard (0...Self.maxAge).contains(now.timeIntervalSince1970 - written) else { continue }
             if let bytes = try? handle.read(upToCount: Int(length) + 1), bytes.count == Int(length),
                AttachedSticker.identity(bytes) == digest {
                 return bytes
@@ -157,6 +160,8 @@ struct VerifiedStickerCache: Sendable {
             throw StickerDownloadIssue.integrity
         }
         let fm = FileManager.default
+        let temporary = root.appendingPathComponent(".pending-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: temporary) }
         #if os(iOS)
         try fm.createDirectory(at: root, withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700, .protectionKey: FileProtectionType.complete])
@@ -164,11 +169,14 @@ struct VerifiedStickerCache: Sendable {
         var rv = URLResourceValues()
         rv.isExcludedFromBackup = true
         try? parent.setResourceValues(rv)
-        try bytes.write(to: url(key), options: [.atomic, .completeFileProtection])
+        try bytes.write(to: temporary, options: [.withoutOverwriting, .completeFileProtection])
         #else
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try bytes.write(to: url(key), options: .atomic)
+        try bytes.write(to: temporary, options: .withoutOverwriting)
         #endif
+        try MediaPublication.shared.publish(accountHash: root.lastPathComponent, marker: temporary) {
+            guard Darwin.rename(temporary.path, url(key).path) == 0 else { throw InboxError.invalidSnapshot }
+        }
     }
 
     func remove(_ key: MessageKey) throws {
@@ -224,6 +232,20 @@ struct StickerFrames: @unchecked Sendable {
     }
 
     static let receiveLimit = 16 * 1024 * 1024
+
+    static func fileExtension(for bytes: Data) -> String? {
+        if isWXGF(bytes) { return "wxgf" }
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let type = CGImageSourceGetType(source) as String? else { return nil }
+        switch type {
+        case UTType.gif.identifier: return "gif"
+        case UTType.png.identifier: return "png"
+        case UTType.jpeg.identifier: return "jpg"
+        case UTType.webP.identifier: return "webp"
+        default: return nil
+        }
+    }
 
     static func decode(_ bytes: Data, onlyGIF: Bool, maxDisplayEdge: Int = 512) throws -> StickerFrames {
         guard !bytes.isEmpty, bytes.count <= receiveLimit,
@@ -330,17 +352,21 @@ struct OutgoingSticker: Identifiable, Sendable {
     let original: Data
     let frames: StickerFrames
 
+    private static func validateForSend(_ bytes: Data) throws {
+        guard (1...maxBytes).contains(bytes.count), bytes.withUnsafeBytes({ raw in
+            xm_sticker_can_send(raw.bindMemory(to: UInt8.self).baseAddress, raw.count) == 1
+        }) else { throw StickerIssue.unsupported }
+    }
+
     static func prepare(_ bytes: Data) async throws -> OutgoingSticker {
-        guard !bytes.isEmpty, bytes.count <= Self.maxBytes else {
-            throw StickerIssue.unsupported
-        }
-        if StickerFrames.isWXGF(bytes) {
+        let worker = Task.detached(priority: .userInitiated) { () throws -> OutgoingSticker in
+            try Task.checkCancellation()
+            guard StickerFrames.isWXGF(bytes) else { return try OutgoingSticker(bytes) }
+            try validateForSend(bytes)
             let frames = try await StickerFrames.presentation(bytes)
             return OutgoingSticker(id: AttachedSticker.identity(bytes), original: bytes, frames: frames)
         }
-        return try await Task.detached(priority: .userInitiated) {
-            try OutgoingSticker(bytes)
-        }.value
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
     }
 
     private init(id: String, original: Data, frames: StickerFrames) {
@@ -350,12 +376,8 @@ struct OutgoingSticker: Identifiable, Sendable {
     }
 
     init(_ bytes: Data) throws {
-        let isGIF = (bytes.starts(with: Data("GIF87a".utf8)) || bytes.starts(with: Data("GIF89a".utf8))) && bytes.last == 0x3b
-        let isPNG = bytes.starts(with: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
-        let isJPEG = bytes.starts(with: Data([0xFF, 0xD8, 0xFF]))
-        guard !bytes.isEmpty, bytes.count <= Self.maxBytes, isGIF || isPNG || isJPEG else {
-            throw StickerIssue.unsupported
-        }
+        // Preview decoding is intentionally more permissive than sending.
+        try Self.validateForSend(bytes)
         frames = try StickerFrames.decode(bytes, onlyGIF: false)
         id = AttachedSticker.identity(bytes)
         original = bytes

@@ -96,36 +96,94 @@ final class MiniProgramTemplatePackage {
         return Page(tree: tree, units: units, style: base + "\n" + local)
     }
 
-    private func components(_ path: String) async throws -> [String: String] {
-        var found = [String: String]()
+    private struct Component {
+        let source: String
+        let owner: String
+        var placeholder: String?
+    }
+
+    private func components(_ path: String) async throws -> [String: Component] {
+        var found = [String: Component]()
+        var placeholders = [String: String]()
         let base = String(path.dropFirst().dropLast(5))
-        func merge(_ group: Any?) {
+        func merge(_ group: Any?, from owner: String) {
             guard let dictionary = group as? [String: Any] else { return }
             for source in [dictionary, dictionary["window"] as? [String: Any] ?? [:]] {
+                if let fallback = source["componentPlaceholder"] as? [String: String] {
+                    placeholders.merge(fallback) { _, new in new }
+                }
                 for (tag, value) in source["usingComponents"] as? [String: Any] ?? [:] {
                     if let file = value as? String, !MiniProgramWXMLParser.tags.contains(tag),
                         !["template", "wxs", "include", "import", "slot", "mp-root", "constructor", "prototype"]
                             .contains(tag),
                         tag.range(of: #"^[a-z][a-zA-Z0-9-]{0,69}$"#, options: .regularExpression) != nil
                     {
-                        found[tag] = file
+                        found[tag] = Component(source: file, owner: owner)
                     }
                 }
             }
         }
         if !independent {
-            merge(config["global"])
-            merge(config)
+            merge(config["global"], from: "/app.json")
+            merge(config, from: "/app.json")
         }
         let pages = config["page"] as? [String: Any] ?? [:]
-        merge(pages[base + ".html"] ?? pages[base])
+        merge(pages[base + ".html"] ?? pages[base], from: path)
         if let raw = try await read("/" + base + ".json"), !raw.isEmpty {
             let local = try JSONSerialization.jsonObject(with: Data(raw.utf8))
             guard local is [String: Any] else { throw Invalid.package }
-            merge(local)
+            merge(local, from: path)
         }
-        guard found.count <= 128 else { throw Invalid.package }
+        guard found.count <= 128, placeholders.count <= 128 else { throw Invalid.package }
+        for (tag, placeholder) in placeholders where ["view", "text"].contains(placeholder) {
+            found[tag]?.placeholder = placeholder
+        }
         return found
+    }
+
+    // Local .wxml, directory/index.wxml and npm components follow the same
+    // package and read budgets. No URL fallback, plugin download or JS eval.
+    private func componentFile(_ component: Component) async throws -> String? {
+        let source = component.source
+        if source.hasPrefix("plugin://") && component.placeholder != nil { return nil }
+        let local = try resolve(source, from: component.owner, suffix: ".wxml")
+        var paths = [local]
+        if !source.hasSuffix(".wxml") {
+            paths.append(String(local.dropLast(5)) + "/index.wxml")
+        }
+        if !source.hasPrefix(".") && !source.hasPrefix("/") && !source.split(separator: "/").contains("..") {
+            let root = renderer.packageRoot.isEmpty ? "" : "/" + renderer.packageRoot
+            let bases = root.isEmpty || independent ? [root] : [root, ""]
+            for base in bases {
+                let npm = try resolve(base + "/miniprogram_npm/" + source, from: component.owner, suffix: ".wxml")
+                paths.append(npm)
+                if !source.hasSuffix(".wxml") { paths.append(String(npm.dropLast(5)) + "/index.wxml") }
+            }
+        }
+        for candidate in paths {
+            if let content = try await read(candidate), !content.isEmpty { return candidate }
+        }
+        return nil
+    }
+
+    private func compileModule(
+        _ source: String, at owner: String, chain: Set<String>,
+        modules: inout MiniProgramExpression.Modules
+    ) async throws -> MiniProgramExpression.Exports {
+        guard chain.count <= 8, modules.count < 48 else { throw Invalid.package }
+        var links = [String: (String, MiniProgramExpression.Exports)]()
+        for name in try MiniProgramExpression.imports(source).sorted() {
+            let ref = try resolve(name, from: owner, suffix: ".wxs")
+            guard !chain.contains(ref), let body = try await read(ref) else { throw Invalid.package }
+            let key = "#" + ref
+            if modules[key] == nil {
+                let code = try await compileModule(body, at: ref, chain: chain.union([ref]), modules: &modules)
+                guard modules.count < 48 else { throw Invalid.package }
+                modules[key] = code
+            }
+            if let code = modules[key] { links[name] = (key, code) }
+        }
+        return try MiniProgramExpression.pureModule(source, dependencies: links)
     }
 
     private func link(_ path: String) async throws {
@@ -146,22 +204,25 @@ final class MiniProgramTemplatePackage {
             switch item["tag"] as? String {
             case "wxs":
                 guard let name = attr["module"], MiniProgramExpression.validName(name),
-                    modules.count < 16, modules[name] == nil
+                    modules.keys.filter({!$0.hasPrefix("#")}).count < 16, modules[name] == nil
                 else { throw Invalid.package }
                 let body: String
+                var owner = path
                 if let src = attr["src"] {
                     let ref = try resolve(src, from: path, suffix: ".wxs")
                     guard attr.count == 2, children.isEmpty, let text = try await read(ref) else {
                         throw Invalid.package
                     }
                     body = text
+                    owner = ref
                 } else {
                     guard attr.count == 1, children.count == 1, let text = children.first?["text"] as? String else {
                         throw Invalid.package
                     }
                     body = text
                 }
-                modules[name] = try MiniProgramExpression.pureModule(body)
+                let compiled = try await compileModule(body, at: owner, chain: [owner], modules: &modules)
+                modules[name]=compiled
             case "import":
                 guard let src = attr["src"], attr.count == 1, children.isEmpty, imports.count < 32 else {
                     throw Invalid.package
@@ -192,7 +253,7 @@ final class MiniProgramTemplatePackage {
         ]
     }
 
-    private func references(_ input: Nodes, path: String, tags: [String: String]) async throws -> Nodes {
+    private func references(_ input: Nodes, path: String, tags: [String: Component]) async throws -> Nodes {
         var result = Nodes()
         nodes += input.count
         guard nodes <= 8000 else { throw Invalid.package }
@@ -204,9 +265,25 @@ final class MiniProgramTemplatePackage {
             let children = item["children"] as? Nodes ?? []
             if tag == "include" || tags[tag] != nil {
                 links += 1
-                guard links <= 512, let src = tag == "include" ? attr["src"] : tags[tag] else { throw Invalid.package }
-                if tag == "include" && !children.isEmpty { throw Invalid.package }
-                let ref = try resolve(src, from: path, suffix: ".wxml")
+                guard links <= 512 else { throw Invalid.package }
+                let ref: String
+                if tag == "include" {
+                    guard children.isEmpty, let src = attr["src"] else { throw Invalid.package }
+                    ref = try resolve(src, from: path, suffix: ".wxml")
+                } else if let component = tags[tag] {
+                    if let file = try await componentFile(component) {
+                        ref = file
+                    } else if let placeholder = component.placeholder {
+                        item["tag"] = placeholder
+                        item["children"] = try await references(children, path: path, tags: tags)
+                        result.append(item)
+                        continue
+                    } else {
+                        throw Invalid.package
+                    }
+                } else {
+                    throw Invalid.package
+                }
                 try await link(ref)
                 item["ref"] = ref
                 if tag != "include", units[ref]?["style"] == nil {
@@ -229,11 +306,15 @@ final class MiniProgramTemplatePackage {
         guard cssBytes <= 512 * 1024 else { throw Invalid.package }
         var source = raw.replacingOccurrences(of: #"(?s)/\*.*?\*/"#, with: "", options: .regularExpression)
         var prefix = ""
-        let pattern = try NSRegularExpression(pattern: #"(?i)^\s*@import\s+['"]([^"'\r\n]{1,512})['"]\s*;"#)
+        let pattern = try NSRegularExpression(
+            pattern:
+                #"(?i)^\s*@import\s+(?:(['"])([^"'\r\n]{1,512})\1|url\(\s*(['"]?)([\p{L}\p{N}_@./-]{1,512})\3\s*\))\s*;"#
+        )
         for _ in 0..<32 {
             let range = NSRange(source.startIndex..., in: source)
             guard let m = pattern.firstMatch(in: source, range: range),
-                let file = Range(m.range(at: 1), in: source), let match = Range(m.range, in: source)
+                let file = Range(m.range(at: m.range(at: 2).location == NSNotFound ? 4 : 2), in: source),
+                let match = Range(m.range, in: source)
             else { break }
             let ref = try resolve(String(source[file]), from: path, suffix: ".wxss")
             prefix += try await style(ref, chain: chain.union([path])) + "\n"

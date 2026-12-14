@@ -79,7 +79,7 @@ extension NativeWorkspace {
         guard canManageLocalStorage(in: store), lease == request else { return false }
         resetAutomaticMedia()
         if category == nil || category == .forwarded {
-            ForwardedMediaCache.shared.clear()
+            ForwardedMediaCache.shared.clear(account: account)
         }
         if category == nil || category == .stickers {
             StickerTileLoader.shared.clearMemory()
@@ -404,6 +404,8 @@ extension NativeWorkspace {
     }
 
     func resetAutomaticMedia() {
+        mediaScanAfter = nil
+        mediaSelectionTurn = 0
         mediaQueueReadRetries = 0
         cancelAutomaticMedia(discardDurable: false)
         mediaClearingPending = false
@@ -537,7 +539,7 @@ extension NativeWorkspace {
         }
         projected += pending
         projected += automaticMediaQueue.items.filter { stillOffers($0, inbox: store) }.map {
-            .init(id: .media($0.slot), phase: $0.offer.bytes <= mediaSessionBudget ? .queued : .limited, date: nil)
+            .init(id: .media($0.slot), phase: $0.minimumBytes <= mediaSessionBudget ? .queued : .limited, date: nil)
         }
         projected += manualDownloadJournal.recentRows
         var seen = Set<LocalDownloadTask.Subject>()
@@ -707,6 +709,34 @@ extension NativeWorkspace {
         }
     }
 
+    /// A retry is an explicit new attempt at this preview only. It must not
+    /// enable original-photo downloads or bypass the user's network policy.
+    func retryPicturePreview(_ key: MessageKey, reader: UUID, in store: DemoStore) -> Bool {
+        guard foregroundInboxScope(store: store) != nil, !cleaningLocalStorage, !mediaClearingPending,
+              mediaQueueBlockedAccount != account, !pausesAutomaticMediaForCall,
+              store.canReadLocalThread(key.threadID),
+              let row = store.localReadMessage(key, thread: key.threadID), !store.isRecalled(row.serviceKey),
+              row.attachedImage != nil else { return false }
+        let policy = store.mediaDownloadPolicy.visiblePolicy
+        guard store.mediaDownloadPolicy.visiblePreviewsEnabled,
+              policy.allows(mediaNetwork, foreground: appInForeground),
+              let plan = AutomaticMediaItem.plans(row, policy: policy, trigger: .visibleHistory,
+                  originalBytes: { nil }, reservation: { kind, packet in
+                      self.prefetchReservation(kind, key: key, packet: packet)
+                  }).first, plan.slot.isPicturePreview, stillOffers(plan, inbox: store) else { return false }
+        if hasInlineMedia(plan, in: store) {
+            clearAutomaticIssue(key, kind: plan.slot.kind)
+            return true
+        }
+        if activeAutomaticSlots.contains(plan.workSlot) { return true }
+        guard automaticMediaQueue.hasRoom(for: reader), plan.minimumBytes <= mediaSessionBudget else { return false }
+        automaticMediaQueue.requeue(plan, visibleReader: reader)
+        automaticMediaWaiting = automaticMediaQueue.count
+        startAutomaticMediaIfAllowed()
+        receptionWake?.signal()
+        return true
+    }
+
     func withdrawVisibleHistoryMedia(reader: UUID, in store: DemoStore) {
         guard inbox === store else { return }
         automaticMediaQueue.removeVisible(reader: reader)
@@ -730,7 +760,7 @@ extension NativeWorkspace {
                                     limit: ["sticker", "sticker_thumbnail"].contains(kind) ? policy.limit(for: .sticker) : nil)
             })
             for item in candidates where automaticMediaQueue.hasRoom(for: visibleReader) {
-                guard !automaticMediaActivity.isActive(item.slot), stillOffers(item, inbox: inbox),
+                guard !activeAutomaticSlots.contains(item.workSlot), stillOffers(item, inbox: inbox),
                       cachedMedia(item.key, kind: item.slot.kind) == nil, !hasInlineMedia(item, in: inbox) else { continue }
                 automaticMediaQueue.enqueue(item, visibleReader: visibleReader)
             }
@@ -799,21 +829,43 @@ extension NativeWorkspace {
         guard !Task.isCancelled, lease == request, canManageLocalStorage(in: store) else { return [] }
         return arrivals.flatMap { arrival in
             pendingMediaVariants(arrival, row: rows[arrival.key], in: store).map { item in
-                LocalDownloadTask(id: .media(item.slot), phase: item.offer.bytes <= mediaSessionBudget ? .queued : .limited, date: nil)
+                LocalDownloadTask(id: .media(item.slot), phase: item.minimumBytes <= mediaSessionBudget ? .queued : .limited, date: nil)
             }
         }
     }
 
-    private func nextDurableMedia(inbox: DemoStore, valid: @MainActor () -> Bool) async throws
+    private func nextDurableMedia(inbox: DemoStore, retryTurn: Bool, valid: @MainActor () -> Bool) async throws
         -> (item: AutomaticMediaItem, arrival: SQLiteInbox.MediaArrival)? {
         guard inbox.usesIndexedHistory, mediaPolicy.mode != .off else { return nil }
-        var after: SQLiteInbox.MediaArrival?
+        // One turn per worker pool checks an indexed retry lane. This also
+        // covers queues created by builds which gave every new row time zero.
+        if retryTurn {
+            let now = Date()
+            let due = try await inbox.mediaArrivals(after: nil, retriesDueBy: now)
+            guard valid() else { return nil }
+            if !due.isEmpty {
+                let rows = try await inbox.mediaArrivalRows(Set(due.map(\.key)))
+                guard valid() else { return nil }
+                for arrival in due where !activeAutomaticSlots.contains(where: { $0.key == arrival.key }) {
+                    let variants = pendingMediaVariants(arrival, row: rows[arrival.key], in: inbox)
+                    for retry in arrival.retries where retry.due <= now {
+                        if let item = variants.first(where: {
+                            $0.slot.kind.arrivalBit == retry.bit && $0.minimumBytes <= mediaSessionBudget &&
+                            $0.policy(mediaPolicy).allows(mediaNetwork, foreground: appInForeground)
+                        }) { return (item, arrival.pending(variants)) }
+                    }
+                }
+            }
+        }
+        var after = mediaScanAfter
+        mediaScanAfter = nil
         var sawPending = false
         var removedObsolete = false
         defer { if removedObsolete && valid() { downloadQueueRevision = UUID() } }
-        // The table is capped at 1024; scan indexed pages, not the history.
-        // An item above the budget stays pending without blocking the next row.
-        while valid() {
+        // At most four indexed pages per turn. Resume after the last
+        // inspected row, without dropping work over the current budget.
+        for _ in 0..<4 {
+            guard valid() else { return nil }
             let arrivals = try await inbox.mediaArrivals(after: after)
             guard valid() else { return nil }
             guard !arrivals.isEmpty else {
@@ -831,22 +883,38 @@ extension NativeWorkspace {
                     scheduleMediaResume(at: .now.advanced(by: .seconds(min(15, delay))))
                     return best
                 }
+                // All variants on a durable row share one receipt. Leave
+                // in-flight rows alone and let other messages make progress.
+                if activeAutomaticSlots.contains(where: { $0.key == arrival.key }) { continue }
                 let missing = pendingMediaVariants(arrival, row: rows[arrival.key], in: inbox)
                 if missing.isEmpty {
                     try await inbox.updateMediaArrival(arrival, bit: nil)
                     removedObsolete = true
                 } else {
                     sawPending = true
-                    if let item = missing.filter({ $0.offer.bytes <= mediaSessionBudget })
+                    let now = Date()
+                    // A future retry must not delay a different quality, or
+                    // be claimed early by the ordinary (non-retry) lane.
+                    if let due = arrival.retries.first(where: { $0.due > now })?.due {
+                        scheduleMediaResume(at: .now.advanced(by: .seconds(min(15, due.timeIntervalSince(now)))))
+                    }
+                    if let item = missing.filter({
+                        arrival.canStart($0.slot.kind.arrivalBit, at: now) && $0.minimumBytes <= mediaSessionBudget &&
+                            $0.policy(mediaPolicy).allows(mediaNetwork, foreground: appInForeground)
+                    })
                         .min(by: { $0.offer.bytes < $1.offer.bytes }),
                        best.map({ item.offer.bytes < $0.item.offer.bytes }) ?? true {
-                        best = (item, arrival)
+                        best = (item, arrival.pending(missing))
                     }
                 }
             }
             automaticMediaWaiting = automaticMediaQueue.count + (sawPending ? 1 : 0)
             if let best { return best }
             after = arrivals.last
+        }
+        if valid(), let after {
+            mediaScanAfter = after
+            scheduleMediaResume(at: .now.advanced(by: .milliseconds(250)))
         }
         return nil
     }
@@ -897,22 +965,30 @@ extension NativeWorkspace {
                 guard canStart() else { return }
                 let item: AutomaticMediaItem
                 var durable: SQLiteInbox.MediaArrival?
-                if let visible = self.automaticMediaQueue.takePreferred(visibleOnly: true, maximum: self.mediaSessionBudget),
-                   !self.activeAutomaticSlots.contains(visible.slot) {
+                self.mediaSelectionTurn = (self.mediaSelectionTurn + 1) % Self.maxConcurrentAutomaticMedia
+                let retryTurn = self.mediaSelectionTurn == 0 && inbox.usesIndexedHistory && self.mediaPolicy.mode != .off
+                if !retryTurn, let visible = self.automaticMediaQueue.takePreferred(visibleOnly: true, maximum: self.mediaSessionBudget,
+                                                                         excluding: self.activeAutomaticSlots) {
                     item = visible
                 } else {
                     do {
-                        let selection = try await self.nextDurableMedia(inbox: inbox, valid: canStart)
+                        let selection = try await self.nextDurableMedia(inbox: inbox, retryTurn: retryTurn, valid: canStart)
                         guard canStart() else { return }
                         self.mediaQueueReadRetries = 0
-                        if let visible = self.automaticMediaQueue.takePreferred(visibleOnly: true, maximum: self.mediaSessionBudget),
-                           !self.activeAutomaticSlots.contains(visible.slot) {
-                            item = visible
-                        } else if let selection, !self.activeAutomaticSlots.contains(selection.item.slot) {
+                        if retryTurn, let selection,
+                           selection.arrival.retry(for: selection.item.slot.kind.arrivalBit) != nil,
+                           !self.activeAutomaticSlots.contains(where: { $0.key == selection.arrival.key }) {
                             item = selection.item
                             durable = selection.arrival
-                        } else if let queued = self.automaticMediaQueue.takePreferred(maximum: self.mediaSessionBudget),
-                                  !self.activeAutomaticSlots.contains(queued.slot) {
+                        } else if let visible = self.automaticMediaQueue.takePreferred(visibleOnly: true, maximum: self.mediaSessionBudget,
+                                                                                 excluding: self.activeAutomaticSlots) {
+                            item = visible
+                        } else if let selection,
+                                  !self.activeAutomaticSlots.contains(where: { $0.key == selection.arrival.key }) {
+                            item = selection.item
+                            durable = selection.arrival
+                        } else if let queued = self.automaticMediaQueue.takePreferred(maximum: self.mediaSessionBudget,
+                                                                                       excluding: self.activeAutomaticSlots) {
                             item = queued
                         } else { return }
                     } catch {
@@ -926,13 +1002,23 @@ extension NativeWorkspace {
                         return
                     }
                 }
-                guard !self.activeAutomaticSlots.contains(item.slot) else { return }
-                self.activeAutomaticSlots.insert(item.slot)
-                claimedSlot = item.slot
+                guard !self.activeAutomaticSlots.contains(item.workSlot) else { return }
+                self.activeAutomaticSlots.insert(item.workSlot)
+                claimedSlot = item.workSlot
                 self.automaticMediaWaiting = max(self.automaticMediaWaiting, self.automaticMediaQueue.count)
                 guard canStart(), item.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground),
-                      self.stillOffers(item, inbox: inbox), let signal = try? FileTransferSignal() else { return }
+                      self.stillOffers(item, inbox: inbox) else { return }
                 attempted = true
+                if item.slot.isPicturePreview {
+                    let outcome = await self.fetchAutomaticPicture(item, inbox: inbox, token: token,
+                                                                   inScope: inScope, canStart: canStart)
+                    // One durable receipt for the plan, even when the thumbnail won.
+                    if let durable, inScope(), outcome != .interrupted {
+                        await persist(durable, bit: item.slot.kind.arrivalBit, retry: outcome == .retry)
+                    }
+                    return
+                }
+                guard let signal = try? FileTransferSignal() else { return }
                 self.automaticMediaActivity.begin(item)
                 defer {
                     if self.lease == owner, self.inbox === inbox {
@@ -955,15 +1041,17 @@ extension NativeWorkspace {
                     guard inScope(), self.stillOffers(item, inbox: inbox) else { return }
                     let diagnostic = DownloadDiagnostic(.init(.media(item.slot)), error: error)
                     if diagnostic.failure.code == .busy {
-                        let attempts = self.automaticBusyRetries[item.slot, default: 0] + 1
-                        if attempts <= 3 {
-                            self.automaticBusyRetries[item.slot] = attempts
-                            if let durable {
-                                await persist(durable, bit: item.slot.kind.arrivalBit, retry: true)
-                            } else {
-                                self.automaticMediaQueue.requeue(item)
-                                self.automaticMediaWaiting = self.automaticMediaQueue.count
+                        if let durable {
+                            let bit = item.slot.kind.arrivalBit
+                            let count = (durable.retry(for: bit)?.attempts ?? 0) + 1
+                            if count < SQLiteInbox.MediaArrival.maxAttempts {
+                                await persist(durable, bit: bit, retry: true)
+                                return
                             }
+                        } else if self.automaticBusyRetries[item.slot, default: 0] < 3 {
+                            self.automaticBusyRetries[item.slot, default: 0] += 1
+                            self.automaticMediaQueue.requeue(item)
+                            self.automaticMediaWaiting = self.automaticMediaQueue.count
                             self.scheduleMediaResume(at: .now.advanced(by: .milliseconds(500)))
                             return
                         }
@@ -981,9 +1069,81 @@ extension NativeWorkspace {
         }
     }
 
+    private enum PictureOutcome { case complete, retry, interrupted }
+
+    /// Both qualities share a claim. Each actual transfer has its own reservation,
+    /// progress counter and source checks. Never fall back to an original download.
+    private func fetchAutomaticPicture(_ plan: AutomaticMediaItem, inbox: DemoStore, token: UUID,
+                                       inScope: () -> Bool, canStart: () -> Bool) async -> PictureOutcome {
+        var candidate = plan
+        var delay = 500
+        while inScope(), stillOffers(candidate, inbox: inbox),
+              candidate.policy(mediaPolicy).allows(mediaNetwork, foreground: appInForeground) {
+            if hasInlineMedia(candidate, in: inbox) {
+                clearAutomaticIssue(plan.key, kind: plan.slot.kind)
+                return .complete
+            }
+            guard canStart() else {
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return .interrupted }
+                continue
+            }
+            guard candidate.offer.bytes <= mediaSessionBudget else {
+                if let fallback = candidate.thumbnailFallback { candidate = fallback; continue }
+                automaticMediaActivity.skipForConnectionLimit(candidate)
+                return .interrupted
+            }
+            let item = candidate
+            guard let signal = try? FileTransferSignal() else { return .interrupted }
+            automaticMediaActivity.begin(item)
+            defer {
+                if automaticMediaToken == token { automaticMediaActivity.finish(item, failed: false) }
+            }
+            do {
+                defer {
+                    if self.inbox === inbox && automaticMediaToken == token {
+                        mediaSessionBudget -= min(mediaSessionBudget, signal.progress)
+                    }
+                }
+                let copy = try await AutomaticMediaDownlink.$signal.withValue(signal) {
+                    try await self.prefetch(item, token: token)
+                }
+                guard inScope(), stillOffers(item, inbox: inbox) else { return .interrupted }
+                if cachedMedia(item.key, kind: item.slot.kind) == nil { cacheAutomaticMedia(item, copy: copy) }
+                return .complete
+            } catch {
+                guard inScope(), stillOffers(item, inbox: inbox) else { return .interrupted }
+                let diagnostic = DownloadDiagnostic(.init(.media(item.slot)), error: error)
+                let cached = hasInlineMedia(item, in: inbox)
+                // Local synchronization doesn't consume retries. Bound repeated
+                // busy replies from the transport itself (0.5 / 1 / 2 seconds).
+                let exhausted = diagnostic.failure.code == .busy && canStart() && delay > 2_000
+                switch item.previewAction(for: exhausted ? .unavailable : diagnostic.failure.code, cached: cached) {
+                case .stop:
+                    if cached { clearAutomaticIssue(item.key, kind: item.slot.kind) }
+                    return cached ? .complete : .interrupted
+                case .wait:
+                    // Contention is not a failed download. Keep this claim so another
+                    // worker cannot start the same picture while the receiver is busy.
+                    do { try await Task.sleep(for: .milliseconds(delay)) } catch { return .interrupted }
+                    if canStart() { delay = min(4_000, delay * 2) }
+                case .fallback(let thumbnail):
+                    candidate = thumbnail
+                    delay = 500
+                case .failed:
+                    automaticMediaActivity.finish(item, failed: true, diagnostic: diagnostic)
+                    return [.timeout, .transport].contains(diagnostic.failure.code) ? .retry : .complete
+                }
+            }
+        }
+        return .interrupted
+    }
+
     private func cacheAutomaticMedia(_ item: AutomaticMediaItem, copy: AutomaticMediaCopy) {
         automaticMediaCache.insert(item, copy: copy)
         automaticMediaCachedBytes = automaticMediaCache.bytes
+        if item.slot.isPicturePreview, automaticMediaCache.entry(for: item.slot)?.copy.ready == true {
+            clearAutomaticIssue(item.key, kind: item.slot.kind)
+        }
         if item.slot.kind == .sticker {
             verifiedStickerCacheRevision = UUID()
         }
@@ -1054,7 +1214,7 @@ extension NativeWorkspace {
 
     private func clearAutomaticIssue(_ key: MessageKey, kind: AutomaticMediaItem.Slot.Kind) {
         let slot = AutomaticMediaItem.Slot(key: key, kind: kind)
-        if automaticMediaActivity.issues.contains(where: { $0.id == slot }) {
+        if automaticMediaActivity.issues.contains(where: { $0.id.previewGroup == slot.previewGroup }) {
             automaticMediaActivity.clearIssue(slot)
         }
     }
@@ -1245,6 +1405,9 @@ extension NativeWorkspace {
 
     private func rememberMediaStill(_ image: CGImage, key: MessageKey, packet: Data) {
         mediaStills.set(image, for: key, packet: packet)
+        if inbox?.picture(for: key)?.protectedPacket == packet {
+            clearAutomaticIssue(key, kind: .preview(.standard))
+        }
     }
 
     func publishCachedVideo(_ movie: StagedVideo, key: MessageKey, kind: VideoKind, permits: () -> Bool = { true }) async {
@@ -1324,43 +1487,16 @@ extension NativeWorkspace {
     }
 
     func cachedConversationPicture(_ key: MessageKey, in store: DemoStore, cachedOnly: Bool = false) -> PicturePresentation? {
-        cachedConversationPictureWithQuality(key, in: store, cachedOnly: cachedOnly)?.presentation
-    }
-
-    func cachedConversationPictureWithQuality(_ key: MessageKey, in store: DemoStore, cachedOnly: Bool = false) -> (presentation: PicturePresentation, isClear: Bool)? {
         guard inbox === store, store.canReadLocalThread(key.threadID) else { return nil }
         for variant: PictureVariant in [.standard, .original, .thumbnail] {
             if let entry = cachedMedia(key, kind: .preview(variant), cachedOnly: cachedOnly),
                case .preview(let presentation) = entry.copy {
-                return (presentation, variant != .thumbnail)
+                return presentation
             }
         }
         guard phase == .connected, appInForeground, let packet = store.picture(for: key, cachedOnly: cachedOnly)?.protectedPacket,
               let still = mediaStills.image(for: key, packet: packet) else { return nil }
-        return (.init(images: [still], ends: [], cycles: nil, limited: false), true)
-    }
-
-    func loadImageGroupPicture(
-        _ key: MessageKey,
-        in store: DemoStore,
-        onUpdate: @MainActor @escaping (PicturePresentation, Bool) -> Void
-    ) async {
-        guard inbox === store, store.canReadLocalThread(key.threadID),
-              let attached = store.picture(for: key) else { return }
-        if let cached = cachedConversationPictureWithQuality(key, in: store, cachedOnly: true) {
-            onUpdate(cached.presentation, cached.isClear)
-            if cached.isClear || !attached.variants.contains(.standard) { return }
-        }
-        if attached.variants.contains(.thumbnail),
-           cachedConversationPictureWithQuality(key, in: store, cachedOnly: true) == nil,
-           let thumb = try? await previewPicture(key, using: .thumbnail, allowConcurrent: true) {
-            onUpdate(thumb, false)
-        }
-        if Task.isCancelled { return }
-        if attached.variants.contains(.standard),
-           let clear = try? await previewPicture(key, using: .standard, allowConcurrent: true) {
-            onUpdate(clear, true)
-        }
+        return .init(images: [still], ends: [], cycles: nil, limited: false)
     }
 
     func extractMediaGroups(for messages: [ChatMessage]) async -> [MessageKey: (id: String, count: Int?)] {
@@ -1436,19 +1572,34 @@ extension NativeWorkspace {
         return entry
     }
     func previewPicture(_ key: MessageKey, using variant: PictureVariant, reservation: UInt64? = nil,
-                        quoted: Bool = false, allowConcurrent: Bool = false, permits: () -> Bool = { true }) async throws -> PicturePresentation {
+                        quoted: Bool = false, permits: () -> Bool = { true }) async throws -> PicturePresentation {
         guard permits() else { throw NativeIssue.unavailable }
         let slot: AutomaticMediaItem.Slot.Kind = .preview(variant)
         func source(_ store: DemoStore) -> AttachedPicture? {
             return quoted ? store.quotedMedia(for: key)?.image : store.picture(for: key)
         }
         if reservation == nil {
-            if !quoted, let cached = cachedMedia(key, kind: slot), case .preview(let image) = cached.copy { return image }
-            if !allowConcurrent {
-                await yieldAutomaticMedia(prefer: quoted ? nil : .init(key: key, kind: .preview(variant)))
+            if !quoted, let cached = cachedMedia(key, kind: slot), case .preview(let image) = cached.copy {
+                clearAutomaticIssue(key, kind: slot)
+                return image
+            }
+            let ownerLease = lease, sourceInbox = inbox
+            await yieldAutomaticMedia(prefer: quoted ? nil : .init(key: key, kind: slot))
+            guard permits(), !Task.isCancelled, lease == ownerLease, inbox === sourceInbox else {
+                throw NativeIssue.unavailable
+            }
+            if !quoted, let cached = cachedMedia(key, kind: slot), case .preview(let image) = cached.copy {
+                clearAutomaticIssue(key, kind: slot)
+                return image
             }
         }
-        guard permits(), !Task.isCancelled, phase == .connected, reservation == nil || (!syncing && !hasBlockingScopedSend),
+        func checkAvailability() throws {
+            if reservation != nil && (syncing || updatingContactChanges || hasBlockingScopedSend) {
+                throw DownloadDiagnostic.Failure(stage: .prepare, code: .busy)
+            }
+        }
+        try checkAvailability()
+        guard permits(), !Task.isCancelled, phase == .connected,
               let owner = link, let inbox,
               let image = source(inbox), image.variants.contains(variant),
               let packet = image.protectedPacket else { throw NativeIssue.unavailable }
@@ -1465,7 +1616,8 @@ extension NativeWorkspace {
             }
             return restored
         }
-        guard valid(), reservation == nil || (!syncing && !hasBlockingScopedSend) else { throw NativeIssue.unavailable }
+        guard valid() else { throw NativeIssue.unavailable }
+        try checkAvailability()
         let tracked = reservation == nil ? trackDownload(.attachment(key, kind: slot, quoted: quoted)) : nil
         var verifiedForTasks = false
         defer { finishDownload(tracked, completed: verifiedForTasks) }
@@ -1498,7 +1650,6 @@ extension NativeWorkspace {
               source(inbox) == image else { throw NativeIssue.unavailable }
         guard valid() else { throw NativeIssue.unavailable }
         if !quoted {
-            clearAutomaticIssue(key, kind: slot)
             cacheAutomaticMedia(.init(key: key, offer: .preview(image, variant, bytes: reservation ?? 1)), copy: .preview(rendered))
         }
         await storePresentation(payload, at: cache)
@@ -1708,6 +1859,7 @@ extension NativeWorkspace {
     }
 
     func submitText(_ intent: TextSubmission, authorized: () -> Bool) async -> TextSubmissionOutcome {
+        guard intent.matchesRequest else { return .notSubmitted }
         await yieldAutomaticMedia()
         guard permitsOrdinaryMessage(to: intent.confirmedRecipient), authorized(), !Task.isCancelled, phase == .connected, let owner = link,
               intent.delivery.account == account, inbox?.canMessageIdentity(intent.confirmedRecipient) == true,
@@ -1815,59 +1967,66 @@ extension NativeWorkspace {
 
     func destroyPrivateConversation(_ thread: PrivateThread, store: DemoStore,
                                     cutoff: TimeInterval) async throws {
-        guard account == thread.account, foregroundInboxScope(store: store) != nil,
+        guard account == thread.account, store.snapshot.account == account, foregroundInboxScope(store: store) != nil,
               thread.destroyCutoff == cutoff, !syncing, !cleaningLocalStorage else { throw PrivateThread.Issue.unavailable }
         let scope = lease
         cleaningLocalStorage = true
         defer { cleaningLocalStorage = false; receptionWake?.signal() }
         await yieldAutomaticMedia()
-        guard lease == scope, inbox === store, !syncing, activeScopedSends == 0,
+        guard foregroundInboxScope(store: store) == scope, !syncing, activeScopedSends == 0,
               thread.destroyCutoff == cutoff else { throw PrivateThread.Issue.unavailable }
         let selected = try store.selectPrivateDestruction(thread: thread.peer)
         let ids = try Set(thread.records().map(\.id))
         let keys = selected.keys.union(selected.serviceKeys)
+        try Task.checkCancellation()
+        try store.commitPrivateDestruction(selected, thread: thread.peer, through: cutoff, archivedIDs: ids)
         automaticMediaQueue.retain { !keys.contains($0.key) }
         _ = automaticMediaActivity.retain { !keys.contains($0.key) }
         automaticMediaCache.retain { !keys.contains($0.key) }
         automaticMediaCachedBytes = automaticMediaCache.bytes
         manualDownloadJournal.removeMessages(keys)
-        try await AccountMediaCache.shared.removePrivateCopies(account: thread.account, keys: keys)
-        guard lease == scope, inbox === store, !syncing, thread.destroyCutoff == cutoff else { throw PrivateThread.Issue.unavailable }
-        try store.commitPrivateDestruction(selected, thread: thread.peer, through: cutoff, archivedIDs: ids)
-        try thread.finishDestruction()
         downloadQueueRevision = UUID()
+        // Also drain a prior committed attempt with no remaining message rows.
+        // Keep the vault locked until the authenticated caller can finish.
+        do { try await store.drainMediaCleanup(thread: thread.peer) }
+        catch { store.resumeMediaCleanup(); throw error }
+        guard !Task.isCancelled, foregroundInboxScope(store: store) == scope, !syncing,
+              thread.destroyCutoff == cutoff else { throw PrivateThread.Issue.unavailable }
+        try thread.finishDestruction()
     }
 
-    func deleteConversation(_ thread: String, store: DemoStore) async throws {
-        guard foregroundInboxScope(store: store) != nil,
+    enum ConversationDeletionResult { case deleted, cacheCleanupIncomplete }
+
+    func deleteConversation(_ thread: String, store: DemoStore) async throws -> ConversationDeletionResult {
+        guard let scope = foregroundInboxScope(store: store), account == store.snapshot.account,
               !syncing, !cleaningLocalStorage, activeScopedSends == 0 else {
             throw InboxError.conflictingReplay
         }
-        let scope = lease
+        let owner = account
         cleaningLocalStorage = true
         defer { cleaningLocalStorage = false; receptionWake?.signal() }
         await yieldAutomaticMedia()
-        guard lease == scope, inbox === store, !syncing, activeScopedSends == 0 else {
+        guard foregroundInboxScope(store: store) == scope, account == owner, store.snapshot.account == owner,
+              !syncing, activeScopedSends == 0 else {
             throw InboxError.conflictingReplay
         }
-        let keys = try store.allConversationKeys(in: thread)
+        // No queue, journal or file changes on validation failure or SQLite rollback.
+        let keys = try store.commitConversationDeletion(thread: thread)
         automaticMediaQueue.retain { $0.key.threadID != thread }
         _ = automaticMediaActivity.retain { $0.key.threadID != thread }
         automaticMediaCache.retain { $0.key.threadID != thread }
         automaticMediaCachedBytes = automaticMediaCache.bytes
         mediaStills.removeAll(threadID: thread)
+        ForwardedMediaCache.shared.clear(account: owner, thread: thread)
         manualDownloadJournal.removeMessages(keys)
-        try await AccountMediaCache.shared.removePrivateCopies(account: account, keys: keys)
-        if let stickerCache = try? VerifiedStickerCache.appCache(account: account) {
-            for key in keys {
-                try? stickerCache.remove(key)
-            }
-        }
-        guard lease == scope, inbox === store, !syncing, activeScopedSends == 0 else {
-            throw InboxError.conflictingReplay
-        }
-        try store.commitConversationDeletion(thread: thread, removedKeys: keys)
         downloadQueueRevision = UUID()
+        do {
+            try await store.drainMediaCleanup(thread: thread)
+            return .deleted
+        } catch {
+            store.resumeMediaCleanup()
+            return .cacheCleanupIncomplete
+        }
     }
 
     func downloadFile(_ key: MessageKey, into staging: AttachmentStaging, automatic: Bool = false, permits: () -> Bool = { true }) async throws {

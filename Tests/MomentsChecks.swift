@@ -80,6 +80,21 @@ private enum MomentsChecks {
         inbox.unreadIds = ["a", "c"]
         inbox = try JSONDecoder().decode(MomentsInteractionsState.self, from: JSONEncoder().encode(inbox))
         check(inbox.reconcileRead(through: 10, reset: reset) && inbox.unreadIds == ["c"])
+        var mixed = MomentsInteractionsState()
+        mixed.interactions = [notice("tl-like-123-peer", 2)]
+        let remote = notice("service-like", 9)
+        check(mixed.mergeSync([remote, remote], owner: "me").isEmpty)
+        check(mixed.interactions == [remote] && mixed.unreadIds.isEmpty)
+        func comment(_ id: String, _ wide: String) -> MomentInteraction {
+            .init(id: id, postId: "123", fromUsername: "peer", fromNickname: "", toUsername: "me",
+                  toNickname: "", kind: 2, content: "same", createdAt: 13, commentId: 9,
+                  replyCommentId: nil, refContent: nil, commentId2: wide)
+        }
+        mixed.interactions.append(comment("tl-cmt-test", "999999999999"))
+        mixed.unreadIds.insert("tl-cmt-test")
+        let different = comment("different", "999999999998"), same = comment("canonical", "999999999999")
+        check(mixed.mergeSync([different, same, same], owner: "me") == [different])
+        check(mixed.unreadIds == ["canonical", "different"] && mixed.interactions.count == 3)
         if CommandLine.arguments.contains("--notice-reads-only") {
             print("Moments read marker checks passed: monotonic, single reset and persisted cutoff.")
             return

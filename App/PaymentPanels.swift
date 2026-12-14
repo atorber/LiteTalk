@@ -71,6 +71,10 @@ struct PendingTransfersPanel: View {
     @State private var rows: [PendingTransfer]?
     @State private var failed = false
     @State private var requestID = UUID()
+    private struct LoadScope: Equatable {
+        let scene: ScenePhase
+        let recalls: Set<MessageKey>
+    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
@@ -79,7 +83,7 @@ struct PendingTransfersPanel: View {
         .navigationTitle("待处理转账").navigationBarTitleDisplayMode(.inline)
         .privacySensitive()
         .refreshable { await load() }
-        .task(id: scene) { await load() }
+        .task(id: LoadScope(scene: scene, recalls: store.effectiveRecalls)) { await load() }
     }
 
     private func transferList(at now: Date) -> some View {
@@ -98,7 +102,7 @@ struct PendingTransfersPanel: View {
                     Button("读取失败，点按重试") { Task { await load() } }
                 } else if let rows {
                     let visible = rows.filter { row in
-                        (selection == 0 || row.sent == (selection == 2)) &&
+                        !store.isRecalled(row.id) && (selection == 0 || row.sent == (selection == 2)) &&
                             (row.expires.map { $0 > now } ?? true)
                     }.prefix(200)
                     if visible.isEmpty {

@@ -538,9 +538,28 @@ struct PatNotice: Codable, Equatable, Sendable {
     var localId: UInt32? = nil
 }
 
+/// Duplicate suppression is independent of the 300-second recall deadline.
+/// Include the sender so an unrelated group member cannot suppress a notice.
+struct HandledUploadNotice: Codable, Hashable {
+    let key: MessageKey
+    let sender: String
+    static let capacity = 4096
+}
+
 struct ReplacedUploadNotice: Codable, Equatable {
+    static let window: TimeInterval = 300
     let fileMessageID: String
     let replacedAt: TimeInterval
+    var sender: String?
+    // File-first delivery suppresses a stale notice, but is not proof of replacement.
+    var redirect: Bool?
+}
+
+/// Local display identity of an upload notice that actually occupied a row.
+/// Keep the final server ID and timestamp untouched for reads, replay and media.
+struct UploadPosition: Codable, Equatable, Sendable {
+    let id: String
+    let timestamp: TimeInterval
 }
 
 struct GroupNoteEntry: Codable, Equatable, Sendable {
@@ -590,6 +609,22 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var countsAsUnread: Bool? = nil
     var recallWindowSeconds: Int? = nil
     var overwriteNewMsgId: String? = nil
+    var uploadPosition: UploadPosition? = nil
+    var timelineTime: TimeInterval { uploadPosition?.timestamp ?? timestamp }
+    var timelineTie: String { attachedVoice?.localPart?.sequence.uuidString ?? uploadPosition?.id ?? id }
+    var uploadSender: String? {
+        if outgoing { return "self:" }
+        if threadID.hasSuffix("@chatroom") || threadID.hasSuffix("@im.chatroom") {
+            return groupSenderID.map { "member:" + $0 }
+        }
+        return "direct:" + threadID
+    }
+
+    var replacedNoticeKey: MessageKey? {
+        guard let id = overwriteNewMsgId, id != self.id, TextDelivery.validServerID(id),
+              attachedFile != nil, attachedFile?.uploading != true, uploadSender != nil else { return nil }
+        return .init(threadID: threadID, serverOrLocalID: id)
+    }
     var callHistory: CallHistorySummary? = nil
     var applicationMessage: ApplicationMessageProjection? = nil
     var expandedFromBigXML: Bool? = nil
@@ -710,7 +745,16 @@ struct ChatMessage: Codable, Identifiable, Equatable {
         // the card. Direct chats cannot carry group mentions.
         if mentionIDs != nil, !threadID.hasSuffix("@chatroom"), !threadID.hasSuffix("@im.chatroom") { return false }
         switch (attachedContact, attachedLocation) {
-        case (let contact?, nil): return body == "联系人名片" && contact.isValid
+        case (let contact?, nil):
+            guard contact.isValid else { return false }
+            if contact.cardKind == "channels" {
+                // Rust's 49/50 projection is display-only, never a friend or forwarding ticket.
+                return !isLocal && body == "视频号名片" && contact.canAddFriend == false &&
+                    contact.protectedPacket == nil && contact.hasTicket == nil && contact.forwardInfo == nil &&
+                    (contact.avatarURL.map { $0.utf8.count <= 8192 && ($0.hasPrefix("https://") || $0.hasPrefix("http://")) } ?? true) &&
+                    (contact.certInfo.map { $0.isEmpty || safeCardText($0, max: 4096) } ?? true)
+            }
+            return body == "联系人名片"
         case (nil, let location?): return body == "位置" && location.isValid
         default: return false
         }
@@ -726,7 +770,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
          attachedLink?.channelsPacket, applicationMessage?.expansionPacket, applicationMessage?.miniProgramCoverPacket].compactMap { $0?.count }.reduce(0, +) + (attachedSticker?.packetBytes ?? 0) + (attachedForward?.shareRecord?.utf8.count ?? 0) + (forwardRich?.evidenceBytes ?? 0)
     }
 
-    var date: Date { Date(timeIntervalSince1970: timestamp) }
+    var date: Date { Date(timeIntervalSince1970: timelineTime) }
     var isLocal: Bool { id.hasPrefix("local-") }
     var key: MessageKey { .init(threadID: threadID, serverOrLocalID: id) }
     var quoteKey: MessageKey? { quoteServerID.map { .init(threadID: threadID, serverOrLocalID: $0) } }
@@ -736,7 +780,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
 
     func redacted() -> ChatMessage {
         .init(id: id, threadID: threadID, body: "消息已撤回", outgoing: outgoing,
-              timestamp: timestamp, delivery: delivery, localPicture: localPicture)
+              timestamp: timestamp, delivery: delivery, localPicture: localPicture, uploadPosition: uploadPosition)
     }
 }
 
@@ -858,10 +902,18 @@ struct ConversationReadingPositions: Codable, Equatable {
     }
 
     func anchor(for thread: String, in rows: [ChatMessage], recalled: Set<MessageKey>) -> MessageKey? {
-        guard let key = keys.first(where: { $0.threadID == thread }), !recalled.contains(key),
-              rows.contains(where: { $0.key == key && !$0.isLocal && !recalled.contains($0.serviceKey) })
-        else { return nil }
-        return key
+        guard let key = keys.first(where: { $0.threadID == thread }) else { return nil }
+        return Self.resolve(key, in: rows, recalled: recalled)
+    }
+
+    static func resolve(_ key: MessageKey, in rows: [ChatMessage], recalled: Set<MessageKey>) -> MessageKey? {
+        guard !recalled.contains(key) else { return nil }
+        // Legacy positions may be imported only after the replacement committed.
+        let row = rows.first { $0.key == key } ?? rows.first {
+            $0.threadID == key.threadID && $0.uploadPosition?.id == key.serverOrLocalID
+        }
+        guard let row, !row.isLocal, !recalled.contains(row.serviceKey) else { return nil }
+        return row.key
     }
 
     mutating func remember(_ target: MessageKey?, for thread: String) {
@@ -1010,25 +1062,69 @@ struct DeferredCommand: Codable, Hashable, Sendable {
     let payload: [UInt8]
 }
 
-/// The native repair ABI has a small per-call budget. Overflow is retained
-/// as compact base64 data in the same protected, atomic inbox checkpoint.
+/// The native repair ABI has a small per-call budget. Preserve the original
+/// payload; the protected SQLite checkpoint can reference it by digest.
 struct ArchivedDeferredCommand: Codable, Hashable {
     let kind: Int32
     let payload: Data
+    let digest: Data
+
+    private enum CodingKeys: String, CodingKey { case kind, payload }
+
+    init(kind: Int32, payload: Data) {
+        self.kind = kind
+        self.payload = payload
+        var hash = SHA256()
+        withUnsafeBytes(of: kind.bigEndian) { hash.update(bufferPointer: $0) }
+        hash.update(data: payload)
+        digest = Data(hash.finalize())
+    }
 
     init(_ command: DeferredCommand) {
-        kind = command.kind
-        payload = Data(command.payload)
+        self.init(kind: command.kind, payload: Data(command.payload))
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(kind: values.decode(Int32.self, forKey: .kind), payload: values.decode(Data.self, forKey: .payload))
     }
 
     var unpacked: DeferredCommand { .init(kind: kind, payload: Array(payload)) }
 }
 
-private enum DeferredProjectionBudget {
+/// Only counters and a retry position live in inbox_state. The window and
+/// receipts belong to this generation and are never encoded into the checkpoint.
+struct ProjectionJournal: Codable, Equatable, Sendable {
+    var count = 0
+    var bytes: Int64 = 0
+    var lastDelta: Int64 = 0
+    var cleaned = 0
+    var after: Int64 = 0
+    var nextCleanup: Int64?
+    var cleanupDue: Bool {
+        guard let nextCleanup else { return false }
+        return Int64(Date().timeIntervalSince1970) >= nextCleanup
+    }
+    var window: [DeferredCommand] = []
+    var windowEnd: Int64 = 0
+    var completed: Set<Data> = []
+    // Partial entry/exit controls retain their bytes for unsupported
+    // observer effects without retrying their already evaluated read part.
+    var parkedControls: Set<Data> = []
+    var parkedCount: Int?
+    var rotate = false
+
+    private enum CodingKeys: String, CodingKey { case count, bytes, lastDelta, cleaned, after, nextCleanup, parkedCount }
+}
+
+enum DeferredProjectionBudget {
     static let items = 256
     static let bytes = 512 * 1024
     static let archiveItems = 32_768
     static let archiveBytes = 8 * 1024 * 1024
+    // Read bounds for historical v2 checkpoints only.
+    static let legacySQLiteItems = 65_536
+    static let legacySQLiteBytes = 64 * 1024 * 1024
 
     static func batches(_ commands: [DeferredCommand]) -> [[DeferredCommand]] {
         var pages: [[DeferredCommand]] = []
@@ -1599,6 +1695,40 @@ struct CallDeclineJournal {
     }
 }
 
+/// One authenticated type-51 packet, before per-page cutoff coalescing.
+/// Sending a notification still requires ConversationReadBoundary.valid.
+struct RemoteReadControl: Decodable, Sendable {
+    enum Opcode: Int, Codable, Sendable { case read = 1, entry = 2, exit = 5, moments = 7 }
+    enum Peer: String, Codable, Sendable { case ordinary, group, excluded, aggregate, classified }
+    let receipt: String
+    let op: Opcode
+    let peer: Peer?
+    let thread: String?
+    let time: UInt32
+
+    func valid(for account: String) -> Bool {
+        guard AttachedFile.validDigest(receipt) else { return false }
+        if op == .moments { return peer == nil && thread == nil }
+        guard let thread, peer != nil, time > 0, DirectoryCache.validID(thread),
+              thread.lowercased() != account.lowercased() else { return false }
+        return true
+    }
+
+    var retainsPacket: Bool {
+        op == .exit || (op == .entry && (peer == .classified || peer == .aggregate))
+    }
+}
+
+/// The key is the account-scoped command digest; no message text or
+/// additional copy of the peer name is needed to fence replay.
+struct RemoteReadReceipt: Codable, Equatable, Sendable {
+    enum Outcome: String, Codable, Sendable { case applied, excluded, hidden, missing, alreadyCovered, needsReview }
+    let op: RemoteReadControl.Opcode
+    let peer: RemoteReadControl.Peer?
+    let time: UInt32
+    let outcome: Outcome
+}
+
 struct SyncPage: Decodable {
     let cursor: [UInt8]
     let hasMore: Bool
@@ -1611,13 +1741,118 @@ struct SyncPage: Decodable {
     var groupDepartures: Set<String>? = nil
     var momentNoticesRead: UInt32? = nil
     var readCutoffs: [String: UInt32]? = nil
+    var readControls: [RemoteReadControl]? = nil
     var callEvents: [ForegroundCallEvent]? = nil
     var rosterVersions: [String: UInt32]? = nil
+    var contactHints: Set<String>? = nil
     var announcementVersions: [String: UInt32]? = nil
     var stickerLibraryChanged: Bool? = nil
     var paymentUpdates: [PaymentUpdate]? = nil
     var momentsPending: Bool? = nil
     var openIMSyncPending: Bool? = nil
+    var directoryDigest: String? = nil
+    var directoryEvents: [SyncDirectoryEvent]? = nil
+    /// Number of preceding projected messages for each recall, in wire order.
+    var recallOffsets: [Int]? = nil
+
+    struct UploadPlan {
+        var files: Set<HandledUploadNotice> = []
+        var replacements: [MessageKey: (position: Int, file: MessageKey)] = [:]
+        var recalled: Set<MessageKey> = []
+    }
+
+    /// Resolve the same sender-bound replacement once for suppression,
+    /// durable aliases and recalls. A late notice cannot backdate a file.
+    func uploadPlan(in snapshot: InboxSnapshot, known: [MessageKey: ChatMessage],
+                    handled: Set<HandledUploadNotice>, now: TimeInterval) throws -> UploadPlan {
+        let targets = recalls ?? []
+        if let offsets = recallOffsets {
+            guard offsets.count == targets.count, offsets.allSatisfy({ (0...messages.count).contains($0) }),
+                  zip(offsets, offsets.dropFirst()).allSatisfy({ $0.0 <= $0.1 })
+            else { throw InboxError.invalidPayload }
+        }
+        var plan = UploadPlan()
+        var notices = Set<HandledUploadNotice>()
+        for (position, row) in messages.enumerated() where row.attachedFile != nil {
+            guard let sender = row.uploadSender, !snapshot.erasedPrivateFile(row) else { continue }
+            if row.attachedFile?.uploading == true {
+                let notice = HandledUploadNotice(key: row.key, sender: sender)
+                if known[row.key] == nil, !handled.contains(notice), snapshot.recalled?.contains(row.key) != true {
+                    notices.insert(notice)
+                }
+                continue
+            }
+            guard let source = row.replacedNoticeKey else { continue }
+            let item = HandledUploadNotice(key: source, sender: sender)
+            plan.files.insert(item)
+            guard plan.replacements[source] == nil else { continue }
+            if let prior = known[source] {
+                guard prior.attachedFile?.uploading == true, prior.uploadSender == sender else { continue }
+            } else {
+                guard notices.contains(item), known[row.key] == nil,
+                      snapshot.replacedUploadNotices?[source.threadID + "\0" + source.serverOrLocalID] == nil
+                else { continue }
+            }
+            plan.replacements[source] = (position, row.key)
+        }
+        plan.recalled = Set(targets)
+        for (index, key) in targets.enumerated() {
+            // Older unsequenced projections carry their recalls after the rows.
+            let end = recallOffsets?[index] ?? messages.count
+            if let replacement = plan.replacements[key], replacement.position < end {
+                plan.recalled.insert(replacement.file)
+            } else if known[key] == nil, snapshot.recalled?.contains(key) != true,
+                      let alias = snapshot.replacedUploadNotices?[key.threadID + "\0" + key.serverOrLocalID],
+                      alias.redirect == true, let sender = alias.sender,
+                      (0...ReplacedUploadNotice.window).contains(now - alias.replacedAt) {
+                let file = MessageKey(threadID: key.threadID, serverOrLocalID: alias.fileMessageID)
+                guard let row = known[file], row.uploadSender == sender, row.replacedNoticeKey == key else { continue }
+                plan.recalled.insert(file)
+            }
+        }
+        return plan
+    }
+
+    /// NewSync carries the same kinds of metadata changes as ContactSync,
+    /// but is a different stream. Bind every effect to the original ordinal,
+    /// not to a peer ID that may be legitimately removed again in the future.
+    func directoryReceipts() throws -> [String: String] {
+        let removed = contactRemovals ?? [], departed = groupDepartures ?? [], hints = contactHints ?? []
+        guard !removed.isEmpty || !departed.isEmpty || !hints.isEmpty ||
+                directoryEvents?.isEmpty == false else { return [:] }
+        let events: [SyncDirectoryEvent]
+        let digest: String
+        if let directoryDigest, let directoryEvents {
+            guard AttachedFile.validDigest(directoryDigest), directoryEvents.count <= 1024,
+                  directoryEvents.allSatisfy({ (0..<1024).contains($0.position) }),
+                  zip(directoryEvents, directoryEvents.dropFirst()).allSatisfy({ $0.0.position < $0.1.position }),
+                  Set(directoryEvents.filter { $0.kind == .remove }.map(\.peer)) == removed,
+                  Set(directoryEvents.filter { $0.kind == .depart }.map(\.peer)) == departed,
+                  Set(directoryEvents.filter { $0.kind == .lookup }.map(\.peer)) == hints
+            else { throw InboxError.invalidPayload }
+            digest = directoryDigest
+            events = directoryEvents
+        } else {
+            guard directoryDigest == nil, directoryEvents == nil else { throw InboxError.invalidPayload }
+            var ordered: [SyncDirectoryEvent] = []
+            for (kind, peers) in [(ContactChangeEvent.Kind.remove, removed), (.depart, departed), (.lookup, hints)] {
+                for peer in peers.sorted() {
+                    ordered.append(.init(position: ordered.count, kind: kind, peer: peer))
+                }
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let data = try encoder.encode(ordered)
+            let versions = try encoder.encode([rosterVersions ?? [:], announcementVersions ?? [:]])
+            digest = DirectoryReceipt.hash(Data(cursor) + data + versions)
+            events = ordered
+        }
+        var result = [DirectoryReceipt.key("newsync-batch:" + digest): "applied"]
+        for event in events {
+            result[DirectoryReceipt.key("newsync:\(digest):\(event.position)")] = event.kind.rawValue
+        }
+        return result
+    }
 }
 
 /// Coarse local diagnostics only: no account identifiers, cursor, or content.
@@ -1629,11 +1864,65 @@ enum InboxReceiveCode: String, Error {
     case transport = "SYNC-NET"
     case service = "SYNC-SERVICE"
     case page = "SYNC-PAGE"
+    case addMessage = "SYNC-ADD"
+    case recipient = "SYNC-RECIPIENT"
+    case commandLimit = "SYNC-COUNT"
+    case cursorSize = "SYNC-CURSOR-SIZE"
+    case inputCursor = "SYNC-CURSOR-INPUT"
+    case replySize = "SYNC-SIZE"
+    case encoding = "SYNC-ENCODE"
+    case decoding = "SYNC-DECODE"
+    case bridge = "SYNC-BRIDGE"
     case cursor = "SYNC-CURSOR"
     case concurrent = "SYNC-CONCURRENT"
     case localData = "SYNC-LOCAL-DATA"
     case storage = "SYNC-STORAGE"
     case busy = "SYNC-BUSY"
+
+    static func nativeFailure(_ error: String?) -> Self {
+        switch error {
+        case "sync_add": return .addMessage
+        case "sync_recipient": return .recipient
+        case "sync_count": return .commandLimit
+        case "sync_cursor_size": return .cursorSize
+        case "invalid_page": return .inputCursor
+        case "sync_size", "invalid_reply_size": return .replySize
+        case "sync_encode": return .encoding
+        default: return .page
+        }
+    }
+
+    var permitsPrefix: Bool {
+        switch self {
+        case .page, .addMessage, .commandLimit, .cursorSize, .replySize, .encoding, .decoding, .transport:
+            return true
+        default: return false
+        }
+    }
+}
+
+/// One short-link read on a subsequent scheduled pass, not an immediate
+/// resend. Never change or discard a cursor to get past a failed page.
+struct InboxPageRecovery {
+    private var cursor: [UInt8]?
+    private var failures = 0
+    private var tried = false
+
+    mutating func observe(_ failure: InboxReceiveCode, at position: [UInt8], transport: String?) {
+        guard transport == "LONG",
+              [.addMessage, .commandLimit, .replySize, .encoding].contains(failure) else {
+            failures = 0
+            return
+        }
+        if cursor != position { self = Self(); cursor = position }
+        failures = min(2, failures + 1)
+    }
+
+    mutating func take(at position: [UInt8], foreground: Bool) -> Bool {
+        guard foreground, cursor == position, failures >= 2, !tried else { return false }
+        tried = true
+        return true
+    }
 }
 
 /// Packet sources are responsible for authentication. The offline source never
@@ -1819,6 +2108,38 @@ struct InboxMessageRows: Codable, Equatable {
     }
 }
 
+/// v7 keeps searchable contacts in memory, not in every encoded cursor.
+/// The baseline shares the dictionaries until an actual directory edit.
+struct DirectoryInventory: Codable, Equatable, Sendable {
+    enum Membership: Int, CaseIterable { case identity, removed, created, departed }
+    struct Rows: Equatable, Sendable {
+        var sets: [Set<String>] = Array(repeating: [], count: Membership.allCases.count)
+        var profiles: [String: ContactProfile] = [:]
+        var preferences: [String: ThreadPreferences] = [:]
+        var unmuted: [String: Date] = [:]
+
+        init() {}
+        init(_ state: InboxSnapshot) {
+            let directory = state.directory
+            sets[Membership.identity.rawValue] = directory?.identities ?? []
+            sets[Membership.removed.rawValue] = directory?.removedContacts ?? []
+            sets[Membership.created.rawValue] = directory?.createdRooms ?? []
+            sets[Membership.departed.rawValue] = directory?.departedRooms ?? []
+            profiles = directory?.contacts ?? [:]
+            preferences = state.threadPreferences ?? [:]
+            unmuted = state.unmutedObservedAt ?? [:]
+        }
+
+        var counts: [Int] { sets.map(\.count) + [profiles.count, preferences.count, unmuted.count] }
+        var isEmpty: Bool { counts.allSatisfy { $0 == 0 } }
+    }
+
+    let baseVersion: Int
+    let counts: [Int]
+    var saved = Rows()
+    enum CodingKeys: String, CodingKey { case baseVersion, counts }
+}
+
 struct InboxSnapshot: Codable, Equatable {
     var version = 1
     let account: String
@@ -1839,12 +2160,45 @@ struct InboxSnapshot: Codable, Equatable {
     func metadata() -> Self { var value = self; value.messages = []; return value }
     var deferred: [DeferredCommand] = []
     var deferredOverflow: [ArchivedDeferredCommand]?
+    // Only populated in serialized SQLite metadata, never in a live snapshot.
+    var sqliteDeferredKeys: [Data]?
+    var projectionJournal: ProjectionJournal?
     var unread: [String: Int] = [:]
     var unreadMessageKeys: Set<MessageKey>?
     var readCutoffs: [String: UInt32]?
     var momentReadThrough: UInt32?
     var momentReadReset: UUID?
     var readAttempts: [String: ConversationReadAttempt]?
+    // One coalesced, definitely unsent operation per thread. Not a retry of
+    // the last attempt. Reopening must re-authorize the foreground thread.
+    var queuedReads: [String: ConversationReadAttempt]?
+    var sqliteReadCount: Int?
+    var sqliteDirectory: DirectoryTables?
+    var sqliteInventory: DirectoryInventory?
+    var changedReadThreads: Set<String>?
+    // Transient, like changedReadThreads. Consumed by the same SQLite commit
+    // as the proof, never by a speculative/failed read or a sparse hint.
+    var confirmedMemberships: Set<String>?
+
+    mutating func noteMembershipProof(_ peer: String) {
+        if confirmedMemberships == nil { confirmedMemberships = [] }
+        confirmedMemberships?.insert(peer)
+    }
+    // SQLite only stages new receipts here. File-only snapshots retain them inline.
+    var remoteReadResults: [String: RemoteReadReceipt]?
+
+    mutating func noteReadChange(_ thread: String) {
+        guard sqliteReadCount != nil else { return }
+        if changedReadThreads == nil { changedReadThreads = [] }
+        changedReadThreads?.insert(thread)
+    }
+
+    func alreadyRead(_ row: ChatMessage) -> Bool {
+        // Remote controls use the authenticated outer timestamp inclusively.
+        if let through = readCutoffs?[row.threadID], row.timestamp <= TimeInterval(through) { return true }
+        guard let prior = readAttempts?[row.threadID], let time = UInt32(exactly: row.timestamp) else { return false }
+        return prior.covers(.init(thread: row.threadID, serverID: row.id, throughTime: time))
+    }
     // Committed with the sync cursor, including on narrow SQLite page updates.
     var recentCallBubbles: [String]?
     // Bounded correlation for updates arriving before their message rows.
@@ -1853,6 +2207,7 @@ struct InboxSnapshot: Codable, Equatable {
     var pinned: Set<String> = []
     var recalled: Set<MessageKey>?
     var replacedUploadNotices: [String: ReplacedUploadNotice]?
+    var handledUploadNotices: [HandledUploadNotice]?
     // nil is disabled; an empty log is an explicitly enabled account.
     var localRecallHistory: LocalRecallSnapshotLog?
     var recallAttempts: [RecallAttempt]?
@@ -1917,15 +2272,24 @@ struct InboxSnapshot: Codable, Equatable {
 
     mutating func recordSyncActivity(_ changes: [LocalSyncEvent.Change]) {
         guard !changes.isEmpty else { return }
-        var journal = syncJournal ?? .init()
-        journal.append(changes)
-        syncJournal = journal
+        if syncJournal == nil { syncJournal = .init() }
+        syncJournal?.append(changes)
     }
 
-    var deferredCount: Int { deferred.count + (deferredOverflow?.count ?? 0) }
+    var deferredCount: Int {
+        deferred.count + (deferredOverflow?.count ?? 0) + (projectionJournal?.count ?? 0)
+            - (projectionJournal?.completed.count ?? 0)
+    }
 
-    mutating func retainDeferred(_ commands: [DeferredCommand]) throws {
+    mutating func retainDeferred(_ commands: [DeferredCommand], sqlite: Bool = false) throws {
         guard !commands.isEmpty else { return }
+        if sqlite {
+            // Only this receive burst is in memory. Cross-burst deduplication
+            // is performed by the journal inside the cursor transaction.
+            if deferredOverflow == nil { deferredOverflow = [] }
+            deferredOverflow?.append(contentsOf: commands.map(ArchivedDeferredCommand.init))
+            return
+        }
         var active = Set(deferred)
         var activeBytes = deferred.reduce(0) { $0 + $1.payload.count }
         var archive = deferredOverflow ?? []
@@ -1940,14 +2304,18 @@ struct InboxSnapshot: Codable, Equatable {
                 activeBytes += command.payload.count
                 deferred.append(command)
             } else {
-                // A single deferred command larger than the entire overflow budget
-                // cannot be reprojected later; drop it instead of wedging sync.
-                guard saved.payload.count <= DeferredProjectionBudget.archiveBytes else { continue }
+                // Never advance the checkpoint by discarding an unprojected message.
+                guard saved.payload.count <= DeferredProjectionBudget.archiveBytes else {
+                    if saved.kind == 5 { throw InboxError.overLimit }
+                    continue
+                }
                 while archive.count >= DeferredProjectionBudget.archiveItems ||
                         saved.payload.count > DeferredProjectionBudget.archiveBytes - archivedBytes {
                     // Evict oldest non-message (kind != 5) deferred records first
                     // since local projection repair only reprojects kind == 5.
-                    let victimIndex = archive.firstIndex(where: { $0.kind != 5 }) ?? 0
+                    guard let victimIndex = archive.firstIndex(where: { $0.kind != 5 }) else {
+                        throw InboxError.overLimit
+                    }
                     let evicted = archive.remove(at: victimIndex)
                     indexed.remove(evicted)
                     archivedBytes -= evicted.payload.count
@@ -1961,6 +2329,7 @@ struct InboxSnapshot: Codable, Equatable {
     }
 
     func deferredMessageCommands(includeArchive: Bool) -> [DeferredCommand] {
+        if let journal = projectionJournal { return includeArchive ? journal.window : [] }
         let active = deferred.filter { $0.kind == 5 }
         guard includeArchive, let deferredOverflow else { return active }
         return active + deferredOverflow.lazy.filter {
@@ -1972,13 +2341,18 @@ struct InboxSnapshot: Codable, Equatable {
         guard !commands.isEmpty else { return }
         deferred.removeAll(where: commands.contains)
         let packed = Set(commands.map(ArchivedDeferredCommand.init))
+        if let journal = projectionJournal {
+            let resolved = packed.intersection(journal.window.map(ArchivedDeferredCommand.init))
+            projectionJournal?.completed.formUnion(resolved.map(\.digest))
+        }
         deferredOverflow?.removeAll(where: packed.contains)
         if deferredOverflow?.isEmpty == true { deferredOverflow = nil }
     }
 
     func validate(for account: String, sqlite: Bool = false, partialRows: Bool = false) throws {
         guard syncContinuation?.isValid(for: cursor) ?? true,
-              contactChanges?.valid(own: account) ?? true,
+              sqlite || (sqliteDirectory == nil && sqliteInventory == nil && directory?.storedRosterVersions == nil),
+              contactChanges?.valid(own: account, staging: sqlite) ?? true,
               mediaDownloadPolicy?.isValid ?? true,
               keywordForwardRule?.valid(account: account) ?? true,
               syncJournal?.isValid ?? true,
@@ -2012,11 +2386,14 @@ struct InboxSnapshot: Codable, Equatable {
         }
         let cutoffs = readCutoffs ?? [:]
         let reads = readAttempts ?? [:]
-        guard cutoffs.count <= 8_000,
-              cutoffs.allSatisfy({ ConversationReadBoundary.validThread($0.key) && $0.key != account && $0.value > 0 }),
-              reads.count <= 8_000,
+        let queued = queuedReads ?? [:]
+        guard sqlite || (sqliteReadCount == nil && changedReadThreads == nil),
+              (remoteReadResults ?? [:]).keys.allSatisfy(AttachedFile.validDigest),
+              cutoffs.allSatisfy({ DirectoryCache.validID($0.key) && $0.key != account && $0.value > 0 }),
               reads.allSatisfy({ $0.key == $0.value.boundary.thread && $0.value.isValid(own: account) }),
-              Set(reads.values.map(\.operation)).count == reads.count
+              queued.allSatisfy({ $0.key == $0.value.boundary.thread && $0.value.isValid(own: account)
+                  && $0.value.status == .notSubmitted && $0.value.sameSecond == nil }),
+              Set(reads.values.map(\.operation) + queued.values.map(\.operation)).count == reads.count + queued.count
         else { throw InboxError.invalidSnapshot }
         if let unreadMessageKeys {
             let incoming = Set(messages.lazy.filter { !$0.outgoing && !$0.isLocal }.map(\.key))
@@ -2055,7 +2432,7 @@ struct InboxSnapshot: Codable, Equatable {
         guard preferenceAttempts.count <= 128, preferenceAttempts.allSatisfy({ $0.valid(own: account) }),
               Set(preferenceAttempts.map(\.thread)).count == preferenceAttempts.count,
               Set(preferenceAttempts.map(\.operation)).count == preferenceAttempts.count,
-              knownPreferences.count <= 10_000, knownPreferences.allSatisfy({ $0.value.valid(for: $0.key, own: account) })
+              (sqlite || knownPreferences.count <= 10_000), knownPreferences.allSatisfy({ $0.value.valid(for: $0.key, own: account) })
         else { throw InboxError.invalidSnapshot }
         guard unmutedObservedAt?.allSatisfy({ peer, time in
             knownPreferences[peer]?.muted == false && time.timeIntervalSinceReferenceDate.isFinite
@@ -2112,8 +2489,10 @@ struct InboxSnapshot: Codable, Equatable {
               deferred.count <= DeferredProjectionBudget.items,
               sqlite || messages.reduce(0, { $0 + ($1.attachedLink?.channelsCoverPacket?.count ?? 0) }) <= 512 * 1024,
               deferred.reduce(0, { $0 + $1.payload.count }) <= DeferredProjectionBudget.bytes,
-              (deferredOverflow?.count ?? 0) <= DeferredProjectionBudget.archiveItems,
-              (deferredOverflow?.reduce(0, { $0 + $1.payload.count }) ?? 0) <= DeferredProjectionBudget.archiveBytes,
+              sqliteDeferredKeys == nil,
+              sqlite || (projectionJournal == nil &&
+                  (deferredOverflow?.count ?? 0) <= DeferredProjectionBudget.archiveItems &&
+                  (deferredOverflow?.reduce(0, { $0 + $1.payload.count }) ?? 0) <= DeferredProjectionBudget.archiveBytes),
               unread.values.allSatisfy({ $0 > 0 && (sqlite || $0 <= Self.maxMessages) }),
               sqlite || (recalled?.count ?? 0) <= Self.maxMessages,
               sqlite || (recallAttempts?.count ?? 0) <= Self.maxMessages,
@@ -2135,6 +2514,11 @@ struct InboxSnapshot: Codable, Equatable {
               messages.allSatisfy({ message in
                   !message.id.isEmpty && !message.threadID.isEmpty &&
                       message.threadID.utf8.count <= 512 && message.timestamp.isFinite &&
+                      (message.uploadPosition.map {
+                          $0.timestamp.isFinite && TextDelivery.validServerID($0.id) && $0.id != message.id &&
+                              !message.isLocal && ($0.id == message.replacedNoticeKey?.serverOrLocalID ||
+                                  recalled?.contains(message.serviceKey) == true)
+                      } ?? true) &&
                       (message.delivery?.validates(message: message, in: account) ?? true) &&
                       (message.quoteServerID.map { TextDelivery.validServerID($0) && $0 != message.id } ?? true) &&
                       (message.embeddedQuote.map { excerpt in
@@ -2210,7 +2594,7 @@ struct InboxSnapshot: Codable, Equatable {
                       message.validStaticCard && message.validSystemNotice && message.validCallHistory &&
                       message.validApplicationMessage && message.validRichCard
               }) else { throw InboxError.invalidSnapshot }
-        try directory?.validate()
+        try directory?.validate(sqlite: sqlite)
     }
 }
 
@@ -2403,7 +2787,8 @@ final class DemoStore {
     private(set) var storageSpaceShortage = false
     private(set) var storageDatabaseMissing = false
     @ObservationIgnored private let receiveStorageWorker = InboxReceiveStorageWorker()
-    @ObservationIgnored private var receiveCommitInProgress = false
+    private var receiveCommitInProgress = false
+    @ObservationIgnored private var readCommitWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var deferredDraftWrites: [String: () -> Void] = [:]
 
     func afterReceiveCommit(for thread: String, _ action: @escaping () -> Void) -> Bool {
@@ -2413,9 +2798,21 @@ final class DemoStore {
     }
 
     @ObservationIgnored private var deferredLocalRead = Set<String>()
-    @ObservationIgnored private var deferredVisibleReads = Set<MessageKey>()
     @ObservationIgnored private var scopedChangedThreads: Set<String>?
     @ObservationIgnored private var scopedSummaryChanges: SQLiteInbox.Summary?
+    @ObservationIgnored private var scopedGalleryChanges: Set<String>?
+    private var fullGalleryRevision = UUID()
+    private var galleryRevisions: [String: UUID] = [:]
+
+    private func invalidateGallery(_ threads: Set<String>?) {
+        if let threads, galleryRevisions.count + threads.count < 8192 {
+            for thread in threads { galleryRevisions[thread] = UUID() }
+        } else {
+            fullGalleryRevision = UUID()
+            galleryRevisions.removeAll()
+        }
+    }
+
     private var fullTimelineRevision = UUID()
     private var threadTimelineRevisions: [String: UUID] = [:]
     func timelineRevision(for thread: String) -> UUID {
@@ -2426,18 +2823,47 @@ final class DemoStore {
     @ObservationIgnored private var timelineServices: [MessageKey: [ChatMessage]] = [:]
     @ObservationIgnored private var timelineReadBoundaries: [String: ConversationReadBoundary] = [:]
     @ObservationIgnored private var timelineCachedThread: String?
+    @ObservationIgnored private var scopedTimelineKeys: Set<MessageKey>?
+
+    // Cached-only bubble reads continue while loadTimeline refreshes asynchronously.
+    // Drop both physical rows and receipt aliases touched by this committed write.
+    private func invalidateTimelineLookups() {
+        timelineReadBoundaries = [:]
+        guard let changed = scopedTimelineKeys else {
+            timelineRows = [:]
+            timelineServices = [:]
+            return
+        }
+        guard !changed.isEmpty else { return }
+        func unaffected(_ key: MessageKey, _ rows: [ChatMessage]) -> Bool {
+            !changed.contains(key) && !rows.contains { changed.contains($0.key) || changed.contains($0.serviceKey) }
+        }
+        timelineRows = timelineRows.filter { unaffected($0.key, $0.value) }
+        timelineServices = timelineServices.filter { unaffected($0.key, $0.value) }
+    }
+    @ObservationIgnored private var loadedRosters: [String: GroupRoster] = [:]
     @ObservationIgnored private var rosterMemberIndex: [String: (hasSelf: Bool, byID: [String: GroupMember])] = [:]
     private(set) var timelineContentRevision = UUID()
     private let oldPreferences: UserDefaults?
     private let oldKey = "xiaomei.offline-demo.messages.v1"
+    // Observation's default Equatable check would materialize both message
+    // generations (even for a contacts-only commit with an unchanged cursor).
+    // Different lazy backings are publication boundaries, not value comparisons.
+    private nonisolated func shouldNotifyObservers(_ lhs: InboxSnapshot, _ rhs: InboxSnapshot) -> Bool {
+        if lhs.hasDeferredMessages || rhs.hasDeferredMessages { return !lhs.sharesMessages(with: rhs) || lhs != rhs }
+        return lhs != rhs
+    }
+
     private(set) var snapshot: InboxSnapshot {
         didSet {
             rosterMemberIndex.removeAll(keepingCapacity: true)
+            loadedRosters.removeAll(keepingCapacity: true)
             inboxSearchRevision = UUID()
             let rowsChanged = !metadataOnlyChange && !oldValue.sharesMessages(with: snapshot)
             if rowsChanged { mentionIndex = nil }
             if rowsChanged || oldValue.recalled != snapshot.recalled {
                 if sqliteInbox != nil {
+                    invalidateGallery(scopedGalleryChanges ?? scopedChangedThreads)
                     conversationIndex = nil
                     let revision = UUID()
                     if let affected = scopedChangedThreads, threadTimelineRevisions.count + affected.count < 8_192 {
@@ -2449,12 +2875,12 @@ final class DemoStore {
                             databaseSummary = cached
                         } else if !affected.isEmpty { databaseSummary = nil }
                         if let cachedThread = timelineCachedThread, affected.contains(cachedThread) {
-                            timelineRows = [:]; timelineServices = [:]; timelineReadBoundaries = [:]
+                            invalidateTimelineLookups()
                         }
                     } else {
                         fullTimelineRevision = revision
                         threadTimelineRevisions = [:]; databaseSummary = nil
-                        timelineRows = [:]; timelineServices = [:]; timelineReadBoundaries = [:]
+                        invalidateTimelineLookups()
                     }
                     timelineContentRevision = revision
                 } else { refreshConversationIndex(from: oldValue, rowsChanged: rowsChanged) }
@@ -2470,11 +2896,30 @@ final class DemoStore {
         var ordered: [String: [ChatMessage]] = [:]
         var used: [String] = []
     }
+    // Local repair may recognize a recall before its SQLite transaction
+    // succeeds. Mask that projection without overwriting the stored original.
+    private var unsavedRepairRecalls = Set<MessageKey>() {
+        didSet {
+            let threads = Set(oldValue.symmetricDifference(unsavedRepairRecalls).map(\.threadID))
+            guard !threads.isEmpty else { return }
+            invalidateGallery(threads)
+            inboxSearchRevision = UUID()
+            conversationHistoryRevision = UUID()
+            for thread in threads { threadTimelineRevisions[thread] = UUID() }
+        }
+    }
+
+    private func repairDisplay(_ rows: [ChatMessage]) -> [ChatMessage] {
+        guard !unsavedRepairRecalls.isEmpty else { return rows }
+        return rows.map { unsavedRepairRecalls.contains($0.serviceKey) || unsavedRepairRecalls.contains($0.key) ? $0.redacted() : $0 }
+    }
+
     @ObservationIgnored private var conversationIndex: ConversationIndex?
     private var conversationHistoryRevision = UUID()
     private(set) var status: InboxStatus = .ready
     private(set) var lastReceiveCode: InboxReceiveCode?
-    private(set) var lastReceivedRows: [ChatMessage] = []
+    @ObservationIgnored var pageRecovery = InboxPageRecovery()
+    private(set) var lastMediaArrivals: [ChatMessage] = []
     @ObservationIgnored private var databaseSummary: SQLiteInbox.Summary?
     private var isOpen = false
     private var forwardingBatch = false
@@ -2576,7 +3021,7 @@ final class DemoStore {
                 try Task.checkCancellation()
                 if let sqlite {
                     guard sqlite.legacy.url == disk.url else { throw InboxError.invalidSnapshot }
-                    loaded = .success(try sqlite.load(account: account, light: true))
+                    loaded = .success(try sqlite.loadForDisplay(account: account))
                 } else {
                     loaded = .success(.init(snapshot: try loadSnapshot(for: account, from: disk)))
                 }
@@ -2609,7 +3054,7 @@ final class DemoStore {
 
     private func open() {
         open {
-            if let sqliteInbox { return try sqliteInbox.load(account: boundAccount, light: true) }
+            if let sqliteInbox { return try sqliteInbox.loadForDisplay(account: boundAccount) }
             return .init(snapshot: try Self.loadSnapshot(for: boundAccount, from: disk))
         }
     }
@@ -2617,6 +3062,7 @@ final class DemoStore {
     private func open(_ load: () throws -> SQLiteInbox.Loaded) {
         do {
             let checkpoint = try load()
+            var pending = checkpoint.pendingRecalls
             var opened = checkpoint.snapshot
             if let sqliteInbox {
                 let initial = checkpoint.snapshot ?? .init(account: boundAccount)
@@ -2624,11 +3070,23 @@ final class DemoStore {
                 try sqliteInbox.ensureTimeline(account: boundAccount, generation: generation)
                 try sqliteInbox.finishMigration()
                 inboxGeneration = generation
-                opened = sqliteInbox.deferHistory(initial, generation: generation)
+                MediaPublication.shared.observe(account: boundAccount, generation: generation)
+                if checkpoint.generation == nil, initial.deferredCount > 0 || initial.readAttempts != nil ||
+                    initial.queuedReads != nil || initial.readCutoffs != nil || initial.remoteReadResults != nil || initial.contactChanges?.deferred.isEmpty == false ||
+                    initial.contactChanges?.pending.isEmpty == false || initial.directory?.rosters.isEmpty == false ||
+                    !DirectoryInventory.Rows(initial).isEmpty {
+                    let restored = try sqliteInbox.loadForDisplay(account: boundAccount)
+                    guard let migrated = restored.snapshot else { throw InboxError.invalidSnapshot }
+                    pending = restored.pendingRecalls
+                    opened = sqliteInbox.deferHistory(migrated, generation: generation)
+                } else {
+                    opened = sqliteInbox.deferHistory(initial, generation: generation)
+                }
                 storageSpaceShortage = false
                 storageDatabaseMissing = false
             }
             if let loaded = opened {
+                unsavedRepairRecalls = pending
                 snapshot = loaded
                 var recovered = loaded
                 let recoverSubmissions: Bool
@@ -2647,6 +3105,7 @@ final class DemoStore {
                 }
                 for (thread, attempt) in loaded.readAttempts ?? [:] where attempt.status == .submitting {
                     recovered.readAttempts?[thread]?.status = .needsReview
+                    recovered.noteReadChange(thread)
                 }
                 recovered = replayDeferred(in: recovered)
                 Self.pruneFriendPackets(&recovered, at: Date())
@@ -3072,7 +3531,7 @@ final class DemoStore {
                     next.labelIds = nextLabelIds
                     updated = next
                 }
-            } else if directory.contacts.count < 10_000 {
+            } else if sqliteInbox != nil || directory.contacts.count < 10_000 {
                 var inserted = row
                 inserted.labelIds = nextLabelIds
                 updated = inserted
@@ -3135,7 +3594,7 @@ final class DemoStore {
         let needsType = known?.businessKind == nil && ConversationCategory.peerFamily(id) == 3
         let needsPinState = known?.pinned == nil && (!id.contains("@") || id.hasSuffix("@chatroom"))
         return (known == nil || known?.preferredName == id || legacyAlias || needsType || needsPinState) &&
-            (known != nil || directory.contacts.count < 10_000) && permitsDirectoryNameLookup(id, knownPeers: knownPeers)
+            (known != nil || sqliteInbox != nil || directory.contacts.count < 10_000) && permitsDirectoryNameLookup(id, knownPeers: knownPeers)
     }
 
     private func directoryNamePeers(_ directory: DirectoryCache) -> Set<String> {
@@ -3268,8 +3727,20 @@ final class DemoStore {
         return !changed || edit { $0.directory = directory }
     }
 
+    private func storedRoster(_ room: String) -> GroupRoster? {
+        if let inline = snapshot.directory?.rosters[room] { return inline }
+        guard let version = snapshot.directory?.storedRosterVersions?[room],
+              let sqliteInbox, let generation = inboxGeneration else { return nil }
+        if let hit = loadedRosters[room] { return hit }
+        guard let row = try? sqliteInbox.roster(room, version: version, account: boundAccount, generation: generation)
+        else { return nil }
+        if loadedRosters.count >= 8 { loadedRosters.removeAll(keepingCapacity: true) }
+        loadedRosters[room] = row
+        return row
+    }
+
     func roster(for room: String) -> GroupRoster? {
-        if let roster = snapshot.directory?.rosters[room] {
+        if let roster = storedRoster(room) {
             if snapshot.directory?.rosterRefreshVersions?[room] != nil {
                 let names = roster.members.map { GroupMember(id: $0.id, displayName: $0.displayName, nickname: $0.nickname, displaysNickname: $0.displaysNickname) }
                 return .init(room: room, version: roster.version, complete: false, members: names)
@@ -3316,25 +3787,31 @@ final class DemoStore {
     }
 
     func mutualGroups(with peer: String) -> [Chat] {
-        guard let rosters = snapshot.directory?.rosters else { return [] }
-        return rosters.values
-            .filter { roster in
-                !isGroupDeparted(roster.room) &&
-                    roster.members.contains(where: { $0.id == peer })
-            }
-            .map { describe($0.room) }
+        guard let directory = snapshot.directory else { return [] }
+        var rooms = Set(directory.rosters.values.filter { $0.members.contains(where: { $0.id == peer }) }.map(\.room))
+        if let sqliteInbox, let generation = inboxGeneration, directory.storedRosterVersions != nil,
+           let indexed = try? sqliteInbox.rooms(containing: peer, account: boundAccount, generation: generation) {
+            rooms.formUnion(indexed.filter { directory.storedRosterVersions?[$0] != nil })
+        }
+        return rooms.filter { !isGroupDeparted($0) }.map { describe($0) }
             .sortedByDirectoryKey(directorySortKey)
     }
 
-    // Acknowledge only the exact generation used for the read. The interaction
-    // ledger is written first, so a crash can replay IDs but cannot lose them.
-    func commitMomentsCursor(from prior: [UInt8], to next: [UInt8]) -> Bool {
-        guard source == nil, !moreMessagesPending, snapshot.cursor == prior,
+    // Acknowledge the exact shared cursor only with the interactions it covers.
+    func commitMomentsCursor(from prior: [UInt8], to next: [UInt8], interactions: MomentsInteractionsState? = nil) -> Bool {
+        guard source == nil, isOpen, !moreMessagesPending, snapshot.cursor == prior,
               next.count <= 4096, !next.isEmpty || prior.isEmpty else { return false }
-        return edit {
-            $0.cursor = next
-            $0.momentsSyncPending = nil
+        var updated = snapshot
+        updated.cursor = next
+        updated.momentsSyncPending = nil
+        var bytes: Data?
+        if let interactions {
+            guard sqliteInbox != nil, interactions.syncKey == Data(next).base64EncodedString(),
+                  let encoded = MomentsInteractionsLedger.encoded(interactions) else { return false }
+            bytes = encoded
         }
+        do { try commit(updated, momentLedger: bytes); return true }
+        catch { return false }
     }
 
     @discardableResult
@@ -3367,12 +3844,15 @@ final class DemoStore {
             }
             // Only an explicit sync tombstone changes the relationship; an
             // empty page or a failed lookup does not remove anybody.
-            for peer in deleted where directory.identities.contains(peer) || directory.contacts[peer] != nil {
-                directory.removedContacts = (directory.removedContacts ?? []).union([peer])
-                state.directoryToolAttempts?.removeAll { $0.peer == peer }
-                directory.identities.remove(peer)
-                state.threadPreferences?.removeValue(forKey: peer)
-                state.threadPreferenceAttempts?.removeAll { $0.thread == peer }
+            if !deleted.isEmpty {
+                state.directory = directory
+                for peer in deleted where directory.identities.contains(peer) || directory.contacts[peer] != nil {
+                    // Preferences and the proof that notifications were unmuted
+                    // must retire together or the checkpoint cannot validate.
+                    Self.confirmContactRemoval(peer, in: &state)
+                    if sqliteInbox != nil { state.noteMembershipProof(peer) }
+                }
+                directory = state.directory ?? directory
             }
             for row in rows {
                 if DirectoryCache.validOpenIMRoom(row.id) {
@@ -3383,6 +3863,7 @@ final class DemoStore {
                 }
                 directory.identities.insert(row.id)
                 let rejoined = directory.removedContacts?.remove(row.id) != nil
+                if sqliteInbox != nil { state.noteMembershipProof(row.id) }
                 let previous = rejoined ? nil : directory.contacts[row.id]
                 directory.contacts[row.id] = row.mergingOpenIMDetails(from: previous)
                 if let version = row.preferenceVersion, let pinned = row.pinned, let muted = row.muted,
@@ -3422,7 +3903,7 @@ final class DemoStore {
                 if var saved = directory.contacts[row.id] {
                     saved.businessKind = row.businessKind
                     directory.contacts[row.id] = saved
-                } else if directory.contacts.count < 10_000 {
+                } else if sqliteInbox != nil || directory.contacts.count < 10_000 {
                     directory.contacts[row.id] = row
                 }
             }
@@ -3573,12 +4054,11 @@ final class DemoStore {
     }
 
     private static func confirmContactRemoval(_ peer: String, in state: inout InboxSnapshot) {
-        var directory = state.directory ?? .init()
-        var hidden = directory.removedContacts ?? []
-        let newlyRemoved = hidden.insert(peer).inserted
-        directory.removedContacts = hidden
-        directory.identities.remove(peer)
-        state.directory = directory
+        state.contactChanges?.pending.remove(peer)
+        if state.directory == nil { state.directory = .init() }
+        if state.directory?.removedContacts == nil { state.directory?.removedContacts = [] }
+        let newlyRemoved = state.directory?.removedContacts?.insert(peer).inserted == true
+        state.directory?.identities.remove(peer)
         if let pending = state.contactRemovalAttempts?.first(where: { $0.peer == peer }),
            let i = state.reviewedContactRemovals?.firstIndex(where: { $0.operation == pending.operation && $0.peer == peer }) {
             state.reviewedContactRemovals?[i].status = .confirmed
@@ -3603,109 +4083,246 @@ final class DemoStore {
                 if !observation.member && !activeContactRemovals.contains(pending.operation) {
                     Self.confirmContactRemoval(requested, in: &state)
                 }
-            } else if observation.member, state.directory?.removedContacts?.contains(requested) == true {
-                state.directory?.removedContacts?.remove(requested)
-                state.directory?.identities.insert(requested)
+            } else if observation.member {
+                if sqliteInbox != nil { state.noteMembershipProof(requested) }
+                if state.directory?.removedContacts?.remove(requested) != nil {
+                    state.directory?.identities.insert(requested)
+                }
             }
         }
     }
 
-    /// Commit the independent cursor only with its related metadata and queue.
-    /// No write or replay of an old contact record is performed by this path.
+    /// The offline/legacy entry point uses the same projection and validation.
     @discardableResult
     func applyContactChanges(_ page: ContactChangePage, since baseline: InboxSnapshot) -> Bool {
-        guard source == nil, isOpen, snapshot == baseline, page.events.count <= 1_024,
-              page.deferred.count <= 256,
-              page.deferred.reduce(0, { $0 + $1.payload.count }) <= 256 * 1024,
-              page.events.allSatisfy({ event in
-                  ContactChangeCheckpoint.validTarget(event.peer, own: boundAccount) &&
-                      (event.kind != .remove || ContactRemarkSnapshot.validPeer(event.peer)) &&
-                      (event.kind != .depart || GroupCreationDraft.validRoom(event.peer))
-              }) else { return false }
-        var checkpoint = snapshot.contactChanges ?? .init()
-        guard !page.more || (!page.cursor.isEmpty && page.cursor != checkpoint.cursor) else { return false }
+        guard source == nil, isOpen, !receiveCommitInProgress, snapshot == baseline else { return false }
+        do {
+            if let next = try Self.prepareContacts(page, baseline: baseline, database: sqliteInbox,
+                                                   generation: inboxGeneration) {
+                try commit(next)
+            }
+            return true
+        } catch InboxError.noSpace {
+            storageSpaceShortage = true
+            status = .storageLimit
+            return false
+        } catch { return false }
+    }
+
+    /// nil means recover the prior durable handoff, never fetch or repeat a
+    /// network action. Large pages are prepared and committed off the UI actor.
+    @MainActor
+    func receiveContactPage(_ page: ContactChangePage?, since baseline: InboxSnapshot,
+                            authorized: () -> Bool) async -> Bool {
+        guard source == nil, isOpen, !receiveCommitInProgress, !Task.isCancelled,
+              authorized(), snapshot.sharesMessages(with: baseline), snapshot == baseline else { return false }
+        guard let database = sqliteInbox, let generation = inboxGeneration else {
+            return page.map { applyContactChanges($0, since: baseline) } ?? true
+        }
+        do {
+            let prepared = try await receiveStorageWorker.run { () throws -> InboxSnapshot? in
+                try Task.checkCancellation()
+                let prior = baseline.contactChanges?.cursor ?? Data()
+                guard let input = try page ?? database.stagedContacts(prior: prior, account: baseline.account,
+                                                                     generation: generation) else { return nil }
+                return try Self.prepareContacts(input, baseline: baseline, database: database, generation: generation)
+            }
+            guard !Task.isCancelled, authorized(), !receiveCommitInProgress,
+                  inboxGeneration == generation, snapshot.sharesMessages(with: baseline), snapshot == baseline
+            else { return false }
+            guard let prepared else { return true }
+            return try await commitContactUpdate(prepared, replacing: baseline, database: database,
+                                                 generation: generation, authorized: authorized)
+        } catch InboxError.noSpace {
+            storageSpaceShortage = true
+            status = .storageLimit
+            return false
+        } catch { return false }
+    }
+
+    @MainActor
+    private func commitContactUpdate(_ prepared: InboxSnapshot, replacing baseline: InboxSnapshot,
+                                     database: SQLiteInbox, generation: Int64,
+                                     authorized: () -> Bool) async throws -> Bool {
+        guard isOpen, authorized(), !Task.isCancelled, !receiveCommitInProgress,
+              inboxGeneration == generation, prepared.sharesMessages(with: baseline),
+              snapshot.sharesMessages(with: baseline), snapshot == baseline else { return false }
+        receiveCommitInProgress = true
+        defer { finishReceiveCommit(permitLocalEdits: authorized() && !Task.isCancelled) }
+        let commit = try await receiveStorageWorker.run {
+            try Task.checkCancellation()
+            try prepared.metadata().validate(for: baseline.account, sqlite: true, partialRows: true)
+            return try database.save(prepared, replacing: baseline, generation: generation, cancellable: true)
+        }
+        publishSQLiteCommit(prepared, database: database, commit: commit, affected: [], summaries: nil)
+        if status == .storageLimit { status = prepared.syncContinuation == nil ? .ready : .continuing(0) }
+        return authorized() && !Task.isCancelled
+    }
+
+    private static func prepareContacts(_ page: ContactChangePage, baseline: InboxSnapshot,
+                                        database: SQLiteInbox?, generation: Int64?) throws -> InboxSnapshot? {
+        let account = baseline.account
+        var checkpoint = baseline.contactChanges ?? .init()
+        let prior = checkpoint.cursor
+        guard page.valid(own: account), !page.more || page.cursor != prior,
+              !page.cursor.isEmpty || prior.isEmpty else { throw InboxError.invalidPayload }
+        var superseded = Set<String>()
+        if let database {
+            if page.cursor == prior, page.more == checkpoint.more, page.events.isEmpty,
+               page.deferred.isEmpty, page.rosterVersions?.isEmpty != false,
+               page.announcementVersions?.isEmpty != false { return nil }
+            guard let generation, let ids = page.receipts(prior: prior) else { throw InboxError.invalidPayload }
+            let cursorKey = DirectoryReceipt.cursor(page.cursor)
+            let previousKey = DirectoryReceipt.cursor(prior)
+            let recorded = try database.recordedContactReceipts(
+                ids.commands + [ids.batch, cursorKey, previousKey], account: account, generation: generation)
+            let seen = ids.commands.filter(recorded.contains).count
+            if recorded.contains(ids.batch) || seen > 0 {
+                // v6 had event receipts but no marker for deferred-only pages.
+                guard seen == ids.commands.count, page.cursor == prior else { throw InboxError.conflictingReplay }
+                return nil
+            }
+            guard page.cursor == prior || !recorded.contains(cursorKey) else { throw InboxError.conflictingReplay }
+            superseded = try database.stageContacts(page, batch: ids.batch, prior: prior,
+                                                    account: account, generation: generation)
+            var results = [ids.batch: "applied"]
+            for (key, event) in zip(ids.commands, page.events) {
+                results[key] = superseded.contains(event.peer) ? "superseded" :
+                    (event.kind == .lookup ? "lookupQueued" : event.kind.rawValue)
+            }
+            for key in [previousKey, cursorKey] where !recorded.contains(key) { results[key] = "cursor" }
+            checkpoint.completingBatch = ids.batch
+            checkpoint.receipts = results
+        }
         checkpoint.cursor = page.cursor
         checkpoint.more = page.more
         var retained = Set(checkpoint.deferred)
         for command in page.deferred where retained.insert(command).inserted {
             checkpoint.deferred.append(command)
         }
-        var next = snapshot
-        for event in page.events {
-            switch event.kind {
-            case .lookup:
-                checkpoint.pending.insert(event.peer)
-                if GroupCreationDraft.validRoom(event.peer) {
-                    next.unmutedObservedAt?.removeValue(forKey: event.peer)
-                }
-            case .remove:
-                checkpoint.pending.remove(event.peer)
-                Self.confirmContactRemoval(event.peer, in: &next)
-            case .depart:
-                checkpoint.pending.remove(event.peer)
-                if isKnownIdentity(event.peer) { Self.applyGroupDeparture(event.peer, to: &next) }
+
+        let rooms = Set((page.rosterVersions ?? [:]).keys).union((page.announcementVersions ?? [:]).keys)
+            .union(page.events.lazy.filter { $0.kind == .depart }.map(\.peer))
+        var threads: Set<String> = []
+        if !rooms.isEmpty {
+            if let database, let generation {
+                threads = try database.syncSelection(keys: [], recalls: [], threads: rooms,
+                                                      account: account, generation: generation).knownThreads
+            } else {
+                threads = Set(baseline.messages.map(\.threadID))
             }
         }
-        guard checkpoint.valid(own: boundAccount) else { return false }
+        var next = baseline
+        for event in page.events where !superseded.contains(event.peer) {
+            try Task.checkCancellation()
+            applyDirectoryEvent(event.kind, peer: event.peer, knownThreads: threads,
+                                checkpoint: &checkpoint, state: &next)
+        }
+        guard checkpoint.valid(own: account, staging: database != nil) else { throw InboxError.invalidPayload }
         next.contactChanges = checkpoint
-        do {
-            try Self.applyGroupHints(page.rosterVersions, page.announcementVersions, to: &next,
-                                     threads: next.messages.map(\.threadID))
-            if next != snapshot { try commit(next) }
-            return true
-        } catch { return false }
+        try Self.applyGroupHints(page.rosterVersions?.filter { !superseded.contains($0.key) },
+                                 page.announcementVersions?.filter { !superseded.contains($0.key) },
+                                 to: &next, threads: Array(threads))
+        return next == baseline ? nil : next
+    }
+
+    /// Both streams retain their own cursor and receipt namespace, but fold
+    /// directory changes in the same order. A hint never grants membership.
+    private static func applyDirectoryEvent(_ kind: ContactChangeEvent.Kind, peer: String,
+                                            knownThreads: Set<String>, checkpoint: inout ContactChangeCheckpoint,
+                                            state: inout InboxSnapshot) {
+        switch kind {
+        case .lookup:
+            checkpoint.pending.insert(peer)
+            if GroupCreationDraft.validRoom(peer) { state.unmutedObservedAt?.removeValue(forKey: peer) }
+        case .remove:
+            checkpoint.pending.remove(peer)
+            confirmContactRemoval(peer, in: &state)
+        case .depart:
+            checkpoint.pending.remove(peer)
+            if knownThreads.contains(peer) || state.directory?.identities.contains(peer) == true ||
+               state.directory?.createdRooms?.contains(peer) == true ||
+               state.directory?.departedRooms?.contains(peer) == true {
+                applyGroupDeparture(peer, to: &state)
+            }
+        }
     }
 
     @discardableResult
     func applyContactChangeObservation(
         _ row: ContactChangeObservation, peer: String, since baseline: InboxSnapshot
     ) -> Bool {
-        guard source == nil, isOpen, snapshot == baseline,
-              snapshot.contactChanges?.pending.contains(peer) == true,
-              row.valid(peer: peer, own: boundAccount) else { return false }
-        return edit { state in
-            var directory = state.directory ?? .init()
-            let before = directory
-            let beforePreference = state.threadPreferences?[peer]
-            if row.member == true && state.contactRemovalAttempts?.contains(where: { $0.peer == peer }) != true {
-                directory.identities.insert(peer)
-                // A sparse ModContact can never undo a deletion. Only this
-                // exact, confirmed membership read can restore visibility.
-                directory.removedContacts?.remove(peer)
+        guard let next = contactObservation(row, peer: peer, since: baseline) else { return false }
+        return edit { $0 = next }
+    }
+
+    @MainActor
+    func receiveContactObservation(_ row: ContactChangeObservation, peer: String, since baseline: InboxSnapshot,
+                                   authorized: () -> Bool) async -> Bool {
+        guard authorized(), !Task.isCancelled, snapshot.sharesMessages(with: baseline) else { return false }
+        guard let database = sqliteInbox, let generation = inboxGeneration else {
+            return applyContactChangeObservation(row, peer: peer, since: baseline)
+        }
+        guard let next = contactObservation(row, peer: peer, since: baseline) else { return false }
+        do {
+            return try await commitContactUpdate(next, replacing: baseline, database: database,
+                                                 generation: generation, authorized: authorized)
+        } catch InboxError.noSpace {
+            storageSpaceShortage = true
+            status = .storageLimit
+            return false
+        } catch { return false }
+    }
+
+    private func contactObservation(_ row: ContactChangeObservation, peer: String,
+                                    since baseline: InboxSnapshot) -> InboxSnapshot? {
+        guard source == nil, isOpen, !receiveCommitInProgress, snapshot == baseline,
+              baseline.contactChanges?.pending.contains(peer) == true,
+              row.valid(peer: peer, own: boundAccount) else { return nil }
+        var state = baseline
+        var directory = state.directory ?? .init()
+        let before = directory
+        let beforePreference = state.threadPreferences?[peer]
+        if row.member == true && state.contactRemovalAttempts?.contains(where: { $0.peer == peer }) != true {
+            if sqliteInbox != nil { state.noteMembershipProof(peer) }
+            directory.identities.insert(peer)
+            // A sparse ModContact can never undo a deletion. Only this
+            // exact, confirmed membership read can restore visibility.
+            directory.removedContacts?.remove(peer)
+        }
+        if row.member == true || isKnownIdentity(peer) {
+            var mergedProfile = row.profile
+            if let preferences = row.preferences {
+                if let p = preferences.pinned { mergedProfile.pinned = p }
+                if let m = preferences.muted { mergedProfile.muted = m }
+                if let f = preferences.folded { mergedProfile.folded = f }
             }
-            if row.member == true || isKnownIdentity(peer) {
-                var mergedProfile = row.profile
-                if let preferences = row.preferences {
-                    if let p = preferences.pinned { mergedProfile.pinned = p }
-                    if let m = preferences.muted { mergedProfile.muted = m }
-                    if let f = preferences.folded { mergedProfile.folded = f }
-                }
-                directory.contacts[peer] = mergedProfile
-                state.directory = directory
-            }
-            if let preferences = row.preferences, directory.removedContacts?.contains(peer) != true,
-               directory.departedRooms?.contains(peer) != true,
-               (!GroupCreationDraft.validRoom(peer) || canMessageIdentity(peer)),
-               activeThreadPreference?.thread != peer {
-                var saved = state.threadPreferences ?? [:]
-                saved[peer] = preferences
-                state.threadPreferences = saved
-                state.recordNotificationPreference(preferences)
-                if activeThreadPreference?.thread != peer {
-                    state.threadPreferenceAttempts?.removeAll { $0.thread == peer && preferences.matches($0) }
-                }
-            }
-            state.contactChanges?.pending.remove(peer)
-            let after = state.directory
-            if before.contacts[peer] != after?.contacts[peer] ||
-                before.identities.contains(peer) != (after?.identities.contains(peer) ?? false) ||
-                before.removedContacts?.contains(peer) != after?.removedContacts?.contains(peer) ||
-                beforePreference != state.threadPreferences?[peer] {
-                let group = GroupCreationDraft.validRoom(peer)
-                state.recordSyncActivity([.init(kind: group ? .groupUpdated : .contactUpdated,
-                                                thread: group ? peer : nil)])
+            directory.contacts[peer] = mergedProfile
+            state.directory = directory
+        }
+        if let preferences = row.preferences, directory.removedContacts?.contains(peer) != true,
+           directory.departedRooms?.contains(peer) != true,
+           (!GroupCreationDraft.validRoom(peer) || canMessageIdentity(peer)),
+           activeThreadPreference?.thread != peer {
+            var saved = state.threadPreferences ?? [:]
+            saved[peer] = preferences
+            state.threadPreferences = saved
+            state.recordNotificationPreference(preferences)
+            if activeThreadPreference?.thread != peer {
+                state.threadPreferenceAttempts?.removeAll { $0.thread == peer && preferences.matches($0) }
             }
         }
+        state.contactChanges?.pending.remove(peer)
+        let after = state.directory
+        if before.contacts[peer] != after?.contacts[peer] ||
+            before.identities.contains(peer) != (after?.identities.contains(peer) ?? false) ||
+            before.removedContacts?.contains(peer) != after?.removedContacts?.contains(peer) ||
+            beforePreference != state.threadPreferences?[peer] {
+            let group = GroupCreationDraft.validRoom(peer)
+            state.recordSyncActivity([.init(kind: group ? .groupUpdated : .contactUpdated,
+                                            thread: group ? peer : nil)])
+        }
+        return state
     }
 
     func ownsPendingRemoval(_ attempt: ContactRemovalAttempt) -> Bool {
@@ -3801,7 +4418,7 @@ final class DemoStore {
         guard !Task.isCancelled, permitted(), source == nil, driver.account == boundAccount, !creatingGroup,
               draft.isValid(own: boundAccount), draft.members.allSatisfy(isSavedGroupCandidate),
               (snapshot.pendingGroupCreations?.count ?? 0) < 128,
-              (snapshot.directory?.createdRooms?.count ?? 0) < 10_000,
+              sqliteInbox != nil || (snapshot.directory?.createdRooms?.count ?? 0) < 10_000,
               activeContactRemovals.isEmpty, !isGroupCreationHeld(draft)
         else { return .init(.notSubmitted) }
         let attempt = GroupCreationAttempt(operation: reviewedOperation ?? UUID().uuidString.lowercased(), draft: draft)
@@ -3825,10 +4442,11 @@ final class DemoStore {
         guard result.status != .needsReview else { return result }
         let written = edit { state in
             if result.status == .created, let room = result.roomID {
+                if sqliteInbox != nil { state.noteMembershipProof(room) }
                 var directory = state.directory ?? .init()
                 directory.createdRooms = (directory.createdRooms ?? []).union([room])
                 directory.departedRooms?.remove(room)
-                if let name = result.name, directory.contacts[room] == nil, directory.contacts.count < 10_000 {
+                if let name = result.name, directory.contacts[room] == nil, sqliteInbox != nil || directory.contacts.count < 10_000 {
                     directory.contacts[room] = .init(id: room, displayName: name)
                 }
                 state.directory = directory
@@ -3859,7 +4477,7 @@ final class DemoStore {
         guard source == nil, canMessageIdentity(id), read.valid(for: id, own: boundAccount) else { return false }
         return edit { state in
             var preferences = state.threadPreferences ?? [:]
-            if preferences[id] != nil || preferences.count < 10_000 {
+            if sqliteInbox != nil || preferences[id] != nil || preferences.count < 10_000 {
                 preferences[id] = read
                 state.threadPreferences = preferences
                 state.recordNotificationPreference(read)
@@ -3886,7 +4504,7 @@ final class DemoStore {
               baseline.supports(kind), baseline.value(kind) == !value, threadPreferences(for: id) == baseline,
               pendingDirectoryTool(id) == nil, pendingThreadPreference(id) == nil,
               (snapshot.threadPreferenceAttempts?.count ?? 0) < 128,
-              (snapshot.threadPreferences?.count ?? 0) < 10_000 || snapshot.threadPreferences?[id] != nil
+              sqliteInbox != nil || (snapshot.threadPreferences?.count ?? 0) < 10_000 || snapshot.threadPreferences?[id] != nil
         else { return .init(.notSubmitted) }
         let attempt = ThreadPreferenceAttempt(thread: id, operation: UUID().uuidString.lowercased(),
                                               expectedVersion: baseline.version, kind: kind, value: value,
@@ -3928,22 +4546,24 @@ final class DemoStore {
     }
 
     private static func applyGroupDeparture(_ room: String, to state: inout InboxSnapshot) {
-        var directory = state.directory ?? .init()
-        let wasDeparted = directory.departedRooms?.contains(room) == true
-        directory.departedRooms = (directory.departedRooms ?? []).union([room])
-        directory.identities.remove(room)
-        directory.createdRooms?.remove(room)
-        directory.rosters.removeValue(forKey: room)
-        directory.rosterRefreshVersions?.removeValue(forKey: room)
-        directory.groupAnnouncements?.removeValue(forKey: room)
-        directory.announcementRefreshVersions?.removeValue(forKey: room)
-        state.directory = directory
+        if state.directory == nil { state.directory = .init() }
+        if state.directory?.departedRooms == nil { state.directory?.departedRooms = [] }
+        let newlyDeparted = state.directory?.departedRooms?.insert(room).inserted == true
+        state.directory?.identities.remove(room)
+        state.directory?.createdRooms?.remove(room)
+        state.directory?.rosters.removeValue(forKey: room)
+        state.directory?.storedRosterVersions?.removeValue(forKey: room)
+        state.directory?.rosterRefreshVersions?.removeValue(forKey: room)
+        state.directory?.groupAnnouncements?.removeValue(forKey: room)
+        state.directory?.announcementRefreshVersions?.removeValue(forKey: room)
+        state.directory?.rosterFailures?.removeValue(forKey: room)
+        state.directory?.announcementFailures?.removeValue(forKey: room)
         state.groupEditAttempts?.removeAll { $0.change.room == room && $0.change.kind == .leave }
         state.threadPreferences?.removeValue(forKey: room)
         state.unmutedObservedAt?.removeValue(forKey: room)
         state.threadPreferenceAttempts?.removeAll { $0.thread == room }
         // Preserve the local transcript, unread state, pinned state and title.
-        if !wasDeparted { state.recordSyncActivity([.init(kind: .groupUpdated, thread: room)]) }
+        if newlyDeparted { state.recordSyncActivity([.init(kind: .groupUpdated, thread: room)]) }
     }
 
     @discardableResult
@@ -3953,25 +4573,42 @@ final class DemoStore {
         return edit { Self.applyGroupDeparture(room, to: &$0) }
     }
 
-    private static func applyGroupManagement(_ read: GroupManagementSnapshot, to state: inout InboxSnapshot) {
+    private func applyGroupManagement(_ read: GroupManagementSnapshot, to state: inout InboxSnapshot) {
+        if sqliteInbox != nil { state.noteMembershipProof(read.room) }
         var directory = state.directory ?? .init()
         let before = directory
         if directory.departedRooms?.remove(read.room) != nil { directory.identities.insert(read.room) }
-        if directory.contacts[read.room] != nil || directory.contacts.count < 10_000 {
+        if directory.contacts[read.room] != nil || sqliteInbox != nil || directory.contacts.count < 10_000 {
             if let name = read.title { directory.contacts[read.room] = .init(id: read.room, displayName: name) }
         }
-        if directory.rosters.count < 64 || directory.rosters[read.room] != nil,
-           let resolved = read.roster.projectingNames(onto: directory.rosters[read.room]) {
-            let existingCount = directory.rosters.reduce(0) { $0 + ($1.key == read.room ? 0 : $1.value.members.count) }
-            if existingCount + resolved.members.count <= 20_000 { directory.storeRoster(resolved) }
+        let previous = storedRoster(read.room)
+        if let resolved = read.roster.projectingNames(onto: previous) {
+            directory.storeRoster(resolved)
         }
         if let announcement = read.announcementDetail { directory.storeAnnouncement(announcement) }
         state.directory = directory
         if before.groupAnnouncements?[read.room] != directory.groupAnnouncements?[read.room] ||
             before.contacts[read.room] != directory.contacts[read.room] ||
-            before.rosters[read.room] != directory.rosters[read.room] ||
+            previous != directory.rosters[read.room] ||
             before.departedRooms?.contains(read.room) != directory.departedRooms?.contains(read.room) {
             state.recordSyncActivity([.init(kind: .groupUpdated, thread: read.room)])
+        }
+    }
+
+    func recordGroupRefreshFailure(_ room: String, version: UInt32?, detail: Bool, now: Date = .now) {
+        guard let version, source == nil, !Task.isCancelled else { return }
+        _ = localReceiptTransaction { state in
+            guard var directory = state.directory,
+                  (detail ? directory.announcementRefreshVersions : directory.rosterRefreshVersions)?[room] == version
+            else { return false }
+            var jobs = (detail ? directory.announcementFailures : directory.rosterFailures) ?? [:]
+            let attempt = (jobs[room]?.attempts ?? 0) + 1
+            guard attempt <= 3 else { return false }
+            jobs[room] = .init(version: version, attempts: attempt,
+                               next: attempt == 3 ? nil : now.addingTimeInterval(attempt == 1 ? 5 : 10))
+            if detail { directory.announcementFailures = jobs } else { directory.rosterFailures = jobs }
+            state.directory = directory
+            return true
         }
     }
 
@@ -4007,7 +4644,7 @@ final class DemoStore {
               snapshot.directory?.acceptsRoster(read.roster) ?? true
         else { return false }
         return edit { state in
-            Self.applyGroupManagement(read, to: &state)
+            self.applyGroupManagement(read, to: &state)
             if activeGroupEdit?.change.room != requested {
                 let announcementCurrent = state.directory?.announcementRefreshVersions?[requested] == nil &&
                     state.directory?.groupAnnouncements?[requested] == read.announcementDetail
@@ -4050,7 +4687,7 @@ final class DemoStore {
         }
         let written = edit { state in
             if let room = result.departedRoom { Self.applyGroupDeparture(room, to: &state) }
-            if let read = result.observed { Self.applyGroupManagement(read, to: &state) }
+            if let read = result.observed { self.applyGroupManagement(read, to: &state) }
             if result.status != .needsReview { state.groupEditAttempts?.removeAll { $0 == attempt } }
         }
         return written ? result : .init(.needsReview)
@@ -4060,8 +4697,11 @@ final class DemoStore {
     func rememberRoster(_ roster: GroupRoster, requested: String) -> Bool {
         guard source == nil, isKnownIdentity(requested), !isGroupDeparted(requested),
               roster.room == requested, snapshot.directory?.acceptsRoster(roster) ?? true,
-              let resolved = roster.projectingNames(onto: snapshot.directory?.rosters[requested]) else { return false }
+              let resolved = roster.projectingNames(onto: storedRoster(requested)) else { return false }
         return edit { state in
+            if sqliteInbox != nil, roster.complete, roster.members.contains(where: { $0.id == boundAccount }) {
+                state.noteMembershipProof(requested)
+            }
             var directory = state.directory ?? .init()
             directory.storeRoster(resolved)
             state.directory = directory
@@ -4092,7 +4732,7 @@ final class DemoStore {
                 staged.identities.formUnion(page.identities.filter { $0 != boundAccount })
                 staged.cursor = page.cursor
                 staged.more = page.more
-                try staged.validate()
+                try staged.validate(sqlite: sqliteInbox != nil)
                 if !page.more { break }
             }
             if !staged.more { staged.lastFullSync = .now }
@@ -4391,6 +5031,7 @@ final class DemoStore {
     }
 
     private(set) var sentMediaRevision = UUID()
+    private var pendingSentMediaCopies = Set<SentMediaReference>()
 
     func invalidateSentMediaPreviews() { sentMediaRevision = UUID() }
 
@@ -4405,7 +5046,8 @@ final class DemoStore {
         else if receipt.attachedVideo != nil { (kind, name) = (.video, "video.mp4") }
         else if let file = receipt.attachedFile { (kind, name) = (.file, file.name) }
         else if receipt.attachedVoice != nil { (kind, name) = (.voice, "voice.wav") }
-        else if receipt.attachedSticker != nil { (kind, name) = (.sticker, "sticker.gif") }
+        // The receipt has a digest, not the image format. Resolve the suffix from verified bytes.
+        else if receipt.attachedSticker != nil { (kind, name) = (.sticker, "sticker") }
         else { return nil }
         return .init(account: boundAccount, key: receipt.serviceKey, operation: delivery.operation, kind: kind, filename: name)
     }
@@ -4427,7 +5069,8 @@ final class DemoStore {
     }
 
     func permitsSentMedia(_ reference: SentMediaReference, cachedOnly: Bool = false) -> Bool {
-        guard reference.account == boundAccount, let receipt = serviceRows(reference.key, cachedOnly: cachedOnly).first(where: {
+        guard reference.account == boundAccount, !pendingSentMediaCopies.contains(reference),
+              let receipt = serviceRows(reference.key, cachedOnly: cachedOnly).first(where: {
             $0.threadID == reference.key.threadID && $0.delivery?.operation == reference.operation
         }) else { return false }
         return sentMediaReference(receipt: receipt) == reference
@@ -4437,9 +5080,12 @@ final class DemoStore {
     private func retainSentMedia(_ source: SentMediaSource?, for key: MessageKey) async {
         guard let source, let row = storedRow(key),
               let ref = sentMediaReference(receipt: row) else { return }
+        // Only this new attachment waits for its disk copy. Existing bubbles
+        // keep their load IDs; global invalidation is reserved for destructive changes.
+        guard pendingSentMediaCopies.insert(ref).inserted else { return }
         await source.cache(at: ref)
-        if permitsSentMedia(ref) { invalidateSentMediaPreviews() }
-        else if isRecalled(ref.key) { await AccountMediaCache.shared.remove(account: ref.account, message: ref.key) }
+        pendingSentMediaCopies.remove(ref)
+        if !permitsSentMedia(ref), isRecalled(ref.key) { await AccountMediaCache.shared.remove(account: ref.account, message: ref.key) }
     }
 
     static let sendSlotLimit = 500
@@ -4526,7 +5172,7 @@ final class DemoStore {
                 try await Task.sleep(for: .milliseconds(20 << attempt))
             }
         }
-        guard let data = accepted else { throw InboxError.conflictingReplay }
+        guard var data = accepted else { throw InboxError.conflictingReplay }
         if timelineCachedThread != thread {
             timelineRows = [:]; timelineServices = [:]
             timelineReadBoundaries = [:]
@@ -4539,6 +5185,14 @@ final class DemoStore {
         timelineRows.merge(data.rowsByKey) { _, new in new }
         timelineServices.merge(data.services) { _, new in new }
         if data.didReadBoundary { timelineReadBoundaries[thread] = data.readBoundary }
+        // Keep the authoritative cache intact for retry and the explicit
+        // retained-recall viewer, never expose a pending recall to normal UI.
+        if !unsavedRepairRecalls.isEmpty {
+            data.rows = repairDisplay(data.rows)
+            data.latest = repairDisplay(data.latest)
+            data.rowsByKey = data.rowsByKey.mapValues(repairDisplay)
+            data.services = data.services.mapValues(repairDisplay)
+        }
         return data
     }
 
@@ -4569,7 +5223,8 @@ final class DemoStore {
         guard isOpen, canReadLocalThread(thread), let sqliteInbox, let inboxGeneration else {
             throw InboxError.invalidSnapshot
         }
-        return try sqliteInbox.page(thread: thread, before: before, account: boundAccount, generation: inboxGeneration)
+        let page = try sqliteInbox.page(thread: thread, before: before, account: boundAccount, generation: inboxGeneration)
+        return .init(rows: repairDisplay(page.rows), hasOlder: page.hasOlder)
     }
 
     func timelineContext(_ key: MessageKey, in thread: String) throws -> (older: Bool, rows: [ChatMessage], newer: Bool) {
@@ -4578,12 +5233,13 @@ final class DemoStore {
         }
         let older = try sqliteInbox.page(thread: thread, before: target, limit: 29, account: boundAccount, generation: inboxGeneration)
         let newer = try sqliteInbox.page(thread: thread, after: target, limit: 30, account: boundAccount, generation: inboxGeneration)
-        return (older.hasOlder, older.rows + [target] + newer.rows, newer.hasOlder)
+        return (older.hasOlder, repairDisplay(older.rows + [target] + newer.rows), newer.hasOlder)
     }
 
     func timelineNewer(_ thread: String, after: ChatMessage) throws -> SQLiteInbox.Page {
         guard canReadLocalThread(thread), let sqliteInbox, let inboxGeneration else { throw InboxError.invalidSnapshot }
-        return try sqliteInbox.page(thread: thread, after: after, account: boundAccount, generation: inboxGeneration)
+        let page = try sqliteInbox.page(thread: thread, after: after, account: boundAccount, generation: inboxGeneration)
+        return .init(rows: repairDisplay(page.rows), hasOlder: page.hasOlder)
     }
 
     func revalidateTimeline(_ rows: [ChatMessage], in thread: String) throws -> [ChatMessage] {
@@ -4688,7 +5344,7 @@ final class DemoStore {
         if let cached = conversationIndex?.ordered[id] {
             conversationIndex?.used.removeAll(where: { $0 == id })
             conversationIndex?.used.append(id)
-            return cached
+            return repairDisplay(cached)
         }
         guard let rows = conversationIndex?.rows[id] else { return [] }
         let sorted = Self.projectVisible(rows, recalled: snapshot.recalled ?? []).sorted(by: Self.messageBefore)
@@ -4698,7 +5354,7 @@ final class DemoStore {
         }
         conversationIndex?.ordered[id] = sorted
         conversationIndex?.used.append(id)
-        return sorted
+        return repairDisplay(sorted)
     }
 
     private var readingPositionsDisk: DiskInbox? {
@@ -4723,15 +5379,19 @@ final class DemoStore {
         return key
     }
 
+    func savedReadingTarget(in thread: String) -> MessageKey? {
+        guard isOpen, canReadLocalThread(thread), let sqliteInbox, let disk = readingPositionsDisk,
+              let key = try? indexedReadingPosition(thread, database: sqliteInbox, legacy: disk),
+              !isRecalled(key) else { return nil }
+        return key
+    }
+
     func conversationReadingAnchor(in thread: String, history: [ChatMessage]) -> MessageKey? {
         guard isOpen, let disk = readingPositionsDisk else { return nil }
         let recalled = snapshot.recalled ?? []
-        if let sqliteInbox {
-            guard let key = try? indexedReadingPosition(thread, database: sqliteInbox, legacy: disk),
-                  !recalled.contains(key),
-                  history.contains(where: { $0.key == key && !$0.isLocal && !recalled.contains($0.serviceKey) })
-            else { return nil }
-            return key
+        if sqliteInbox != nil {
+            guard let key = savedReadingTarget(in: thread) else { return nil }
+            return ConversationReadingPositions.resolve(key, in: history, recalled: recalled)
         }
         return (try? ConversationReadingPositions.load(account: boundAccount, from: disk))?
             .anchor(for: thread, in: history, recalled: recalled)
@@ -4758,19 +5418,46 @@ final class DemoStore {
         if positions != previous { try? positions.save(to: disk) }
     }
 
-    func conversationGallery(in thread: String, allowChannels: Bool) -> [ConversationMediaEntry] {
+    func galleryRevision(in thread: String) -> UUID {
+        usesIndexedHistory ? (galleryRevisions[thread] ?? fullGalleryRevision) : conversationHistoryRevision
+    }
+
+    @MainActor
+    func conversationGallery(in thread: String, allowChannels: Bool) async throws -> [ConversationMediaEntry] {
         guard isOpen else { return [] }
-        let recalls = snapshot.recalled ?? []
-        return history(thread).compactMap {
-            ConversationMediaEntry(row: $0, thread: thread, recalled: recalls, allowChannels: allowChannels)
+        let recalls = effectiveRecalls
+        guard let database = sqliteInbox else {
+            return history(thread).compactMap {
+                ConversationMediaEntry(row: $0, thread: thread, recalled: recalls, allowChannels: allowChannels)
+            }
         }
+        let revision = galleryRevision(in: thread), account = boundAccount
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            guard canReadLocalThread(thread), revision == galleryRevision(in: thread),
+                  let generation = inboxGeneration else { throw InboxError.conflictingReplay }
+            let worker = Task.detached(priority: .userInitiated) {
+                try database.gallery(thread: thread, allowChannels: allowChannels, recalled: recalls,
+                                     account: account, generation: generation)
+            }
+            do {
+                let items = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                try Task.checkCancellation()
+                guard canReadLocalThread(thread), revision == galleryRevision(in: thread) else { throw InboxError.conflictingReplay }
+                return items
+            } catch InboxError.conflictingReplay where attempt < 2 {
+                // A commit in a different thread can advance the DB generation.
+                try await Task.sleep(for: .milliseconds(20 << attempt))
+            }
+        }
+        throw InboxError.conflictingReplay
     }
 
     func conversationGalleryEntry(for key: MessageKey, in thread: String,
                                   allowChannels: Bool) -> ConversationMediaEntry? {
         guard isOpen, key.threadID == thread,
-              let row = storedRow(key) else { return nil }
-        return ConversationMediaEntry(row: row, thread: thread, recalled: snapshot.recalled ?? [],
+              let row = availableMediaRow(key, cachedOnly: false) else { return nil }
+        return ConversationMediaEntry(row: row, thread: thread, recalled: [],
                                       allowChannels: allowChannels)
     }
 
@@ -4895,11 +5582,11 @@ final class DemoStore {
     }
 
     static func messageBefore(_ first: ChatMessage, _ second: ChatMessage) -> Bool {
-        if first.timestamp != second.timestamp { return first.timestamp < second.timestamp }
+        if first.timelineTime != second.timelineTime { return first.timelineTime < second.timelineTime }
         let left = first.attachedVoice?.localPart
         let right = second.attachedVoice?.localPart
-        return (left?.sequence.uuidString ?? first.id, left?.index ?? 0, first.id)
-            < (right?.sequence.uuidString ?? second.id, right?.index ?? 0, second.id)
+        return (first.timelineTie, left?.index ?? 0, first.id)
+            < (second.timelineTie, right?.index ?? 0, second.id)
     }
 
     enum QuotePreview: Equatable {
@@ -5165,7 +5852,9 @@ final class DemoStore {
         if let record = message.attachedForward {
             return record.title.map { "合并转发 · " + $0 } ?? "合并转发"
         }
-        if let card = message.attachedContact { return "联系人名片 · " + card.headline }
+        if let card = message.attachedContact {
+            return (card.cardKind == "channels" ? "视频号名片 · " : "联系人名片 · ") + card.headline
+        }
         if let pin = message.attachedLocation { return "位置 · " + pin.headline }
         if let verifiedSenderID {
             let envelope = verifiedSenderID + ":\n"
@@ -5467,30 +6156,19 @@ final class DemoStore {
                 state.messages.append(row); state.deletedConversations?.remove(r.recipient)
             }) else { return result }
             let response = await submit(.init(delivery: delivery, body: body, confirmedRecipient: r.recipient), combined)
-            guard let i = snapshot.messages.firstIndex(where: { $0.key == row.key && $0.delivery == delivery }) else {
-                result.outcome = .needsReview; return result
-            }
-            var settled = delivery
             let outcome: TextSubmissionOutcome
-            if case .acceptedHistory(let id, let proof) = response {
-                outcome = (marker.combinedCard || marker.card == .record) && AttachedFile.validDigest(proof)
-                    ? .accepted(id) : .needsReview
-            } else { outcome = response }
-            switch outcome {
-            case .simulated, .completedFileUpload:
-                // Neither result acknowledges a live text or card handoff.
-                settled.finish(.needsReview)
-            case .accepted(let id) where snapshot.messages.contains(where: {
-                $0.key != row.key && $0.threadID == r.recipient && $0.delivery?.serverID == id
-            }):
-                settled.finish(.needsReview)
-            default: settled.finish(outcome)
+            var historyProof: String?
+            switch response {
+            case .acceptedHistory(let id, let proof):
+                if (marker.combinedCard || marker.card == .record) && AttachedFile.validDigest(proof) {
+                    historyProof = proof
+                    outcome = .accepted(id)
+                } else { outcome = .needsReview }
+            case .simulated, .completedFileUpload: outcome = .needsReview
+            default: outcome = response
             }
-            if settled.phase == .accepted, case .acceptedHistory(_, let proof) = response {
-                settled.forwardBatch?.historyDigest = proof
-            }
-            guard edit({ $0.messages[i].delivery = settled }) else { result.outcome = .needsReview; return result }
-            let phase = settled.phase
+            guard let phase = await settleSubmitted(row.key, expected: delivery, outcome: outcome, historyProof: historyProof)
+            else { result.outcome = .needsReview; return result }
             result.outcome = phase
             guard phase == .accepted else { return result }
             result.accepted += 1
@@ -5556,7 +6234,7 @@ final class DemoStore {
     /// Only cached, authenticated text originals may be sent as quotes. An
     /// incoming group sender must be verified in this room's membership.
     func quoteOriginal(_ key: MessageKey, cachedOnly: Bool = false) -> QuoteOriginal? {
-        guard snapshot.recalled?.contains(key) != true,
+        guard !isRecalled(key),
               snapshot.quoteBlockedThreads?.contains(key.threadID) != true,
               TextDelivery.validServerID(key.serverOrLocalID),
               let message = storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 }),
@@ -5577,16 +6255,19 @@ final class DemoStore {
         return .init(key: key, body: body, sentAt: time, outgoing: message.outgoing, groupSenderID: sender?.id)
     }
 
-    /// The selected image must still exist in this account snapshot and
-    /// must not be recalled. Never accept arbitrary URLs or a pasted packet.
+    /// Only the dedicated retained-recall viewer may access a recalled original.
+    private func availableMediaRow(_ key: MessageKey, cachedOnly: Bool) -> ChatMessage? {
+        guard isOpen, !isRecalled(key), let row = storedRow(key, cachedOnly: cachedOnly),
+              row.key == key, isLocalReadRecord(row) else { return nil }
+        return row
+    }
+
     func picture(for key: MessageKey, cachedOnly: Bool = false) -> AttachedPicture? {
-        guard snapshot.recalled?.contains(key) != true else { return nil }
-        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedImage
+        availableMediaRow(key, cachedOnly: cachedOnly)?.attachedImage
     }
 
     func file(for key: MessageKey, cachedOnly: Bool = false) -> AttachedFile? {
-        guard snapshot.recalled?.contains(key) != true else { return nil }
-        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedFile
+        availableMediaRow(key, cachedOnly: cachedOnly)?.attachedFile
     }
 
     func forwarded(for key: MessageKey) -> ForwardedRecord? {
@@ -5633,7 +6314,7 @@ final class DemoStore {
     }
 
     func link(for key: MessageKey, cachedOnly: Bool = false) -> LinkCard? {
-        guard let row = storedRow(key, cachedOnly: cachedOnly),
+        guard !isRecalled(key), let row = storedRow(key, cachedOnly: cachedOnly),
               !isRecalled(row.serviceKey) else { return nil }
         return row.attachedLink
     }
@@ -5677,8 +6358,7 @@ final class DemoStore {
     }
 
     func sticker(for key: MessageKey, cachedOnly: Bool = false) -> AttachedSticker? {
-        guard snapshot.recalled?.contains(key) != true else { return nil }
-        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedSticker
+        availableMediaRow(key, cachedOnly: cachedOnly)?.attachedSticker
     }
 
     func demoSticker(for key: MessageKey) throws -> Data {
@@ -5692,8 +6372,7 @@ final class DemoStore {
     }
 
     func voice(for key: MessageKey, cachedOnly: Bool = false) -> AttachedVoice? {
-        guard snapshot.recalled?.contains(key) != true else { return nil }
-        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedVoice
+        availableMediaRow(key, cachedOnly: cachedOnly)?.attachedVoice
     }
 
     func demoVoice(for key: MessageKey) throws -> Data {
@@ -5707,8 +6386,7 @@ final class DemoStore {
     }
 
     func video(for key: MessageKey, cachedOnly: Bool = false) -> AttachedVideo? {
-        guard snapshot.recalled?.contains(key) != true else { return nil }
-        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedVideo
+        availableMediaRow(key, cachedOnly: cachedOnly)?.attachedVideo
     }
 
     func demoVideo(for key: MessageKey, copy: VideoKind) throws -> Data {
@@ -5764,8 +6442,8 @@ final class DemoStore {
                 let next = snapshot.metadata()
                 let written = try sqliteInbox.saveChanges(next, rows: changedRows, generation: inboxGeneration)
                 let affected: Set<String> = [threadID]
-                let delta = try? sqliteInbox.changedSummaries(threads: affected, account: boundAccount, generation: written)
-                publishSQLiteCommit(next, database: sqliteInbox, generation: written, affected: affected, summaries: delta)
+                let delta = try? sqliteInbox.changedSummaries(threads: affected, account: boundAccount, generation: written.generation)
+                publishSQLiteCommit(next, database: sqliteInbox, commit: written, affected: affected, summaries: delta)
             } catch {
                 // Non-fatal local enrichment; keep existing cached state intact.
             }
@@ -5836,6 +6514,7 @@ final class DemoStore {
     /// evaluator has no persistence or live packet source and never escapes.
     private struct InboxSearchCapture: @unchecked Sendable {
         let committed: InboxSnapshot
+        let pendingRecalls: Set<MessageKey>
         let demo: Bool
         let open: Bool
     }
@@ -5848,6 +6527,7 @@ final class DemoStore {
         inboxGeneration = generation
         oldPreferences = nil
         snapshot = searchCapture.committed
+        unsavedRepairRecalls = searchCapture.pendingRecalls
         isOpen = searchCapture.open
     }
 
@@ -5885,7 +6565,8 @@ final class DemoStore {
         guard !Task.isCancelled, permitted(), inboxSearchRevision == revision, let generation = inboxGeneration else {
             return nil
         }
-        let capture = InboxSearchCapture(committed: snapshot.metadata(), demo: false, open: isOpen)
+        let capture = InboxSearchCapture(committed: snapshot.metadata(), pendingRecalls: unsavedRepairRecalls,
+                                         demo: false, open: isOpen)
         let hitsUseFTS = useFTS
         let worker = Task.detached(priority: .userInitiated) {
             try DemoStore(searchCapture: capture, database: sqliteInbox, generation: generation)
@@ -5903,8 +6584,8 @@ final class DemoStore {
         let key: MessageKey
         init(_ row: ChatMessage) {
             let voice = row.attachedVoice?.localPart
-            self.stamp = row.timestamp
-            self.tie = voice?.sequence.uuidString ?? row.id
+            self.stamp = row.timelineTime
+            self.tie = row.timelineTie
             self.part = Int(voice?.index ?? 0)
             self.key = row.key
         }
@@ -5960,7 +6641,8 @@ final class DemoStore {
     func readInboxInBackground<T: Sendable>(revision: UUID, permitted: () -> Bool,
                                            read: @escaping @Sendable (DemoStore) -> T) async -> T? {
         guard !Task.isCancelled, permitted(), inboxSearchRevision == revision else { return nil }
-        let capture = InboxSearchCapture(committed: snapshot, demo: source != nil, open: isOpen)
+        let capture = InboxSearchCapture(committed: snapshot, pendingRecalls: unsavedRepairRecalls,
+                                         demo: source != nil, open: isOpen)
         let worker = Task.detached(priority: .userInitiated) {
             read(DemoStore(searchCapture: capture))
         }
@@ -6065,8 +6747,8 @@ final class DemoStore {
             let pinA = isPinned(first.id)
             let pinB = isPinned(second.id)
             if pinA != pinB { return pinA }
-            let a = latest[first.id]?.timestamp ?? 0
-            let b = latest[second.id]?.timestamp ?? 0
+            let a = latest[first.id]?.timelineTime ?? 0
+            let b = latest[second.id]?.timelineTime ?? 0
             return a == b ? first.id < second.id : a > b
         }
         let hits = candidates.sorted {
@@ -6131,7 +6813,7 @@ final class DemoStore {
             } else { open() }
         }
         guard isOpen else { lastReceiveCode = storageSpaceShortage ? .storage : .localData; return }
-        lastReceivedRows = []
+        lastMediaArrivals = []
         let baseline = snapshot
         let baselineGeneration = inboxGeneration
         var continuation = baseline.syncContinuation ?? .init()
@@ -6139,8 +6821,19 @@ final class DemoStore {
         if baseline.syncContinuation == nil, !cursor.isEmpty { _ = continuation.advance(to: cursor) }
         do {
             var pages: [SyncPage] = []
+            var nextFailure: InboxReceiveCode?
             for _ in 1...InboxSyncContinuation.pagesPerBurst {
-                let page = try await fetch(cursor)
+                let page: SyncPage
+                do {
+                    page = try await fetch(cursor)
+                } catch let failure as InboxReceiveCode where failure.permitsPrefix && !pages.isEmpty {
+                    // Only commit the validated prefix. Keep the continuation
+                    // at the failed page's input and preserve normal backoff.
+                    try Task.checkCancellation()
+                    guard authorized() else { return }
+                    nextFailure = failure
+                    break
+                }
                 try Task.checkCancellation()
                 guard authorized() else { return }
                 if page.hasMore || page.cursor != cursor {
@@ -6148,7 +6841,8 @@ final class DemoStore {
                 }
                 pages.append(page)
                 cursor = page.cursor
-                if !page.hasMore { break }
+                // Bound the working set when the server returns a large page.
+                if !page.hasMore || page.messages.count + page.deferred.count > 256 { break }
             }
             guard snapshot.sharesMessages(with: baseline), snapshot == baseline,
                   inboxGeneration == baselineGeneration, let last = pages.last else { throw InboxError.conflictingReplay }
@@ -6167,31 +6861,15 @@ final class DemoStore {
                         let commitResult = try await receiveStorageWorker.run {
                             try Task.checkCancellation()
                             let mediaArrivals = queueReceivedMedia
-                                ? prepared.received.filter {
-                                    AutomaticMediaItem.supportsDurableArrival($0)
-                                        && (mediaArrivalWindow?.contains($0.timestamp) ?? true)
+                                ? prepared.mediaArrivals.filter {
+                                    mediaArrivalWindow?.contains($0.timestamp) ?? true
                                 }.map(\.key) : []
-                            let generation: Int64
-                            if let rows = prepared.changed {
-                                generation = try sqliteInbox.saveChanges(prepared.staged, rows: rows, generation: baselineGeneration,
-                                    newlyRecalled: (prepared.staged.recalled ?? []).subtracting(prepared.working.recalled ?? []),
-                                    mediaArrivals: mediaArrivals, cancellable: true)
-                            } else {
-                                generation = try sqliteInbox.save(prepared.staged, replacing: prepared.working,
-                                                                  generation: baselineGeneration,
-                                                                  mediaArrivals: mediaArrivals, cancellable: true)
-                            }
-                            // Once the file commits, publish the same generation
-                            // even if the view or connection was cancelled.
-                            let summaries = prepared.affected.flatMap { scope in
-                                scope.isEmpty ? nil : try? sqliteInbox.changedSummaries(threads: scope,
-                                    account: prepared.staged.account, generation: generation)
-                            }
-                            return ReceiveCommit(generation: generation, summaries: summaries)
+                            return try Self.savePrepared(prepared, in: sqliteInbox, generation: baselineGeneration,
+                                                         mediaArrivals: mediaArrivals)
                         }
                         publishSQLiteCommit(prepared.staged, database: sqliteInbox,
-                                            generation: commitResult.generation, affected: prepared.affected,
-                                            summaries: commitResult.summaries)
+                                            commit: commitResult.commit, affected: prepared.affected,
+                                            summaries: commitResult.summaries, galleryChanges: prepared.galleryChanges)
                         finishReceiveCommit(permitLocalEdits: !Task.isCancelled && authorized())
                     } catch {
                         finishReceiveCommit(permitLocalEdits: !Task.isCancelled && authorized())
@@ -6203,7 +6881,7 @@ final class DemoStore {
                     }
                 }
                 guard !Task.isCancelled, authorized() else { return }
-                lastReceivedRows = prepared.received
+                lastMediaArrivals = prepared.mediaArrivals
                 lastReceiveCode = last.hasMore ? .more : prepared.newIncoming ? .saved : prepared.incoming ? .replay : .empty
                 status = last.hasMore ? .continuing(prepared.added) : (prepared.added > 0 ? .updated(prepared.added) : .caughtUp)
             } else {
@@ -6213,9 +6891,13 @@ final class DemoStore {
                     catch InboxError.overLimit { throw InboxError.overLimit }
                     catch { throw InboxReceiveCode.storage }
                 }
-                lastReceivedRows = prepared.received
+                lastMediaArrivals = prepared.mediaArrivals
                 lastReceiveCode = last.hasMore ? .more : prepared.newIncoming ? .saved : prepared.incoming ? .replay : .empty
                 status = last.hasMore ? .continuing(prepared.added) : (prepared.added > 0 ? .updated(prepared.added) : .caughtUp)
+            }
+            if let nextFailure {
+                lastReceiveCode = nextFailure
+                status = .failed
             }
             didCommit()
         } catch is CancellationError {
@@ -6238,6 +6920,8 @@ final class DemoStore {
     }
 
     struct PrivateDestructionSelection {
+        fileprivate let account: String
+        fileprivate let thread: String
         let generation: Int64
         let keys: Set<MessageKey>
         let serviceKeys: Set<MessageKey>
@@ -6250,13 +6934,15 @@ final class DemoStore {
         let rows = try database.privateFilesForDestruction(thread: thread, account: boundAccount, generation: generation)
         guard !rows.contains(where: { activeText.contains($0.key) }) else { throw InboxError.conflictingReplay }
         let serviceKeys = Set(rows.map(\.serviceKey))
-        return .init(generation: generation, keys: Set(rows.map(\.key)).union(serviceKeys), serviceKeys: serviceKeys,
+        return .init(account: boundAccount, thread: thread, generation: generation,
+                     keys: Set(rows.map(\.key)).union(serviceKeys), serviceKeys: serviceKeys,
                      ids: Set(rows.compactMap { $0.attachedFile.flatMap { PrivateMessageCodec.id(for: $0.name) } }))
     }
 
     func commitPrivateDestruction(_ selection: PrivateDestructionSelection, thread: String,
                                   through: TimeInterval, archivedIDs: Set<UUID>) throws {
-        guard !receiveCommitInProgress, isCachedOrdinaryContact(thread),
+        guard selection.account == boundAccount, selection.thread == thread,
+              !receiveCommitInProgress, isCachedOrdinaryContact(thread),
               let database = sqliteInbox, let generation = inboxGeneration, selection.generation == generation
         else { throw InboxError.conflictingReplay }
         var next = snapshot.metadata()
@@ -6273,39 +6959,54 @@ final class DemoStore {
         next.recallAttempts?.removeAll { affected.contains($0.key) }
         Self.storeUnread(Self.exactUnread(in: snapshot).subtracting(affected), in: &next)
         try next.validate(for: boundAccount, sqlite: true, partialRows: true)
-        let committed = try database.destroyPrivateFiles(next, thread: thread, keys: selection.keys, generation: generation)
-        inboxGeneration = committed
+        let committed = try database.destroyPrivateFiles(next, thread: thread, keys: selection.keys,
+                                                          ids: selection.ids, generation: generation)
+        inboxGeneration = committed.generation
         scopedChangedThreads = [thread]
         scopedSummaryChanges = nil
-        snapshot = database.deferHistory(next, generation: committed)
+        snapshot = database.deferHistory(committed.published(next), generation: committed.generation)
         scopedChangedThreads = nil
         invalidateSentMediaPreviews()
     }
 
-    func allConversationKeys(in thread: String) throws -> Set<MessageKey> {
-        if usesIndexedHistory {
-            guard let database = sqliteInbox, let generation = inboxGeneration else {
-                throw InboxError.conflictingReplay
-            }
-            return try database.allMessageKeys(in: thread, account: boundAccount, generation: generation)
-        }
-        var keys: Set<MessageKey> = []
-        for row in snapshot.messages where row.threadID == thread {
-            keys.insert(row.key)
-            keys.insert(row.serviceKey)
-        }
-        return keys
+    func drainMediaCleanup(thread: String? = nil, cache: AccountMediaCache = .shared) async throws {
+        guard hasOpenLiveInbox, let database = sqliteInbox, inboxGeneration != nil,
+              snapshot.account == boundAccount else { throw InboxError.conflictingReplay }
+        try await cache.drainCleanup(database, account: boundAccount, thread: thread)
     }
 
-    func commitConversationDeletion(thread: String, removedKeys: Set<MessageKey>) throws {
-        guard !receiveCommitInProgress, !thread.isEmpty,
+    // Durable work is independent of reception, download preferences and login.
+    // Only retry cache receipts, never repeat a deletion or unlock the vault.
+    @ObservationIgnored private var cleanupRetry: Task<Void, Never>?
+    func resumeMediaCleanup() {
+        guard hasOpenLiveInbox, usesIndexedHistory, cleanupRetry == nil else { return }
+        cleanupRetry = Task { [weak self] in
+            defer { self?.cleanupRetry = nil }
+            for delay in [0, 3, 30] {
+                if delay != 0 { try? await Task.sleep(for: .seconds(delay)) }
+                guard !Task.isCancelled, let self else { return }
+                do { try await self.drainMediaCleanup(); return }
+                catch is CancellationError { return }
+                catch { continue } // Leave the receipt for foreground or restart.
+            }
+        }
+    }
+
+    func commitConversationDeletion(thread: String) throws -> Set<MessageKey> {
+        guard isOpen, snapshot.account == boundAccount, !receiveCommitInProgress,
+              !thread.isEmpty, !thread.utf8.contains(0),
               !activeText.contains(where: { $0.threadID == thread })
         else { throw InboxError.conflictingReplay }
-        attachmentDrafts.removeValue(forKey: thread)
+        try Task.checkCancellation()
+        let removedKeys: Set<MessageKey>
         var next = usesIndexedHistory ? snapshot.metadata() : snapshot
         next.unread.removeValue(forKey: thread)
         next.readCutoffs?.removeValue(forKey: thread)
         next.readAttempts?.removeValue(forKey: thread)
+        next.queuedReads?.removeValue(forKey: thread)
+        next.noteReadChange(thread)
+        next.replacedUploadNotices = next.replacedUploadNotices?.filter { !$0.key.hasPrefix(thread + "\0") }
+        next.handledUploadNotices?.removeAll { $0.key.threadID == thread }
         next.paymentObservations = next.paymentObservations?.filter { $0.value.thread != thread }
         next.pinned.remove(thread)
         next.composerDrafts?.removeValue(forKey: thread)
@@ -6316,7 +7017,10 @@ final class DemoStore {
         next.deletedConversations = deleted
         next.unreadMessageKeys = next.unreadMessageKeys.map { $0.filter { $0.threadID != thread } }
         next.recalled = next.recalled.map { $0.filter { $0.threadID != thread } }
-        next.localRecallHistory?.remove(removedKeys)
+        // Scope snapshots by their own thread, never by a caller-provided key set.
+        if let history = next.localRecallHistory {
+            next.localRecallHistory?.remove(Set(history.entries.lazy.map(\.id).filter { $0.threadID == thread }))
+        }
         next.recallAttempts?.removeAll { $0.key.threadID == thread }
         Self.storeUnread(Self.exactUnread(in: snapshot).filter { $0.threadID != thread }, in: &next)
 
@@ -6325,41 +7029,50 @@ final class DemoStore {
                 throw InboxError.conflictingReplay
             }
             try next.validate(for: boundAccount, sqlite: true, partialRows: true)
-            let committed = try database.deleteConversation(next, thread: thread, generation: generation)
-            inboxGeneration = committed
+            let (committed, keys) = try database.deleteConversation(next, thread: thread, generation: generation)
+            removedKeys = keys
+            inboxGeneration = committed.generation
             conversationIndex = nil
             databaseSummary = nil
             scopedChangedThreads = [thread]
             scopedSummaryChanges = nil
-            snapshot = database.deferHistory(next, generation: committed)
+            snapshot = database.deferHistory(committed.published(next), generation: committed.generation)
             scopedChangedThreads = nil
             invalidateSentMediaPreviews()
         } else {
+            guard sqliteInbox == nil else { throw InboxError.conflictingReplay }
+            var keys = Set<MessageKey>()
+            for row in next.messages where row.threadID == thread {
+                keys.insert(row.key)
+                keys.insert(row.serviceKey)
+            }
+            removedKeys = keys
             next.messages.removeAll { $0.threadID == thread }
-            try next.validate(for: boundAccount)
+            try commit(next)
             conversationIndex = nil
-            snapshot = next
             invalidateSentMediaPreviews()
         }
+        attachmentDrafts.removeValue(forKey: thread)
+        return removedKeys
     }
 
-    func deleteLocalConversation(_ thread: String) {
-        guard source != nil, !thread.isEmpty else { return }
-        let keys = (try? allConversationKeys(in: thread)) ?? []
-        try? commitConversationDeletion(thread: thread, removedKeys: keys)
+    func deleteLocalConversation(_ thread: String) throws {
+        guard source != nil else { throw InboxError.conflictingReplay }
+        _ = try commitConversationDeletion(thread: thread)
     }
 
     @MainActor
     func pendingTransfers(at now: Date = .now) async throws -> [PendingTransfer] {
         guard hasOpenLiveInbox else { throw InboxError.invalidSnapshot }
         let owner = boundAccount, observations = snapshot.paymentObservations ?? [:]
-        let recalled = snapshot.recalled ?? [], deleted = snapshot.deletedConversations ?? []
+        let recalled = effectiveRecalls, deleted = snapshot.deletedConversations ?? []
         if let db = sqliteInbox, let generation = inboxGeneration {
             let result = try await receiveStorageWorker.run {
                 try db.pendingTransfers(account: owner, generation: generation, now: now,
                                         observations: observations, recalled: recalled, deleted: deleted)
             }
-            guard owner == boundAccount, hasOpenLiveInbox, generation == inboxGeneration else {
+            guard owner == boundAccount, hasOpenLiveInbox, generation == inboxGeneration,
+                  recalled == effectiveRecalls else {
                 throw InboxError.conflictingReplay
             }
             return result
@@ -6371,7 +7084,7 @@ final class DemoStore {
     }
 
     func privateRecallIDs(in thread: String) -> Set<String> {
-        Set((snapshot.recalled ?? []).lazy.filter { $0.threadID == thread }.map(\.serverOrLocalID))
+        Set(effectiveRecalls.lazy.filter { $0.threadID == thread }.map(\.serverOrLocalID))
     }
 
     func privateFileRecalls(thread: String) async throws -> [PrivateMessageCodec.AttachmentIdentity: Date] {
@@ -6382,7 +7095,8 @@ final class DemoStore {
         let files = try await receiveStorageWorker.run {
             try database.privateFileRecalls(thread: thread, account: account, generation: generation, recalled: recalled)
         }
-        guard boundAccount == account, inboxGeneration == generation, canReadLocalThread(thread)
+        guard boundAccount == account, inboxGeneration == generation, isCachedOrdinaryContact(thread),
+              canReadLocalThread(thread), recalled == privateRecallIDs(in: thread)
         else { throw InboxError.conflictingReplay }
         return files
     }
@@ -6395,7 +7109,9 @@ final class DemoStore {
         let rows = try await receiveStorageWorker.run {
             try database.privateFileRows(thread: thread, account: account, generation: generation, offset: offset, recalled: recalled)
         }
-        guard inboxGeneration == generation, canReadLocalThread(thread) else { throw InboxError.conflictingReplay }
+        guard boundAccount == account, inboxGeneration == generation, isCachedOrdinaryContact(thread),
+              canReadLocalThread(thread), recalled == privateRecallIDs(in: thread)
+        else { throw InboxError.conflictingReplay }
         return rows.filter(isLocalReadRecord)
     }
 
@@ -6419,10 +7135,13 @@ final class DemoStore {
         return Dictionary(rows.lazy.filter(isLocalReadRecord).map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
-    func mediaArrivals(after: SQLiteInbox.MediaArrival?, limit: Int = 16) async throws -> [SQLiteInbox.MediaArrival] {
+    func mediaArrivals(after: SQLiteInbox.MediaArrival?, limit: Int = 16,
+                       retriesDueBy: Date? = nil) async throws -> [SQLiteInbox.MediaArrival] {
         guard let database = sqliteInbox else { return [] }
         let account = boundAccount
-        return try await receiveStorageWorker.run { try database.mediaArrivals(account: account, after: after, limit: limit) }
+        return try await receiveStorageWorker.run {
+            try database.mediaArrivals(account: account, after: after, limit: limit, retriesDueBy: retriesDueBy)
+        }
     }
 
     func updateMediaArrival(_ arrival: SQLiteInbox.MediaArrival, bit: Int64?, retry: Bool = false) async throws {
@@ -6448,30 +7167,84 @@ final class DemoStore {
         let staged: InboxSnapshot
         let changed: [ChatMessage]?
         let affected: Set<String>?
+        let galleryChanges: Set<String>?
         let added: Int
         let incoming: Bool
         let newIncoming: Bool
-        let received: [ChatMessage]
+        let mediaArrivals: [ChatMessage]
         let hasWrite: Bool
     }
 
     private struct ReceiveCommit: @unchecked Sendable {
-        let generation: Int64
+        let commit: SQLiteInbox.Commit
         let summaries: SQLiteInbox.Summary?
     }
 
-    private static func prepareReceive(_ batch: ReceiveBatch, database: SQLiteInbox?, generation: Int64?) throws -> PreparedReceive {
+    private static func savePrepared(_ prepared: PreparedReceive, in sqliteInbox: SQLiteInbox,
+                                     generation baselineGeneration: Int64, mediaArrivals: [MessageKey]) throws -> ReceiveCommit {
+        let commit: SQLiteInbox.Commit
+        if let rows = prepared.changed {
+            let remaining = Set(prepared.staged.messages.map(\.key))
+            var replacements: [MessageKey: MessageKey] = [:]
+            for prior in prepared.working.messages where prior.attachedFile?.uploading == true && !remaining.contains(prior.key) {
+                guard let alias = prepared.staged.replacedUploadNotices?[prior.threadID + "\0" + prior.id],
+                      alias.redirect == true, alias.sender != nil, alias.sender == prior.uploadSender else { throw InboxError.invalidSnapshot }
+                replacements[prior.key] = .init(threadID: prior.threadID, serverOrLocalID: alias.fileMessageID)
+            }
+            commit = try sqliteInbox.saveChanges(prepared.staged, rows: rows, generation: baselineGeneration,
+                replacements: replacements,
+                newlyRecalled: (prepared.staged.recalled ?? []).subtracting(prepared.working.recalled ?? []),
+                mediaArrivals: mediaArrivals, cancellable: true)
+        } else {
+            commit = try sqliteInbox.save(prepared.staged, replacing: prepared.working,
+                                          generation: baselineGeneration,
+                                          mediaArrivals: mediaArrivals, cancellable: true)
+        }
+        // Once the file commits, publish the same generation
+        // even if the view or connection was cancelled.
+        let summaries = prepared.affected.flatMap { scope in
+            scope.isEmpty ? nil : try? sqliteInbox.changedSummaries(threads: scope,
+                account: prepared.staged.account, generation: commit.generation)
+        }
+        return ReceiveCommit(commit: commit, summaries: summaries)
+    }
+
+    private static func prepareReceive(_ batch: ReceiveBatch, database: SQLiteInbox?, generation: Int64?,
+                                       projecting: Set<DeferredCommand>? = nil) throws -> PreparedReceive {
         let baseline = batch.baseline
         let narrow = database != nil && generation != nil && (baseline.unreadMessageKeys != nil || baseline.unread.isEmpty)
         var working = baseline
         var knownThreads = Set<String>()
+        let controls = batch.pages.flatMap { $0.readControls ?? [] }
+        var recorded = Set<String>()
+        if !controls.isEmpty, let database, let generation {
+            recorded = try database.recordedReadControls(Set(controls.map(\.receipt)),
+                                                          account: baseline.account, generation: generation)
+        }
         if narrow, let database, let generation {
             var keys = Set(batch.pages.flatMap { $0.messages.map(\.key) })
-            let recalls = Set(batch.pages.flatMap { $0.recalls ?? [] })
+            keys.formUnion(batch.pages.flatMap { $0.messages.compactMap(\.replacedNoticeKey) })
+            var recalls = Set(batch.pages.flatMap { $0.recalls ?? [] })
+            // A same-burst replacement has no alias in the baseline yet.
+            // Include references to both possible IDs in the narrow read.
+            if !recalls.isEmpty {
+                for page in batch.pages {
+                    for row in page.messages where row.replacedNoticeKey.map(recalls.contains) == true {
+                        recalls.insert(row.key)
+                    }
+                }
+            }
+            for key in Array(recalls) {
+                if let alias = baseline.replacedUploadNotices?[key.threadID + "\0" + key.serverOrLocalID] {
+                    recalls.insert(.init(threadID: key.threadID, serverOrLocalID: alias.fileMessageID))
+                }
+            }
             let readThreads = Set(batch.pages.flatMap { ($0.readCutoffs ?? [:]).keys })
+                .union(controls.compactMap(\.thread))
             var threads = readThreads
             for page in batch.pages {
                 threads.formUnion((page.rosterVersions ?? [:]).keys)
+                threads.formUnion(page.contactHints ?? [])
                 threads.formUnion((page.announcementVersions ?? [:]).keys)
                 threads.formUnion(page.groupDepartures ?? [])
             }
@@ -6494,61 +7267,112 @@ final class DemoStore {
         staged.syncContinuation = nil
         var known = index(working)
         var incoming = false, newIncoming = false
-        for page in batch.pages {
+        for var page in batch.pages {
             try Task.checkCancellation()
+            if projecting == nil, let database, let generation {
+                let receipts = try page.directoryReceipts()
+                if !receipts.isEmpty {
+                    let ids = Array(receipts.keys)
+                    let persisted = try database.recordedContactReceipts(ids, account: baseline.account, generation: generation)
+                    let seen = ids.filter { persisted.contains($0) || staged.contactChanges?.receipts?[$0] != nil }
+                    if !seen.isEmpty {
+                        guard seen.count == ids.count, page.cursor == staged.cursor else { throw InboxError.conflictingReplay }
+                        // Skip only directory side effects. Messages, recalls and
+                        // read controls retain their independent replay rules.
+                        page.contactRemovals = nil
+                        page.groupDepartures = nil
+                        page.contactHints = nil
+                        page.directoryEvents = nil
+                        page.directoryDigest = nil
+                        page.rosterVersions = nil
+                        page.announcementVersions = nil
+                    } else {
+                        var changes = staged.contactChanges ?? .init()
+                        var accumulated = changes.receipts ?? [:]
+                        accumulated.merge(receipts) { first, _ in first }
+                        changes.receipts = accumulated
+                        staged.contactChanges = changes
+                    }
+                }
+            }
             for row in page.messages where !row.outgoing && !row.isSystemNotice {
                 incoming = true
                 if known[row.key] == nil { newIncoming = true }
             }
-            try apply(page, to: &staged, known: &known, countUnread: true, sqlite: database != nil,
-                      partialRows: narrow, knownThreads: knownThreads)
-            for row in page.messages {
+            try apply(page, to: &staged, known: &known, countUnread: projecting == nil, sqlite: database != nil,
+                      partialRows: narrow, knownThreads: knownThreads, recorded: recorded,
+                      replayingArchive: projecting != nil)
+            for row in page.messages where projecting == nil {
                 staged.deletedConversations?.remove(row.threadID)
             }
+        }
+        if let projecting {
+            staged.removeProjectedDeferred(projecting)
+            staged.projectionJournal?.rotate = true
         }
         staged.syncContinuation = batch.continuation
         if batch.pages.contains(where: { $0.momentsPending == true }) { staged.momentsSyncPending = true }
         if batch.pages.contains(where: { $0.openIMSyncPending == true }) { staged.openIMSyncPending = true }
-        let hasWrite = staged != working
+        let needsMigration = database != nil && working.projectionJournal == nil && working.deferredCount > 0
+        let hasWrite = needsMigration || working.projectionJournal?.cleanupDue == true || staged != working
         if hasWrite { recordMessageSync(from: working, in: &staged) }
         let prior = index(working)
-        let received = staged.messages.filter { row in
-            prior[row.key] == nil || (prior[row.key]?.attachedVoice?.streamState == .pending &&
-                                     row.attachedVoice?.streamState != .pending)
-        }
         let changed = narrow ? staged.messages.filter { $0 != prior[$0.key] } : nil
+        let arrivals = projecting == nil ? (changed ?? staged.messages).filter { row in
+            staged.recalled?.contains(row.serviceKey) != true && staged.recalled?.contains(row.key) != true
+                && AutomaticMediaItem.gainsArrival(row, over: prior[row.key])
+        } : []
         let affected = changed.map {
             Set($0.map(\.threadID)).union((staged.recalled ?? []).subtracting(working.recalled ?? []).map(\.threadID))
+                .union(working.messages.lazy.filter { $0.attachedFile?.uploading == true }.map(\.threadID))
+        }
+        // A text-only commit advances the timeline but not the gallery.
+        let galleryChanges = changed.map { rows -> Set<String> in
+            var threads = Set((staged.recalled ?? []).symmetricDifference(working.recalled ?? []).map(\.threadID))
+            for row in rows {
+                let old = prior[row.key]
+                if row.attachedImage != old?.attachedImage || row.attachedVideo != old?.attachedVideo ||
+                    row.attachedLink?.channelsPacket != old?.attachedLink?.channelsPacket {
+                    threads.insert(row.threadID)
+                }
+            }
+            return threads
         }
         return .init(working: working, staged: staged, changed: changed, affected: affected,
-                     added: staged.messages.count - working.messages.count, incoming: incoming,
-                     newIncoming: newIncoming, received: received, hasWrite: hasWrite)
+                     galleryChanges: galleryChanges, added: staged.messages.count - working.messages.count, incoming: incoming,
+                     newIncoming: newIncoming, mediaArrivals: arrivals, hasWrite: hasWrite)
     }
 
-    private func publishSQLiteCommit(_ state: InboxSnapshot, database: SQLiteInbox, generation: Int64,
-                                     affected: Set<String>?, summaries: SQLiteInbox.Summary?) {
-        inboxGeneration = generation
+    private func publishSQLiteCommit(_ state: InboxSnapshot, database: SQLiteInbox, commit: SQLiteInbox.Commit,
+                                     affected: Set<String>?, summaries: SQLiteInbox.Summary?,
+                                     galleryChanges: Set<String>? = nil) {
+        inboxGeneration = commit.generation
         storageSpaceShortage = false
         metadataOnlyChange = affected?.isEmpty == true
         scopedChangedThreads = affected
+        scopedGalleryChanges = galleryChanges
         scopedSummaryChanges = summaries
-        snapshot = database.deferHistory(state, generation: generation)
+        scopedTimelineKeys = commit.changedTimelineKeys
+        snapshot = database.deferHistory(commit.published(state), generation: commit.generation)
+        scopedTimelineKeys = nil
+        if !unsavedRepairRecalls.isEmpty { unsavedRepairRecalls.subtract(snapshot.recalled ?? []) }
         scopedChangedThreads = nil
+        scopedGalleryChanges = nil
         scopedSummaryChanges = nil
         metadataOnlyChange = false
     }
 
     private func finishReceiveCommit(permitLocalEdits: Bool) {
         receiveCommitInProgress = false
+        let waiters = readCommitWaiters
+        readCommitWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
         let reads = deferredLocalRead
         deferredLocalRead.removeAll()
-        let visibleReads = deferredVisibleReads
-        deferredVisibleReads.removeAll()
         let drafts = deferredDraftWrites
         deferredDraftWrites.removeAll()
         guard permitLocalEdits else { return }
         for thread in reads { markRead(thread) }
-        for key in visibleReads { _ = markVisibleMessageRead(key) }
         for action in drafts.values { action() }
     }
 
@@ -6563,7 +7387,10 @@ final class DemoStore {
         for row in staged.messages where !row.isLocal && !recalled.contains(row.serviceKey) &&
             row.attachedVoice?.isHiddenStream != true {
             guard var old = before[row.key], old.attachedVoice?.isHiddenStream != true else {
-                changes.append(.init(kind: .messageCommitted, message: row.key))
+                let completed = row.replacedNoticeKey.flatMap { before[$0] }.map {
+                    $0.attachedFile?.uploading == true && $0.uploadSender == row.uploadSender
+                } ?? false
+                changes.append(.init(kind: completed ? .messageUpdated : .messageCommitted, message: row.key))
                 continue
             }
             // Evicting a preview packet to stay within the inbox storage
@@ -6608,6 +7435,16 @@ final class DemoStore {
         return (try? reprojectedSnapshot(original, from: commands, page: page)) ?? original
     }
 
+    /// Both archive paths must replay the same whitelisted effects, including
+    /// Moments clear-all (zero). Never restore an old cursor or contact change.
+    private static func replayEffects(_ page: SyncPage, cursor: [UInt8]) -> SyncPage {
+        .init(cursor: cursor, hasMore: false, messages: page.messages, deferred: [],
+              recalls: page.recalls, quoteBlockedThreads: page.quoteBlockedThreads,
+              friendRequests: page.friendRequests, momentNoticesRead: page.momentNoticesRead,
+              readCutoffs: page.readCutoffs, readControls: page.readControls, paymentUpdates: page.paymentUpdates,
+              recallOffsets: page.recallOffsets)
+    }
+
     private func reprojectedSnapshot(_ original: InboxSnapshot, from commands: [DeferredCommand],
                                      page: SyncPage) throws -> InboxSnapshot {
         let retained = Set(page.deferred)
@@ -6620,12 +7457,105 @@ final class DemoStore {
         // Preserve the exact order and contents of untouched records.
         // Old contact controls never supersede the live relationship.
         staged.removeProjectedDeferred(Set(commands).subtracting(retained))
-        try Self.apply(.init(cursor: original.cursor, hasMore: false, messages: page.messages,
-                        deferred: [], recalls: page.recalls, quoteBlockedThreads: page.quoteBlockedThreads,
-                        friendRequests: page.friendRequests, readCutoffs: page.readCutoffs,
-                        paymentUpdates: page.paymentUpdates),
-                  to: &staged, known: &known, countUnread: false, sqlite: sqliteInbox != nil)
+        var recorded = Set<String>()
+        if let sqliteInbox, let inboxGeneration, let controls = page.readControls, !controls.isEmpty {
+            recorded = try sqliteInbox.recordedReadControls(Set(controls.map(\.receipt)), account: original.account,
+                                                           generation: inboxGeneration)
+        }
+        try Self.apply(Self.replayEffects(page, cursor: original.cursor), to: &staged, known: &known,
+                       countUnread: false, sqlite: sqliteInbox != nil, recorded: recorded, replayingArchive: true)
         return staged
+    }
+
+    @ObservationIgnored private var nextProjectionRetry = Date.distantPast
+
+    /// Local work only, after a successful foreground drain. Never fetch,
+    /// acknowledge a network cursor, send receipts or enqueue media here.
+    @MainActor
+    func maintainProjection(permitted: () -> Bool) async {
+        guard permitted(), !Task.isCancelled, snapshot.projectionJournal != nil,
+              !receiveCommitInProgress, Date() >= nextProjectionRetry,
+              let review = reviewLocalProjection() else { return }
+        nextProjectionRetry = Date().addingTimeInterval(60)
+        _ = await repairLocalProjection(review, permitted: permitted)
+    }
+
+    private static func prepareProjection(_ input: ReceiveBatch, commands: [DeferredCommand],
+                                          database: SQLiteInbox, generation: Int64) throws -> PreparedReceive {
+        var completed = Set<DeferredCommand>()
+        var pages: [SyncPage] = []
+        var baseline = input.baseline
+        // Isolate malformed payloads. A failed decoder is never a receipt.
+        for command in commands {
+            try Task.checkCancellation()
+            guard let page = try? RustSync.reproject([command], account: baseline.account),
+                  page.cursor.isEmpty, !page.hasMore,
+                  page.contactRemovals?.isEmpty ?? true, page.groupDepartures?.isEmpty ?? true,
+                  page.callEvents?.isEmpty ?? true,
+                  !page.messages.contains(where: { baseline.deletedConversations?.contains($0.threadID) == true })
+            else { continue }
+            if !page.deferred.isEmpty {
+                // Park only this exact authenticated packet, and only after
+                // its supported part and durable outcome commit together.
+                let digest = ArchivedDeferredCommand(command).digest
+                guard page.deferred == [command], page.readControls?.count == 1,
+                      let control = page.readControls?.first, control.retainsPacket,
+                      control.receipt == digest.map({ String(format: "%02x", $0) }).joined()
+                else { continue }
+                baseline.projectionJournal?.parkedControls.insert(digest)
+            } else {
+                completed.insert(command)
+            }
+            pages.append(replayEffects(page, cursor: baseline.cursor))
+        }
+        let batch = ReceiveBatch(baseline: baseline, pages: pages, continuation: baseline.syncContinuation)
+        return try prepareReceive(batch, database: database, generation: generation, projecting: completed)
+    }
+
+    @MainActor
+    private func repairJournal(_ review: LocalProjectionReview, database: SQLiteInbox, generation: Int64,
+                               permitted: () -> Bool) async -> LocalProjectionRepairResult {
+        let input = ReceiveBatch(baseline: snapshot, pages: [], continuation: snapshot.syncContinuation)
+        let prepared: PreparedReceive
+        do {
+            prepared = try await receiveStorageWorker.run {
+                try Self.prepareProjection(input, commands: review.commands, database: database, generation: generation)
+            }
+        } catch { return Task.isCancelled ? .changed : .invalidProjection }
+        guard permitted(), !Task.isCancelled, !receiveCommitInProgress, generation == inboxGeneration,
+              snapshot == input.baseline, reviewLocalProjection() == review else { return .changed }
+        let processed = prepared.staged.projectionJournal?.completed.count ?? 0
+        if processed == 0, prepared.staged.projectionJournal?.parkedControls.isEmpty != false,
+           snapshot.projectionJournal?.after == snapshot.projectionJournal?.windowEnd {
+            return .unchanged(remaining: snapshot.deferredCount)
+        }
+        receiveCommitInProgress = true
+        defer { finishReceiveCommit(permitLocalEdits: !Task.isCancelled && permitted()) }
+        do {
+            let result = try await receiveStorageWorker.run {
+                try Self.savePrepared(prepared, in: database, generation: generation, mediaArrivals: [])
+            }
+            publishSQLiteCommit(prepared.staged, database: database, commit: result.commit,
+                                affected: prepared.affected, summaries: result.summaries, galleryChanges: prepared.galleryChanges)
+            if processed == 0 { return .unchanged(remaining: snapshot.deferredCount) }
+            return .applied(processed: processed, addedMessages: prepared.added, remaining: snapshot.deferredCount)
+        } catch {
+            let newlyRecalled = (prepared.staged.recalled ?? []).subtracting(input.baseline.recalled ?? [])
+            if !newlyRecalled.isEmpty { unsavedRepairRecalls.formUnion(newlyRecalled) }
+            return Task.isCancelled ? .changed : .storageUnavailable
+        }
+    }
+
+    var projectionGeneration: Int64? { inboxGeneration }
+
+    func pendingProjectionPage(after: Int64) throws -> [SQLiteInbox.PendingItem] {
+        guard hasOpenLiveInbox, let sqliteInbox, let inboxGeneration else { throw InboxError.invalidSnapshot }
+        return try sqliteInbox.pendingPage(after: after, account: boundAccount, generation: inboxGeneration)
+    }
+
+    func pendingPreview(_ item: SQLiteInbox.PendingItem, generation: Int64) -> ArchivedDeferredCommand? {
+        guard hasOpenLiveInbox, let sqliteInbox, generation == inboxGeneration else { return nil }
+        return try? sqliteInbox.pendingPreview(item, account: boundAccount, generation: generation)
     }
 
     var pendingProjectionCount: Int { hasOpenLiveInbox ? snapshot.deferredCount : 0 }
@@ -6640,6 +7570,9 @@ final class DemoStore {
     @MainActor
     func repairLocalProjection(_ review: LocalProjectionReview, permitted: () -> Bool) async -> LocalProjectionRepairResult {
         guard permitted(), !Task.isCancelled, reviewLocalProjection() == review else { return .changed }
+        if let sqliteInbox, let inboxGeneration, snapshot.projectionJournal != nil {
+            return await repairJournal(review, database: sqliteInbox, generation: inboxGeneration, permitted: permitted)
+        }
         let batches = DeferredProjectionBudget.batches(review.commands)
         let worker = Task.detached(priority: .utility) {
             try batches.map { commands in
@@ -6676,11 +7609,13 @@ final class DemoStore {
                 let redactions = SyncPage(cursor: before.cursor, hasMore: false, messages: [],
                                           deferred: [], recalls: Array(newlyRecalled))
                 if (try? Self.apply(redactions, to: &safe, known: &known, countUnread: false, sqlite: sqliteInbox != nil)) != nil {
+                    unsavedRepairRecalls.formUnion(newlyRecalled)
                     snapshot = safe
                 }
             }
             return .storageUnavailable
         }
+        unsavedRepairRecalls.removeAll()
         return .applied(processed: before.deferredCount - after.deferredCount,
                         addedMessages: after.messages.count - before.messages.count, remaining: after.deferredCount)
     }
@@ -6705,7 +7640,7 @@ final class DemoStore {
             for index in due {
                 let row = state.messages[index]
                 if row.attachedVoice?.unreadOnSettlement == true,
-                   state.readCutoffs?[row.threadID].map({ row.timestamp > TimeInterval($0) }) ?? true {
+                   !state.alreadyRead(row) {
                     unread.insert(row.key)
                 }
                 state.messages[index].attachedVoice?.streamState = .incomplete
@@ -6724,7 +7659,7 @@ final class DemoStore {
         let rosters = roster ?? [:], details = detail ?? [:]
         let rooms = Set(rosters.keys).union(details.keys)
         guard !rooms.isEmpty else { return }
-        guard rooms.count <= 256, rooms.allSatisfy(GroupCreationDraft.validRoom),
+        guard rooms.count <= ContactChangePage.maximumCommands, rooms.allSatisfy(GroupCreationDraft.validRoom),
               rosters.values.allSatisfy({ $0 > 0 }), details.values.allSatisfy({ $0 > 0 })
         else { throw InboxError.invalidPayload }
         var directory = staged.directory ?? .init()
@@ -6734,21 +7669,20 @@ final class DemoStore {
         var changes: [LocalSyncEvent.Change] = []
         for room in rooms.sorted() where knownRooms.contains(room) && directory.departedRooms?.contains(room) != true {
             var changed = false
-            if let version = rosters[room], version > (directory.rosters[room]?.version ?? 0),
-               version > (rosterRequirements[room] ?? 0),
-               rosterRequirements[room] != nil || rosterRequirements.count < 256 {
+            if let version = rosters[room], version > (directory.rosterVersion(room) ?? 0),
+               version > (rosterRequirements[room] ?? 0) {
                 rosterRequirements[room] = version
+                directory.rosterFailures?.removeValue(forKey: room)
                 changed = true
             }
             if let version = details[room], version > (directory.groupAnnouncements?[room]?.version ?? 0),
-               version > (detailRequirements[room] ?? 0),
-               detailRequirements[room] != nil || detailRequirements.count < 256 {
+               version > (detailRequirements[room] ?? 0) {
                 detailRequirements[room] = version
+                directory.announcementFailures?.removeValue(forKey: room)
                 changed = true
                 // Announcement custody requires a roster. A detail-only
                 // notification may be the first evidence on this device.
-                if directory.rosters[room] == nil, rosterRequirements[room] == nil,
-                   rosterRequirements.count < 256 {
+                if directory.rosterVersion(room) == nil, rosterRequirements[room] == nil {
                     rosterRequirements[room] = 1
                 }
             }
@@ -6762,30 +7696,140 @@ final class DemoStore {
         }
     }
 
+    private static func applyReadControls(_ page: SyncPage, to state: inout InboxSnapshot,
+                                          known: [MessageKey: ChatMessage], knownThreads: Set<String>,
+                                          unread: inout Set<MessageKey>, recorded: Set<String>,
+                                          replayingArchive: Bool) throws {
+        let sessions = knownThreads.union(known.keys.map(\.threadID)).union(state.directory?.createdRooms ?? [])
+        var cutoffs: [String: UInt32] = [:]
+        func visible(_ id: String) -> Bool {
+            // Folded and muted chats are still sessions. Only local removal,
+            // departure or deletion hides a session from entry/exit effects.
+            state.deletedConversations?.contains(id) != true &&
+                state.directory?.removedContacts?.contains(id) != true &&
+                state.directory?.departedRooms?.contains(id) != true
+        }
+        if let controls = page.readControls, !controls.isEmpty {
+            guard controls.count <= 1024 else { throw InboxError.invalidPayload }
+            for control in controls {
+                guard control.valid(for: state.account) else { throw InboxError.invalidPayload }
+                guard !recorded.contains(control.receipt), state.remoteReadResults?[control.receipt] == nil
+                else { continue }
+                let result: RemoteReadReceipt.Outcome
+                if let thread = control.thread {
+                    if control.op != .read && (control.peer == .excluded || control.peer == .aggregate) {
+                        result = .excluded
+                    } else if control.op != .read && !visible(thread) {
+                        result = .hidden
+                    } else if !sessions.contains(thread) {
+                        result = .missing
+                    } else {
+                        let previous = max(state.readCutoffs?[thread] ?? 0, cutoffs[thread] ?? 0)
+                        if replayingArchive && control.op == .exit && previous < control.time {
+                            // Pre-receipt builds kept exits even after evaluating
+                            // them. Don't clear a session created since then.
+                            result = .needsReview
+                        } else {
+                            result = previous >= control.time ? .alreadyCovered : .applied
+                            cutoffs[thread] = max(cutoffs[thread] ?? 0, control.time)
+                        }
+                    }
+                } else if control.time == 0 {
+                    state.momentReadReset = UUID()
+                    result = .applied
+                } else {
+                    let previous = state.momentReadThrough ?? 0
+                    result = previous >= control.time ? .alreadyCovered : .applied
+                    state.momentReadThrough = max(previous, control.time)
+                }
+                if state.remoteReadResults == nil { state.remoteReadResults = [:] }
+                state.remoteReadResults?[control.receipt] = .init(op: control.op, peer: control.peer,
+                                                                  time: control.time, outcome: result)
+            }
+        } else {
+            // Older bridge pages have no per-packet identity. Never consult
+            // their aggregate in addition to a receipt-aware page.
+            if let through = page.momentNoticesRead {
+                if through == 0 { state.momentReadReset = UUID() }
+                else { state.momentReadThrough = max(state.momentReadThrough ?? 0, through) }
+            }
+            if let legacy = page.readCutoffs {
+                guard legacy.count <= 256, legacy.allSatisfy({
+                    ConversationReadBoundary.validThread($0.key) && $0.key != state.account && $0.value > 0
+                }) else { throw InboxError.invalidPayload }
+                cutoffs = legacy.filter { sessions.contains($0.key) }
+            }
+        }
+        guard !cutoffs.isEmpty else { return }
+        for (thread, time) in cutoffs {
+            if time > (state.readCutoffs?[thread] ?? 0) {
+                if state.readCutoffs == nil { state.readCutoffs = [:] }
+                state.readCutoffs?[thread] = time
+                state.noteReadChange(thread)
+            }
+            if let pending = state.queuedReads?[thread], pending.boundary.throughTime <= time {
+                state.queuedReads?.removeValue(forKey: thread)
+                state.noteReadChange(thread)
+            }
+        }
+        unread = unread.filter { key in
+            guard let time = cutoffs[key.threadID], let row = known[key] else { return true }
+            return row.timestamp > TimeInterval(time)
+        }
+    }
+
+    private static func applyNewSyncDirectory(
+        _ page: SyncPage, to state: inout InboxSnapshot, known: [MessageKey: ChatMessage],
+        knownThreads: Set<String>, sqlite: Bool
+    ) throws {
+        let removed = page.contactRemovals ?? [], departed = page.groupDepartures ?? [], hints = page.contactHints ?? []
+        guard !removed.isEmpty || !departed.isEmpty || !hints.isEmpty || page.directoryEvents?.isEmpty == false
+        else { return }
+        let account = state.account
+        guard removed.count + departed.count + hints.count <= 1024,
+              removed.allSatisfy({ ContactRemarkSnapshot.validPeer($0) && ContactChangeCheckpoint.validTarget($0, own: account) }),
+              departed.allSatisfy({ GroupCreationDraft.validRoom($0) && ContactChangeCheckpoint.validTarget($0, own: account) })
+        else { throw InboxError.invalidPayload }
+        // SQLite has already validated the exact ordinals before checking receipts.
+        if !sqlite { _ = try page.directoryReceipts() }
+        let threads = knownThreads.union(known.keys.map(\.threadID))
+        let roomThreads = threads.union(page.messages.map(\.threadID))
+        // Freeze the eligible lookup scope before applying any removal. A
+        // later lookup may verify re-entry, but cannot restore it by itself.
+        let eligible = Set(hints.filter { peer in
+            ContactChangeCheckpoint.validTarget(peer, own: account) &&
+                (threads.contains(peer) || state.directory?.identities.contains(peer) == true ||
+                 state.directory?.createdRooms?.contains(peer) == true ||
+                 state.directory?.removedContacts?.contains(peer) == true ||
+                 state.directory?.departedRooms?.contains(peer) == true) &&
+                state.deletedConversations?.contains(peer) != true
+        })
+        var checkpoint = state.contactChanges ?? .init()
+        func fold(_ kind: ContactChangeEvent.Kind, _ peer: String) {
+            guard kind != .lookup || eligible.contains(peer) else { return }
+            applyDirectoryEvent(kind, peer: peer, knownThreads: roomThreads, checkpoint: &checkpoint, state: &state)
+            if sqlite && kind != .lookup { state.noteMembershipProof(peer) }
+        }
+        if let events = page.directoryEvents {
+            for event in events { fold(event.kind, event.peer) }
+        } else {
+            // Legacy projections have no relative order. Keep deletion dominant.
+            for peer in eligible.sorted() { fold(.lookup, peer) }
+            for peer in removed.sorted() { fold(.remove, peer) }
+            for room in departed.sorted() { fold(.depart, room) }
+        }
+        if state.contactChanges != nil || !checkpoint.pending.isEmpty { state.contactChanges = checkpoint }
+    }
+
     private static func apply(
         _ page: SyncPage, to staged: inout InboxSnapshot,
         known: inout [MessageKey: ChatMessage], countUnread: Bool,
-        sqlite: Bool, partialRows: Bool = false, knownThreads: Set<String> = []
+        sqlite: Bool, partialRows: Bool = false, knownThreads: Set<String> = [], recorded: Set<String> = [],
+        replayingArchive: Bool = false
     ) throws {
         let boundAccount = staged.account
         var unreadKeys = Self.exactUnread(in: staged)
-        if let removed = page.contactRemovals, !removed.isEmpty {
-            guard removed.count <= 256, removed.allSatisfy({
-                ContactRemarkSnapshot.validPeer($0) && $0 != boundAccount
-            }) else { throw InboxError.invalidPayload }
-            for peer in removed { Self.confirmContactRemoval(peer, in: &staged) }
-        }
-        if let departed = page.groupDepartures, !departed.isEmpty {
-            guard departed.count <= 256, departed.allSatisfy({ GroupCreationDraft.validRoom($0) && $0 != boundAccount })
-            else { throw InboxError.invalidPayload }
-            let existing = knownThreads.union(known.keys.map(\.threadID))
-                .union(page.messages.map(\.threadID)).union(staged.directory?.identities ?? [])
-                .union(staged.directory?.createdRooms ?? [])
-            for room in departed.sorted() where existing.contains(room) {
-                staged.contactChanges?.pending.remove(room)
-                Self.applyGroupDeparture(room, to: &staged)
-            }
-        }
+        try applyNewSyncDirectory(page, to: &staged, known: known, knownThreads: knownThreads, sqlite: sqlite)
         if page.stickerLibraryChanged == true { staged.stickerRefreshRevision = UUID() }
         try Self.applyGroupHints(page.rosterVersions, page.announcementVersions, to: &staged,
                                  threads: Array(knownThreads) + known.keys.map(\.threadID) + page.messages.map(\.threadID))
@@ -6797,47 +7841,47 @@ final class DemoStore {
             markers.formUnion(blocked)
             staged.quoteBlockedThreads = markers
         }
-        if let recalls = page.recalls, !recalls.isEmpty {
-            var expandedRecalls: [MessageKey] = []
-            expandedRecalls.reserveCapacity(recalls.count)
-            let latestBatchTime = page.messages.map(\.timestamp).max()
-            for key in recalls {
-                expandedRecalls.append(key)
-                let mapKey = "\(key.threadID)\0\(key.serverOrLocalID)"
-                if let replaced = staged.replacedUploadNotices?[mapKey] {
-                    let refTime = latestBatchTime ?? replaced.replacedAt
-                    if abs(refTime - replaced.replacedAt) <= 300 {
-                        expandedRecalls.append(MessageKey(threadID: key.threadID, serverOrLocalID: replaced.fileMessageID))
-                    }
-                }
-            }
-            let keys = Set(expandedRecalls)
-            Self.markRecalled(keys, in: &staged)
-            unreadKeys.subtract(keys)
-            for row in staged.messages where row.quoteKey.map(keys.contains) == true {
-                known[row.key] = row
+        let hasUploads = page.messages.contains { $0.attachedFile?.uploading == true || $0.replacedNoticeKey != nil }
+        var handled = Set(hasUploads ? (staged.handledUploadNotices ?? []) : [])
+        var newlyHandled: [HandledUploadNotice] = []
+        if hasUploads, staged.handledUploadNotices == nil {
+            // Import sender-bound aliases retained by earlier builds.
+            for (key, alias) in (staged.replacedUploadNotices ?? [:]).sorted(by: { $0.value.replacedAt < $1.value.replacedAt }) {
+                let parts = key.split(separator: "\0", maxSplits: 1)
+                guard let sender = alias.sender, parts.count == 2 else { continue }
+                let item = HandledUploadNotice(key: .init(threadID: String(parts[0]), serverOrLocalID: String(parts[1])), sender: sender)
+                if handled.insert(item).inserted { newlyHandled.append(item) }
             }
         }
-        let batchOverwrites = Set(page.messages.compactMap { msg -> MessageKey? in
-            guard let oid = msg.overwriteNewMsgId else { return nil }
-            return MessageKey(threadID: msg.threadID, serverOrLocalID: oid)
-        })
+        let now = Date().timeIntervalSince1970
+        let uploads = try page.uploadPlan(in: staged, known: known, handled: handled, now: now)
+        let keys = uploads.recalled
+        if !keys.isEmpty {
+            Self.markRecalled(keys, in: &staged)
+            // A local re-projection is not a new read receipt.
+            if countUnread { unreadKeys.subtract(keys) }
+            for row in staged.messages where row.quoteKey.map(keys.contains) == true { known[row.key] = row }
+        }
+        if !uploads.files.isEmpty {
+            // Prune once per batch, not once per completed file.
+            staged.replacedUploadNotices = (staged.replacedUploadNotices ?? [:]).filter {
+                (0...ReplacedUploadNotice.window).contains(now - $0.value.replacedAt)
+            }
+        }
         for raw in page.messages {
             guard !raw.isLocal, raw.delivery == nil, raw.localPicture == nil, raw.originalPhotoSource == nil,
-                  raw.localMentionEveryone == nil,
+                  raw.localMentionEveryone == nil, raw.uploadPosition == nil,
                   raw.attachedFile?.sourceSHA256 == nil, raw.attachedVoice?.settleAt == nil,
                   raw.attachedVoice?.unreadOnSettlement == nil, raw.attachedVoice?.streamState != .incomplete,
                   raw.expandedFromBigXML == nil, raw.applicationMessage?.paymentState == nil
             else { throw InboxError.invalidPayload }
             if staged.erasedPrivateFile(raw) { continue }
-            if raw.attachedFile?.uploading == true {
-                let noticeMapKey = "\(raw.threadID)\0\(raw.id)"
-                if batchOverwrites.contains(raw.key) ||
-                    staged.replacedUploadNotices?[noticeMapKey] != nil ||
-                    staged.messages.contains(where: { $0.threadID == raw.threadID && $0.overwriteNewMsgId == raw.id }) ||
-                    staged.recalled?.contains(raw.serviceKey) == true {
-                    continue
-                }
+            if raw.attachedFile?.uploading == true, let sender = raw.uploadSender {
+                let prior = staged.replacedUploadNotices?[raw.threadID + "\0" + raw.id]
+                if handled.contains(.init(key: raw.key, sender: sender)) ||
+                    uploads.files.contains(.init(key: raw.key, sender: sender)) || prior?.sender == sender ||
+                    staged.messages.contains(where: { $0.replacedNoticeKey == raw.key && $0.uploadSender == sender }) ||
+                    staged.recalled?.contains(raw.serviceKey) == true { continue }
             }
             let redacted = staged.recalled?.contains(raw.serviceKey) ?? false
             // A recall locks the already committed row. Replayed packets
@@ -6848,6 +7892,10 @@ final class DemoStore {
                 continue
             }
             var message = redacted ? raw.redacted() : raw
+            if message.quoteKey.map({ staged.recalled?.contains($0) == true }) == true {
+                message.embeddedQuote = nil
+                message.forwardQuote = nil
+            }
             if let call = message.callHistory {
                 guard message.validCallHistory else { throw InboxError.invalidPayload }
                 // Two deliveries can overlap only on the invite or the room.
@@ -6869,24 +7917,33 @@ final class DemoStore {
             let wantsUnread = countUnread && !redacted && !message.isSystemNotice && !message.outgoing &&
                 message.countsAsUnread != false && message.patNotice == nil &&
                 (message.callHistory == nil || message.callHistory?.missed == true) &&
-                (staged.readCutoffs?[message.threadID].map { message.timestamp > TimeInterval($0) } ?? true)
-            if let overwriteID = message.overwriteNewMsgId,
-               let targetIndex = staged.messages.firstIndex(where: {
-                   $0.threadID == message.threadID && $0.id == overwriteID && $0.attachedFile?.uploading == true
-               }) {
-                let priorKey = staged.messages[targetIndex].key
-                staged.messages[targetIndex] = message
-                known.removeValue(forKey: priorKey)
-                known[message.key] = message
-                unreadKeys.remove(priorKey)
-                if wantsUnread { unreadKeys.insert(message.key) }
-                var replacedMap = staged.replacedUploadNotices ?? [:]
-                let mapKey = "\(message.threadID)\0\(overwriteID)"
-                if replacedMap.count < 256 || replacedMap[mapKey] != nil {
-                    replacedMap[mapKey] = ReplacedUploadNotice(fileMessageID: message.id, replacedAt: message.timestamp)
-                    staged.replacedUploadNotices = replacedMap
+                !staged.alreadyRead(message)
+            if let priorKey = raw.replacedNoticeKey, let sender = raw.uploadSender {
+                let target = known[priorKey]
+                if target == nil || (target?.attachedFile?.uploading == true && target?.uploadSender == sender) {
+                    let item = HandledUploadNotice(key: priorKey, sender: sender)
+                    let first = handled.insert(item).inserted
+                    if first { newlyHandled.append(item) }
+                    let mapKey = priorKey.threadID + "\0" + priorKey.serverOrLocalID
+                    if target != nil || (first && staged.replacedUploadNotices?[mapKey] == nil) {
+                        let replaced = uploads.replacements[priorKey]?.file == raw.key
+                        staged.replacedUploadNotices?[mapKey] = .init(fileMessageID: raw.id, replacedAt: now,
+                                                                     sender: sender, redirect: replaced)
+                    }
+                    if let target, let index = staged.messages.firstIndex(where: { $0.key == priorKey }) {
+                        let wasUnread = unreadKeys.remove(priorKey) != nil
+                        known.removeValue(forKey: priorKey)
+                        if known[raw.key] != nil {
+                            staged.messages.remove(at: index)
+                        } else {
+                            message.uploadPosition = .init(id: target.id, timestamp: target.timestamp)
+                            staged.messages[index] = message
+                            known[message.key] = message
+                            if wasUnread && !redacted { unreadKeys.insert(message.key) }
+                            continue
+                        }
+                    }
                 }
-                continue
             }
             if message.attachedVoice?.streamState == .pending {
                 let now = Date.now.timeIntervalSince1970
@@ -6921,7 +7978,7 @@ final class DemoStore {
                             known[updated.key] = updated
                             if !final { unreadKeys.remove(updated.key) }
                             else if (oldVoice.unreadOnSettlement == true || (oldVoice.streamState == .pending && wantsUnread)),
-                               staged.readCutoffs?[updated.threadID].map({ updated.timestamp > TimeInterval($0) }) ?? true {
+                               !staged.alreadyRead(updated) {
                                 unreadKeys.insert(updated.key)
                             }
                         }
@@ -6937,6 +7994,8 @@ final class DemoStore {
                 if merged.imageGroupID == nil { merged.imageGroupID = message.imageGroupID }
                 if merged.imageGroupCount == nil { merged.imageGroupCount = message.imageGroupCount }
                 var confirmed = message
+                // Local timeline metadata is never supplied by a remote replay.
+                confirmed.uploadPosition = previous.uploadPosition
                 if merged.forwardQuote == nil { merged.forwardQuote = confirmed.forwardQuote }
                 if confirmed.forwardQuote == nil { confirmed.forwardQuote = merged.forwardQuote }
                 if merged.forwardAppType == nil { merged.forwardAppType = confirmed.forwardAppType }
@@ -7050,30 +8109,17 @@ final class DemoStore {
             staged.messages.append(message)
             if wantsUnread && message.attachedVoice?.isHiddenStream != true { unreadKeys.insert(message.key) }
         }
-        if let through = page.momentNoticesRead {
-            if through == 0 { staged.momentReadReset = UUID() }
-            else { staged.momentReadThrough = max(staged.momentReadThrough ?? 0, through) }
+        if !newlyHandled.isEmpty {
+            staged.handledUploadNotices = Array(((staged.handledUploadNotices ?? []) + newlyHandled)
+                .suffix(HandledUploadNotice.capacity))
         }
-        if let readCutoffs = page.readCutoffs, !readCutoffs.isEmpty {
-            guard readCutoffs.count <= 256,
-                  readCutoffs.allSatisfy({ ConversationReadBoundary.validThread($0.key) && $0.key != boundAccount && $0.value > 0 })
-            else { throw InboxError.invalidPayload }
-            let visibleThreads = Set(staged.messages.map(\.threadID)).union(knownThreads).union(staged.directory?.createdRooms ?? [])
-            var merged = staged.readCutoffs ?? [:]
-            for (thread, time) in readCutoffs where visibleThreads.contains(thread) {
-                if merged[thread] != nil || merged.count < 8_000 {
-                    merged[thread] = max(merged[thread] ?? 0, time)
-                }
-            }
-            staged.readCutoffs = merged
-            unreadKeys = unreadKeys.filter { key in
-                guard let time = readCutoffs[key.threadID], let row = known[key] else { return true }
-                return row.timestamp > TimeInterval(time)
-            }
+        if page.readControls?.isEmpty == false || page.momentNoticesRead != nil || page.readCutoffs?.isEmpty == false {
+            try applyReadControls(page, to: &staged, known: known, knownThreads: knownThreads,
+                                  unread: &unreadKeys, recorded: recorded, replayingArchive: replayingArchive)
         }
         try Self.applyPaymentUpdates(page.paymentUpdates ?? [], to: &staged, known: &known)
         Self.storeUnread(unreadKeys, in: &staged)
-        try staged.retainDeferred(page.deferred)
+        try staged.retainDeferred(page.deferred, sqlite: sqlite)
         guard !(page.hasMore && page.cursor == staged.cursor) else { throw InboxError.noCursorProgress }
         // Temporary preview budgets belonged to the legacy checkpoint.
         // The database retains bounded per-message evidence without discarding old previews.
@@ -7340,13 +8386,20 @@ final class DemoStore {
         }
     }
 
-    func isRecalled(_ key: MessageKey) -> Bool { snapshot.recalled?.contains(key) == true }
+    var effectiveRecalls: Set<MessageKey> {
+        (snapshot.recalled ?? []).union(unsavedRepairRecalls)
+    }
+
+    func isRecalled(_ key: MessageKey) -> Bool {
+        snapshot.recalled?.contains(key) == true || unsavedRepairRecalls.contains(key)
+    }
 
     /// This lookup is for the read-only conversation presentation, not for
     /// creating another quote, a retry, or a download request.
     func retainedRecalledMessage(_ key: MessageKey) -> ChatMessage? {
         guard canReadLocalThread(key.threadID), let row = storedRow(key),
-              row.key == key, isRecalled(row.serviceKey) else { return nil }
+              row.key == key, isRecalled(row.serviceKey), !unsavedRepairRecalls.contains(row.serviceKey)
+        else { return nil }
         return row
     }
 
@@ -7424,8 +8477,8 @@ final class DemoStore {
                 try next.validate(for: boundAccount, sqlite: true, partialRows: true)
                 let written = try sqliteInbox.saveChanges(next, rows: next.messages, generation: inboxGeneration,
                                                            newlyRecalled: [frozen.key])
-                let delta = try? sqliteInbox.changedSummaries(threads: affected, account: boundAccount, generation: written)
-                publishSQLiteCommit(next, database: sqliteInbox, generation: written, affected: affected, summaries: delta)
+                let delta = try? sqliteInbox.changedSummaries(threads: affected, account: boundAccount, generation: written.generation)
+                publishSQLiteCommit(next, database: sqliteInbox, commit: written, affected: affected, summaries: delta)
                 return .accepted
             } catch {
                 // Preserve the existing emergency in-memory recall path when the
@@ -7457,7 +8510,7 @@ final class DemoStore {
         }
     }
 
-    private func commit(_ next: InboxSnapshot) throws {
+    private func commit(_ next: InboxSnapshot, momentLedger: Data? = nil) throws {
         guard !receiveCommitInProgress else { throw InboxError.conflictingReplay }
         if let sqliteInbox {
             if next.sharesMessages(with: snapshot) {
@@ -7468,14 +8521,16 @@ final class DemoStore {
             }
             guard let generation = inboxGeneration else { throw InboxError.invalidSnapshot }
             do {
-                let committed = try sqliteInbox.save(next, replacing: snapshot, generation: generation)
-                inboxGeneration = committed
+                let committed = try sqliteInbox.save(next, replacing: snapshot, generation: generation, momentLedger: momentLedger)
+                inboxGeneration = committed.generation
                 if storageSpaceShortage && status == .storageLimit {
                     status = next.syncContinuation == nil ? .ready : .continuing(0)
                 }
                 storageSpaceShortage = false
                 metadataOnlyChange = next.sharesMessages(with: snapshot)
-                snapshot = sqliteInbox.deferHistory(next, generation: committed)
+                scopedTimelineKeys = committed.changedTimelineKeys
+                snapshot = sqliteInbox.deferHistory(committed.published(next), generation: committed.generation)
+                scopedTimelineKeys = nil
                 metadataOnlyChange = false
                 return
             } catch InboxError.noSpace {
@@ -7537,7 +8592,6 @@ final class DemoStore {
         state.unread = Dictionary(grouping: keys, by: \.threadID).mapValues(\.count)
     }
 
-    /// Visibility acknowledgements are exact message keys, never a conversation-wide cutoff.
     func retainedMoments() async throws -> [SQLiteInbox.LocalRecord] {
         guard isOpen, let sqliteInbox else { throw InboxError.missingDatabase }
         let owner = boundAccount
@@ -7558,30 +8612,77 @@ final class DemoStore {
         guard isOpen, boundAccount == owner else { throw InboxError.conflictingReplay }
     }
 
-    func isUnreadMessage(_ key: MessageKey) -> Bool { Self.exactUnread(in: snapshot).contains(key) }
-
-    @discardableResult
-    func markVisibleMessageRead(_ key: MessageKey) -> Bool {
-        guard isOpen, isUnreadMessage(key),
-              let row = storedRow(key), !row.outgoing, !row.isLocal, !row.isSystemNotice else { return false }
-        if receiveCommitInProgress { deferredVisibleReads.insert(key); return false }
-        return edit { state in
-            Self.storeUnread(Self.exactUnread(in: state).subtracting([key]), in: &state)
-        }
+    /// Observe the whole thread, including rows outside the loaded timeline.
+    /// Re-evaluate after a receive transaction instead of queuing a read that
+    /// might run after the user has already left the conversation.
+    func openConversationUnread(_ id: String, active: Bool) -> Int {
+        guard active, isOpen, !receiveCommitInProgress else { return 0 }
+        return unread(in: id)
     }
 
-    func markRead(_ id: String) {
-        guard unread(in: id) > 0 else { return }
-        if receiveCommitInProgress { deferredLocalRead.insert(id); return }
-        edit { state in
-            Self.storeUnread(Self.exactUnread(in: state).filter { $0.threadID != id }, in: &state)
+    var canStartConversationRead: Bool { !receiveCommitInProgress && activeConversationRead == nil }
+
+    /// Retry the local CAS once, never the network operation. Rebuild the
+    /// mutation against the latest account snapshot instead of overwriting it.
+    private func localReceiptTransaction(_ change: (inout InboxSnapshot) throws -> Bool) -> Bool {
+        guard isOpen, !receiveCommitInProgress else { return false }
+        for pass in 0...1 {
+            do {
+                var next = snapshot
+                guard try change(&next) else { return false }
+                if next != snapshot { try commit(next) }
+                return true
+            } catch InboxError.conflictingReplay {
+                guard pass == 0, let sqliteInbox, let old = inboxGeneration,
+                      let fresh = try? sqliteInbox.loadForDisplay(account: boundAccount),
+                      let current = fresh.generation, current > old, let state = fresh.snapshot
+                else { return false }
+                inboxGeneration = current
+                unsavedRepairRecalls = fresh.pendingRecalls
+                snapshot = sqliteInbox.deferHistory(state, generation: current)
+            } catch InboxError.noSpace { return false }
+              catch { status = .failed; return false }
+        }
+        return false
+    }
+
+    @discardableResult
+    func markRead(_ id: String, queueSync: Bool = false) -> Bool {
+        guard unread(in: id) > 0 else { return false }
+        if receiveCommitInProgress {
+            if !queueSync { deferredLocalRead.insert(id) }
+            return false
+        }
+        // An explicit local action must not consume arrivals discovered only
+        // after rebasing. An open, foreground conversation observes new rows.
+        let frozen = queueSync ? nil : Self.exactUnread(in: snapshot).filter { $0.threadID == id }
+        return localReceiptTransaction { state in
+            guard state.unread[id, default: 0] > 0 else { return false }
+            let unread = Self.exactUnread(in: state)
+            let remaining = frozen.map { unread.subtracting($0) } ?? unread.filter { $0.threadID != id }
+            guard remaining != unread else { return false }
+            Self.storeUnread(remaining, in: &state)
+            if queueSync, let boundary = try checkedReadBoundary(id),
+               state.readAttempts?[id]?.covers(boundary) != true {
+                if state.queuedReads?[id]?.boundary != boundary {
+                    if state.queuedReads == nil { state.queuedReads = [:] }
+                    state.queuedReads?[id] = .init(operation: UUID().uuidString.lowercased(),
+                                                   boundary: boundary, status: .notSubmitted)
+                    state.noteReadChange(id)
+                }
+            }
+            return true
         }
     }
 
     func conversationReadBoundary(_ id: String) -> ConversationReadBoundary? {
+        try? checkedReadBoundary(id)
+    }
+
+    private func checkedReadBoundary(_ id: String) throws -> ConversationReadBoundary? {
         guard source == nil, id != Chat.fileTransferID, canMessageIdentity(id), ConversationReadBoundary.validThread(id) else { return nil }
         if let sqliteInbox, let inboxGeneration {
-            return try? sqliteInbox.readBoundary(thread: id, account: boundAccount, generation: inboxGeneration)
+            return try sqliteInbox.readBoundary(thread: id, account: boundAccount, generation: inboxGeneration)
         }
         var newest: ConversationReadBoundary?
         for row in snapshot.messages where row.threadID == id && !row.isLocal && !row.isSystemNotice {
@@ -7593,6 +8694,15 @@ final class DemoStore {
         return newest
     }
 
+    /// Automatic reads never replay a prior attempt. Explicit retries of a
+    /// known-unsent operation still use the conversation menu.
+    func automaticReadBoundary(_ id: String) -> ConversationReadBoundary? {
+        guard unread(in: id) == 0, let boundary = conversationReadBoundary(id),
+              lastConversationRead(id)?.covers(boundary) != true
+        else { return nil }
+        return boundary
+    }
+
     func lastConversationRead(_ id: String) -> ConversationReadAttempt? { snapshot.readAttempts?[id] }
 
     func ownsConversationRead(_ attempt: ConversationReadAttempt) -> Bool {
@@ -7601,50 +8711,92 @@ final class DemoStore {
     }
 
     @MainActor
+    private func awaitReceiveCommit() async {
+        while receiveCommitInProgress {
+            await withCheckedContinuation { readCommitWaiters.append($0) }
+        }
+    }
+
+    @MainActor
     func syncConversationRead(_ boundary: ConversationReadBoundary, confirmedThread: String,
-                              permitted: () -> Bool = { true },
+                              queuedOperation: String? = nil, permitted: () -> Bool = { true },
                               using driver: any ConversationReadDriver) async -> ConversationReadStatus {
         let id = boundary.thread
-        guard !Task.isCancelled, permitted(), source == nil, activeConversationRead == nil, driver.account == boundAccount,
-              id == confirmedThread, conversationReadBoundary(id) == boundary,
-              (snapshot.readAttempts?.count ?? 0) < 8_000 || lastConversationRead(id) != nil
-        else { return .notSubmitted }
-        let previous = lastConversationRead(id)
-        if let previous, previous.boundary.throughTime >= boundary.throughTime,
-           !(previous.boundary == boundary && previous.status == .notSubmitted) {
-            return previous.status == .submitting ? .needsReview : previous.status
-        }
-        let operation = previous.flatMap { $0.boundary == boundary ? $0.operation : nil }
-            ?? UUID().uuidString.lowercased()
-        let attempt = ConversationReadAttempt(operation: operation, boundary: boundary, status: .submitting)
-        let unreadKeys = Self.exactUnread(in: snapshot)
-        let covered: Set<MessageKey>
-        if let sqliteInbox, let inboxGeneration {
-            guard let scoped = try? sqliteInbox.coveredUnread(unreadKeys, thread: id, through: boundary.throughTime,
-                                                               account: boundAccount, generation: inboxGeneration)
-            else { return .notSubmitted }
-            covered = scoped
-        } else {
-            covered = Set(snapshot.messages.lazy.filter {
-                $0.threadID == id && $0.timestamp <= TimeInterval(boundary.throughTime)
-            }.map(\.key))
-        }
-        guard edit({ state in
-            var reads = state.readAttempts ?? [:]
-            reads[id] = attempt
-            state.readAttempts = reads
-            var cutoffs = state.readCutoffs ?? [:]
-            if cutoffs[id] != nil || cutoffs.count < 8_000 {
-                cutoffs[id] = max(cutoffs[id] ?? 0, boundary.throughTime)
-                state.readCutoffs = cutoffs
+        guard source == nil, driver.account == boundAccount, id == confirmedThread,
+              boundary.valid(own: boundAccount), permitted() else { return .notSubmitted }
+        if receiveCommitInProgress { await awaitReceiveCommit() }
+        var admitted: ConversationReadAttempt?
+        var priorResult = ConversationReadStatus.notSubmitted
+        let saved = localReceiptTransaction { state in
+            admitted = nil
+            guard !Task.isCancelled, permitted(), driver.account == boundAccount,
+                  activeConversationRead == nil else { return false }
+            let queued = state.queuedReads?[id]
+            if let queuedOperation {
+                guard queued?.operation == queuedOperation, queued?.boundary == boundary,
+                      state.unread[id, default: 0] == 0 else { return false }
             }
-            Self.storeUnread(unreadKeys.subtracting(covered), in: &state)
-        }) else { return .notSubmitted }
+            guard try checkedReadBoundary(id) == boundary else {
+                // Retire only the exact obsolete queued task, never advance
+                // its target to a message the user hasn't authorized.
+                guard queuedOperation != nil else { return false }
+                state.queuedReads?.removeValue(forKey: id)
+                state.noteReadChange(id)
+                return true
+            }
+            let prior = state.readAttempts?[id]
+            if let prior, prior.covers(boundary),
+               !(queuedOperation == nil && prior.boundary == boundary && prior.status == .notSubmitted) {
+                if let result = prior.result(for: boundary) {
+                    priorResult = result == .submitting ? .needsReview : result
+                }
+                return false
+            }
+            let operation = prior.flatMap { $0.boundary == boundary ? $0.operation : nil }
+                ?? queued.flatMap { $0.boundary == boundary ? $0.operation : nil }
+                ?? UUID().uuidString.lowercased()
+            var attempt = ConversationReadAttempt(operation: operation, boundary: boundary, status: .submitting)
+            if let prior, prior.boundary.throughTime == boundary.throughTime {
+                var seen = prior.sameSecond ?? [:]
+                if prior.boundary != boundary {
+                    seen[prior.boundary.serverID] = prior.status == .submitting ? .needsReview : prior.status
+                }
+                attempt.sameSecond = seen.isEmpty ? nil : seen
+            }
+            let unread = Self.exactUnread(in: state)
+            if state.unread[id, default: 0] > 0 {
+                let covered: Set<MessageKey>
+                if let sqliteInbox, let inboxGeneration {
+                    covered = try sqliteInbox.coveredUnread(unread, thread: id, through: boundary.throughTime,
+                                                             account: boundAccount, generation: inboxGeneration)
+                } else {
+                    covered = Set(state.messages.lazy.filter {
+                        $0.threadID == id && $0.timestamp <= TimeInterval(boundary.throughTime)
+                    }.map(\.key))
+                }
+                Self.storeUnread(unread.subtracting(covered), in: &state)
+            }
+            state.queuedReads?.removeValue(forKey: id)
+            if state.readAttempts == nil { state.readAttempts = [:] }
+            state.readAttempts?[id] = attempt
+            state.noteReadChange(id)
+            admitted = attempt
+            return true
+        }
+        guard saved, let attempt = admitted else { return priorResult }
         activeConversationRead = attempt
         defer { activeConversationRead = nil }
         let outcome = await driver.submitConversationRead(attempt).checked(for: attempt)
-        let saved = edit { $0.readAttempts?[id]?.status = outcome.status }
-        return saved ? outcome.status : .needsReview
+        if receiveCommitInProgress { await awaitReceiveCommit() }
+        // A refresh may have finished while the reply was in flight. Finalize
+        // only this operation, leaving a newer queued boundary intact.
+        let finalized = localReceiptTransaction { state in
+            guard state.readAttempts?[id] == attempt else { return false }
+            state.readAttempts?[id]?.status = outcome.status
+            state.noteReadChange(id)
+            return true
+        }
+        return finalized ? outcome.status : .needsReview
     }
 
     func togglePin(_ id: String) {
@@ -7723,8 +8875,9 @@ final class DemoStore {
         let operation = UUID().uuidString.lowercased()
         let clientID = TextDelivery.protocolID(for: operation)
         guard clientID != 0, !snapshot.messages.contains(where: { $0.delivery?.clientID == clientID }) else { return nil }
-        let record = TextDelivery(operation: operation, clientID: clientID, createdAt: UInt32(time),
+        var record = TextDelivery(operation: operation, clientID: clientID, createdAt: UInt32(time),
                                   account: snapshot.account, recipient: recipient)
+        record.requestDigest = record.digest(body: body, quote: target?.serverOrLocalID, mentions: ids, everyone: mentionEveryone)
         let row = ChatMessage(id: "local-" + operation, threadID: recipient, body: body, outgoing: true,
                               timestamp: time, delivery: record, quoteServerID: target?.serverOrLocalID,
                               mentionIDs: ids.isEmpty ? nil : ids, localMentionEveryone: mentionEveryone ? true : nil)
@@ -7858,18 +9011,9 @@ final class DemoStore {
         activeText.insert(reviewed.key)
         defer { activeText.remove(reviewed.key) }
         var outcome = await submit(claimed)
-        if case .accepted(let serverID) = outcome, snapshot.messages.contains(where: {
-            $0.key != reviewed.key && $0.threadID == confirmedRecipient && $0.delivery?.serverID == serverID
-        }) { outcome = .needsReview }
         if outcome == .simulated { outcome = .needsReview }
-        guard let current = snapshot.messages.firstIndex(where: { $0.key == reviewed.key && $0.delivery == claimed }) else {
-            return .attempt(reviewed.key, .needsReview)
-        }
-        claimed.finish(outcome)
-        let saved = edit { state in
-            state.messages[current].delivery = claimed
-        }
-        return .attempt(reviewed.key, saved ? claimed.phase : .needsReview)
+        let phase = await settleSubmitted(reviewed.key, expected: claimed, outcome: outcome)
+        return .attempt(reviewed.key, phase ?? .needsReview)
     }
 
     @MainActor
@@ -8007,8 +9151,10 @@ final class DemoStore {
             return .storageUnavailable
         }
         let context = reviewed.context
-        let delivery = TextDelivery(operation: operation, clientID: clientID, createdAt: UInt32(time),
+        var delivery = TextDelivery(operation: operation, clientID: clientID, createdAt: UInt32(time),
                                     account: boundAccount, recipient: confirmedRecipient, phase: .submitting)
+        delivery.requestDigest = delivery.digest(body: reviewed.body, quote: context.quote?.key.serverOrLocalID,
+                                                 mentions: context.ids, everyone: context.everyone)
         let row = ChatMessage(id: "local-" + operation, threadID: confirmedRecipient, body: reviewed.body,
                               outgoing: true, timestamp: time, delivery: delivery,
                               quoteServerID: context.quote?.key.serverOrLocalID,
@@ -8139,29 +9285,59 @@ final class DemoStore {
             }
             original = verified
         } else { original = nil }
+        let digest = intent.digest(body: row.body, quote: row.quoteServerID, mentions: mentions, everyone: mentionEveryone)
+        guard intent.requestDigest == nil || intent.requestDigest == digest else { return false }
+        intent.requestDigest = digest
         intent.phase = .submitting
-        guard edit({ state in
-            if let index = state.messages.firstIndex(where: { $0.key == key }) {
-                state.messages[index].delivery = intent
-            }
-        }) else { return false }
+        guard let index = snapshot.messages.firstIndex(where: { $0 == row }),
+              edit({ $0.messages[index].delivery = intent }) else { return false }
         return await deliverPreparedText(key, intent: .init(delivery: intent, body: row.body,
                                          confirmedRecipient: confirmedRecipient, quote: original,
                                          mentions: mentions, mentionEveryone: mentionEveryone), using: driver)
     }
 
+    /// Only repeat the local write, never the transport. A synchronous
+    /// receive commit or another writer may have advanced the generation.
+    @MainActor
+    private func settleSubmitted(_ key: MessageKey, expected: TextDelivery, outcome: TextSubmissionOutcome,
+                                 historyProof: String? = nil) async -> DeliveryPhase? {
+        guard expected.phase == .submitting, expected.account == boundAccount,
+              key.threadID == expected.recipient, key.serverOrLocalID == "local-" + expected.operation
+        else { return nil }
+        if receiveCommitInProgress { await awaitReceiveCommit() }
+        var result: DeliveryPhase?
+        let saved = localReceiptTransaction { state in
+            let rows = try state.checkedMessages()
+            guard let index = rows.firstIndex(where: { $0.key == key && $0.delivery == expected })
+            else { return false }
+            var settled = expected
+            if case .accepted(let serverID) = outcome, rows.contains(where: {
+                $0.key != key && $0.threadID == key.threadID &&
+                    ($0.delivery?.serverID == serverID || (!$0.outgoing && $0.id == serverID))
+            }) {
+                // A receipt cannot claim another operation's ID or an incoming row.
+                settled.finish(.needsReview)
+            } else {
+                settled.finish(outcome)
+            }
+            if settled.phase == .accepted, let historyProof {
+                settled.forwardBatch?.historyDigest = historyProof
+            }
+            state.messages[index].delivery = settled
+            result = settled.phase
+            return true
+        }
+        return saved ? result : nil
+    }
+
     @MainActor
     private func deliverPreparedText(_ key: MessageKey, intent: TextSubmission,
                                      using driver: any TextSubmissionDriver) async -> Bool {
+        guard intent.matchesRequest else { return false }
         activeText.insert(key)
         defer { activeText.remove(key) }
         let result = await driver.submit(intent)
-        return edit { state in
-            if let index = state.messages.firstIndex(where: { $0.key == key }),
-               state.messages[index].delivery?.phase == .submitting {
-                state.messages[index].delivery?.finish(result)
-            }
-        }
+        return await settleSubmitted(key, expected: intent.delivery, outcome: result) != nil
     }
 
     /// In one atomic write, commit a non-replayable operation before the driver
@@ -8681,25 +9857,17 @@ final class DemoStore {
             activeText.insert(key)
             var result = await driver.submitVoice(.init(delivery: delivery, voice: note,
                                                        confirmedRecipient: recipient, part: row.attachedVoice?.localPart))
-            activeText.remove(key)
             if reviewed, case .simulated = result { result = .needsReview }
-            if case .accepted(let id) = result,
-               !TextDelivery.validServerID(id) || snapshot.messages.contains(where: {
-                   $0.key != key && $0.threadID == recipient && $0.delivery?.serverID == id
-               }) {
-                result = .needsReview
-            }
-            guard let index = snapshot.messages.firstIndex(where: { $0.key == key && $0.delivery == delivery }),
-                  edit({ state in
-                      state.messages[index].delivery?.finish(result)
-                  }) else { return .stopped(confirmed: confirmed, total: total, uncertain: true) }
-            if case .accepted = result { await retainSentMedia(.voice(note), for: key) }
-            switch result {
+            let phase = await settleSubmitted(key, expected: delivery, outcome: result)
+            activeText.remove(key)
+            guard let phase else { return .stopped(confirmed: confirmed, total: total, uncertain: true) }
+            if phase == .accepted { await retainSentMedia(.voice(note), for: key) }
+            switch phase {
             case .accepted, .simulated:
                 confirmed += 1
                 voiceSendProgress?.confirmed = confirmed
             default:
-                return .stopped(confirmed: confirmed, total: total, uncertain: result == .needsReview)
+                return .stopped(confirmed: confirmed, total: total, uncertain: phase == .needsReview)
             }
         }
         return .complete(total)
@@ -8865,21 +10033,11 @@ final class DemoStore {
         var outcome = await submit(record)
         if forward != nil, case .completedFileUpload = outcome { outcome = .notSubmitted }
         if reviewed != nil || forward != nil, case .simulated = outcome { outcome = .needsReview }
-        if case .accepted(let serverID) = outcome,
-           snapshot.messages.contains(where: { $0.key != key && $0.threadID == recipient &&
-               $0.delivery?.serverID == serverID }) {
-            outcome = .needsReview
-        }
-        guard let index = snapshot.messages.firstIndex(where: { $0.key == key && $0.delivery == record }) else {
+        guard let phase = await settleSubmitted(key, expected: record, outcome: outcome) else {
             return .receiptNotSaved
         }
-        var settled = record
-        settled.finish(outcome)
-        let saved = edit { state in
-            state.messages[index].delivery = settled
-        }
-        if saved, settled.phase == .accepted { await retainSentMedia(preview, for: key) }
-        return saved ? .recorded(settled.phase) : .receiptNotSaved
+        if phase == .accepted { await retainSentMedia(preview, for: key) }
+        return .recorded(phase)
     }
 
     func reset() {

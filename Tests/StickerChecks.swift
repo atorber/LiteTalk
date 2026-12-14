@@ -95,16 +95,50 @@ private enum StickerChecks {
         precondition(StickerFrames.isWebP(webp) && webpFrames.images.count == 2 &&
                      webpFrames.ends[0] < webpFrames.ends[1])
         precondition((try? StickerFrames.decode(webp, onlyGIF: true)) == nil)
-        for count in [61, 121] {
+        precondition((try? OutgoingSticker(webp)) == nil)
+        let sentRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: sentRoot) }
+        let sentCache = AccountMediaCache(root: sentRoot)
+        func checkSent(_ draft: OutgoingSticker, suffix: String) async throws {
+            let ref = SentMediaReference(account: "fixture", key: example, operation: UUID().uuidString,
+                                         kind: .sticker, filename: "sticker")
+            await SentMediaSource.sticker(draft).cache(at: ref, in: sentCache)
+            guard let inline = await ref.stickerFrames(in: sentCache),
+                  let copy = await ref.staged(in: sentCache) else { preconditionFailure("missing \(suffix) preview") }
+            let payload = try Data(contentsOf: copy.url)
+            precondition(inline.images.count == draft.frames.images.count && payload == draft.original)
+            precondition(copy.url.lastPathComponent == "sticker." + suffix)
+        }
+        try await checkSent(sticker, suffix: "gif")
+        for type in [UTType.png, UTType.jpeg] {
             let data = NSMutableData()
-            let frame = sticker.frames.images[0]
+            let output = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(output, sticker.frames.images[0], nil)
+            precondition(CGImageDestinationFinalize(output))
+            let draft = try await OutgoingSticker.prepare(data as Data)
+            precondition(draft.original == data as Data && draft.frames.images.count == 1)
+            try await checkSent(draft, suffix: type == .png ? "png" : "jpg")
+        }
+        print("Sent stickers: GIF, PNG and JPEG previews, filenames and original bytes passed.")
+        for (edge, count, accepted) in [(12, 60, true), (12, 61, false), (12, 121, false),
+                                        (513, 1, false), (512, 45, true), (512, 46, false)] {
+            let data = NSMutableData()
+            let context = CGContext(data: nil, width: edge, height: edge, bitsPerComponent: 8, bytesPerRow: edge * 4,
+                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
             let output = CGImageDestinationCreateWithData(data, UTType.gif.identifier as CFString, count, nil)!
-            for _ in 0..<count { CGImageDestinationAddImage(output, frame, nil) }
+            for n in 0..<count {
+                context.setFillColor(red: CGFloat(n % 2), green: 0.25, blue: 0.1, alpha: 1)
+                context.fill(CGRect(x: 0, y: 0, width: edge, height: edge))
+                CGImageDestinationAddImage(output, context.makeImage()!, nil)
+            }
             precondition(CGImageDestinationFinalize(output))
             let received = data as Data
-            precondition((try? OutgoingSticker(received)) == nil)
+            precondition(received.count <= OutgoingSticker.maxBytes)
+            let prepared = try? await OutgoingSticker.prepare(received)
+            precondition((prepared != nil) == accepted && ((try? OutgoingSticker(received)) != nil) == accepted,
+                         "Unexpected send eligibility: \(edge) px, \(count) frames")
             let presented = try await StickerFrames.presentation(received, maxDisplayEdge: 64)
-            precondition(presented.images.count == (count == 61 ? 61 : 1))
+            precondition(presented.images.count == count)
             precondition(presented.images.allSatisfy { max($0.width, $0.height) <= 64 })
         }
         let finite = StickerFrames(images: webpFrames.images, ends: [0.10, 0.35], cycles: 2)

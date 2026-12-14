@@ -69,9 +69,11 @@ struct PrivateConversation: View {
     private struct HistoryRevision: Equatable {
         let cursor: [UInt8]
         let media: UUID
+        let recalls: Set<String>
     }
     private var revision: HistoryRevision? {
-        ready ? .init(cursor: store.snapshot.cursor, media: workspace.downloadQueueRevision) : nil
+        ready ? .init(cursor: store.snapshot.cursor, media: workspace.downloadQueueRevision,
+                      recalls: store.privateRecallIDs(in: thread.peer)) : nil
     }
     private var currentRecords: [PrivateThread.Record] {
         guard let digest = state?.pair?.digest else { return [] }
@@ -159,6 +161,11 @@ struct PrivateConversation: View {
                     if !current(session) { return }
                 }
             }
+        }
+        .onChange(of: store.openConversationUnread(chat.id, active: ready && scene == .active),
+                  initial: true) { _, count in
+            // Private mode stays local and must be unlocked and paired first.
+            if count > 0, ready, scene == .active { store.markRead(chat.id) }
         }
         .onDisappear { lock() }
         .onChange(of: connected) { _, value in if !value { lock() } }
@@ -537,17 +544,18 @@ struct PrivateConversation: View {
         let session = epoch
         guard ready else { return }
         let cursor = reset ? 0 : pageOffset
+        let scope = revision
         do {
             let stored = try await Task.detached(priority: .utility) { try thread.records() }.value
             let rows = try await store.privateFileRows(thread: thread.peer, offset: cursor)
-            guard current(session), ready else { return }
+            guard current(session), ready, scope == revision else { return }
             records = stored
             var seen = Set<MessageKey>()
             remote = ((reset ? [] : remote) + rows).filter { seen.insert($0.key).inserted }
             pageOffset = cursor + rows.count
             more = rows.count == 60
         } catch is CancellationError {}
-        catch { if current(session) { self.error = AppLanguage.text("暂时无法读取加密文件列表。") } }
+        catch { if current(session), scope == revision { self.error = AppLanguage.text("暂时无法读取加密文件列表。") } }
     }
 
     private func send(_ value: PrivateMessageCodec.Content) {

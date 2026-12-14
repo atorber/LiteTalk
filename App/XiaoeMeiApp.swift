@@ -812,14 +812,22 @@ private struct RootView: View {
             if groupVoiceInviteRoute?.id != id { groupVoiceInviteRoute = nil }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { event in
-            if event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
-                native?.endIncomingVoice()
+            guard let raw = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
+            if raw == AVAudioSession.InterruptionType.began.rawValue {
+                native?.pauseCallAudio(interruption: true)
+            } else if raw == AVAudioSession.InterruptionType.ended.rawValue {
+                let options = AVAudioSession.InterruptionOptions(rawValue: event.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+                native?.resumeCallAudio(allowed: options.contains(.shouldResume))
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { event in
-            if event.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
-                native?.endIncomingVoice()
-            }
+            guard let raw = event.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
+                  reason == .oldDeviceUnavailable || reason == .newDeviceAvailable else { return }
+            native?.pauseCallAudio(interruption: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in
+            native?.pauseCallAudio(interruption: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification)) { event in
             native?.callCameraInterrupted(event.object as? AVCaptureSession)
@@ -1477,14 +1485,18 @@ private struct ConversationInbox: View {
         guard deleteBusyChatID == nil else { return }
         deleteBusyChatID = chat.id
         defer { deleteBusyChatID = nil }
-        if let workspace {
-            do {
-                try await workspace.deleteConversation(chat.id, store: store)
-            } catch {
-                deleteNotice = AppLanguage.text("当前正在同步或发送消息，暂时无法删除该会话，请稍后重试。")
+        do {
+            if let workspace {
+                if case .cacheCleanupIncomplete = try await workspace.deleteConversation(chat.id, store: store) {
+                    deleteNotice = AppLanguage.text("会话已删除，但部分本机媒体缓存未能清除。")
+                }
+            } else {
+                try store.deleteLocalConversation(chat.id)
             }
-        } else {
-            store.deleteLocalConversation(chat.id)
+        } catch InboxError.conflictingReplay {
+            deleteNotice = AppLanguage.text("当前正在同步或发送消息，暂时无法删除该会话，请稍后重试。")
+        } catch {
+            deleteNotice = AppLanguage.text("未能核对或保存本机会话数据，已停止删除。聊天记录和媒体缓存均已保留。")
         }
     }
 

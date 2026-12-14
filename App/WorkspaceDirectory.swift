@@ -1357,8 +1357,8 @@ extension NativeWorkspace {
               receptionGeneration != 0 else {
             throw NSError(domain: "MiniProgram", code: -1, userInfo: [NSLocalizedDescriptionKey: "当前未连接微信会话"])
         }
-        let request = lease, generation = receptionGeneration
-        guard receiving(owner, request, generation) else {
+        let request = lease, generation = receptionGeneration, scene = receptionSceneEpoch
+        guard canAccessPairingData, logoutRecord == nil, receiving(owner, request, generation) else {
             throw NSError(domain: "MiniProgram", code: -2, userInfo: [NSLocalizedDescriptionKey: "会话状态已变更"])
         }
         var enriched = launch
@@ -1380,6 +1380,8 @@ extension NativeWorkspace {
             payload["cache_dir"] = cacheDir
         }
         let reply = try await owner.call(payload)
+        guard scene == receptionSceneEpoch, receiving(owner, request, generation),
+              canAccessPairingData, logoutRecord == nil else { throw CancellationError() }
         if reply.kind == "miniprogram_launch_error" {
             throw NSError(domain: "MiniProgram", code: -4,
                           userInfo: [NSLocalizedDescriptionKey: reply.error ?? "小程序启动失败"])
@@ -1391,7 +1393,9 @@ extension NativeWorkspace {
               let bootUrl = reply.bootUrl,
               let launchInfo = reply.launchInfo,
               let metadata = reply.metadata,
-              let appConfig = reply.appConfig else {
+              let appConfig = reply.appConfig,
+              reply.account == account, launchInfo.accountUsername == account,
+              miniProgramBindings.register(sessionId, account: account, owner: owner) else {
             throw NSError(domain: "MiniProgram", code: -3, userInfo: [NSLocalizedDescriptionKey: reply.error ?? "小程序启动失败"])
         }
         recordMiniProgramLaunch(launch: launchInfo, metadata: metadata)
@@ -1404,41 +1408,125 @@ extension NativeWorkspace {
         )
     }
 
-    func makeMiniProgramAssetLoader() -> MiniProgramAssetLoader {
-        let request = lease
-        return { [weak self] sessionId, path in
-            // A foreground transition may advance the generation without
-            // replacing this account lease. Refresh only within that lease.
-            guard let self, await self.lease == request else { return nil }
-            return try await self.readMiniProgramAsset(sessionId: sessionId, path: path, requiredLease: request)
+    func miniProgramForegroundStatus(_ id: String) -> MiniProgramForegroundStatus {
+        guard logoutRecord == nil, phase != .loggingOut else { return .ended }
+        return miniProgramBindings.status(
+            id, account: account, owner: link,
+            active: appInForeground && phase == .connected && canAccessPairingData && receptionGeneration != 0
+        )
+    }
+
+    /// Only packages explicitly moved out of our drained connection are eligible.
+    /// This local move does not call launch, JS, login, usage reporting or a business API.
+    func restoreMiniProgramPackages(_ owner: NativeLink, request: UUID, generation: UInt64, only id: String? = nil) {
+        guard generation != 0, receiving(owner, request, generation) else { return }
+        let scene = receptionSceneEpoch
+        for (key, package) in miniProgramBindings.suspended where id == nil || key == id {
+            guard miniProgramForegroundStatus(key) != .ended,
+                  miniProgramBindings.beginRestore(key, package: package, owner: owner) else { continue }
+            Task { [weak self] in
+                guard let self else { return }
+                var result = MiniProgramRebindResult.interrupted
+                for attempt in 0...4 {
+                    guard self.receptionSceneEpoch == scene, self.canAccessPairingData,
+                          self.logoutRecord == nil, self.receiving(owner, request, generation),
+                          self.miniProgramForegroundStatus(key) == .waiting,
+                          self.miniProgramBindings.suspended[key] === package else { break }
+                    result = await owner.restoreMiniProgram(package, generation: generation)
+                    guard case .interrupted = result, attempt < 4 else { break }
+                    do { try await Task.sleep(for: .milliseconds(50 << attempt)) } catch { break }
+                }
+                // A busy native queue isn't expiry. Keep its one-use package,
+                // offering another local move instead of a relaunch.
+                let accepted = self.miniProgramBindings.finish(key, package: package, owner: owner, result: result)
+                if !accepted, case .attached = result, self.receiving(owner, request, generation) {
+                    await self.closeMiniProgramPackage(key, owner: owner)
+                } else if accepted, case .interrupted = result,
+                          scene != self.receptionSceneEpoch || !self.receiving(owner, request, generation) {
+                    // A newer foreground may already have skipped this package
+                    // while the previous attempt owned it. Only the new live
+                    // lease can move it. A busy queue in the same scene stays
+                    // bounded and offers manual recovery instead of spinning.
+                    self.retryMiniProgramReturn(key)
+                }
+            }
         }
     }
 
-    func readMiniProgramAsset(sessionId: String, path: String, requiredLease: UUID? = nil) async throws -> MiniProgramAssetPayload? {
-        guard !Task.isCancelled, phase == .connected, let owner = link, appInForeground,
-              requiredLease == nil || requiredLease == lease, receptionGeneration != 0 else { return nil }
-        let generation = receptionGeneration, request = lease
-        let reply = try await owner.callForwarded([
+    func retryMiniProgramReturn(_ id: String) {
+        guard miniProgramForegroundStatus(id) == .retryable, let owner = link else { return }
+        restoreMiniProgramPackages(owner, request: lease, generation: receptionGeneration, only: id)
+    }
+
+    @discardableResult
+    private func closeMiniProgramPackage(_ id: String, owner: NativeLink?) async -> MiniProgramBridgeResult {
+        let generation = receptionGeneration, request = lease, scene = receptionSceneEpoch
+        guard let owner, !id.isEmpty, generation != 0, receiving(owner, request, generation),
+              let reply = try? await owner.call([
+                  "action": "miniprogram_bridge", "generation": generation,
+                  "session_id": id, "method": "closeSession", "params": [String: String]()
+              ]), scene == receptionSceneEpoch, receiving(owner, request, generation),
+              reply.kind == "miniprogram_bridge", reply.account == nil || reply.account == account else {
+            return .init(ok: false, resultJSON: #"{"errMsg":"closeSession:fail detached"}"#)
+        }
+        return .init(ok: reply.ok ?? false, resultJSON: reply.result?.jsonString ?? "{}", error: reply.error)
+    }
+
+    func makeMiniProgramAssetLoader() -> MiniProgramAssetLoader {
+        // Bind at successful native launch, never at SwiftUI body evaluation.
+        { [weak self] sessionId, path in
+            guard let self else { throw MiniProgramAssetError.sessionEnded }
+            return try await self.readMiniProgramAsset(sessionId: sessionId, path: path)
+        }
+    }
+
+    func readMiniProgramAsset(sessionId: String, path: String) async throws -> MiniProgramAssetPayload? {
+        try Task.checkCancellation()
+        switch miniProgramForegroundStatus(sessionId) {
+        case .waiting, .retryable: throw MiniProgramAssetError.interrupted
+        case .ended: throw MiniProgramAssetError.sessionEnded
+        case .ready: break
+        }
+        let generation = receptionGeneration, request = lease, scene = receptionSceneEpoch
+        guard let requiredOwner = link, generation != 0, receiving(requiredOwner, request, generation) else {
+            throw MiniProgramAssetError.interrupted
+        }
+        let reply = try await requiredOwner.callForwarded([
             "action": "miniprogram_asset",
             "generation": generation,
             "session_id": sessionId,
             "path": path
         ])
-        guard receiving(owner, request, generation), acceptsRead(reply, owner: owner, request: request),
-              reply.kind == "miniprogram_asset",
-              let mime = reply.mime,
-              let bodyBase64 = reply.bodyBase64 else { return nil }
-        return MiniProgramAssetPayload(mime: mime, bodyBase64: bodyBase64)
+        try Task.checkCancellation()
+        // Passive push can retain both lease and generation across a scene change.
+        guard scene == receptionSceneEpoch, receiving(requiredOwner, request, generation),
+              miniProgramForegroundStatus(sessionId) == .ready else { throw CancellationError() }
+        guard acceptsRead(reply, owner: requiredOwner, request: request),
+              reply.account == nil || reply.account == account else { throw MiniProgramAssetError.sessionEnded }
+        switch reply.error {
+        case "not_found": return nil
+        case "cancelled", "timeout": throw MiniProgramAssetError.interrupted
+        case "invalid_page", "invalid_state": throw MiniProgramAssetError.sessionEnded
+        case nil: break
+        default: throw MiniProgramAssetError.invalidReply
+        }
+        guard reply.kind == "miniprogram_asset", let mime = reply.mime, let body = reply.bodyBase64 else {
+            throw MiniProgramAssetError.invalidReply
+        }
+        return MiniProgramAssetPayload(mime: mime, bodyBase64: body)
     }
 
     func invokeMiniProgramBridge(sessionId: String, method: String, paramsJSON: String) async -> MiniProgramBridgeResult {
-        guard !Task.isCancelled, phase == .connected, let owner = link,
-              receptionGeneration != 0 else {
+        if method == "closeSession" {
+            return await closeMiniProgramPackage(sessionId, owner: miniProgramBindings.remove(sessionId))
+        }
+        guard !Task.isCancelled, phase == .connected, let owner = link, canAccessPairingData,
+              logoutRecord == nil, receptionGeneration != 0 else {
             return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"bridge:fail offline"}"#, error: "offline")
         }
-        let generation = receptionGeneration, request = lease
-        let directoryAction = method == "updateUsageRecord" || method == "clearCache"
-        guard receiving(owner, request, generation), directoryAction || !sessionId.isEmpty,
+        let generation = receptionGeneration, request = lease, scene = receptionSceneEpoch
+        let directoryAction = sessionId.isEmpty && (method == "updateUsageRecord" || method == "clearCache")
+        guard receiving(owner, request, generation), directoryAction || miniProgramForegroundStatus(sessionId) == .ready,
               let paramsObj = try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8)) as? [String: Any] else {
             return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"bridge:fail invalid session or input"}"#)
         }
@@ -1450,8 +1538,9 @@ extension NativeWorkspace {
                 "method": method,
                 "params": paramsObj
             ])
-            guard !Task.isCancelled, receiving(owner, request, generation),
-                  acceptsRead(reply, owner: owner, request: request) else {
+            guard !Task.isCancelled, scene == receptionSceneEpoch, receiving(owner, request, generation),
+                  directoryAction || miniProgramForegroundStatus(sessionId) == .ready,
+                  acceptsRead(reply, owner: owner, request: request), reply.account == nil || reply.account == account else {
                 return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"bridge:fail stale session"}"#)
             }
             if reply.kind == "miniprogram_bridge" {

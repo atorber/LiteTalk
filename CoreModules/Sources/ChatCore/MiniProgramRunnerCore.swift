@@ -267,6 +267,20 @@ public struct MiniProgramSessionHandle: Codable, Equatable, Sendable {
     }
 }
 
+/// Only temporary interruptions of a local read may be retried. Never
+/// replay a bridge operation or silently switch to another account session.
+public enum MiniProgramAssetError: LocalizedError, Sendable {
+    case interrupted, sessionEnded, invalidReply
+
+    public var errorDescription: String? {
+        switch self {
+        case .interrupted: return "小程序资源暂不可用，请等微信会话恢复后重试。"
+        case .sessionEnded: return "小程序会话已失效，请重试以重新打开。"
+        case .invalidReply: return "小程序资源返回格式异常，请重新打开。"
+        }
+    }
+}
+
 public struct MiniProgramAssetPayload: Codable, Equatable, Sendable {
     public var mime: String
     public var bodyBase64: String
@@ -757,6 +771,9 @@ public final class MiniProgramRuntimeState {
     public var session: MiniProgramSessionHandle?
     public var loading: Bool = true
     public var webContentReady: Bool = false
+    var viewRecoveryPendingRetry = false
+    var gameReentryID: UUID?
+    var gameSurfacePaused = false
     public var errorMessage: String?
     public var navigationTitle: String
     public var navigationBackgroundHex: String = "#ffffff"
@@ -811,6 +828,7 @@ public final class MiniProgramRuntimeState {
     var pendingScopeChanges: Set<String> = []
     var permissionError: String?
     var subscriptionSnapshot: MiniProgramSubscriptionSnapshot?
+    var rememberedSubscriptions: [String: MiniProgramSubscriptionChoice] = [:]
     var permissionsLoading = false
     var hostConsent: HostConsent?
 
@@ -820,6 +838,9 @@ public final class MiniProgramRuntimeState {
         let message: String
         let allow: String
         let deny: String
+        var subscriptions: [MiniProgramSubscriptionChoice] = []
+        var subscriptionSource = ""
+        var canRemember = false
     }
 
     #if canImport(UIKit)
@@ -1002,6 +1023,7 @@ public final class MiniProgramRuntimeState {
         public var hostWebviewId: Int = 0
         public var finishedSuccessfully = false
         public var loadFailure: String?
+        var processLost = false
 
         public init(
             src: String,
@@ -2205,13 +2227,13 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
 }
 
 #if canImport(UIKit)
-private typealias EmbeddedPlatformViewRepresentable = UIViewRepresentable
+typealias EmbeddedPlatformViewRepresentable = UIViewRepresentable
 #elseif canImport(AppKit)
-private typealias EmbeddedPlatformViewRepresentable = NSViewRepresentable
+typealias EmbeddedPlatformViewRepresentable = NSViewRepresentable
 #endif
 
 @MainActor
-private struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable {
+struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable {
     let src: String
     let appId: String
     let accountUsername: String?
@@ -2219,7 +2241,7 @@ private struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable
     weak var parentWebView: WKWebView?
     weak var dualCoordinator: MiniProgramDualRuntimeCoordinator?
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
         let state: MiniProgramRuntimeState
         weak var parentWebView: WKWebView?
         weak var dualCoordinator: MiniProgramDualRuntimeCoordinator?
@@ -2229,7 +2251,7 @@ private struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable
         private weak var activeNavigation: WKNavigation?
 
         private func owns(_ view: WKWebView) -> Bool {
-            webView === view && state.embeddedWebView?.src == loadedSrc
+            webView === view && state.embeddedWebView?.src == loadedSrc && state.embeddedWebView?.processLost != true
         }
         var observations: [NSKeyValueObservation] = []
 
@@ -2239,10 +2261,60 @@ private struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable
             self.dualCoordinator = dualCoordinator
         }
 
+        func installBridge(in controller: WKUserContentController) {
+            let bridgeJs = """
+            (function () {
+              window.__wxjs_environment = 'miniprogram';
+              window.wx = window.wx || {};
+              // SDKs may replace window.wx. Both entry points use the same narrow
+              // transport; never send JS callbacks or SDK verification fields to Swift.
+              const actions = ['navigateTo','navigateBack','redirectTo','switchTab','reLaunch','postMessage'];
+              function send(name, arg) {
+                if (!actions.includes(name)) return Promise.resolve(false);
+                arg = arg || {};
+                const params = name === 'navigateBack' ? {delta:arg.delta ?? 1} : {url:arg.url};
+                const body = name === 'postMessage' ? {kind:'postMessage',data:arg}
+                  : {kind:'action',action:name,params:params};
+                try {
+                  return window.webkit.messageHandlers.wxEmbeddedBridge.postMessage(body).catch(() => false);
+                } catch (_) { return Promise.resolve(false); }
+              }
+              const api = {getEnv: cb => { if (typeof cb === 'function') cb({miniprogram:true}); }};
+              actions.forEach(name => {
+                api[name] = function(o) {
+                  o = o || {};
+                  send(name, name === 'postMessage' && o.data !== undefined ? o.data : o).then(ok => {
+                    const result = {errMsg:name + (ok ? ':ok' : ':fail')};
+                    const cb = ok ? o.success : o.fail;
+                    try { if (typeof cb === 'function') cb(result); }
+                    finally { if (typeof o.complete === 'function') o.complete(result); }
+                  });
+                };
+              });
+              window.wx.miniProgram = api;
+              function invoke(method, payload, cb) {
+                const request = method === 'invokeMiniProgramAPI' && payload
+                  ? send(payload.name, payload.arg) : Promise.resolve(false);
+                request.then(ok => {
+                  if (typeof cb === 'function') cb({err_msg:method + (ok ? ':ok' : ':fail')});
+                });
+              }
+              window.WeixinJSBridge = {invoke:invoke, call:invoke};
+              document.addEventListener('DOMContentLoaded', () => {
+                document.dispatchEvent(new Event('WeixinJSBridgeReady'));
+              }, {once:true});
+            })();
+            """
+            controller.addUserScript(
+                WKUserScript(source: bridgeJs, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            )
+            controller.addScriptMessageHandler(self, contentWorld: .page, name: "wxEmbeddedBridge")
+        }
+
         func teardown() {
             observations.forEach { $0.invalidate() }
             observations.removeAll()
-            webView?.configuration.userContentController.removeScriptMessageHandler(forName: "wxEmbeddedBridge")
+            webView?.configuration.userContentController.removeScriptMessageHandler(forName: "wxEmbeddedBridge", contentWorld: .page)
             webView?.navigationDelegate = nil
             webView?.uiDelegate = nil
             webView?.stopLoading()
@@ -2401,20 +2473,50 @@ private struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable
 
         @MainActor
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            guard owns(webView) else { return }
-            reportError("网页进程已停止，请重试",code:-1)
+            guard owns(webView), state.embeddedWebViewInstance === webView else { return }
+            guard dualCoordinator != nil else { reportError("网页进程已停止，请重试", code: -1); return }
+            activeNavigation = nil
+            responseStatus = nil
+            state.embeddedWebView?.loading = false
+            state.embeddedWebView?.canGoBack = false
+            state.embeddedWebView?.finishedSuccessfully = false
+            state.embeddedWebView?.loadFailure = nil
+            state.embeddedWebView?.processLost = true
         }
 
         @MainActor
-        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard let body = message.body as? [String: Any],
-                  let kind = body["kind"] as? String else { return }
+        func userContentController(
+            _ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+            replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
+        ) {
+            guard message.frameInfo.isMainFrame, let view = message.webView, owns(view),
+                  state.embeddedWebViewInstance === view,
+                  let body = message.body as? [String: Any], let kind = body["kind"] as? String else {
+                replyHandler(false, nil)
+                return
+            }
             if kind == "postMessage" {
                 let dataVal = body["data"] ?? [:]
                 dispatchToMiniProgram("message", detail: ["data": [dataVal], "rawData": dataVal])
-            } else if kind == "action", let action = body["action"] as? String {
-                let params = body["params"] as? [String: Any] ?? [:]
+                replyHandler(true, nil)
+                return
+            }
+            guard kind == "action", let action = body["action"] as? String,
+                  ["navigateTo", "navigateBack", "redirectTo", "switchTab", "reLaunch"].contains(action),
+                  let params = body["params"] as? [String: Any] else {
+                replyHandler(false, nil)
+                return
+            }
+            if let dualCoordinator, let source = state.embeddedWebView {
+                Task { @MainActor in
+                    let ok = await dualCoordinator.performEmbeddedNavigation(action, params: params, source: source)
+                    replyHandler(ok, nil)
+                }
+            } else if parentWebView != nil {
                 dispatchToMiniProgram("miniProgramAction", detail: ["action": action, "params": params])
+                replyHandler(true, nil)
+            } else {
+                replyHandler(false, nil)
             }
         }
     }
@@ -2432,38 +2534,7 @@ private struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable
         config.mediaTypesRequiringUserActionForPlayback = []
         #endif
 
-        let bridgeJs = """
-        (function () {
-          window.__wxjs_environment = 'miniprogram';
-          window.wx = window.wx || {};
-          function postAction(action, params) {
-            try {
-              window.webkit.messageHandlers.wxEmbeddedBridge.postMessage({ kind: 'action', action: action, params: params || {} });
-            } catch (_) {}
-          }
-          window.wx.miniProgram = {
-            navigateTo: function (o) { postAction('navigateTo', o); },
-            navigateBack: function (o) { postAction('navigateBack', o); },
-            redirectTo: function (o) { postAction('redirectTo', o); },
-            switchTab: function (o) { postAction('switchTab', o); },
-            reLaunch: function (o) { postAction('reLaunch', o); },
-            postMessage: function (o) {
-              try {
-                window.webkit.messageHandlers.wxEmbeddedBridge.postMessage({ kind: 'postMessage', data: (o && o.data !== undefined) ? o.data : (o || {}) });
-              } catch (_) {}
-            },
-            getEnv: function (cb) {
-              if (typeof cb === 'function') {
-                try { cb({ miniprogram: true }); } catch (_) {}
-              }
-            }
-          };
-        })();
-        """
-        config.userContentController.addUserScript(
-            WKUserScript(source: bridgeJs, injectionTime: .atDocumentStart, forMainFrameOnly: false)
-        )
-        config.userContentController.add(context.coordinator, name: "wxEmbeddedBridge")
+        context.coordinator.installBridge(in: config.userContentController)
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = context.coordinator
@@ -2477,7 +2548,7 @@ private struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable
         }
         if let url = MiniProgramPolicy.parseEmbeddedWebViewURL(src) {
             context.coordinator.loadedSrc = src
-            wv.load(URLRequest(url: url))
+            if state.embeddedWebView?.processLost != true { wv.load(URLRequest(url: url)) }
         }
         return wv
     }
@@ -2492,7 +2563,7 @@ private struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable
         }
         if context.coordinator.loadedSrc != src, let url = MiniProgramPolicy.parseEmbeddedWebViewURL(src) {
             context.coordinator.loadedSrc = src
-            wv.load(URLRequest(url: url))
+            if state.embeddedWebView?.processLost != true { wv.load(URLRequest(url: url)) }
         }
     }
 
@@ -2569,6 +2640,73 @@ private struct MiniProgramMapLayer: View {
 }
 #endif
 
+@MainActor
+private struct MiniProgramSubscriptionSheet: View {
+    let prompt: MiniProgramRuntimeState.HostConsent
+    let respond: (Bool, Set<String>, Bool) -> Void
+    @State private var items: [MiniProgramSubscriptionChoice]
+    @State private var remember = false
+
+    init(prompt: MiniProgramRuntimeState.HostConsent, respond: @escaping (Bool, Set<String>, Bool) -> Void) {
+        self.prompt = prompt
+        self.respond = respond
+        _items = State(initialValue: prompt.subscriptions)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(prompt.title).font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(verbatim: prompt.subscriptionSource)
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    ForEach($items) { $item in
+                        Divider()
+                        Toggle(isOn: $item.allowed) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: item.title).font(.body)
+                                Text(item.frequency + "通知").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch).tint(.green)
+                    }
+                    if prompt.canRemember {
+                        Divider()
+                        Button { remember.toggle() } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: remember ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(remember ? Color.green : Color.secondary)
+                                Text("总是保持以上选择")
+                            }
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityValue(remember ? "已勾选" : "未勾选")
+                        Text("仅在本机记住选择。一次性通知仍需按次申请，可在权限设置中恢复询问。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 16) {
+                Button(role: .cancel) { respond(false, [], remember) } label: {
+                    Text(prompt.deny).frame(maxWidth: .infinity)
+                }.buttonStyle(.bordered)
+                Button {
+                    respond(true, Set(items.filter(\.allowed).map(\.id)), remember)
+                } label: {
+                    Text(items.count > 1 ? "确认选择" : prompt.allow).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).tint(.green)
+                .disabled(!items.contains(where: \.allowed))
+            }.controlSize(.large)
+        }
+        .padding(24)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled()
+    }
+}
+
 /// Complete WeChat-style Mini Program container view (NavigationBar + Capsule + WKWebView + TabBar + Overlays).
 @MainActor
 public struct MiniProgramRunnerView: View {
@@ -2579,6 +2717,9 @@ public struct MiniProgramRunnerView: View {
     public var onFallbackWebURL: ((URL) -> Void)?
     public var onShareCard: MiniProgramSharePresenter?
     public var onChooseAttachments: MiniProgramAttachmentPresenter?
+    public var onCloudSessionIsCurrent: (@MainActor (String) -> Bool)?
+    private let foregroundStatus: (@MainActor (String) -> MiniProgramForegroundStatus)?
+    private let retryForeground: (@MainActor (String) -> Void)?
     public var onOpenChannels: ((String, [String: Any]) -> Void)?
     public var onReturnExtraData: (@MainActor ([String: Any]) -> Void)?
     public var onDismiss: () -> Void
@@ -2591,6 +2732,10 @@ public struct MiniProgramRunnerView: View {
     @State private var observer = MiniProgramObserverCoordinator()
     @State private var runtimeGeneration = UUID()
     @State private var retainedLaunchID: String?
+    @State private var resumeMarker: MiniProgramResumeHint?
+    @State private var cloudReview: MiniProgramCloudReview?
+    @State private var showingCloudReview = false
+    @State private var foregroundStamp = UUID()
 
     public init(
         launch: MiniProgramLaunchInfo,
@@ -2600,6 +2745,9 @@ public struct MiniProgramRunnerView: View {
         onFallbackWebURL: ((URL) -> Void)? = nil,
         onShareCard: MiniProgramSharePresenter? = nil,
         onChooseAttachments: MiniProgramAttachmentPresenter? = nil,
+        onCloudSessionIsCurrent: (@MainActor (String) -> Bool)? = nil,
+        foregroundStatus: (@MainActor (String) -> MiniProgramForegroundStatus)? = nil,
+        retryForeground: (@MainActor (String) -> Void)? = nil,
         onOpenChannels: ((String, [String: Any]) -> Void)? = nil,
         onReturnExtraData: (@MainActor ([String: Any]) -> Void)? = nil,
         onDismiss: @escaping () -> Void
@@ -2611,10 +2759,34 @@ public struct MiniProgramRunnerView: View {
         self.onFallbackWebURL = onFallbackWebURL
         self.onShareCard = onShareCard
         self.onChooseAttachments = onChooseAttachments
+        self.onCloudSessionIsCurrent = onCloudSessionIsCurrent
+        self.foregroundStatus = foregroundStatus
+        self.retryForeground = retryForeground
         self.onOpenChannels = onOpenChannels
         self.onReturnExtraData = onReturnExtraData
         self.onDismiss = onDismiss
         self._state = State(initialValue: MiniProgramRuntimeState(launch: launch))
+    }
+
+    private var packageStatus: MiniProgramForegroundStatus {
+        guard let id = state.session?.sessionId, id != "offline_demo" else { return .ready }
+        return foregroundStatus?(id) ?? .ready
+    }
+
+    private func rememberVisibleMiniProgram() {
+        guard resumeMarker == nil, scenePhase == .active, state.webContentReady,
+              state.errorMessage == nil, state.childLaunch == nil, state.embeddedChildLaunch == nil,
+              let handle = state.session, foregroundStatus?(handle.sessionId) == .ready,
+              dualCoordinator?.session == handle else { return }
+        resumeMarker = MiniProgramResumeHint.remember(handle)
+    }
+
+    private func resumeVisibleMiniProgram() {
+        let status = packageStatus
+        if status == .ended { resumeMarker?.dismiss() }
+        guard scenePhase == .active else { return }
+        dualCoordinator?.notifyAppForeground(when: status)
+        if status == .ready { rememberVisibleMiniProgram() }
     }
 
     public var body: some View {
@@ -2684,7 +2856,32 @@ public struct MiniProgramRunnerView: View {
                         .ignoresSafeArea(edges: webSafeAreaEdges)
                     }
 
-                    if !state.webContentReady {
+                    if let ticket = state.gameReentryID, let dualCoordinator {
+                        VStack(spacing: 12) {
+                            Text(state.gameSurfacePaused ? "小游戏画面暂未恢复" : "小游戏运行环境已退出").font(.headline)
+                            Text("重新进入后，游戏可以读取已保存的进度。未保存的操作无法恢复。")
+                                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            Button("重新进入游戏") {
+                                Task { @MainActor in await reenterGame(dualCoordinator, ticket: ticket) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(scenePhase != .active || packageStatus != .ready)
+                        }
+                        .padding(.horizontal, 36)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(defaultSystemBackground)
+                    } else if state.gameSurfacePaused {
+                        ProgressView("正在恢复小游戏画面…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(defaultSystemBackground)
+                    } else if state.viewRecoveryPendingRetry, let dualCoordinator {
+                        VStack(spacing: 12) {
+                            Text("页面已暂停，小程序会话仍在。").foregroundStyle(.secondary)
+                            Button("恢复当前页") { dualCoordinator.retryVisiblePage() }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(scenePhase != .active || packageStatus != .ready)
+                        }
+                    } else if !state.webContentReady {
                         splashView
                             .transition(.opacity)
                     }
@@ -2711,7 +2908,21 @@ public struct MiniProgramRunnerView: View {
                                 dualCoordinator: dualCoordinator
                             )
                             .ignoresSafeArea(edges: webSafeAreaEdges)
-                            if embedded.loading && embedded.progress < 0.99 {
+                            if embedded.processLost, let dualCoordinator {
+                                VStack(spacing: 12) {
+                                    Text("内嵌网页已暂停，小程序会话仍在。").foregroundStyle(.secondary)
+                                    Button("重新打开网页") {
+                                        if !dualCoordinator.retryEmbeddedPage(embedded) {
+                                            state.embeddedWebView?.loadFailure = "当前无法打开此网页，请返回后重试。"
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(scenePhase != .active || packageStatus != .ready || state.viewRecoveryPendingRetry)
+                                    if let error = embedded.loadFailure { Text(error).font(.footnote) }
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(defaultSystemBackground)
+                            } else if embedded.loading && embedded.progress < 0.99 {
                                 GeometryReader { geo in
                                     Rectangle()
                                         .fill(Color(red: 0.027, green: 0.757, blue: 0.376))
@@ -2721,6 +2932,8 @@ public struct MiniProgramRunnerView: View {
                                 .allowsHitTesting(false)
                             }
                         }
+                        .opacity(state.viewRecoveryPendingRetry ? 0 : 1)
+                        .allowsHitTesting(!state.viewRecoveryPendingRetry)
                         .zIndex(50)
                     }
                 } else if state.loading {
@@ -2833,10 +3046,29 @@ public struct MiniProgramRunnerView: View {
             }
             #endif
         }
+        .overlay(alignment: .bottom) {
+            if scenePhase == .active, state.errorMessage == nil, let id = state.session?.sessionId {
+                if packageStatus == .retryable, let retryForeground {
+                    Button("继续恢复小程序") { retryForeground(id) }
+                        .buttonStyle(.borderedProminent).padding(.bottom, 24)
+                } else if packageStatus == .waiting {
+                    Text("正在恢复微信连接…")
+                        .font(.footnote)
+                        .padding(.vertical, 8).padding(.horizontal, 14)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.bottom, 24)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .onChange(of: packageStatus) { _, _ in resumeVisibleMiniProgram() }
+        .onChange(of: state.webContentReady) { _, ready in
+            if ready { rememberVisibleMiniProgram() }
+        }
         .task(id: launch.id) {
             observer.start(webView: webView)
             if retainedLaunchID == launch.id, state.session != nil {
-                dualCoordinator?.notifyAppForeground()
+                resumeVisibleMiniProgram()
                 return
             }
             await loadMiniProgram()
@@ -2862,12 +3094,17 @@ public struct MiniProgramRunnerView: View {
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .active:
-                if let dualCoordinator {
-                    dualCoordinator.notifyAppForeground()
+                if dualCoordinator != nil {
+                    resumeVisibleMiniProgram()
                 } else {
                     webView?.evaluateJavaScript("window.__wxNativeAppShow && window.__wxNativeAppShow();", completionHandler: nil)
                 }
+            case .inactive:
+                dualCoordinator?.notifySceneInactive()
             case .background:
+                foregroundStamp = UUID()
+                cloudReview?.approval = nil
+                showingCloudReview = false
                 if let dualCoordinator {
                     dualCoordinator.notifyAppBackground()
                 } else {
@@ -2959,6 +3196,14 @@ public struct MiniProgramRunnerView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingCloudReview, onDismiss: finishCloudReview) {
+            if let review = cloudReview, let coord = dualCoordinator {
+                MiniProgramCloudPanel(review: review, activeEnvironment: coord.cloudEnvironment) {
+                    guard review.runtime == runtimeGeneration, dualCoordinator === coord else { return }
+                    coord.revokeCloud()
+                }
+            }
+        }
         .sheet(isPresented: $state.showLaunchInspector) {
             launchInspectorSheet
         }
@@ -2972,22 +3217,29 @@ public struct MiniProgramRunnerView: View {
                 .interactiveDismissDisabled(state.permissionsLoading || !state.pendingScopeChanges.isEmpty)
         }
         .sheet(item: $state.hostConsent) { prompt in
-            VStack(alignment: .leading, spacing: 20) {
-                Text(prompt.title).font(.headline)
-                ScrollView { Text(prompt.message).frame(maxWidth: .infinity, alignment: .leading) }
-                HStack {
-                    Button(prompt.deny, role: .cancel) {
-                        dualCoordinator?.permissions.resolve(id: prompt.id, allowed: false)
-                    }.buttonStyle(.bordered)
-                    Spacer()
-                    Button(prompt.allow) {
-                        dualCoordinator?.permissions.resolve(id: prompt.id, allowed: true)
-                    }.buttonStyle(.borderedProminent).tint(.green)
+            if !prompt.subscriptions.isEmpty {
+                MiniProgramSubscriptionSheet(prompt: prompt) { allowed, selected, remember in
+                    dualCoordinator?.permissions.resolve(id: prompt.id, allowed: allowed,
+                                                          selected: selected, remember: remember)
+                }.id(prompt.id)
+            } else {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(prompt.title).font(.headline)
+                    ScrollView { Text(prompt.message).frame(maxWidth: .infinity, alignment: .leading) }
+                    HStack {
+                        Button(prompt.deny, role: .cancel) {
+                            dualCoordinator?.permissions.resolve(id: prompt.id, allowed: false)
+                        }.buttonStyle(.bordered)
+                        Spacer()
+                        Button(prompt.allow) {
+                            dualCoordinator?.permissions.resolve(id: prompt.id, allowed: true)
+                        }.buttonStyle(.borderedProminent).tint(.green)
+                    }
                 }
+                .padding(24)
+                .presentationDetents([.medium, .large])
+                .interactiveDismissDisabled()
             }
-            .padding(24)
-            .presentationDetents([.medium, .large])
-            .interactiveDismissDisabled()
         }
         .sheet(item: $state.pickerPrompt) { picker in
             MiniProgramPickerSheet(picker: picker, onSelect: { column,index in
@@ -3051,7 +3303,7 @@ public struct MiniProgramRunnerView: View {
                 state.imagePreview = nil
             }
         }
-        .fullScreenCover(item: $state.childLaunch, onDismiss: { dualCoordinator?.notifyAppForeground() }) { child in
+        .fullScreenCover(item: $state.childLaunch, onDismiss: { resumeVisibleMiniProgram() }) { child in
             MiniProgramRunnerView(
                 launch: child.launch,
                 launcher: launcher,
@@ -3060,12 +3312,15 @@ public struct MiniProgramRunnerView: View {
                 onFallbackWebURL: onFallbackWebURL,
                 onShareCard: onShareCard,
                 onChooseAttachments: onChooseAttachments,
+                onCloudSessionIsCurrent: onCloudSessionIsCurrent,
+                foregroundStatus: foregroundStatus,
+                retryForeground: retryForeground,
                 onOpenChannels: onOpenChannels,
                 onReturnExtraData: child.onReturnExtraData,
                 onDismiss: { state.childLaunch = nil }
             )
         }
-        .sheet(item: $state.embeddedChildLaunch, onDismiss: { dualCoordinator?.notifyAppForeground() }) { child in
+        .sheet(item: $state.embeddedChildLaunch, onDismiss: { resumeVisibleMiniProgram() }) { child in
             MiniProgramRunnerView(
                 launch: child.launch,
                 launcher: launcher,
@@ -3074,6 +3329,9 @@ public struct MiniProgramRunnerView: View {
                 onFallbackWebURL: onFallbackWebURL,
                 onShareCard: onShareCard,
                 onChooseAttachments: onChooseAttachments,
+                onCloudSessionIsCurrent: onCloudSessionIsCurrent,
+                foregroundStatus: foregroundStatus,
+                retryForeground: retryForeground,
                 onOpenChannels: onOpenChannels,
                 onReturnExtraData: child.onReturnExtraData,
                 onDismiss: { state.embeddedChildLaunch = nil }
@@ -3087,7 +3345,7 @@ public struct MiniProgramRunnerView: View {
                 state.imagePreview = nil
             }
         }
-        .sheet(item: $state.childLaunch, onDismiss: { dualCoordinator?.notifyAppForeground() }) { child in
+        .sheet(item: $state.childLaunch, onDismiss: { resumeVisibleMiniProgram() }) { child in
             MiniProgramRunnerView(
                 launch: child.launch,
                 launcher: launcher,
@@ -3096,12 +3354,15 @@ public struct MiniProgramRunnerView: View {
                 onFallbackWebURL: onFallbackWebURL,
                 onShareCard: onShareCard,
                 onChooseAttachments: onChooseAttachments,
+                onCloudSessionIsCurrent: onCloudSessionIsCurrent,
+                foregroundStatus: foregroundStatus,
+                retryForeground: retryForeground,
                 onOpenChannels: onOpenChannels,
                 onReturnExtraData: child.onReturnExtraData,
                 onDismiss: { state.childLaunch = nil }
             )
         }
-        .sheet(item: $state.embeddedChildLaunch, onDismiss: { dualCoordinator?.notifyAppForeground() }) { child in
+        .sheet(item: $state.embeddedChildLaunch, onDismiss: { resumeVisibleMiniProgram() }) { child in
             MiniProgramRunnerView(
                 launch: child.launch,
                 launcher: launcher,
@@ -3110,6 +3371,9 @@ public struct MiniProgramRunnerView: View {
                 onFallbackWebURL: onFallbackWebURL,
                 onShareCard: onShareCard,
                 onChooseAttachments: onChooseAttachments,
+                onCloudSessionIsCurrent: onCloudSessionIsCurrent,
+                foregroundStatus: foregroundStatus,
+                retryForeground: retryForeground,
                 onOpenChannels: onOpenChannels,
                 onReturnExtraData: child.onReturnExtraData,
                 onDismiss: { state.embeddedChildLaunch = nil }
@@ -3442,7 +3706,7 @@ public struct MiniProgramRunnerView: View {
         let deadline = ContinuousClock.now.advanced(by: .seconds(180))
         var failures = 0
         while !Task.isCancelled, state.paymentPrompt?.id == prompt.id, state.session?.sessionId == prompt.sessionId {
-            guard scenePhase == .active else {
+            guard scenePhase == .active, packageStatus == .ready else {
                 try? await Task.sleep(for: .seconds(1))
                 continue
             }
@@ -3598,11 +3862,11 @@ public struct MiniProgramRunnerView: View {
         HStack(spacing: 10) {
             if state.pageDepth > 1 || state.embeddedWebView?.canGoBack == true {
                 Button {
-                    if let emb = state.embeddedWebViewInstance, emb.canGoBack {
+                    if state.embeddedWebView?.processLost == false, let emb = state.embeddedWebViewInstance, emb.canGoBack {
                         emb.goBack()
                     } else if let dualCoordinator {
                         Task { @MainActor in
-                            if await dualCoordinator.confirmHostLeave() { dualCoordinator.navigateBack(delta: 1) }
+                            if await dualCoordinator.confirmHostLeave() { await dualCoordinator.backWhenReady() }
                         }
                     } else {
                         webView?.evaluateJavaScript("window.__wxNativeNavigateBack && window.__wxNativeNavigateBack();", completionHandler: nil)
@@ -3698,6 +3962,12 @@ public struct MiniProgramRunnerView: View {
                 } label: {
                     Label("权限设置", systemImage: "lock.shield")
                 }
+                if let coord = dualCoordinator, onCloudSessionIsCurrent != nil {
+                    Button(action: openCloudReview) {
+                        Label("云开发", systemImage: "cloud")
+                    }
+                    .disabled(!coord.canReviewCloud || scenePhase != .active)
+                }
                 Button {
                     Task { @MainActor in
                         guard let handle = state.session else { return }
@@ -3708,6 +3978,7 @@ public struct MiniProgramRunnerView: View {
                                 allow: "清理", deny: "取消"
                             ), state.session?.sessionId == handle.sessionId else { return }
                         }
+                        resumeMarker?.dismiss()
                         let local = dualCoordinator?.clearAllCaches() ?? true
                         var package = true
                         if !handle.launchInfo.isBuiltInDemo && handle.launchInfo.localWxapkgBase64 == nil {
@@ -3771,7 +4042,9 @@ public struct MiniProgramRunnerView: View {
             Button {
                 Task { @MainActor in
                     guard let dualCoordinator else { onDismiss();return }
-                    if await dualCoordinator.confirmHostLeave() { onDismiss() }
+                    if await dualCoordinator.confirmHostLeave(), self.dualCoordinator === dualCoordinator {
+                        dualCoordinator.closeAfterSaving()
+                    }
                 }
             } label: {
                 Image(systemName: "xmark.circle")
@@ -4078,6 +4351,26 @@ public struct MiniProgramRunnerView: View {
                         .disabled(state.permissionsLoading || state.pendingScopeChanges.contains(key))
                     }
                 }
+                if !state.rememberedSubscriptions.isEmpty {
+                    Section {
+                        ForEach(state.rememberedSubscriptions.values.sorted { $0.id < $1.id }) { item in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(verbatim: item.title)
+                                    Text(item.frequency + (item.allowed ? " · 允许" : " · 拒绝"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("恢复询问") { dualCoordinator?.permissions.forgetSubscription(item.id) }
+                                    .buttonStyle(.borderless)
+                            }
+                        }
+                    } header: {
+                        Text("已记住的订阅选择")
+                    } footer: {
+                        Text("恢复询问只清除本机选择，不会取消已订阅的通知。")
+                    }
+                }
                 if let snapshot = state.subscriptionSnapshot {
                     Section("订阅消息（当前状态）") {
                         LabeledContent("消息总开关", value: snapshot.enabled ? "开启" : "关闭")
@@ -4114,10 +4407,58 @@ public struct MiniProgramRunnerView: View {
         }
     }
 
+    private func openCloudReview() {
+        guard let coord = dualCoordinator, let handle = state.session, let account = handle.launchInfo.accountUsername,
+              let check = onCloudSessionIsCurrent, check(account), scenePhase == .active,
+              coord.canReviewCloud, cloudReview == nil else { return }
+        coord.permissions.presentingSystemPanel = true
+        cloudReview = MiniProgramCloudReview(
+            session: handle, runtime: runtimeGeneration, game: coord.isMiniGame, current: { check(account) })
+        showingCloudReview = true
+    }
+
+    private func finishCloudReview() {
+        guard let review = cloudReview else { return }
+        cloudReview = nil
+        guard let coord = dualCoordinator, review.runtime == runtimeGeneration,
+            review.session.sessionId == state.session?.sessionId, review.game == coord.isMiniGame
+        else { return }
+        coord.permissions.presentingSystemPanel = false
+        guard review.approval != nil, scenePhase == .active, review.current() else { return }
+        let phase = foregroundStamp
+        Task { @MainActor in
+            @MainActor func current() -> Bool {
+                phase == foregroundStamp && review.runtime == runtimeGeneration && coord.canReviewCloud &&
+                    scenePhase == .active && review.current()
+            }
+            guard current(), await coord.confirmHostLeave(), current() else { return }
+            await loadMiniProgram(cloud: review)
+        }
+    }
+
+    private func reenterGame(_ old: MiniProgramDualRuntimeCoordinator, ticket: UUID) async {
+        guard scenePhase == .active, packageStatus == .ready, dualCoordinator === old, state === old.state,
+              let next = old.replacementGame(for: ticket, readiness: foregroundStatus) else { return }
+        // Keep the same session binding. Closing it here would invalidate
+        // the next asset read. Only final dismissal calls closeSession.
+        runtimeGeneration = UUID()
+        showingCloudReview = false
+        cloudReview = nil
+        state = next.state
+        dualCoordinator = next
+        observer.updateDualCoordinator(next)
+        await next.launch()
+    }
+
     private func releaseMiniProgram() {
+        showingCloudReview = false
+        cloudReview = nil
         runtimeGeneration = UUID()
         retainedLaunchID = nil
+        resumeMarker?.dismiss()
+        resumeMarker = nil
         observer.updateDualCoordinator(nil)
+        state.gameReentryID = nil
         dualCoordinator?.teardown()
         dualCoordinator = nil
         if let sid = state.session?.sessionId, sid != "offline_demo" {
@@ -4127,7 +4468,8 @@ public struct MiniProgramRunnerView: View {
         state.session = nil
     }
 
-    private func loadMiniProgram() async {
+    private func loadMiniProgram(cloud review: MiniProgramCloudReview? = nil) async {
+        let phase = foregroundStamp
         releaseMiniProgram()
         let stamp = runtimeGeneration
         retainedLaunchID = launch.id
@@ -4141,6 +4483,7 @@ public struct MiniProgramRunnerView: View {
         state.navigationTitle = launch.displayTitle
         state.loading = true
         state.webContentReady = false
+        state.viewRecoveryPendingRetry = false
         state.errorMessage = nil
         state.embeddedWebView = nil
         state.embeddedWebViewInstance = nil
@@ -4162,15 +4505,29 @@ public struct MiniProgramRunnerView: View {
                     onClose: onDismiss,
                     onApplyUpdate: { await loadMiniProgram() }
                 )
+                coord.packageReadiness = foregroundStatus
                 coord.onChildReturnExtraData = onReturnExtraData
                 coord.onOpenChannels = onOpenChannels
                 coord.canChooseAttachments = onChooseAttachments != nil
                 self.dualCoordinator = coord
                 observer.updateDualCoordinator(coord)
                 state.session = handle
+                if let review {
+                    guard let grant = review.approval, phase == foregroundStamp, scenePhase == .active,
+                          coord.configureCloud(grant, owner: review.current) else {
+                        releaseMiniProgram()
+                        state.errorMessage = "账号、小程序版本或环境已变化，请重新打开并确认云开发授权。"
+                        state.loading = false
+                        return
+                    }
+                    review.approval = nil
+                }
                 if !handle.metadata.nickname.isEmpty && (launch.title ?? "").isEmpty {
                     state.navigationTitle = handle.metadata.nickname
                 }
+                if scenePhase == .background { coord.notifyAppBackground() }
+                else if scenePhase != .active { coord.notifySceneInactive() }
+                else { coord.notifyAppForeground(when: packageStatus) }
                 await coord.launch()
             } else {
                 state.session = handle
@@ -4181,7 +4538,8 @@ public struct MiniProgramRunnerView: View {
             }
         } catch {
             guard stamp == runtimeGeneration, !Task.isCancelled else { return }
-            state.errorMessage = error.localizedDescription
+            state.errorMessage = error is CancellationError
+                ? "打开小程序时连接已切换，请重试。" : error.localizedDescription
             state.loading = false
         }
     }
@@ -4920,7 +5278,7 @@ private final class MiniProgramObserverCoordinator {
         }
         tokens.append(nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.dualCoordinator?.notifyServiceEvent(event: "onMemoryWarning", paramsJSON: #"{"level":10}"#)
+                self?.dualCoordinator?.handleMemoryWarning()
                 _ = try? await self?.webView?.evaluateJavaScript(
                     "window.__wxNativeMemoryWarning && window.__wxNativeMemoryWarning({\"level\":10});"
                 )
@@ -4956,14 +5314,34 @@ private final class MiniProgramObserverCoordinator {
 public struct MiniProgramScanResult: Sendable {
     public let result: String
     public let scanType: String
+    private let payload: Data
 
     var fields: [String: String] {
-        ["result": result, "scanType": scanType, "charSet": "utf-8", "rawData": Data(result.utf8).base64EncodedString()]
+        // Vision may supply QR codewords including framing and padding.
+        // Return only bytes that decode to the displayed text.
+        let charset: String
+        let bytes: Data
+        if !payload.elementsEqual(result.utf8), String(data: payload, encoding: .isoLatin1) == result {
+            charset = "iso-8859-1"
+            bytes = payload
+        } else if !payload.elementsEqual(result.utf8), String(data: payload, encoding: .shiftJIS) == result {
+            charset = "shift_jis"
+            bytes = payload
+        } else {
+            charset = "utf-8"
+            bytes = Data(result.utf8)
+        }
+        return ["result": result, "scanType": scanType, "charSet": charset, "rawData": bytes.base64EncodedString()]
     }
 
     public init(result: String, scanType: String) {
+        self.init(result: result, scanType: scanType, payload: Data(result.utf8))
+    }
+
+    init(result: String, scanType: String, payload: Data) {
         self.result = result
         self.scanType = scanType
+        self.payload = payload
     }
 }
 
@@ -5087,7 +5465,7 @@ private struct MiniProgramCameraScannerView: UIViewRepresentable {
         @MainActor var delivered = false
         private static let mapping: [AVMetadataObject.ObjectType: String] = [
             .qr: "QR_CODE", .microQR: "QR_CODE", .ean13: "EAN_13", .ean8: "EAN_8",
-            .code39: "CODE_39", .code93: "CODE_93", .code128: "CODE_128", .codabar: "CODABAR",
+            .code39: "CODE_39", .code39Mod43: "CODE_39", .code93: "CODE_93", .code128: "CODE_128", .codabar: "CODABAR",
             .itf14: "ITF", .interleaved2of5: "ITF", .upce: "UPC_E", .dataMatrix: "DATA_MATRIX",
             .pdf417: "PDF_417", .microPDF417: "PDF_417"
         ]

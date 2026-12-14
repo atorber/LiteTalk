@@ -271,7 +271,7 @@ struct StickerMakerPanel: View {
                 if request == generation, !Task.isCancelled { preview = rendered }
             } catch {
                 if request == generation, !Task.isCancelled {
-                    note = AppLanguage.text("无法生成合规 GIF。试试缩短片段、降低帧率或选更小的边长（最多 60 帧、512 KiB）。")
+                    note = AppLanguage.text("无法生成 GIF。请缩短片段、降低帧率或缩小尺寸。上限为 1 MiB、60 帧，所有帧合计不超过 1200 万像素。")
                 }
             }
             if request == generation { rendering = false; task = nil }

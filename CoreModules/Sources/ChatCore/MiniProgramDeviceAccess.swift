@@ -57,37 +57,73 @@ enum MiniProgramDeviceAccess {
     }
 
     struct PublicRecord: Sendable {
+        let tnf: Int
         let type: Data
         let payload: Data
+
         init?(tnf: Int, type: Data, payload: Data) {
-            guard tnf == 1, type == Data([0x54]) || type == Data([0x55]),
-                (2...8192).contains(payload.count), let first = payload.first
-            else { return nil }
-            if type == Data([0x54]) {
+            guard (1...8192).contains(payload.count), let first = payload.first else { return nil }
+            let text: String?
+            if tnf == 2 && type == Data("text/plain".utf8) {
+                text = String(data: payload, encoding: .utf8)
+            } else if tnf == 1 && type == Data([0x54]) {
                 let language = Int(first & 0x3f)
-                guard language + 1 < payload.count, first & 0x40 == 0 else { return nil }
+                guard language + 1 < payload.count, first & 0x40 == 0,
+                    payload.dropFirst().prefix(language).allSatisfy({
+                        (97...122).contains($0) || (65...90).contains($0) || (48...57).contains($0) || $0 == 45
+                    })
+                else { return nil }
+                text = String(data: payload.dropFirst(1 + language), encoding: first & 0x80 == 0 ? .utf8 : .utf16)
+            } else if tnf == 1 && type == Data([0x55]) {
+                let prefixes = ["", "http://www.", "https://www.", "http://", "https://"]
+                guard Int(first) < prefixes.count, payload.count > 1,
+                    let suffix = String(data: payload.dropFirst(), encoding: .utf8),
+                    let url = URL(string: prefixes[Int(first)] + suffix),
+                    ["http", "https"].contains(url.scheme?.lowercased()),
+                    url.host?.isEmpty == false, url.user == nil, url.password == nil
+                else { return nil }
+                text = suffix
+            } else {
+                return nil
             }
+            guard let text, !text.isEmpty,
+                !text.unicodeScalars.contains(where: { $0.value == 0 || $0.properties.isBidiControl })
+            else { return nil }
+            self.tnf = tnf
             self.type = type
             self.payload = payload
         }
     }
 
+    enum PublicTag: CaseIterable {
+        case type4, vicinity, ultralight
+
+        var technologies: [String] {
+            switch self {
+            case .type4: return ["ISO-DEP", "NDEF"]
+            case .vicinity: return ["NFC-V", "NDEF"]
+            case .ultralight: return ["MIFARE Ultralight", "NDEF"]
+            }
+        }
+        func matches(_ filters: Set<String>) -> Bool { filters.isSubset(of: technologies) }
+    }
+
     static func supportedFilters(_ raw: Any?) -> Bool {
         if raw == nil { return true }
         guard let list = raw as? [String], list.count <= 2, Set(list).count == list.count else { return false }
-        return list.allSatisfy { $0 == "ISO-DEP" || $0 == "NDEF" }
+        return PublicTag.allCases.contains { $0.matches(Set(list)) }
     }
 
-    static func discovered(_ records: [PublicRecord]) -> [String: Any]? {
+    static func discovered(_ records: [PublicRecord], tag: PublicTag = .type4) -> [String: Any]? {
         guard (1...16).contains(records.count), records.reduce(0, { $0 + $1.payload.count }) <= 32_768 else {
             return nil
         }
-        let rows: [[String: Any]] = records.map { ["tnf": 1, "type": $0.type.base64EncodedString(), "id": ""] }
+        let rows: [[String: Any]] = records.map { ["tnf": $0.tnf, "type": $0.type.base64EncodedString(), "id": ""] }
         let buffers = records.enumerated().map {
             ["key": "payload-0-\($0.offset)", "base64": $0.element.payload.base64EncodedString()]
         }
         // No physical tag serial, card command, write, or automatic URL open.
-        return ["techs": ["ISO-DEP", "NDEF"], "messages": [rows], "__nativeBuffers__": buffers]
+        return ["techs": tag.technologies, "messages": [rows], "__nativeBuffers__": buffers]
     }
 }
 
@@ -131,7 +167,7 @@ extension MiniProgramDeviceAccess.Join {
     }
 }
 
-/// One user-initiated read of the public Type 4 NDEF application. Other tag
+/// One user-initiated public NDEF read. Other tag
 /// applications, non-NDEF cards and raw transceive are outside this adapter.
 @MainActor
 final class MiniProgramNDEFReader: NSObject, @preconcurrency NFCTagReaderSessionDelegate {
@@ -145,16 +181,25 @@ final class MiniProgramNDEFReader: NSObject, @preconcurrency NFCTagReaderSession
     private let deliver: ([String: Any]) -> Void
     private let finished: () -> Void
     private let current: () -> Bool
+    private let filters: Set<String>
 
-    init(current: @escaping () -> Bool, deliver: @escaping ([String: Any]) -> Void, finished: @escaping () -> Void) {
+    init(
+        filters: Set<String>, current: @escaping () -> Bool, deliver: @escaping ([String: Any]) -> Void,
+        finished: @escaping () -> Void
+    ) {
+        self.filters = filters
         self.current = current
         self.deliver = deliver
         self.finished = finished
     }
 
     func open() async -> Bool {
-        guard Self.available, session == nil, current(),
-            let reader = NFCTagReaderSession(pollingOption: .iso14443, delegate: self, queue: .main)
+        typealias Kind = MiniProgramDeviceAccess.PublicTag
+        var polling: NFCTagReaderSession.PollingOption = []
+        if Kind.type4.matches(filters) || Kind.ultralight.matches(filters) { polling.insert(.iso14443) }
+        if Kind.vicinity.matches(filters) { polling.insert(.iso15693) }
+        guard Self.available, session == nil, current(), !polling.isEmpty,
+            let reader = NFCTagReaderSession(pollingOption: polling, delegate: self, queue: .main)
         else { return false }
         reader.alertMessage = "靠近公开的 NDEF 文字或网址标签。只读取本次标签，不写入。"
         session = reader
@@ -191,12 +236,27 @@ final class MiniProgramNDEFReader: NSObject, @preconcurrency NFCTagReaderSession
     }
     func tagReaderSession(_ reader: NFCTagReaderSession, didDetect tags: [NFCTag]) {
         guard reader === session, !reading, current() else { return }
-        guard tags.count == 1, let tag = tags.first, case .iso7816(let item) = tag,
-            item.initialSelectedAID.uppercased() == Self.application
-        else {
+        guard tags.count == 1, let tag = tags.first else {
             stop("请使用单个公开的 NDEF 标签。")
             return
         }
+        let item: any NFCNDEFTag
+        let kind: MiniProgramDeviceAccess.PublicTag
+        switch tag {
+        case .iso7816(let card) where card.initialSelectedAID.uppercased() == Self.application:
+            item = card
+            kind = .type4
+        case .iso15693(let card):
+            item = card
+            kind = .vicinity
+        case .miFare(let card) where card.mifareFamily == .ultralight:
+            item = card
+            kind = .ultralight
+        default:
+            stop("仅支持公开的 NDEF 标签。")
+            return
+        }
+        guard kind.matches(filters) else { stop("标签类型不匹配"); return }
         reading = true
         Task { @MainActor [weak self, weak reader] in
             guard let self, let reader, self.session === reader, self.current() else { return }
@@ -215,7 +275,8 @@ final class MiniProgramNDEFReader: NSObject, @preconcurrency NFCTagReaderSession
                     MiniProgramDeviceAccess.PublicRecord(
                         tnf: Int($0.typeNameFormat.rawValue), type: $0.type, payload: $0.payload)
                 }
-                guard records.count == message.records.count, let payload = MiniProgramDeviceAccess.discovered(records)
+                guard records.count == message.records.count,
+                    let payload = MiniProgramDeviceAccess.discovered(records, tag: kind)
                 else {
                     self.stop("仅支持公开的文字或网址记录")
                     return

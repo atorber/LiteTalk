@@ -226,7 +226,7 @@ struct ConversationMediaShelf<Destination: View>: View {
         } else {
             NavigationLink { destination(origin.0, origin.1) } label: { tile(item, key: origin.1) }
                 .buttonStyle(.plain)
-                .accessibilityHint(AppLanguage.text("定位原消息，不标记已读"))
+                .accessibilityHint(AppLanguage.text("定位原消息"))
         }
     }
 

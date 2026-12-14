@@ -13,8 +13,10 @@ struct MiniProgramScanRequest: Sendable {
     static let standard = linear.union(["QR_CODE"])
 
     init?(_ params: [String: Any]) {
-        guard params["onlyFromCamera"] == nil || params["onlyFromCamera"] is Bool,
-              params["scanType"] == nil || params["scanType"] is [String] else { return nil }
+        if let flag = params["onlyFromCamera"] {
+            guard let value = flag as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        }
+        guard params["scanType"] == nil || params["scanType"] is [String] else { return nil }
         cameraOnly = params["onlyFromCamera"] as? Bool ?? false
         let choices = params["scanType"] as? [String] ?? ["qrCode", "barCode"]
         guard (1...16).contains(choices.count) else { return nil }
@@ -48,8 +50,9 @@ struct MiniProgramScanRequest: Sendable {
         let mapping: [VNBarcodeSymbology: String] = [
             .qr: "QR_CODE", .microQR: "QR_CODE", .dataMatrix: "DATA_MATRIX", .pdf417: "PDF_417",
             .microPDF417: "PDF_417", .ean8: "EAN_8", .ean13: "EAN_13", .upce: "UPC_E",
-            .itf14: "ITF", .i2of5: "ITF", .code39: "CODE_39", .code93: "CODE_93",
-            .code128: "CODE_128", .codabar: "CODABAR"
+            .itf14: "ITF", .i2of5: "ITF", .i2of5Checksum: "ITF", .code39: "CODE_39", .code39Checksum: "CODE_39",
+            .code39FullASCII: "CODE_39", .code39FullASCIIChecksum: "CODE_39", .code93: "CODE_93", .code93i: "CODE_93",
+            .code128: "CODE_128", .codabar: "CODABAR",
         ]
         let request = VNDetectBarcodesRequest()
         guard let supported = try? request.supportedSymbologies() else { return nil }
@@ -59,8 +62,11 @@ struct MiniProgramScanRequest: Sendable {
         var seen: Set<String> = []
         return (request.results ?? []).prefix(32).compactMap { hit in
             guard let type = mapping[hit.symbology], formats.contains(type), let value = hit.payloadStringValue,
-                  !value.isEmpty, value.utf8.count <= 16_384, seen.insert(type + ":" + value).inserted else { return nil }
-            return MiniProgramScanResult(result: value, scanType: type)
+                !value.isEmpty, value.utf8.count <= 16_384
+            else { return nil }
+            let payload = hit.payloadData ?? Data(value.utf8)
+            guard (1...16_384).contains(payload.count), seen.insert(type + ":" + value).inserted else { return nil }
+            return MiniProgramScanResult(result: value, scanType: type, payload: payload)
         }
     }
 }
@@ -174,7 +180,10 @@ private final class CameraPipeline: @unchecked Sendable {
             if options.scan {
                 guard session.canAddOutput(codes) else { return nil }
                 session.addOutput(codes)
-                let supported: [AVMetadataObject.ObjectType] = [.qr,.aztec,.ean8,.ean13,.code39,.code93,.code128,.pdf417,.dataMatrix,.upce]
+                let supported: [AVMetadataObject.ObjectType] = [
+                    .qr, .microQR, .aztec, .ean8, .ean13, .code39, .code39Mod43, .code93, .code128, .pdf417,
+                    .microPDF417, .dataMatrix, .upce, .codabar, .itf14, .interleaved2of5,
+                ]
                 codes.metadataObjectTypes = supported.filter(codes.availableMetadataObjectTypes.contains)
                 guard !codes.metadataObjectTypes.isEmpty else { return nil }
                 codes.setMetadataObjectsDelegate(delegate, queue: .main)
@@ -584,8 +593,9 @@ final class MiniProgramPageCamera: NSObject, AVCapturePhotoCaptureDelegate,
     nonisolated func metadataOutput(_ output: AVCaptureMetadataOutput,
                                     didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {
         guard let code = objects.first as? AVMetadataMachineReadableCodeObject,
-              let text = code.stringValue, !text.isEmpty else { return }
-        let format = code.type == .qr ? "qrcode" : "barcode"
+            let text = code.stringValue, !text.isEmpty, text.utf8.count <= 16_384
+        else { return }
+        let format = code.type == .qr || code.type == .microQR ? "qrcode" : "barcode"
         Task { @MainActor in
             guard self.available, self.options.scan else { return }
             if let last = self.lastScan, last.0 == text, Date().timeIntervalSince(last.1) < 1 { return }

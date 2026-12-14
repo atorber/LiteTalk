@@ -36,6 +36,23 @@ struct AttachedPicture: Codable, Equatable {
     }
 }
 
+/// The viewport already excludes the gallery controls (safeAreaInset).
+/// Neither the item count nor its position should shift the preview.
+struct ConversationPictureCanvas {
+    let size: CGSize
+    let tallStill: Bool
+    let canPage: Bool
+
+    init(viewport: CGSize, pixels: CGSize, animated: Bool, zoom: CGFloat, pinch: CGFloat) {
+        let aspect = pixels.height / max(1, pixels.width)
+        tallStill = !animated && aspect > 2.2
+        canPage = zoom == 1 && pinch == 1
+        let factor = min(max(zoom * pinch, 1), 4)
+        let width = viewport.width * factor, height = viewport.height * factor
+        size = CGSize(width: width, height: tallStill ? max(height, width * aspect) : height)
+    }
+}
+
 struct PictureMotionPayload: Codable, Sendable {
     struct Frame: Codable, Sendable {
         let image: Data

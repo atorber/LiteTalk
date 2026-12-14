@@ -714,6 +714,10 @@ fn moments_sync_validates_entire_batch_before_exposing_cursor_or_deleting() {
             p::message(&[p::uint(1, 100), p::bytes(3, &action)]).unwrap(),
         )
     };
+    let repeated = session
+        .apply_moments_sync(batch(vec![event(1), event(1), event(2)]), || true)
+        .unwrap();
+    assert_eq!(repeated["momentsSync"]["interactions"].as_array().unwrap().len(), 2);
     let events = [1, 2, 4, 5, 7, 8, 9, 10, 11]
         .into_iter()
         .map(event)

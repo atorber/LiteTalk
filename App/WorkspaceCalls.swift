@@ -52,9 +52,11 @@ extension NativeWorkspace {
         }
     }
 
-    func suspendForPictureInPicture() -> Bool {
-        guard let pip = systemPictureInPicture, pip.hasSystemWindow, let call = voiceDisplay,
-              call.id == pip.callID, call.video, call.phase == .ready,
+    func suspendForCallMedia() -> Bool {
+        guard let call = voiceDisplay, call.phase == .ready,
+              !syncing, activeScopedSends == 0, !vaultBusy, call.pendingInvite == nil,
+              call.video ? (systemPictureInPicture?.hasSystemWindow == true && systemPictureInPicture?.callID == call.id)
+                         : allowsBackgroundVoice,
               UIApplication.shared.isProtectedDataAvailable, let owner = link,
               owner.suspendForCallPictureInPicture(call.id, generation: receptionGeneration) else { return false }
         backgroundPictureInPictureCallID = call.id
@@ -296,7 +298,7 @@ extension NativeWorkspace {
         voiceTask = Task { @MainActor [weak self, owner] in
             guard let self else { return }
             defer {
-                if self.lease == request && self.receptionGeneration == generation {
+                if self.lease == request && self.receptionGeneration == generation && self.voiceDisplay?.id == id {
                     self.voiceAudio.stop()
                     self.stopCallVideo()
                     self.voiceDisplay = nil
@@ -476,7 +478,49 @@ extension NativeWorkspace {
         voiceDisplay?.phase = .ending
     }
 
+    func pauseCallAudio(interruption: Bool) {
+        guard let call = voiceDisplay, call.phase == .ready else { return }
+        audioRecoveryTask?.cancel()
+        guard voiceAudio.pauseForRecovery(interruption: interruption) else { endIncomingVoice(); return }
+        voiceDisplay?.muted = true
+        if !call.conference { cameraPort?.updateMic(false) }
+        if interruption && cameraWanted { turnOffCamera(notice: nil) }
+        callActionNotice = AppLanguage.text("通话音频已暂停，恢复后请手动取消静音。")
+        if !voiceAudio.interrupted { scheduleAudioRecovery() }
+    }
+
+    func resumeCallAudio(allowed: Bool) {
+        guard voiceAudio.interrupted else { return }
+        voiceAudio.interruptionEnded()
+        if allowed { scheduleAudioRecovery() }
+        else { callActionNotice = AppLanguage.text("点麦克风恢复通话音频，再点一次取消静音。") }
+    }
+
+    private func scheduleAudioRecovery() {
+        guard let owner = link, let id = voiceDisplay?.id else { return }
+        let request = lease, generation = receptionGeneration
+        audioRecoveryTask?.cancel()
+        audioRecoveryTask = Task { [weak self, weak owner] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard let self, let owner, self.ownsCallMedia(owner, request, generation, id),
+                  let call = self.voiceDisplay, call.phase == .ready,
+                  self.voiceAudio.paused, !self.voiceAudio.interrupted else { return }
+            do {
+                try self.voiceAudio.recover(playbackMuted: call.playbackMuted)
+                self.callActionNotice = AppLanguage.text("音频已恢复，麦克风仍静音。")
+                if call.video && !self.callRemoteVideoPaused { self.resumeInlineVideo = true }
+            } catch {
+                self.callActionNotice = AppLanguage.text("无法开启本机通话音频，正在结束通话。") + " [CALL-AUDIO-RECOVER]"
+                self.endIncomingVoice()
+            }
+        }
+    }
+
     func toggleVoiceMute() {
+        if voiceAudio.paused {
+            if appInForeground && !voiceAudio.interrupted { scheduleAudioRecovery() }
+            return
+        }
         guard let call = voiceDisplay, call.phase == .ready,
               voiceAudio.mute(!call.muted) else { return }
         let muted = !call.muted
@@ -506,7 +550,7 @@ extension NativeWorkspace {
             turnOffCamera(notice: nil)
             return
         }
-        guard callCameraAllowed, AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+        guard !voiceAudio.paused, callCameraAllowed, AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             callActionNotice = AppLanguage.text("请先在授权连接页或系统设置允许使用镜头。")
             return
         }
@@ -780,6 +824,8 @@ extension NativeWorkspace {
     }
 
     func stopCallVideo() {
+        audioRecoveryTask?.cancel()
+        audioRecoveryTask = nil
         let pip = systemPictureInPicture
         systemPictureInPicture = nil
         pictureInPictureCallID = nil

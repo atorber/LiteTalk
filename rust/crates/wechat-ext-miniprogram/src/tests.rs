@@ -186,7 +186,8 @@ fn protobuf_encoders_and_decoders_roundtrip() {
         p::uint(1, 0),
         p::bytes(2, b"https://res.wx.qq.com/pkg.wxapkg"),
         p::bytes(3, b"deadbeef"),
-        p::uint(4, 42),
+        p::uint(4, 123456),
+        p::uint(5, 42),
     ])
     .unwrap();
     let dl_resp = p::message(&[p::bytes(1, &base_resp), p::bytes(2, &item)]).unwrap();
@@ -194,6 +195,25 @@ fn protobuf_encoders_and_decoders_roundtrip() {
     assert_eq!(urls.len(), 1);
     assert_eq!(urls[0].url, "https://res.wx.qq.com/pkg.wxapkg");
     assert_eq!(urls[0].app_version, 42);
+}
+
+#[test]
+fn download_response_version_uses_only_target_field_and_rejects_ambiguity() {
+    let decode = |fields: &[Vec<u8>]| {
+        let base = p::message(&[p::uint(1, 0)]).unwrap();
+        let item = p::message(fields).unwrap();
+        let raw = p::message(&[p::bytes(1, &base), p::bytes(2, &item)]).unwrap();
+        protocol::decode_batch_get_download_url_response(&raw)
+    };
+    // These literal wire tags are independent of the request encoder.
+    let valid = decode(&[vec![0x20, 0x41, 0x28, 0xb7, 0x01]]).unwrap();
+    assert_eq!(valid[0].app_version, 183);
+    assert!(valid[0].extra_fields.is_empty());
+    assert_eq!(decode(&[p::uint(4, 183)]).unwrap()[0].app_version, 0);
+    assert_eq!(decode(&[p::uint(5, 67)]).unwrap()[0].app_version, 67);
+    assert!(decode(&[p::uint(5, 67), p::uint(5, 68)]).is_err());
+    assert!(decode(&[p::bytes(5, b"67")]).is_err());
+    assert!(decode(&[p::uint(5, 1u64 << 32)]).is_err());
 }
 
 #[test]
@@ -629,6 +649,44 @@ fn disk_cache_saves_loads_verifies_md5_and_prunes_old_versions() {
 }
 
 #[test]
+fn legacy_empty_network_cache_requires_full_sync_but_explicit_empty_stays_denied() {
+    let legacy: MiniProgramMetadata = serde_json::from_value(json!({
+        "appId":"wx_unit","appVersion":42,"lastAttrVersionB64":"AQ==",
+        "requestDomains":[],"wsRequestDomains":[],"uploadDomains":[],"downloadDomains":[]
+    }))
+    .unwrap();
+    assert!(legacy.needs_network_sync());
+    let kv = |key: &str, value: &str| {
+        p::message(&[p::bytes(1, key.as_bytes()), p::bytes(2, value.as_bytes())]).unwrap()
+    };
+    let response = |network: &str| {
+        p::message(&[
+            p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+            p::bytes(2, b"policy"),
+            p::bytes(3, &kv("WxaAppVersionInfo", r#"{"AppVersion":42}"#)),
+            p::bytes(3, &kv("WxaAppInfo", network)),
+            p::bytes(5, b"wx_unit"),
+        ])
+        .unwrap()
+    };
+    let granted = protocol::decode_wxa_attr_sync_response(&response(
+        r#"{"Network":{"RequestDomain":["https://api.example"],"DownloadDomain":["https://cdn.example"]}}"#,
+    ))
+    .unwrap();
+    assert!(!granted.needs_network_sync());
+    assert_eq!(granted.request_domains, ["https://api.example"]);
+    assert_eq!(granted.download_domains, ["https://cdn.example"]);
+    let empty = response(r#"{"Network":{"RequestDomain":[],"DownloadDomain":[]}}"#);
+    for base in [None, Some(&granted)] {
+        let denied = protocol::decode_wxa_attr_sync_response_merging(&empty, base).unwrap();
+        let cached: MiniProgramMetadata =
+            serde_json::from_slice(&serde_json::to_vec(&denied).unwrap()).unwrap();
+        assert!(!cached.needs_network_sync());
+        assert!(cached.request_domains.is_empty() && cached.download_domains.is_empty());
+    }
+}
+
+#[test]
 fn wxa_attr_sync_merging_preserves_cached_fields_and_updates_version() {
     use wechat_protocol::protobuf as p;
 
@@ -942,7 +1000,7 @@ fn parse_phone_auth_data_handles_double_encoded_cgi_1141_and_nested_shapes() {
     assert_eq!(p2.iv, "iv_nested");
 }
 
-fn sample_account() -> AccountState {
+pub(crate) fn sample_account() -> AccountState {
     AccountState {
         schema: 1,
         device: wechat_protocol::DeviceProfile {
@@ -2721,4 +2779,67 @@ fn renderer_mixed_view_layout_uses_current_route_fallback_only() {
         .insert("/appservice.app.js".into(), b"var split=1".to_vec());
     let cfg = build_official_wx_config_json(&pkg, &MiniProgramLaunchContext::default(), None);
     assert_eq!(cfg["isLazyLoad"], true);
+}
+
+#[test]
+fn mini_game_plan_is_derived_from_the_main_package_not_an_app_id_or_config_hint() {
+    let raw = MiniProgramPackage::build_plain_wxapkg(&[
+        (
+            "/app-config.json",
+            br#"{"deviceOrientation":"portrait","gamePlugins":{}}"#,
+        ),
+        ("/game.js", b"require('./lib/init')"),
+        ("/lib/init.js", b"module.exports=1"),
+        ("/project.private.config.json", b"{}"),
+        ("/__dual__/ignore.js", b"void 0;"),
+    ])
+    .unwrap();
+    let pkg = MiniProgramPackage::from_plain_wxapkg(&raw, "wx_unit").unwrap();
+    let launch = MiniProgramLaunchContext::default();
+    let host = MiniProgramVirtualHost {
+        package: &pkg,
+        launch: &launch,
+        metadata: None,
+    };
+    let (_, bytes) = host.read_asset("/__dual__/wx_config.json").unwrap();
+    let cfg: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let plan = &cfg["__ltMiniGame"];
+    assert_eq!(plan["entry"], "/game.js");
+    assert_eq!(plan["bytes"], pkg.get_file("/game.js").unwrap().len());
+    assert_eq!(plan["modules"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["modules"][0]["path"], "/lib/init.js");
+    assert_eq!(plan["orientation"], "portrait");
+    assert!(!String::from_utf8(bytes).unwrap().contains("module.exports"));
+
+    let raw = MiniProgramPackage::build_plain_wxapkg(&[
+        ("/game.json", br#"{"deviceOrientation":"landscape"}"#),
+        ("/game.js", b"wx.createCanvas()"),
+    ])
+    .unwrap();
+    let pkg = MiniProgramPackage::from_plain_wxapkg(&raw, "other").unwrap();
+    let cfg = build_official_wx_config_json(&pkg, &launch, None);
+    assert_eq!(cfg["__ltMiniGame"]["orientation"], "landscape");
+}
+
+#[test]
+fn mini_game_plan_never_turns_a_broken_page_or_an_incidental_script_into_a_game() {
+    let config = br#"{"__ltMiniGame":{"entry":"/other.js"}}"#;
+    let pages = br#"{"pages":["pages/index/index"],"__ltMiniGame":{"entry":"/game.js"}}"#;
+    for entries in [
+        vec![("/app-config.json", &config[..])],
+        vec![
+            ("/app-config.json", &pages[..]),
+            ("/game.js", b"wx.createCanvas()"),
+        ],
+        vec![
+            ("/app-service.js", &b"App({})"[..]),
+            ("/game.js", b"module.exports=1"),
+        ],
+        vec![("/nested/game.js", &b"void 0"[..])],
+    ] {
+        let raw = MiniProgramPackage::build_plain_wxapkg(&entries).unwrap();
+        let pkg = MiniProgramPackage::from_plain_wxapkg(&raw, "wx_unit").unwrap();
+        let cfg = build_official_wx_config_json(&pkg, &MiniProgramLaunchContext::default(), None);
+        assert!(cfg.get("__ltMiniGame").is_none());
+    }
 }

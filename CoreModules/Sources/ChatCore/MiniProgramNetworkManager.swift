@@ -5,7 +5,22 @@ import Foundation
 struct MiniProgramNetworkPolicy: Sendable {
     enum Kind { case request, upload, download, socket, business }
     private let metadata: MiniProgramMetadata
-    init(_ metadata: MiniProgramMetadata) { self.metadata = metadata }
+    let publicDisplayImages: Bool
+
+    init(_ metadata: MiniProgramMetadata) {
+        self.metadata = metadata
+        publicDisplayImages = false
+    }
+
+    // Only the page renderer uses this initializer. Never grant wx.downloadFile,
+    // a worker, or a native media task additional origins based on a display rule.
+    init(displaying session: MiniProgramSessionHandle) {
+        metadata = session.metadata
+        let launch = session.launchInfo
+        publicDisplayImages = !launch.isBuiltInDemo && launch.localWxapkgBase64 == nil
+            && launch.versionType == 0 && metadata.appVersion > 0
+            && metadata.appId == launch.appId && !metadata.appId.isEmpty
+    }
 
     private func origin(_ raw: String, scheme: String) -> (host: String, port: Int)? {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -40,8 +55,7 @@ struct MiniProgramNetworkPolicy: Sendable {
         }
     }
 
-    // WKWebView loads fonts, CSS images and media without entering wx.request.
-    // Derive only canonical download origins here. Never interpolate an entire
+    // Fonts and media still require canonical download origins. Never interpolate an entire
     // metadata entry (or a page-supplied string) into a policy directive.
     var pageDownloadOrigins: [String] {
         let origins: Set<String> = Set((metadata.downloadDomains ?? []).compactMap { value in
@@ -59,9 +73,12 @@ struct MiniProgramNetworkPolicy: Sendable {
         let media = ([local] + origins).joined(separator:" ")
         // On older iOS versions the view library prefixes remote WebP URLs with
         // "webp". Keep this alias image-only and scoped to the same verified origins.
-        let images = ([media] + origins.map { "webp" + $0 }).joined(separator: " ")
+        let images = ([publicDisplayImages ? local + " https:" : media] + origins.map { "webp" + $0 })
+            .joined(separator: " ")
         return [
-            "default-src 'none'", "base-uri 'none'", "form-action 'none'", "object-src 'none'",
+            // Release builds of the view library expand //image paths to HTTP.
+            // Upgrade before matching CSP; never add plaintext transport.
+            "upgrade-insecure-requests", "default-src 'none'", "base-uri 'none'", "form-action 'none'", "object-src 'none'",
             "script-src 'unsafe-inline' 'unsafe-eval' blob:", "worker-src blob:",
             "connect-src \(local)", "frame-src 'self'", "style-src 'unsafe-inline' \(local)",
             "img-src \(images)", "media-src \(media)", "font-src \(media)"
@@ -143,6 +160,7 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
         return "Mozilla/5.0 (\(host)) AppleWebKit/605.1.15 (KHTML, like Gecko) MicroMessenger/8.0.50(0x18003230) Language/zh_CN miniProgram/\(identifier)"
     }
     private let emitEvent: EventEmitter
+    private let isolatedSockets: Bool
     // Both the synchronous JS queue and the main actor submit requests.
     // Do not let them race to initialize different sessions and cookie jars.
     private var session: URLSession!
@@ -199,6 +217,7 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
         appId: String,
         appVersion: UInt32,
         metadata: MiniProgramMetadata = .init(),
+        isolatedSockets: Bool = false,
         emitEvent: @escaping EventEmitter
     ) {
         self.policy = MiniProgramNetworkPolicy(metadata)
@@ -206,10 +225,11 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
         self.referer = "https://servicewechat.com/\(appId)/\(appVersion)/page-frame.html"
         self.userAgent = Self.hostUserAgent(appId)
         self.emitEvent = emitEvent
+        self.isolatedSockets = isolatedSockets
         super.init()
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpCookieStorage = HTTPCookieStorage()
-        cfg.httpShouldSetCookies = true
+        cfg.httpCookieStorage = isolatedSockets ? nil : HTTPCookieStorage()
+        cfg.httpShouldSetCookies = !isolatedSockets
         cfg.urlCache = nil
         cfg.urlCredentialStorage = nil
         cfg.timeoutIntervalForRequest = 60
@@ -602,7 +622,9 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
         }
         repeat { nextTaskNum += 1 } while socketIdToTaskIdent[String(nextTaskNum)] != nil
         let socketId = passedId.isEmpty ? String(nextTaskNum) : passedId
+        if isolatedSockets { req.httpShouldHandleCookies = false }
         let task = session.webSocketTask(with: req)
+        if isolatedSockets { task.maximumMessageSize = 512 * 1024 }
         socketTasks[task.taskIdentifier] = SocketContext(socketId: socketId, task: task)
         socketIdToTaskIdent[socketId] = task.taskIdentifier
         lock.unlock()
@@ -664,7 +686,7 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
         let kind: MiniProgramNetworkPolicy.Kind = requestTasks[id] != nil ? .request
             : uploadTasks[id] != nil ? .upload : socketTasks[id] != nil ? .socket : .download
         lock.unlock()
-        guard !manual, let source = task.originalRequest?.url, let target = request.url,
+        guard !isolatedSockets, !manual, let source = task.originalRequest?.url, let target = request.url,
               policy.permitsRedirect(from: source, to: target, kind: kind) else {
             completionHandler(nil)
             return

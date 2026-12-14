@@ -1604,7 +1604,7 @@ struct LocalTaskCenter<Destination: View>: View {
             }
         }
     }
-    private enum Pane: String, CaseIterable { case send = "发送", download = "下载" }
+    private enum Pane: String, CaseIterable { case send = "发送", download = "下载", sync = "同步" }
     private enum SendScope: String, CaseIterable {
         case all = "全部", attention = "待处理", pendingSync = "待同步", synced = "已同步"
 
@@ -1633,7 +1633,7 @@ struct LocalTaskCenter<Destination: View>: View {
     var body: some View {
         Group {
             if visible {
-                if !showingDownloads {
+                if !showingDownloads && pane == .send {
                     taskList.searchable(text: $search, prompt: "收件人、类型或完整任务 ID")
                 } else {
                     taskList
@@ -1718,9 +1718,45 @@ struct LocalTaskCenter<Destination: View>: View {
                     Text(workspace == nil ? AppLanguage.text("离线演示只记录本机发送。") : AppLanguage.text("查看任务不会发送、重新下载或标记消息已读。"))
                 }
             }
-            if !showingDownloads { sends } else { downloads }
+            if showingDownloads { downloads }
+            else if pane == .sync { syncTasks }
+            else { sends }
         }
         .listStyle(.insetGrouped)
+    }
+
+    @ViewBuilder private var syncTasks: some View {
+        let state = store.snapshot
+        let directory = state.directory
+        let contacts = state.contactChanges
+        let roster = directory?.rosterRefreshVersions ?? [:]
+        let details = directory?.announcementRefreshVersions ?? [:]
+        let failures = Array((directory?.rosterFailures ?? [:]).values) + Array((directory?.announcementFailures ?? [:]).values)
+        let held = failures.filter(\.held).count
+        let review = (state.readAttempts ?? [:]).values.filter { $0.status == .needsReview }.count
+        let archived = contacts?.archivedCount ?? 0
+        let ignored = contacts?.ignoredCount ?? 0
+        Section("同步任务") {
+            LabeledContent("联系人待核对", value: String(contacts?.pending.count ?? 0))
+            LabeledContent("群成员和公告待处理", value: String(roster.count + details.count - failures.count))
+            LabeledContent("等待重试", value: String(failures.count - held))
+            if let next = failures.compactMap(\.next).min() {
+                LabeledContent("下次重试", value: next.formatted(date: .omitted, time: .standard))
+            }
+            LabeledContent("已暂停", value: String(held))
+            if held > 0 {
+                Text("连续三次未能核实群资料版本。请在对应群详情中手动刷新。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            LabeledContent("已读通知待提交", value: String(state.queuedReads?.count ?? 0))
+            LabeledContent("已读结果待确认", value: String(review))
+            if state.momentsSyncPending == true { Label("朋友圈待同步", systemImage: "clock") }
+        }
+        Section("指令归档") {
+            LabeledContent("联系人指令待支持", value: String(archived - ignored + (contacts?.deferred.count ?? 0)))
+            LabeledContent("已忽略并保留", value: String(ignored))
+            LabeledContent("消息流待处理", value: String(store.pendingProjectionCount))
+        }
     }
 
     @ViewBuilder private var sends: some View {
@@ -1783,7 +1819,7 @@ struct LocalTaskCenter<Destination: View>: View {
         let content = Group {
             if let (chat, key) = origin {
                 NavigationLink { destination(chat, key) } label: { sendLabel(row) }
-                    .accessibilityHint("定位原消息，不标记已读")
+                    .accessibilityHint("定位原消息")
             } else { sendLabel(row) }
         }
         .contextMenu {

@@ -11,8 +11,8 @@ final class MiniProgramContractTests: XCTestCase {
     typealias Coordinator = MiniProgramDualRuntimeCoordinator
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
-    private func makeHost(bridge: @escaping MiniProgramBridgeHandler) -> (MiniProgramRuntimeState, MiniProgramHostPermissions) {
-        let launch = MiniProgramLaunchInfo(appId: "wx_test_contract")
+    private func makeHost(account: String? = nil, bridge: @escaping MiniProgramBridgeHandler) -> (MiniProgramRuntimeState, MiniProgramHostPermissions) {
+        let launch = MiniProgramLaunchInfo(appId: "wx_test_contract", accountUsername: account)
         let session = MiniProgramSessionHandle(sessionId: "unit", bootUrl: "wxapp://wx_test_contract",
                                                launchInfo: launch, metadata: .init(), appConfig: .init())
         let state = MiniProgramRuntimeState(launch: launch)
@@ -118,6 +118,30 @@ final class MiniProgramContractTests: XCTestCase {
         XCTAssertNil(Coordinator.requiredScope("operateRecorder", params: ["operationType":"stop"]))
     }
 
+    func testClassicServiceIconUsesOnlyPackageGlyphWhenRemoteFontIsBlocked() throws {
+        let sample = #"""
+            @font-face{font-family:iconfont;src:url(\x22//fonts.example/a.woff2\x22)}
+            icon-kefu:before{content:\x22\\e62d\x22}
+            @font-face{font-family:l-iconfont;src:url(\x22data:font/woff2;base64,d09GMg==\x22)}
+            l-icon-customer-service:before{content:\x22\\e60f\x22}
+            """#
+        var metadata = MiniProgramMetadata()
+        func renderer() -> MiniProgramWebRenderer {
+            .init(route: "pages/home", root: "", requested: nil, config: [:], policy: .init(metadata))
+        }
+        // The test uses only the WOFF2 header. WebKit must load the full font
+        // before the renderer installs an override.
+        let icon = try XCTUnwrap(renderer().packagedServiceIcon(in: sample))
+        XCTAssertEqual(icon.glyph, "\u{e60f}")
+        XCTAssertEqual(icon.font, "d09GMg==")
+        for invalid in [("d09GMg==", "AAAA"), ("e60f", "0041"), ("icon-kefu", "icon-other"),
+                        ("data:font/woff2", "https://fonts.example/b")] {
+            XCTAssertNil(renderer().packagedServiceIcon(in: sample.replacingOccurrences(of: invalid.0, with: invalid.1)))
+        }
+        metadata.downloadDomains = ["https://fonts.example"]
+        XCTAssertNil(renderer().packagedServiceIcon(in: sample))
+    }
+
     func testNetworkPolicyRoutesAndRedirects() async throws {
         var meta = MiniProgramMetadata(appId: "wx_test")
         meta.requestDomains = ["https://api.example.org"]
@@ -135,6 +159,9 @@ final class MiniProgramContractTests: XCTestCase {
         XCTAssertFalse(policy.allows(URL(string: "https://cdn.example.org/abc")!, for: .download))
         XCTAssertTrue(policy.allows(URL(string: "https://cdn.example.org:8443/abc")!, for: .download))
         let csp = policy.pageContentPolicy
+        XCTAssertTrue(csp.components(separatedBy: "; ").contains("upgrade-insecure-requests"))
+        XCTAssertFalse(csp.contains("http:"))
+        XCTAssertFalse(policy.allows(URL(string: "http://cdn.example.org:8443/company.jpg")!, for: .download))
         XCTAssertTrue(csp.contains("img-src wxapp: wxfile: data: blob: https://cdn.example.org:8443"))
         XCTAssertTrue(csp.contains("connect-src wxapp: wxfile: data: blob:;"))
         XCTAssertFalse(csp.contains("api.example.org"))
@@ -255,6 +282,89 @@ final class MiniProgramContractTests: XCTestCase {
                 XCTAssertEqual(payload["missing"] as? String, "ban")
             }
             await fulfillment(of: [commitOnce], timeout: 1)
+        }
+    }
+
+    func testSubscriptionRememberedPerTemplateStillChecksMetadataAndCommitsOncePerRequest() async throws {
+        let lookups = expectation(description: "read each time")
+        let commits = expectation(description: "one receipt per request")
+        for check in [lookups, commits] {
+            check.expectedFulfillmentCount = 2
+            check.assertForOverFulfill = true
+        }
+        let bridge: MiniProgramBridgeHandler = { _, method, raw in
+            XCTAssertEqual(method, "operateWXData")
+            let args = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])?["data"] as? [String: Any]
+            let request = args?["data"] as? [String: Any]
+            if request?["ActionType"] as? Int == 1 {
+                lookups.fulfill()
+                return .init(ok: true, resultJSON: #"{"errMsg":"operateWXData:ok","data":{"err_code":0,"InfoList":[{"TemplateId":"A","Title":"优惠券领取提醒","TemplateType":1},{"TemplateId":"B","Title":"配送提醒","TemplateType":3}]}}"#)
+            }
+            let ui = request?["UIData"] as? [String: Any]
+            XCTAssertEqual(ui?["OpType"] as? Int, 1)
+            let rows = ui?["UIItem"] as? [[String: Any]]
+            XCTAssertEqual(rows?.compactMap { $0["TemplateId"] as? String }, ["A", "B"])
+            XCTAssertEqual(rows?.compactMap { $0["ChooseStatus"] as? Int }, [1, 0])
+            commits.fulfill()
+            return .init(ok: true, resultJSON: #"{"errMsg":"operateWXData:ok","data":{"err_code":0}}"#)
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        for first in [true, false] {
+            let (state, host) = makeHost(account: "account", bridge: bridge)
+            defer { host.stop() }
+            let task = Task { await host.subscribe(["tmplIds": ["A", "B"]]) }
+            if first {
+                for _ in 0..<100 where state.hostConsent == nil { try await Task.sleep(for: .milliseconds(5)) }
+                let prompt = try XCTUnwrap(state.hostConsent)
+                XCTAssertTrue(prompt.canRemember)
+                XCTAssertEqual(prompt.subscriptions.map(\.id), ["A", "B"])
+                host.resolve(id: prompt.id, allowed: true, selected: ["A"], remember: true)
+                host.resolve(id: prompt.id, allowed: false, remember: true)
+            } else {
+                try await Task.sleep(for: .milliseconds(50))
+                XCTAssertNil(state.hostConsent)
+                if let prompt = state.hostConsent { host.resolve(id: prompt.id, allowed: false) }
+            }
+            let response = await task.value
+            let parsed = try XCTUnwrap(MiniProgramHostPermissions.object(response))
+            XCTAssertEqual(parsed["A"] as? String, "accept")
+            XCTAssertEqual(parsed["B"] as? String, "reject")
+            XCTAssertEqual(state.rememberedSubscriptions["A"]?.allowed, true)
+            XCTAssertEqual(state.rememberedSubscriptions["B"]?.allowed, false)
+        }
+        await fulfillment(of: [lookups, commits], timeout: 1)
+    }
+
+    func testSubscriptionOptInReceiptTemplateChangesAndReset() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (type, remember, confirmed, allowed) in [
+            (1, false, true, true), (1, true, false, true), (1, true, true, false),
+            (3, true, true, true), (3, true, true, false)
+        ] {
+            let (state, host) = makeHost(account: "account") { _, _, raw in
+                let args = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])?["data"] as? [String: Any]
+                let request = args?["data"] as? [String: Any]
+                if request?["ActionType"] as? Int == 1 {
+                    return .init(ok: true, resultJSON: #"{"errMsg":"operateWXData:ok","data":{"err_code":0,"InfoList":[{"TemplateId":"A","Title":"领取提醒","TemplateType":\#(type)}]}}"#)
+                }
+                let ui = request?["UIData"] as? [String: Any]
+                XCTAssertEqual(ui?["OpType"] as? Int, allowed ? 1 : 2)
+                return .init(ok: true, resultJSON: #"{"errMsg":"operateWXData:ok","data":{"err_code":\#(confirmed ? 0 : 7)}}"#)
+            }
+            defer { host.stop() }
+            let task = Task { await host.subscribe(["tmplIds": ["A"], "remember": true]) }
+            for _ in 0..<100 where state.hostConsent == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let prompt = try XCTUnwrap(state.hostConsent)
+            XCTAssertTrue(state.rememberedSubscriptions.isEmpty)
+            host.resolve(id: prompt.id, allowed: allowed, remember: remember)
+            let result = await task.value
+            XCTAssertEqual(result.contains(":ok"), confirmed)
+            XCTAssertEqual(state.rememberedSubscriptions["A"]?.allowed, remember && confirmed ? allowed : nil)
+            if type == 3 && allowed { host.forgetSubscription("A") }
+            if type == 3 && !allowed {
+                XCTAssertTrue(host.reset())
+                XCTAssertTrue(state.rememberedSubscriptions.isEmpty)
+            }
         }
     }
 

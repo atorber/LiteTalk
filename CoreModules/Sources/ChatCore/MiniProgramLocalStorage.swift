@@ -68,11 +68,13 @@ public final class MiniProgramKVStore: @unchecked Sendable {
         setBatch(storageId: storageId, values: [(key, data, dataType)])
     }
 
-    func setBatch(storageId: Int, values: [(String, String, String)]) -> Bool {
-        guard !values.isEmpty, values.count <= 10_000 else { return false }
+    func setBatch(storageId: Int, values: [(String, String, String)],
+                  resetting: Bool = false, deleting: Set<String> = [], durable: Bool = false) -> Bool {
+        guard !values.isEmpty || resetting || !deleting.isEmpty, values.count <= 10_000 else { return false }
         return lock.withLock {
             let bid = String(storageId)
-            var next = buckets[bid] ?? [:]
+            var next = resetting ? [:] : buckets[bid] ?? [:]
+            for key in deleting { next.removeValue(forKey: key) }
             for (key, content, type) in values {
                 guard !key.isEmpty, key.utf8.count <= 1024, type.utf8.count <= 64,
                       content.utf8.count <= 1_048_576 else { return false }
@@ -86,8 +88,17 @@ public final class MiniProgramKVStore: @unchecked Sendable {
                 total += key.utf8.count + value.data.utf8.count
                 guard total <= maxBytes else { return false }
             }
+            let previous = buckets[bid]
             buckets[bid] = next
-            scheduleSaveLocked()
+            if durable {
+                // A lifecycle save only succeeds once its atomic replacement
+                // has completed. Retain earlier buffered writes on failure.
+                guard saveLocked() else { buckets[bid] = previous; return false }
+                saveWorkItem?.cancel()
+                saveWorkItem = nil
+            } else {
+                scheduleSaveLocked()
+            }
             return true
         }
     }
@@ -147,6 +158,15 @@ public final class MiniProgramKVStore: @unchecked Sendable {
         return (keys, kb, maxBytes / 1024)
     }
 
+    func flushPendingWrites() {
+        lock.withLock {
+            guard let pending = saveWorkItem else { return }
+            pending.cancel()
+            saveWorkItem = nil
+            saveLocked()
+        }
+    }
+
     public func flushSync() {
         lock.withLock {
             saveWorkItem?.cancel()
@@ -155,10 +175,12 @@ public final class MiniProgramKVStore: @unchecked Sendable {
         }
     }
 
-    private func saveLocked() {
-        if let encoded = try? JSONEncoder().encode(buckets) {
-            try? encoded.write(to: fileURL, options: .atomic)
-        }
+    @discardableResult
+    private func saveLocked() -> Bool {
+        do {
+            try JSONEncoder().encode(buckets).write(to: fileURL, options: .atomic)
+            return true
+        } catch { return false }
     }
 
     private func scheduleSaveLocked() {
@@ -390,19 +412,48 @@ public final class MiniProgramFileSystem: @unchecked Sendable {
         return fileAPIs.contains(event) || ["getSavedFileList","getSavedFileInfo","removeSavedFile","getFileInfo","readZipEntry","unzip"].contains(event)
     }
 
-    func dispatch(_ event: String, json: String, reply: @escaping @Sendable (String) -> Void) {
+    func dispatch(_ event: String, json: String, game: Bool = false, reply: @escaping @Sendable (String) -> Void) {
         let stamp = lock.withLock { generation }
         fileQueue.async { [weak self] in
             guard let self, self.lock.withLock({ self.generation == stamp }) else { return }
-            let params = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String:Any] ?? [:]
+            let params = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+            #if canImport(WebKit) && canImport(SwiftUI)
+            if game {
+                let value = MiniGameFiles.reply(event, params, on: self, synchronous: false)
+                guard self.lock.withLock({ self.generation == stamp }) else { return }
+                reply(value ?? #"{"errMsg":"\#(event):fail local file unavailable"}"#)
+                return
+            }
+            #endif
             let value = self.perform(event, params)
             guard self.lock.withLock({ self.generation == stamp }) else { return }
-            if let data = try? JSONSerialization.data(withJSONObject: value) { reply(String(decoding: data, as: UTF8.self)) }
-            else { reply(#"{"errMsg":"\#(event):fail invalid file result"}"#) }
+            if let data = try? JSONSerialization.data(withJSONObject: value) {
+                reply(String(decoding: data, as: UTF8.self))
+            } else {
+                reply(#"{"errMsg":"\#(event):fail invalid file result"}"#)
+            }
         }
     }
 
-    func perform(_ event: String, _ p: [String:Any]) -> [String:Any] {
+    #if canImport(WebKit) && canImport(SwiftUI)
+    /// Use the same per-session serial queue as asynchronous file calls. Do
+    /// not hold the main actor or let a cancelled invocation strand WebKit.
+    func gameFileReply(_ request: String) async -> String? {
+        let stamp = lock.withLock { generation }
+        return await withCheckedContinuation { continuation in
+            fileQueue.async { [weak self] in
+                guard let self, self.lock.withLock({ self.generation == stamp }) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let result = MiniGameFiles.perform(request, on: self)
+                continuation.resume(returning: self.lock.withLock { self.generation == stamp } ? result : nil)
+            }
+        }
+    }
+    #endif
+
+    func perform(_ event: String, _ p: [String: Any], readLimit: Int? = nil) -> [String: Any] {
         var method = event.hasSuffix("Sync") ? String(event.dropLast(4)) : event
         if method.hasPrefix("fs_") { method.removeFirst(3) }
         let path = p["filePath"] as? String ?? ""
@@ -412,17 +463,18 @@ public final class MiniProgramFileSystem: @unchecked Sendable {
         let position = p["position"] as? Int
         let length = p["length"] as? Int
         let offset = p["offset"] as? Int ?? 0
-        let buffers = p["__nativeBuffers__"] as? [[String:Any]]
-        for key in ["position","offset","length"] {
+        let buffers = p["__nativeBuffers__"] as? [[String: Any]]
+        for key in ["position", "offset", "length"] {
             if let number = p[key], !(number is NSNull), number as? Int == nil {
-                return ["errMsg":"\(event):fail invalid \(key)"]
+                return ["errMsg": "\(event):fail invalid \(key)"]
             }
         }
-        var out: [String:Any]
+        var out: [String: Any]
         switch method {
         case "access": out = access(path: p["path"] as? String ?? "")
         case "stat": out = stat(path: p["path"] as? String ?? "", recursive: recursive)
-        case "readFile": out = readFile(path:path, encoding:encoding, position:position, length:length)
+        case "readFile":
+            out = readFile(path: path, encoding: encoding, position: position, length: length, readLimit: readLimit)
         case "writeFile", "appendFile":
             out = writeFile(path:path, dataString:p["data"] as? String, nativeBuffers:buffers,
                             encoding:encoding, append:method == "appendFile")
@@ -557,21 +609,45 @@ public final class MiniProgramFileSystem: @unchecked Sendable {
     }
 
     public func readFile(path: String, encoding: String?, position: Int? = nil, length: Int? = nil) -> [String: Any] {
+        readFile(path: path, encoding: encoding, position: position, length: length, readLimit: nil)
+    }
+
+    private func readFile(path: String, encoding: String?, position: Int?, length: Int?, readLimit: Int?) -> [String:
+        Any]
+    {
         guard let res = resolve(path) else {
             return ["errMsg": "readFile:fail no such file or directory, open '\(path)'", "errno": 1300002]
         }
-        let rawData: Data? = switch res {
-        case .local(let url, _): try? Data(contentsOf: url)
-        case .package(let pkgPath): packageRead(pkgPath)
+        let rawData: Data?
+        var start = position ?? 0
+        switch res {
+        case .local(let url, _):
+            if let readLimit {
+                guard let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                    info.isRegularFile == true, let size = info.fileSize, (0...size).contains(start),
+                    (length ?? 0) >= 0, let file = try? FileHandle(forReadingFrom: url)
+                else { return ["errMsg": "readFile:fail invalid file or offset"] }
+                defer { try? file.close() }
+                let count = min(length ?? size, size - start)
+                guard count <= readLimit else { return ["errMsg": "readFile:fail read too large"] }
+                do {
+                    try file.seek(toOffset: UInt64(start))
+                    rawData = try file.read(upToCount: count) ?? Data()
+                    start = 0
+                } catch { return ["errMsg": "readFile:fail read error"] }
+            } else {
+                rawData = try? Data(contentsOf: url)
+            }
+        case .package(let pkgPath): rawData = packageRead(pkgPath)
         }
         guard var data = rawData else {
             return ["errMsg": "readFile:fail no such file or directory, open '\(path)'", "errno": 1300002]
         }
-        let start = position ?? 0
         guard start >= 0, start <= data.count, (length ?? 0) >= 0 else {
             return ["errMsg": "readFile:fail invalid position or length", "errno": 1300022]
         }
         let count = min(length ?? data.count, data.count - start)
+        if let readLimit, count > readLimit { return ["errMsg": "readFile:fail read too large"] }
         if start != 0 || count != data.count { data = data.subdata(in: start..<(start + count)) }
         if let enc = encoding?.lowercased(), !enc.isEmpty {
             if let str = Self.decodeData(data, encoding: enc) {

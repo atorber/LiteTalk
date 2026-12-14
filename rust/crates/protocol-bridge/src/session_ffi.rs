@@ -647,6 +647,58 @@ struct LanPairingInput {
     scanner: Ipv4Addr,
 }
 
+// Keep the operation policy immutable across resume -> device -> QR.
+// An iOS profile supplies the actual device identity, never the UI.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum LoginStrategy {
+    #[default]
+    Auto,
+    SavedDevice,
+    Qr,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+struct LoginOptions {
+    strategy: LoginStrategy,
+    allow_qr: bool,
+    timeout_seconds: u16,
+    computer_name: Option<String>,
+}
+
+impl Default for LoginOptions {
+    fn default() -> Self {
+        Self {
+            strategy: LoginStrategy::Auto,
+            allow_qr: true,
+            timeout_seconds: 300,
+            computer_name: None,
+        }
+    }
+}
+
+impl LoginOptions {
+    fn permits(&self, action: &Request) -> bool {
+        (10..=900).contains(&self.timeout_seconds)
+            && self.computer_name.as_ref().is_none_or(|name| {
+                !name.trim().is_empty() && name.len() <= 100 && !name.chars().any(char::is_control)
+            })
+            && match action {
+                Request::Resume { .. } => self.strategy == LoginStrategy::Auto,
+                Request::BeginSavedDevice { .. } => self.strategy != LoginStrategy::Qr,
+                Request::Begin { qr_refreshes, .. } => {
+                    self.allow_qr && self.strategy != LoginStrategy::SavedDevice && *qr_refreshes <= 3
+                }
+                _ => false,
+            }
+    }
+}
+
+fn default_qr_refreshes() -> u8 {
+    3
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -906,11 +958,18 @@ enum Request {
         url: String,
     },
     Begin {
+        login_options: Option<LoginOptions>,
+        login_remaining_ms: Option<u32>,
         lan: Option<LanPairingInput>,
-        #[serde(default)]
+        #[serde(default = "default_qr_refreshes")]
         qr_refreshes: u8,
+        #[serde(default)]
+        reuse_saved: bool,
     },
-    BeginSavedDevice {},
+    BeginSavedDevice {
+        login_options: Option<LoginOptions>,
+        login_remaining_ms: Option<u32>,
+    },
     Poll {},
     Finish {},
     AcceptDiscovered {
@@ -920,9 +979,12 @@ enum Request {
     Remember {},
     Forget {},
     Resume {
+        login_options: Option<LoginOptions>,
+        login_remaining_ms: Option<u32>,
         #[serde(default)]
         cursor: Vec<u8>,
     },
+    RenewRejected { account: String },
     Logout {
         account: String,
         operation: String,
@@ -995,6 +1057,8 @@ enum Request {
     ForegroundSync {
         generation: u64,
         cursor: Vec<u8>,
+        #[serde(default)]
+        recover_short: bool,
     },
     PassiveSync {
         generation: u64,
@@ -1227,6 +1291,7 @@ struct DiscoveredPhone {
 pub struct XMNativeSession {
     runtime: tokio::runtime::Runtime,
     state: Mutex<SessionState>,
+    login_options: OnceLock<LoginOptions>,
     scene: Mutex<SceneParking>,
     allowed: Arc<AtomicBool>,
     vault: Option<Arc<Remembered>>,
@@ -1389,6 +1454,7 @@ impl XMNativeSession {
                 .build()
                 .ok()?,
             state: Mutex::new(state),
+            login_options: OnceLock::new(),
             scene: Mutex::default(),
             allowed: Arc::new(AtomicBool::new(true)),
             vault: None,
@@ -1439,7 +1505,7 @@ impl XMNativeSession {
             }
         };
         if !crate::session_vault::same_device(previous, &accepted) {
-            return Err(problem("account_mismatch"));
+            return Err(pairing_account_mismatch(self.direct_cdn, &accepted.own_username));
         }
         if accepted.validate().is_err() || accepted.auto_auth_key.is_empty() {
             return Err(problem("login_exchange_unverified"));
@@ -1456,6 +1522,7 @@ impl XMNativeSession {
             .map(str::to_owned)
             .map_err(session_problem)
             .and_then(|account| {
+                pairing.check_deadline().map_err(session_problem)?;
                 vault
                     .replace_after_device_approval(previous, &accepted)
                     .map_err(vault_problem)?;
@@ -1463,7 +1530,9 @@ impl XMNativeSession {
             });
         match result {
             Ok(account) => {
-                session.enable_direct_cdn(self.allowed.clone());
+                if self.direct_cdn {
+                    session.enable_direct_cdn(self.allowed.clone());
+                }
                 Ok((session, account))
             }
             Err(reply) => {
@@ -1622,6 +1691,10 @@ impl XMNativeSession {
             Ok(session) => session,
             Err(error) => return session_problem(error),
         };
+        if let Err(error) = staged.pairing.check_deadline() {
+            *state = SessionState::Closed;
+            return session_problem(error);
+        }
         if let Err(error) = vault.remember_new(&staged.accepted) {
             return vault_problem(error);
         }
@@ -1653,9 +1726,10 @@ impl XMNativeSession {
             return problem("invalid_state");
         };
         let pending = session.reserve_logout();
-        let cleared = self.remembered().is_none_or(|vault| vault.forget().is_ok());
+        let fence = self.remembered().map_or(Ok(true), |vault| vault.fence_logout());
+        let cleared = matches!(fence, Ok(true));
         let result = match pending {
-            Ok(terminal) if cleared && self.is_allowed() => {
+            Ok(terminal) if fence.is_ok() && self.is_allowed() => {
                 let allowed = self.allowed.clone();
                 let handed_off = Arc::new(AtomicBool::new(false));
                 let guard = handed_off.clone();
@@ -1698,6 +1772,7 @@ impl XMNativeSession {
         scope: Option<Arc<AtomicBool>>,
         generation: Option<(u64, Option<u64>)>,
         long_only: bool,
+        recover_short: bool,
     ) -> Value {
         let SessionState::Active(session) = state else {
             return problem("invalid_state");
@@ -1708,7 +1783,11 @@ impl XMNativeSession {
             session.bind_call_installation(installation);
         }
         let (result, transport) = self.runtime.block_on(async {
-            let batch = if let Some((generation, _)) = generation {
+            // A scheduled recovery read uses the same account, cursor and
+            // foreground permit. Never switch a passive request to short link.
+            let batch = if recover_short && !long_only {
+                None
+            } else if let Some((generation, _)) = generation {
                 self.foreground.sync_page(generation, cursor).await
             } else {
                 None
@@ -1737,9 +1816,14 @@ impl XMNativeSession {
             )
         });
         match result {
+            Ok(data) if current() && data.len() > MAX_REPLY.saturating_sub(128) => {
+                json!({"kind":"error","error":"sync_size","syncTransport":transport})
+            }
             Ok(data) if current() => match serde_json::from_slice::<Value>(&data) {
                 Ok(page) => json!({"kind":"page","page":page,"syncTransport":transport}),
-                Err(_) => problem("invalid_page"),
+                Err(_) => {
+                    json!({"kind":"error","error":"sync_encode","syncTransport":transport})
+                }
             },
             _ if !current() => problem("cancelled"),
             Err(error) => {
@@ -2666,8 +2750,34 @@ impl XMNativeSession {
         };
         drop(scene);
 
+        // Start before vault I/O, even if a missing record immediately
+        // redirects this same owner to QR. Never reset on a fallback.
+        if let Request::Resume { login_options, login_remaining_ms, .. }
+        | Request::BeginSavedDevice { login_options, login_remaining_ms }
+        | Request::Begin { login_options, login_remaining_ms, .. } = &request
+        {
+            let SessionState::Ready(connector, label) = &mut *state else {
+                return problem("invalid_state");
+            };
+            let policy = login_options.clone().unwrap_or_default();
+            if !policy.permits(&request)
+                || self.login_options.get().is_some_and(|original| *original != policy)
+                || (!self.direct_cdn && policy.computer_name.is_some())
+            {
+                return problem("invalid_configuration");
+            }
+            let policy = self.login_options.get_or_init(|| policy);
+            if let Err(error) = connector.limit_login(policy.timeout_seconds, *login_remaining_ms) {
+                *state = SessionState::Closed;
+                return session_problem(error);
+            }
+            if let Some(name) = &policy.computer_name {
+                label.clone_from(name);
+            }
+        }
+
         match request {
-            Request::Begin { lan, qr_refreshes } => {
+            Request::Begin { lan, qr_refreshes, reuse_saved, .. } => {
                 if !matches!(&*state, SessionState::Ready(_, _)) {
                     return problem("invalid_state");
                 }
@@ -2686,6 +2796,27 @@ impl XMNativeSession {
                     Ok(scope) => scope,
                     Err(_) => return problem("lan_configuration"),
                 };
+                // Never accept key material from Swift. Recheck this exact vault
+                // at exchange time and replace it only after verified approval.
+                let previous = if reuse_saved {
+                    if self.discovery_seed.is_some() {
+                        return problem("invalid_state");
+                    }
+                    let Some(vault) = self.remembered() else {
+                        return vault_problem(VaultError::Unavailable);
+                    };
+                    match vault.load() {
+                        Ok(state) => Some(state),
+                        Err(error) => return vault_problem(error),
+                    }
+                } else {
+                    if let Some(vault) = self.remembered() {
+                        if let Err(error) = vault.pin_before_qr() {
+                            return vault_problem(error);
+                        }
+                    }
+                    None
+                };
                 let SessionState::Ready(connector, label) =
                     std::mem::replace(&mut *state, SessionState::Closed)
                 else {
@@ -2695,7 +2826,7 @@ impl XMNativeSession {
                     tokio::select! {
                         biased;
                         _ = self.pairing_cancelled() => Err((SessionError::Terminal, "AUTH-QR-CANCELLED".to_string())),
-                        result = connector.request_pairing_diagnosed(&label) => result,
+                        result = connector.request_pairing_diagnosed(&label, previous) => result,
                     }
                 });
                 match result {
@@ -2719,11 +2850,11 @@ impl XMNativeSession {
                     }
                 }
             }
-            Request::BeginSavedDevice {} => {
+            Request::BeginSavedDevice { .. } => {
                 if !self.direct_cdn || self.discovery_seed.is_some() {
                     return problem("invalid_state");
                 }
-                let SessionState::Ready(connector, label) = &*state else {
+                let SessionState::Ready(connector, label) = &mut *state else {
                     return problem("invalid_state");
                 };
                 let Some(vault) = self.remembered() else {
@@ -2737,9 +2868,7 @@ impl XMNativeSession {
                     tokio::select! {
                         biased;
                         _ = self.pairing_cancelled() => Err((SessionError::Terminal, ConnectionStep::DeviceRequest)),
-                        result = tokio::time::timeout(Duration::from_secs(35),
-                            connector.request_saved_device(&accepted, label, self.allowed.clone())) =>
-                            result.unwrap_or(Err((SessionError::TransportUnavailable, ConnectionStep::DeviceRequest))),
+                        result = connector.request_saved_device(&accepted, label, self.allowed.clone()) => result,
                     }
                 });
                 if !self.is_allowed() {
@@ -2755,6 +2884,9 @@ impl XMNativeSession {
                         Err(code) => problem(code),
                     },
                     Err((SessionError::SavedDeviceTrustRejected, step)) => {
+                        if let Err(error) = connector.retain_qr_route(&accepted) {
+                            return session_problem(error);
+                        }
                         match vault.forget_rejected_device(&accepted) {
                             Ok(()) => connection_problem(
                                 SessionError::SavedDeviceTrustRejected,
@@ -2806,7 +2938,7 @@ impl XMNativeSession {
                             return problem("expired");
                         };
                         let (kind, remaining) = pairing_poll_status(
-                            pairing.saved_device().is_some(),
+                            pairing.is_device_approval(),
                             status,
                             scan,
                             approve,
@@ -2830,7 +2962,12 @@ impl XMNativeSession {
                         *state = SessionState::Closed;
                         problem("rejected")
                     }
-                    Err(error) => session_problem(error),
+                    Err(error) => {
+                        if error != SessionError::TransportUnavailable {
+                            *state = SessionState::Closed;
+                        }
+                        session_problem(error)
+                    }
                 }
             }
             Request::Finish {} => {
@@ -2845,7 +2982,7 @@ impl XMNativeSession {
                     return match reply {
                         Ok((session, account)) => {
                             *state = SessionState::Active(session);
-                            json!({"kind":"connected","account":account})
+                            json!({"kind":"connected","account":account,"savedLoginUpdated":true})
                         }
                         Err(reply) => {
                             *state = SessionState::Closed;
@@ -2933,7 +3070,7 @@ impl XMNativeSession {
                     Err(error) => vault_problem(error),
                 }
             }
-            Request::Resume { cursor } => {
+            Request::Resume { cursor, .. } => {
                 let Some(vault) = self.remembered() else {
                     return vault_problem(VaultError::Unavailable);
                 };
@@ -2950,7 +3087,7 @@ impl XMNativeSession {
                     }
                     Err(error) => return vault_problem(error),
                 };
-                let SessionState::Ready(connector, label) =
+                let SessionState::Ready(mut connector, label) =
                     std::mem::replace(&mut *state, SessionState::Closed)
                 else {
                     return problem("invalid_state");
@@ -2963,7 +3100,8 @@ impl XMNativeSession {
                     &label,
                     vault.clone(),
                     self.allowed.clone(),
-                    self.direct_cdn.then_some(cursor.as_slice()),
+                    &cursor,
+                    self.direct_cdn,
                 )) {
                     Ok(mut session) if self.is_allowed() => {
                         let Ok(account) = session.bound_account() else {
@@ -3015,6 +3153,21 @@ impl XMNativeSession {
                         }
                     }
                 }
+            }
+            Request::RenewRejected { account } => {
+                let SessionState::Active(session) = &*state else { return problem("invalid_state") };
+                if !self.direct_cdn || session.bound_account() != Ok(account.as_str()) {
+                    return problem("account_mismatch");
+                }
+                let Some(vault) = self.remembered() else { return problem("vault_missing") };
+                let result = self.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = self.pairing_cancelled() => "stale",
+                        result = session.renew_rejected(vault, self.allowed.clone()) => result,
+                    }
+                });
+                json!({"kind":"renewal","account":account,"renewalResult":result})
             }
             Request::Logout { account, operation } => self.logout(&mut state, &account, &operation),
             Request::AnswerCall {
@@ -3266,8 +3419,13 @@ impl XMNativeSession {
                 scene_read.as_ref().map(|read| read.1.clone()),
                 None,
                 false,
+                false,
             ),
-            Request::ForegroundSync { generation, cursor } => {
+            Request::ForegroundSync {
+                generation,
+                cursor,
+                recover_short,
+            } => {
                 let Some((scope, started_at)) = self.foreground.sync_permit(generation) else {
                     return problem("cancelled");
                 };
@@ -3277,6 +3435,7 @@ impl XMNativeSession {
                     Some(scope),
                     Some((generation, started_at)),
                     false,
+                    recover_short,
                 )
             }
             Request::PassiveSync { generation, cursor } => {
@@ -3289,6 +3448,7 @@ impl XMNativeSession {
                     Some(scope),
                     Some((generation, None)),
                     true,
+                    false,
                 )
             }
             Request::ForegroundHeartbeat { generation, cursor } => {
@@ -5298,6 +5458,8 @@ fn session_problem(error: SessionError) -> Value {
     problem(match error {
         SessionError::InvalidConfiguration => "invalid_configuration",
         SessionError::Terminal => "invalid_state",
+        SessionError::PairingExpired => "expired",
+        SessionError::LoginPollFailed => "login_poll_failed",
         SessionError::NotApproved => "not_approved",
         SessionError::AccountMismatch => "account_mismatch",
         SessionError::TransportUnavailable => "transport_unavailable",
@@ -5306,6 +5468,7 @@ fn session_problem(error: SessionError) -> Value {
         SessionError::UnsupportedConfirmation => "unsupported_confirmation",
         SessionError::LanConfirmationFailed => "lan_confirmation_failed",
         SessionError::InvalidPage => "invalid_page",
+        SessionError::SyncPage(reason) => reason,
         SessionError::MediaUnavailable => "media_unavailable",
         SessionError::MediaExpired => "media_expired",
         SessionError::MediaIntegrity => "media_integrity",
@@ -6707,6 +6870,17 @@ pub unsafe extern "C" fn xm_session_fetch_sticker(
     raw_reply(result.ok(), crate::stickers::MAX_DOWNLOAD)
 }
 
+/// Local draft check. Use the same limits as chat send and Saved, without a session.
+/// # Safety
+/// Keep the declared input readable for this call.
+#[no_mangle]
+pub unsafe extern "C" fn xm_sticker_can_send(input: *const u8, len: usize) -> u8 {
+    u8::from(
+        unsafe { checked_bytes(input, len, crate::stickers::MAX_GIF) }
+            .is_some_and(|bytes| crate::stickers::valid_image(bytes, true)),
+    )
+}
+
 /// Decode a bounded still from already verified sticker bytes; never
 /// substitute the converted bytes for the caller's original.
 /// # Safety
@@ -7103,7 +7277,7 @@ pub unsafe extern "C" fn xm_session_suspend_for_call_pip(
         handle.is_allowed()
             && session
                 .voice_call(id, generation)
-                .is_some_and(|call| call.can_enter_picture_in_picture())
+                .is_some_and(|call| call.can_enter_background_media())
             && handle
                 .foreground
                 .suspend_for_picture_in_picture(generation, id),
@@ -7171,6 +7345,27 @@ mod tests {
             Some(Request::WebA8Key { generation: 1, scene: 1, ref url, .. })
                 if url == "https://mp.weixin.qq.com/s/abc"
         ));
+    }
+
+    #[test]
+    fn sync_recovery_is_opt_in_and_foreground_only() {
+        let control = |action: &str, recover| {
+            let mut value = json!({"action":action,"generation":7,"cursor":[1,2]});
+            if recover {
+                value["recover_short"] = json!(true);
+            }
+            decode_control(value.to_string().as_bytes())
+        };
+        for enabled in [false, true] {
+            assert!(matches!(
+                control("foreground_sync", enabled),
+                Some(Request::ForegroundSync { generation: 7, cursor, recover_short })
+                    if cursor == [1, 2] && recover_short == enabled
+            ));
+        }
+        assert!(control("passive_sync", true).is_none());
+        assert!(control("passive_sync", false).is_some());
+        assert_eq!(session_problem(SessionError::SyncPage("sync_add"))["error"], "sync_add");
     }
 
     #[test]
@@ -7415,22 +7610,28 @@ mod tests {
     }
 
     #[test]
-    fn pairing_renewal_is_opt_in_and_invalid_budget_does_not_consume_connector() {
+    fn pairing_renewal_defaults_to_auto_and_invalid_budget_does_not_consume_connector() {
         let old: Request = serde_json::from_str(r#"{"action":"begin"}"#).unwrap();
         assert!(matches!(
             old,
             Request::Begin {
+                login_options: None,
+                login_remaining_ms: None,
                 lan: None,
-                qr_refreshes: 0
+                qr_refreshes: 3,
+                reuse_saved: false
             }
         ));
-        let opted_in: Request =
-            serde_json::from_str(r#"{"action":"begin","qr_refreshes":3}"#).unwrap();
+        let manual: Request =
+            serde_json::from_str(r#"{"action":"begin","qr_refreshes":0}"#).unwrap();
         assert!(matches!(
-            opted_in,
+            manual,
             Request::Begin {
+                login_options: None,
+                login_remaining_ms: None,
                 lan: None,
-                qr_refreshes: 3
+                qr_refreshes: 0,
+                reuse_saved: false
             }
         ));
         let candidate: Request =
@@ -7448,10 +7649,96 @@ mod tests {
         let owner = XMNativeSession::new(SessionState::Ready(connector, "fixture".into())).unwrap();
         // No connection occurs: validation precedes consumption of Ready.
         assert_eq!(owner.call(candidate), problem("invalid_configuration"));
+        let reuse: Request = serde_json::from_str(
+            r#"{"action":"begin","qr_refreshes":3,"reuse_saved":true}"#,
+        )
+        .unwrap();
+        assert_eq!(owner.call(reuse), problem("vault_unavailable"));
+        assert!(serde_json::from_str::<Request>(
+            r#"{"action":"begin","reuse_saved":true,"key_info":[1]}"#
+        )
+        .is_err());
         assert!(matches!(
             &*owner.state.lock().unwrap(),
             SessionState::Ready(_, _)
         ));
+    }
+
+    #[test]
+    fn pairing_strategy_and_timeout_match_core_before_network() {
+        use LoginStrategy::*;
+        let action = |name| serde_json::from_value::<Request>(json!({"action":name})).unwrap();
+        for (strategy, allow_qr, restore, saved, qr) in [
+            (Auto, true, true, true, true),
+            (Auto, false, true, true, false),
+            (SavedDevice, true, false, true, false),
+            (SavedDevice, false, false, true, false),
+            (Qr, true, false, false, true),
+            (Qr, false, false, false, false),
+        ] {
+            let policy = LoginOptions { strategy, allow_qr, ..Default::default() };
+            assert_eq!(policy.permits(&action("resume")), restore);
+            assert_eq!(policy.permits(&action("begin_saved_device")), saved);
+            assert_eq!(policy.permits(&action("begin")), qr);
+        }
+        let mut policy = LoginOptions::default();
+        assert_eq!(policy.timeout_seconds, 300);
+        for seconds in [0, 9, 10, 300, 900, 901] {
+            policy.timeout_seconds = seconds;
+            assert_eq!(policy.permits(&action("begin")), (10..=900).contains(&seconds));
+        }
+        policy.timeout_seconds = 900;
+        for (name, valid) in [("a".repeat(100), true), ("名".repeat(34), false),
+                              (" ".into(), false), ("bad\nname".into(), false)] {
+            policy.computer_name = Some(name);
+            assert_eq!(policy.permits(&action("begin")), valid);
+        }
+    }
+
+    #[test]
+    fn pairing_cannot_enable_qr_or_extend_timeout_during_a_login() {
+        let options = NativeOptions::default();
+        let pins = ApprovedTcp::new([
+            (options.short_host.clone(), "192.0.2.1:80".parse().unwrap()),
+            (options.long_host.clone(), "192.0.2.2:80".parse().unwrap()),
+        ]).unwrap();
+        let connector = NativeConnector::with_approved_tcp(
+            options, pins, DeviceProfile::generate("synthetic-only".into()).unwrap(), "fixture".into()
+        ).unwrap();
+        let owner = XMNativeSession::new(SessionState::Ready(connector, "test".into())).unwrap();
+        let request = |action, allow, seconds| serde_json::from_value::<Request>(json!({
+            "action": action,
+            "login_options": {"strategy":"auto","allow_qr":allow,"timeout_seconds":seconds}
+        })).unwrap();
+        assert_eq!(owner.call(request("resume", false, 10)), problem("vault_unavailable"));
+        for invalid in [request("begin", false, 10), request("begin", true, 10), request("resume", false, 900)] {
+            assert_eq!(owner.call(invalid), problem("invalid_configuration"));
+        }
+    }
+
+    #[test]
+    fn pairing_login_deadline_applies_before_vault_access_on_every_entry() {
+        for action in ["resume", "begin_saved_device", "begin"] {
+            let options = NativeOptions::default();
+            let pins = ApprovedTcp::new([
+                (options.short_host.clone(), "192.0.2.1:80".parse().unwrap()),
+                (options.long_host.clone(), "192.0.2.2:80".parse().unwrap()),
+            ])
+            .unwrap();
+            let connector = NativeConnector::with_approved_tcp(
+                options,
+                pins,
+                DeviceProfile::generate("synthetic-only".into()).unwrap(),
+                "fixture".into(),
+            )
+            .unwrap();
+            let owner = XMNativeSession::new(SessionState::Ready(connector, "test".into())).unwrap();
+            let expired = json!({"action": action, "login_remaining_ms": 0});
+            assert_eq!(owner.call(serde_json::from_value(expired).unwrap()), problem("expired"));
+            assert!(matches!(&*owner.state.lock().unwrap(), SessionState::Closed));
+            let invalid = json!({"action": action, "login_remaining_ms": -1});
+            assert!(serde_json::from_value::<Request>(invalid).is_err());
+        }
     }
 
     #[test]
@@ -8450,7 +8737,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_logout_clears_local_credentials_before_transport_and_consumes_owner_once() {
+    fn terminal_logout_fences_retained_credentials_before_transport_and_consumes_owner_once() {
         use crate::session_vault::{
             tests::{accepted, Memory},
             Backend,
@@ -8464,8 +8751,8 @@ mod tests {
 
         struct VaultProbe {
             memory: Memory,
-            removed: AtomicBool,
-            fail_deletion: bool,
+            rotated: AtomicBool,
+            fail_fence: bool,
         }
         impl Backend for VaultProbe {
             fn status(&self, slot: &[u8; 64]) -> Result<(), VaultError> {
@@ -8475,15 +8762,14 @@ mod tests {
                 self.memory.read(slot)
             }
             fn write(&self, slot: &[u8; 64], patch: &[u8]) -> Result<(), VaultError> {
+                if self.memory.status(slot).is_ok() {
+                    if self.fail_fence { return Err(VaultError::Unavailable); }
+                    self.rotated.store(true, Ordering::Release);
+                }
                 self.memory.write(slot, patch)
             }
-            fn delete(&self, slot: &[u8; 64]) -> Result<(), VaultError> {
-                if self.fail_deletion {
-                    return Err(VaultError::Unavailable);
-                }
-                self.memory.delete(slot)?;
-                self.removed.store(true, Ordering::Release);
-                Ok(())
+            fn delete(&self, _: &[u8; 64]) -> Result<(), VaultError> {
+                panic!("logout is not forget")
             }
         }
         struct Closed {
@@ -8497,7 +8783,7 @@ mod tests {
                 _: u16,
                 _: Duration,
             ) -> TransportFuture<'a, anyhow::Result<Box<dyn AsyncByteStream>>> {
-                assert!(self.vault.removed.load(Ordering::Acquire));
+                assert!(self.vault.rotated.load(Ordering::Acquire));
                 self.starts.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async { Err(TransportError::Disconnected.into()) })
             }
@@ -8509,11 +8795,11 @@ mod tests {
         }
 
         let id = "80000000-1111-4222-8333-444444444444";
-        for fail_deletion in [false, true] {
+        for fail_fence in [false, true] {
             let backend = Arc::new(VaultProbe {
                 memory: Memory::default(),
-                removed: AtomicBool::new(false),
-                fail_deletion,
+                rotated: AtomicBool::new(false),
+                fail_fence,
             });
             let closed = Arc::new(Closed {
                 vault: backend.clone(),
@@ -8552,7 +8838,7 @@ mod tests {
                 send(&profile, id),
                 json!({"kind":"logout","logout":{
                     "account":profile,"operation":id,"outcome":"not_submitted",
-                    "credentialsCleared":!fail_deletion,"serviceCode":null
+                    "credentialsCleared":false,"serviceCode":null
                 }})
             );
             assert_eq!(send(&profile, id), problem("invalid_state"));
@@ -8562,9 +8848,9 @@ mod tests {
             );
             assert_eq!(
                 closed.starts.load(Ordering::Relaxed),
-                usize::from(!fail_deletion)
+                usize::from(!fail_fence)
             );
-            assert_eq!(vault.status().is_ok(), fail_deletion);
+            assert!(vault.status().is_ok());
         }
     }
 
@@ -8648,7 +8934,12 @@ mod tests {
                 socket.clone(),
                 Arc::new(SystemClock::new()),
             );
-            let saved = accepted();
+            let mut saved = accepted();
+            if matches!(failure, Failure::OtherService) {
+                // An alternate route must not cause a second device request.
+                saved.long_host = "sglong.wechat.com".into();
+                saved.short_host = "sgshort.wechat.com".into();
+            }
             let mut device = saved.device.clone();
             if wrong_device {
                 device.device_id[0] ^= 1;
@@ -8672,12 +8963,12 @@ mod tests {
             owner.direct_cdn = direct;
             if direct {
                 assert_eq!(
-                    owner.call(Request::BeginSavedDevice {}),
+                    owner.call(Request::BeginSavedDevice { login_options: None, login_remaining_ms: None }),
                     problem("vault_missing")
                 );
             }
             vault.remember(&saved).unwrap();
-            let reply = owner.call(Request::BeginSavedDevice {});
+            let reply = owner.call(Request::BeginSavedDevice { login_options: None, login_remaining_ms: None });
             assert_eq!(reply["error"], expected);
             if direct {
                 let diagnostic = match (wrong_device, failure) {
@@ -8704,6 +8995,9 @@ mod tests {
             pairing_poll_status(true, LoginStatus::Approved, 0, 44),
             ("approved", 44)
         );
+    }
+
+    fn test_pairing(deadline: std::time::Instant, status: &str) -> NativePairing {
         let now = wechat_protocol::wire::unix_time().unwrap();
         let attempt: wechat_protocol::LoginAttempt = serde_json::from_value(json!({
             "schema": 1,
@@ -8720,7 +9014,7 @@ mod tests {
             "key_version": 1,
             "long_host": "long.weixin.qq.com",
             "short_host": "short.weixin.qq.com",
-            "status": "pending",
+            "status": status,
             "key_info": [],
             "credential3": null,
             "credential4": null,
@@ -8737,10 +9031,36 @@ mod tests {
         let client =
             wechat_protocol::NativeClient::with_transport(options.clone(), transport.clone())
                 .unwrap();
-        let pairing =
-            crate::native_session::NativePairing::for_test(client, transport, options, attempt);
-        let reply = pairing_challenge(&pairing, "challenge").unwrap();
-        assert_eq!(reply["kind"], "challenge");
+        NativePairing::for_test(client, transport, options, attempt, deadline)
+    }
+
+    #[test]
+    fn pairing_remaining_time_caps_both_stages_and_rejects_expired_approval() {
+        use std::time::Instant;
+        let pairing = test_pairing(Instant::now() + Duration::from_secs(60), "pending");
+        for kind in ["challenge", "challenge_renewed"] {
+            let reply = pairing_challenge(&pairing, kind).unwrap();
+            assert_eq!(reply["kind"], kind);
+            let scan = reply["qrScanSeconds"].as_u64().unwrap();
+            assert!((1..=60).contains(&scan));
+            assert_eq!(reply["qrApprovalSeconds"], scan);
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let mut expired = test_pairing(Instant::now(), "pending");
+        expired.allow_renewal(PairingRenewal::new(3).unwrap());
+        assert_eq!(pairing_challenge(&expired, "challenge").unwrap_err(), "expired");
+        assert!(matches!(
+            rt.block_on(expired.poll(Arc::new(AtomicBool::new(true)))),
+            Err(SessionError::PairingExpired)
+        ));
+        assert!(expired.qr_png().is_none());
+        let mut approved = test_pairing(Instant::now(), "approved");
+        assert!(matches!(
+            rt.block_on(approved.finish_exchange()),
+            Err(SessionError::PairingExpired)
+        ));
+        assert!(approved.qr_png().is_none());
+        assert_eq!(session_problem(SessionError::PairingExpired)["error"], "expired");
     }
 
     #[test]
@@ -8826,7 +9146,7 @@ mod tests {
                 json!({"kind":"not_saved"})
             );
             assert_eq!(
-                owner.call(Request::Resume { cursor: vec![] }),
+                owner.call(Request::Resume { cursor: vec![], login_options: None, login_remaining_ms: None }),
                 problem("vault_missing")
             );
             assert_eq!(owner.call(Request::Remember {}), problem("invalid_state"));
@@ -8841,7 +9161,7 @@ mod tests {
             );
             assert_eq!(closed.0.load(Ordering::Relaxed), 0);
             if try_resume {
-                let reply = owner.call(Request::Resume { cursor: vec![] });
+                let reply = owner.call(Request::Resume { cursor: vec![], login_options: None, login_remaining_ms: None });
                 let (code, diagnostic) = if corrupt {
                     ("vault_invalid", None)
                 } else if wrong_device {
@@ -8860,7 +9180,7 @@ mod tests {
                 assert_eq!(reply["error"], code);
                 assert_eq!(reply["connectionDiagnosticCode"], json!(diagnostic));
                 assert_eq!(
-                    owner.call(Request::Resume { cursor: vec![] })["error"],
+                    owner.call(Request::Resume { cursor: vec![], login_options: None, login_remaining_ms: None })["error"],
                     if corrupt {
                         "vault_missing"
                     } else if wrong_device {
@@ -8894,12 +9214,15 @@ mod tests {
             );
             owner.close();
             assert_eq!(
-                owner.call(Request::Resume { cursor: vec![] }),
+                owner.call(Request::Resume { cursor: vec![], login_options: None, login_remaining_ms: None }),
                 problem("cancelled")
             );
         }
     }
 }
+
+#[path = "session_ffi_miniprogram.rs"]
+mod miniprogram_ffi;
 
 #[path = "session_ffi_moments.rs"]
 mod moments_media_ffi;

@@ -60,6 +60,14 @@ private enum OutboxChecks {
         let queued = disk.record(key)!
         precondition(queued.phase == .queued && queued.createdAt == UInt32(clock.timeIntervalSince1970))
         precondition(queued.clientID == TextDelivery.protocolID(for: queued.operation))
+        var admitted = queued
+        admitted.phase = .submitting
+        precondition(admitted.requestDigest != nil)
+        precondition(TextSubmission(delivery: admitted, body: "文本", confirmedRecipient: peer).matchesRequest)
+        precondition(!TextSubmission(delivery: admitted, body: "变更", confirmedRecipient: peer).matchesRequest)
+        precondition(!TextSubmission(delivery: admitted, body: "文本", confirmedRecipient: peer, mentions: ["new"]).matchesRequest)
+        precondition(queued.digest(body: "文本", quote: "1", mentions: ["a","bc"], everyone: false) !=
+                     queued.digest(body: "文本", quote: "1", mentions: ["ab","c"], everyone: false))
 
         let wrongAccount = RecordingDriver(account: "other", disk: disk, outcome: .simulated)
         let mismatch = await store.submitText(key, confirmedRecipient: peer, using: wrongAccount)
@@ -99,6 +107,12 @@ private enum OutboxChecks {
         precondition(returned && disk.record(correlated)?.serverID == "1002")
         precondition(reopened.history("demo_lin").filter { $0.body == "好呀，我看看时间。" }.count == 1)
 
+        let collision = reopened.enqueueText("collision receipt", to: "demo_lin", now: clock)!
+        let handled = await reopened.submitText(collision, confirmedRecipient: "demo_lin", using: native)
+        precondition(handled && disk.record(collision)?.phase == .needsReview &&
+                     disk.record(correlated)?.serverID == "1002" && native.attempts == 2)
+        let replayDuplicate = await reopened.submitText(collision, confirmedRecipient: "demo_lin", using: native)
+        precondition(!replayDuplicate && native.attempts == 2)
         let corruptReceipt = reopened.enqueueText("invalid receipt", to: peer, now: clock)!
         native.outcome = .accepted("+008")
         _ = await reopened.submitText(corruptReceipt, confirmedRecipient: peer, using: native)

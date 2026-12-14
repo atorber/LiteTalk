@@ -241,6 +241,25 @@ final class CallDeviceAudio {
     private var port: CallAudioPort?
     private var hasTap = false
     private var sessionActive = false
+    private(set) var interrupted = false
+    private(set) var paused = false
+
+    // Keep the room and its audio port; drop the old format, tap and converter.
+    func pauseForRecovery(interruption: Bool) -> Bool {
+        guard let port, port.active, port.mute(true) else { return false }
+        interrupted = interrupted || interruption
+        paused = true
+        detachGraph()
+        return true
+    }
+
+    func interruptionEnded() { interrupted = false }
+
+    func recover(playbackMuted: Bool) throws {
+        guard paused, !interrupted, let port, port.active else { throw CallAudioIssue.unavailable }
+        try startDuplex(using: port, playbackMuted: playbackMuted)
+        paused = false
+    }
     private var playback: CallPlaybackOutput?
 
     func startPreview() throws {
@@ -248,9 +267,9 @@ final class CallDeviceAudio {
         try start(port, capture: false)
     }
 
-    func startDuplex(using port: CallAudioPort) throws {
+    func startDuplex(using port: CallAudioPort, playbackMuted: Bool = false) throws {
         guard AVAudioApplication.shared.recordPermission == .granted else { throw CallAudioIssue.permission }
-        try start(port, capture: true)
+        try start(port, capture: true, playbackMuted: playbackMuted)
     }
 
     func mute(_ muted: Bool) -> Bool { port?.mute(muted) ?? false }
@@ -261,7 +280,7 @@ final class CallDeviceAudio {
         return true
     }
 
-    private func start(_ audio: CallAudioPort, capture: Bool) throws {
+    private func start(_ audio: CallAudioPort, capture: Bool, playbackMuted: Bool = false) throws {
         guard engine == nil, audio.active else { throw CallAudioIssue.unavailable }
         let engine = AVAudioEngine()
         self.engine = engine
@@ -269,7 +288,7 @@ final class CallDeviceAudio {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(capture ? .playAndRecord : .ambient,
-                                    mode: capture ? .voiceChat : .default, options: [])
+                                    mode: capture ? .voiceChat : .default, options: capture ? [.allowBluetooth] : [])
             try session.setActive(true)
             sessionActive = true
             if capture {
@@ -281,6 +300,7 @@ final class CallDeviceAudio {
                 hasTap = true
             }
             playback = try CallAudioGraph.installPlayback(audio, on: engine)
+            playback?.setMuted(playbackMuted)
             engine.prepare()
             try engine.start()
         } catch {
@@ -291,14 +311,20 @@ final class CallDeviceAudio {
 
     func stop() {
         port?.stop()
+        detachGraph()
+        port = nil
+        interrupted = false
+        paused = false
+        if sessionActive { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+        sessionActive = false
+    }
+
+    private func detachGraph() {
         if hasTap { engine?.inputNode.removeTap(onBus: 0) }
         engine?.stop()
         engine = nil
-        port = nil
         playback = nil
         hasTap = false
-        if sessionActive { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
-        sessionActive = false
     }
 }
 #endif

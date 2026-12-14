@@ -7,6 +7,49 @@ import os
 import Compression
 #endif
 
+/// The base library requests numbered chunks in pairs. Some packages put
+/// all shared declarations in common.app.js and omit the per-chunk common
+/// file. The matching executable must still exist in the same package.
+enum MiniProgramScriptBatch {
+    enum Layer: String { case service = ".appservice.js", view = ".webview.js" }
+
+    static func resolve(_ paths: [String], sources: [String?], layer: Layer,
+                        loadedEntries: Set<String> = []) -> [(String, String)]? {
+        guard (1...256).contains(paths.count), paths.count == sources.count else { return nil }
+        var result: [(String, String)] = []
+        var i = 0
+        while i < paths.count {
+            let path = paths[i]
+            if let source = sources[i], source.contains(where: { !$0.isWhitespace }) {
+                result.append((path, source))
+                i += 1
+                continue
+            }
+            guard sources[i] == nil, i + 1 < paths.count, path.utf8.count <= 512,
+                  path.range(of: #"^(?:\./|/)?(?:[A-Za-z0-9_-]+/)*(?:chunk_[0-9]+|__COMMON__)\.common\.js\z"#,
+                             options: .regularExpression) != nil,
+                  paths[i + 1] == String(path.dropLast(".common.js".count)) + layer.rawValue
+            else { return nil }
+
+            if path.hasSuffix("__COMMON__.common.js") {
+                // A virtual pair represents code already registered by this package's
+                // split entry. Never skip a partial pair or borrow another context's entry.
+                let prefix = path.dropLast("__COMMON__.common.js".count)
+                let root = "/" + prefix.split(separator: "/").filter { $0 != "." }.map { $0 + "/" }.joined()
+                let entry = layer == .service ? "appservice.app.js" : "webview.app.js"
+                guard sources[i + 1] == nil, loadedEntries.contains(root + "common.app.js"),
+                      loadedEntries.contains(root + entry) else { return nil }
+            } else {
+                guard let executable = sources[i + 1], executable.contains(where: { !$0.isWhitespace })
+                else { return nil }
+                result.append((paths[i + 1], executable))
+            }
+            i += 2
+        }
+        return result
+    }
+}
+
 /// Logic Layer host running official `WAServiceMainContext.js` + `WASubContext.js`
 /// inside a shared `JavaScriptCore` `JSVirtualMachine` on a dedicated serial queue.
 public final class MiniProgramServiceRuntime: @unchecked Sendable {
@@ -33,8 +76,10 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
     private let logger = Logger(subsystem: "dev.agentwechat.xiaomei", category: "MiniProgramService")
 
     private struct TimerEntry {
-        let timer: DispatchSourceTimer
         let callback: JSValue
+        let deadline: DispatchTime
+        let interval: TimeInterval?
+        var timer: DispatchSourceTimer?
     }
 
     private var vm: JSVirtualMachine?
@@ -45,11 +90,15 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
     private var subContextLibJS: String = ""
     private var timers: [Int: TimerEntry] = [:]
     private var nextTimerId: Int = 1
+    private var timersPaused = false
+    private var exitCheckpoint: MiniProgramExitState.Checkpoint?
+    private var timerGeneration: UInt64 = 0
     private var imageLoads: [UUID:(task:Task<Void,Never>, callback:JSValue)] = [:]
     private var tornDown = false
     private var scriptFaults: UInt64 = 0
     private var reportWorkerFault: (@Sendable () -> Void)?
     private var evaluatedServiceEntries = Set<String>()
+    private var contextEntries: [Int: Set<String>] = [:]
     private var failedServiceEntries = Set<String>()
     private var loadedLibraries: [Int: Set<String>] = [:]
 
@@ -266,11 +315,76 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         }
     }
 
-    private func recordEntry(_ name: String, success: Bool) {
+    private func recordEntry(_ name: String, context: Int, success: Bool) {
         guard ["app-service.js","common.app.js","appservice.app.js"].contains((name as NSString).lastPathComponent) else { return }
         let path = "/" + name.split(separator:"/").filter { $0 != "." }.joined(separator:"/")
-        if success { evaluatedServiceEntries.insert(path) }
-        else { failedServiceEntries.insert(path) }
+        if success {
+            evaluatedServiceEntries.insert(path)
+            contextEntries[context, default: []].insert(path)
+        } else {
+            failedServiceEntries.insert(path)
+            contextEntries[context]?.remove(path)
+        }
+    }
+
+    /// Serialize lifecycle messages and timer changes on the owning JS queue.
+    /// No timer fires between hide and the next show. A missed interval does
+    /// not generate a burst of catch-up callbacks on a new foreground lease.
+    func setApplicationHidden(_ hidden: Bool, paramsJSON: String,
+                              checkpoint: MiniProgramExitState.Checkpoint? = nil,
+                              afterHide: (@Sendable () -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self, !self.tornDown, hidden != self.timersPaused else { return }
+            if hidden {
+                self.timersPaused = true
+                self.timerGeneration &+= 1
+                for id in Array(self.timers.keys) {
+                    self.timers[id]?.timer?.cancel()
+                    self.timers[id]?.timer = nil
+                }
+            }
+            // Update the worker admission gate before user callbacks: a
+            // worker created directly in onShow belongs to this foreground.
+            self.workerManager?.setApplicationHidden(hidden, paramsJSON: paramsJSON)
+            self.exitCheckpoint = hidden ? checkpoint : nil
+            defer { self.exitCheckpoint = nil }
+            if let ctx = self.mainContext,
+               ctx.evaluateScript("typeof WeixinJSBridge !== 'undefined' && typeof WeixinJSBridge.subscribeHandler === 'function'")?.toBool() == true {
+                self.deliverEvent(hidden ? "onAppEnterBackground" : "onAppEnterForeground",
+                                  paramsJSON: paramsJSON, webviewId: 0)
+            }
+            if hidden {
+                checkpoint?.discardObsoleteRecord()
+                afterHide?()
+            } else {
+                self.timersPaused = false
+                let pending = self.timers.sorted {
+                    if $0.value.deadline == $1.value.deadline { return $0.key < $1.key }
+                    return $0.value.deadline < $1.value.deadline
+                }
+                for (id, _) in pending { self.armTimer(id) }
+            }
+        }
+    }
+
+    private func armTimer(_ id: Int) {
+        guard !timersPaused, !tornDown, var entry = timers[id], entry.timer == nil else { return }
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        let generation = timerGeneration
+        if let interval = entry.interval {
+            source.schedule(deadline: .now() + interval, repeating: interval)
+        } else {
+            source.schedule(deadline: max(.now(), entry.deadline))
+        }
+        source.setEventHandler { [weak self] in
+            guard let self, !self.tornDown, !self.timersPaused, self.timerGeneration == generation,
+                  let active = self.timers[id] else { return }
+            if active.interval == nil { self.timers.removeValue(forKey: id)?.timer?.cancel() }
+            active.callback.call(withArguments: [])
+        }
+        entry.timer = source
+        timers[id] = entry
+        source.resume()
     }
 
     public func subscribeHandler(event: String, paramsJSON: String, webviewId: Int = 0) {
@@ -322,12 +436,13 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
             self.tornDown = true
             self.reportWorkerFault = nil
             for (_, entry) in self.timers {
-                entry.timer.cancel()
+                entry.timer?.cancel()
             }
             self.timers.removeAll()
             self.imageLoads.values.forEach { $0.task.cancel() }
             self.imageLoads.removeAll()
             self.loadedLibraries.removeAll()
+            self.contextEntries.removeAll()
             if let id = self.activeFrameID { self.clearFrames(id) }
             self.cameraBuffer = nil
             self.transferReadBuffer = nil
@@ -579,6 +694,12 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
             let event = evVal.isString ? (evVal.toString() ?? "") : ""
             let paramsStr = paramsVal.isString ? (paramsVal.toString() ?? "{}") : "{}"
             let wvStr = wvVal.isString ? (wvVal.toString() ?? "[]") : "[]"
+            if let checkpoint = self.exitCheckpoint,
+               let ack = checkpoint.capture(event: event, body: paramsStr, targets: wvStr) {
+                self.subscribeHandler(event: "custom_event_callbackWebviewMethod",
+                                      paramsJSON: ack, webviewId: checkpoint.page)
+                return
+            }
             self.onPublishToView(event, paramsStr, wvStr)
         }
         jsCore.setObject(invokeFn, forKeyedSubscript: "invokeHandler" as NSString)
@@ -618,6 +739,27 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         ctx.setObject(jsCore, forKeyedSubscript: "WeixinJSCore" as NSString)
     }
 
+    // publicLib 3.17.5 can call the RCC factory directly, without loading
+    // WAAppAd or checking canIUse. Keep the error API usable in either path.
+    static let unavailableAdFactory = #"""
+        function create() {
+            var listeners = new Set(), closed = false;
+            function fail() {
+                var err = {errMsg:'ad:fail advertising SDK unavailable'};
+                if (!closed) listeners.forEach(function(fn){ try { fn(err); } catch (_) {} });
+                var pending=Promise.reject(err);
+                // Some callers register only onError and ignore the promise.
+                pending.catch(function(){});
+                return pending;
+            }
+            return {load:fail, show:fail, hide:function(){},
+                onError:function(f){ if (typeof f === 'function') listeners.add(f); },
+                offError:function(f){ if(f)listeners.delete(f);else listeners.clear(); },
+                onLoad:function(){}, offLoad:function(){}, onClose:function(){}, offClose:function(){},
+                destroy:function(){closed=true;listeners.clear();}};
+        }
+        """#
+
     private func makeWeixinJSContextBridge() -> JSValue {
         let ctx = mainContext!
         let bridge = JSValue(newObjectIn: ctx)!
@@ -642,6 +784,22 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                     return -1
                 }
             }
+            if self.wxConfigJSON.contains(#""restartStrategy""#) {
+                sub.evaluateScript(MiniProgramExitState.legacyPageAdapter)
+            }
+            if !MiniProgramPublicLibStore.shared.supportsRewardedVideo {
+                sub.evaluateScript(#"""
+                (function(wx) {
+                    if (!wx) return;
+                    var api = Object.getOwnPropertyDescriptor(wx, 'createRewardedVideoAd');
+                    if (!api || !api.configurable) return;
+                    \#(Self.unavailableAdFactory)
+                    Object.defineProperty(wx, 'createRewardedVideoAd', {
+                        value: create, configurable: true, enumerable: api.enumerable, writable: true
+                    });
+                })(globalThis.wx);
+                """#)
+            }
             return id
         }
 
@@ -665,11 +823,11 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                   let target = self.contextFor(id: ctxId),
                   let path = pathVal.toString() else { return 0 }
             guard let code = self.readPackageTextSync(path), !code.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
-                self.recordEntry(path, success:false)
+                self.recordEntry(path, context: ctxId, success: false)
                 return 0
             }
             let success = self.installScript(code, named:path, in:target)
-            self.recordEntry(path, success:success)
+            self.recordEntry(path, context: ctxId, success: success)
             return success ? 1 : 0
         }
 
@@ -683,14 +841,16 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
             }
             guard !paths.isEmpty, paths.count <= 256 else { return 0 }
             // Resolve the complete batch before executing any script.
-            let scripts = paths.compactMap { self.readPackageTextSync($0) }
-            guard scripts.count == paths.count, !scripts.contains(where: { $0.isEmpty }) else {
-                paths.forEach { self.recordEntry($0, success:false) }
+            let sources = paths.map { self.readPackageTextSync($0) }
+            guard let scripts = MiniProgramScriptBatch.resolve(
+                paths, sources: sources, layer: .service, loadedEntries: self.contextEntries[ctxId] ?? []
+            ) else {
+                paths.forEach { self.recordEntry($0, context: ctxId, success: false) }
                 return 0
             }
-            for (path, code) in zip(paths, scripts) {
+            for (path, code) in scripts {
                 let success = self.installScript(code, named:path, in:target)
-                self.recordEntry(path, success:success)
+                self.recordEntry(path, context: ctxId, success: success)
                 guard success else { return 0 }
             }
             return 1
@@ -728,6 +888,7 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         let destroyFn: @convention(block) (Int) -> Int = { [weak self] ctxId in
             guard let self, ctxId != 1, self.subContexts.removeValue(forKey: ctxId) != nil else { return 0 }
             self.loadedLibraries.removeValue(forKey: ctxId)
+            self.contextEntries.removeValue(forKey: ctxId)
             return 1
         }
 
@@ -744,12 +905,30 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         ctxId == 1 ? self.mainContext : self.subContexts[ctxId]
     }
 
+    // Some classic bundles eagerly require a second copy of the conversation
+    // page under chat/. Its relative emoji import still expects a local file.
+    // Repair just this import, never resolve arbitrary modules by basename.
+    static func classicConversationImports(_ code: String) -> String {
+        let missing = #"require("../RongIMEmoji-2.2.6.js")"#
+        guard code.contains(missing), !code.contains("chat/pages/RongIMEmoji-2.2.6.js"),
+              let utility = code.range(of: #"define("util/RongIMEmoji-2.2.6.js","#),
+              let page = code.range(of: #"define("chat/pages/conversation/conversation.js","#),
+              utility.upperBound < page.lowerBound,
+              let load = code.range(of: #"require("chat/pages/conversation/conversation.js")"#,
+                                    range: page.upperBound..<code.endIndex),
+              let ref = code.range(of: missing, range: page.upperBound..<load.lowerBound),
+              !code[page.upperBound..<load.lowerBound].contains("define(") else { return code }
+        return code.replacingCharacters(in: ref, with: #"require("../../../util/RongIMEmoji-2.2.6.js")"#)
+    }
+
     /// JSContext.exception is cleared by a custom exceptionHandler. A separate
     /// queue-local sequence distinguishes a throw from a legitimate undefined.
     private func installScript(_ code: String, named name: String, in context: JSContext) -> Bool {
         guard !tornDown, !code.isEmpty else { return false }
         let before = scriptFaults
-        context.evaluateScript(code, withSourceURL: URL(string: name))
+        let source = ["app-service.js", "/app-service.js", "./app-service.js"].contains(name)
+            ? Self.classicConversationImports(code) : code
+        context.evaluateScript(source, withSourceURL: URL(string: name))
         return before == scriptFaults
     }
 
@@ -777,37 +956,16 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
             guard let self, !self.tornDown else { return 0 }
             self.nextTimerId += 1
             let tid = self.nextTimerId
-            let clampedSec = max(0.0, (delayMs.isNaN ? 0.0 : delayMs) / 1000.0)
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            if repeats {
-                let interval = max(0.016, clampedSec)
-                timer.schedule(deadline: .now() + interval, repeating: interval)
-            } else {
-                timer.schedule(deadline: .now() + clampedSec)
-            }
-            timer.setEventHandler { [weak self] in
-                guard let self, !self.tornDown else { return }
-                let callback: JSValue?
-                if !repeats {
-                    if let removed = self.timers.removeValue(forKey: tid) {
-                        removed.timer.cancel()
-                        callback = removed.callback
-                    } else {
-                        callback = nil
-                    }
-                } else {
-                    callback = self.timers[tid]?.callback
-                }
-                callback?.call(withArguments: [])
-            }
-            self.timers[tid] = TimerEntry(timer: timer, callback: fnVal)
-            timer.resume()
+            let delay = max(0, min(delayMs.isFinite ? delayMs : 0, Double(Int32.max))) / 1000
+            self.timers[tid] = TimerEntry(callback: fnVal, deadline: .now() + delay,
+                                         interval: repeats ? max(0.016, delay) : nil)
+            self.armTimer(tid)
             return tid
         }
         let clearTimerFn: @convention(block) (Int) -> Void = { [weak self] tid in
             guard let self else { return }
             if let removed = self.timers.removeValue(forKey: tid) {
-                removed.timer.cancel()
+                removed.timer?.cancel()
             }
         }
         ctx.setObject(setTimerFn, forKeyedSubscript: "__nativeSetTimer" as NSString)

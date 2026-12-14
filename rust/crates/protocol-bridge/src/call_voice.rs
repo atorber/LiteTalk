@@ -714,9 +714,9 @@ impl VoiceCall {
         self.shared.diagnostic.lock().ok()?.clone()
     }
 
-    pub(crate) fn can_enter_picture_in_picture(&self) -> bool {
-        self.video
-            && self.phase() == Phase::Ready
+    // The same call-only lease protects PiP video and opt-in audio backgrounding.
+    pub(crate) fn can_enter_background_media(&self) -> bool {
+        self.phase() == Phase::Ready
             && !self.shared.stop.load(Ordering::Acquire)
             && self
                 .shared
@@ -813,7 +813,9 @@ impl Drop for VoiceCall {
 
 const DIRECT_RING_WINDOW: Duration = Duration::from_secs(60);
 const DIRECT_CALL_WINDOW: Duration = Duration::from_secs(1200);
-const DIRECT_MEDIA_SETUP: Duration = Duration::from_secs(28);
+// Bound setup by the same peer-silence budget as the shared media loop.
+const DIRECT_PEER_IDLE: Duration = Duration::from_secs(60);
+const DIRECT_MEDIA_SETUP: Duration = DIRECT_PEER_IDLE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectDeadline {
@@ -1620,8 +1622,8 @@ fn remote_result(action: RemoteTermination) -> Phase {
     }
 }
 
-// The phone vault drops the raw auth response; a heartbeat alone does not
-// establish the policy required for the first call RPC.
+// A legacy or unverified vault has no compact route policy. A heartbeat
+// alone does not establish the policy required for the first call RPC.
 pub(crate) fn phone_call_policy_missing(snapshot: &wechat_protocol::AuthSnapshot) -> bool {
     snapshot.response.is_empty()
         && snapshot.update_mask == 0
@@ -2140,7 +2142,12 @@ fn voice_worker(
 fn apply_direct_timeout(owner: &Owner, terminal: &mut Option<Phase>, failure: &mut bool) {
     match owner.call_timeout(Instant::now()) {
         Some(DirectDeadline::Ringing) => *terminal = Some(Phase::NoAnswer),
-        Some(DirectDeadline::SettingUp) => *failure = true,
+        Some(DirectDeadline::SettingUp) => {
+            *failure = true;
+            if let Ok(mut diagnostic) = owner.shared.diagnostic.lock() {
+                diagnostic.get_or_insert_with(|| "CALL-MEDIA-SETUP-TIMEOUT".into());
+            }
+        }
         Some(DirectDeadline::Connected) | None => {}
     }
 }
@@ -2253,7 +2260,7 @@ fn install_media(
         epoch,
         // Same negotiated peer-idle window as upstream. Account, foreground,
         // hangup and media setup guards continue to stop independently.
-        peer_idle_timeout: Duration::from_secs(60),
+        peer_idle_timeout: DIRECT_PEER_IDLE,
     };
     Ok(Some(
         thread::Builder::new()
@@ -2458,6 +2465,7 @@ mod tests {
             let clocks = DirectClocks::default();
             clocks.start_ringing(joined);
             clocks.start_setup(joined, outgoing);
+            assert_eq!(clocks.expired(true, joined + Duration::from_secs(29)), None);
             assert_eq!(
                 clocks.expired(true, joined + DIRECT_MEDIA_SETUP),
                 Some(DirectDeadline::SettingUp)
@@ -2653,7 +2661,7 @@ mod tests {
         vault.remember(&state).unwrap();
         let restored = vault.load().unwrap();
         for route in [CallHostRoute::AppAuth, CallHostRoute::Invite] {
-            assert!(needs_call_policy(&restored.auth_snapshot, route).unwrap());
+            assert!(!needs_call_policy(&restored.auth_snapshot, route).unwrap());
         }
         let snapshot = &mut state.auth_snapshot;
         snapshot.update_mask = 8;
@@ -2675,6 +2683,13 @@ mod tests {
                 "CALL-route-ax_unsupported"
             );
             assert!(!needs_call_policy(snapshot, other).unwrap());
+            let mut selected_state = accepted();
+            selected_state.device = restored.device.clone();
+            selected_state.auth_snapshot = snapshot.clone();
+            vault.remember(&selected_state).unwrap();
+            let saved = vault.load().unwrap();
+            assert!(needs_call_policy(&saved.auth_snapshot, selected).is_err());
+            assert!(!needs_call_policy(&saved.auth_snapshot, other).unwrap());
         }
     }
 

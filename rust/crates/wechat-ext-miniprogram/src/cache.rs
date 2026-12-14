@@ -121,6 +121,21 @@ impl MiniProgramDiskCache {
         Ok(())
     }
 
+    /// Game plugins are optional executable inputs. Check the read bound before
+    /// allocating; delivery verifies the digest over exactly the returned bytes.
+    pub(crate) fn game_plugin_bytes(&self, provider: &str, version: u32, limit: usize) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let path = self.package_file_path(provider, version, Some("__PLUGINCODE__"));
+        let file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > limit as u64 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 == meta.len()).then_some(bytes)
+    }
+
     /// Load cached `.wxapkg` bytes if present and matching `expected_md5` (when provided).
     pub fn load_package_bytes(
         &self,

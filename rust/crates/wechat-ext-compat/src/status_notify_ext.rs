@@ -60,14 +60,22 @@ fn mobile_aliases(message: &AddMessage) -> Option<AddMessage> {
     Some(copy)
 }
 
-pub fn remote_read(message: &AddMessage, own: &str) -> Option<(RemoteThreadRead, bool)> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadKind {
+    Read,
+    Entry,
+    Exit,
+}
+
+pub fn remote_read(message: &AddMessage, own: &str) -> Option<(RemoteThreadRead, ReadKind)> {
     let parse = |msg: &AddMessage| {
         upstream::parse_remote_thread_read(msg, own)
-            .map(|r| (r, false))
+            .map(|r| (r, ReadKind::Read))
             .or_else(|| {
-                upstream::parse_remote_thread_entry_read(msg, own)
-                    .or_else(|| upstream::parse_remote_thread_exit_read(msg, own))
-                    .map(|r| (r, true))
+                upstream::parse_remote_thread_entry_read(msg, own).map(|r| (r, ReadKind::Entry))
+            })
+            .or_else(|| {
+                upstream::parse_remote_thread_exit_read(msg, own).map(|r| (r, ReadKind::Exit))
             })
     };
     parse(message).or_else(|| parse(&mobile_aliases(message)?))

@@ -2,6 +2,8 @@
 #define XIAOMEI_PROTOCOL_BRIDGE_H
 #include <stddef.h>
 #include <stdint.h>
+/// NewSync family for local archive labels; 17 and 2 are both ModContact.
+uint8_t xm_sync_command_family(int32_t command);
 /// 0 invalid, 1 built-in, 2 group, 3 business lookup candidate, 4 ordinary, 5 unclassified.
 uint8_t xm_conversation_peer_family(const uint8_t *id, size_t len);
 
@@ -60,6 +62,14 @@ XMNativeSession *xm_session_new_with_installation(const uint8_t *input, size_t l
                                                    const uint8_t *installation, size_t installation_len);
 XMNativeReply xm_session_call(const XMNativeSession *session, const uint8_t *input, size_t len);
 XMNativeReply xm_session_call_forwarded(const XMNativeSession *session, const uint8_t *input, size_t len);
+/// Move a loaded package out of a revoked, drained owner. No login or RPC.
+/// An opaque package can be attached once, on the same installation/account.
+typedef struct XMMiniProgramPackage XMMiniProgramPackage;
+XMMiniProgramPackage *xm_session_take_miniprogram(const XMNativeSession *session, const uint8_t *id, size_t len);
+/// 1 attached, 0 temporarily unavailable, 2 invalid. Free the package even on success.
+uint8_t xm_session_restore_miniprogram(const XMNativeSession *session, uint64_t generation,
+                                      const XMMiniProgramPackage *package);
+void xm_miniprogram_package_free(XMMiniProgramPackage *package);
 /// Separate, bounded JPEG input; returns an owned delivery receipt.
 XMNativeReply xm_session_send_picture(const XMNativeSession *session, const uint8_t *input, size_t len,
                                      const uint8_t *jpeg, size_t jpeg_len);
@@ -137,6 +147,8 @@ XMNativeReply xm_session_send_sticker(const XMNativeSession *session, const uint
 XMNativeReply xm_session_fetch_sticker(const XMNativeSession *session, const uint8_t *input, size_t len,
                                       const XMFileTransfer *transfer, uint8_t *status,
                                       uint8_t *trace, size_t trace_len);
+/// Local only. Returns 1 if the original meets the bridge's outgoing sticker rules.
+uint8_t xm_sticker_can_send(const uint8_t *input, size_t len);
 XMNativeReply xm_sticker_still_preview(const uint8_t *input, size_t len);
 XMNativeReply xm_session_library_sticker(const XMNativeSession *session, const uint8_t *input, size_t len, uint8_t *status, uint8_t *trace, size_t trace_len);
 XMNativeReply xm_session_download_sticker_pack(const XMNativeSession *session, const uint8_t *input, size_t len);

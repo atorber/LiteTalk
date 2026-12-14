@@ -8,6 +8,8 @@
 pub mod cache;
 pub mod crypto;
 pub mod demo_pkg;
+mod game_plugins;
+pub mod game_resources;
 pub mod launch;
 pub mod protocol;
 pub mod publiclib;
@@ -249,6 +251,7 @@ impl MiniProgramSession {
                 (!launch.app_id.is_empty()).then_some(launch.app_id.as_str()),
                 launch.username.as_deref(),
             )
+            .filter(|attr| launch.app_id.is_empty() || attr.metadata.app_id == launch.app_id)
         });
 
         // Fast path: cache-first launch matching official WeChat's async-update cold start.
@@ -260,6 +263,7 @@ impl MiniProgramSession {
                 && !meta.app_id.is_empty()
                 && cached_ver > 0
                 && requested_ver <= cached_ver
+                && !meta.needs_network_sync()
             {
                 let expected_md5 = lookup_main_md5(&meta);
                 if let Some(raw) =
@@ -287,13 +291,10 @@ impl MiniProgramSession {
                                 package.merge_subpackage(sub);
                             }
                         }
-                        for plugin in &meta.plugins {
-                            if let Ok(plug_pkg) =
-                                fetch_plugin_package_cached(rpc, &launch, plugin, Some(c)).await
-                            {
-                                package.merge_plugin(&plugin.provider, plug_pkg);
-                            }
-                        }
+                        game_plugins::mount(
+                            rpc, &launch, &mut meta, &mut package, Some(c), cached_ver, &raw,
+                        )
+                        .await;
                         if meta.open_id.is_none() {
                             if let Ok(lr) = rpc_launch_wxa_app(
                                 rpc,
@@ -353,7 +354,7 @@ impl MiniProgramSession {
                 }
                 m
             }
-            Err(e) if !launch.app_id.is_empty() => {
+            Err(e) if !launch.app_id.is_empty() || cached_attr.is_some() => {
                 warnings.push(format!("[wxaattrsync] {e:#}"));
                 cached_attr
                     .as_ref()
@@ -450,11 +451,10 @@ impl MiniProgramSession {
                 package.merge_subpackage(sub);
             }
         }
-        for plugin in &meta.plugins {
-            if let Ok(plug_pkg) = fetch_plugin_package_cached(rpc, &launch, plugin, cache).await {
-                package.merge_plugin(&plugin.provider, plug_pkg);
-            }
-        }
+        game_plugins::mount(
+            rpc, &launch, &mut meta, &mut package, cache, resolved_version, &raw,
+        )
+        .await;
         if resolved_version > 0 {
             if meta.app_version == 0 || launch.version_type == 0 {
                 meta.app_version = resolved_version;
@@ -1648,6 +1648,11 @@ fn lookup_package_md5(
 ) -> Option<String> {
     let target_norm = module_name.map(|m| m.trim_matches('/')).unwrap_or("");
     let is_main = target_norm.is_empty() || target_norm == "__APP__";
+    if is_main && package_type == 22 {
+        if let Some(hash) = game_plugins::widget_hash(meta) {
+            return Some(hash.to_owned());
+        }
+    }
     let matched_mod = meta.modules.iter().find(|m| {
         let name_norm = m.name.trim_matches('/');
         if is_main {
@@ -1699,6 +1704,10 @@ fn apply_meta_to_launch(launch: &mut MiniProgramLaunchContext, meta: &MiniProgra
 }
 
 fn matching_subpackage_roots(package: &MiniProgramPackage, target: &str) -> Vec<String> {
+    if runtime::is_mini_game(package) {
+        // Only load declared game roots through the isolated game loader.
+        return Vec::new();
+    }
     package
         .config
         .sub_packages
@@ -1709,6 +1718,9 @@ fn matching_subpackage_roots(package: &MiniProgramPackage, target: &str) -> Vec<
 }
 
 fn lookup_main_md5(meta: &MiniProgramMetadata) -> Option<String> {
+    if let Some(hash) = game_plugins::widget_hash(meta) {
+        return Some(hash.to_owned());
+    }
     let first_widget = meta
         .modules
         .iter()
@@ -1761,6 +1773,9 @@ async fn fetch_main_package_bytes(
         .flat_map(|m| m.widgets.iter())
         .chain(meta.widgets.iter())
         .next();
+    if game_plugins::widget_hash(meta).is_some() {
+        push_short(22, None);
+    }
     if let Some(w) = first_widget {
         push_short(
             w.package_type,
@@ -1812,7 +1827,7 @@ async fn fetch_main_package_bytes(
                         is_zstd: false,
                         module_name: module_name.clone().unwrap_or_default(),
                         package_type: *package_type,
-                        extra_fields: String::new(),
+                        ..Default::default()
                     });
                     break;
                 }
@@ -1956,6 +1971,17 @@ pub async fn background_check_and_update(
     ensure!(new_meta.app_id == launch.app_id, "update identity mismatch");
     let version = new_meta.app_version;
     if version <= running_version {
+        // A policy change (including revocation) need not bump the release.
+        if version == running_version
+            && cached_attr.as_ref().is_some_and(|attr| {
+                attr.metadata.app_id == new_meta.app_id
+                    && attr.metadata.app_version == version
+                    && (attr.metadata.last_attr_version_b64 != new_meta.last_attr_version_b64
+                        || attr.metadata.needs_network_sync())
+            })
+        {
+            cache.save_attr(&new_meta)?;
+        }
         return Ok(None);
     }
     let expected = lookup_main_md5(&new_meta);
@@ -2003,6 +2029,40 @@ pub async fn fetch_subpackage_cached(
     root: &str,
     cache: Option<&MiniProgramDiskCache>,
 ) -> Result<MiniProgramPackage> {
+    fetch_module(rpc, launch, meta, app_version, root, cache, false).await
+}
+
+pub async fn fetch_game_subpackage_cached(
+    rpc: &ExtensionRpcSession,
+    launch: &MiniProgramLaunchContext,
+    meta: &MiniProgramMetadata,
+    app_version: u32,
+    root: &str,
+    cache: Option<&MiniProgramDiskCache>,
+) -> Result<MiniProgramPackage> {
+    ensure!(
+        !launch.is_built_in_demo
+            && launch.local_wxapkg_base64.is_none()
+            && launch.version_type == 0
+            && launch
+                .account_username
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            && game_resources::permits(meta, &launch.app_id, app_version, root),
+        "missing game subpackage assignment"
+    );
+    fetch_module(rpc, launch, meta, app_version, root, cache, true).await
+}
+
+async fn fetch_module(
+    rpc: &ExtensionRpcSession,
+    launch: &MiniProgramLaunchContext,
+    meta: &MiniProgramMetadata,
+    app_version: u32,
+    root: &str,
+    cache: Option<&MiniProgramDiskCache>,
+    game: bool,
+) -> Result<MiniProgramPackage> {
     let root_trimmed = root.trim_matches('/');
     let matched_mod = meta
         .modules
@@ -2026,6 +2086,13 @@ pub async fn fetch_subpackage_cached(
         }
     }
 
+    if game {
+        pkg_types.retain(|kind| {
+            lookup_package_md5(meta, *kind, Some(&exact_module))
+                .is_some_and(|hash| hash.len() == 32 && hash.bytes().all(|v| v.is_ascii_hexdigit()))
+        });
+        ensure!(!pkg_types.is_empty(), "game subpackage is not pinned");
+    }
     if let (Some(c), true) = (cache, launch.version_type == 0 && app_version > 0) {
         let expected_md5 = pkg_types
             .iter()
@@ -2057,8 +2124,10 @@ pub async fn fetch_subpackage_cached(
         )
         .await
         {
+            ensure!(!game || res.ret == 0, "game package delivery denied");
             if !res.url.is_empty() {
                 let raw = download_wxapkg_from_cdn(&res.url, md5.as_deref()).await?;
+                let parsed = MiniProgramPackage::from_raw_wxapkg(&raw, &launch.app_id)?;
                 if launch.version_type == 0 {
                     if let Some(c) = cache {
                         let _ = c.save_package_bytes(
@@ -2069,7 +2138,7 @@ pub async fn fetch_subpackage_cached(
                         );
                     }
                 }
-                return MiniProgramPackage::from_raw_wxapkg(&raw, &launch.app_id);
+                return Ok(parsed);
             }
         }
     }
@@ -2096,21 +2165,34 @@ pub async fn fetch_subpackage_cached(
         ..Default::default()
     };
     let items = rpc_batch_get_download_urls_with_profile(rpc, &specs, profile).await?;
-    let item = items
-        .iter()
-        .find(|i| !i.url.is_empty() && !i.is_zstd)
-        .or_else(|| items.iter().find(|i| !i.url.is_empty()))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no download url for subpackage {root} (errcodes {:?})",
-                items.iter().map(|i| i.errcode).collect::<Vec<_>>()
-            )
-        })?;
-    let raw = download_wxapkg_from_cdn(
-        &item.url,
-        (!item.md5.is_empty()).then_some(item.md5.as_str()),
-    )
-    .await?;
+    let item = if game {
+        items.iter().find(|item| {
+            let Some(digest) = lookup_package_md5(meta, item.package_type, Some(&exact_module))
+            else {
+                return false;
+            };
+            item.errcode == 0
+                && !item.url.is_empty()
+                && !item.is_zstd
+                && !item.is_patch
+                && item.module_name.trim_matches('/') == root_trimmed
+                && (item.app_version == 0 || item.app_version == app_version)
+                && specs.iter().any(|v| v.package_type == item.package_type)
+                && (item.md5.is_empty() || item.md5.eq_ignore_ascii_case(&digest))
+        })
+    } else {
+        items
+            .iter()
+            .find(|i| !i.url.is_empty() && !i.is_zstd)
+            .or_else(|| items.iter().find(|i| !i.url.is_empty()))
+    }
+    .ok_or_else(|| anyhow::anyhow!("no usable download url for subpackage {root}"))?;
+    let expected = if game {
+        lookup_package_md5(meta, item.package_type, Some(&exact_module))
+    } else {
+        (!item.md5.is_empty()).then(|| item.md5.clone())
+    };
+    let raw = download_wxapkg_from_cdn(&item.url, expected.as_deref()).await?;
     let package = MiniProgramPackage::from_raw_wxapkg(&raw, &launch.app_id)?;
     if launch.version_type == 0 {
         if let Some(c) = cache {
@@ -2118,6 +2200,20 @@ pub async fn fetch_subpackage_cached(
         }
     }
     Ok(package)
+}
+
+fn cached_plugin_package(
+    plugin: &WxaPluginInfo,
+    cache: Option<&MiniProgramDiskCache>,
+) -> Option<MiniProgramPackage> {
+    let provider = plugin.provider.trim();
+    let raw = cache?.load_package_bytes(
+        provider,
+        plugin.inner_version,
+        Some("__PLUGINCODE__"),
+        (!plugin.md5.is_empty()).then_some(plugin.md5.as_str()),
+    )?;
+    MiniProgramPackage::from_raw_wxapkg(&raw, provider).ok()
 }
 
 /// Download (or load from disk cache) a WeChat Mini Program plugin (`__PLUGINCODE__`, `package_type = 6`).
@@ -2131,19 +2227,8 @@ pub async fn fetch_plugin_package_cached(
     ensure!(!provider.is_empty(), "plugin provider appid is empty");
     let expected_md5 = (!plugin.md5.is_empty()).then_some(plugin.md5.as_str());
 
-    if plugin.inner_version > 0 {
-        if let Some(c) = cache {
-            if let Some(raw) = c.load_package_bytes(
-                provider,
-                plugin.inner_version,
-                Some("__PLUGINCODE__"),
-                expected_md5,
-            ) {
-                if let Ok(pkg) = MiniProgramPackage::from_raw_wxapkg(&raw, provider) {
-                    return Ok(pkg);
-                }
-            }
-        }
+    if let Some(pkg) = cached_plugin_package(plugin, cache) {
+        return Ok(pkg);
     }
 
     let url_and_md5: Option<(String, Option<String>)> = match rpc_get_wxa_cdn_download_url(
@@ -2159,7 +2244,10 @@ pub async fn fetch_plugin_package_cached(
     )
     .await
     {
-        Ok(res) if !res.url.is_empty() => Some((res.url, expected_md5.map(str::to_string))),
+        Ok(res) if res.ret == 0 && !res.url.is_empty() => {
+            Some((res.url, expected_md5.map(str::to_string)))
+        }
+        Ok(res) if res.ret != 0 => anyhow::bail!("platform denied plugin delivery"),
         _ => {
             let specs = vec![DownloadUrlReqSpec {
                 app_id: provider.to_string(),
@@ -2181,14 +2269,12 @@ pub async fn fetch_plugin_package_cached(
             let items = rpc_batch_get_download_urls_with_profile(rpc, &specs, profile).await?;
             items
                 .into_iter()
-                .find(|i| !i.url.is_empty() && !i.is_zstd)
-                .map(|i| {
-                    let md5 = if i.md5.is_empty() {
-                        expected_md5.map(str::to_string)
-                    } else {
-                        Some(i.md5)
-                    };
-                    (i.url, md5)
+                .find(|item| game_plugins::matching_download(plugin, item))
+                .map(|item| {
+                    let md5 = expected_md5
+                        .map(str::to_string)
+                        .or_else(|| (!item.md5.is_empty()).then_some(item.md5));
+                    (item.url, md5)
                 })
         }
     };
@@ -2200,13 +2286,14 @@ pub async fn fetch_plugin_package_cached(
         )
     })?;
     let raw = download_wxapkg_from_cdn(&url, dl_md5.as_deref()).await?;
+    let package = MiniProgramPackage::from_raw_wxapkg(&raw, provider)?;
     if plugin.inner_version > 0 {
         if let Some(c) = cache {
             let _ =
                 c.save_package_bytes(provider, plugin.inner_version, Some("__PLUGINCODE__"), &raw);
         }
     }
-    MiniProgramPackage::from_raw_wxapkg(&raw, provider)
+    Ok(package)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

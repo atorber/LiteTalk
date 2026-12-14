@@ -23,6 +23,11 @@ struct MiniProgramExpression {
     private var pos = 0
     private var depth = 0
     private var variables: Set<String>?
+    // WXS references resolve to a closed table of earlier definitions.
+    // Auxiliary entries use unspellable keys, never ambient JS properties.
+    private var locals = Exports()
+    private var linked: [String: (String, Exports)] = [:]
+    private var aliases: [String: (String, Exports)] = [:]
     private var current: Token { tokens[pos] }
     private static let blocked: Set<String> = [
         "__proto__", "constructor", "prototype", "globalThis", "window", "document", "eval", "this",
@@ -105,7 +110,7 @@ struct MiniProgramExpression {
                 i += 1
                 list.append(Token(.string, String(decoding: value, as: UTF8.self)))
             } else {
-                let ops = ["===", "!==", "...", "!=", "==", ">=", "<=", "&&", "||", "??"]
+                let ops = ["===", "!==", "...", "!=", "==", ">=", "<=", "&&", "||", "??", "?."]
                 if let op = ops.first(where: { bytes[start...].starts(with: $0.utf8) }) {
                     i = start + op.utf8.count
                     list.append(Token(.symbol, op))
@@ -165,6 +170,26 @@ struct MiniProgramExpression {
         return ["object", items]
     }
 
+    private mutating func arguments() throws -> [Tree] {
+        try require("(")
+        var args = [Tree]()
+        while !take(")") {
+            guard args.count < 12 else { throw Invalid.syntax }
+            args.append(try expression())
+            if !take(",") { try require(")"); break }
+        }
+        return args
+    }
+
+    private static let helpers: Set<String> = [
+        "parseFloat", "parseInt", "Number", "String", "Boolean", "isNaN", "isFinite",
+    ]
+    private static let math: Set<String> = ["round", "floor", "ceil", "abs", "min", "max", "pow", "sqrt", "trunc"]
+    private static let valueMethods: Set<String> = [
+        "toFixed", "charAt", "indexOf", "lastIndexOf", "substring", "substr", "slice", "toLowerCase", "toUpperCase",
+        "trim", "split", "join", "includes", "startsWith", "endsWith", "replace", "toString",
+    ]
+
     private mutating func expression(_ minimum: Int = 0) throws -> Tree {
         guard depth < 24 else { throw Invalid.syntax }
         depth += 1
@@ -178,12 +203,10 @@ struct MiniProgramExpression {
             try require(")")
         } else if take("[") {
             var items = [Tree]()
-            if !take("]") {
-                repeat {
-                    let spread = take("...")
-                    items.append([spread, try expression()])
-                } while take(",")
-                try require("]")
+            while !take("]") {
+                let spread = take("...")
+                items.append([spread, try expression()])
+                if !take(",") { try require("]"); break }
             }
             result = ["array", items]
         } else if take("{") {
@@ -204,24 +227,28 @@ struct MiniProgramExpression {
             result = ["undefined"]
         } else {
             let id = try name()
-            if let exports = modules[id] {
+            if let table = aliases[id] ?? modules[id].map({ (id, $0) }) {
                 try require(".")
                 let field = try name()
-                guard let entry = exports[field] else { throw Invalid.syntax }
+                guard let entry = table.1[field] else { throw Invalid.syntax }
                 if entry.first as? String == "fn" {
-                    try require("(")
-                    var args = [Tree]()
-                    if !take(")") {
-                        repeat { args.append(try expression()) } while take(",")
-                        try require(")")
-                    }
-                    guard args.count <= 12 else { throw Invalid.syntax }
-                    result = ["call", id, field, args]
+                    result = ["call", table.0, field, try arguments()]
                 } else {
-                    result = ["constant", id, field]
+                    result = ["constant", table.0, field]
+                }
+            } else if let scope = variables, !scope.contains(id) {
+                if let local = locals[id] {
+                    result = local.first as? String == "fn" ? ["localCall", id, try arguments()] : ["local", id]
+                } else if id == "Math" {
+                    try require(".")
+                    let op = try name()
+                    guard Self.math.contains(op) else { throw Invalid.syntax }
+                    result = ["builtin", op, try arguments()]
+                } else {
+                    guard Self.helpers.contains(id) else { throw Invalid.syntax }
+                    result = ["builtin", id, try arguments()]
                 }
             } else {
-                guard variables?.contains(id) ?? true else { throw Invalid.syntax }
                 result = ["get", id]
             }
         }
@@ -229,8 +256,14 @@ struct MiniProgramExpression {
         while current.kind == .symbol {
             count += 1
             guard count < 32 else { throw Invalid.syntax }
-            if take(".") {
-                result = ["at", result, ["k", try name()]]
+            if take(".") || take("?.") {
+                let field = try name()
+                if variables != nil, current.kind == .symbol, current.text == "(" {
+                    guard Self.valueMethods.contains(field) else { throw Invalid.syntax }
+                    result = ["method", result, field, try arguments()]
+                } else {
+                    result = ["at", result, ["k", field]]
+                }
             } else if take("[") {
                 if current.kind == .string && Self.blocked.contains(current.text) { throw Invalid.syntax }
                 result = ["at", result, try expression()]
@@ -322,19 +355,68 @@ struct MiniProgramExpression {
             try require(")")
         }
         try require("{")
-        try require("return")
         variables = Set(parameters)
-        let body = try expression()
-        variables = []
-        _ = take(";")
+        defer { variables = [] }
+        var bindings = [Tree]()
+        while take("var") || take("const") || take("let") {
+            repeat {
+                let id = try name()
+                guard bindings.count < 24, variables?.contains(id) == false, aliases[id] == nil else {
+                    throw Invalid.syntax
+                }
+                try require("=")
+                bindings.append([id, try expression()])
+                variables?.insert(id)
+            } while take(",")
+            _ = take(";")
+        }
+        let body = try returning(0)
         try require("}")
-        return ["fn", parameters, body]
+        let evaluated: Tree = bindings.isEmpty ? body : ["let", bindings, body]
+        return ["fn", parameters, evaluated]
     }
 
-    /// Only explicit exports can be referenced by WXML. Functions contain
-    /// exactly one return expression and may reference only their arguments.
+    // Accept side-effect-free early returns, not arbitrary statements/loops.
+    private mutating func returning(_ level: Int) throws -> Tree {
+        guard level <= 12 else { throw Invalid.syntax }
+        if take("if") {
+            try require("(")
+            let test = try expression()
+            try require(")")
+            let grouped = take("{")
+            let yes = try returning(level + 1)
+            if grouped { try require("}") }
+            let alt = take("else") && take("{")
+            let no = try returning(level + 1)
+            if alt { try require("}") }
+            return ["?", test, yes, no]
+        }
+        try require("return")
+        let result = try expression()
+        _ = take(";")
+        return result
+    }
+
+    /// Bind static dependency names before an asset loader ever sees them.
+    /// Standalone parsing never follows require() or evaluates the file.
+    static func imports(_ source: String) throws -> Set<String> {
+        let reader = try Self(source, file: true)
+        var files = Set<String>()
+        for (i, t) in reader.tokens.enumerated() where t.kind == .name && t.text == "require" {
+            guard i + 3 < reader.tokens.count, reader.tokens[i + 1].text == "(", reader.tokens[i + 2].kind == .string,
+                reader.tokens[i + 3].text == ")"
+            else { throw Invalid.syntax }
+            let path = reader.tokens[i + 2].text
+            guard path.hasSuffix(".wxs"), path.hasPrefix("./") || path.hasPrefix("../") || path.hasPrefix("/") else {
+                throw Invalid.syntax
+            }
+            files.insert(path)
+            guard files.count <= 12 else { throw Invalid.syntax }
+        }
+        return files
+    }
+
     private mutating func exports() throws -> Exports {
-        var locals = Exports()
         var result = Exports()
         variables = []
         func put(_ key: String, _ value: Tree, in table: inout Exports) throws {
@@ -343,15 +425,28 @@ struct MiniProgramExpression {
         }
         while current.kind != .end {
             if take("function") {
-                try put(try name(), try function(), in: &locals)
-            } else if take("var") || take("const") {
                 let id = try name()
-                try require("=")
-                let value = try take("function") ? function() : expression()
-                try put(id, value, in: &locals)
+                guard aliases[id] == nil else { throw Invalid.syntax }
+                let fn = try function()
+                try put(id, fn, in: &locals)
+            } else if take("var") || take("const") || take("let") {
+                repeat {
+                    let id = try name()
+                    guard aliases[id] == nil, locals[id] == nil else { throw Invalid.syntax }
+                    try require("=")
+                    if take("require") {
+                        try require("(")
+                        guard current.kind == .string, let table = linked[current.text] else { throw Invalid.syntax }
+                        aliases[id] = table
+                        pos += 1
+                        try require(")")
+                    } else {
+                        let value = try take("function") ? function() : expression()
+                        try put(id, value, in: &locals)
+                    }
+                } while take(",")
             } else {
-                try require("module")
-                try require(".")
+                if take("module") { try require(".") }
                 try require("exports")
                 if take(".") {
                     let key = try name()
@@ -386,6 +481,7 @@ struct MiniProgramExpression {
             _ = take(";")
         }
         guard !result.isEmpty else { throw Invalid.syntax }
+        for (key, value) in locals { result["#" + key] = value }
         return result
     }
     private mutating func exportedValue(_ locals: Exports) throws -> Tree {
@@ -397,8 +493,9 @@ struct MiniProgramExpression {
         return try expression()
     }
 
-    static func pureModule(_ source: String) throws -> Exports {
+    static func pureModule(_ source: String, dependencies: [String: (String, Exports)] = [:]) throws -> Exports {
         var reader = try Self(source, file: true)
+        reader.linked = dependencies
         return try reader.exports()
     }
 
