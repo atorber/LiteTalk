@@ -3472,6 +3472,27 @@ final class DemoStore {
             .map { $0 }
     }
 
+    func pendingContactProfileBackfillPeers(excluding: Set<String> = []) -> [String] {
+        guard source == nil, isOpen else { return [] }
+        let directory = snapshot.directory ?? .init()
+        let knownPeers = directoryNamePeers(directory)
+        return directContactsForPicker()
+            .map(\.id)
+            .filter { id in
+                guard !id.contains("@"), !id.hasPrefix("gh_"), id != Chat.fileTransferID,
+                      !excluding.contains(id), !isContactRemoved(id),
+                      permitsDirectoryNameLookup(id, knownPeers: knownPeers),
+                      let profile = directory.contacts[id],
+                      profile.businessKind == nil, profile.isOpenIM != true else {
+                    return false
+                }
+                return profile.sex == nil && profile.province == nil && profile.city == nil &&
+                    profile.country == nil && profile.signature == nil && profile.source == nil &&
+                    profile.contactCreateTime == nil && profile.friendPrivacy == nil
+            }
+            .sorted()
+    }
+
     @discardableResult
     func rememberContactLabels(_ rows: [ContactProfile], requested: [String]) -> Bool {
         let peers = Set(requested)

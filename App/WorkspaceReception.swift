@@ -214,6 +214,9 @@ extension NativeWorkspace {
         receptionState = current.state
         if current.momentsPending == true { momentsSyncHinted = true }
         if current.favoritesPending == true { cloudFavoritesHint = UUID() }
+        if current.typingPushesPending == true {
+            await drainRemoteTypingPushes(owner: owner, generation: generation)
+        }
         plan.observe(current, backlog: inbox.moreMessagesPending, hasCursor: !inbox.snapshot.cursor.isEmpty, at: .now)
         if inbox.status != .storageLimit, plan.shouldHeartbeat(at: .now, busy: syncing || updatingOpenIMContacts || syncingMomentsInteractions || activeScopedSends != 0) {
             let reply = try? await owner.receive(.init(.heartbeat, generation: generation, cursor: inbox.snapshot.cursor))
@@ -685,6 +688,9 @@ extension NativeWorkspace {
             if admitCallEvents, let arrivals = page.callEvents, arrivals.count <= 16 {
                 callEvents.append(contentsOf: arrivals)
             }
+            for message in page.messages where !message.outgoing {
+                self.clearRemoteTyping(for: message.threadID)
+            }
             return page
         }
         guard allowed() else { return false }
@@ -716,6 +722,17 @@ extension NativeWorkspace {
             return true
         default: return false
         }
+    }
+
+    private func drainRemoteTypingPushes(owner: NativeLink, generation: UInt64) async {
+        guard let reply = try? await owner.callForwarded([
+            "action": "take_typing_pushes",
+            "generation": generation
+        ]), reply.kind == "typing_pushes", let pushes = reply.typingPushes, !pushes.isEmpty else {
+            return
+        }
+        guard phase == .connected, receptionGeneration == generation else { return }
+        applyRemoteTyping(pushes)
     }
 }
 

@@ -1277,6 +1277,19 @@ enum Request {
     ResumeCompletedFile {
         intent: DiskFileSubmissionInput,
     },
+    SendTyping {
+        generation: u64,
+        thread_id: String,
+        active: bool,
+        #[serde(default)]
+        mode: crate::typing::TypingMode,
+    },
+    TakeTypingPushes {
+        generation: u64,
+    },
+    CallDiagnostics {
+        generation: u64,
+    },
 }
 
 enum SessionState {
@@ -1309,6 +1322,7 @@ pub struct XMNativeSession {
     direct_cdn: bool,
     channels_covers: ChannelsCoverHttp,
     forwarded_cdn: Mutex<Option<(std::time::Instant, wechat_protocol::media::CdnConfig)>>,
+    typing_cache: Mutex<crate::typing::TypingTicketCache>,
     miniprogram_sessions: Mutex<
         Option<
             Arc<
@@ -1472,6 +1486,7 @@ impl XMNativeSession {
             direct_cdn: false,
             channels_covers: ChannelsCoverHttp::default(),
             forwarded_cdn: Mutex::new(None),
+            typing_cache: Mutex::default(),
             miniprogram_sessions: Mutex::new(None),
             foreground: Foreground::default(),
         })
@@ -2627,6 +2642,116 @@ impl XMNativeSession {
                     Ok(v) => v,
                     Err(error) => session_problem(error),
                 }
+            }
+            Request::SendTyping {
+                generation,
+                thread_id,
+                active,
+                mode,
+            } => {
+                let reply_json = |status: crate::typing::TypingDeliveryStatus| {
+                    json!({
+                        "kind": "typing_status",
+                        "delivered": status == crate::typing::TypingDeliveryStatus::Sent,
+                        "status": status,
+                    })
+                };
+                let Some((scope, _call_scope)) = self.foreground.interactive_permit(generation)
+                else {
+                    return reply_json(crate::typing::TypingDeliveryStatus::Disconnected);
+                };
+                let (client, own_username) = {
+                    let Some(state) = self.lock_operation_wait(Duration::from_millis(500)) else {
+                        return reply_json(crate::typing::TypingDeliveryStatus::Disconnected);
+                    };
+                    let SessionState::Active(session) = &*state else {
+                        return reply_json(crate::typing::TypingDeliveryStatus::Disconnected);
+                    };
+                    session.typing_client()
+                };
+                if !crate::typing::is_typing_supported_thread(&thread_id, &own_username) {
+                    return reply_json(crate::typing::TypingDeliveryStatus::UnsupportedThread);
+                }
+                if !self.foreground.is_listening(generation) {
+                    return reply_json(crate::typing::TypingDeliveryStatus::Disconnected);
+                }
+                let dirty = self.foreground.take_typing_ticket_dirty(generation);
+                let ticket = {
+                    let Ok(mut cache) = self.typing_cache.lock() else {
+                        return reply_json(crate::typing::TypingDeliveryStatus::Disconnected);
+                    };
+                    cache.reset_if_account_changed(&own_username);
+                    if dirty {
+                        cache.mark_dirty();
+                    }
+                    if let Some(scene) = cache.sync_scene_needed(&thread_id) {
+                        for _ in 0..crate::typing::MAX_TICKET_SYNC_PAGES {
+                            if !scope.load(Ordering::Acquire) || !self.is_allowed() {
+                                return reply_json(
+                                    crate::typing::TypingDeliveryStatus::Disconnected,
+                                );
+                            }
+                            let prev_synckey = cache.synckey();
+                            match self.runtime.block_on(tokio::time::timeout(
+                                Duration::from_secs(10),
+                                client.sync_typing_tickets(prev_synckey, scene),
+                            )) {
+                                Ok(Ok(page)) => {
+                                    let more = page.continue_flag != 0
+                                        && !page.items.is_empty()
+                                        && (page.synckey != prev_synckey || page.reset);
+                                    cache.apply_page(page);
+                                    if !more {
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    return reply_json(
+                                        crate::typing::TypingDeliveryStatus::Disconnected,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    match cache.cached_ticket(&thread_id) {
+                        Some(ticket) => ticket,
+                        None => {
+                            return reply_json(
+                                crate::typing::TypingDeliveryStatus::TicketUnavailable,
+                            );
+                        }
+                    }
+                };
+                let status = match self.runtime.block_on(self.foreground.send_typing(
+                    generation,
+                    mode.wire_status(active),
+                    &thread_id,
+                    &ticket,
+                )) {
+                    Some(Ok(())) => crate::typing::TypingDeliveryStatus::Sent,
+                    _ => crate::typing::TypingDeliveryStatus::Disconnected,
+                };
+                reply_json(status)
+            }
+            Request::TakeTypingPushes { generation } => {
+                if self.foreground.interactive_permit(generation).is_none() {
+                    return json!({ "kind": "typing_pushes", "typingPushes": [] });
+                }
+                let pushes = self.foreground.take_typing_pushes(generation);
+                json!({ "kind": "typing_pushes", "typingPushes": pushes })
+            }
+            Request::CallDiagnostics { generation } => {
+                if self.foreground.permit(generation).is_none() {
+                    return json!({ "kind": "call_diagnostics", "callDropped": {} });
+                }
+                let Some(state) = self.lock_operation_wait(Duration::from_millis(500)) else {
+                    return json!({ "kind": "call_diagnostics", "callDropped": {} });
+                };
+                let SessionState::Active(session) = &*state else {
+                    return json!({ "kind": "call_diagnostics", "callDropped": {} });
+                };
+                let dropped = session.call_drop_diagnostics();
+                json!({ "kind": "call_diagnostics", "callDropped": dropped })
             }
             Request::MiniProgramAsset {
                 generation,
@@ -5360,6 +5485,11 @@ impl XMNativeSession {
                 // came after transport handoff. The outbox can still record it.
                 delivery_result(result)
             }
+            Request::SendTyping { .. }
+            | Request::TakeTypingPushes { .. }
+            | Request::CallDiagnostics { .. } => {
+                problem("invalid_request")
+            }
         }
     }
 }
@@ -7490,6 +7620,56 @@ mod tests {
                 ref session_id,
                 cache_dir: Some(ref dir),
             }) if query == "coffee" && search_id == "sid" && session_id == "sess" && dir == "/tmp/mp"
+        ));
+    }
+
+    #[test]
+    fn decodes_send_typing_action() {
+        let default_mode = decode_control(
+            br#"{"action":"send_typing","generation":3,"thread_id":"wxid_peer","active":true}"#,
+        )
+        .expect("send_typing default mode");
+        assert!(matches!(
+            default_mode,
+            Request::SendTyping {
+                generation: 3,
+                ref thread_id,
+                active: true,
+                mode: crate::typing::TypingMode::Typing,
+            } if thread_id == "wxid_peer"
+        ));
+
+        let recording = decode_control(
+            br#"{"action":"send_typing","generation":3,"thread_id":"wxid_peer","active":false,"mode":"recording"}"#,
+        )
+        .expect("send_typing recording mode");
+        assert!(matches!(
+            recording,
+            Request::SendTyping {
+                generation: 3,
+                ref thread_id,
+                active: false,
+                mode: crate::typing::TypingMode::Recording,
+            } if thread_id == "wxid_peer"
+        ));
+
+        assert!(decode_control(
+            br#"{"action":"send_typing","generation":3,"thread_id":"wxid_peer","active":true,"extra":1}"#,
+        )
+        .is_none());
+
+        let take = decode_control(br#"{"action":"take_typing_pushes","generation":3}"#)
+            .expect("take_typing_pushes");
+        assert!(matches!(
+            take,
+            Request::TakeTypingPushes { generation: 3 }
+        ));
+
+        let call_diag = decode_control(br#"{"action":"call_diagnostics","generation":3}"#)
+            .expect("call_diagnostics");
+        assert!(matches!(
+            call_diag,
+            Request::CallDiagnostics { generation: 3 }
         ));
     }
 

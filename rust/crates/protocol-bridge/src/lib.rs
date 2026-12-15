@@ -67,6 +67,7 @@ mod sticker_maker;
 mod stickers;
 pub mod text_send;
 mod thread_preferences;
+mod typing;
 mod videos;
 mod voices;
 
@@ -1598,7 +1599,7 @@ mod tests {
         }
         assert_eq!(
             rows[5]["attachedContact"],
-            json!({"username":"support@kefu.openim","nickname":"Sample desk","forwardInfo":{"messageType":67,
+            json!({"username":"support@kefu.openim","nickname":"Sample desk","canAddFriend":false,"forwardInfo":{"messageType":67,
                 "username":"support@kefu.openim","nickname":"Sample desk","alias":null,"avatarUrl":null,
                 "certFlag":null,"certInfo":null,"organization":null,"openImAppId":null}})
         );

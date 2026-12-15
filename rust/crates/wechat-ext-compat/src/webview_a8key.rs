@@ -15,7 +15,6 @@ use wechat_protocol::webview_a8key::{self as upstream, select_route, A8KeyRoute}
 use wechat_protocol::{protobuf as p, wire, AccountState, MAX_MESSAGE_BYTES};
 
 const MAX_URL_BYTES: usize = 8192;
-const MAX_HEADERS: usize = 64;
 const MAX_HEADER_BYTES: usize = 8192;
 const MAX_COOKIE_BYTES: usize = 16 * 1024;
 /// One authorization request.
@@ -209,21 +208,14 @@ pub fn decode_get_a8key_response(
     let reply = upstream::decode_get_a8key_response(input, route)?;
     let resolved_url = reply.full_url.unwrap_or_else(|| fallback_url.to_owned());
     let a8key = text(&fields, 3, MAX_HEADER_BYTES)?;
-    ensure!(reply.http_headers.len() <= MAX_HEADERS, "web_reply_invalid");
-    let mut http_headers = Vec::new();
-    for header in reply.http_headers {
-        let name = header.name;
-        let value = header.value;
-        ensure!(
-            !name.contains(':')
-                && name.len() <= 256
-                && !name.chars().any(char::is_control)
-                && value.len() <= MAX_HEADER_BYTES
-                && !value.contains(['\r', '\n']),
-            "web_reply_invalid"
-        );
-        http_headers.push(WebHttpHeader { name, value });
-    }
+    let http_headers: Vec<WebHttpHeader> = reply
+        .http_headers
+        .into_iter()
+        .map(|header| WebHttpHeader {
+            name: header.name,
+            value: header.value,
+        })
+        .collect();
     let cookie_base64 = match p::optional_data(&fields, 28)? {
         Some(raw) if !raw.is_empty() => {
             let cookie = p::unbuffer(raw)?;

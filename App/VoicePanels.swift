@@ -34,6 +34,7 @@ struct VoiceCard: View {
 struct VoiceComposePanel: View {
     let recipient: String
     let simulated: Bool
+    var onRecordingChanged: ((Bool) -> Void)? = nil
     let submit: (VoiceRecording) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -177,6 +178,7 @@ struct VoiceComposePanel: View {
             else if visible, scenePhase != .background { failure = AppLanguage.text("无法从「文件」读取音频。") }
         }
         .task(id: capture.recording) {
+            onRecordingChanged?(capture.recording)
             while capture.recording && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(120))
                 if !Task.isCancelled && !capture.tick() { finish() }
@@ -200,7 +202,7 @@ struct VoiceComposePanel: View {
             }
         }
         .onAppear { visible = true }
-        .onDisappear { visible = false; clear() }
+        .onDisappear { visible = false; clear(); onRecordingChanged?(false) }
     }
 
     private func action(_ title: String, icon: String, _ action: @escaping () -> Void) -> some View {

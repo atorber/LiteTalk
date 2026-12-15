@@ -1473,6 +1473,17 @@ fn resolved_contact_card_xml(
 }
 
 impl NativeSession {
+    pub(crate) fn typing_client(&self) -> (NativeClient, String) {
+        (self.client.clone(), self.expected_account.clone())
+    }
+
+    pub(crate) fn call_drop_diagnostics(&self) -> std::collections::BTreeMap<String, u64> {
+        self.call_actions
+            .as_ref()
+            .map(|offers| offers.dropped_snapshot())
+            .unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub(crate) fn bind(
         accepted: AccountState,
@@ -2207,9 +2218,15 @@ impl NativeSession {
             ) else {
                 return Vec::new();
             };
-            let mut events =
-                call_notifications::events(batch, &self.expected_account, started_at, now, nonce);
+            let (mut events, drops) = call_notifications::events_with_diagnostics(
+                batch,
+                &self.expected_account,
+                started_at,
+                now,
+                nonce,
+            );
             if let Some(offers) = &mut self.call_actions {
+                offers.record_dropped(&drops);
                 offers.observe(generation, now, std::time::Instant::now(), &mut events);
             }
             if let Some((permit, rules)) = ringing {

@@ -1187,6 +1187,7 @@ private struct ConversationScreen: View {
     @Environment(\.openURL) private var openURL
     @State private var composerDraft = ComposerDraftState()
     @State private var restoredComposerDraft = false
+    @State private var typingController: TypingIndicatorController?
     @State private var confirmReloadComposer = false
     @State private var confirmReadSync = false
     @State private var readBoundary: ConversationReadBoundary?
@@ -1947,11 +1948,13 @@ private struct ConversationScreen: View {
         }
         .onAppear {
             if !restoredComposerDraft { restoreComposerDraft() }
+            syncTypingContext()
             isReadingForNotification = true
             updateNotificationReader()
             readOpenConversation()
         }
         .onDisappear {
+            typingController?.stop()
             cancelHistoryRead()
             saveComposerDraft()
             saveReadingPosition()
@@ -1964,7 +1967,16 @@ private struct ConversationScreen: View {
         .onChange(of: cloudFavoriteSelection.map(canShowCloudFavorite) ?? false) { _, visible in
             if !visible { cloudFavoriteSelection = nil }
         }
+        .onChange(of: composerDraft.text) { _, newValue in
+            if restoredComposerDraft {
+                typingController?.onDraftInput(newValue)
+            }
+        }
+        .onChange(of: chat.id) { _, _ in syncTypingContext() }
+        .onChange(of: canSend) { _, _ in syncTypingContext() }
+        .onChange(of: native?.phase) { _, _ in syncTypingContext() }
         .onChange(of: scenePhase) {
+            syncTypingContext()
             updateNotificationReader()
             if scenePhase != .active {
                 attemptedRead = nil
@@ -1977,7 +1989,7 @@ private struct ConversationScreen: View {
                 unavailableCloudFavorite = false
             }
         }
-        .navigationTitle(store.currentTitle(chat))
+        .navigationTitle(remoteTypingTitle ?? store.currentTitle(chat))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let native, native.voiceDialSelection(for: chat, in: store) != nil {
@@ -2290,6 +2302,7 @@ private struct ConversationScreen: View {
                     importProviders: importProviders,
                     sendAttachmentsFromComposer: sendAttachmentsFromComposer,
                     prepareTextSend: { text in
+                        typingController?.onMessageSent(sentText: true)
                         prepare(.compose(text.text, text.quote, text.mentions, everyone: text.mentionEveryone))
                     },
                     saveComposerDraft: saveComposerDraft
@@ -2582,8 +2595,13 @@ private struct ConversationScreen: View {
             }
         }
         .sheet(isPresented: $recordingVoice) {
-            VoiceComposePanel(recipient: store.currentTitle(chat), simulated: native == nil) { recording in
+            VoiceComposePanel(
+                recipient: store.currentTitle(chat),
+                simulated: native == nil,
+                onRecordingChanged: { typingController?.onRecordingChanged($0) }
+            ) { recording in
                 guard recordingVoice, canSend, scenePhase == .active, voiceSendTask == nil else { return }
+                typingController?.onMessageSent(sentText: false)
                 recordingVoice = false
                 voiceSendTask = Task {
                     defer { voiceSendTask = nil }
@@ -2928,8 +2946,22 @@ private struct ConversationScreen: View {
                             Text(verbatim: WeChatEmojiDisplay.bundled.render(content)).textSelection(.enabled)
                         }
                     }
-                    Label("消息已撤回", systemImage: "arrow.uturn.backward")
-                        .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Label("消息已撤回", systemImage: "arrow.uturn.backward")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let reeditText = recalledReeditText(for: message) {
+                            Button(AppLanguage.text("重新编辑")) {
+                                if composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    composerDraft.text = reeditText
+                                } else {
+                                    composerDraft.text += "\n" + reeditText
+                                }
+                                composerFocused = true
+                            }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.borderless)
+                        }
+                    }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(AppPalette.bubble(outgoing: message.outgoing), in: RoundedRectangle(cornerRadius: 17))
@@ -3701,6 +3733,45 @@ private struct ConversationScreen: View {
             store.permitsMentions(text.mentions, in: chat.id, everyone: text.mentionEveryone)
     }
 
+    private var remoteTypingTitle: String? {
+        guard !chat.group, canView, let mode = native?.remoteTypingMode(for: chat.id) else {
+            return nil
+        }
+        switch mode {
+        case .typing: return AppLanguage.text("对方正在输入…")
+        case .recording: return AppLanguage.text("对方正在讲话…")
+        }
+    }
+
+    private func recalledReeditText(for message: ChatMessage) -> String? {
+        guard message.outgoing, canSend, restoredComposerDraft, message != message.redacted(),
+              message.attachedImage == nil, message.attachedSticker == nil,
+              message.attachedVoice == nil, message.attachedVideo == nil,
+              message.attachedFile == nil, message.attachedLink == nil,
+              message.attachedContact == nil, message.attachedLocation == nil,
+              message.attachedForward == nil else {
+            return nil
+        }
+        let body = store.displayBody(message)
+        guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return body
+    }
+
+    private func syncTypingContext() {
+        if typingController == nil {
+            typingController = TypingIndicatorController { [weak native] threadID, active, mode in
+                native?.sendTypingIndicator(threadID: threadID, active: active, mode: mode)
+            }
+        }
+        typingController?.updateContext(
+            threadID: chat.id,
+            ownUsername: native?.account,
+            enabled: native != nil && canSend && scenePhase == .active && native?.phase == .connected
+        )
+    }
+
     private func sendAttachmentsFromComposer(_ media: ConversationAttachmentDraft, text: ConversationComposerDraft?) {
         guard attachmentReview == nil else { return }
         if media.containsOriginalMedia || text?.mentionEveryone == true {
@@ -3732,6 +3803,7 @@ private struct ConversationScreen: View {
         let groupCount: Int? = groupID != nil ? mediaGroupCount : nil
         let reviewed = text.map { AttachmentBatchText(input: $0, composerRevision: composerDraft.revision) }
         attachmentReview = nil
+        typingController?.onMessageSent(sentText: text != nil)
         attachmentSendTask = Task {
             defer { attachmentSendTask = nil }
             if let text, !permitsCombinedText(text) {

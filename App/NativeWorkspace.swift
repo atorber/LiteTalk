@@ -218,6 +218,8 @@ struct NativeReply: Decodable {
     let logout: AccountLogoutReceipt?
     let callDecline: CallDeclineReceipt?
     let voiceCall: VoiceCallReceipt?
+    let typingPushes: [InboundTypingEvent]?
+    let callDropped: [String: Int]?
 
     private enum CodingKeys: String, CodingKey {
         case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteCatalog, cloudFavoriteDetail, cloudFavoriteWrite
@@ -227,7 +229,8 @@ struct NativeReply: Decodable {
              imagePreview, previewLimited, pictureMotion, mediaGroups, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, savedLoginUpdated, renewalResult, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupQRCode, groupAnnouncement, saved,
-             groupEdit, threadPreferences, threadPreferenceOutcome, readOutcome, push, heartbeat, logout, callDecline, voiceCall
+             groupEdit, threadPreferences, threadPreferenceOutcome, readOutcome, push, heartbeat, logout, callDecline, voiceCall,
+             typingPushes, callDropped
         case contactChanges = "contact_changes"
         case contactObservation = "contact_observation"
         case searchResults = "search_results"
@@ -409,6 +412,7 @@ struct ForegroundPushSnapshot: Decodable {
     var favoritesPending: Bool? = nil
     var openIMSyncPending: Bool? = nil
     var openIMContactSequence: UInt32? = nil
+    var typingPushesPending: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case state
@@ -419,6 +423,7 @@ struct ForegroundPushSnapshot: Decodable {
         case favoritesPending = "favorites_pending"
         case openIMSyncPending = "openim_sync_pending"
         case openIMContactSequence = "openim_contact_sequence"
+        case typingPushesPending = "typing_pushes_pending"
     }
 }
 
@@ -737,6 +742,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
     @ObservationIgnored var receptionTask: Task<Void, Never>?
     @ObservationIgnored var receptionWake: ForegroundReceiveWake?
+    @ObservationIgnored var contactProfileBackfillTask: Task<Void, Never>?
+    @ObservationIgnored var remoteTypingExpiry: Task<Void, Never>?
+    @ObservationIgnored var remoteTyping = RemoteTypingTracker()
+    var remoteTypingVersion = 0
     @ObservationIgnored var callNoticeExpiry: Task<Void, Never>?
     var callNotices = ForegroundCallNotices()
     var decliningCall: String?
@@ -2573,6 +2582,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         lastLockedHintNoticeAt = nil
         #endif
         stopForegroundReception()
+        contactProfileBackfillTask?.cancel()
+        contactProfileBackfillTask = nil
+        resetRemoteTyping()
         refreshedStickerLibrary = nil
         lease = UUID()
         ownNickname = nil
@@ -3035,6 +3047,70 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             deliverMomentsInteractionNotice(sortedNew.filter { current.unreadIds.contains($0.id) })
         }
         #endif
+    }
+
+    func sendTypingIndicator(threadID: String, active: Bool, mode: TypingIndicatorMode) {
+        guard phase == .connected, appInForeground, let owner = link, receptionGeneration != 0 else { return }
+        guard isTypingSupportedThread(threadID, ownUsername: account) else { return }
+        let generation = receptionGeneration
+        Task {
+            _ = try? await owner.callForwarded([
+                "action": "send_typing",
+                "generation": generation,
+                "thread_id": threadID,
+                "active": active,
+                "mode": mode.rawValue
+            ])
+        }
+    }
+
+    func remoteTypingMode(for threadID: String) -> TypingIndicatorMode? {
+        _ = remoteTypingVersion
+        return remoteTyping.activeMode(for: threadID)
+    }
+
+    func applyRemoteTyping(_ events: [InboundTypingEvent]) {
+        guard !events.isEmpty else { return }
+        remoteTyping.apply(events)
+        remoteTypingVersion &+= 1
+        scheduleRemoteTypingExpiry()
+    }
+
+    func clearRemoteTyping(for threadID: String) {
+        guard remoteTyping.activeMode(for: threadID) != nil else { return }
+        remoteTyping.clear(threadID: threadID)
+        remoteTypingVersion &+= 1
+        scheduleRemoteTypingExpiry()
+    }
+
+    func resetRemoteTyping() {
+        remoteTypingExpiry?.cancel()
+        remoteTypingExpiry = nil
+        remoteTyping.clearAll()
+        remoteTypingVersion &+= 1
+    }
+
+    private func scheduleRemoteTypingExpiry() {
+        remoteTypingExpiry?.cancel()
+        remoteTypingExpiry = nil
+        guard let next = remoteTyping.nextExpiry() else { return }
+        remoteTypingExpiry = Task { @MainActor [weak self] in
+            do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
+            guard let self else { return }
+            self.remoteTyping.prune()
+            self.remoteTypingVersion &+= 1
+            self.scheduleRemoteTypingExpiry()
+        }
+    }
+
+    func loadCallDropDiagnostics() async -> [String: Int] {
+        guard phase == .connected, let owner = link, receptionGeneration != 0 else { return [:] }
+        let generation = receptionGeneration
+        guard let reply = try? await owner.callForwarded([
+            "action": "call_diagnostics",
+            "generation": generation
+        ]), reply.kind == "call_diagnostics" else { return [:] }
+        return reply.callDropped ?? [:]
     }
 
     func issue(_ code: String?) -> String {

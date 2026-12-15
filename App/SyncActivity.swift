@@ -450,6 +450,7 @@ struct LocalSyncActivity<Destination: View>: View {
     @State private var repairTask: Task<Void, Never>?
     @State private var repairGeneration = UUID()
     @State private var repairMessage: String?
+    @State private var callDropCounts: [String: Int] = [:]
     private enum Mode: String, CaseIterable { case latest = "最新", replay = "继续回看" }
 
     private struct RepairPrompt {
@@ -506,8 +507,21 @@ struct LocalSyncActivity<Destination: View>: View {
                                                description: Text("新的同步变化会从此版本开始记录。"))
                     }
                     repairSection
+                    if !callDropCounts.isEmpty {
+                        Section {
+                            ForEach(callDropCounts.keys.sorted(), id: \.self) { key in
+                                LabeledContent(key, value: String(callDropCounts[key] ?? 0))
+                            }
+                        } header: { Text("通话通知诊断") } footer: {
+                            Text("仅统计本机内存中被忽略或解码失败的来电控制计数，不含账号或通话内容。")
+                        }
+                    }
                 }
                 .listStyle(.insetGrouped)
+                .task(id: workspace.receptionGeneration) {
+                    guard permitted else { return }
+                    callDropCounts = await workspace.loadCallDropDiagnostics()
+                }
             } else {
                 ContentUnavailableView("同步记录不可查看", systemImage: "lock",
                                        description: Text("请返回当前账号并重新打开。"))

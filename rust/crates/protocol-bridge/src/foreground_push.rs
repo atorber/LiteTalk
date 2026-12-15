@@ -54,6 +54,7 @@ const FAVORITES_EVENT: u64 = 0x40;
 // in the same atomic word: zero is a valid notified scene.
 const OPENIM_SYNC_EVENT: u64 = 0x100;
 const OPENIM_CONTACT_EVENT: u64 = 0x200;
+const TYPING_PUSH_EVENT: u64 = 0x400;
 const OPENIM_SEQUENCE: u64 = (u32::MAX as u64) << 16;
 const ALL_EVENTS: u64 = MESSAGE_EVENT
     | CONTACT_EVENT
@@ -62,6 +63,7 @@ const ALL_EVENTS: u64 = MESSAGE_EVENT
     | FAVORITES_EVENT
     | OPENIM_SYNC_EVENT
     | OPENIM_CONTACT_EVENT
+    | TYPING_PUSH_EVENT
     | OPENIM_SEQUENCE;
 
 #[derive(Serialize)]
@@ -74,6 +76,7 @@ pub(crate) struct Snapshot {
     favorites_pending: bool,
     openim_sync_pending: bool,
     openim_contact_sequence: Option<u32>,
+    typing_pushes_pending: bool,
 }
 
 #[derive(Serialize)]
@@ -113,6 +116,11 @@ impl Snapshot {
             | self
                 .openim_contact_sequence
                 .map_or(0, |n| OPENIM_CONTACT_EVENT | (u64::from(n) << 16))
+            | if self.typing_pushes_pending {
+                TYPING_PUSH_EVENT
+            } else {
+                0
+            }
             | if self.messages_pending {
                 MESSAGE_EVENT
             } else {
@@ -210,6 +218,8 @@ struct Feed {
     contacts: Mutex<ContactNotices>,
     cursor: Mutex<Vec<u8>>,
     events: AtomicU64,
+    typing_dirty: Arc<AtomicBool>,
+    typing_pushes: Mutex<std::collections::VecDeque<wechat_protocol::typing::TypingStatusPush>>,
     wake: Arc<Wake>,
 }
 
@@ -219,6 +229,8 @@ impl Feed {
             contacts: Mutex::default(),
             cursor: Mutex::new(cursor),
             events: AtomicU64::new(PushState::Starting as u64),
+            typing_dirty: Arc::new(AtomicBool::new(false)),
+            typing_pushes: Mutex::default(),
             wake,
         }
     }
@@ -280,7 +292,30 @@ impl Feed {
             openim_sync_pending: previous & mask & OPENIM_SYNC_EVENT != 0,
             openim_contact_sequence: (previous & mask & OPENIM_CONTACT_EVENT != 0)
                 .then_some((previous >> 16) as u32),
+            typing_pushes_pending: previous & mask & TYPING_PUSH_EVENT != 0,
         })
+    }
+
+    fn record_typing_pushes(&self, pushes: Vec<wechat_protocol::typing::TypingStatusPush>) {
+        let mut added = false;
+        if let Ok(mut queue) = self.typing_pushes.lock() {
+            for push in pushes {
+                if push.sender.is_empty()
+                    || push.sender.len() > 256
+                    || push.sender.chars().any(char::is_control)
+                {
+                    continue;
+                }
+                if queue.len() >= 32 {
+                    queue.pop_front();
+                }
+                queue.push_back(push);
+                added = true;
+            }
+        }
+        if added {
+            self.event(TYPING_PUSH_EVENT);
+        }
     }
 
     fn event(&self, bit: u64) {
@@ -314,6 +349,9 @@ impl Feed {
         }
         if notice.is_favorites_notice() {
             self.event(FAVORITES_EVENT);
+        }
+        if notice.is_typing_ticket_notice() {
+            self.typing_dirty.store(true, Ordering::Release);
         }
         if notice.is_openim_sync_notice() {
             self.event(OPENIM_SYNC_EVENT);
@@ -403,6 +441,7 @@ struct Worker {
     feed: Arc<Feed>,
     pages: mpsc::Sender<PageRequest>,
     stickers: mpsc::Sender<StickerRequest>,
+    typing: mpsc::Sender<TypingRequest>,
     thread: JoinHandle<()>,
 }
 
@@ -416,6 +455,13 @@ struct StickerRequest {
     client_id: String,
     gif: Vec<u8>,
     reply: oneshot::Sender<Option<TextOutcome>>,
+}
+
+struct TypingRequest {
+    status: wechat_protocol::typing::TypingStatus,
+    receiver: String,
+    ticket: Vec<u8>,
+    reply: oneshot::Sender<anyhow::Result<()>>,
 }
 
 #[derive(Default)]
@@ -778,6 +824,7 @@ impl Foreground {
         let target = feed.clone();
         let (pages, mut requests) = mpsc::channel(1);
         let (stickers, mut sticker_requests) = mpsc::channel(1);
+        let (typing, mut typing_requests) = mpsc::channel(4);
         let mut stopped = scope.stop.subscribe();
         let mut network = scope.network.subscribe();
         let permission = scope.allowed.clone();
@@ -801,7 +848,7 @@ impl Foreground {
                     tokio::select! {
                         biased;
                         _ = stopped.changed() => {}
-                        () = run(&client, &target, current, &scope.passive, &scope.passive_reconnect, &mut network, &mut requests, &mut sticker_requests) => {}
+                        () = run(&client, &target, current, &scope.passive, &scope.passive_reconnect, &mut network, &mut requests, &mut sticker_requests, &mut typing_requests) => {}
                     }
                 });
             })
@@ -812,6 +859,7 @@ impl Foreground {
             feed,
             pages,
             stickers,
+            typing,
             thread,
         });
         Ok(())
@@ -887,6 +935,111 @@ impl Foreground {
             // An admitted request whose outcome was lost is never replayed.
             _ => Some(TextOutcome::NeedsReview),
         }
+    }
+
+    pub(crate) fn is_listening(&self, generation: u64) -> bool {
+        let Ok(gate) = self.0.lock() else {
+            return false;
+        };
+        let Some(scope) = gate.scope.as_ref().filter(|s| {
+            s.generation == generation
+                && s.allowed.load(Ordering::Acquire)
+                && !s.passive.load(Ordering::Acquire)
+        }) else {
+            return false;
+        };
+        gate.worker.as_ref().is_some_and(|w| {
+            w.generation == generation
+                && Arc::ptr_eq(&w.allowed, &scope.allowed)
+                && !w.thread.is_finished()
+                && w.feed.is_listening()
+        })
+    }
+
+    pub(crate) fn take_typing_ticket_dirty(&self, generation: u64) -> bool {
+        let Ok(gate) = self.0.lock() else {
+            return false;
+        };
+        let Some(scope) = gate
+            .scope
+            .as_ref()
+            .filter(|s| s.generation == generation && s.allowed.load(Ordering::Acquire))
+        else {
+            return false;
+        };
+        gate.worker
+            .as_ref()
+            .filter(|w| w.generation == generation && Arc::ptr_eq(&w.allowed, &scope.allowed))
+            .is_some_and(|w| w.feed.typing_dirty.swap(false, Ordering::AcqRel))
+    }
+
+    pub(crate) async fn send_typing(
+        &self,
+        generation: u64,
+        status: wechat_protocol::typing::TypingStatus,
+        receiver: &str,
+        ticket: &[u8],
+    ) -> Option<anyhow::Result<()>> {
+        let (reply, result) = oneshot::channel();
+        {
+            let gate = self.0.lock().ok()?;
+            let scope = gate.scope.as_ref().filter(|s| {
+                s.generation == generation
+                    && gate.picture_in_picture.is_none()
+                    && s.allowed.load(Ordering::Acquire)
+                    && !s.passive.load(Ordering::Acquire)
+                    && s.call_allowed.load(Ordering::Acquire)
+            })?;
+            let worker = gate.worker.as_ref().filter(|w| {
+                w.generation == generation
+                    && Arc::ptr_eq(&w.allowed, &scope.allowed)
+                    && !w.thread.is_finished()
+                    && w.feed.is_listening()
+            })?;
+            worker
+                .typing
+                .try_send(TypingRequest {
+                    status,
+                    receiver: receiver.to_owned(),
+                    ticket: ticket.to_vec(),
+                    reply,
+                })
+                .ok()?;
+        }
+        tokio::time::timeout(Duration::from_secs(3), result)
+            .await
+            .ok()?
+            .ok()
+    }
+
+    pub(crate) fn take_typing_pushes(
+        &self,
+        generation: u64,
+    ) -> Vec<wechat_protocol::typing::TypingStatusPush> {
+        let Ok(gate) = self.0.lock() else {
+            return Vec::new();
+        };
+        let Some(scope) = gate.scope.as_ref().filter(|s| {
+            s.generation == generation
+                && gate.picture_in_picture.is_none()
+                && s.allowed.load(Ordering::Acquire)
+                && !s.passive.load(Ordering::Acquire)
+        }) else {
+            return Vec::new();
+        };
+        let Some(worker) = gate
+            .worker
+            .as_ref()
+            .filter(|w| w.generation == generation && Arc::ptr_eq(&w.allowed, &scope.allowed))
+        else {
+            return Vec::new();
+        };
+        worker
+            .feed
+            .typing_pushes
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default()
     }
 
     pub(crate) fn snapshot(&self, generation: u64, cursor: Vec<u8>) -> Result<Snapshot, PushError> {
@@ -1026,6 +1179,7 @@ async fn run(
     network: &mut watch::Receiver<NetworkPath>,
     requests: &mut mpsc::Receiver<PageRequest>,
     sticker_requests: &mut mpsc::Receiver<StickerRequest>,
+    typing_requests: &mut mpsc::Receiver<TypingRequest>,
 ) {
     let mut reconnect = ReconnectPlan::default();
     let permit = || {
@@ -1084,6 +1238,29 @@ async fn run(
                     .await?;
                     continue;
                 }
+                if let Ok(request) = typing_requests.try_recv() {
+                    if request.reply.is_closed() || !current() || passive.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    match link
+                        .send_typing(request.status, &request.receiver, &request.ticket)
+                        .await
+                    {
+                        Ok(_seq) => {
+                            let _ = request.reply.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let fatal = !err.is::<wechat_protocol::NativeRequestNotSubmitted>();
+                            let disconnect = fatal
+                                .then(|| anyhow::anyhow!("Foreground typing write failed: {err}"));
+                            let _ = request.reply.send(Err(err));
+                            if let Some(disconnect) = disconnect {
+                                return Err(disconnect);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 // Keep the same server-scheduled heartbeat on the existing
                 // socket in passive mode. Only the outer loop can reconnect.
                 let remaining = next.saturating_duration_since(Instant::now());
@@ -1099,6 +1276,9 @@ async fn run(
                     permit()?;
                     if hint.requests_message_sync() {
                         scene = 1;
+                    }
+                    if hint.is_typing_push_notice() {
+                        feed.record_typing_pushes(link.take_typing_pushes());
                     }
                     feed.observe(hint);
                 }
@@ -1495,12 +1675,14 @@ mod tests {
             feed.listening();
             let (pages, _) = tokio::sync::mpsc::channel(1);
             let (stickers, _sticker_requests) = tokio::sync::mpsc::channel(1);
+            let (typing, _typing_requests) = tokio::sync::mpsc::channel(1);
             inner.worker = Some(Worker {
                 generation,
                 allowed: scope.allowed,
                 feed,
                 pages,
                 stickers,
+                typing,
                 thread,
             });
         }
@@ -1806,7 +1988,7 @@ mod tests {
             serde_json::to_value(record).unwrap(),
             serde_json::json!({
                 "state":"starting", "messages_pending":true, "contacts_pending":false, "catch_up_pending":false, "moments_pending":false,
-                "favorites_pending":false,"openim_sync_pending":false,"openim_contact_sequence":null
+                "favorites_pending":false,"openim_sync_pending":false,"openim_contact_sequence":null,"typing_pushes_pending":false
             })
         );
         assert_eq!(feed.cursor().unwrap(), durable_cursor);
@@ -1845,12 +2027,14 @@ mod tests {
             .clone();
         let (_tx1, _rx1) = tokio::sync::mpsc::channel::<PageRequest>(1);
         let (_tx2, _rx2) = tokio::sync::mpsc::channel::<StickerRequest>(1);
+        let (_tx3, _rx3) = tokio::sync::mpsc::channel::<TypingRequest>(1);
         gate.0.lock().unwrap().worker = Some(Worker {
             generation,
             allowed,
             feed,
             pages: _tx1,
             stickers: _tx2,
+            typing: _tx3,
             thread: thread::spawn(|| thread::sleep(Duration::from_millis(80))),
         });
         assert!(gate.enter_passive_with_reconnect(generation, true));
@@ -1873,6 +2057,54 @@ mod tests {
             .unwrap()
             .passive_reconnect
             .load(Ordering::Acquire));
+        gate.disable();
+        gate.await_stopped();
+    }
+
+    #[test]
+    fn typing_pushes_set_event_bit_bound_queue_and_drain() {
+        let gate = Foreground::default();
+        let generation = gate.enable().unwrap();
+        let feed = {
+            let mut inner = gate.0.lock().unwrap();
+            let scope = inner.scope.as_ref().unwrap().clone();
+            let feed = Arc::new(Feed::new(vec![], scope.wake));
+            feed.listening();
+            let (pages, _) = tokio::sync::mpsc::channel(1);
+            let (stickers, _) = tokio::sync::mpsc::channel(1);
+            let (typing, _) = tokio::sync::mpsc::channel(1);
+            inner.worker = Some(Worker {
+                generation,
+                allowed: scope.allowed,
+                feed: feed.clone(),
+                pages,
+                stickers,
+                typing,
+                thread: thread::spawn(|| {}),
+            });
+            feed
+        };
+        let mut pushes = Vec::new();
+        for i in 0..35 {
+            pushes.push(wechat_protocol::typing::TypingStatusPush {
+                seq: i,
+                status: wechat_protocol::typing::TypingStatus::Typing,
+                sender: format!("wxid_{i}"),
+            });
+        }
+        pushes.push(wechat_protocol::typing::TypingStatusPush {
+            seq: 99,
+            status: wechat_protocol::typing::TypingStatus::Typing,
+            sender: "bad\nsender".into(),
+        });
+        feed.record_typing_pushes(pushes);
+        let bits = gate.take_events(generation).unwrap().event_bits();
+        assert_ne!(bits & TYPING_PUSH_EVENT, 0);
+        let drained = gate.take_typing_pushes(generation);
+        assert_eq!(drained.len(), 32);
+        assert_eq!(drained[0].sender, "wxid_3");
+        assert_eq!(drained[31].sender, "wxid_34");
+        assert!(gate.take_typing_pushes(generation).is_empty());
         gate.disable();
         gate.await_stopped();
     }

@@ -178,7 +178,8 @@ final class NativeLink: @unchecked Sendable {
             .init(state: $0.state, messagesPending: $0.messagesPending,
                   contactsPending: $0.contactsPending, catchUpPending: $0.catchUpPending,
                   momentsPending: $0.momentsPending, favoritesPending: $0.favoritesPending,
-                  openIMSyncPending: $0.openIMSyncPending, openIMContactSequence: $0.openIMContactSequence)
+                  openIMSyncPending: $0.openIMSyncPending, openIMContactSequence: $0.openIMContactSequence,
+                  typingPushesPending: $0.typingPushesPending)
         }
     }
 

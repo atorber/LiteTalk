@@ -11,7 +11,9 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use wechat_ext_compat::call_system_message::{decode_system_control, DecodedCallControl};
+use wechat_ext_compat::call_system_message::{
+    decode_system_control, DecodedCallControl, NotificationFamily,
+};
 use wechat_protocol::{
     calls::incoming::{ConferenceJoinContext, InviteNotification, NotificationPayload},
     wire::{decode_add_message, SyncBatch},
@@ -40,6 +42,8 @@ pub(crate) struct Event {
     invite: Option<InviteNotification>,
     #[serde(skip)]
     conference: Option<ConferenceJoinContext>,
+    #[serde(skip)]
+    conference_cancel: Option<(Option<String>, u64, u64)>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     can_decline: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -79,46 +83,114 @@ fn group_identity(value: &str) -> bool {
         && value.len() <= 128
 }
 
+fn is_conference_control(control: &DecodedCallControl, from: &str) -> bool {
+    control.family == NotificationFamily::VoipMt
+        || matches!(
+            &control.payload,
+            NotificationPayload::Invite(invite)
+                if invite.sub_app_id.as_deref() == Some("voip-mt")
+                    || invite
+                        .wechat_group_id
+                        .as_deref()
+                        .is_some_and(|group| !group.is_empty())
+        )
+        || (matches!(control.payload, NotificationPayload::Cancel(_)) && group_identity(from))
+}
+
 fn conference_effect(
     control: DecodedCallControl,
-    group: &str,
+    from: &str,
     account: &str,
-) -> Option<(u64, u64, Effect, Option<ConferenceJoinContext>)> {
-    let sender = control
-        .source_sender
-        .filter(|sender| identity(sender) && sender != account)?;
+) -> Option<(
+    u64,
+    u64,
+    Effect,
+    Option<ConferenceJoinContext>,
+    Option<String>,
+)> {
     match control.payload {
         NotificationPayload::Invite(_) => {
             let context = control.carrier.conference_join_context().ok()?;
-            if context.group_id != group
-                || context.caller_username != sender
+            if !group_identity(&context.group_id)
+                || !identity(&context.caller_username)
+                || context.caller_username == account
                 || context.callee_username != account
             {
                 return None;
             }
+            if group_identity(from) && context.group_id != from {
+                return None;
+            }
+            if let Some(source_sender) = control.source_sender.as_deref() {
+                if !identity(source_sender) || source_sender != context.caller_username {
+                    return None;
+                }
+            }
+            let group_id = context.group_id.clone();
             Some((
                 context.room_id,
                 context.room_key,
                 Effect::Conference {
-                    caller: sender,
-                    group_id: context.group_id.clone(),
+                    caller: context.caller_username.clone(),
+                    group_id: group_id.clone(),
                 },
                 Some(context),
+                Some(group_id),
             ))
         }
-        NotificationPayload::Cancel(cancel)
-            if control.conference.unknown_fields.is_empty() && cancel.unknown_fields.is_empty() =>
-        {
-            // Match the exact group and room, as the source can be another
-            // participant. This can withdraw a notice, never act on a call.
+        NotificationPayload::Cancel(cancel) => {
+            if let Some(source_sender) = control.source_sender.as_deref() {
+                if !identity(source_sender) {
+                    return None;
+                }
+            }
+            // Match the exact group (when known) and room/key, as the source
+            // can be another participant. This can withdraw a notice, never
+            // act on a call.
             Some((
                 cancel.room_id?,
                 cancel.room_key?,
                 Effect::ConferenceCancelled,
                 None,
+                group_identity(from).then(|| from.to_owned()),
             ))
         }
-        _ => None,
+    }
+}
+
+fn call_sysmsg_family_hint(message: &wechat_protocol::wire::AddMessage) -> Option<&'static str> {
+    if message.message_type != 10002 {
+        return None;
+    }
+    let mut end = message.content.len().min(512);
+    while end > 0 && std::str::from_utf8(&message.content[..end]).is_err() {
+        end -= 1;
+    }
+    let head = std::str::from_utf8(&message.content[..end]).ok()?;
+    let xml = if message.from.ends_with("@chatroom") && !head.trim_start().starts_with('<') {
+        head.split_once(":\n").map(|(_, rest)| rest).unwrap_or(head)
+    } else {
+        head
+    };
+    let rest = xml.trim_start().strip_prefix("<sysmsg")?;
+    if !rest.starts_with(|character: char| character.is_ascii_whitespace()) {
+        return None;
+    }
+    let open_tag = rest.split('>').next()?;
+    if open_tag.contains("type=\"voipmt\"") || open_tag.contains("type='voipmt'") {
+        Some("voipmt")
+    } else if open_tag.contains("type=\"ilinkvoip\"") || open_tag.contains("type='ilinkvoip'") {
+        Some("ilinkvoip")
+    } else {
+        None
+    }
+}
+
+fn control_family_name(family: NotificationFamily) -> &'static str {
+    match family {
+        NotificationFamily::ILinkVoip => "ilinkvoip",
+        NotificationFamily::VoipMt => "voipmt",
+        _ => "unknown",
     }
 }
 
@@ -129,63 +201,98 @@ pub(crate) fn events(
     now: u64,
     nonce: &[u8; 32],
 ) -> Vec<Event> {
+    events_with_diagnostics(batch, account, started_at, now, nonce).0
+}
+
+pub(crate) fn events_with_diagnostics(
+    batch: &SyncBatch,
+    account: &str,
+    started_at: u64,
+    now: u64,
+    nonce: &[u8; 32],
+) -> (Vec<Event>, Vec<(&'static str, &'static str)>) {
     let mut out = Vec::new();
+    let mut dropped = Vec::new();
     for command in batch.commands.iter().filter(|command| command.id == 5) {
         let Ok(message) = decode_add_message(&command.payload, account) else {
             continue;
         };
-        let created = u64::from(message.created_at);
         let is_group = group_identity(&message.from);
-        let fresh_until = created
-            + if is_group {
-                NOTICE_SECONDS
-            } else {
-                DIRECT_FRESH_SECONDS
-            };
         if message.outgoing
             || message.to != account
             || message.from == account
             || message.message_type != 10002
             || (!is_group && !identity(&message.from))
-            || created < started_at
-            || created > now.saturating_add(5)
-            || fresh_until <= now
         {
+            if let Some(family) = call_sysmsg_family_hint(&message) {
+                dropped.push((family, "envelope_rejected"));
+            }
             continue;
         }
-        let Ok(Some(control)) = decode_system_control(&message) else {
-            continue;
+        let control = match decode_system_control(&message) {
+            Ok(Some(control)) => control,
+            Ok(None) => continue,
+            Err(_) => {
+                if let Some(family) = call_sysmsg_family_hint(&message) {
+                    dropped.push((family, "decode_failed"));
+                }
+                continue;
+            }
         };
-        if is_group {
-            let Some((room, key, effect, conference)) =
+        let family = control_family_name(control.family);
+        let is_conference = is_conference_control(&control, &message.from);
+        let created = u64::from(message.created_at);
+        let fresh_until = created
+            + if is_conference {
+                NOTICE_SECONDS
+            } else {
+                DIRECT_FRESH_SECONDS
+            };
+        if created < started_at || created > now.saturating_add(5) || fresh_until <= now {
+            dropped.push((family, "stale_invitation"));
+            continue;
+        }
+        if is_conference {
+            let Some((room, key, effect, conference, matched_group)) =
                 conference_effect(control, &message.from, account)
             else {
+                dropped.push((family, "invalid_conference"));
                 continue;
             };
             if room == 0 || key == 0 {
+                dropped.push((family, "invalid_conference"));
                 continue;
             }
+            let group_scope = matched_group.as_deref().unwrap_or("");
             let mut scope = correlation_scope(
                 b"XiaoeMei/conference-notice/v1",
                 account,
-                &message.from,
+                group_scope,
                 room,
                 key,
             );
             scope.update(nonce);
             if out.len() == MAX_EVENTS {
-                return Vec::new();
+                dropped.push((family, "capacity_exceeded"));
+                return (Vec::new(), dropped);
             }
+            let conference_cancel = matches!(effect, Effect::ConferenceCancelled)
+                .then_some((matched_group, room, key));
             out.push(Event {
                 id: format!("{:x}", scope.finalize()),
                 expires_at: fresh_until,
                 effect,
                 invite: None,
                 conference,
+                conference_cancel,
                 can_decline: false,
                 can_answer: false,
                 can_join: false,
             });
+            continue;
+        }
+        if is_group {
+            dropped.push((family, "invalid_direct_invite"));
             continue;
         }
         let (room, key, member, effect, retained) = match control.payload {
@@ -197,12 +304,16 @@ pub(crate) fn events(
                     && invite.caller_openid.as_deref().is_some_and(identity)
                     && invite.callee_openid.as_deref().is_some_and(identity) =>
             {
-                let Some(caller) = invite
+                let caller = match invite
                     .caller_username
                     .as_ref()
                     .filter(|caller| identity(caller) && caller.as_str() != account)
-                else {
-                    continue;
+                {
+                    Some(caller) => caller,
+                    None => {
+                        dropped.push((family, "invalid_caller"));
+                        continue;
+                    }
                 };
                 let effect = match invite.room_type {
                     Some(1) => Effect::Video {
@@ -211,7 +322,10 @@ pub(crate) fn events(
                     Some(2) => Effect::Voice {
                         caller: caller.clone(),
                     },
-                    _ => continue,
+                    _ => {
+                        dropped.push((family, "invalid_direct_invite"));
+                        continue;
+                    }
                 };
                 (
                     invite.room_id,
@@ -228,12 +342,17 @@ pub(crate) fn events(
                 Effect::Cancelled,
                 None,
             ),
-            _ => continue,
+            _ => {
+                dropped.push((family, "invalid_direct_invite"));
+                continue;
+            }
         };
         let (Some(room), Some(key), Some(member)) = (room, key, member) else {
+            dropped.push((family, "invalid_direct_invite"));
             continue;
         };
         if room == 0 || key == 0 {
+            dropped.push((family, "invalid_direct_invite"));
             continue;
         }
         // An exact source/account and room tuple correlates a cancellation.
@@ -250,7 +369,8 @@ pub(crate) fn events(
         let id = format!("{:x}", scope.finalize());
         if out.len() == MAX_EVENTS {
             // Do not publish a truncated batch with its matching cancel lost.
-            return Vec::new();
+            dropped.push((family, "capacity_exceeded"));
+            return (Vec::new(), dropped);
         }
         out.push(Event {
             id,
@@ -258,12 +378,13 @@ pub(crate) fn events(
             effect,
             invite: retained,
             conference: None,
+            conference_cancel: None,
             can_decline: false,
             can_answer: false,
             can_join: false,
         });
     }
-    out
+    (out, dropped)
 }
 
 fn correlation_scope(domain: &[u8], account: &str, source: &str, room: u64, key: u64) -> Sha256 {
@@ -323,9 +444,25 @@ pub(crate) struct Offers {
     generation: u64,
     entries: HashMap<String, Entry<Arc<InviteNotification>>>,
     conferences: HashMap<String, Entry<ConferenceJoinContext>>,
+    cancelled_conference_rooms: HashMap<(u64, u64), Instant>,
+    dropped_counts: std::collections::BTreeMap<String, u64>,
 }
 
 impl Offers {
+    pub(crate) fn record_dropped(&mut self, drops: &[(&'static str, &'static str)]) {
+        for &(family, reason) in drops {
+            let key = format!("{family}:{reason}");
+            if let Some(count) = self.dropped_counts.get_mut(&key) {
+                *count = count.saturating_add(1);
+            } else if self.dropped_counts.len() < 64 {
+                self.dropped_counts.insert(key, 1);
+            }
+        }
+    }
+
+    pub(crate) fn dropped_snapshot(&self) -> std::collections::BTreeMap<String, u64> {
+        self.dropped_counts.clone()
+    }
     pub(crate) fn observe(&mut self, generation: u64, now: u64, at: Instant, events: &mut [Event]) {
         if self.generation != generation {
             for (_, entry) in self.entries.drain() {
@@ -334,11 +471,14 @@ impl Offers {
             for (_, entry) in self.conferences.drain() {
                 entry.current.store(false, Ordering::Release);
             }
+            self.cancelled_conference_rooms.clear();
             self.generation = generation;
         }
         self.entries
             .retain(|_, entry| entry.deadline + DIRECT_REPLAY_GRACE > at);
         self.conferences.retain(|_, entry| entry.deadline > at);
+        self.cancelled_conference_rooms
+            .retain(|_, deadline| *deadline > at);
         for event in events {
             let duration = Duration::from_secs(event.expires_at.saturating_sub(now));
             let deadline = at + duration;
@@ -353,6 +493,31 @@ impl Offers {
                     continue;
                 }
                 Effect::ConferenceCancelled => {
+                    if let Some((header_group, room, key)) = event.conference_cancel.take() {
+                        if header_group.is_none() {
+                            if let Some(existing) =
+                                self.cancelled_conference_rooms.get_mut(&(room, key))
+                            {
+                                *existing = (*existing).max(deadline);
+                            } else if self.cancelled_conference_rooms.len() < MAX_OFFERS {
+                                self.cancelled_conference_rooms
+                                    .insert((room, key), deadline);
+                            }
+                            if let Some(matched_id) =
+                                self.conferences.iter().find_map(|(id, entry)| {
+                                    entry
+                                        .offer
+                                        .as_ref()
+                                        .filter(|offer| {
+                                            offer.room_id == room && offer.room_key == key
+                                        })
+                                        .map(|_| id.clone())
+                                })
+                            {
+                                event.id = matched_id;
+                            }
+                        }
+                    }
                     withdraw(&mut self.conferences, &event.id, deadline);
                     continue;
                 }
@@ -363,16 +528,22 @@ impl Offers {
                         });
                     } else if self.conferences.len() < MAX_OFFERS {
                         if let Some(context) = event.conference.take() {
-                            self.conferences.insert(
-                                event.id.clone(),
-                                Entry {
-                                    deadline,
-                                    offer: Some(context),
-                                    current: Arc::new(AtomicBool::new(true)),
-                                    prepared: false,
-                                },
-                            );
-                            event.can_join = true;
+                            let cancelled = self
+                                .cancelled_conference_rooms
+                                .get(&(context.room_id, context.room_key))
+                                .is_some_and(|until| *until > at);
+                            if !cancelled {
+                                self.conferences.insert(
+                                    event.id.clone(),
+                                    Entry {
+                                        deadline,
+                                        offer: Some(context),
+                                        current: Arc::new(AtomicBool::new(true)),
+                                        prepared: false,
+                                    },
+                                );
+                                event.can_join = true;
+                            }
                         }
                     }
                     continue;
@@ -976,5 +1147,154 @@ mod tests {
         );
         offers.observe(1, 159, at + Duration::from_secs(59), &mut cancel);
         assert!(!prepared.current.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mobile_prefixless_and_direct_from_voipmt_conferences_route_and_cancel() {
+        let group = "test@chatroom";
+        let mut fields = vec![
+            p::uint(1, 77),
+            p::uint(2, 88),
+            p::uint(3, 0),
+            p::uint(4, 2),
+            p::bytes(5, b"private-open-caller"),
+            p::bytes(6, b"private-open-callee"),
+            p::bytes(7, b"peer"),
+            p::bytes(8, b"self"),
+            p::bytes(10, b"wechat"),
+            p::bytes(11, b"voip-mt"),
+            p::bytes(13, group.as_bytes()),
+            p::uint(99, 1),
+        ];
+        let envelope = p::message(&[
+            p::uint(1, 2),
+            p::bytes(2, &p::message(&fields).unwrap()),
+            p::bytes(90, b"future"),
+        ])
+        .unwrap();
+        let invite_carrier = p::message(&[
+            p::bytes(3, b"private-entry-context"),
+            p::bytes(6, &envelope),
+            p::uint(88, 9),
+        ])
+        .unwrap();
+        let invite_xml = format!(
+            "<sysmsg type='voipmt' extra='1'><multitalk_mode>1</multitalk_mode><voipmt version='2'><banner>1</banner><invite>{}</invite><tipsbar>2</tipsbar></voipmt></sysmsg>",
+            STANDARD.encode(invite_carrier),
+        );
+        let cancel_fields = vec![p::uint(1, 77), p::uint(2, 88), p::uint(3, 0), p::uint(99, 1)];
+        let cancel_envelope = p::message(&[
+            p::uint(1, 3),
+            p::bytes(2, &p::message(&cancel_fields).unwrap()),
+            p::bytes(90, b"future"),
+        ])
+        .unwrap();
+        let cancel_carrier = p::message(&[p::bytes(2, &cancel_envelope)]).unwrap();
+        let cancel_xml = format!(
+            "<sysmsg type='voipmt'><voipmt><cancelinvite>{}</cancelinvite></voipmt></sysmsg>",
+            STANDARD.encode(cancel_carrier),
+        );
+
+        // 1. Prefixless @chatroom voipmt invite & cancel with unknown protobuf fields.
+        let mut prefixless = events(
+            &batch(vec![
+                control_message(group, "self", 100, &invite_xml),
+                control_message(group, "self", 101, &cancel_xml),
+            ]),
+            "self",
+            100,
+            102,
+            &[1; 32],
+        );
+        assert_eq!(prefixless.len(), 2);
+        assert_eq!(
+            prefixless[0].effect,
+            Effect::Conference {
+                caller: "peer".to_owned(),
+                group_id: group.to_owned(),
+            }
+        );
+        assert_eq!(prefixless[1].effect, Effect::ConferenceCancelled);
+        assert_eq!(prefixless[0].id, prefixless[1].id);
+        let mut offers = Offers::default();
+        let at = Instant::now();
+        offers.observe(1, 102, at, &mut prefixless);
+        assert!(offers
+            .claim_conference(1, &prefixless[0].id, "self", group, "peer", at)
+            .is_none());
+
+        // 2. Non-@chatroom FromUserName ("peer") mobile voipmt invite & cancel.
+        let mut direct_invite = events(
+            &batch(vec![control_message("peer", "self", 100, &invite_xml)]),
+            "self",
+            100,
+            102,
+            &[2; 32],
+        );
+        assert_eq!(direct_invite.len(), 1);
+        assert_eq!(
+            direct_invite[0].effect,
+            Effect::Conference {
+                caller: "peer".to_owned(),
+                group_id: group.to_owned(),
+            }
+        );
+        let invite_id = direct_invite[0].id.clone();
+        offers.observe(2, 102, at, &mut direct_invite);
+        assert!(direct_invite[0].can_join);
+
+        let mut direct_cancel = events(
+            &batch(vec![control_message("peer", "self", 101, &cancel_xml)]),
+            "self",
+            100,
+            102,
+            &[2; 32],
+        );
+        assert_eq!(direct_cancel.len(), 1);
+        assert_eq!(direct_cancel[0].effect, Effect::ConferenceCancelled);
+        offers.observe(2, 102, at, &mut direct_cancel);
+        assert_eq!(direct_cancel[0].id, invite_id);
+        assert!(offers
+            .claim_conference(2, &invite_id, "self", group, "peer", at)
+            .is_none());
+
+        // Replay of the cancelled room_id/room_key is also rejected.
+        let mut replay = events(
+            &batch(vec![control_message("peer", "self", 100, &invite_xml)]),
+            "self",
+            100,
+            102,
+            &[2; 32],
+        );
+        offers.observe(2, 102, at, &mut replay);
+        assert!(!replay[0].can_join);
+        fields.clear();
+    }
+
+    #[test]
+    fn records_call_notification_drop_diagnostics_without_pii() {
+        let packet = batch(vec![
+            control("system", "self", "self", 10, 1, 2),
+            control_message(
+                "peer",
+                "self",
+                100,
+                "<sysmsg type='voipmt'><voipmt><invite>not-base64!</invite></voipmt></sysmsg>",
+            ),
+        ]);
+        let (ev, drops) = events_with_diagnostics(&packet, "self", 100, 102, &[0; 32]);
+        assert!(ev.is_empty());
+        assert_eq!(
+            drops,
+            vec![
+                ("ilinkvoip", "stale_invitation"),
+                ("voipmt", "decode_failed"),
+            ]
+        );
+        let mut offers = Offers::default();
+        offers.record_dropped(&drops);
+        let snapshot = offers.dropped_snapshot();
+        assert_eq!(snapshot.get("ilinkvoip:stale_invitation"), Some(&1));
+        assert_eq!(snapshot.get("voipmt:decode_failed"), Some(&1));
     }
 }

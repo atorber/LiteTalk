@@ -588,6 +588,56 @@ extension NativeWorkspace {
         }
     }
 
+    private func contactProfileBackfillDefaultsKey(for account: String) -> String {
+        let digest = SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "litetalk.contactProfileBackfillDone.v1.\(digest)"
+    }
+
+    func backfillMissingContactProfilesIfNeeded(in store: DemoStore) {
+        guard !Task.isCancelled, phase == .connected, appInForeground, inbox === store,
+              store.directoryStatus == .updated, !account.isEmpty,
+              let owner = link, receptionGeneration != 0,
+              contactProfileBackfillTask == nil else { return }
+        let key = contactProfileBackfillDefaultsKey(for: account)
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        let request = lease
+        let generation = receptionGeneration
+        let expectedAccount = account
+        contactProfileBackfillTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.account == expectedAccount {
+                    self?.contactProfileBackfillTask = nil
+                }
+            }
+            var attempted: Set<String> = []
+            while let self, !Task.isCancelled, self.receiving(owner, request, generation),
+                  self.appInForeground, self.inbox === store, self.account == expectedAccount {
+                if self.syncing || self.activeScopedSends != 0 || self.updatingDirectoryNames {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
+                let missing = store.pendingContactProfileBackfillPeers(excluding: attempted)
+                if missing.isEmpty {
+                    UserDefaults.standard.set(true, forKey: key)
+                    return
+                }
+                let batch = Array(missing.prefix(2))
+                var returnedIDs: Set<String> = []
+                if let reply = try? await owner.call(["action": "directory_names", "generation": generation, "peers": batch]),
+                   self.receiving(owner, request, generation), self.inbox === store,
+                   self.acceptsRead(reply, owner: owner, request: request),
+                   reply.kind == "directory_names", let rows = reply.directoryNames {
+                    _ = store.rememberDirectoryNames(rows, requested: batch)
+                    returnedIDs = Set(rows.map(\.id))
+                }
+                for peer in batch where !returnedIDs.contains(peer) {
+                    attempted.insert(peer)
+                }
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+        }
+    }
+
     func syncDirectory(_ owner: NativeLink, inbox: DemoStore, request: UUID, generation: UInt64, pageLimit: Int) async {
         func allowed() -> Bool { receiving(owner, request, generation) && self.inbox === inbox }
         guard allowed(), inbox.directoryStatus != .loading else { return }
@@ -603,6 +653,9 @@ extension NativeWorkspace {
         directoryInventory.completed(inbox.directoryStatus, at: .now)
         if inbox.directoryStatus == .updated || (pageLimit > 1 && inbox.directoryStatus == .partial) {
             directoryNameRound = UUID()
+        }
+        if inbox.directoryStatus == .updated {
+            backfillMissingContactProfilesIfNeeded(in: inbox)
         }
         if pageLimit > 1 { await syncOpenIMContacts(force: true) }
     }
