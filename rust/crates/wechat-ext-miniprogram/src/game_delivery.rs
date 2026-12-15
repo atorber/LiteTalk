@@ -172,6 +172,13 @@ fn approved_url(value: &str) -> Outcome<Url> {
                     | "dldir1v6.qq.com"
                     | "servicewechat.com"
             ) || host.ends_with(".wxapp.tc.qq.com")
+                // Plugin package delivery can use the same WXS/GTIMG CDN
+                // families as other WeChat downloads. Keep this limited to
+                // Tencent-operated domains; an arbitrary host (even a valid
+                // HTTPS URL) must not be fetched on a server's instruction.
+                || host.ends_with(".wxs.qq.com")
+                || host.ends_with(".gtimg.com")
+                || host.ends_with(".gtimg.cn")
                 || host.ends_with(".weixin.qq.com")
                 || host.ends_with(".servicewechat.com")
         })
@@ -823,6 +830,12 @@ mod tests {
             "https://wxapp.tc.qq.com/a#b",
         ] {
             assert!(approved_url(url).is_err());
+        }
+        for url in [
+            "https://wxa.wxs.qq.com/wxadown/wxapkg/fixture.wxapkg",
+            "https://wx.gtimg.com/fixture.wxapkg",
+        ] {
+            assert!(approved_url(url).is_ok(), "{url}");
         }
     }
 

@@ -709,7 +709,10 @@ public final class MiniProgramDualRuntimeCoordinator {
             if store.text(for: "WACloud.js") != nil || cloud?.binding.game == true { revokeCloud() }
             guard !isTornDown,!Task.isCancelled else { return }
             let serviceJS = store.text(for: "WAServiceMainContext.js") ?? ""
-            let subContextJS = store.text(for: "WASubContext.js") ?? ""
+            var subContextJS = store.text(for: "WASubContext.js") ?? ""
+            #if DEBUG
+            subContextJS = debugInstrumentSubContext(subContextJS)
+            #endif
             self.waWebviewJS = store.text(for: "WAWebview.js") ?? ""
             if displayPolicy.publicDisplayImages {
                 // The bundled view library prefixes WebP sources on pre-26 iOS.
@@ -757,6 +760,12 @@ public final class MiniProgramDualRuntimeCoordinator {
             }
             #endif
             cfgObj = MiniProgramPageViewInstance.viewConfiguration(cfgObj)
+            // WASubContext (the data thread in JavaScriptCore) also reads this
+            // flag. It is the switch that loads component definitions for a
+            // lazy-loaded launch page. The page WebView already gets its own
+            // value in loadRoute; without it here the service side omitted the
+            // root component definition ("wx://not-found") on first launch.
+            cfgObj["isFirstPage"] = true
             self.wxConfigDict = cfgObj
             let wxCfgJSON = Self.jsonString(cfgObj)
             await loadThemeConfig(from: cfgObj)
@@ -934,6 +943,27 @@ public final class MiniProgramDualRuntimeCoordinator {
                     throw HostLoadError(page.loadError ?? "小程序入口加载失败")
                 }
                 page = try await prepareEntryFrame(id: page.webviewId)
+            }
+            // In lazy-load mode the data thread builds the page's component
+            // definitions asynchronously after the first frame is prepared.
+            // Sending onAppRoute before that work settles makes addView look
+            // for a root component that is not registered yet and degrade the
+            // page to wx://not-found. Let the initial subpackage work finish
+            // while the page is still blank.
+            if wxConfigDict["isLazyLoad"] as? Bool == true {
+                let deadline = ContinuousClock.now + .seconds(8)
+                var idleTicks = 0
+                try? await Task.sleep(for: .milliseconds(150))
+                while ContinuousClock.now < deadline {
+                    if inFlightSubPackages.isEmpty {
+                        idleTicks += 1
+                        if idleTicks >= 8 { break }
+                    } else {
+                        idleTicks = 0
+                    }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                try? await Task.sleep(for: .milliseconds(100))
             }
             let separatedPlugins = wxConfigDict["separatedPlugins"] as? [[String: Any]] ?? []
             service.subscribeHandler(
@@ -3915,6 +3945,46 @@ public final class MiniProgramDualRuntimeCoordinator {
             }
             reply(Self.jsonString(["errMsg":"\(event):ok"]))
 
+        case "batchLoadSubpackage", "batchLoadSubPackage":
+            // Component placeholders in the view layer resolve their component's
+            // subpackage through this batched platform call. Without it the page
+            // root degrades to wx://not-found and never paints.
+            guard let packages = params["packages"] as? [String], (1...64).contains(packages.count),
+                  packages.allSatisfy({ name in
+                      let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                      return !trimmed.isEmpty && name.utf8.count <= 512 && !name.contains(":")
+                          && !name.contains("\\") && !name.split(separator: "/").contains("..")
+                  }) else {
+                reply(Self.jsonString([
+                    "errMsg": "\(event):fail invalid packages",
+                    "loadedSubPackages": [],
+                    "unloadSubPackages": [],
+                ]))
+                return
+            }
+            var loaded: [String] = []
+            var failed: [String] = []
+            for name in packages {
+                if name == "__APP__" {
+                    loaded.append(name)
+                    continue
+                }
+                if await loadModule(resolveSubPackageModuleName(name)) {
+                    loaded.append(name)
+                } else {
+                    failed.append(name)
+                }
+            }
+            guard !isTornDown, !Task.isCancelled else { return }
+            if !failed.isEmpty {
+                appendDiagnostic(kind: "warn", message: "异步分包加载失败：\(failed.prefix(10).joined(separator: ", "))")
+            }
+            reply(Self.jsonString([
+                "errMsg": loaded.isEmpty ? "\(event):fail" : "\(event):ok",
+                "loadedSubPackages": loaded,
+                "unloadSubPackages": failed,
+            ]))
+
         case "createLoadSubPackageTask", "createLoadSubPackageTaskForWaiter", "batchCreateLoadSubPackageTask":
             let batch = event == "batchCreateLoadSubPackageTask"
             let names = batch ? (params["moduleNameList"] as? [String] ?? []) :
@@ -3930,6 +4000,9 @@ public final class MiniProgramDualRuntimeCoordinator {
                 nextModuleTaskId += 1
                 return (nextModuleTaskId, resolveSubPackageModuleName(name))
             }
+            #if DEBUG
+            appendDiagnostic(kind: "info", message: "分包任务 \(event)：\(names.joined(separator: ","))")
+            #endif
             var ack: [String:Any] = ["errMsg":"\(event):ok"]
             if batch { ack["loadTaskIdList"] = tasks.map { $0.0 } }
             else { ack["taskId"] = tasks[0].0; ack["loadTaskId"] = tasks[0].0 }
@@ -3937,6 +4010,9 @@ public final class MiniProgramDualRuntimeCoordinator {
             for (id,module) in tasks {
                 let success = await loadModule(module)
                 guard !isTornDown else { return }
+                #if DEBUG
+                appendDiagnostic(kind: "info", message: "分包任务完成 \(module)：\(success ? "ok" : "fail")")
+                #endif
                 var result: [String:Any] = ["taskId":id, "loadTaskId":id, "moduleName":module]
                 if success {
                     var progress = result
@@ -7173,6 +7249,22 @@ public final class MiniProgramDualRuntimeCoordinator {
         if state.diagnosticLogs.count > 40 {
             state.diagnosticLogs.removeFirst(state.diagnosticLogs.count - 40)
         }
+        #if DEBUG
+        // Kept for local diagnostics only: append to Documents so a failed
+        // launch can be inspected without photographing the startup sheet.
+        if let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let url = documents.appendingPathComponent("mp-debug.log")
+            let line = Data((entry + "\n").utf8)
+            if FileManager.default.fileExists(atPath: url.path),
+               let handle = try? FileHandle(forWritingTo: url) {
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: line)
+                try? handle.close()
+            } else {
+                try? line.write(to: url)
+            }
+        }
+        #endif
     }
 
     private nonisolated static func jsonString(_ obj: Any) -> String {
@@ -7432,4 +7524,24 @@ public final class MiniProgramDualRuntimeCoordinator {
     }
     #endif
 }
+
+#if DEBUG
+/// Temporary local diagnostics for the lazy first-page component bootstrap.
+/// It only wraps existing WASubContext call sites and never enables a path
+/// that the official library did not select itself.
+fileprivate func debugInstrumentSubContext(_ source: String) -> String {
+    var s = source
+    s = #"""
+    ;(function(){try{globalThis.__ltProbeWarn=console.warn.bind(console);globalThis.__ltProbeWarn("[LT-PROBE] sub config isFirstPage="+String(globalThis.__wxConfig&&globalThis.__wxConfig.isFirstPage)+" isLazyLoad="+String(globalThis.__wxConfig&&globalThis.__wxConfig.isLazyLoad))}catch(e){}})();
+    """# + "\n" + s
+    s = s.replacingOccurrences(of: #"Pi=e=>{if(!ws.get(e)){"#,
+        with: #"Pi=e=>{try{globalThis.__ltProbeWarn("[LT-PROBE] newPage "+e)}catch(_){};if(!ws.get(e)){"#)
+    let first = #"if(Xa()&&_.isFirstPage&&"webview"===d()){var r=_.appLaunchInfo.path;ha(e,r),ua(e,(()=>{Oi(e,r)}))}"#
+    let firstProbe = #"try{globalThis.__ltProbeWarn("[LT-PROBE] firstpage.lazy enter e="+e+" isFirst="+_.isFirstPage+" lazy="+Xa()+" rule="+(Xa()&&_.isFirstPage&&"webview"===d()))}catch(_){};if(Xa()&&_.isFirstPage&&"webview"===d()){var r=_.appLaunchInfo.path;globalThis.__ltProbeWarn("[LT-PROBE] firstpage.lazy inject e="+e+" r="+r);ha(e,r),ua(e,(()=>{globalThis.__ltProbeWarn("[LT-PROBE] firstpage.lazy Oi e="+e);Oi(e,r)}))}"#
+    s = s.replacingOccurrences(of: first, with: firstProbe)
+    s = s.replacingOccurrences(of: #"s.compManager.injectComponentsRecursively(u,null,!0),rs(r)||"#,
+        with: #"s.compManager.injectComponentsRecursively(u,null,!0),globalThis.__ltProbeWarn("[LT-PROBE] addView root="+r+" exists="+!!rs(r)),rs(r)||"#)
+    return s
+}
+#endif
 #endif

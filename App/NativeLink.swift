@@ -68,9 +68,9 @@ final class NativeLink: @unchecked Sendable {
         catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
     }
 
-    func callForwarded(_ object: [String: Any]) async throws -> NativeReply {
+    func callForwarded(_ object: [String: Any], maximum: Int = 32 * 1024 * 1024) async throws -> NativeReply {
         let request = try JSONSerialization.data(withJSONObject: object)
-        do { return try await session.callForwarded(request, as: NativeReply.self) }
+        do { return try await session.callForwarded(request, as: NativeReply.self, maximum: maximum) }
         catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
     }
 

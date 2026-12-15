@@ -10,7 +10,10 @@ const FIRST_MARK: u8 = 0xBE;
 const LAST_MARK: u8 = 0xED;
 const HEADER_LEN: usize = 14;
 const MAX_ENTRY_COUNT: usize = 65_535;
-const MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Defensive ceiling for a downloaded package. Current WeChat CDN packages
+/// include the concatenated runtime bundles as well as per-chunk files, so a
+/// real main package can be larger than 64 MiB (e.g. 美团外卖 v1076 is ~87 MiB).
+const MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

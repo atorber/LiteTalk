@@ -70,9 +70,13 @@ enum MiniGameBootstrap {
               if(!painted)progress.errors++;
               fire("Error",{message:"Mini Game runtime error",stack:""})
             }
-            for(const name of ["Show","Hide","Error","WindowResize","TouchStart","TouchMove","TouchEnd","TouchCancel",
-                "AudioInterruptionBegin","AudioInterruptionEnd","MemoryWarning","NetworkStatusChange","SocketOpen","SocketClose",
-                "SocketError","SocketMessage","KeyboardInput","KeyboardComplete","KeyboardConfirm","KeyboardHeightChange","ShareAppMessage"]){
+            for(const name of ["Show","Hide","AppShow","AppHide","Error","WindowResize","DeviceOrientationChange",
+                "TouchStart","TouchMove","TouchEnd","TouchCancel","AudioInterruptionBegin","AudioInterruptionEnd",
+                "MemoryWarning","NetworkStatusChange","SocketOpen","SocketClose","SocketError","SocketMessage",
+                "KeyboardInput","KeyboardComplete","KeyboardConfirm","KeyboardHeightChange","ShareAppMessage",
+                "ShareTimeline","PageNotFound","UnhandledRejection","NeedPrivacyAuthorization","GyroscopeChange",
+                "DeviceMotionChange","BLECharacteristicValueChange","AddToFavorites","CopyUrl","Handoff",
+                "GameLiveStateChange"]){
               const listeners=new Set();events.set(name,listeners);
               wx["on"+name]=fn=>add(listeners,fn);
               wx["off"+name]=fn=>remove(listeners,fn)
@@ -205,6 +209,7 @@ enum MiniGameBootstrap {
               !["reportEvent","triggerGC","getRealtimeLogManager","getLogManager"].includes(name)));
             wx.isChatTool=()=>false;
             wx.triggerGC=()=>{};
+            wx.reportUserBehaviorBranchAnalytics=()=>{};
             const logger={debug(){},info(){},warn(){},error(){},setFilterMsg(){},addFilterMsg(){}};
             wx.getRealtimeLogManager=()=>logger;
             wx.getLogManager=()=>logger;
@@ -315,6 +320,10 @@ enum MiniGameBootstrap {
               wx[name]=o=>network(type,name,o);
             wx.sendSocketMessage=o=>currentSocket?currentSocket.send(o):reject("sendSocketMessage",o);
             wx.closeSocket=o=>currentSocket?currentSocket.close(o):reject("closeSocket",o);
+            // This game starts its gyroscope bridge unconditionally and ignores
+            // the failure callback. Keep the optional sensor surface safe.
+            wx.startGyroscope=o=>failure("startGyroscope",o);
+            wx.stopGyroscope=o=>failure("stopGyroscope",o);
 
             let fps=60;
             function unschedule(entry){

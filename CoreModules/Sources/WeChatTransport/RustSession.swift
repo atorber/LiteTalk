@@ -112,7 +112,8 @@ public final class RustSession: @unchecked Sendable {
         }
     }
 
-    public func callForwarded<Response: Decodable>(_ request: Data, as type: Response.Type) async throws -> Response {
+    public func callForwarded<Response: Decodable>(_ request: Data, as type: Response.Type,
+                                                    maximum: Int = 32 * 1024 * 1024) async throws -> Response {
         return try await withCheckedThrowingContinuation { continuation in
             forwardedMediaQueue.async { [self] in
                 do {
@@ -121,7 +122,7 @@ public final class RustSession: @unchecked Sendable {
                         return xm_session_call_forwarded(handle, control.baseAddress, control.count)
                     }
                     defer { xm_session_reply_free(data) }
-                    guard let bytes = data.bytes, data.len > 0, data.len <= 32 * 1024 * 1024 else {
+                    guard let bytes = data.bytes, data.len > 0, data.len <= maximum else {
                         throw SessionReplyError.invalidReply
                     }
                     let reply = try JSONDecoder().decode(Response.self, from: Data(bytes: bytes, count: data.len))

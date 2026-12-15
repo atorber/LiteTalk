@@ -1491,12 +1491,15 @@ extension NativeWorkspace {
         guard let requiredOwner = link, generation != 0, receiving(requiredOwner, request, generation) else {
             throw MiniProgramAssetError.interrupted
         }
+        // The bundled view runtime can exceed the ordinary 32 MiB forwarded
+        // reply cap after base64 encoding (美团外卖 v1076 is ~36.6 MB).
+        // Rust allows only the `miniprogram_asset` action a larger envelope.
         let reply = try await requiredOwner.callForwarded([
             "action": "miniprogram_asset",
             "generation": generation,
             "session_id": sessionId,
             "path": path
-        ])
+        ], maximum: 96 * 1024 * 1024)
         try Task.checkCancellation()
         // Passive push can retain both lease and generation across a scene change.
         guard scene == receptionSceneEpoch, receiving(requiredOwner, request, generation),

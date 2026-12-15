@@ -1737,6 +1737,58 @@ fn lookup_main_md5(meta: &MiniProgramMetadata) -> Option<String> {
     None
 }
 
+/// Keep the previous preference order (known main package types, then any
+/// plain package, then compressed/patch variants) but retain every candidate
+/// so one unusable CDN URL does not mask an alternate package type.
+fn main_package_candidates(mut items: Vec<DownloadUrlItem>) -> Vec<DownloadUrlItem> {
+    items.sort_by_key(|item| {
+        if item.url.is_empty() {
+            4
+        } else if item.is_zstd || item.is_patch {
+            3
+        } else if matches!(item.package_type, 0 | 4 | 12 | 14 | 22 | 23) {
+            0
+        } else {
+            1
+        }
+    });
+    items.retain(|item| !item.url.is_empty());
+    let mut seen: Vec<String> = Vec::new();
+    items.retain(|item| {
+        if seen.iter().any(|url| url == &item.url) {
+            false
+        } else {
+            seen.push(item.url.clone());
+            true
+        }
+    });
+    items
+}
+
+/// Try each distinct URL in priority order until one downloads and verifies.
+/// `download_wxapkg_from_cdn` already enforces the expected MD5 when present.
+async fn try_download_main_candidates(
+    items: Vec<DownloadUrlItem>,
+    app_version: u32,
+    attempt_log: &mut Vec<String>,
+) -> Option<(Vec<u8>, u32)> {
+    for item in main_package_candidates(items) {
+        let md5 = (!item.md5.is_empty()).then_some(item.md5.as_str());
+        match download_wxapkg_from_cdn(&item.url, md5).await {
+            Ok(raw) => {
+                let resolved_ver = if item.app_version > 0 {
+                    item.app_version
+                } else {
+                    app_version
+                };
+                return Some((raw, resolved_ver));
+            }
+            Err(e) => attempt_log.push(format!("download(pt={}): {e:#}", item.package_type)),
+        }
+    }
+    None
+}
+
 async fn fetch_main_package_bytes(
     rpc: &ExtensionRpcSession,
     launch: &MiniProgramLaunchContext,
@@ -1790,9 +1842,6 @@ async fn fetch_main_package_bytes(
         push_short(0, None);
         push_short(12, None);
     }
-    short_candidates.truncate(3);
-
-    let mut urls: Vec<DownloadUrlItem> = Vec::new();
     let mut attempt_log: Vec<String> = Vec::new();
     for (package_type, module_name) in &short_candidates {
         let md5 = lookup_package_md5(meta, *package_type, module_name.as_deref());
@@ -1817,19 +1866,24 @@ async fn fetch_main_package_bytes(
                     res.url.len(),
                     res.zstd_url.len()
                 ));
-                if !res.url.is_empty() {
-                    urls.push(DownloadUrlItem {
-                        errcode: res.ret,
-                        url: res.url,
-                        md5: md5.unwrap_or_default(),
-                        app_version,
-                        is_patch: false,
-                        is_zstd: false,
-                        module_name: module_name.clone().unwrap_or_default(),
-                        package_type: *package_type,
-                        ..Default::default()
-                    });
-                    break;
+                if res.url.is_empty() {
+                    continue;
+                }
+                let item = DownloadUrlItem {
+                    errcode: res.ret,
+                    url: res.url,
+                    md5: md5.unwrap_or_default(),
+                    app_version,
+                    is_patch: false,
+                    is_zstd: false,
+                    module_name: module_name.clone().unwrap_or_default(),
+                    package_type: *package_type,
+                    ..Default::default()
+                };
+                if let Some(found) =
+                    try_download_main_candidates(vec![item], app_version, &mut attempt_log).await
+                {
+                    return Ok(found);
                 }
             }
             Err(e) => attempt_log.push(format!(
@@ -1838,110 +1892,79 @@ async fn fetch_main_package_bytes(
         }
     }
 
-    if urls.iter().all(|i| i.url.is_empty()) {
-        let attempts: [(&str, DownloadRequestProfile); 2] = [
-            (
-                "batch-default-src",
-                DownloadRequestProfile {
-                    client_version: None,
-                    device_type: None,
-                    session_key_mode: SessionKeyMode::Zero,
-                    outer_client_version: None,
-                    outer_scene: Some(0),
-                    request_source_scene: Some(launch.scene),
-                },
-            ),
-            (
-                "batch-ios-src",
-                DownloadRequestProfile {
-                    client_version: Some(WXA_IOS_CLIENT_VERSION),
-                    device_type: Some("iPhone iOS18.0".into()),
-                    session_key_mode: SessionKeyMode::Account,
-                    outer_client_version: Some(WXA_IOS_CLIENT_VERSION as u32),
-                    outer_scene: Some(launch.scene),
-                    request_source_scene: Some(launch.scene),
-                },
-            ),
-        ];
-        for (label, profile) in attempts {
-            let specs: Vec<DownloadUrlReqSpec> = short_candidates
-                .iter()
-                .map(|(t, m)| DownloadUrlReqSpec {
-                    app_id: launch.app_id.clone(),
-                    module_name: m.clone(),
-                    app_version,
-                    package_type: *t,
-                    version_type: launch.version_type,
-                    need_latest_version: false,
-                    supported_encrypt_version: None,
-                    username: None,
-                    need_zstd: false,
-                    include_uin: false,
-                    use_real_session_key: matches!(
-                        profile.session_key_mode,
-                        SessionKeyMode::Account
-                    ),
-                })
-                .collect();
-            match rpc_batch_get_download_urls_with_profile(rpc, &specs, profile).await {
-                Ok(items) => {
-                    let codes: Vec<i64> = items.iter().map(|i| i.errcode).collect();
-                    let extra = items
-                        .iter()
-                        .map(|i| i.extra_fields.as_str())
-                        .find(|s| !s.is_empty())
-                        .unwrap_or("");
-                    attempt_log.push(format!("{label}: {codes:?} extra[{extra}]"));
-                    let found = items.iter().any(|i| !i.url.is_empty());
-                    urls = items;
-                    if found {
-                        break;
-                    }
+    let attempts: [(&str, DownloadRequestProfile); 2] = [
+        (
+            "batch-default-src",
+            DownloadRequestProfile {
+                client_version: None,
+                device_type: None,
+                session_key_mode: SessionKeyMode::Zero,
+                outer_client_version: None,
+                outer_scene: Some(0),
+                request_source_scene: Some(launch.scene),
+            },
+        ),
+        (
+            "batch-ios-src",
+            DownloadRequestProfile {
+                client_version: Some(WXA_IOS_CLIENT_VERSION),
+                device_type: Some("iPhone iOS18.0".into()),
+                session_key_mode: SessionKeyMode::Account,
+                outer_client_version: Some(WXA_IOS_CLIENT_VERSION as u32),
+                outer_scene: Some(launch.scene),
+                request_source_scene: Some(launch.scene),
+            },
+        ),
+    ];
+    for (label, profile) in attempts {
+        let specs: Vec<DownloadUrlReqSpec> = short_candidates
+            .iter()
+            .map(|(t, m)| DownloadUrlReqSpec {
+                app_id: launch.app_id.clone(),
+                module_name: m.clone(),
+                app_version,
+                package_type: *t,
+                version_type: launch.version_type,
+                need_latest_version: false,
+                supported_encrypt_version: None,
+                username: None,
+                need_zstd: false,
+                include_uin: false,
+                use_real_session_key: matches!(
+                    profile.session_key_mode,
+                    SessionKeyMode::Account
+                ),
+            })
+            .collect();
+        match rpc_batch_get_download_urls_with_profile(rpc, &specs, profile).await {
+            Ok(items) => {
+                let codes: Vec<i64> = items.iter().map(|i| i.errcode).collect();
+                let extra = items
+                    .iter()
+                    .map(|i| i.extra_fields.as_str())
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("");
+                attempt_log.push(format!("{label}: {codes:?} extra[{extra}]"));
+                if let Some(found) =
+                    try_download_main_candidates(items, app_version, &mut attempt_log).await
+                {
+                    return Ok(found);
                 }
-                Err(e) => attempt_log.push(format!("{label}: err {e:#}")),
             }
+            Err(e) => attempt_log.push(format!("{label}: err {e:#}")),
         }
     }
 
-    let main_item = urls
-        .iter()
-        .find(|i| {
-            !i.url.is_empty()
-                && !i.is_zstd
-                && !i.is_patch
-                && matches!(i.package_type, 0 | 4 | 12 | 14 | 22 | 23)
-        })
-        .or_else(|| {
-            urls.iter()
-                .find(|i| !i.url.is_empty() && !i.is_zstd && !i.is_patch)
-        })
-        .or_else(|| urls.iter().find(|i| !i.url.is_empty()))
-        .cloned()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "[download_url] no download url for {} v{} (mods {}, launch action={}, attempts {:?}, use_module {}){}",
-                launch.app_id,
-                app_version,
-                meta.modules.len(),
-                launch_res.action_code,
-                attempt_log,
-                meta.use_module,
-                warn_text(warnings)
-            )
-        })?;
-
-    let raw = download_wxapkg_from_cdn(
-        &main_item.url,
-        (!main_item.md5.is_empty()).then_some(main_item.md5.as_str()),
+    anyhow::bail!(
+        "[download_url] no usable main package for {} v{} (mods {}, launch action={}, attempts {:?}, use_module {}){}",
+        launch.app_id,
+        app_version,
+        meta.modules.len(),
+        launch_res.action_code,
+        attempt_log,
+        meta.use_module,
+        warn_text(warnings)
     )
-    .await
-    .map_err(|e| e.context(format!("[cdn_download]{}", warn_text(warnings))))?;
-    let resolved_ver = if main_item.app_version > 0 {
-        main_item.app_version
-    } else {
-        app_version
-    };
-    Ok((raw, resolved_ver))
 }
 
 /// Only advertise a release after the exact version can be reopened from disk.

@@ -55,6 +55,26 @@ fn wxapkg_build_encrypt_v1mmwx_and_unpack_roundtrip() {
 }
 
 #[test]
+fn wxapkg_accepts_package_larger_than_legacy_64_mib_cap() {
+    let config = br#"{"entryPagePath":"pages/index/index","pages":["pages/index/index"]}"#;
+    let payload = vec![0u8; 64 * 1024 * 1024 + 1];
+    let raw = MiniProgramPackage::build_plain_wxapkg(&[
+        ("/app-config.json", config),
+        ("/app-service.js", &payload),
+    ])
+    .expect("build large package");
+    assert!(raw.len() > 64 * 1024 * 1024);
+
+    let pkg = MiniProgramPackage::from_plain_wxapkg(&raw, "wx_large_package")
+        .expect("a package larger than 64 MiB must unpack");
+    assert_eq!(pkg.config.normalized_entry_page(), "pages/index/index");
+    assert_eq!(
+        pkg.get_file("/app-service.js").map(|b| b.len()),
+        Some(payload.len())
+    );
+}
+
+#[test]
 fn launch_context_parses_chat_and_moments_xml() {
     let chat_xml = r#"<msg><appmsg><type>33</type><title>点餐助手</title><des>快速下单</des><sourcedisplayname>示例门店</sourcedisplayname><weappinfo><appid>wxabcdef1234567890</appid><username>gh_sample@app</username><pagepath>pages/menu/index.html?store=99&amp;tag=vip</pagepath><version>12</version><type>0</type><shareId>share_tok_1</shareId></weappinfo></appmsg></msg>"#;
     let doc = roxmltree::Document::parse(chat_xml).unwrap();
@@ -470,6 +490,94 @@ fn cdn_download_url_request_and_response_roundtrip() {
     assert_eq!(decoded.lifespan, 3600);
     assert_eq!(decoded.patch_url, "https://res.wx.qq.com/patch.wxapkg");
     assert_eq!(decoded.zstd_url, "https://res.wx.qq.com/zstd.wxapkg");
+}
+
+#[test]
+fn main_package_fallback_keeps_all_distinct_urls_in_priority_order() {
+    let item = |url: &str, package_type: u32, is_zstd: bool| DownloadUrlItem {
+        url: url.to_string(),
+        package_type,
+        is_zstd,
+        ..Default::default()
+    };
+    let ordered = main_package_candidates(vec![
+        item("", 22, false),
+        item("https://cdn/zstd", 22, true),
+        item("https://cdn/other", 99, false),
+        item("https://cdn/main22", 22, false),
+        item("https://cdn/main4", 4, false),
+        item("https://cdn/main22", 22, false),
+    ]);
+    assert_eq!(
+        ordered.iter().map(|i| i.url.as_str()).collect::<Vec<_>>(),
+        vec![
+            "https://cdn/main22",
+            "https://cdn/main4",
+            "https://cdn/other",
+            "https://cdn/zstd",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn main_package_fallback_downloads_next_candidate_after_http_404() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let raw = MiniProgramPackage::build_plain_wxapkg(&[
+        (
+            "/app-config.json",
+            br#"{"entryPagePath":"pages/index/index","pages":["pages/index/index"]}"#,
+        ),
+        ("/app-service.js", b"Page({})"),
+    ])
+    .unwrap();
+    let md5 = hex::encode(wechat_protocol::crypto::md5(&raw));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = raw.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            if request.contains("/missing.wxapkg") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    served.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&served).await.unwrap();
+            }
+        }
+    });
+    let candidate = |path: &str| DownloadUrlItem {
+        url: format!("http://{address}{path}"),
+        md5: md5.clone(),
+        app_version: 1605,
+        package_type: 22,
+        ..Default::default()
+    };
+    let mut log = Vec::new();
+    let (downloaded, resolved) = try_download_main_candidates(
+        vec![candidate("/missing.wxapkg"), candidate("/usable.wxapkg")],
+        1605,
+        &mut log,
+    )
+    .await
+    .expect("the second candidate should succeed after the first returns 404");
+    assert_eq!(downloaded, raw);
+    assert_eq!(resolved, 1605);
+    assert!(log.iter().any(|line| line.contains("HTTP 404")));
+    server.await.unwrap();
 }
 
 #[test]

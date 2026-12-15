@@ -72,6 +72,12 @@ fn decode_control(bytes: &[u8]) -> Option<Request> {
 
 const MAX_CONTACT_REQUEST: usize = 112 * 1024;
 const MAX_REPLY: usize = 16 * 1024 * 1024;
+// A Mini Program code package now carries the concatenated runtime bundles
+// as well as every per-page chunk. 美团外卖 v1076, for example, has a 59 MB
+// `app-service.js` and a 27 MB view script; their base64 asset replies exceed
+// the ordinary 16 MiB control-message bound. Keep that bound for every other
+// action and admit only this narrow, read-only asset reply up to 96 MiB.
+const MAX_MINIPROGRAM_ASSET_REPLY: usize = 96 * 1024 * 1024;
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -5492,8 +5498,12 @@ pub struct XMNativeReply {
 }
 
 fn envelope(value: Value) -> XMNativeReply {
+    envelope_with_limit(value, MAX_REPLY)
+}
+
+fn envelope_with_limit(value: Value, limit: usize) -> XMNativeReply {
     let mut bytes = serde_json::to_vec(&value).unwrap_or_default();
-    if bytes.is_empty() || bytes.len() > MAX_REPLY {
+    if bytes.is_empty() || bytes.len() > limit {
         bytes = br#"{"kind":"error","error":"invalid_reply_size"}"#.to_vec();
     }
     let bytes = bytes.into_boxed_slice();
@@ -5501,6 +5511,14 @@ fn envelope(value: Value) -> XMNativeReply {
     XMNativeReply {
         bytes: Box::into_raw(bytes).cast::<u8>(),
         len,
+    }
+}
+
+fn reply_limit_for(request: &Request) -> usize {
+    if matches!(request, Request::MiniProgramAsset { .. }) {
+        MAX_MINIPROGRAM_ASSET_REPLY
+    } else {
+        MAX_REPLY
     }
 }
 
@@ -5808,7 +5826,8 @@ pub unsafe extern "C" fn xm_session_call(
     else {
         return envelope(problem("invalid_request"));
     };
-    envelope(handle.call(request))
+    let limit = reply_limit_for(&request);
+    envelope_with_limit(handle.call(request), limit)
 }
 
 /// Concurrent forwarded-media / forwarded-avatar download entry point.
@@ -5831,7 +5850,8 @@ pub unsafe extern "C" fn xm_session_call_forwarded(
     else {
         return envelope(problem("invalid_request"));
     };
-    envelope(handle.call_forwarded(request))
+    let limit = reply_limit_for(&request);
+    envelope_with_limit(handle.call_forwarded(request), limit)
 }
 
 fn valid_call_id(id: &str) -> bool {
@@ -7471,6 +7491,52 @@ mod tests {
                 cache_dir: Some(ref dir),
             }) if query == "coffee" && search_id == "sid" && session_id == "sess" && dir == "/tmp/mp"
         ));
+    }
+
+    #[test]
+    fn large_reply_envelope_is_scoped_to_miniprogram_asset() {
+        let asset = decode_control(
+            br#"{"action":"miniprogram_asset","generation":2,"session_id":"mp_1","path":"/app-service.js"}"#,
+        )
+        .expect("asset request");
+        assert_eq!(reply_limit_for(&asset), MAX_MINIPROGRAM_ASSET_REPLY);
+        assert!(MAX_MINIPROGRAM_ASSET_REPLY > MAX_REPLY);
+
+        let bridge = decode_control(
+            br#"{"action":"miniprogram_bridge","generation":2,"session_id":"mp_1","method":"login","params":{}}"#,
+        )
+        .expect("bridge request");
+        assert_eq!(reply_limit_for(&bridge), MAX_REPLY);
+    }
+
+    #[test]
+    fn large_asset_envelope_accepts_over_16_mib_and_default_still_rejects() {
+        let accepted = envelope_with_limit(
+            json!({
+                "kind": "miniprogram_asset",
+                "bodyBase64": "A".repeat(MAX_REPLY + 16),
+            }),
+            MAX_MINIPROGRAM_ASSET_REPLY,
+        );
+        assert!(accepted.len > MAX_REPLY);
+        assert!(!accepted.bytes.is_null());
+        let value: Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(accepted.bytes, accepted.len)
+        })
+        .unwrap();
+        assert_eq!(value["kind"], "miniprogram_asset");
+        unsafe { xm_session_reply_free(accepted) };
+
+        let rejected = envelope(json!({
+            "kind": "miniprogram_asset",
+            "bodyBase64": "A".repeat(MAX_REPLY + 16),
+        }));
+        let text = std::str::from_utf8(unsafe {
+            std::slice::from_raw_parts(rejected.bytes, rejected.len)
+        })
+        .unwrap();
+        assert!(text.contains("invalid_reply_size"));
+        unsafe { xm_session_reply_free(rejected) };
     }
 
     #[test]
