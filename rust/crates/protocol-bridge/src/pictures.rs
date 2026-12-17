@@ -161,6 +161,7 @@ fn plan(img: Node<'_, '_>, variant: Variant) -> Option<DownloadPlan> {
     };
     let length = |field| {
         img.attribute(field)
+            .filter(|value| !value.is_empty() && !(variant != Variant::Original && *value == "0"))
             .map(|value| num(value).filter(|&n| n <= limit as u64).ok_or(()))
             .transpose()
             .ok()
@@ -267,7 +268,44 @@ fn offer_from_doc(packet: &[u8], doc: &Document<'_>) -> Option<Value> {
     if variants.is_empty() {
         return None;
     }
-    Some(json!({"variants":variants,"protectedPacket":STANDARD.encode(packet)}))
+    let dim = |keys: &[&str]| -> Option<u32> {
+        keys.iter()
+            .filter_map(|k| img.attribute(*k))
+            .filter_map(|v| v.parse::<u32>().ok())
+            .find(|&n| (1..=16_384).contains(&n))
+    };
+    let thumb_width = dim(&["cdnthumbwidth", "imgwidth"]);
+    let thumb_height = dim(&["cdnthumbheight", "imgheight"]);
+    let content_digest = img
+        .attribute("md5")
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| {
+            let source_id = img
+                .attribute("cdnbigimgurl")
+                .or_else(|| img.attribute("cdnmidimgurl"))
+                .or_else(|| img.attribute("cdnthumburl"))
+                .filter(|s| !s.is_empty())?;
+            use sha2::Digest;
+            let hash = sha2::Sha256::digest(source_id.as_bytes());
+            Some(hex::encode(&hash[..16]))
+        });
+    let mut obj = serde_json::Map::new();
+    obj.insert("variants".into(), json!(variants));
+    obj.insert(
+        "protectedPacket".into(),
+        json!(STANDARD.encode(packet)),
+    );
+    if let Some(w) = thumb_width {
+        obj.insert("thumbWidth".into(), json!(w));
+    }
+    if let Some(h) = thumb_height {
+        obj.insert("thumbHeight".into(), json!(h));
+    }
+    if let Some(digest) = content_digest {
+        obj.insert("contentDigest".into(), json!(digest));
+    }
+    Some(Value::Object(obj))
 }
 
 pub(crate) fn mini_program_cover_thumbnail_for(
@@ -289,7 +327,7 @@ pub(crate) fn mini_program_cover_thumbnail_for(
     let subtype = child(app, "type")
         .and_then(|n| n.text())
         .and_then(|t| t.trim().parse::<i32>().ok())?;
-    if !matches!(subtype, 33 | 36) {
+    if !matches!(subtype, 33 | 36 | 44 | 46 | 48) {
         return None;
     }
     let attach = child(app, "appattach")?;
@@ -371,6 +409,7 @@ pub(crate) fn original_plan(
 pub(crate) fn preview_reservation(plan: &DownloadPlan, variant: Variant) -> Option<u64> {
     match plan.expected_bytes() {
         Some(size) if (1..=MAX_SOURCE as u64).contains(&size) => Some(size),
+        None if variant == Variant::Standard => Some(2 * 1024 * 1024),
         None if matches!(variant, Variant::Thumbnail | Variant::VideoPoster) => Some(512 * 1024),
         _ => None,
     }

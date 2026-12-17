@@ -240,6 +240,8 @@ public struct MiniProgramMetadata: Codable, Equatable, Sendable {
     public var bizDomains: [String]?
     public var tcpDomains: [String]?
     public var udpDomains: [String]?
+    public var openUrlDomains: [String]?
+    public var stablePassThroughInfoJson: String?
 
     public init(appId: String = "", username: String = "", nickname: String = "", iconUrl: String = "", signature: String = "", appVersion: UInt32 = 0) {
         self.appId = appId
@@ -761,7 +763,48 @@ public enum MiniProgramBuiltInDemo {
 }
 
 #if canImport(SwiftUI) && canImport(WebKit)
+public struct MiniProgramLaunchProgress: Codable, Equatable, Sendable {
+    public var stage: String
+    public var message: String
+    public var fraction: Double?
+    public var downloadedBytes: UInt64
+    public var totalBytes: UInt64?
+    public var packageLabel: String
+    public var logs: [String]
+
+    public init(
+        stage: String = "",
+        message: String = "",
+        fraction: Double? = nil,
+        downloadedBytes: UInt64 = 0,
+        totalBytes: UInt64? = nil,
+        packageLabel: String = "",
+        logs: [String] = []
+    ) {
+        self.stage = stage
+        self.message = message
+        self.fraction = fraction
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.packageLabel = packageLabel
+        self.logs = logs
+    }
+}
+
+public struct MiniProgramLaunchError: LocalizedError, Sendable {
+    public let message: String
+    public let logs: [String]
+
+    public init(message: String, logs: [String] = []) {
+        self.message = message
+        self.logs = logs
+    }
+
+    public var errorDescription: String? { message }
+}
+
 public typealias MiniProgramLaunchHandler = @Sendable (MiniProgramLaunchInfo) async throws -> MiniProgramSessionHandle
+public typealias MiniProgramProgressLaunchHandler = @Sendable (MiniProgramLaunchInfo, @escaping @Sendable (MiniProgramLaunchProgress) -> Void) async throws -> MiniProgramSessionHandle
 public typealias MiniProgramAssetLoader = @Sendable (String, String) async throws -> MiniProgramAssetPayload?
 public typealias MiniProgramBridgeHandler = @Sendable (String, String, String) async -> MiniProgramBridgeResult
 
@@ -775,6 +818,38 @@ public final class MiniProgramRuntimeState {
     var gameReentryID: UUID?
     var gameSurfacePaused = false
     public var errorMessage: String?
+    public var launchProgress: MiniProgramLaunchProgress?
+    public var launchLogs: [String] = []
+    var copiedErrorLogs: Bool = false
+
+    public func formattedDiagnosticLog(launch: MiniProgramLaunchInfo, error: String?) -> String {
+        var lines: [String] = []
+        lines.append("LiteTalk 小程序诊断日志")
+        lines.append("时间: \(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("名称: \(launch.displayTitle)")
+        lines.append("AppID: \(launch.appId.isEmpty ? "<未解析>" : launch.appId)")
+        if let user = launch.username, !user.isEmpty { lines.append("原始ID: \(user)") }
+        lines.append("版本类型: \(launch.versionType) 预期版本: \(launch.version.map(String.init) ?? "自动")")
+        lines.append("场景: \(launch.scene) 页面: \(launch.pagePath ?? "默认首页")")
+        if !activeRoute.isEmpty {
+            lines.append("当前路由: \(activeRoute) 页面就绪: \(webContentReady ? "是" : "否")")
+        }
+        if let p = launchProgress {
+            let pct = p.fraction.map { String(format: "%.0f%%", $0 * 100) } ?? "-"
+            let total = p.totalBytes.map(String.init) ?? "-"
+            lines.append("最后阶段: \(p.stage) (\(p.message)) 包=\(p.packageLabel) 进度=\(pct) (\(p.downloadedBytes)/\(total) bytes)")
+        }
+        if let error, !error.isEmpty {
+            lines.append("错误信息: \(error)")
+        }
+        lines.append("--- 详细日志 (\(launchLogs.count) 条) ---")
+        lines.append(contentsOf: launchLogs)
+        if !diagnosticLogs.isEmpty {
+            lines.append("--- 运行时日志 (\(diagnosticLogs.count) 条) ---")
+            lines.append(contentsOf: diagnosticLogs.suffix(40))
+        }
+        return lines.joined(separator: "\n")
+    }
     public var navigationTitle: String
     public var navigationBackgroundHex: String = "#ffffff"
     public var navigationTextLight: Bool = false
@@ -1182,6 +1257,7 @@ final class MiniProgramURLSchemeHandler: NSObject, WKURLSchemeHandler {
         case "gif": return "image/gif"
         case "css": return "text/css"
         case "js": return "application/javascript"
+        case "wasm": return "application/wasm"
         default: return trimmed.isEmpty ? "application/octet-stream" : trimmed
         }
     }
@@ -1223,12 +1299,28 @@ final class MiniProgramURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     status = response.statusCode
                     cache = "no-store"
                 } else {
+                    let wantsWasm = urlSchemeTask.request.value(forHTTPHeaderField: "Accept") == "application/wasm"
                     let payload = try await assetLoader(sessionId, normalizedPath)
-                    data = payload.flatMap { Data(base64Encoded: $0.bodyBase64) } ?? Data()
-                    type = payload?.mime ?? "application/octet-stream"
-                    status = payload == nil ? 404 : 200
-                    let boot = ["/", "/__boot__.html", "/index.html"].contains(normalizedPath)
-                    cache = boot || status != 200 ? "no-store" : "private, max-age=300"
+                    if wantsWasm {
+                        let wasmBytes: Data? = await Task.detached(priority: .userInitiated) {
+                            guard let b64 = payload?.bodyBase64, let raw = Data(base64Encoded: b64) else { return nil }
+                            let decoded = normalizedPath.lowercased().hasSuffix(".br")
+                                ? MiniProgramFileSystem.decompressBrotli(raw, maxBytes: 96 * 1024 * 1024)
+                                : raw
+                            guard let decoded, decoded.starts(with: [0x00, 0x61, 0x73, 0x6d]) else { return nil }
+                            return decoded
+                        }.value
+                        data = wasmBytes ?? Data()
+                        type = "application/wasm"
+                        status = wasmBytes == nil ? 404 : 200
+                        cache = "no-store"
+                    } else {
+                        data = payload.flatMap { Data(base64Encoded: $0.bodyBase64) } ?? Data()
+                        type = payload?.mime ?? "application/octet-stream"
+                        status = payload == nil ? 404 : 200
+                        let boot = ["/", "/__boot__.html", "/index.html"].contains(normalizedPath)
+                        cache = boot || status != 200 ? "no-store" : "private, max-age=300"
+                    }
                 }
                 guard !Task.isCancelled else { return }
                 guard let response = HTTPURLResponse(
@@ -1258,6 +1350,7 @@ private final class MiniProgramScriptBridge: NSObject, WKScriptMessageHandler {
     let bridgeHandler: MiniProgramBridgeHandler
     let onClose: () -> Void
     let onApplyUpdate: @MainActor () async -> Void
+    var onExternalURL: ((URL) -> Void)?
     private lazy var socketManager = MiniProgramSocketManager()
     @MainActor private var inFlightRequests: [String: Task<Void, Never>] = [:]
     #if canImport(CoreLocation)
@@ -1269,13 +1362,15 @@ private final class MiniProgramScriptBridge: NSObject, WKScriptMessageHandler {
         state: MiniProgramRuntimeState,
         bridgeHandler: @escaping MiniProgramBridgeHandler,
         onClose: @escaping () -> Void,
-        onApplyUpdate: @escaping @MainActor () async -> Void
+        onApplyUpdate: @escaping @MainActor () async -> Void,
+        onExternalURL: ((URL) -> Void)? = nil
     ) {
         self.sessionId = sessionId
         self.state = state
         self.bridgeHandler = bridgeHandler
         self.onClose = onClose
         self.onApplyUpdate = onApplyUpdate
+        self.onExternalURL = onExternalURL
     }
 
     @MainActor
@@ -1298,8 +1393,10 @@ private final class MiniProgramScriptBridge: NSObject, WKScriptMessageHandler {
             guard let self, state.session?.sessionId == sessionId else { return }
             // The static offline illustration is not the dual runtime. Only
             // let it drive its own chrome, navigation and local counter.
-            if sessionId == "offline_demo", !["firstPaint", "pageRouteChanged", "setNavigationBarTitle",
-                "setNavigationBarColor", "showToast", "hideToast", "closeMiniProgram"].contains(method) {
+            if MiniProgramBuiltInCatalog.isBuiltInSessionId(sessionId),
+               !["firstPaint", "pageRouteChanged", "setNavigationBarTitle",
+                 "setNavigationBarColor", "showToast", "hideToast",
+                 "setClipboardData", "closeMiniProgram"].contains(method) {
                 reply(callbackId: callbackId, ok: false,
                       json: MiniProgramHostPermissions.json(["errMsg":"\(method):fail unavailable in demo"]))
                 return
@@ -1487,15 +1584,18 @@ private final class MiniProgramScriptBridge: NSObject, WKScriptMessageHandler {
                 reply(callbackId: callbackId, ok: false,
                       json: MiniProgramHostPermissions.json(["errMsg":"\(method):fail requires native mini program session"]))
 
-            case "navigateToMiniProgram":
+            case "navigateToMiniProgram", "openEmbeddedMiniProgram", "navigateToMiniProgramDirectly", "sdk_navigateToMiniProgram":
                 let targetAppId = (params["appId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !targetAppId.isEmpty {
+                let rawUser = ((params["userName"] ?? params["username"]) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let normUser = (!rawUser.isEmpty && !rawUser.hasSuffix("@app") && rawUser.hasPrefix("gh_")) ? "\(rawUser)@app" : rawUser
+                if !targetAppId.isEmpty || normUser.hasPrefix("gh_") {
                     let extraRaw = params["extraData"] as? [String: Any] ?? [:]
                     let extraMap = extraRaw.reduce(into: [String: String]()) { acc, kv in
                         acc[kv.key] = String(describing: kv.value)
                     }
                     let child = MiniProgramLaunchInfo(
                         appId: targetAppId,
+                        username: normUser.isEmpty ? nil : normUser,
                         pagePath: params["path"] as? String,
                         scene: 1037,
                         referrerInfo: MiniProgramReferrerInfo(
@@ -1506,9 +1606,29 @@ private final class MiniProgramScriptBridge: NSObject, WKScriptMessageHandler {
                         accountDisplayName: state.session?.launchInfo.accountDisplayName
                     )
                     state.childLaunch = .init(launch: child)
-                    reply(callbackId: callbackId, ok: true, json: #"{"errMsg":"navigateToMiniProgram:ok"}"#)
+                    reply(callbackId: callbackId, ok: true, json: MiniProgramHostPermissions.json(["errMsg": "\(method):ok"]))
                 } else {
-                    reply(callbackId: callbackId, ok: false, json: #"{"errMsg":"navigateToMiniProgram:fail missing appId"}"#)
+                    reply(callbackId: callbackId, ok: false, json: MiniProgramHostPermissions.json(["errMsg": "\(method):fail missing appId"]))
+                }
+            case "openBusinessView", "openLiteApp", "openWCPaySpecificView", "openBizProfile", "openOfficialAccountProfile":
+                let notice = "该功能为微信原生页面，请在微信官方客户端查看"
+                state.toastIcon = "none"
+                state.toastMask = false
+                state.toastText = notice
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(2200))
+                    if self.state.toastText == notice { self.state.toastText = nil }
+                }
+                reply(callbackId: callbackId, ok: false, json: MiniProgramHostPermissions.json(["errMsg": "\(method):fail unsupported"]))
+            case "openUrl", "private_openUrl", "openWebViewUseFastLoad", "pushNativeWebView", "openOfficialAccountArticle", "openUrlByExtBrowser",
+                 "openUrlByExtBrowser2", "openUrlByExtBrowser3", "saaaOpenUrl", "innerOpenPageLink":
+                let raw = ((params["url"] ?? params["link"] ?? params["webUrl"] ?? params["fallbackUrl"]) as? String ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    onExternalURL?(url)
+                    reply(callbackId: callbackId, ok: true, json: MiniProgramHostPermissions.json(["errMsg": "\(method):ok"]))
+                } else {
+                    reply(callbackId: callbackId, ok: false, json: MiniProgramHostPermissions.json(["errMsg": "\(method):fail invalid url"]))
                 }
 
             case "getLocation", "getFuzzyLocation":
@@ -2057,12 +2177,14 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
     let bridgeHandler: MiniProgramBridgeHandler
     let onClose: () -> Void
     let onApplyUpdate: @MainActor () async -> Void
+    var onExternalURL: ((URL) -> Void)? = nil
     @Binding var webViewRef: WKWebView?
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var schemeHandler: MiniProgramURLSchemeHandler?
         var scriptBridge: MiniProgramScriptBridge?
         var bootUrl: URL?
+        var onExternalURL: ((URL) -> Void)?
         #if canImport(UIKit)
         weak var edgePanGesture: UIScreenEdgePanGestureRecognizer?
         #endif
@@ -2074,14 +2196,32 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
             }
         }
 
+        private func isSameOrigin(_ url: URL) -> Bool {
+            guard let bootUrl,
+                  let s1 = url.scheme?.lowercased(), let s2 = bootUrl.scheme?.lowercased(),
+                  let h1 = url.host?.lowercased(), let h2 = bootUrl.host?.lowercased() else {
+                return false
+            }
+            return s1 == s2 && h1 == h2
+        }
+
         @MainActor
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
         ) {
+            if navigationAction.navigationType == .linkActivated,
+               let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                onExternalURL?(url)
+                decisionHandler(.cancel)
+                return
+            }
             guard navigationAction.targetFrame?.isMainFrame == true,
-                  let url = navigationAction.request.url, url == bootUrl || url.absoluteString == "about:blank" else {
+                  let url = navigationAction.request.url,
+                  url.absoluteString == "about:blank" || isSameOrigin(url) else {
                 decisionHandler(.cancel)
                 return
             }
@@ -2089,9 +2229,24 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
         }
 
         @MainActor
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                onExternalURL?(url)
+            }
+            return nil
+        }
+
+        @MainActor
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard webView.url == bootUrl, let bridge = scriptBridge else { return }
-            webView.evaluateJavaScript("Boolean(document.getElementById('root')?.childElementCount)") { [weak bridge] value, error in
+            guard let url = webView.url, isSameOrigin(url), let bridge = scriptBridge else { return }
+            webView.evaluateJavaScript("Boolean((document.getElementById('root')?.childElementCount || 0) > 0 || (document.body?.childElementCount || 0) > 0)") { [weak bridge] value, error in
                 guard let bridge, bridge.state.session?.sessionId == bridge.sessionId else { return }
                 if error != nil || value as? Bool != true { bridge.state.errorMessage = "演示页面未能显示" }
                 else { bridge.state.webContentReady = true }
@@ -2153,7 +2308,8 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
             state: state,
             bridgeHandler: bridgeHandler,
             onClose: onClose,
-            onApplyUpdate: onApplyUpdate
+            onApplyUpdate: onApplyUpdate,
+            onExternalURL: onExternalURL
         )
         config.userContentController.add(bridge, name: "wxMiniProgram")
 
@@ -2180,6 +2336,8 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        context.coordinator.onExternalURL = onExternalURL
         #if canImport(UIKit)
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         let edgePan = UIScreenEdgePanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleEdgeSwipeBack(_:)))
@@ -2384,7 +2542,7 @@ struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable {
             let scheme = url.scheme?.lowercased() ?? ""
             if url.absoluteString == "about:blank" {
                 decisionHandler(.allow)
-            } else if let session = state.session, session.sessionId != "offline_demo" {
+            } else if let session = state.session, !MiniProgramBuiltInCatalog.isBuiltInSessionId(session.sessionId) {
                 let policy = MiniProgramNetworkPolicy(session.metadata)
                 decisionHandler(policy.allows(url, for: .business) ? .allow : .cancel)
             } else {
@@ -2413,7 +2571,7 @@ struct MiniProgramEmbeddedWebViewHost: EmbeddedPlatformViewRepresentable {
             guard owns(webView) else { decisionHandler(.cancel); return }
             if navigationResponse.isForMainFrame, let response = navigationResponse.response as? HTTPURLResponse {
                 responseStatus = response.statusCode
-                if let session = state.session, session.sessionId != "offline_demo",
+                if let session = state.session, !MiniProgramBuiltInCatalog.isBuiltInSessionId(session.sessionId),
                    let url = response.url, !MiniProgramNetworkPolicy(session.metadata).allows(url,for:.business) {
                     decisionHandler(.cancel)
                     reportError("网页域名未获允许", code:-1)
@@ -2712,6 +2870,7 @@ private struct MiniProgramSubscriptionSheet: View {
 public struct MiniProgramRunnerView: View {
     public let launch: MiniProgramLaunchInfo
     public let launcher: MiniProgramLaunchHandler
+    public let launchWithProgress: MiniProgramProgressLaunchHandler?
     public let assetLoader: MiniProgramAssetLoader
     public let bridgeHandler: MiniProgramBridgeHandler
     public var onFallbackWebURL: ((URL) -> Void)?
@@ -2721,6 +2880,8 @@ public struct MiniProgramRunnerView: View {
     private let foregroundStatus: (@MainActor (String) -> MiniProgramForegroundStatus)?
     private let retryForeground: (@MainActor (String) -> Void)?
     public var onOpenChannels: ((String, [String: Any]) -> Void)?
+    public var onOpenWebURL: ((URL) -> Void)?
+    public var onOpenOfficialAccount: ((String) -> Void)?
     public var onReturnExtraData: (@MainActor ([String: Any]) -> Void)?
     public var onDismiss: () -> Void
 
@@ -2740,6 +2901,7 @@ public struct MiniProgramRunnerView: View {
     public init(
         launch: MiniProgramLaunchInfo,
         launcher: @escaping MiniProgramLaunchHandler,
+        launchWithProgress: MiniProgramProgressLaunchHandler? = nil,
         assetLoader: @escaping MiniProgramAssetLoader,
         bridgeHandler: @escaping MiniProgramBridgeHandler,
         onFallbackWebURL: ((URL) -> Void)? = nil,
@@ -2749,11 +2911,14 @@ public struct MiniProgramRunnerView: View {
         foregroundStatus: (@MainActor (String) -> MiniProgramForegroundStatus)? = nil,
         retryForeground: (@MainActor (String) -> Void)? = nil,
         onOpenChannels: ((String, [String: Any]) -> Void)? = nil,
+        onOpenWebURL: ((URL) -> Void)? = nil,
+        onOpenOfficialAccount: ((String) -> Void)? = nil,
         onReturnExtraData: (@MainActor ([String: Any]) -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.launch = launch
         self.launcher = launcher
+        self.launchWithProgress = launchWithProgress
         self.assetLoader = assetLoader
         self.bridgeHandler = bridgeHandler
         self.onFallbackWebURL = onFallbackWebURL
@@ -2763,13 +2928,15 @@ public struct MiniProgramRunnerView: View {
         self.foregroundStatus = foregroundStatus
         self.retryForeground = retryForeground
         self.onOpenChannels = onOpenChannels
+        self.onOpenWebURL = onOpenWebURL
+        self.onOpenOfficialAccount = onOpenOfficialAccount
         self.onReturnExtraData = onReturnExtraData
         self.onDismiss = onDismiss
         self._state = State(initialValue: MiniProgramRuntimeState(launch: launch))
     }
 
     private var packageStatus: MiniProgramForegroundStatus {
-        guard let id = state.session?.sessionId, id != "offline_demo" else { return .ready }
+        guard let id = state.session?.sessionId, !MiniProgramBuiltInCatalog.isBuiltInSessionId(id) else { return .ready }
         return foregroundStatus?(id) ?? .ready
     }
 
@@ -2851,6 +3018,19 @@ public struct MiniProgramRunnerView: View {
                             bridgeHandler: bridgeHandler,
                             onClose: onDismiss,
                             onApplyUpdate: { await loadMiniProgram() },
+                            onExternalURL: { externalURL in
+                                if let onOpenWebURL {
+                                    onOpenWebURL(externalURL)
+                                } else if let onFallbackWebURL {
+                                    onFallbackWebURL(externalURL)
+                                } else {
+                                    #if canImport(UIKit)
+                                    UIApplication.shared.open(externalURL)
+                                    #elseif canImport(AppKit)
+                                    NSWorkspace.shared.open(externalURL)
+                                    #endif
+                                }
+                            },
                             webViewRef: $webView
                         )
                         .ignoresSafeArea(edges: webSafeAreaEdges)
@@ -3198,7 +3378,11 @@ public struct MiniProgramRunnerView: View {
         }
         .sheet(isPresented: $showingCloudReview, onDismiss: finishCloudReview) {
             if let review = cloudReview, let coord = dualCoordinator {
-                MiniProgramCloudPanel(review: review, activeEnvironment: coord.cloudEnvironment) {
+                MiniProgramCloudPanel(
+                    review: review,
+                    activeEnvironment: coord.cloudEnvironment,
+                    wechatCloudActive: coord.isWeChatCloudActive
+                ) {
                     guard review.runtime == runtimeGeneration, dualCoordinator === coord else { return }
                     coord.revokeCloud()
                 }
@@ -3316,6 +3500,8 @@ public struct MiniProgramRunnerView: View {
                 foregroundStatus: foregroundStatus,
                 retryForeground: retryForeground,
                 onOpenChannels: onOpenChannels,
+                onOpenWebURL: onOpenWebURL,
+                onOpenOfficialAccount: onOpenOfficialAccount,
                 onReturnExtraData: child.onReturnExtraData,
                 onDismiss: { state.childLaunch = nil }
             )
@@ -3333,6 +3519,8 @@ public struct MiniProgramRunnerView: View {
                 foregroundStatus: foregroundStatus,
                 retryForeground: retryForeground,
                 onOpenChannels: onOpenChannels,
+                onOpenWebURL: onOpenWebURL,
+                onOpenOfficialAccount: onOpenOfficialAccount,
                 onReturnExtraData: child.onReturnExtraData,
                 onDismiss: { state.embeddedChildLaunch = nil }
             )
@@ -3358,6 +3546,8 @@ public struct MiniProgramRunnerView: View {
                 foregroundStatus: foregroundStatus,
                 retryForeground: retryForeground,
                 onOpenChannels: onOpenChannels,
+                onOpenWebURL: onOpenWebURL,
+                onOpenOfficialAccount: onOpenOfficialAccount,
                 onReturnExtraData: child.onReturnExtraData,
                 onDismiss: { state.childLaunch = nil }
             )
@@ -3375,6 +3565,8 @@ public struct MiniProgramRunnerView: View {
                 foregroundStatus: foregroundStatus,
                 retryForeground: retryForeground,
                 onOpenChannels: onOpenChannels,
+                onOpenWebURL: onOpenWebURL,
+                onOpenOfficialAccount: onOpenOfficialAccount,
                 onReturnExtraData: child.onReturnExtraData,
                 onDismiss: { state.embeddedChildLaunch = nil }
             )
@@ -4093,8 +4285,52 @@ public struct MiniProgramRunnerView: View {
             Text("\(launch.sceneDescription) · \(launch.appId.isEmpty ? (launch.username ?? "") : launch.appId)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            ProgressView(state.session == nil ? "正在拉取并解包小程序…" : "正在加载页面…")
-                .padding(.top, 8)
+            if state.session == nil {
+                let stageMessage = (state.launchProgress?.message).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? "正在拉取并解包小程序…"
+                if let fraction = state.launchProgress?.fraction {
+                    VStack(spacing: 8) {
+                        ProgressView(value: min(max(fraction, 0), 1))
+                            .progressViewStyle(.linear)
+                            .frame(maxWidth: 240)
+                        Text(stageMessage)
+                            .font(.subheadline)
+                        let downloaded = Int64(state.launchProgress?.downloadedBytes ?? 0)
+                        let pctText = "\(Int((min(max(fraction, 0), 1) * 100).rounded()))%"
+                        if let total = state.launchProgress?.totalBytes, total > 0 {
+                            let dStr = ByteCountFormatter.string(fromByteCount: downloaded, countStyle: .file)
+                            let tStr = ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
+                            Text("\(dStr) / \(tStr) · \(pctText)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(pctText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 8)
+                } else {
+                    VStack(spacing: 6) {
+                        ProgressView(stageMessage)
+                        if let downloaded = state.launchProgress?.downloadedBytes, downloaded > 0 {
+                            let dStr = ByteCountFormatter.string(fromByteCount: Int64(downloaded), countStyle: .file)
+                            Text("已下载 \(dStr)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                if let pkgLabel = state.launchProgress?.packageLabel, !pkgLabel.isEmpty {
+                    Text(pkgLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            } else {
+                ProgressView("正在加载页面…")
+                    .padding(.top, 8)
+            }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4102,32 +4338,69 @@ public struct MiniProgramRunnerView: View {
     }
 
     private func errorView(message: String) -> some View {
-        VStack(spacing: 14) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 40))
-                .foregroundStyle(.orange)
-            Text("小程序加载失败")
-                .font(.headline)
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-            HStack(spacing: 12) {
-                Button("重试") {
-                    Task { await loadMiniProgram() }
-                }
-                .buttonStyle(.borderedProminent)
-                if let rawWeb = launch.webUrl, let url = URL(string: rawWeb), let onFallbackWebURL {
-                    Button("打开备用网页") {
-                        onDismiss()
-                        onFallbackWebURL(url)
+        let logText = state.formattedDiagnosticLog(launch: launch, error: message)
+        return ScrollView {
+            VStack(spacing: 14) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.orange)
+                Text("小程序加载失败")
+                    .font(.headline)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                HStack(spacing: 12) {
+                    Button("重试") {
+                        Task { await loadMiniProgram() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = logText
+                        #elseif canImport(AppKit)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(logText, forType: .string)
+                        #endif
+                        state.copiedErrorLogs = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(1500))
+                            state.copiedErrorLogs = false
+                        }
+                    } label: {
+                        Label(
+                            state.copiedErrorLogs ? "已复制日志" : "复制日志",
+                            systemImage: state.copiedErrorLogs ? "checkmark" : "doc.on.doc"
+                        )
                     }
                     .buttonStyle(.bordered)
+                    if let rawWeb = launch.webUrl, let url = URL(string: rawWeb), let onFallbackWebURL {
+                        Button("打开备用网页") {
+                            onDismiss()
+                            onFallbackWebURL(url)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
+                DisclosureGroup("查看错误日志") {
+                    ScrollView {
+                        Text(logText)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding(10)
+                    }
+                    .frame(maxHeight: 220)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
             }
+            .padding(24)
+            .frame(maxWidth: .infinity)
         }
-        .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(defaultSystemBackground)
     }
@@ -4461,7 +4734,7 @@ public struct MiniProgramRunnerView: View {
         state.gameReentryID = nil
         dualCoordinator?.teardown()
         dualCoordinator = nil
-        if let sid = state.session?.sessionId, sid != "offline_demo" {
+        if let sid = state.session?.sessionId, !MiniProgramBuiltInCatalog.isBuiltInSessionId(sid) {
             let handler = bridgeHandler
             Task { _ = await handler(sid, "closeSession", "{}") }
         }
@@ -4485,18 +4758,35 @@ public struct MiniProgramRunnerView: View {
         state.webContentReady = false
         state.viewRecoveryPendingRetry = false
         state.errorMessage = nil
+        state.launchProgress = nil
+        state.launchLogs = []
+        state.copiedErrorLogs = false
         state.embeddedWebView = nil
         state.embeddedWebViewInstance = nil
         do {
-            let handle = try await launcher(launch)
+            let handle: MiniProgramSessionHandle
+            if let launchWithProgress {
+                let targetState = state
+                handle = try await launchWithProgress(launch) { [weak targetState] progress in
+                    Task { @MainActor in
+                        guard let targetState, stamp == runtimeGeneration else { return }
+                        targetState.launchProgress = progress
+                        if !progress.logs.isEmpty {
+                            targetState.launchLogs = progress.logs
+                        }
+                    }
+                }
+            } else {
+                handle = try await launcher(launch)
+            }
             guard !Task.isCancelled, stamp == runtimeGeneration else {
-                if handle.sessionId != "offline_demo" {
+                if !MiniProgramBuiltInCatalog.isBuiltInSessionId(handle.sessionId) {
                     let handler = bridgeHandler
                     Task { _ = await handler(handle.sessionId, "closeSession", "{}") }
                 }
                 return
             }
-            if handle.sessionId != "offline_demo" {
+            if !MiniProgramBuiltInCatalog.isBuiltInSessionId(handle.sessionId) {
                 let coord = MiniProgramDualRuntimeCoordinator(
                     session: handle,
                     state: state,
@@ -4508,6 +4798,8 @@ public struct MiniProgramRunnerView: View {
                 coord.packageReadiness = foregroundStatus
                 coord.onChildReturnExtraData = onReturnExtraData
                 coord.onOpenChannels = onOpenChannels
+                coord.onOpenWebURL = onOpenWebURL ?? onFallbackWebURL
+                coord.onOpenOfficialAccount = onOpenOfficialAccount
                 coord.canChooseAttachments = onChooseAttachments != nil
                 self.dualCoordinator = coord
                 observer.updateDualCoordinator(coord)
@@ -4521,6 +4813,8 @@ public struct MiniProgramRunnerView: View {
                         return
                     }
                     review.approval = nil
+                } else {
+                    coord.configureWeChatCloud()
                 }
                 if !handle.metadata.nickname.isEmpty && (launch.title ?? "").isEmpty {
                     state.navigationTitle = handle.metadata.nickname
@@ -4528,9 +4822,30 @@ public struct MiniProgramRunnerView: View {
                 if scenePhase == .background { coord.notifyAppBackground() }
                 else if scenePhase != .active { coord.notifySceneInactive() }
                 else { coord.notifyAppForeground(when: packageStatus) }
+                if var p = state.launchProgress {
+                    p.stage = "booting"
+                    p.message = "正在启动并渲染小程序页面…"
+                    p.fraction = 1.0
+                    if let total = p.totalBytes { p.downloadedBytes = total }
+                    state.launchProgress = p
+                }
+                state.launchLogs.append("[boot] download_done -> booting")
                 await coord.launch()
             } else {
                 state.session = handle
+                if let builtIn = MiniProgramBuiltInCatalog.app(forSessionId: handle.sessionId) {
+                    state.navigationBackgroundHex = builtIn.navigationBackgroundHex
+                    state.navigationTextLight = builtIn.navigationTextLight
+                    let entryRoute = MiniProgramPolicy.normalizeRoute(handle.appConfig.entryPagePath ?? "pages/index/index")
+                    if state.activeRoute.isEmpty { state.activeRoute = entryRoute }
+                    if let tabList = handle.appConfig.tabBar?.list, !tabList.isEmpty {
+                        state.activeRouteIsTabBar = tabList.contains {
+                            MiniProgramPolicy.normalizeRoute($0.pagePath) == state.activeRoute
+                        }
+                    } else {
+                        state.activeRouteIsTabBar = false
+                    }
+                }
                 if !handle.metadata.nickname.isEmpty && (launch.title ?? "").isEmpty {
                     state.navigationTitle = handle.metadata.nickname
                 }
@@ -4538,8 +4853,17 @@ public struct MiniProgramRunnerView: View {
             }
         } catch {
             guard stamp == runtimeGeneration, !Task.isCancelled else { return }
-            state.errorMessage = error is CancellationError
-                ? "打开小程序时连接已切换，请重试。" : error.localizedDescription
+            if let launchError = error as? MiniProgramLaunchError {
+                if !launchError.logs.isEmpty {
+                    state.launchLogs = launchError.logs
+                }
+                state.errorMessage = launchError.message
+            } else {
+                let message = error is CancellationError
+                    ? "打开小程序时连接已切换，请重试。" : error.localizedDescription
+                state.launchLogs.append("[swift] \(message)")
+                state.errorMessage = message
+            }
             state.loading = false
         }
     }

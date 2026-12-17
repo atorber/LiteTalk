@@ -129,7 +129,8 @@ struct MiniGameRuntime {
                 + "绘制调用 \(self["draws"])，帧回调 \(self["ticks"])/\(self["scheduled"])（定时唤醒 \(self["wakeups"])），"
                 + "\(imageSummary)，"
                 + "网络待处理 \(self["network"])、失败 \(self["networkErrors"])，"
-                + "插件不可用 \(self["pluginMisses"])，异步异常 \(self["errors"])。"
+                + "插件不可用 \(self["pluginMisses"])" + (self["pluginError"] > 0 ? "（代码 \(self["pluginError"])）" : "")
+                + "，异步异常 \(self["errors"])。"
         }
 
         var timeout: String {

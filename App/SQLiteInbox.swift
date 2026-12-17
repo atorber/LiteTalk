@@ -182,7 +182,8 @@ struct SQLiteInbox: Sendable {
                 guard let page = try? RustSync.reproject([command], account: account),
                       page.cursor.isEmpty, !page.hasMore, page.deferred.isEmpty, page.messages.isEmpty,
                       page.contactRemovals?.isEmpty ?? true, page.groupDepartures?.isEmpty ?? true,
-                      page.callEvents?.isEmpty ?? true, let keys = page.recalls else { continue }
+                      page.callEvents?.isEmpty ?? true, page.migrationEvents?.isEmpty ?? true,
+                      let keys = page.recalls else { continue }
                 targets.formUnion(keys)
             }
             // Apply the same sender and time checks as normal sync for a
@@ -299,6 +300,21 @@ struct SQLiteInbox: Sendable {
 
     func readBoundary(thread: String, account: String, generation: Int64) throws -> ConversationReadBoundary? {
         try read(account, generation) { try $0.conversationBoundary(thread: thread, account: account) }
+    }
+
+    func existingKeys(_ keys: Set<MessageKey>, account: String, generation: Int64) throws -> Set<MessageKey> {
+        guard !keys.isEmpty else { return [] }
+        return try read(account, generation) { db in
+            let query = try db.prepare("SELECT 1 FROM messages WHERE thread=? AND message=? LIMIT 1")
+            var found = Set<MessageKey>()
+            for key in keys {
+                try query.bind(key.threadID, 1)
+                try query.bind(key.serverOrLocalID, 2)
+                if try query.step() { found.insert(key) }
+                try query.reset()
+            }
+            return found
+        }
     }
 
     private func readAll(account: String, generation: Int64) throws -> [ChatMessage] {

@@ -15,6 +15,7 @@ roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 url.workspace = true
 wechat-ext-rpc = { path = "../wechat-ext-rpc" }
 wechat-media.workspace = true

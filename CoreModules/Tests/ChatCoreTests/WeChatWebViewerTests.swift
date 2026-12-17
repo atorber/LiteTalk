@@ -106,4 +106,43 @@ final class WeChatWebViewerTests: XCTestCase {
         XCTAssertEqual(value.httpHeaders.first?.name, "x-wechat-uin")
         XCTAssertTrue(value.authenticated)
     }
+
+    func testExtendedBridgeScriptFontPreferenceAndSingleShotDialog() {
+        let script = WeChatWebPolicy.bridgeUserScriptSource(accountUsername: "wxid_a", accountDisplayName: "Alice", fontSizeLevel: 4, networkType: "wwan")
+        for needle in [
+            "__wxjs_is_wkwebview",
+            "weixinPostMessageHandlers",
+            "__xiaomeiDispatchBridgeEvent",
+            "wx-open-launch-weapp",
+            "launchMiniProgram",
+            "supportedApis.has(apiName)",
+            "scanQRCode"
+        ] {
+            XCTAssertTrue(script.contains(needle), needle)
+        }
+        XCTAssertEqual(WeChatWebFontPreference.clamp(0), 1)
+        XCTAssertEqual(WeChatWebFontPreference.clamp(9), 5)
+        XCTAssertEqual(WeChatWebFontPreference.scalePercent(for: 2), 100)
+        XCTAssertEqual(WeChatWebFontPreference.scalePercent(for: 5), 140)
+    }
+
+    @MainActor
+    func testJSDialogCompletesIdempotently() {
+        var alertCalls = 0
+        let alertDialog = WeChatWebJSDialog(alert: "hello") { alertCalls += 1 }
+        alertDialog.completeAlert()
+        alertDialog.cancel()
+        XCTAssertEqual(alertCalls, 1)
+
+        var confirmResult: Bool?
+        var confirmCalls = 0
+        let confirmDialog = WeChatWebJSDialog(confirm: "ok?") {
+            confirmCalls += 1
+            confirmResult = $0
+        }
+        confirmDialog.cancel()
+        confirmDialog.completeConfirm(true)
+        XCTAssertEqual(confirmCalls, 1)
+        XCTAssertEqual(confirmResult, false)
+    }
 }

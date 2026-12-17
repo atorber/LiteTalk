@@ -11,6 +11,10 @@ use wechat_protocol::{openim, protobuf as p, wire, AccountState, MAX_MESSAGE_BYT
 
 const MAX_CUSTOM_FIELDS: usize = 16;
 const MAX_FIELD_LEN: usize = 256;
+const MAX_URL_LEN: usize = 4096;
+
+pub const OPENIM_KEFU_CONTACT_CGI: (u16, &str) = (4010, "/cgi-bin/micromsg-bin/getopenimkefucontact");
+const OPENIM_KEFU_DEFAULT_SCENE: u32 = 13;
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -48,9 +52,9 @@ pub struct OpenImResourceWording {
     pub wordings: HashMap<String, String>,
 }
 
-fn clean_text(raw: &str) -> Option<String> {
+fn clean_bounded_text(raw: &str, max_len: usize) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_FIELD_LEN {
+    if trimmed.is_empty() || trimmed.len() > max_len {
         return None;
     }
     if trimmed
@@ -60,6 +64,14 @@ fn clean_text(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+fn clean_text(raw: &str) -> Option<String> {
+    clean_bounded_text(raw, MAX_FIELD_LEN)
+}
+
+fn clean_url(raw: &str) -> Option<String> {
+    clean_bounded_text(raw, MAX_URL_LEN)
 }
 
 fn extract_detail_value(obj: &serde_json::Map<String, Value>) -> Option<String> {
@@ -177,8 +189,8 @@ fn project_contact(
         contact_type: Some(record.flag),
         ext_flag: Some(record.ext_flag),
         remark: clean_text(&record.remark),
-        large_avatar_url: clean_text(&record.large_avatar_url),
-        small_avatar_url: clean_text(&record.small_avatar_url),
+        large_avatar_url: clean_url(&record.large_avatar_url),
+        small_avatar_url: clean_url(&record.small_avatar_url),
         app_id: clean_text(&record.app_id),
         sex: Some(record.sex).filter(|v| matches!(v, 1 | 2)),
         desc_wording_id: clean_text(&record.desc_wording_id),
@@ -210,6 +222,119 @@ pub fn encode_openim_resource_request(
     ensure!(!app_id.trim().is_empty(), "OpenIM app_id is empty");
     ensure!(wording_ids.len() <= 16, "Too many OpenIM wordings");
     Ok(wechat_protocol::openim::resource_request(language, app_id, wording_ids)?.body)
+}
+
+fn valid_kefu_username(kf_username: &str) -> bool {
+    !kf_username.is_empty()
+        && kf_username.len() <= MAX_FIELD_LEN
+        && kf_username
+            .strip_suffix("@kefu.openim")
+            .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('@'))
+        && !kf_username
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Build a `GetOpenIMKefuContactReq` (CGI 4010) request payload.
+pub fn encode_openim_kefu_contact_request(kf_username: &str, scene: u32) -> Result<Vec<u8>> {
+    ensure!(
+        valid_kefu_username(kf_username),
+        "Invalid OpenIM Kefu username"
+    );
+    let context = p::message(&[p::bytes(2, kf_username.as_bytes())])?;
+    let client_status = p::message(&[p::uint(1, 1)])?;
+    p::message(&[
+        p::bytes(1, &context),
+        p::uint(2, u64::from(scene)),
+        p::bytes(3, &client_status),
+    ])
+}
+
+/// Decode a `GetOpenIMKefuContactResp` (CGI 4010) response payload.
+pub fn decode_openim_kefu_contact_detail(
+    raw: &[u8],
+    requested_username: &str,
+) -> Result<OpenImContactDetail> {
+    ensure!(
+        raw.len() <= MAX_MESSAGE_BYTES,
+        "OpenIM Kefu contact response exceeds bound"
+    );
+    ensure!(
+        valid_kefu_username(requested_username),
+        "Invalid OpenIM Kefu username"
+    );
+    let resp = p::decode(raw)?;
+    let code = p::base_code(&resp)?;
+    ensure!(code == 0, "OpenIM Kefu contact rejected with code {code}");
+    let contact_raw = p::optional_data(&resp, 2)?
+        .ok_or_else(|| anyhow!("Missing OpenIMKefuContact payload"))?;
+    let fields = p::decode(contact_raw)?;
+    let str_field = |num: u32, max: usize| -> Result<Option<String>> {
+        match p::optional_data(&fields, num)? {
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| anyhow!("Invalid UTF-8 in OpenIMKefuContact field {num}"))?;
+                Ok(clean_bounded_text(text, max))
+            }
+            None => Ok(None),
+        }
+    };
+    let username = str_field(1, MAX_FIELD_LEN)?
+        .ok_or_else(|| anyhow!("Missing OpenIM Kefu username"))?;
+    ensure!(
+        username == requested_username,
+        "OpenIM Kefu contact identity mismatch"
+    );
+    let custom_info = match p::optional_data(&fields, 10)? {
+        Some(raw_info) => {
+            let info_fields = p::decode(raw_info)?;
+            p::optional_data(&info_fields, 2)?
+                .filter(|bytes| bytes.len() <= 16 * 1024)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .map(parse_custom_info_json)
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    Ok(OpenImContactDetail {
+        username,
+        nickname: str_field(2, MAX_FIELD_LEN)?,
+        remark: None,
+        large_avatar_url: str_field(3, MAX_URL_LEN)?,
+        small_avatar_url: str_field(4, MAX_URL_LEN)?,
+        app_id: str_field(11, MAX_FIELD_LEN)?,
+        desc_wording_id: str_field(7, MAX_FIELD_LEN)?,
+        sex: None,
+        contact_type: None,
+        ext_flag: None,
+        finder_username: str_field(13, MAX_FIELD_LEN)?,
+        custom_info,
+    })
+}
+
+/// Fetch an OpenIM customer-service contact via CGI `4010` `/cgi-bin/micromsg-bin/getopenimkefucontact`.
+pub async fn fetch_openim_kefu_contact_guarded<F>(
+    rpc: &ExtensionRpcSession,
+    kf_username: &str,
+    before_submit: F,
+) -> Result<OpenImContactDetail>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let req = encode_openim_kefu_contact_request(kf_username, OPENIM_KEFU_DEFAULT_SCENE)?;
+    let expected = kf_username.to_owned();
+    rpc.call_cgi_guarded(
+        move |_state| {
+            Ok((
+                OPENIM_KEFU_CONTACT_CGI.0,
+                Cow::Borrowed(OPENIM_KEFU_CONTACT_CGI.1),
+                req,
+            ))
+        },
+        move |_, reply| decode_openim_kefu_contact_detail(reply, &expected),
+        before_submit,
+    )
+    .await
 }
 
 fn is_http_url(value: &str) -> bool {
@@ -915,5 +1040,63 @@ mod tests {
         assert_eq!(detail.custom_info[1].title, "部门");
         assert_eq!(detail.custom_info[1].value, "w_dept_1");
         assert!(detail.custom_info[1].is_wording_id);
+    }
+
+    #[test]
+    fn encodes_and_decodes_openim_kefu_contact() {
+        let kf_user = "25984990263409911@kefu.openim";
+        let req = encode_openim_kefu_contact_request(kf_user, OPENIM_KEFU_DEFAULT_SCENE).unwrap();
+        let req_fields = p::decode(&req).unwrap();
+        let ctx_fields = p::decode(p::optional_data(&req_fields, 1).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            p::optional_data(&ctx_fields, 2).unwrap().unwrap(),
+            kf_user.as_bytes()
+        );
+        assert!(matches!(
+            p::optional(&req_fields, 2).unwrap(),
+            Some(&p::Value::Varint(13))
+        ));
+        let status_fields = p::decode(p::optional_data(&req_fields, 3).unwrap().unwrap()).unwrap();
+        assert!(matches!(
+            p::optional(&status_fields, 1).unwrap(),
+            Some(&p::Value::Varint(1))
+        ));
+
+        assert!(encode_openim_kefu_contact_request("bad@openim", 13).is_err());
+        assert!(encode_openim_kefu_contact_request("@kefu.openim", 13).is_err());
+
+        let long_avatar = format!("https://wework.qpic.cn/wwpic3az/{}/0", "a".repeat(280));
+        let custom_json = r#"{"custom_info":[{"title":"服务","detail":[{"desc":"在线客服","desc_type":0}]}]}"#;
+        let custom_msg = p::message(&[p::uint(1, 1), p::bytes(2, custom_json.as_bytes())]).unwrap();
+        let kefu_contact = p::message(&[
+            p::bytes(1, kf_user.as_bytes()),
+            p::bytes(2, "牧通人才网客服".as_bytes()),
+            p::bytes(3, long_avatar.as_bytes()),
+            p::bytes(4, b"https://wework.qpic.cn/small"),
+            p::bytes(7, b"100001"),
+            p::bytes(10, &custom_msg),
+            p::bytes(11, b"3552365301"),
+            p::bytes(13, b"v2_finder_kefu"),
+        ])
+        .unwrap();
+        let base_ok = p::message(&[p::uint(1, 0)]).unwrap();
+        let resp = p::message(&[p::bytes(1, &base_ok), p::bytes(2, &kefu_contact)]).unwrap();
+
+        let detail = decode_openim_kefu_contact_detail(&resp, kf_user).unwrap();
+        assert_eq!(detail.username, kf_user);
+        assert_eq!(detail.nickname.as_deref(), Some("牧通人才网客服"));
+        assert_eq!(detail.large_avatar_url.as_deref(), Some(long_avatar.as_str()));
+        assert_eq!(
+            detail.small_avatar_url.as_deref(),
+            Some("https://wework.qpic.cn/small")
+        );
+        assert_eq!(detail.desc_wording_id.as_deref(), Some("100001"));
+        assert_eq!(detail.app_id.as_deref(), Some("3552365301"));
+        assert_eq!(detail.finder_username.as_deref(), Some("v2_finder_kefu"));
+        assert_eq!(detail.custom_info.len(), 1);
+        assert_eq!(detail.custom_info[0].title, "服务");
+        assert_eq!(detail.custom_info[0].value, "在线客服");
+
+        assert!(decode_openim_kefu_contact_detail(&resp, "other@kefu.openim").is_err());
     }
 }

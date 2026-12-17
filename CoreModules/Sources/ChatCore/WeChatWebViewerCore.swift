@@ -122,10 +122,15 @@ public enum WeChatWebPolicy {
     #endif
 
     public static func defaultUserAgent(language: String = "zh_CN") -> String {
+        let net = WeChatWebNetworkMonitor.shared.uaNetType
         #if os(iOS)
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.7(0x13080712) UnifiedPCMac NetType/WIFI Language/\(language)"
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let osVersion = v.patchVersion > 0
+            ? "\(v.majorVersion)_\(v.minorVersion)_\(v.patchVersion)"
+            : "\(v.majorVersion)_\(v.minorVersion)"
+        return "Mozilla/5.0 (iPhone; CPU iPhone OS \(osVersion) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005123) NetType/\(net) Language/\(language)"
         #else
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.7(0x13080712) UnifiedPCMac NetType/WIFI Language/\(language)"
+        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.7(0x13080712) UnifiedPCMac NetType/\(net) Language/\(language)"
         #endif
     }
 
@@ -135,13 +140,37 @@ public enum WeChatWebPolicy {
         return String(text.dropFirst().dropLast())
     }
 
-    /// Script that gives WeChat article pages the browser bridge they expect.
-    public static func bridgeUserScriptSource(accountUsername: String?, accountDisplayName: String?) -> String {
-        """
+    /// Script that gives WeChat article pages and embedded frames the browser bridge they expect.
+    public static func bridgeUserScriptSource(
+        accountUsername: String?,
+        accountDisplayName: String?,
+        fontSizeLevel: Int = 2,
+        networkType: String = "wifi"
+    ) -> String {
+        let clampedFont = WeChatWebFontPreference.clamp(fontSizeLevel)
+        let scalePct = WeChatWebFontPreference.scalePercent(for: clampedFont)
+        return """
         (function () {
           if (window.WeixinJSBridge) { return; }
+          window.__wxjs_is_wkwebview = true;
           window.__wxjs_environment = "browser";
+          window.weixinPostMessageHandlers = (window.webkit && window.webkit.messageHandlers) || {};
           window.__xiaomei_account = { username: \(jsonString(accountUsername)), name: \(jsonString(accountDisplayName)) };
+          window.__xiaomei_font_level = \(clampedFont);
+          window.__xiaomei_network_type = \(jsonString(networkType));
+          var isMain = false;
+          try { isMain = (window === window.top); } catch (e) {}
+          var supportedApis = new Set([
+            "checkJsApi", "getNetworkType", "getFontSizeCallback", "menu:setfont",
+            "imagePreview", "previewImage", "closeWindow", "preVerifyJSAPI", "reportAction",
+            "kvReport", "getInstallState", "openUrlWithExtraWebview", "openWebViewUseFastLoad",
+            "openUrl", "openUrlByExtBrowser", "launchMiniProgram", "openEmbeddedWeApp",
+            "profile", "openBizProfile", "setNavigationBarColor", "setPageTitle",
+            "showToast", "copyText", "setClipboardData", "disableBounceScroll",
+            "hideOptionMenu", "showOptionMenu", "hideAllNonBaseMenuItem",
+            "updateAppMessageShareData", "updateTimelineShareData", "sendAppMessage",
+            "scanQRCode"
+          ]);
           var post = function (message) {
             try { window.webkit.messageHandlers.wxBridge.postMessage(message); } catch (e) {}
           };
@@ -149,27 +178,145 @@ public enum WeChatWebPolicy {
             if (typeof cb === "function") { try { cb(data); } catch (e) {} }
           };
           var listeners = {};
+          var callbacks = {};
+          var nextCbId = 1;
+          var dispatchEvent = function (name, data) {
+            var arr = listeners[name] || [];
+            for (var i = 0; i < arr.length; i++) {
+              try { arr[i](data); } catch (e) {}
+            }
+          };
+          window.__xiaomeiDispatchBridgeEvent = dispatchEvent;
+          window.__xiaomeiResolveBridgeCallback = function (cbId, result) {
+            var cb = callbacks[cbId];
+            if (!cb) { return; }
+            delete callbacks[cbId];
+            respond(cb, result || {});
+          };
           var handle = function (name, params, cb) {
             params = params || {};
             switch (name) {
-              case "getNetworkType":
-                respond(cb, { err_msg: "network_type:wifi", networkType: "wifi" });
+              case "getNetworkType": {
+                var nt = window.__xiaomei_network_type || "wifi";
+                var msg = nt === "none" ? "network_type:fail" : "network_type:" + nt;
+                respond(cb, { err_msg: msg, networkType: nt });
                 break;
+              }
               case "getFontSizeCallback":
               case "menu:setfont":
-                respond(cb, { fontSize: 2, err_msg: "ok" });
+                respond(cb, { fontSize: window.__xiaomei_font_level || 2, fontScale: "\(scalePct)%", err_msg: name + ":ok" });
                 break;
               case "imagePreview":
+              case "previewImage":
                 post({ action: "imagePreview", current: params.current || "", urls: params.urls || [] });
-                respond(cb, { err_msg: "imagePreview:ok" });
+                respond(cb, { err_msg: name + ":ok" });
                 break;
               case "closeWindow":
                 post({ action: "closeWindow" });
                 respond(cb, { err_msg: "closeWindow:ok" });
                 break;
-              case "checkJsApi":
-                respond(cb, { checkResult: "{}", err_msg: "checkJsApi:ok" });
+              case "checkJsApi": {
+                var rawList = params.jsApiList || [];
+                if (typeof rawList === "string") {
+                  try { rawList = JSON.parse(rawList); } catch (e) { rawList = []; }
+                }
+                var map = {};
+                if (Array.isArray(rawList)) {
+                  for (var i = 0; i < rawList.length; i++) {
+                    var apiName = String(rawList[i] || "");
+                    if (apiName) { map[apiName] = supportedApis.has(apiName); }
+                  }
+                }
+                respond(cb, { checkResult: JSON.stringify(map), err_msg: "checkJsApi:ok" });
                 break;
+              }
+              case "openUrlWithExtraWebview":
+              case "openWebViewUseFastLoad":
+              case "openUrl": {
+                var u = params.url || params.webUrl || "";
+                if (u) {
+                  post({ action: "openInAppUrl", url: String(u) });
+                  respond(cb, { err_msg: name + ":ok" });
+                } else {
+                  respond(cb, { err_msg: name + ":fail invalid url" });
+                }
+                break;
+              }
+              case "openUrlByExtBrowser": {
+                var eu = params.url || "";
+                if (eu) {
+                  post({ action: "openExternalBrowser", url: String(eu) });
+                  respond(cb, { err_msg: "openUrlByExtBrowser:ok" });
+                } else {
+                  respond(cb, { err_msg: "openUrlByExtBrowser:fail invalid url" });
+                }
+                break;
+              }
+              case "launchMiniProgram":
+              case "openEmbeddedWeApp":
+                post({
+                  action: "launchMiniProgram",
+                  appId: params.appId || params.appid || "",
+                  username: params.username || params.userName || "",
+                  path: params.path || ""
+                });
+                respond(cb, { err_msg: name + ":ok" });
+                break;
+              case "profile":
+              case "openBizProfile":
+                post({ action: "openBizProfile", username: params.username || params.userName || "" });
+                respond(cb, { err_msg: name + ":ok" });
+                break;
+              case "setNavigationBarColor":
+                post({ action: "setNavColor", color: params.color || "", backgroundColor: params.backgroundColor || "" });
+                respond(cb, { err_msg: "setNavigationBarColor:ok" });
+                break;
+              case "setPageTitle":
+                if (params.title) {
+                  document.title = String(params.title);
+                  post({ action: "setTitle", title: String(params.title) });
+                }
+                respond(cb, { err_msg: "setPageTitle:ok" });
+                break;
+              case "showToast":
+                post({ action: "showToast", title: String(params.title || params.wording || "") });
+                respond(cb, { err_msg: "showToast:ok" });
+                break;
+              case "copyText":
+              case "setClipboardData":
+                post({ action: "copyText", text: String(params.text || params.data || "") });
+                respond(cb, { err_msg: name + ":ok" });
+                break;
+              case "disableBounceScroll":
+                post({ action: "disableBounce", disable: !!params.disable });
+                respond(cb, { err_msg: "disableBounceScroll:ok" });
+                break;
+              case "hideOptionMenu":
+              case "hideAllNonBaseMenuItem":
+                post({ action: "optionMenu", hidden: true });
+                respond(cb, { err_msg: name + ":ok" });
+                break;
+              case "showOptionMenu":
+                post({ action: "optionMenu", hidden: false });
+                respond(cb, { err_msg: "showOptionMenu:ok" });
+                break;
+              case "updateAppMessageShareData":
+              case "updateTimelineShareData":
+              case "sendAppMessage":
+                post({
+                  action: "shareMeta",
+                  title: String(params.title || ""),
+                  desc: String(params.desc || ""),
+                  link: String(params.link || "")
+                });
+                respond(cb, { err_msg: name + ":ok" });
+                break;
+              case "scanQRCode": {
+                var id = nextCbId++;
+                callbacks[id] = cb;
+                post({ action: "scanQRCode", cbId: id, needResult: Number(params.needResult || 0) });
+                break;
+              }
               case "preVerifyJSAPI":
               case "reportAction":
               case "kvReport":
@@ -177,19 +324,62 @@ public enum WeChatWebPolicy {
                 respond(cb, { err_msg: name + ":ok" });
                 break;
               default:
-                // Native-only features are not offered, so pages fall back to their web interface.
+                // Unsupported native-only features return fail_nosupport so pages fall back cleanly.
                 respond(cb, { err_msg: name + ":fail_nosupport" });
             }
           };
           window.WeixinJSBridge = {
             invoke: function (name, params, cb) { handle(name, params, cb); },
             call: function (name, params, cb) { handle(name, params, cb); },
-            on: function (name, cb) { (listeners[name] = listeners[name] || []).push(cb); },
+            on: function (name, cb) {
+              if (typeof cb === "function") { (listeners[name] = listeners[name] || []).push(cb); }
+            },
             log: function () {},
-            _handleMessageFromWeixin: function () {}
+            _handleMessageFromWeixin: function (msg) {
+              try {
+                if (msg && msg.__event_id) { dispatchEvent(msg.__event_id, msg.__params || {}); }
+                else if (msg && msg.func) { dispatchEvent(msg.func, msg.params || {}); }
+              } catch (e) {}
+            }
+          };
+          var wireOpenTags = function () {
+            if (!isMain) { return; }
+            var tags = document.querySelectorAll("wx-open-launch-weapp");
+            for (var i = 0; i < tags.length; i++) {
+              var tag = tags[i];
+              if (tag.getAttribute("data-xm-bound") === "1") { continue; }
+              tag.setAttribute("data-xm-bound", "1");
+              try {
+                var tpl = tag.querySelector("script[type='text/wxtag-template'], template");
+                if (tpl) {
+                  var html = tpl.tagName === "TEMPLATE" ? tpl.innerHTML : (tpl.textContent || "");
+                  if (html) {
+                    var box = document.createElement("div");
+                    box.style.cursor = "pointer";
+                    box.innerHTML = html;
+                    tag.appendChild(box);
+                  }
+                }
+                tag.addEventListener("click", function () {
+                  post({
+                    action: "launchMiniProgram",
+                    appId: this.getAttribute("appid") || "",
+                    username: this.getAttribute("username") || "",
+                    path: this.getAttribute("path") || ""
+                  });
+                });
+              } catch (e) {}
+            }
           };
           var ready = function () {
             try { document.dispatchEvent(new Event("WeixinJSBridgeReady")); } catch (e) {}
+            wireOpenTags();
+            if (isMain && typeof MutationObserver !== "undefined" && document.body) {
+              try {
+                var obs = new MutationObserver(wireOpenTags);
+                obs.observe(document.body, { childList: true, subtree: true });
+              } catch (e) {}
+            }
           };
           if (document.readyState === "loading") {
             document.addEventListener("DOMContentLoaded", ready);
@@ -224,6 +414,22 @@ public final class WeChatWebController {
     public var errorMessage: String?
     public var previewImageURLs: [URL] = []
     public var previewInitialURL: URL?
+    public var recommendedExternalURL: URL?
+    public var resolvedShareURL: URL?
+    public var resolvedTitle: String?
+    public var resolvedUsername: String?
+    public var lastActionCode: UInt32 = 0
+    public var scrapedShareTitle: String?
+    public var scrapedShareDesc: String?
+    public var scrapedShareLink: URL?
+    public var pendingDialog: WeChatWebJSDialog?
+    public var pendingExternalSchemeURL: URL?
+    public var downloadedFileURL: URL?
+    public var toastMessage: String?
+    public var optionMenuHidden = false
+    public var isTranslated = false
+    public var isTranslating = false
+    public var fontSizeLevel: Int = WeChatWebFontPreference.load()
     public var shouldDismiss = false
 
     @ObservationIgnored public var reauthenticateAction: (() -> Void)?
@@ -231,10 +437,23 @@ public final class WeChatWebController {
 
     public init(url: URL) { currentURL = url }
 
+    public func showToast(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        toastMessage = trimmed
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            if self?.toastMessage == trimmed {
+                self?.toastMessage = nil
+            }
+        }
+    }
+
     public func goBack() { webView?.goBack() }
     public func goForward() { webView?.goForward() }
     public func reload() {
         errorMessage = nil
+        isTranslated = false
         if webView?.url == nil { reauthenticateAction?() } else { webView?.reload() }
     }
     public func stopLoading() { webView?.stopLoading() }
@@ -252,23 +471,28 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
 
 /// Owns one account-scoped web view and loads pages through WeChat's address authorization.
 @MainActor
-public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     public let webView: WKWebView
     private let controller: WeChatWebController
     private let resolver: WeChatWebResolver?
+    private let bridgeActions: WeChatWebBridgeActions
     private let accountDisplayName: String?
     private var observations: [NSKeyValueObservation] = []
     private var loadTask: Task<Void, Never>?
     private var started = false
     private let initialURL: URL
-    private var activeAuthHost: String?
+    private var activeAuthHosts: Set<String> = []
     private var activeAuthHeaders: [WeChatWebHeader] = []
     private var lastHeaderInjectedURL: String?
+    private var lastA8KeyAttemptedURL: String?
+    private var activeDownloadDestinations: [ObjectIdentifier: URL] = [:]
 
     public init(controller: WeChatWebController, initialURL: URL, accountID: String?,
-                accountDisplayName: String?, resolver: WeChatWebResolver?) {
+                accountDisplayName: String?, resolver: WeChatWebResolver?,
+                bridgeActions: WeChatWebBridgeActions = .init()) {
         self.controller = controller
         self.resolver = resolver
+        self.bridgeActions = bridgeActions
         self.initialURL = initialURL
         self.accountDisplayName = accountDisplayName
         let configuration = WKWebViewConfiguration()
@@ -281,8 +505,15 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
         configuration.mediaTypesRequiringUserActionForPlayback = []
         #endif
         let script = WKUserScript(
-            source: WeChatWebPolicy.bridgeUserScriptSource(accountUsername: accountID, accountDisplayName: accountDisplayName),
-            injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            source: WeChatWebPolicy.bridgeUserScriptSource(
+                accountUsername: accountID,
+                accountDisplayName: accountDisplayName,
+                fontSizeLevel: controller.fontSizeLevel,
+                networkType: WeChatWebNetworkMonitor.shared.jsNetworkType
+            ),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
         configuration.userContentController.addUserScript(script)
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
@@ -331,26 +562,44 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
     public func startIfNeeded() {
         guard !started else { return }
         started = true
-        navigate(initialURL, reason: 0, referer: nil, force: true)
+        navigate(initialURL, reason: 0, referer: nil, force: false)
     }
 
     public func reauthenticate() {
+        lastA8KeyAttemptedURL = nil
         navigate(controller.currentURL, reason: 1, referer: nil, force: true)
     }
 
     public func teardown() {
         loadTask?.cancel()
         observations.removeAll()
+        controller.pendingDialog?.cancel()
+        controller.pendingDialog = nil
+        activeDownloadDestinations.removeAll()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "wxBridge")
         webView.configuration.userContentController.removeAllUserScripts()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
     }
 
+    private func isAuthorizedHost(_ host: String) -> Bool {
+        if activeAuthHosts.contains(host) { return true }
+        return activeAuthHosts.contains { authHost in
+            (host.hasSuffix("." + authHost) || authHost.hasSuffix("." + host))
+                && (host.hasSuffix(".weixin.qq.com") || host.hasSuffix(".qq.com") || host.hasSuffix(".wechat.com"))
+        }
+    }
+
     private func navigate(_ url: URL, reason: UInt32, referer: URL?, force: Bool) {
         loadTask?.cancel()
         controller.errorMessage = nil
+        controller.recommendedExternalURL = nil
+        controller.scrapedShareTitle = nil
+        controller.scrapedShareDesc = nil
+        controller.scrapedShareLink = nil
+        controller.isTranslated = false
         controller.isLoading = true
+        lastA8KeyAttemptedURL = url.absoluteString
         let wantsResolution = force || WeChatWebPolicy.needsA8KeyUpgrade(url: url)
         loadTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -359,11 +608,25 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
                let resolution = await resolver(url, reason, referer, controller.lastCookieBase64) {
                 guard !Task.isCancelled else { return }
                 let target = resolution.url ?? url
+                lastA8KeyAttemptedURL = target.absoluteString
+                controller.lastActionCode = resolution.actionCode
+                controller.resolvedShareURL = resolution.shareURL.flatMap(URL.init(string:))
+                controller.resolvedTitle = resolution.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                controller.resolvedUsername = resolution.username?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if controller.pageTitle.isEmpty, let resolvedTitle = controller.resolvedTitle, !resolvedTitle.isEmpty {
+                    controller.pageTitle = resolvedTitle
+                }
+                if resolution.actionCode == 4 {
+                    controller.recommendedExternalURL = target
+                }
                 request = URLRequest(url: target)
                 for header in resolution.httpHeaders {
                     request.setValue(header.value, forHTTPHeaderField: header.name)
                 }
-                activeAuthHost = target.host?.lowercased()
+                var hosts = Set<String>()
+                if let h = url.host?.lowercased(), !h.isEmpty { hosts.insert(h) }
+                if let h = target.host?.lowercased(), !h.isEmpty { hosts.insert(h) }
+                activeAuthHosts = hosts
                 activeAuthHeaders = resolution.httpHeaders
                 lastHeaderInjectedURL = nil
                 webView.customUserAgent = resolution.userAgent
@@ -375,8 +638,12 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
             } else {
                 guard !Task.isCancelled else { return }
                 webView.customUserAgent = WeChatWebPolicy.defaultUserAgent()
-                activeAuthHost = nil
+                activeAuthHosts = []
                 activeAuthHeaders = []
+                controller.lastActionCode = 0
+                controller.resolvedShareURL = nil
+                controller.resolvedTitle = nil
+                controller.resolvedUsername = nil
                 controller.isAuthenticated = false
                 controller.authStatusText = resolver == nil ? "未连接微信" : "未获得微信身份"
             }
@@ -389,18 +656,26 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
     public func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                         decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
-        guard WeChatWebPolicy.isAllowedNavigationScheme(url.scheme) else { decisionHandler(.cancel); return }
-        if navigationAction.navigationType == .linkActivated,
-           navigationAction.targetFrame?.isMainFrame == true,
-           resolver != nil, WeChatWebPolicy.needsA8KeyUpgrade(url: url) {
+        if !WeChatWebPolicy.isAllowedNavigationScheme(url.scheme) {
+            handleCustomScheme(url)
+            decisionHandler(.cancel)
+            return
+        }
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame == true
+        let triggersA8Key = navigationAction.navigationType == .linkActivated
+            || navigationAction.navigationType == .formSubmitted
+            || navigationAction.navigationType == .other
+        if isMainFrame, triggersA8Key, resolver != nil,
+           WeChatWebPolicy.needsA8KeyUpgrade(url: url),
+           lastA8KeyAttemptedURL != url.absoluteString {
             decisionHandler(.cancel)
             navigate(url, reason: 1, referer: webView.url, force: false)
             return
         }
         // A redirect on the authorized host drops custom headers; load it again with them.
-        if navigationAction.targetFrame?.isMainFrame == true,
+        if isMainFrame,
            navigationAction.navigationType != .backForward,
-           let host = url.host?.lowercased(), host == activeAuthHost,
+           let host = url.host?.lowercased(), isAuthorizedHost(host),
            let first = activeAuthHeaders.first,
            navigationAction.request.value(forHTTPHeaderField: first.name) == nil,
            lastHeaderInjectedURL != url.absoluteString {
@@ -414,6 +689,47 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
         decisionHandler(.allow)
     }
 
+    public func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                        decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.canShowMIMEType {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.download)
+        }
+    }
+
+    public func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    public func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if controller.fontSizeLevel != 2 {
+            let script = WeChatWebFontPreference.applyScript(level: controller.fontSizeLevel)
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient, completionHandler: nil)
+        }
+        webView.evaluateJavaScript(WeChatWebPageScripts.extractMetadataScript, in: nil, in: .defaultClient) { [weak self] result in
+            guard let self,
+                  let raw = try? result.get() as? String,
+                  let data = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let metaTitle = (obj["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let metaDesc = (obj["desc"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if controller.scrapedShareTitle == nil && !metaTitle.isEmpty {
+                    controller.scrapedShareTitle = metaTitle
+                }
+                if controller.scrapedShareDesc == nil && !metaDesc.isEmpty {
+                    controller.scrapedShareDesc = metaDesc
+                }
+            }
+        }
+    }
+
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         report(error)
     }
@@ -425,8 +741,66 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     private func report(_ error: Error) {
         let ns = error as NSError
-        guard !(ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled) else { return }
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        // Ignore WebKit 102 ("Frame load interrupted") and 204 ("Plug-in handled load") produced by downloads/policy redirects.
+        if ns.domain == "WebKitErrorDomain" && (ns.code == 102 || ns.code == 204) { return }
         controller.errorMessage = ns.localizedDescription
+    }
+
+    private func handleCustomScheme(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased() else { return }
+        if scheme == "tel" || scheme == "mailto" {
+            controller.pendingExternalSchemeURL = url
+            return
+        }
+        if scheme == "weixin" {
+            let host = (url.host ?? "").lowercased()
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if host == "profile", !path.isEmpty {
+                bridgeActions.onOpenOfficialAccount?(path)
+                return
+            }
+            if host == "dl", (path.hasPrefix("business") || path.hasPrefix("weapp")) {
+                let items = comps?.queryItems ?? []
+                let appId = items.first(where: { $0.name.lowercased() == "appid" })?.value
+                let username = items.first(where: { $0.name.lowercased() == "username" })?.value
+                let pagePath = items.first(where: { $0.name.lowercased() == "path" })?.value
+                if (appId?.isEmpty == false || username?.isEmpty == false), let onLaunch = bridgeActions.onLaunchMiniProgram {
+                    onLaunch(appId, username, pagePath)
+                    return
+                }
+            }
+        }
+    }
+
+    // MARK: WKDownloadDelegate
+
+    public func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                         suggestedFilename: String,
+                         completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("WeChatWebDownloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let rawName = (suggestedFilename.isEmpty ? (response.suggestedFilename ?? "download.bin") : suggestedFilename)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+        let safeName = rawName.isEmpty ? "download.bin" : rawName
+        let dest = dir.appendingPathComponent("\(UUID().uuidString.prefix(8))-\(safeName)")
+        try? FileManager.default.removeItem(at: dest)
+        activeDownloadDestinations[ObjectIdentifier(download)] = dest
+        completionHandler(dest)
+    }
+
+    public func downloadDidFinish(_ download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        if let dest = activeDownloadDestinations.removeValue(forKey: key) {
+            controller.downloadedFileURL = dest
+        }
+    }
+
+    public func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        activeDownloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        controller.showToast("文件下载失败：\(error.localizedDescription)")
     }
 
     // MARK: WKUIDelegate
@@ -441,18 +815,21 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     public func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                         initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor () -> Void) {
-        completionHandler()
+        controller.pendingDialog?.cancel()
+        controller.pendingDialog = WeChatWebJSDialog(alert: message, handler: completionHandler)
     }
 
     public func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                         initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor (Bool) -> Void) {
-        completionHandler(false)
+        controller.pendingDialog?.cancel()
+        controller.pendingDialog = WeChatWebJSDialog(confirm: message, handler: completionHandler)
     }
 
     public func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
                         defaultText: String?, initiatedByFrame frame: WKFrameInfo,
                         completionHandler: @escaping @MainActor (String?) -> Void) {
-        completionHandler(nil)
+        controller.pendingDialog?.cancel()
+        controller.pendingDialog = WeChatWebJSDialog(prompt: prompt, defaultText: defaultText, handler: completionHandler)
     }
 
     // MARK: WKScriptMessageHandler
@@ -460,6 +837,7 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
     public func userContentController(_ userContentController: WKUserContentController,
                                       didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], let action = body["action"] as? String else { return }
+        let isMainFrame = message.frameInfo.isMainFrame
         switch action {
         case "imagePreview":
             let urls = (body["urls"] as? [String] ?? []).compactMap(URL.init(string:))
@@ -469,7 +847,89 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
             controller.previewImageURLs = urls
             controller.previewInitialURL = current.flatMap { urls.contains($0) ? $0 : nil } ?? urls[0]
         case "closeWindow":
+            guard isMainFrame else { return }
             controller.shouldDismiss = true
+        case "openInAppUrl":
+            guard isMainFrame,
+                  let raw = body["url"] as? String,
+                  let url = URL(string: raw),
+                  WeChatWebPolicy.isAllowedNavigationScheme(url.scheme) else { return }
+            navigate(url, reason: 1, referer: webView.url, force: false)
+        case "openExternalBrowser":
+            guard isMainFrame,
+                  let raw = body["url"] as? String,
+                  let url = URL(string: raw),
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+            controller.recommendedExternalURL = url
+        case "launchMiniProgram":
+            guard isMainFrame else { return }
+            let appId = (body["appId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let username = (body["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let path = (body["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard appId?.isEmpty == false || username?.isEmpty == false else { return }
+            bridgeActions.onLaunchMiniProgram?(appId, username, path)
+        case "openBizProfile":
+            guard isMainFrame,
+                  let username = (body["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !username.isEmpty else { return }
+            bridgeActions.onOpenOfficialAccount?(username)
+        case "setTitle":
+            guard isMainFrame,
+                  let t = (body["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !t.isEmpty else { return }
+            controller.pageTitle = t
+        case "showToast":
+            guard isMainFrame, let t = body["title"] as? String else { return }
+            controller.showToast(t)
+        case "copyText":
+            guard isMainFrame, let text = body["text"] as? String, !text.isEmpty else { return }
+            #if os(iOS)
+            UIPasteboard.general.string = text
+            #elseif os(macOS)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            #endif
+            controller.showToast("已复制")
+        case "disableBounce":
+            guard isMainFrame else { return }
+            #if os(iOS)
+            let disable = (body["disable"] as? Bool) ?? false
+            webView.scrollView.bounces = !disable
+            #endif
+        case "optionMenu":
+            guard isMainFrame else { return }
+            controller.optionMenuHidden = (body["hidden"] as? Bool) ?? false
+        case "shareMeta":
+            guard isMainFrame else { return }
+            let t = (body["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let d = (body["desc"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let l = (body["link"] as? String).flatMap(URL.init(string:))
+            if !t.isEmpty { controller.scrapedShareTitle = t }
+            if !d.isEmpty { controller.scrapedShareDesc = d }
+            if let l, ["http", "https"].contains(l.scheme?.lowercased() ?? "") { controller.scrapedShareLink = l }
+        case "scanQRCode":
+            guard isMainFrame, let cbId = body["cbId"] as? Int else { return }
+            let needResult = (body["needResult"] as? Int ?? 0) != 0
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let scanned = await bridgeActions.onScanQRCode?()
+                let payload: [String: Any]
+                if let scanned, !scanned.isEmpty {
+                    payload = ["err_msg": "scanQRCode:ok", "resultStr": scanned]
+                    if !needResult {
+                        bridgeActions.onHandleQRCodeValue?(scanned)
+                    }
+                } else {
+                    payload = ["err_msg": "scanQRCode:fail cancel"]
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: payload),
+                   let json = String(data: data, encoding: .utf8) {
+                    webView.evaluateJavaScript(
+                        "window.__xiaomeiResolveBridgeCallback && window.__xiaomeiResolveBridgeCallback(\(cbId), \(json));",
+                        in: nil, in: .defaultClient, completionHandler: nil
+                    )
+                }
+            }
         default:
             break
         }
@@ -491,62 +951,55 @@ private struct WeChatPlatformWebView: NSViewRepresentable {
 }
 #endif
 
-struct WeChatImagePreview: View {
-    let urls: [URL]
-    let initial: URL
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: 0) {
-                        ForEach(urls, id: \.self) { url in
-                            AsyncImage(url: url) { phase in
-                                switch phase {
-                                case .success(let image): image.resizable().scaledToFit()
-                                case .failure: Image(systemName: "photo").font(.largeTitle).foregroundStyle(.secondary)
-                                default: ProgressView()
-                                }
-                            }
-                            .containerRelativeFrame(.horizontal)
-                            .id(url)
-                        }
-                    }
-                }
-                .scrollTargetBehavior(.paging)
-                .onAppear { proxy.scrollTo(initial) }
-            }
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-        }
-    }
-}
-
 /// An in-app browser that opens WeChat pages (official account articles, H5 pages) as the current account.
 public struct WeChatWebViewer: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var controller: WeChatWebController
     @State private var host: WeChatWebHost
     @State private var article: OfficialArticle?
     @State private var reading = false
     @State private var unavailable = false
     @State private var prefersReader: Bool
+    @State private var promptInputText = ""
+    @State private var showSearchBar = false
+    @State private var searchQuery = ""
+    @State private var searchTotal = 0
+    @State private var searchIndex = 0
+    @State private var showFontSheet = false
+    #if canImport(AVFoundation)
+    @State private var speechReader = WeChatWebSpeechReader()
+    #endif
     public static func supportsReader(_ url: URL) -> Bool { OfficialArticle.accepts(url) }
+    private let initialURL: URL
     private let initialTitle: String?
+    private let bridgeActions: WeChatWebBridgeActions
+    private let extraToolbarItems: (() -> AnyView)?
 
     public init(initialURL: URL, initialTitle: String? = nil, accountID: String? = nil,
-                accountDisplayName: String? = nil, prefersReader: Bool = false, resolver: WeChatWebResolver? = nil) {
+                accountDisplayName: String? = nil, prefersReader: Bool = false, resolver: WeChatWebResolver? = nil,
+                bridgeActions: WeChatWebBridgeActions = .init(),
+                extraToolbarItems: (() -> AnyView)? = nil) {
         _prefersReader = State(initialValue: prefersReader && Self.supportsReader(initialURL))
         let controller = WeChatWebController(url: initialURL)
         _controller = State(initialValue: controller)
         _host = State(initialValue: WeChatWebHost(controller: controller, initialURL: initialURL,
                                                   accountID: accountID, accountDisplayName: accountDisplayName,
-                                                  resolver: resolver))
+                                                  resolver: resolver, bridgeActions: bridgeActions))
+        self.initialURL = initialURL
         self.initialTitle = initialTitle
+        self.bridgeActions = bridgeActions
+        self.extraToolbarItems = extraToolbarItems
     }
 
     private var title: String {
-        controller.pageTitle.isEmpty ? (initialTitle ?? controller.currentURL.host() ?? "网页") : controller.pageTitle
+        if !controller.pageTitle.isEmpty { return controller.pageTitle }
+        if let resolved = controller.resolvedTitle, !resolved.isEmpty { return resolved }
+        return initialTitle ?? controller.currentURL.host() ?? "网页"
+    }
+
+    private var shareTitle: String {
+        controller.scrapedShareTitle ?? title
     }
 
     public var body: some View {
@@ -554,6 +1007,48 @@ public struct WeChatWebViewer: View {
             VStack(spacing: 0) {
                 if controller.isLoading {
                     ProgressView(value: max(0.05, controller.estimatedProgress)).progressViewStyle(.linear)
+                }
+                if showSearchBar {
+                    inPageSearchBar
+                }
+                if controller.lastActionCode == 3,
+                   let biz = controller.resolvedUsername, !biz.isEmpty,
+                   let onOpenOA = bridgeActions.onOpenOfficialAccount {
+                    HStack(spacing: 10) {
+                        Image(systemName: "person.crop.square").foregroundStyle(.teal)
+                        Text("关联公众号：\(biz)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("查看主页") { onOpenOA(biz) }
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.teal.opacity(0.08))
+                }
+                if isWeixin110Page || controller.recommendedExternalURL != nil {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.shield").foregroundStyle(.orange)
+                        Text(isWeixin110Page ? "微信客户端安全拦截了当前跳转" : "微信建议在外部浏览器打开此页面")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("直接加载") {
+                            controller.recommendedExternalURL = nil
+                            host.webView.customUserAgent = WeChatWebPolicy.defaultUserAgent()
+                            host.webView.load(URLRequest(url: initialURL))
+                        }
+                        .font(.caption.weight(.medium))
+                        Button("Safari 打开") {
+                            openURL(controller.recommendedExternalURL ?? shareAddress)
+                        }
+                        .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.10))
                 }
                 ZStack {
                     WeChatPlatformWebView(host: host)
@@ -567,6 +1062,19 @@ public struct WeChatWebViewer: View {
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
                         .padding()
                     }
+                    if let toast = controller.toastMessage {
+                        VStack {
+                            Spacer()
+                            Text(toast)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.black.opacity(0.78), in: Capsule())
+                                .padding(.bottom, 20)
+                        }
+                        .allowsHitTesting(false)
+                    }
                 }
                 bottomBar
             }
@@ -576,30 +1084,156 @@ public struct WeChatWebViewer: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let extraToolbarItems {
+                        extraToolbarItems()
+                    } else {
+                        #if canImport(AVFoundation)
+                        Button {
+                            speechReader.toggle(webView: host.webView, fallbackTitle: title)
+                        } label: {
+                            Image(systemName: speechReader.isSpeaking ? "speaker.slash.fill" : "headphones")
+                        }
+                        #endif
+                        if let onMinimize = bridgeActions.onMinimize {
+                            Button {
+                                onMinimize(controller.currentURL, title)
+                                dismiss()
+                            } label: {
+                                Image(systemName: "rectangle.stack.badge.plus")
+                            }
+                        }
+                    }
                     Menu {
                         if OfficialArticle.accepts(controller.currentURL) {
                             Button { readArticle() } label: { Label("阅读模式", systemImage: "book.pages") }
                                 .disabled(reading || controller.isLoading)
                         }
+                        #if canImport(AVFoundation)
+                        Button {
+                            speechReader.toggle(webView: host.webView, fallbackTitle: title)
+                        } label: {
+                            Label(speechReader.isSpeaking ? "停止朗读" : "听全文",
+                                  systemImage: speechReader.isSpeaking ? "speaker.slash" : "headphones")
+                        }
+                        #endif
+                        Button {
+                            showSearchBar.toggle()
+                            if !showSearchBar { clearSearch() }
+                        } label: { Label("搜索页面内容", systemImage: "doc.text.magnifyingglass") }
+                        Button { showFontSheet = true } label: { Label("调整字体大小", systemImage: "textformat.size") }
+                        if bridgeActions.onTranslateTexts != nil {
+                            Button {
+                                Task { await toggleTranslation() }
+                            } label: {
+                                Label(controller.isTranslated ? "还原原文" : "翻译网页", systemImage: "character.book.closed")
+                            }
+                            .disabled(controller.isTranslating)
+                        }
+                        if !controller.optionMenuHidden {
+                            if let onSave = bridgeActions.onSaveFavorite {
+                                Button {
+                                    Task {
+                                        let msg = await onSave(shareTitle, shareAddress)
+                                        controller.showToast(msg ?? "已收藏")
+                                    }
+                                } label: { Label("收藏", systemImage: "star") }
+                            }
+                            if let onMinimize = bridgeActions.onMinimize {
+                                Button {
+                                    onMinimize(controller.currentURL, title)
+                                    dismiss()
+                                } label: { Label("浮窗", systemImage: "rectangle.stack.badge.plus") }
+                            }
+                            ShareLink(item: shareAddress)
+                            Button { copyLink() } label: { Label("复制链接", systemImage: "link") }
+                        }
                         Button { controller.reload() } label: { Label("刷新", systemImage: "arrow.clockwise") }
                         Button { controller.reauthenticate() } label: {
                             Label("重新获取微信身份", systemImage: "person.crop.circle.badge.checkmark")
                         }
-                        Button { copyLink() } label: { Label("复制链接", systemImage: "link") }
+                        Button { openURL(shareAddress) } label: { Label("在 Safari 中打开", systemImage: "safari") }
                         if !controller.authStatusText.isEmpty {
                             Text(verbatim: controller.authStatusText)
                         }
-                        ShareLink(item: shareAddress)
                     } label: { Image(systemName: "ellipsis.circle") }
                 }
             }
         }
         .sheet(item: $article) { OfficialArticleReader(article: $0) }
+        .sheet(isPresented: $showFontSheet) { fontSizeSheet }
         .alert("暂无可读正文", isPresented: $unavailable) {
             Button("返回网页", role: .cancel) {}
         } message: { Text("请确认文章已加载，或在原网页完成验证。") }
-        .onChange(of: controller.currentURL) { _, _ in article = nil }
+        .alert(controller.pendingDialog?.title ?? "网页提示",
+               isPresented: Binding(
+                   get: { controller.pendingDialog != nil },
+                   set: { if !$0 { controller.pendingDialog?.cancel(); controller.pendingDialog = nil } }
+               )) {
+            if let dialog = controller.pendingDialog {
+                if dialog.isPrompt {
+                    TextField("请输入内容", text: $promptInputText)
+                    Button("确定") {
+                        let txt = promptInputText
+                        controller.pendingDialog = nil
+                        dialog.completePrompt(txt)
+                    }
+                    Button("取消", role: .cancel) {
+                        controller.pendingDialog = nil
+                        dialog.completePrompt(nil)
+                    }
+                } else if dialog.isConfirm {
+                    Button("确定") {
+                        controller.pendingDialog = nil
+                        dialog.completeConfirm(true)
+                    }
+                    Button("取消", role: .cancel) {
+                        controller.pendingDialog = nil
+                        dialog.completeConfirm(false)
+                    }
+                } else {
+                    Button("好") {
+                        controller.pendingDialog = nil
+                        dialog.completeAlert()
+                    }
+                }
+            }
+        } message: {
+            Text(controller.pendingDialog?.message ?? "")
+        }
+        .alert("打开外部应用", isPresented: Binding(
+            get: { controller.pendingExternalSchemeURL != nil },
+            set: { if !$0 { controller.pendingExternalSchemeURL = nil } }
+        )) {
+            if let ext = controller.pendingExternalSchemeURL {
+                Button("打开") {
+                    controller.pendingExternalSchemeURL = nil
+                    openURL(ext)
+                }
+            }
+            Button("取消", role: .cancel) { controller.pendingExternalSchemeURL = nil }
+        } message: {
+            Text(controller.pendingExternalSchemeURL?.absoluteString ?? "")
+        }
+        #if os(iOS)
+        .sheet(isPresented: Binding(
+            get: { controller.downloadedFileURL != nil },
+            set: { if !$0 { controller.downloadedFileURL = nil } }
+        )) {
+            if let fileURL = controller.downloadedFileURL {
+                WeChatWebActivityShareSheet(itemURL: fileURL)
+            }
+        }
+        #endif
+        .onChange(of: controller.pendingDialog?.id) { _, _ in
+            promptInputText = controller.pendingDialog?.initialPromptText ?? ""
+        }
+        .onChange(of: controller.currentURL) { _, _ in
+            article = nil
+            #if canImport(AVFoundation)
+            speechReader.stop()
+            #endif
+        }
         .onChange(of: controller.isLoading) { _, loading in
             guard !loading, prefersReader else { return }
             prefersReader = false
@@ -607,13 +1241,165 @@ public struct WeChatWebViewer: View {
             readArticle()
         }
         .onChange(of: controller.shouldDismiss) { _, value in if value { dismiss() } }
-        .onDisappear { host.teardown() }
+        .onDisappear {
+            #if canImport(AVFoundation)
+            speechReader.stop()
+            #endif
+            host.teardown()
+        }
         .sheet(isPresented: Binding(get: { controller.previewInitialURL != nil },
                                     set: { if !$0 { controller.previewInitialURL = nil } })) {
             if let initial = controller.previewInitialURL {
-                WeChatImagePreview(urls: controller.previewImageURLs, initial: initial)
+                WeChatImagePreview(
+                    urls: controller.previewImageURLs,
+                    initial: initial,
+                    onHandleQRCodeValue: bridgeActions.onHandleQRCodeValue
+                )
             }
         }
+    }
+
+    private var inPageSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("查找页面内容", text: $searchQuery)
+                .textFieldStyle(.plain)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+                .submitLabel(.search)
+                .onSubmit { runSearch() }
+                .onChange(of: searchQuery) { _, _ in runSearch() }
+            if searchTotal > 0 {
+                Text("\(searchIndex + 1)/\(searchTotal)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Button { stepSearch(-1) } label: { Image(systemName: "chevron.up") }
+                .disabled(searchTotal == 0)
+            Button { stepSearch(1) } label: { Image(systemName: "chevron.down") }
+                .disabled(searchTotal == 0)
+            Button {
+                showSearchBar = false
+                clearSearch()
+            } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private var fontSizeSheet: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Text("当前字号：\(WeChatWebFontPreference.label(for: controller.fontSizeLevel))（\(WeChatWebFontPreference.scalePercent(for: controller.fontSizeLevel))%）")
+                    .font(.headline)
+                HStack(spacing: 12) {
+                    Text("A").font(.caption)
+                    Slider(
+                        value: Binding(
+                            get: { Double(controller.fontSizeLevel) },
+                            set: { val in
+                                let lvl = WeChatWebFontPreference.clamp(Int(val.rounded()))
+                                if lvl != controller.fontSizeLevel {
+                                    controller.fontSizeLevel = lvl
+                                    WeChatWebFontPreference.save(lvl)
+                                    let js = WeChatWebFontPreference.applyScript(level: lvl)
+                                    host.webView.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+                                }
+                            }
+                        ),
+                        in: 1...5,
+                        step: 1
+                    )
+                    .tint(.green)
+                    Text("A").font(.title2.bold())
+                }
+                .padding(.horizontal)
+                Button("恢复标准字号") {
+                    controller.fontSizeLevel = 2
+                    WeChatWebFontPreference.save(2)
+                    host.webView.evaluateJavaScript(WeChatWebFontPreference.applyScript(level: 2), in: nil, in: .defaultClient, completionHandler: nil)
+                }
+                .buttonStyle(.bordered)
+                Spacer()
+            }
+            .padding()
+            .navigationTitle("调整字体大小")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { showFontSheet = false } }
+            }
+        }
+        .presentationDetents([.height(230)])
+    }
+
+    private func runSearch() {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { clearSearch(); return }
+        let script = WeChatWebPageScripts.searchHighlightScript(query: q)
+        host.webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { res in
+            guard let raw = try? res.get() as? String,
+                  let data = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] else { return }
+            Task { @MainActor in
+                searchTotal = obj["total"] ?? 0
+                searchIndex = obj["index"] ?? 0
+            }
+        }
+    }
+
+    private func stepSearch(_ delta: Int) {
+        host.webView.evaluateJavaScript(WeChatWebPageScripts.searchStepScript(delta: delta), in: nil, in: .defaultClient) { res in
+            guard let raw = try? res.get() as? String,
+                  let data = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] else { return }
+            Task { @MainActor in
+                searchTotal = obj["total"] ?? 0
+                searchIndex = obj["index"] ?? 0
+            }
+        }
+    }
+
+    private func clearSearch() {
+        searchQuery = ""
+        searchTotal = 0
+        searchIndex = 0
+        host.webView.evaluateJavaScript(WeChatWebPageScripts.searchClearScript, in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
+    private func toggleTranslation() async {
+        guard let onTranslate = bridgeActions.onTranslateTexts else { return }
+        if controller.isTranslated {
+            host.webView.evaluateJavaScript(WeChatWebPageScripts.restoreOriginalScript, in: nil, in: .defaultClient, completionHandler: nil)
+            controller.isTranslated = false
+            controller.showToast("已还原原文")
+            return
+        }
+        controller.isTranslating = true
+        defer { controller.isTranslating = false }
+        controller.showToast("正在翻译网页…")
+        let raw: String? = await withCheckedContinuation { cont in
+            host.webView.evaluateJavaScript(WeChatWebPageScripts.collectTranslatableBlocksScript, in: nil, in: .defaultClient) { res in
+                cont.resume(returning: (try? res.get()) as? String)
+            }
+        }
+        guard let data = raw?.data(using: .utf8),
+              let blocks = try? JSONDecoder().decode([String].self, from: data),
+              !blocks.isEmpty else {
+            controller.showToast("当前页面暂无可翻译文本")
+            return
+        }
+        guard let translated = await onTranslate(blocks), !translated.isEmpty else {
+            controller.showToast("翻译失败，请稍后重试")
+            return
+        }
+        let applyJS = WeChatWebPageScripts.applyTranslationsScript(translated)
+        host.webView.evaluateJavaScript(applyJS, in: nil, in: .defaultClient, completionHandler: nil)
+        controller.isTranslated = true
+        controller.showToast("已翻译网页内容")
     }
 
     private var bottomBar: some View {
@@ -649,8 +1435,16 @@ public struct WeChatWebViewer: View {
         .background(.bar)
     }
 
+    private var isWeixin110Page: Bool {
+        let hostName = (controller.currentURL.host ?? "").lowercased()
+        return hostName == "weixin110.qq.com" || hostName.hasSuffix(".weixin110.qq.com") || hostName == "weixin110.wechat.com"
+    }
+
     private var shareAddress: URL {
-        OfficialArticle.publicLink(controller.currentURL) ?? controller.currentURL
+        controller.scrapedShareLink
+            ?? controller.resolvedShareURL
+            ?? OfficialArticle.publicLink(controller.currentURL)
+            ?? controller.currentURL
     }
 
     private func readArticle() {
@@ -681,6 +1475,7 @@ public struct WeChatWebViewer: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         #endif
+        controller.showToast("已复制链接")
     }
 }
 #endif

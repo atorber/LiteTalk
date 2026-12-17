@@ -25,9 +25,10 @@ pub(crate) struct Intent {
 }
 
 fn valid_target(thread: &str, own: &str) -> bool {
-    // Enabling WeCom settings must not opt a new recipient into read notifications.
+    // Enabling WeCom or official-account settings must not opt a new recipient into read notifications.
     (crate::thread_preferences::valid_target(thread, own)
-        && !crate::native_session::directory_actions::enterprise(thread))
+        && !crate::native_session::directory_actions::enterprise(thread)
+        && !thread.starts_with("gh_"))
         || (thread
             .strip_suffix("@im.chatroom")
             .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('@'))
@@ -166,8 +167,13 @@ pub(crate) struct Remote {
 
 impl Remote {
     pub fn clears(&self) -> bool {
-        self.kind == ReadKind::Read
-            || !matches!(self.peer, PeerKind::Excluded | PeerKind::Aggregate)
+        match self.kind {
+            ReadKind::Read => true,
+            ReadKind::Entry | ReadKind::Exit => {
+                !matches!(self.peer, PeerKind::Excluded | PeerKind::Aggregate)
+            }
+            ReadKind::MarkUnread => false,
+        }
     }
 
     pub fn incomplete(&self) -> bool {
@@ -181,6 +187,7 @@ impl Remote {
             ReadKind::Read => 1,
             ReadKind::Entry => 2,
             ReadKind::Exit => 5,
+            ReadKind::MarkUnread => 13,
         };
         json!({"receipt":receipt(payload),"op":op,"peer":self.peer,"thread":self.thread,"time":self.time})
     }

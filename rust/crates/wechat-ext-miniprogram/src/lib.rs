@@ -25,22 +25,25 @@ use protocol::is_integrated_package_type;
 pub use protocol::rpc_get_runtime_session;
 pub use protocol::{
     decode_wxa_attr_sync_response_merging, download_wxapkg_from_cdn,
-    encode_js_get_user_wx_phone_request, encode_js_get_user_wx_phone_request_with_profile,
+    download_wxapkg_from_cdn_with_progress, encode_js_get_user_wx_phone_request, encode_js_get_user_wx_phone_request_with_profile,
     encode_wxa_attr_sync_request_with_version, mask_mobile_number, rpc_batch_get_download_urls,
     rpc_batch_get_download_urls_with_client_version, rpc_batch_get_download_urls_with_profile,
     rpc_batch_wxa_attr_sync, rpc_check_short_link, rpc_get_wxa_cdn_download_url,
     rpc_get_wxa_usage_record, rpc_js_authorize, rpc_js_authorize_confirm, rpc_js_get_user_wx_phone,
     rpc_js_get_user_wx_phone_ex, rpc_js_login, rpc_js_operate_wx_data, rpc_js_refresh_session,
-    rpc_jsapi_preverify, rpc_launch_wxa_app, rpc_update_wxa_usage_record, rpc_wxa_attr_sync,
+    rpc_jsapi_preverify, rpc_launch_business_wxaapp, rpc_launch_wxa_app,
+    rpc_update_wxa_usage_record, rpc_wxa_attr_sync,
     rpc_wxa_attr_sync_incremental, rpc_wxa_get_auth_info, BatchWxaAttrSyncReqItem,
     CdnDownloadUrlReqSpec, CdnDownloadUrlResult, CheckShortLinkResult, DownloadRequestProfile,
     DownloadUrlItem, DownloadUrlReqSpec, H5AuthSession, H5ExtTransferReply, JsApiPreVerifyResult,
     JsAuthorizeResult, JsLoginResult, JsOperateWxDataResult, JsRefreshSessionResult,
-    LaunchActionResult, MiniProgramMetadata, MiniProgramSearchItem, MiniProgramSearchPage,
+    LaunchActionResult, LaunchBusinessWxaappResult, MiniProgramMetadata, MiniProgramSearchItem,
+    MiniProgramSearchPage,
     SessionKeyMode, TransferCgiRoute, WxaAuthItem, WxaGetAuthInfoResult, WxaModuleInfo,
     WxaPluginInfo, WxaUsageRecordItem, WxaUsageRecordList, WxaWidgetInfo, CGI_ACCOUNT_SUG_SEARCH,
     CGI_ACCOUNT_WEB_SEARCH, CGI_BATCH_WXA_ATTR_SYNC, CGI_GET_RUNTIME_SESSION, CGI_H5_AUTH,
-    CGI_H5_EXT_TRANSFER, CGI_JSAPI_PREVERIFY, CGI_JS_GET_USER_WX_PHONE, CGI_MM_PC_WEB_SEARCH,
+    CGI_H5_EXT_TRANSFER, CGI_JSAPI_PREVERIFY, CGI_JS_GET_USER_WX_PHONE, CGI_LAUNCH_BIZ_WXA_APP,
+    CGI_MM_PC_WEB_SEARCH,
     CGI_SEARCH_SUGGESTION, CGI_UPDATE_WXA_USAGE_RECORD, CGI_WEAPP_SUG_SEARCH,
     CGI_WXA_CHECK_SHORT_LINK, H5_TRANSFER_CONTROL_DEFAULT, PATH_ACCOUNT_SUG_SEARCH,
     PATH_ACCOUNT_WEB_SEARCH, PATH_GET_RUNTIME_SESSION, PATH_JS_GET_USER_WX_PHONE,
@@ -64,6 +67,108 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wechat_ext_rpc::ExtensionRpcSession;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MiniProgramLaunchProgress {
+    pub stage: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f64>,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package_label: String,
+    #[serde(default)]
+    pub logs: Vec<String>,
+}
+
+const MAX_LAUNCH_PROGRESS_LOGS: usize = 200;
+
+#[derive(Clone)]
+pub struct LaunchProgressTracker {
+    state: std::sync::Arc<std::sync::Mutex<MiniProgramLaunchProgress>>,
+    started: std::time::Instant,
+}
+
+impl Default for LaunchProgressTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LaunchProgressTracker {
+    pub fn new() -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(MiniProgramLaunchProgress {
+                stage: "init".to_string(),
+                message: "正在准备启动小程序…".to_string(),
+                fraction: None,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                package_label: String::new(),
+                logs: Vec::new(),
+            })),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    pub fn set_stage(
+        &self,
+        stage: &str,
+        message: impl Into<String>,
+        fraction: Option<f64>,
+        package_label: Option<&str>,
+    ) {
+        let message = message.into();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.stage = stage.to_string();
+            guard.message = message;
+            guard.fraction = fraction.map(|f| f.clamp(0.0, 1.0));
+            if let Some(label) = package_label {
+                guard.package_label = label.to_string();
+            }
+        }
+    }
+
+    pub fn update_download(&self, package_label: &str, downloaded: u64, total: Option<u64>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.stage = "downloading".to_string();
+            guard.package_label = package_label.to_string();
+            guard.downloaded_bytes = downloaded;
+            guard.total_bytes = total;
+            guard.fraction = total
+                .filter(|&t| t > 0)
+                .map(|t| (downloaded as f64 / t as f64).clamp(0.0, 0.99));
+        }
+    }
+
+    pub fn log(&self, stage: &str, detail: impl AsRef<str>) {
+        let elapsed_ms = self.started.elapsed().as_millis();
+        let line = format!("[+{elapsed_ms}ms] [{stage}] {}", detail.as_ref());
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.logs.len() >= MAX_LAUNCH_PROGRESS_LOGS {
+                guard.logs.remove(0);
+            }
+            guard.logs.push(line);
+        }
+    }
+
+    pub fn snapshot(&self) -> MiniProgramLaunchProgress {
+        self.state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn sanitize_url_for_log(raw: &str) -> String {
+    url::Url::parse(raw)
+        .map(|u| format!("{}://{}{}", u.scheme(), u.host_str().unwrap_or("?"), u.path()))
+        .unwrap_or_else(|_| "<invalid-url>".to_string())
+}
 
 /// Decoded payload returned to `bindgetphonenumber` / `bindgetrealtimephonenumber`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -195,9 +300,50 @@ impl MiniProgramSession {
     pub async fn launch_remote_cached(
         session_id: String,
         rpc: &ExtensionRpcSession,
-        mut launch: MiniProgramLaunchContext,
+        launch: MiniProgramLaunchContext,
         cache: Option<&MiniProgramDiskCache>,
     ) -> Result<(Self, bool)> {
+        Self::launch_remote_cached_with_progress(
+            session_id,
+            rpc,
+            launch,
+            cache,
+            None,
+            std::sync::Arc::new(|| true),
+        )
+        .await
+    }
+
+    pub async fn launch_remote_cached_with_progress(
+        session_id: String,
+        rpc: &ExtensionRpcSession,
+        mut launch: MiniProgramLaunchContext,
+        cache: Option<&MiniProgramDiskCache>,
+        progress: Option<&LaunchProgressTracker>,
+        should_continue: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(Self, bool)> {
+        let set_stage = |stage: &str, msg: &str, frac: Option<f64>, label: Option<&str>| {
+            if let Some(p) = progress {
+                p.set_stage(stage, msg, frac, label);
+            }
+        };
+        let log_line = |stage: &str, msg: String| {
+            if let Some(p) = progress {
+                p.log(stage, msg);
+            }
+        };
+        log_line(
+            "init",
+            format!(
+                "app_id={} username={} version={:?} type={} scene={} page={:?}",
+                launch.app_id,
+                launch.username.as_deref().unwrap_or(""),
+                launch.version,
+                launch.version_type,
+                launch.scene,
+                launch.page_path
+            ),
+        );
         if launch.is_built_in_demo {
             let demo_bytes = demo_pkg::build_demo_wxapkg_bytes()?;
             return Ok((
@@ -212,6 +358,7 @@ impl MiniProgramSession {
 
         if launch.app_id.is_empty() && launch.username.is_none() {
             if let Some(ref sl) = launch.short_link.clone() {
+                set_stage("short_link", "正在解析小程序短链…", Some(0.05), None);
                 if let Ok(resolved) = rpc_check_short_link(rpc, sl, launch.scene, 0).await {
                     if !resolved.app_id.is_empty() {
                         launch.app_id = resolved.app_id;
@@ -269,6 +416,11 @@ impl MiniProgramSession {
                 if let Some(raw) =
                     c.load_package_bytes(&meta.app_id, cached_ver, None, expected_md5.as_deref())
                 {
+                    set_stage("unpacking", "正在从本地缓存解包小程序…", Some(0.85), Some("主包缓存"));
+                    log_line(
+                        "cache",
+                        format!("hit main package app_id={} v{} bytes={}", meta.app_id, cached_ver, raw.len()),
+                    );
                     if let Ok(mut package) = MiniProgramPackage::from_raw_wxapkg(&raw, &meta.app_id)
                     {
                         apply_meta_to_launch(&mut launch, &meta);
@@ -278,21 +430,33 @@ impl MiniProgramSession {
                         let sub_roots = matching_subpackage_roots(&package, &target);
                         for root in sub_roots {
                             if !package.contains_module_code(&root) {
-                                let sub = fetch_subpackage_cached(
+                                set_stage(
+                                    "subpackage",
+                                    &format!("正在加载分包 {root}…"),
+                                    Some(0.9),
+                                    Some(&root),
+                                );
+                                let sub = fetch_subpackage_cached_with_progress(
                                     rpc,
                                     &launch,
                                     &meta,
                                     cached_ver,
                                     &root,
                                     Some(c),
+                                    progress,
+                                    should_continue.clone(),
                                 )
                                 .await
-                                .map_err(|e| e.context(format!("分包加载失败：{root}")))?;
+                                .map_err(|e| {
+                                    log_line("subpackage", format!("failed root={root}: {e:#}"));
+                                    e.context(format!("分包加载失败：{root}"))
+                                })?;
                                 package.merge_subpackage(sub);
                             }
                         }
+                        set_stage("plugins", "正在准备运行插件…", Some(0.95), None);
                         game_plugins::mount(
-                            rpc, &launch, &mut meta, &mut package, Some(c), cached_ver, &raw,
+                            rpc, &launch, &mut meta, &mut package, Some(c), cached_ver, &raw, progress,
                         )
                         .await;
                         if meta.open_id.is_none() {
@@ -323,6 +487,7 @@ impl MiniProgramSession {
                                 }
                             }
                         }
+                        set_stage("ready", "解包完成，正在启动页面…", Some(1.0), None);
                         return Ok((
                             Self {
                                 session_id,
@@ -338,6 +503,8 @@ impl MiniProgramSession {
             }
         }
 
+        ensure!(should_continue(), "小程序启动已取消");
+        set_stage("sync_attr", "正在同步小程序信息…", Some(0.08), None);
         let mut warnings: Vec<String> = Vec::new();
         let mut meta = match rpc_wxa_attr_sync_incremental(
             rpc,
@@ -349,12 +516,24 @@ impl MiniProgramSession {
         .await
         {
             Ok(m) => {
+                log_line(
+                    "sync_attr",
+                    format!(
+                        "ok app_id={} v{} use_module={} modules={} widgets={}",
+                        m.app_id,
+                        m.app_version,
+                        m.use_module,
+                        m.modules.len(),
+                        m.widgets.len()
+                    ),
+                );
                 if let Some(c) = cache {
                     let _ = c.save_attr(&m);
                 }
                 m
             }
             Err(e) if !launch.app_id.is_empty() || cached_attr.is_some() => {
+                log_line("sync_attr", format!("fallback_cache err={e:#}"));
                 warnings.push(format!("[wxaattrsync] {e:#}"));
                 cached_attr
                     .as_ref()
@@ -365,7 +544,10 @@ impl MiniProgramSession {
                         ..Default::default()
                     })
             }
-            Err(e) => return Err(e.context("[wxaattrsync]")),
+            Err(e) => {
+                log_line("sync_attr", format!("fatal err={e:#}"));
+                return Err(e.context("[wxaattrsync]"));
+            }
         };
 
         apply_meta_to_launch(&mut launch, &meta);
@@ -382,6 +564,8 @@ impl MiniProgramSession {
                 .filter(|&v| v > 0)
                 .unwrap_or(meta.app_version)
         };
+        ensure!(should_continue(), "小程序启动已取消");
+        set_stage("launch_auth", "正在校验启动权限…", Some(0.15), None);
         let launch_res = match rpc_launch_wxa_app(
             rpc,
             &launch.app_id,
@@ -392,8 +576,15 @@ impl MiniProgramSession {
         )
         .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                log_line(
+                    "launch_auth",
+                    format!("action_code={} open_id_len={}", r.action_code, r.open_id.len()),
+                );
+                r
+            }
             Err(e) => {
+                log_line("launch_auth", format!("warn err={e:#}"));
                 warnings.push(format!("[launchwxaapp] {e:#}"));
                 LaunchActionResult::default()
             }
@@ -425,11 +616,24 @@ impl MiniProgramSession {
                 })
                 .flatten()
         }) {
+            log_line(
+                "cache",
+                format!("hit remote-synced main v{} bytes={}", app_version, raw.len()),
+            );
             (raw, app_version)
         } else {
-            let (raw, ver) =
-                fetch_main_package_bytes(rpc, &launch, &meta, app_version, &launch_res, &warnings)
-                    .await?;
+            set_stage("fetch_url", "正在获取代码包地址…", Some(0.2), Some("主包"));
+            let (raw, ver) = fetch_main_package_bytes_with_progress(
+                rpc,
+                &launch,
+                &meta,
+                app_version,
+                &launch_res,
+                &warnings,
+                progress,
+                should_continue.clone(),
+            )
+            .await?;
             if launch.version_type == 0 {
                 if let Some(c) = cache {
                     let _ = c.save_package_bytes(&launch.app_id, ver, None, &raw);
@@ -438,21 +642,51 @@ impl MiniProgramSession {
             (raw, ver)
         };
 
-        let mut package = MiniProgramPackage::from_raw_wxapkg(&raw, &launch.app_id)
-            .map_err(|e| e.context(format!("[wxapkg_unpack] v{resolved_version}")))?;
+        ensure!(should_continue(), "小程序启动已取消");
+        set_stage("unpacking", "正在校验并解包小程序…", Some(0.92), Some("主包"));
+        log_line(
+            "unpack",
+            format!("unpacking main v{} raw_bytes={}", resolved_version, raw.len()),
+        );
+        let mut package = MiniProgramPackage::from_raw_wxapkg(&raw, &launch.app_id).map_err(|e| {
+            log_line("unpack", format!("failed v{resolved_version}: {e:#}"));
+            e.context(format!("[wxapkg_unpack] v{resolved_version}"))
+        })?;
+        log_line(
+            "unpack",
+            format!("unpacked files={}", package.files.len()),
+        );
         let (target, _) = launch.resolved_route_and_query(&package.config.normalized_entry_page());
         let sub_roots = matching_subpackage_roots(&package, &target);
         for root in sub_roots {
             if !package.contains_module_code(&root) {
-                let sub =
-                    fetch_subpackage_cached(rpc, &launch, &meta, resolved_version, &root, cache)
-                        .await
-                        .map_err(|e| e.context(format!("分包加载失败：{root}")))?;
+                set_stage(
+                    "subpackage",
+                    &format!("正在加载分包 {root}…"),
+                    Some(0.94),
+                    Some(&root),
+                );
+                let sub = fetch_subpackage_cached_with_progress(
+                    rpc,
+                    &launch,
+                    &meta,
+                    resolved_version,
+                    &root,
+                    cache,
+                    progress,
+                    should_continue.clone(),
+                )
+                .await
+                .map_err(|e| {
+                    log_line("subpackage", format!("failed root={root}: {e:#}"));
+                    e.context(format!("分包加载失败：{root}"))
+                })?;
                 package.merge_subpackage(sub);
             }
         }
+        set_stage("plugins", "正在准备运行插件…", Some(0.97), None);
         game_plugins::mount(
-            rpc, &launch, &mut meta, &mut package, cache, resolved_version, &raw,
+            rpc, &launch, &mut meta, &mut package, cache, resolved_version, &raw, progress,
         )
         .await;
         if resolved_version > 0 {
@@ -467,6 +701,7 @@ impl MiniProgramSession {
             launch.version = Some(meta.app_version);
         }
 
+        set_stage("ready", "解包完成，正在启动页面…", Some(1.0), None);
         Ok((
             Self {
                 session_id,
@@ -504,7 +739,11 @@ impl MiniProgramSession {
                 .await
             {
                 Ok(sub) => {
-                    let page_configs = sub.config.page.clone();
+                    let mut page_configs = serde_json::to_value(&sub.config.page)
+                        .unwrap_or_else(|_| json!({}));
+                    if let Some(map) = page_configs.as_object_mut() {
+                        runtime::normalize_webview_renderer_in_page_configs(map);
+                    }
                     self.package.merge_subpackage(sub);
                     let (view_scripts, service_scripts) =
                         runtime::collect_subpackage_script_groups(&self.package, root);
@@ -996,6 +1235,63 @@ pub async fn invoke_stateless_bridge(
         "request" => Some(proxy_http_request(launch, metadata, params).await),
         "downloadFile" => Some(proxy_download_file(launch, metadata, params).await),
         "uploadFile" => Some(proxy_upload_file(launch, metadata, params).await),
+        "openBusinessView" => {
+            let Some(rpc) = rpc.filter(|_| !launch.is_built_in_demo) else {
+                return Some(BridgeInvokeResult::err(
+                    "openBusinessView:fail no trusted live session",
+                ));
+            };
+            let business_type = params
+                .get("businessType")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if business_type.is_empty() {
+                return Some(BridgeInvokeResult::err(
+                    "openBusinessView:fail invalid businessType",
+                ));
+            }
+            let mut query = params
+                .get("queryString")
+                .or_else(|| params.get("query"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            if query.is_empty() {
+                if let Some(extra) = params.get("extraData").and_then(|v| v.as_object()) {
+                    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                    for (k, v) in extra {
+                        let vs = match v {
+                            Value::String(s) => s.clone(),
+                            Value::Null => continue,
+                            other => other.to_string(),
+                        };
+                        ser.append_pair(k, &vs);
+                    }
+                    query = ser.finish();
+                }
+            }
+            Some(
+                match rpc_launch_business_wxaapp(rpc, business_type, &query, &launch.app_id, "").await
+                {
+                    Ok(res) if res.errcode == 0 => BridgeInvokeResult::ok(json!({
+                        "errMsg": "openBusinessView:ok",
+                        "appId": res.app_id,
+                        "path": res.path,
+                        "pathAndQuery": res.path_and_query,
+                        "liteAppId": res.lite_app_id,
+                        "liteAppPage": res.lite_app_page,
+                        "liteAppQuery": res.lite_app_query,
+                    })),
+                    Ok(res) => BridgeInvokeResult::err(format!(
+                        "openBusinessView:fail ({}) {}",
+                        res.errcode, res.errmsg
+                    )),
+                    Err(e) => BridgeInvokeResult::err(format!("openBusinessView:fail {e:#}")),
+                },
+            )
+        }
         "requestPaymentPrepare" => Some(prepare_wxaruntime_payment(launch, rpc, params).await),
         "requestPaymentPoll" => Some(poll_wxaruntime_payment(params).await),
         _ => None,
@@ -1372,7 +1668,7 @@ async fn proxy_http_request(
     if !has_user_agent {
         req = req.header(
             "User-Agent",
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x18003230) NetType/WIFI Language/zh_CN",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005130) NetType/WIFI Language/zh_CN",
         );
     }
     if needs_default_json_ct {
@@ -1472,7 +1768,7 @@ async fn proxy_download_file(
     };
     let mut req = client.get(parsed).header("Referer", referer).header(
         "User-Agent",
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x18003230) NetType/WIFI Language/zh_CN",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005130) NetType/WIFI Language/zh_CN",
     );
     if let Some(headers) = params.get("header").and_then(|v| v.as_object()) {
         for (k, v) in headers {
@@ -1607,7 +1903,7 @@ async fn proxy_upload_file(
         .header("Referer", referer)
         .header(
             "User-Agent",
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x18003230) NetType/WIFI Language/zh_CN",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005130) NetType/WIFI Language/zh_CN",
         )
         .header(
             "Content-Type",
@@ -1653,6 +1949,21 @@ fn lookup_package_md5(
             return Some(hash.to_owned());
         }
     }
+    if is_main && is_integrated_package_type(package_type) {
+        if let Some(w) = meta
+            .widgets
+            .iter()
+            .find(|w| w.package_type == package_type && !w.md5.is_empty())
+        {
+            return Some(w.md5.clone());
+        }
+        if package_type == 12 && !meta.without_lib_md5.is_empty() {
+            return Some(meta.without_lib_md5.clone());
+        }
+        if !meta.version_md5.is_empty() {
+            return Some(meta.version_md5.clone());
+        }
+    }
     let matched_mod = meta.modules.iter().find(|m| {
         let name_norm = m.name.trim_matches('/');
         if is_main {
@@ -1669,20 +1980,11 @@ fn lookup_package_md5(
         {
             return Some(w.md5.clone());
         }
+        if package_type == 13 && !m.without_lib_md5.is_empty() {
+            return Some(m.without_lib_md5.clone());
+        }
         if !m.md5.is_empty() {
             return Some(m.md5.clone());
-        }
-    }
-    if is_main {
-        if let Some(w) = meta
-            .widgets
-            .iter()
-            .find(|w| w.package_type == package_type && !w.md5.is_empty())
-        {
-            return Some(w.md5.clone());
-        }
-        if !meta.version_md5.is_empty() {
-            return Some(meta.version_md5.clone());
         }
     }
     None
@@ -1721,6 +2023,32 @@ fn lookup_main_md5(meta: &MiniProgramMetadata) -> Option<String> {
     if let Some(hash) = game_plugins::widget_hash(meta) {
         return Some(hash.to_owned());
     }
+    let main_mod = meta
+        .modules
+        .iter()
+        .find(|m| m.name.is_empty() || m.name == "__APP__");
+    if meta.use_module || main_mod.is_some() {
+        if let Some(m) = main_mod {
+            let prefer_no_lib = m.has_separated_plugins || !m.without_lib_md5.is_empty();
+            if prefer_no_lib {
+                if let Some(w) = m.widgets.iter().find(|w| w.package_type == 13 && !w.md5.is_empty()) {
+                    return Some(w.md5.clone());
+                }
+                if !m.without_lib_md5.is_empty() {
+                    return Some(m.without_lib_md5.clone());
+                }
+            }
+            if let Some(w) = m.widgets.iter().find(|w| !w.md5.is_empty()) {
+                return Some(w.md5.clone());
+            }
+            if !m.md5.is_empty() {
+                return Some(m.md5.clone());
+            }
+            if !m.without_lib_md5.is_empty() {
+                return Some(m.without_lib_md5.clone());
+            }
+        }
+    }
     let first_widget = meta
         .modules
         .iter()
@@ -1730,6 +2058,9 @@ fn lookup_main_md5(meta: &MiniProgramMetadata) -> Option<String> {
         .find(|w| !w.md5.is_empty());
     if let Some(w) = first_widget {
         return Some(w.md5.clone());
+    }
+    if !meta.without_lib_md5.is_empty() {
+        return Some(meta.without_lib_md5.clone());
     }
     if !meta.version_md5.is_empty() {
         return Some(meta.version_md5.clone());
@@ -1766,16 +2097,53 @@ fn main_package_candidates(mut items: Vec<DownloadUrlItem>) -> Vec<DownloadUrlIt
 }
 
 /// Try each distinct URL in priority order until one downloads and verifies.
-/// `download_wxapkg_from_cdn` already enforces the expected MD5 when present.
+/// `download_wxapkg_from_cdn_with_progress` enforces the expected MD5 when present.
 async fn try_download_main_candidates(
     items: Vec<DownloadUrlItem>,
     app_version: u32,
     attempt_log: &mut Vec<String>,
+    progress: Option<&LaunchProgressTracker>,
+    should_continue: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Option<(Vec<u8>, u32)> {
     for item in main_package_candidates(items) {
         let md5 = (!item.md5.is_empty()).then_some(item.md5.as_str());
-        match download_wxapkg_from_cdn(&item.url, md5).await {
+        let label = if item.module_name.is_empty() {
+            format!("主包(pt={})", item.package_type)
+        } else {
+            format!("{}(pt={})", item.module_name, item.package_type)
+        };
+        if let Some(p) = progress {
+            p.log(
+                "cdn_download",
+                format!(
+                    "try pt={} module={:?} url={} has_md5={}",
+                    item.package_type,
+                    item.module_name,
+                    sanitize_url_for_log(&item.url),
+                    md5.is_some()
+                ),
+            );
+            p.set_stage("downloading", "正在下载小程序主包…", None, Some(&label));
+        }
+        match download_wxapkg_from_cdn_with_progress(
+            &item.url,
+            md5,
+            || should_continue(),
+            |downloaded, total| {
+                if let Some(p) = progress {
+                    p.update_download(&label, downloaded, total);
+                }
+            },
+        )
+        .await
+        {
             Ok(raw) => {
+                if let Some(p) = progress {
+                    p.log(
+                        "cdn_download",
+                        format!("ok pt={} bytes={}", item.package_type, raw.len()),
+                    );
+                }
                 let resolved_ver = if item.app_version > 0 {
                     item.app_version
                 } else {
@@ -1783,27 +2151,19 @@ async fn try_download_main_candidates(
                 };
                 return Some((raw, resolved_ver));
             }
-            Err(e) => attempt_log.push(format!("download(pt={}): {e:#}", item.package_type)),
+            Err(e) => {
+                let msg = format!("download(pt={}): {e:#}", item.package_type);
+                if let Some(p) = progress {
+                    p.log("cdn_download", &msg);
+                }
+                attempt_log.push(msg);
+            }
         }
     }
     None
 }
 
-async fn fetch_main_package_bytes(
-    rpc: &ExtensionRpcSession,
-    launch: &MiniProgramLaunchContext,
-    meta: &MiniProgramMetadata,
-    app_version: u32,
-    launch_res: &LaunchActionResult,
-    warnings: &[String],
-) -> Result<(Vec<u8>, u32)> {
-    let warn_text = |w: &[String]| {
-        if w.is_empty() {
-            String::new()
-        } else {
-            format!(" (earlier: {})", w.join("; "))
-        }
-    };
+pub(crate) fn main_package_short_candidates(meta: &MiniProgramMetadata) -> Vec<(u32, Option<String>)> {
     let norm_mod = |t: u32, m: Option<String>| {
         if is_integrated_package_type(t) {
             None
@@ -1818,32 +2178,112 @@ async fn fetch_main_package_bytes(
             short_candidates.push(item);
         }
     };
-    let first_widget = meta
+    let main_mod = meta
         .modules
         .iter()
-        .filter(|m| m.name.is_empty() || m.name == "__APP__")
-        .flat_map(|m| m.widgets.iter())
-        .chain(meta.widgets.iter())
-        .next();
-    if game_plugins::widget_hash(meta).is_some() {
+        .find(|m| m.name.is_empty() || m.name == "__APP__");
+    if (!(meta.use_module || main_mod.is_some()) || matches!(meta.app_service_type, Some(4 | 19)))
+        && game_plugins::widget_hash(meta).is_some()
+    {
         push_short(22, None);
     }
-    if let Some(w) = first_widget {
-        push_short(
-            w.package_type,
-            meta.use_module.then(|| "__APP__".to_string()),
-        );
-    }
-    if meta.use_module {
-        push_short(4, Some("__APP__".into()));
-        push_short(12, None);
-        push_short(0, None);
+    if meta.use_module || main_mod.is_some() {
+        if let Some(m) = main_mod {
+            for w in &m.widgets {
+                if !is_integrated_package_type(w.package_type) {
+                    push_short(w.package_type, Some("__APP__".to_string()));
+                }
+            }
+            if m.has_separated_plugins || !m.without_lib_md5.is_empty() {
+                push_short(13, Some("__APP__".into()));
+                push_short(4, Some("__APP__".into()));
+            } else {
+                push_short(4, Some("__APP__".into()));
+                push_short(13, Some("__APP__".into()));
+            }
+        } else {
+            push_short(4, Some("__APP__".into()));
+            push_short(13, Some("__APP__".into()));
+        }
+        // Only fall back to top-level integrated widgets if modular __APP__ fails.
+        if let Some(m) = main_mod {
+            for w in &m.widgets {
+                if is_integrated_package_type(w.package_type) {
+                    push_short(w.package_type, None);
+                }
+            }
+        }
+        for w in &meta.widgets {
+            push_short(w.package_type, None);
+        }
+        if meta.has_separated_plugins || !meta.without_lib_md5.is_empty() {
+            push_short(12, None);
+            push_short(0, None);
+        } else {
+            push_short(12, None);
+            push_short(0, None);
+        }
     } else {
-        push_short(0, None);
-        push_short(12, None);
+        for w in &meta.widgets {
+            push_short(w.package_type, None);
+        }
+        if meta.has_separated_plugins || !meta.without_lib_md5.is_empty() {
+            push_short(12, None);
+            push_short(0, None);
+        } else {
+            push_short(0, None);
+            push_short(12, None);
+        }
+    }
+    short_candidates
+}
+
+async fn fetch_main_package_bytes(
+    rpc: &ExtensionRpcSession,
+    launch: &MiniProgramLaunchContext,
+    meta: &MiniProgramMetadata,
+    app_version: u32,
+    launch_res: &LaunchActionResult,
+    warnings: &[String],
+) -> Result<(Vec<u8>, u32)> {
+    fetch_main_package_bytes_with_progress(
+        rpc,
+        launch,
+        meta,
+        app_version,
+        launch_res,
+        warnings,
+        None,
+        std::sync::Arc::new(|| true),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_main_package_bytes_with_progress(
+    rpc: &ExtensionRpcSession,
+    launch: &MiniProgramLaunchContext,
+    meta: &MiniProgramMetadata,
+    app_version: u32,
+    launch_res: &LaunchActionResult,
+    warnings: &[String],
+    progress: Option<&LaunchProgressTracker>,
+    should_continue: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<(Vec<u8>, u32)> {
+    let warn_text = |w: &[String]| {
+        if w.is_empty() {
+            String::new()
+        } else {
+            format!(" (earlier: {})", w.join("; "))
+        }
+    };
+    let short_candidates = main_package_short_candidates(meta);
+    if let Some(p) = progress {
+        p.log("fetch_url", format!("candidates={short_candidates:?}"));
     }
     let mut attempt_log: Vec<String> = Vec::new();
     for (package_type, module_name) in &short_candidates {
+        ensure!(should_continue(), "小程序启动已取消");
         let md5 = lookup_package_md5(meta, *package_type, module_name.as_deref());
         let has_md5 = md5.is_some();
         match rpc_get_wxa_cdn_download_url(
@@ -1860,12 +2300,16 @@ async fn fetch_main_package_bytes(
         .await
         {
             Ok(res) => {
-                attempt_log.push(format!(
-                    "cdn1139(pt={package_type},md5={has_md5}): ret={} url_len={} zstd_len={}",
+                let entry = format!(
+                    "cdn1139(pt={package_type},mod={module_name:?},md5={has_md5}): ret={} url_len={} zstd_len={}",
                     res.ret,
                     res.url.len(),
                     res.zstd_url.len()
-                ));
+                );
+                if let Some(p) = progress {
+                    p.log("fetch_url", &entry);
+                }
+                attempt_log.push(entry);
                 if res.url.is_empty() {
                     continue;
                 }
@@ -1880,15 +2324,25 @@ async fn fetch_main_package_bytes(
                     package_type: *package_type,
                     ..Default::default()
                 };
-                if let Some(found) =
-                    try_download_main_candidates(vec![item], app_version, &mut attempt_log).await
+                if let Some(found) = try_download_main_candidates(
+                    vec![item],
+                    app_version,
+                    &mut attempt_log,
+                    progress,
+                    should_continue.clone(),
+                )
+                .await
                 {
                     return Ok(found);
                 }
             }
-            Err(e) => attempt_log.push(format!(
-                "cdn1139(pt={package_type},md5={has_md5}): err {e:#}"
-            )),
+            Err(e) => {
+                let entry = format!("cdn1139(pt={package_type},md5={has_md5}): err {e:#}");
+                if let Some(p) = progress {
+                    p.log("fetch_url", &entry);
+                }
+                attempt_log.push(entry);
+            }
         }
     }
 
@@ -1917,6 +2371,7 @@ async fn fetch_main_package_bytes(
         ),
     ];
     for (label, profile) in attempts {
+        ensure!(should_continue(), "小程序启动已取消");
         let specs: Vec<DownloadUrlReqSpec> = short_candidates
             .iter()
             .map(|(t, m)| DownloadUrlReqSpec {
@@ -1944,14 +2399,30 @@ async fn fetch_main_package_bytes(
                     .map(|i| i.extra_fields.as_str())
                     .find(|s| !s.is_empty())
                     .unwrap_or("");
-                attempt_log.push(format!("{label}: {codes:?} extra[{extra}]"));
-                if let Some(found) =
-                    try_download_main_candidates(items, app_version, &mut attempt_log).await
+                let entry = format!("{label}: {codes:?} extra[{extra}]");
+                if let Some(p) = progress {
+                    p.log("fetch_url", &entry);
+                }
+                attempt_log.push(entry);
+                if let Some(found) = try_download_main_candidates(
+                    items,
+                    app_version,
+                    &mut attempt_log,
+                    progress,
+                    should_continue.clone(),
+                )
+                .await
                 {
                     return Ok(found);
                 }
             }
-            Err(e) => attempt_log.push(format!("{label}: err {e:#}")),
+            Err(e) => {
+                let entry = format!("{label}: err {e:#}");
+                if let Some(p) = progress {
+                    p.log("fetch_url", &entry);
+                }
+                attempt_log.push(entry);
+            }
         }
     }
 
@@ -2052,7 +2523,43 @@ pub async fn fetch_subpackage_cached(
     root: &str,
     cache: Option<&MiniProgramDiskCache>,
 ) -> Result<MiniProgramPackage> {
-    fetch_module(rpc, launch, meta, app_version, root, cache, false).await
+    fetch_module(
+        rpc,
+        launch,
+        meta,
+        app_version,
+        root,
+        cache,
+        false,
+        None,
+        std::sync::Arc::new(|| true),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_subpackage_cached_with_progress(
+    rpc: &ExtensionRpcSession,
+    launch: &MiniProgramLaunchContext,
+    meta: &MiniProgramMetadata,
+    app_version: u32,
+    root: &str,
+    cache: Option<&MiniProgramDiskCache>,
+    progress: Option<&LaunchProgressTracker>,
+    should_continue: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<MiniProgramPackage> {
+    fetch_module(
+        rpc,
+        launch,
+        meta,
+        app_version,
+        root,
+        cache,
+        false,
+        progress,
+        should_continue,
+    )
+    .await
 }
 
 pub async fn fetch_game_subpackage_cached(
@@ -2074,9 +2581,21 @@ pub async fn fetch_game_subpackage_cached(
             && game_resources::permits(meta, &launch.app_id, app_version, root),
         "missing game subpackage assignment"
     );
-    fetch_module(rpc, launch, meta, app_version, root, cache, true).await
+    fetch_module(
+        rpc,
+        launch,
+        meta,
+        app_version,
+        root,
+        cache,
+        true,
+        None,
+        std::sync::Arc::new(|| true),
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_module(
     rpc: &ExtensionRpcSession,
     launch: &MiniProgramLaunchContext,
@@ -2085,6 +2604,8 @@ async fn fetch_module(
     root: &str,
     cache: Option<&MiniProgramDiskCache>,
     game: bool,
+    progress: Option<&LaunchProgressTracker>,
+    should_continue: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<MiniProgramPackage> {
     let root_trimmed = root.trim_matches('/');
     let matched_mod = meta
@@ -2103,7 +2624,14 @@ async fn fetch_module(
             }
         }
     }
-    for pt in [4u32, 13, 14, 23] {
+    let default_sub_types: [u32; 4] = if matched_mod
+        .is_some_and(|m| m.has_separated_plugins || !m.without_lib_md5.is_empty())
+    {
+        [13, 4, 14, 23]
+    } else {
+        [4, 13, 14, 23]
+    };
+    for pt in default_sub_types {
         if !pkg_types.contains(&pt) {
             pkg_types.push(pt);
         }
@@ -2127,12 +2655,16 @@ async fn fetch_module(
             expected_md5.as_deref(),
         ) {
             if let Ok(pkg) = MiniProgramPackage::from_raw_wxapkg(&raw, &launch.app_id) {
+                if let Some(p) = progress {
+                    p.log("subpackage", format!("cache hit root={root_trimmed} bytes={}", raw.len()));
+                }
                 return Ok(pkg);
             }
         }
     }
 
     for &package_type in &pkg_types {
+        ensure!(should_continue(), "小程序启动已取消");
         let md5 = lookup_package_md5(meta, package_type, Some(&exact_module));
         if let Ok(res) = rpc_get_wxa_cdn_download_url(
             rpc,
@@ -2149,7 +2681,26 @@ async fn fetch_module(
         {
             ensure!(!game || res.ret == 0, "game package delivery denied");
             if !res.url.is_empty() {
-                let raw = download_wxapkg_from_cdn(&res.url, md5.as_deref()).await?;
+                if let Some(p) = progress {
+                    p.log(
+                        "subpackage",
+                        format!(
+                            "cdn1139 root={root_trimmed} pt={package_type} url={}",
+                            sanitize_url_for_log(&res.url)
+                        ),
+                    );
+                }
+                let raw = download_wxapkg_from_cdn_with_progress(
+                    &res.url,
+                    md5.as_deref(),
+                    || should_continue(),
+                    |downloaded, total| {
+                        if let Some(p) = progress {
+                            p.update_download(root_trimmed, downloaded, total);
+                        }
+                    },
+                )
+                .await?;
                 let parsed = MiniProgramPackage::from_raw_wxapkg(&raw, &launch.app_id)?;
                 if launch.version_type == 0 {
                     if let Some(c) = cache {

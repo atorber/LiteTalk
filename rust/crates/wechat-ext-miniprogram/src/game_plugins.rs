@@ -23,6 +23,7 @@ struct Declaration {
     name: String,
     provider: String,
     version: String,
+    isolated: bool,
 }
 
 fn provider_id(value: &str) -> bool {
@@ -68,22 +69,42 @@ fn declarations(pkg: &MiniProgramPackage) -> (Vec<Declaration>, usize) {
         .get_file("/game.json")
         .filter(|f| f.len() <= 256 * 1024)
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
-    let Some(raw) = pkg
+    let raw_game = pkg
         .config
         .extra
         .get("gamePlugins")
-        .or_else(|| game.as_ref()?.get("gamePlugins"))
-    else {
+        .or_else(|| game.as_ref().and_then(|g| g.get("gamePlugins")));
+    if let Some(val) = raw_game {
+        if !val.is_object() {
+            return (vec![], 1);
+        }
+    }
+    let raw_plugins = if pkg.config.plugins.is_object() {
+        Some(&pkg.config.plugins)
+    } else {
+        game.as_ref()
+            .and_then(|g| g.get("plugins"))
+            .filter(|v| v.is_object())
+    };
+    let mut entries = serde_json::Map::new();
+    if let Some(obj) = raw_game.and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            entries.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(obj) = raw_plugins.and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            entries.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    if entries.is_empty() {
         return (vec![], 0);
-    };
-    let Some(entries) = raw.as_object() else {
-        return (vec![], 1);
-    };
+    }
     if entries.len() > MAX_PLUGINS {
         return (vec![], entries.len());
     }
     let mut requested = Vec::new();
-    for (name, v) in entries {
+    for (name, v) in &entries {
         let Some(provider) = v["provider"]
             .as_str()
             .filter(|p| provider_id(p) && *p != pkg.app_id)
@@ -93,14 +114,17 @@ fn declarations(pkg: &MiniProgramPackage) -> (Vec<Declaration>, usize) {
         if !alias(name) {
             continue;
         }
-        if let Some(contexts) = v.get("contexts") {
+        let isolated = if let Some(contexts) = v.get("contexts") {
             let Some(list) = contexts.as_array() else {
                 continue;
             };
             if list.len() != 1 || list[0]["type"] != "isolatedContext" {
                 continue;
             }
-        }
+            true
+        } else {
+            false
+        };
         let Some(version) = version(&v["version"]) else {
             continue;
         };
@@ -108,6 +132,7 @@ fn declarations(pkg: &MiniProgramPackage) -> (Vec<Declaration>, usize) {
             name: name.clone(),
             provider: provider.into(),
             version,
+            isolated,
         });
     }
     let mut counts = BTreeMap::new();
@@ -276,7 +301,8 @@ fn compiled_main(bytes: &[u8], provider: &str, main: &str) -> bool {
 }
 
 fn describe(pkg: &MiniProgramPackage, d: &Declaration, m: Option<&MiniProgramMetadata>) -> Value {
-    let mut out = json!({"alias":d.name,"provider":d.provider,"version":d.version,"context":"isolatedContext","state":"invalid"});
+    let context = if d.isolated { "isolatedContext" } else { "gameContext" };
+    let mut out = json!({"alias":d.name,"provider":d.provider,"version":d.version,"context":context,"state":"invalid"});
     let approved = m
         .filter(|v| v.app_id == pkg.app_id)
         .and_then(|v| grant(v, d));
@@ -361,12 +387,12 @@ fn describe(pkg: &MiniProgramPackage, d: &Declaration, m: Option<&MiniProgramMet
             }
         }
     }
-    if d.version != "latest"
-        && declared_version.as_ref() != Some(&d.version)
-        && !(declared_version.is_none()
-            && approved.is_some_and(|pin| pin.version_desc == d.version))
-        && (d.version.parse::<u32>().is_err() || approved.is_none() || declared_version.is_some())
-    {
+    let version_ok = if d.version == "latest" || approved.is_some() {
+        true
+    } else {
+        declared_version.as_ref() == Some(&d.version)
+    };
+    if !version_ok {
         out["state"] = json!("versionMismatch");
         return out;
     }
@@ -441,7 +467,8 @@ pub(crate) fn plan(pkg: &MiniProgramPackage, meta: Option<&MiniProgramMetadata>)
         if let Some(files)=descriptor["files"].as_array() {
             let size:usize=files.iter().map(|f|f["bytes"].as_u64().unwrap_or(0) as usize).sum();
             if total+size>16*1024*1024 {
-                descriptor=json!({"alias":d.name,"provider":d.provider,"version":d.version,"context":"isolatedContext","state":"limit"});
+                let context = if d.isolated { "isolatedContext" } else { "gameContext" };
+                descriptor=json!({"alias":d.name,"provider":d.provider,"version":d.version,"context":context,"state":"limit"});
             }else{total+=size}
         }
         descriptor
@@ -517,6 +544,7 @@ pub(crate) async fn mount(
     cache: Option<&MiniProgramDiskCache>,
     running: u32,
     host_bytes: &[u8],
+    progress: Option<&crate::LaunchProgressTracker>,
 ) {
     if !crate::runtime::is_mini_game(pkg) {
         // Ordinary page plugins keep their existing service/view lifecycle.
@@ -527,7 +555,8 @@ pub(crate) async fn mount(
         }
         return;
     }
-    let (deps, _) = declarations(pkg);
+    let (deps, skipped) = declarations(pkg);
+    let total_decls = deps.len();
     if deps.is_empty()
         || launch.is_built_in_demo
         || launch.local_wxapkg_base64.is_some()
@@ -541,12 +570,31 @@ pub(crate) async fn mount(
     {
         return;
     }
-    let external: Vec<_> = deps.into_iter().filter(|d| is_external(pkg, d)).collect();
+    let external: Vec<_> = deps.iter().filter(|d| is_external(pkg, d)).cloned().collect();
+    if let Some(p) = progress {
+        let decl_summary: Vec<String> = deps
+            .iter()
+            .map(|d| format!("{}:{}", d.name, if d.isolated { "isolated" } else { "game" }))
+            .collect();
+        p.log(
+            "plugins",
+            format!(
+                "decls={total_decls} [{}] skipped={skipped} external={} app_service_type={:?} widgets={} widget_plugins={} grants={} page_plugins={}",
+                decl_summary.join(","),
+                external.len(),
+                meta.app_service_type,
+                meta.widgets.len(),
+                meta.game_widget_plugins.as_ref().map_or(0, Vec::len),
+                meta.game_plugin_grants.as_ref().map_or(0, Vec::len),
+                meta.plugins.len()
+            ),
+        );
+    }
     if external.is_empty() {
         return;
     }
     meta.game_plugin_status.clear();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
     let legacy = meta.game_widget_plugins.is_none() || meta.game_plugin_grants.is_none();
     let mut refresh_error = None;
     if legacy
@@ -559,7 +607,7 @@ pub(crate) async fn mount(
         // A previous parser persisted empty gamePluginGrants even when the
         // release did contain a widget list. Refresh the host only, once.
         match tokio::time::timeout(
-            Duration::from_millis(1500),
+            Duration::from_millis(4000),
             rpc_wxa_attr_sync(
                 rpc,
                 launch.username.as_deref(),
@@ -574,6 +622,9 @@ pub(crate) async fn mount(
                     if let Some(cache) = cache {
                         let _ = cache.save_attr(meta);
                     }
+                    if let Some(p) = progress {
+                        p.log("plugins", "attr_refresh=ok");
+                    }
                 } else {
                     refresh_error = Some("hostMismatch");
                 }
@@ -582,8 +633,14 @@ pub(crate) async fn mount(
             Ok(Err(_)) => refresh_error = Some("catalogUnavailable"),
             Err(_) => refresh_error = Some("catalogTimeout"),
         }
+        if let (Some(p), Some(err)) = (progress, refresh_error) {
+            p.log("plugins", format!("attr_refresh={err}"));
+        }
     }
     if !host_verified(meta, host_bytes) {
+        if let Some(p) = progress {
+            p.log("plugins", "host_verified=false");
+        }
         for d in &external {
             meta.game_plugin_status
                 .insert(d.provider.clone(), "hostMismatch");
@@ -622,6 +679,20 @@ pub(crate) async fn mount(
         &mut meta.game_plugin_status,
     )
     .await;
+    if let Some(p) = progress {
+        if let Some(rows) = plan(pkg, Some(meta))["plugins"].as_array() {
+            for row in rows {
+                let alias = row["alias"].as_str().unwrap_or("-");
+                let provider = row["provider"].as_str().unwrap_or("-");
+                let state = row["state"].as_str().unwrap_or("-");
+                let delivery = row["delivery"].as_str().unwrap_or("-");
+                p.log(
+                    "plugins",
+                    format!("alias={alias} provider={provider} state={state} delivery={delivery}"),
+                );
+            }
+        }
+    }
 }
 
 /// Do not allow a fallback delivery URL to replace the version or digest the
@@ -862,6 +933,7 @@ mod tests {
             name: "Fixture".into(),
             provider: PROVIDER.into(),
             version: "latest".into(),
+            isolated: false,
         };
         assert_eq!(grant(&current, &d).unwrap().inner_version, 7);
         d.version = "8".into();
@@ -1028,5 +1100,57 @@ mod tests {
             }
             assert!(!matching_download(&plugin, &item));
         }
+    }
+
+    #[test]
+    fn game_json_and_app_config_plugins_key_are_declared_and_scoped() {
+        let app_config = json!({
+            "plugins": {
+                "GameCenter": declaration(PROVIDER),
+            }
+        })
+        .to_string();
+        let raw_app = MiniProgramPackage::build_plain_wxapkg(&[
+            ("/app-config.json", app_config.as_bytes()),
+            ("/game.js", b"void 0"),
+            ("/__plugins__/wx1111111111111111/plugin.js", b"void 0"),
+        ])
+        .unwrap();
+        let app_pkg = MiniProgramPackage::from_plain_wxapkg(&raw_app, HOST).unwrap();
+        let (decls, skipped) = declarations(&app_pkg);
+        assert_eq!(skipped, 0);
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0].name, "GameCenter");
+        assert_eq!(plan(&app_pkg, None)["plugins"][0]["state"], "available");
+
+        let game_json = json!({
+            "plugins": {
+                "SubPlugin": declaration(OTHER),
+            }
+        })
+        .to_string();
+        let raw_game = MiniProgramPackage::build_plain_wxapkg(&[
+            ("/game.json", game_json.as_bytes()),
+            ("/game.js", b"void 0"),
+            ("/__plugin__/wx2222222222222222/plugin.js", b"void 0"),
+        ])
+        .unwrap();
+        let game_pkg = MiniProgramPackage::from_plain_wxapkg(&raw_game, HOST).unwrap();
+        assert_eq!(plan(&game_pkg, None)["plugins"][0]["state"], "available");
+    }
+
+    #[test]
+    fn authenticated_widget_grant_without_version_desc_accepts_semver_declaration() {
+        let mut pkg = fixture(json!({"UnityPlugin":{"provider":PROVIDER,"version":"1.2.3"}}));
+        let root = roots(PROVIDER)[0].clone();
+        pkg.files.insert(format!("{root}plugin.js"), b"void 0".to_vec());
+        let meta = pinned();
+        assert_eq!(plan(&pkg, Some(&meta))["plugins"][0]["state"], "available");
+        pkg.files.insert(
+            format!("{root}plugin.json"),
+            br#"{"version":"1.2.4","main":"plugin.js"}"#.to_vec(),
+        );
+        assert_eq!(plan(&pkg, Some(&meta))["plugins"][0]["state"], "available");
+        assert_eq!(plan(&pkg, None)["plugins"][0]["state"], "versionMismatch");
     }
 }

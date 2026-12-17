@@ -35,6 +35,7 @@ pub struct MomentMedia {
 #[derive(Clone)]
 pub struct MomentMediaSource {
     url: zeroize::Zeroizing<String>,
+    cdn_url: zeroize::Zeroizing<String>,
     key: Option<zeroize::Zeroizing<u64>>,
     aes: bool,
 }
@@ -43,6 +44,12 @@ impl MomentMediaSource {
     /// Never publish this value to UI, diagnostics or persistent logs.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The admitted locator with its original scheme preserved for Mars 10005 CDN
+    /// download frames, matching upstream `SnsMediaSource::cdn_url()`.
+    pub fn cdn_url(&self) -> &str {
+        &self.cdn_url
     }
 
     /// Decode precisely the response-advertised encrypted range. Missing keys,
@@ -102,7 +109,28 @@ impl MomentMedia {
         }
         Some(SnsMediaSource {
             kind: SnsMediaKind::Video,
-            url: source.url().to_owned(),
+            url: source.cdn_url().to_owned(),
+            key: 0,
+            enc_idx: 0,
+            token: String::new(),
+            enc_key: source.key.as_deref().copied(),
+            md5: None,
+        })
+    }
+
+    /// Adapt the already-resolved, authenticated video cover source to upstream
+    /// Moments CDN thumbnail download (`app_type=150`, `file_type=20205`).
+    pub fn video_thumb_source(&self) -> Option<SnsMediaSource> {
+        if self.media_type != Some(6) {
+            return None;
+        }
+        let source = self.thumbnail.as_ref()?;
+        if source.aes {
+            return None;
+        }
+        Some(SnsMediaSource {
+            kind: SnsMediaKind::Image,
+            url: source.cdn_url().to_owned(),
             key: 0,
             enc_idx: 0,
             token: String::new(),
@@ -206,9 +234,20 @@ fn source_material_from_parts(
     source.enc_key.zeroize();
     let (url, resolved_key) = request?;
     anyhow::ensure!(url.as_str().len() <= 16384, "Moments source too large");
+    let cdn_url = if index == 0 || key == 0 {
+        raw.to_owned()
+    } else {
+        let mut cdn = url.clone();
+        if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+            let _ = cdn.set_scheme("http");
+        }
+        cdn.into()
+    };
+    anyhow::ensure!(cdn_url.len() <= 16384, "Moments CDN source too large");
     let key = (media_key.is_some() || key != 0).then_some(resolved_key);
     Ok(MomentMediaSource {
         url: zeroize::Zeroizing::new(url.into()),
+        cdn_url: zeroize::Zeroizing::new(cdn_url),
         key: key.map(zeroize::Zeroizing::new),
         aes,
     })
@@ -586,28 +625,21 @@ pub(super) fn parse_comment_emoji(
 /// Admit known Moments CDN names and standard ports only. An HTTP source can
 /// be upgraded on the same host/path to HTTPS, never downgraded on failure.
 pub fn media_url(value: &str) -> anyhow::Result<url::Url> {
-    use wechat_protocol::moments::media_url as upstream_url;
+    use wechat_protocol::moments::{media_url as upstream_url, SNS_APPROVED_VIDEO_HOSTS};
     // Upstream upgrades both images and video to HTTPS; keep iOS host pinning.
     let url = upstream_url(value, SnsMediaKind::Image)?;
-    anyhow::ensure!(
-        matches!(
-            url.host_str(),
-            Some(
-                "mmsns.qpic.cn"
-                    | "shmmsns.qpic.cn"
-                    | "szmmsns.qpic.cn"
-                    | "wxsnsdy.wxs.qq.com"
-                    | "wxsnsdythumb.wxs.qq.com"
-                    | "wxsnsdy.video.qq.com"
-                    | "shzjwxsns.video.qq.com"
-                    | "szzjwxsns.video.qq.com"
-                    | "mmsns.c2c.wechat.com"
-                    | "snsvideo.c2c.wechat.com"
-                    | "wxapp.tc.qq.com"
-            )
-        ),
-        "Unsupported Moments media host"
-    );
+    let host = url.host_str().unwrap_or_default();
+    let allowed = SNS_APPROVED_VIDEO_HOSTS.contains(&host)
+        || matches!(
+            host,
+            "mmsns.qpic.cn"
+                | "shmmsns.qpic.cn"
+                | "szmmsns.qpic.cn"
+                | "mmbiz.qpic.cn"
+                | "wxsnsdy.video.qq.com"
+                | "mmsns.c2c.wechat.com"
+        );
+    anyhow::ensure!(allowed, "Unsupported Moments media host");
     Ok(url)
 }
 
@@ -2042,6 +2074,51 @@ mod tests {
         ] {
             assert!(media_url(&format!("https://{host}/fixture")).is_err());
         }
+    }
+    #[test]
+    fn moments_video_cover_admits_official_video_thumb_hosts() {
+        for host in [
+            "vweixinthumb.tc.qq.com",
+            "wxsnsdythumb.wxs.qq.com",
+            "wxappthumb.tc.qq.com",
+            "finder.video.qq.com",
+            "findermp.video.qq.com",
+            "szwbwxsns.video.qq.com",
+            "mmbiz.qpic.cn",
+        ] {
+            assert!(
+                media_url(&format!("http://{host}/150/fixture")).is_ok(),
+                "expected host {host} to be admitted"
+            );
+        }
+        let xml = r#"<TimeLineObject><ContentObject><mediaList><media><type>6</type><url key="123" enc_idx="1">http://shwbwxsns.video.qq.com/102/v</url><thumb key="123" enc_idx="1">http://vweixinthumb.tc.qq.com/150/t</thumb></media></mediaList></ContentObject></TimeLineObject>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let media = parse(&doc);
+        assert_eq!(media.len(), 1);
+        assert!(media[0].preview_available);
+        assert!(media[0].original_available);
+        let thumb_src = media[0].video_thumb_source().unwrap();
+        assert_eq!(thumb_src.kind, SnsMediaKind::Image);
+        assert!(thumb_src.url.starts_with("http://vweixinthumb.tc.qq.com/"));
+        assert!(thumb_src
+            .request()
+            .unwrap()
+            .0
+            .as_str()
+            .starts_with("https://vweixinthumb.tc.qq.com/"));
+        assert!(media[0]
+            .material(true)
+            .unwrap()
+            .url()
+            .starts_with("https://vweixinthumb.tc.qq.com/"));
+        let video_src = media[0].video_range_source().unwrap();
+        assert!(video_src.url.starts_with("http://shwbwxsns.video.qq.com/"));
+        assert!(video_src
+            .request()
+            .unwrap()
+            .0
+            .as_str()
+            .starts_with("https://shwbwxsns.video.qq.com/"));
     }
     #[test]
     fn moments_sns_source_query_uses_attributes_and_keeps_separate_preview_key() {

@@ -44,12 +44,41 @@ pub(crate) fn observe(record: &ContactRecord, own: &str) -> Option<Observed> {
     })
 }
 
+pub(crate) fn observe_business_membership(record: &ContactRecord, own: &str) -> Option<bool> {
+    if !crate::contact_remark::valid_business_peer(&record.username, own)
+        || record.raw.len() > 256 * 1024
+    {
+        return None;
+    }
+    wechat_ext_compat::contact_ops::primary_flags_covering(record, 1).map(|flags| flags & 1 != 0)
+}
+
+pub(crate) fn observe_membership(record: &ContactRecord, own: &str) -> Option<bool> {
+    if !(crate::contact_remark::valid_peer(&record.username, own)
+        || crate::contact_remark::valid_business_peer(&record.username, own))
+        || record.raw.len() > 256 * 1024
+    {
+        return None;
+    }
+    if let Ok(fields) = wechat_protocol::protobuf::decode(&record.raw) {
+        if wechat_protocol::protobuf::scalar(&fields, 58)
+            .ok()
+            .unwrap_or(0)
+            != 0
+        {
+            return Some(false);
+        }
+    }
+    wechat_ext_compat::contact_ops::primary_flags_covering(record, 1).map(|flags| flags & 1 != 0)
+}
+
 pub(crate) fn event(bytes: &[u8], own: &str) -> Option<String> {
     if bytes.is_empty() || bytes.len() > 4096 {
         return None;
     }
     let peer = wechat_protocol::contact_fields::decode_deleted_contact(bytes).ok()?;
     (crate::contact_remark::valid_peer(&peer, own)
+        || crate::contact_remark::valid_business_peer(&peer, own)
         || (peer != own && crate::group_management::valid_room(&peer)))
     .then_some(peer)
 }

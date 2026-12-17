@@ -805,5 +805,257 @@ final class MiniProgramCloudTests: XCTestCase {
         XCTAssertEqual(context.evaluateScript("notes.join()")?.toString(), "open,hello,close:1000")
         XCTAssertFalse(context.evaluateScript("cloud.inited")?.toBool() ?? true)
     }
+
+    nonisolated private static func jsonDict(_ raw: String) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
+    }
+
+    @MainActor
+    func testWeChatCloudInitAndCallFunctionViaOperateWXData() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("wc-cloud-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fs = MiniProgramFileSystem(rootDirectory: root)
+        let session = Self.session()
+
+        final class Counter: @unchecked Sendable {
+            var pollCount = 0
+        }
+        let counter = Counter()
+
+        let client = MiniProgramWeChatCloud(
+            session: session,
+            files: fs,
+            transport: MiniProgramCloudHTTP { _, _ in
+                XCTFail("No external HTTP expected for qbase function call")
+                return MiniProgramCloudHTTP.Response(status: 500, bytes: Data())
+            },
+            bridge: { _, event, paramsJSON in
+                XCTAssertEqual(event, "operateWXData")
+                let params = Self.jsonDict(paramsJSON)
+                let envelope = params["data"] as? [String: Any] ?? [:]
+                XCTAssertEqual(envelope["api_name"] as? String, "qbase_commapi")
+                XCTAssertEqual(envelope["operate_directly"] as? Bool, false)
+                XCTAssertEqual(envelope["env"] as? Int, 1)
+                let inner = envelope["data"] as? [String: Any] ?? [:]
+                let opts = inner["qbase_options"] as? [String: Any] ?? [:]
+                XCTAssertEqual(opts["appid"] as? String, session.launchInfo.appId)
+                let api = inner["qbase_api_name"] as? String ?? ""
+                let req = Self.jsonDict(inner["qbase_req"] as? String ?? "{}")
+
+                let payload: [String: Any]
+                if api == "tcbapi_init" {
+                    XCTAssertEqual(req["trace_user"] as? Bool, true)
+                    payload = ["baseresponse": ["errcode": 0, "errmsg": "ok"], "env": "tcb-advanced-a656fc"]
+                } else if api == "tcbapi_slowcallfunction_v2" {
+                    XCTAssertEqual(opts["env"] as? String, "tcb-advanced-a656fc")
+                    let action = (req["action"] as? NSNumber)?.intValue ?? 1
+                    XCTAssertFalse((req["call_id"] as? String ?? "").isEmpty)
+                    if action == 1 {
+                        XCTAssertEqual(req["scene"] as? Int, 1)
+                        XCTAssertEqual(req["function_name"] as? String, "wxaqrcode")
+                        let cidList = req["cloudid_list"] as? [[String: Any]]
+                        XCTAssertEqual(cidList?.first?["key_name"] as? String, "code")
+                        XCTAssertEqual(cidList?.first?["cloud_id"] as? String, "cid-abc")
+                        let dataBody = Self.jsonDict(req["data"] as? String ?? "{}")
+                        XCTAssertNil(dataBody["code"])
+                        payload = ["baseresponse": ["errcode": 0], "status": 0]
+                    } else {
+                        XCTAssertEqual(req["scene"] as? Int, 2)
+                        counter.pollCount += 1
+                        payload = [
+                            "baseresponse": ["errcode": 0],
+                            "status": 1,
+                            "func_request_id": "req-99",
+                            "service_errcode": 0,
+                            "data": #"{"fileID":"cloud://tcb-advanced-a656fc.7463-bucket/qr.png"}"#,
+                        ]
+                    }
+                } else {
+                    XCTFail("Unexpected api \(api)")
+                    payload = ["baseresponse": ["errcode": -1, "errmsg": "unexpected"]]
+                }
+                let dataJSON = String(decoding: try! JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+                let outerJSON = String(decoding: try! JSONSerialization.data(withJSONObject: ["data": dataJSON]), as: UTF8.self)
+                return MiniProgramBridgeResult(ok: true, resultJSON: outerJSON)
+            }
+        )
+
+        let initResp = await client.call(#"{"method":"init","arguments":{"env":"DYNAMIC_CURRENT_ENV","traceUser":true}}"#, callback: 1)
+        let initObj = Self.jsonDict(initResp)
+        XCTAssertEqual(initObj["errMsg"] as? String, "ltCloudOperation:ok")
+        XCTAssertEqual(initObj["env"] as? String, "tcb-advanced-a656fc")
+        XCTAssertEqual(client.envCache, "tcb-advanced-a656fc")
+
+        let fnResp = await client.call(
+            #"{"method":"callFunction","env":"","arguments":{"name":"wxaqrcode","data":{"code":{"__ltCloudID":"cid-abc"}}}}"#,
+            callback: 2
+        )
+        let fnObj = Self.jsonDict(fnResp)
+        XCTAssertEqual(fnObj["errMsg"] as? String, "ltCloudOperation:ok")
+        XCTAssertEqual(fnObj["cloudErrMsg"] as? String, "cloud.callFunction:ok")
+        XCTAssertEqual(counter.pollCount, 1)
+        let result = fnObj["result"] as? [String: Any]
+        XCTAssertEqual(result?["fileID"] as? String, "cloud://tcb-advanced-a656fc.7463-bucket/qr.png")
+    }
+
+    @MainActor
+    func testWeChatCloudDatabaseAndCloudURLResolution() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("wc-db-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fs = MiniProgramFileSystem(rootDirectory: root)
+        let session = Self.session()
+
+        let client = MiniProgramWeChatCloud(
+            env: "tcb-advanced-a656fc",
+            session: session,
+            files: fs,
+            bridge: { _, _, paramsJSON in
+                let params = Self.jsonDict(paramsJSON)
+                let envelope = params["data"] as? [String: Any] ?? [:]
+                XCTAssertEqual(envelope["api_name"] as? String, "qbase_commapi")
+                let inner = envelope["data"] as? [String: Any] ?? [:]
+                let opts = inner["qbase_options"] as? [String: Any] ?? [:]
+                XCTAssertEqual(opts["env"] as? String, "tcb-advanced-a656fc")
+                let api = inner["qbase_api_name"] as? String ?? ""
+                let req = Self.jsonDict(inner["qbase_req"] as? String ?? "{}")
+
+                let payload: [String: Any]
+                if api == "tcbapi_db_querydocument" {
+                    XCTAssertEqual(req["query"] as? String, "{}")
+                    XCTAssertEqual(req["query_type"] as? Int, 0)
+                    XCTAssertNotNil(req["projection"] as? String)
+                    let order = req["order"] as? [[String: Any]]
+                    XCTAssertEqual(order?.first?["direction"] as? Int, 1)
+                    payload = [
+                        "baseresponse": ["errcode": 0],
+                        "data_list": #"["{\"_id\":\"doc1\",\"title\":\"hello\"}"]"#,
+                        "total": 1,
+                    ]
+                } else if api == "tcbapi_gettempfileurl" {
+                    payload = [
+                        "baseresponse": ["errcode": 0],
+                        "download_list": [[
+                            "fileid": "cloud://tcb-advanced-a656fc.7463-bucket/qr.png",
+                            "download_url": "https://7463-bucket.tcb.qcloud.la/qr.png",
+                        ]],
+                    ]
+                } else {
+                    payload = ["baseresponse": ["errcode": -1]]
+                }
+                let dataJSON = String(decoding: try! JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+                let outerJSON = String(decoding: try! JSONSerialization.data(withJSONObject: ["data": dataJSON]), as: UTF8.self)
+                return MiniProgramBridgeResult(ok: true, resultJSON: outerJSON)
+            }
+        )
+
+        let dbResp = await client.call(
+            #"{"method":"database.get","arguments":{"collection":"notes","projection":{"title":true},"order":[{"field":"createdAt","direction":"desc"}]}}"#,
+            callback: 1
+        )
+        let dbObj = Self.jsonDict(dbResp)
+        XCTAssertEqual(dbObj["cloudErrMsg"] as? String, "collection.get:ok")
+        let rows = dbObj["data"] as? [[String: Any]]
+        XCTAssertEqual(rows?.first?["_id"] as? String, "doc1")
+        XCTAssertEqual(rows?.first?["title"] as? String, "hello")
+
+        let url1 = await client.resolveCloudURL("cloud://tcb-advanced-a656fc.7463-bucket/qr.png")
+        XCTAssertEqual(url1?.absoluteString, "https://7463-bucket.tcb.qcloud.la/qr.png")
+    }
+
+    func testWeChatCloudJSAPISupport() throws {
+        let context = try XCTUnwrap(JSContext())
+        context.evaluateScript(
+            """
+            const calls=[];
+            globalThis.WeixinJSBridge={
+              on:()=>{},
+              invoke:(name,msg,cb)=>{
+                calls.push(msg);
+                if(msg.method==="init"){cb({errMsg:"ltCloudOperation:ok",env:"tcb-advanced-a656fc"});return}
+                cb({errMsg:"ltCloudOperation:ok",cloudErrMsg:"collection.get:ok",data:[{_id:"1"}]});
+              }
+            };
+            """)
+        context.evaluateScript(MiniProgramCloudAPI.source(env: "", appID: Self.app, snapshotWatch: false, wechatNative: true))
+        context.evaluateScript(
+            """
+            const cloud=__cloudSDKMain__.getCloudAPI(false);
+            cloud.init({env:"tcb-advanced-a656fc",traceUser:true});
+            const cid=cloud.CloudID("cid-1");
+            const sd=cloud.database().serverDate({offset:500});
+            let getErrMsg="";
+            cloud.database().collection("items").get().then(r=>{getErrMsg=r.errMsg});
+            cloud.database({env:"alt-env"}).collection("items").get();
+            """)
+        XCTAssertNil(context.exception)
+        XCTAssertEqual(context.evaluateScript("cloud.DYNAMIC_CURRENT_ENV")?.toString(), "tcb-advanced-a656fc")
+        XCTAssertEqual(context.evaluateScript("cid.__ltCloudID")?.toString(), "cid-1")
+        XCTAssertEqual(context.evaluateScript("sd.$date")?.toInt32(), 500)
+        XCTAssertEqual(context.evaluateScript("getErrMsg")?.toString(), "collection.get:ok")
+        XCTAssertEqual(context.evaluateScript("calls[2].env")?.toString(), "alt-env")
+    }
+
+    @MainActor
+    func testWeChatCloudUnwrapsTwoLayerOperateWXDataEnvelopeAndErrNo() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fs = MiniProgramFileSystem(rootDirectory: root)
+        defer { fs.closeHandles(); try? FileManager.default.removeItem(at: root) }
+
+        let session = Self.session("cloud-2layer")
+        let client = MiniProgramWeChatCloud(
+            env: "tcb-advanced-a656fc",
+            session: session,
+            files: fs,
+            bridge: { _, _, paramsJSON in
+                let params = Self.jsonDict(paramsJSON)
+                let envelope = params["data"] as? [String: Any] ?? [:]
+                let inner = envelope["data"] as? [String: Any] ?? [:]
+                let req = Self.jsonDict(inner["qbase_req"] as? String ?? "{}")
+                let fnName = req["function_name"] as? String ?? ""
+
+                let layer1: [String: Any]
+                if fnName == "denied" {
+                    layer1 = ["err_no": -1, "errmsg": "no permission"]
+                } else {
+                    let layer2: [String: Any] = [
+                        "baseresponse": ["errcode": 0, "errmsg": "ok"],
+                        "status": 1,
+                        "func_request_id": "req-2l",
+                        "service_errcode": 0,
+                        "data": #"{"fileID":"cloud://env.bucket/qr.png"}"#,
+                    ]
+                    let layer2Str = String(decoding: try! JSONSerialization.data(withJSONObject: layer2), as: UTF8.self)
+                    layer1 = ["err_no": 0, "errmsg": "", "data": layer2Str]
+                }
+                let layer1Str = String(decoding: try! JSONSerialization.data(withJSONObject: layer1), as: UTF8.self)
+                let outer = String(decoding: try! JSONSerialization.data(withJSONObject: [
+                    "errMsg": "operateWXData:ok",
+                    "data": layer1Str,
+                ]), as: UTF8.self)
+                return MiniProgramBridgeResult(ok: true, resultJSON: outer)
+            }
+        )
+
+        let okResp = await client.call(
+            #"{"method":"callFunction","arguments":{"name":"wxaqrcode","data":{"text":"hi"}}}"#,
+            callback: 1
+        )
+        let okObj = Self.jsonDict(okResp)
+        XCTAssertEqual(okObj["ltOk"] as? Bool, true)
+        XCTAssertEqual(okObj["requestID"] as? String, "req-2l")
+        let result = okObj["result"] as? [String: Any]
+        XCTAssertEqual(result?["fileID"] as? String, "cloud://env.bucket/qr.png")
+
+        let errResp = await client.call(
+            #"{"method":"callFunction","arguments":{"name":"denied","data":{}}}"#,
+            callback: 2
+        )
+        let errObj = Self.jsonDict(errResp)
+        XCTAssertEqual(errObj["ltOk"] as? Bool, false)
+        XCTAssertEqual(errObj["errCode"] as? Int, -1)
+        XCTAssertTrue((errObj["errMsg"] as? String)?.contains("no permission") == true)
+    }
 }
 #endif

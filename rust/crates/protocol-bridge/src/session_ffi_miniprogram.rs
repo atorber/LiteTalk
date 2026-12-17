@@ -239,6 +239,7 @@ mod tests {
                 ..Default::default()
             },
             cache_dir: None,
+            launch_id: None,
         });
         assert_eq!(reply["kind"], "miniprogram_launch");
         let id = reply["sessionId"].as_str().unwrap();

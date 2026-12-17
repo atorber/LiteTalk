@@ -442,19 +442,11 @@ pub fn build_official_wx_config_json(
         // manifest preference in the plan and consistently select a web view
         // in page-level overrides when the archive supplies fallback scripts.
         obj.insert("renderer".to_string(), json!("webview"));
-        fn use_webview(entry: &mut serde_json::Value) {
-            if let Some(renderer) = entry.get_mut("renderer") {
-                if renderer == "skyline" || renderer.get("default").is_some_and(|r| r == "skyline")
-                {
-                    *renderer = json!("webview");
-                }
-            }
-        }
         for key in ["window", "global"] {
             if let Some(item) = obj.get_mut(key) {
-                use_webview(item);
+                force_webview_renderer(item);
                 if let Some(window) = item.get_mut("window") {
-                    use_webview(window);
+                    force_webview_renderer(window);
                 }
             }
         }
@@ -463,12 +455,7 @@ pub fn build_official_wx_config_json(
             for (name, page) in &pkg.config.page {
                 pages.entry(name.clone()).or_insert_with(|| json!(page));
             }
-            for page in pages.values_mut() {
-                use_webview(page);
-                if let Some(window) = page.get_mut("window") {
-                    use_webview(window);
-                }
-            }
+            normalize_webview_renderer_in_page_configs(pages);
         }
         obj.insert("preload".to_string(), json!(false));
         obj.insert("debug".to_string(), json!(false));
@@ -527,6 +514,26 @@ pub fn build_official_wx_config_json(
         }
     }
     val
+}
+
+fn force_webview_renderer(entry: &mut serde_json::Value) {
+    if let Some(renderer) = entry.get_mut("renderer") {
+        if renderer == "skyline" || renderer.get("default").is_some_and(|r| r == "skyline") {
+            *renderer = json!("webview");
+        }
+    }
+}
+
+/// Rewrite Skyline renderer preferences to `"webview"` in merged `pageConfigs`.
+pub fn normalize_webview_renderer_in_page_configs(
+    pages: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    for page in pages.values_mut() {
+        force_webview_renderer(page);
+        if let Some(window) = page.get_mut("window") {
+            force_webview_renderer(window);
+        }
+    }
 }
 
 /// Plan the ordered View-layer scripts for a specific route matching official `WAPCAdapter` rules.

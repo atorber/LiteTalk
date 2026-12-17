@@ -1,4 +1,7 @@
 import ChatCore
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import PencilKit
 import SwiftUI
 import UIKit
 import PhotosUI
@@ -43,20 +46,26 @@ private struct ReturnToLatestOverlay: View {
     let historyNewer: Bool
     let jumping: Bool
     let hasLatest: Bool
+    var newMessageCount: Int = 0
     let action: () -> Void
 
     var body: some View {
         if initialized && !readingSearchTarget && (historyNewer || !scrollState.nearLatest),
            !jumping, hasLatest {
             Button(action: action) {
-                Label(AppLanguage.text("回到最新"), systemImage: "arrow.down")
-                    .font(.footnote.weight(.semibold))
-                    .padding(.horizontal, 13)
-                    .frame(minHeight: 44)
-                    .background(.regularMaterial, in: Capsule())
+                Label(
+                    newMessageCount > 0
+                        ? AppLanguage.text("\(newMessageCount) 条新消息")
+                        : AppLanguage.text("回到最新"),
+                    systemImage: "arrow.down"
+                )
+                .font(.footnote.weight(.semibold))
+                .padding(.horizontal, 13)
+                .frame(minHeight: 44)
+                .foregroundStyle(newMessageCount > 0 ? .white : .teal)
+                .background(newMessageCount > 0 ? AnyShapeStyle(Color.teal) : AnyShapeStyle(.regularMaterial), in: Capsule())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.teal)
             .padding(.trailing, 14)
             .padding(.bottom, 6)
         }
@@ -79,36 +88,42 @@ private struct VisibleHistoryMedia: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         if let workspace, AutomaticMediaItem.supportsVisibleHistory(row) || row.attachedImage?.protectedPacket != nil {
             let hasCachedImage = row.attachedImage != nil
-                && workspace.cachedConversationPicture(row.key, in: store, cachedOnly: true) != nil
+                && workspace.hasPreferredConversationPicture(row.key, in: store, cachedOnly: true)
             let hasCachedPoster = row.attachedVideo != nil
                 && workspace.cachedVideoPoster(row.key, in: store, cachedOnly: true) != nil
-            if hasCachedImage || hasCachedPoster {
-                content
-            } else {
-                let policy = workspace.mediaPolicy
-                let requested = visible && baseEnabled && !scrollState.isScrolling && workspace.phase == .connected ? row : nil
-                content
-                    .mediaRowVisibility { showing in
-                        visible = showing
-                        if !showing { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
-                    }
-                    .task(id: Demand(row: requested, policy: policy)) {
-                        guard !Task.isCancelled else { return }
-                        workspace.withdrawVisibleHistoryMedia(reader: reader, in: store)
-                        guard let requested else { return }
-                        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-                        guard !Task.isCancelled else { return }
-                        await workspace.restoreVisibleCachedMedia(requested.key, in: store)
-                        guard !Task.isCancelled else { return }
+            let policy = workspace.mediaPolicy
+            let networkReady = policy.visiblePolicy.allows(workspace.mediaNetwork, foreground: workspace.appInForeground)
+            let needsLoad = !(hasCachedImage || hasCachedPoster)
+            let requested = needsLoad && visible && baseEnabled && !scrollState.isScrolling && workspace.phase == .connected && workspace.appInForeground ? row : nil
+            content
+                .mediaRowVisibility { showing in
+                    visible = showing
+                    if !showing { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
+                }
+                .task(id: Demand(row: requested, policy: policy, networkReady: networkReady)) {
+                    guard !Task.isCancelled else { return }
+                    workspace.withdrawVisibleHistoryMedia(reader: reader, in: store)
+                    guard let requested else { return }
+                    await workspace.restoreVisibleCachedMedia(requested.key, in: store)
+                    guard !Task.isCancelled else { return }
+                    let restoredImage = requested.attachedImage != nil
+                        && workspace.hasPreferredConversationPicture(requested.key, in: store, cachedOnly: true)
+                    let restoredPoster = requested.attachedVideo != nil
+                        && workspace.cachedVideoPoster(requested.key, in: store, cachedOnly: true) != nil
+                    if restoredImage || restoredPoster { return }
+                    guard networkReady else { return }
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store)
+                }
+                .onChange(of: workspace.automaticMediaWaiting < MediaDownloadPolicy.maxQueued) { _, hasRoom in
+                    // A row that remained visible while the queue was full
+                    // doesn't receive another geometry event.
+                    if hasRoom, networkReady, let requested {
                         workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store)
                     }
-                    .onChange(of: workspace.automaticMediaWaiting < MediaDownloadPolicy.maxQueued) { _, hasRoom in
-                        // A row that remained visible while the queue was full
-                        // doesn't receive another geometry event.
-                        if hasRoom, let requested { workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store) }
-                    }
-                    .onDisappear { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
-            }
+                }
+                .onDisappear { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
         } else {
             content
         }
@@ -117,6 +132,7 @@ private struct VisibleHistoryMedia: ViewModifier {
     private struct Demand: Equatable {
         let row: ChatMessage?
         let policy: MediaDownloadPolicy
+        let networkReady: Bool
     }
 }
 
@@ -246,6 +262,10 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
     let canSend: Bool
     let sceneActive: Bool
     let isReadingForNotification: Bool
+    let multiSelecting: Bool
+    let multiSelectedKeys: Set<MessageKey>
+    let textTranslations: [MessageKey: MessageTranslationStore.EntryState]
+    let voiceTranscripts: [MessageKey: MessageTranslationStore.EntryState]
     let timelineJump: TimelineJump?
     let onRetryHistoryRead: () -> Void
     let onLoadOlder: () -> Void
@@ -321,7 +341,11 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                 recalled: Bool,
                 recallPhase: RecallPhase?,
                 deliveryPhase: DeliveryPhase?,
-                senderName: String?
+                senderName: String?,
+                multiSelecting: Bool,
+                multiSelected: Bool,
+                textTranslation: MessageTranslationStore.EntryState?,
+                voiceTranscript: MessageTranslationStore.EntryState?
             )
             case imageGroup(
                 item: TimelineDisplayItem,
@@ -433,6 +457,7 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
             if oldAllIDs == newAllIDs {
                 fingerprints = newFingerprints
                 if !changedIDs.isEmpty {
+                    for id in changedIDs { heightCache.removeValue(forKey: id) }
                     snapshot.reconfigureItems(changedIDs)
                     dataSource.apply(snapshot, animatingDifferences: false)
                 }
@@ -462,6 +487,7 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                 let existingSet = Set(oldAllIDs)
                 let reconfigureTargets = changedIDs.filter { existingSet.contains($0) }
                 if !reconfigureTargets.isEmpty {
+                    for id in reconfigureTargets { heightCache.removeValue(forKey: id) }
                     snapshot.reconfigureItems(reconfigureTargets)
                 }
 
@@ -494,7 +520,12 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                 scrollToBottom(tableView, animated: false)
                 DispatchQueue.main.async { [weak self, weak tableView] in
                     guard let self, let tableView, !tableView.isDragging, !tableView.isTracking,
-                          self.parent.timelineJump == nil, !self.parent.readingSearchTarget else { return }
+                          !tableView.isDecelerating, self.parent.timelineJump == nil, !self.parent.readingSearchTarget else { return }
+                    self.scrollToBottom(tableView, animated: false)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak tableView] in
+                    guard let self, let tableView, !tableView.isDragging, !tableView.isTracking,
+                          !tableView.isDecelerating, self.parent.timelineJump == nil, !self.parent.readingSearchTarget else { return }
                     self.scrollToBottom(tableView, animated: false)
                 }
             }
@@ -539,7 +570,11 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                     recalled: parent.store.isRecalled(message.serviceKey),
                     recallPhase: parent.store.displayRecall(message.serviceKey),
                     deliveryPhase: parent.store.displayPhase(message),
-                    senderName: parent.store.verifiedSender(message)?.displayName
+                    senderName: parent.store.verifiedSender(message)?.displayName,
+                    multiSelecting: parent.multiSelecting,
+                    multiSelected: parent.multiSelecting && parent.multiSelectedKeys.contains(message.key),
+                    textTranslation: parent.textTranslations[message.key],
+                    voiceTranscript: parent.voiceTranscripts[message.key]
                 )
             case .imageGroup(_, let groupID, let groupMessages, _):
                 let first = groupMessages[0]
@@ -580,6 +615,12 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                 if count > 0 {
                     isApplyingProgrammaticScroll = true
                     tableView.scrollToRow(at: IndexPath(row: count - 1, section: section), at: .bottom, animated: animated)
+                    if !animated {
+                        tableView.layoutIfNeeded()
+                        let minOffset = -tableView.adjustedContentInset.top
+                        let maxOffset = max(minOffset, tableView.contentSize.height + tableView.adjustedContentInset.bottom - tableView.bounds.height)
+                        tableView.setContentOffset(CGPoint(x: tableView.contentOffset.x, y: maxOffset), animated: false)
+                    }
                     isApplyingProgrammaticScroll = false
                     return
                 }
@@ -887,7 +928,8 @@ private struct AutomaticMediaActivitySection: View {
 
     var body: some View {
         let rows = workspace.automaticMediaActivity.rows(for: key).filter {
-            !$0.id.isPicturePreview || workspace.cachedConversationPicture(key, in: store, cachedOnly: true) == nil
+            if $0.id.isPicturePreview || $0.id.kind == .moviePoster { return false }
+            return true
         }
         Group {
             ForEach(rows) { row in
@@ -917,21 +959,55 @@ private struct AutomaticMediaActivitySection: View {
 
 private struct InlinePictureBubbleSlot: View {
     let key: MessageKey
+    let attached: AttachedPicture
     let store: DemoStore
     let workspace: NativeWorkspace?
     let scrollState: TimelineScrollState
     let onOpen: () -> Void
+    @Environment(\.scenePhase) private var scene
+    @State private var reader = UUID()
 
     var body: some View {
+        let reserved = ConversationMediaTileSize.fitting(
+            width: attached.thumbWidth ?? 0,
+            height: attached.thumbHeight ?? 0
+        )
+        let activity = workspace?.automaticMediaActivity.rows(for: key).first { $0.id.isPicturePreview }
+        let isLoading = activity.map {
+            switch $0.phase {
+            case .fetching, .receiving, .verifying: return true
+            case .unavailable, .connectionLimit: return false
+            }
+        } ?? false
+        let progress: Double? = activity.flatMap {
+            if case .receiving(let bytes, let total) = $0.phase, total > 0 {
+                return min(1, Double(bytes) / Double(total))
+            }
+            return nil
+        }
+        let failed = activity?.phase == .unavailable
+
         Button(action: onOpen) {
             if let picture = workspace?.cachedConversationPicture(key, in: store, cachedOnly: true) {
                 InlineConversationPicture(picture: picture, scrollState: scrollState)
             } else {
-                InlineMediaPlaceholder(title: "图片", symbol: "photo")
+                InlineMediaPlaceholder(
+                    title: "图片",
+                    symbol: "photo",
+                    size: reserved,
+                    isLoading: isLoading,
+                    progress: progress,
+                    failed: failed,
+                    onRetry: failed ? {
+                        guard scene == .active else { return }
+                        _ = workspace?.retryPicturePreview(key, reader: reader, in: store)
+                    } : nil
+                )
             }
         }
         .buttonStyle(.plain)
         .accessibilityLabel("查看图片")
+        .onDisappear { workspace?.withdrawVisibleHistoryMedia(reader: reader, in: store) }
     }
 }
 
@@ -943,9 +1019,38 @@ private struct InlineVideoBubbleSlot: View {
     let onOpen: () -> Void
 
     var body: some View {
+        let reserved = ConversationMediaTileSize.fitting(
+            width: video.thumbWidth ?? 0,
+            height: video.thumbHeight ?? 0
+        )
+        let activity = workspace?.automaticMediaActivity.rows(for: key).first {
+            if case .movie = $0.id.kind { return true }
+            return $0.id.kind == .moviePoster
+        }
+        let isLoading = activity.map {
+            switch $0.phase {
+            case .fetching, .receiving, .verifying: return true
+            case .unavailable, .connectionLimit: return false
+            }
+        } ?? false
+        let progress: Double? = activity.flatMap {
+            if case .receiving(let bytes, let total) = $0.phase, total > 0 {
+                return min(1, Double(bytes) / Double(total))
+            }
+            return nil
+        }
+        let hasCachedCopy = video.copies.contains { workspace?.cachedVideo(key, kind: $0.kind) != nil }
         Button(action: onOpen) {
-            VideoCard(video: video, note: AppLanguage.text("轻点播放"), enabled: true,
-                      poster: workspace?.cachedVideoPoster(key, in: store, cachedOnly: true))
+            VideoCard(
+                video: video,
+                note: AppLanguage.text("轻点播放"),
+                enabled: true,
+                poster: workspace?.cachedVideoPoster(key, in: store, cachedOnly: true),
+                reservedSize: reserved,
+                isLoading: isLoading,
+                progress: progress,
+                cached: hasCachedCopy
+            )
         }
         .buttonStyle(.plain)
     }
@@ -1230,6 +1335,47 @@ private struct ConversationScreen: View {
     @State private var attachmentReview: ConversationAttachmentDraft?
     @State private var reviewedComposerText: ConversationComposerDraft?
     @State private var attachmentSendTask: Task<Void, Never>?
+    @State private var bizProfile: BizProfilePayload?
+    @State private var bizShowKeyboard = false
+    @State private var bizOpenURL: URL?
+    @State private var showWeRunFromBiz = false
+    @State private var showMyWeRunHome = false
+    @State private var bizActionNotice: String?
+
+    private var isOfficialAccountChat: Bool {
+        chat.id.hasPrefix("gh_")
+    }
+
+    private var resolvedConversationTitle: String {
+        let base = store.currentTitle(chat)
+        if isOfficialAccountChat, base == chat.id,
+           let nick = bizProfile?.nickname?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !nick.isEmpty {
+            return nick
+        }
+        return base
+    }
+
+    private var effectiveBizMenus: [BizMenuButtonPayload] {
+        if let menus = bizProfile?.menuButtons, !menus.isEmpty {
+            return menus
+        }
+        if chat.id == "gh_43f2581f6fd6" {
+            return [
+                BizMenuButtonPayload(
+                    id: 1,
+                    buttonType: 2,
+                    name: AppLanguage.text("步数排行榜"),
+                    key: "werun_rank",
+                    value: "werun://rank",
+                    actType: 0,
+                    nativeUrl: nil,
+                    subButtons: []
+                ),
+            ]
+        }
+        return []
+    }
     @State private var attachmentError: String?
     @State private var photoImportID: UUID?
     @State private var openingPhoto = false
@@ -1242,6 +1388,8 @@ private struct ConversationScreen: View {
     @State private var linkToOpen: ChatWebLink?
     @State private var opensArticleReader = false
     @State private var miniProgramToOpen: MiniProgramLaunchInfo?
+    @State private var tingCategoryToOpen: TingCardPayload?
+    @StateObject private var cardTingPlayer = TingAudioPlayerController()
     @State private var forwardedSelection: ForwardedSelection?
     @State private var plainForwardSelection: PlainForwardSelection?
     @State private var avatarProfile: Chat?
@@ -1283,6 +1431,85 @@ private struct ConversationScreen: View {
     @State private var paymentSelection: PaymentSelection?
     @State private var groupNoteEditorTarget: GroupNoteEditorTarget?
     @State private var batchExportTarget: BatchExportTarget?
+    @State private var multiSelecting = false
+    @State private var multiSelectedKeys: Set<MessageKey> = []
+    @State private var entryUnreadCount = 0
+    @State private var entryJumpTarget: (key: MessageKey, label: String)?
+    @State private var translationStore = MessageTranslationStore()
+    @State private var showLocationPicker = false
+    @State private var showLiveLocation = false
+    @State private var ocrTargetImage: OCRImageTarget?
+    @State private var pinnedTopNotice: String?
+    @State private var pinnedTopMessages: [ChatRoomTopMsgItem] = []
+    @State private var showPinnedSheet = false
+    @State private var showMultiSearch = false
+    @State private var remindTargetMessage: ChatMessage?
+    @State private var remindNotice: String?
+
+    private struct OCRImageTarget: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+
+    private struct ConversationMobileFeatureSheets: ViewModifier {
+        let chatID: String
+        let store: DemoStore
+        let native: NativeWorkspace?
+        @Binding var showLocationPicker: Bool
+        @Binding var showLiveLocation: Bool
+        @Binding var ocrTargetImage: OCRImageTarget?
+        @Binding var pinnedTopNotice: String?
+        @Binding var locationNotice: String?
+
+        func body(content: Content) -> some View {
+            content
+                .sheet(isPresented: $showLocationPicker) {
+                    LocationPickerSheet(recipient: chatID, workspace: native) { _, poi in
+                        locationNotice = AppLanguage.text("已发送位置：\(poi.name) · \(poi.address)")
+                    }
+                }
+                .sheet(isPresented: $showLiveLocation) {
+                    LiveLocationSessionSheet(chatID: chatID, workspace: native, store: store)
+                }
+                .sheet(item: $ocrTargetImage) { target in
+                    ImageOCRTranslateSheet(image: target.image, workspace: native)
+                }
+                .alert(AppLanguage.text("群置顶"), isPresented: Binding(
+                    get: { pinnedTopNotice != nil },
+                    set: { if !$0 { pinnedTopNotice = nil } }
+                )) {
+                    Button(AppLanguage.text("好"), role: .cancel) { pinnedTopNotice = nil }
+                } message: {
+                    Text(pinnedTopNotice ?? "")
+                }
+        }
+    }
+    private func reloadPinnedTopMessages() async {
+        guard chat.group, let native else {
+            pinnedTopMessages = []
+            return
+        }
+        let roomID = chat.id
+        if case .success(let reply) = await native.callMobileFeature(
+            "chatroom_top_msg_detail",
+            params: ["room": roomID, "top_ids": [Int]()]
+        ), roomID == chat.id {
+            pinnedTopMessages = reply.topMessages ?? []
+        }
+    }
+
+    private func pinnedSenderName(_ item: ChatRoomTopMsgItem) -> String {
+        let id = item.sender
+        if id.isEmpty { return AppLanguage.text("群成员") }
+        if id == native?.account { return AppLanguage.text("我") }
+        if let member = store.roster(for: chat.id)?.members.first(where: { $0.id == id }),
+           !member.displayName.isEmpty {
+            return member.displayName
+        }
+        return id.hasPrefix("wxid_") ? AppLanguage.text("群成员") : id
+    }
+
+    @State private var unreadWhileScrolledUp = 0
     @FocusState private var composerFocused: Bool
 
     private struct BatchExportTarget: Identifiable {
@@ -1621,7 +1848,7 @@ private struct ConversationScreen: View {
         }
         historyNeedsRefresh = false
         if !historyLoaded {
-            if let target = initialSearchTarget ?? store.savedReadingTarget(in: chat.id), !store.isRecalled(target) {
+            if let target = initialSearchTarget, !store.isRecalled(target) {
                 requestHistory(.around(target)) { window in
                     history.reset(window.rows, older: window.hasOlder, newer: window.hasNewer)
                     didLoadFirstHistory()
@@ -1820,6 +2047,10 @@ private struct ConversationScreen: View {
             canSend: canSend,
             sceneActive: scenePhase == .active,
             isReadingForNotification: isReadingForNotification,
+            multiSelecting: multiSelecting,
+            multiSelectedKeys: multiSelectedKeys,
+            textTranslations: translationStore.textTranslations,
+            voiceTranscripts: translationStore.voiceTranscripts,
             timelineJump: timelineJump,
             onRetryHistoryRead: updateHistory,
             onLoadOlder: {
@@ -1844,19 +2075,37 @@ private struct ConversationScreen: View {
                 }
             },
             renderSingle: { message, anchor in
+                let rowView: AnyView
                 if store.isRecalled(message.serviceKey) {
-                    return AnyView(recalledConversationBubble(message))
+                    rowView = AnyView(recalledConversationBubble(message))
                 } else if message.isSystemNotice {
-                    return AnyView(systemNoticeRow(message, highlighted: anchor == message.key || highlightedOrigin == message.id))
+                    rowView = AnyView(systemNoticeRow(message, highlighted: anchor == message.key || highlightedOrigin == message.id))
                 } else {
-                    return AnyView(conversationBubble(message, history: history, searchAnchor: anchor))
+                    rowView = AnyView(conversationBubble(message, history: history, searchAnchor: anchor))
                 }
+                if multiSelecting {
+                    let selected = multiSelectedKeys.contains(message.key)
+                    return AnyView(
+                        HStack(spacing: 10) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(selected ? Color.teal : Color.secondary)
+                            rowView
+                                .allowsHitTesting(false)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            toggleMultiSelection(message.key)
+                        }
+                    )
+                }
+                return rowView
             },
             renderImageGroup: { groupID, groupMessages, anchor in
                 AnyView(imageGroupRow(groupID: groupID, messages: groupMessages, searchAnchor: anchor))
             }
         )
-        .background(AppPalette.chatCanvas)
+        .background(ChatWallpaperStore.shared.wallpaperView(for: chat.id))
         .onChange(of: history, initial: true) { _, nextHistory in
             let nextStart = store.usesIndexedHistory ? 0 : timeline.start(in: nextHistory)
             cachedTimelineItems = groupedTimelineItems(rows: nextHistory, startIndex: nextStart)
@@ -1883,17 +2132,47 @@ private struct ConversationScreen: View {
         }
         .onChange(of: chat.id) { _, _ in
             probedMediaGroupKeys.removeAll()
+            multiSelecting = false
+            multiSelectedKeys.removeAll()
+            entryJumpTarget = nil
+            unreadWhileScrolledUp = 0
+        }
+        .task(id: chat.id) {
+            if chat.id.hasSuffix("@kefu.openim") && store.currentTitle(chat) == chat.id {
+                native?.prioritizeContactName(chat, in: store)
+            }
+            if let native, native.phase == .connected,
+               !chat.isFileTransfer,
+               chat.id.caseInsensitiveCompare(native.account) != .orderedSame,
+               Chat.builtinFallback(for: chat.id) == nil,
+               !Chat.isServerAvatarBuiltinPeer(chat.id) {
+                native.schedulePeerStatusCheck([chat.id])
+            }
+            if isOfficialAccountChat, let native, native.phase == .connected {
+                if case .success(let reply) = await native.callMobileFeature("biz_profile_v2", params: [
+                    "biz_username": chat.id,
+                    "page_size": 1,
+                ]), let profile = reply.bizProfile {
+                    bizProfile = profile
+                    store.applyBusinessFollowStatus(chat.id, subscribed: profile.isSubscribed)
+                }
+            }
         }
         .task(id: history.isEmpty) {
             guard !Task.isCancelled, canView, !timeline.initialized, !history.isEmpty else { return }
-            let saved = readingSearchTarget ? nil : store.conversationReadingAnchor(in: chat.id, history: history)
-            timeline.open(history, focus: searchAnchor ?? saved)
+            timeline.open(history, focus: searchAnchor)
             if let searchAnchor {
                 positionTimeline(at: searchAnchor, in: history, placement: .center, animated: false)
-            } else if let saved {
-                positionTimeline(at: saved, in: history, placement: .top, animated: false)
             } else if !readingSearchTarget, let latest {
                 positionTimeline(at: latest, in: history, placement: .latest, animated: false)
+            }
+            if !readingSearchTarget && entryUnreadCount > 0 && entryJumpTarget == nil {
+                if let mentionKey = store.firstUnreadMentionKey(in: chat.id, unreadCount: entryUnreadCount, history: history) {
+                    entryJumpTarget = (mentionKey, AppLanguage.text("有人@我"))
+                } else if entryUnreadCount >= 8,
+                          let unreadKey = store.firstUnreadMessageKey(in: chat.id, unreadCount: entryUnreadCount, history: history) {
+                    entryJumpTarget = (unreadKey, AppLanguage.text("\(entryUnreadCount) 条新消息"))
+                }
             }
         }
         .onChange(of: searchAnchor) { _, key in
@@ -1901,9 +2180,49 @@ private struct ConversationScreen: View {
             positionTimeline(at: key, in: history, placement: .center, animated: false)
         }
         .onChange(of: latest) { previous, key in
-            guard !scrollState.isScrolling, timeline.initialized, !readingSearchTarget, timelineJump == nil, let key,
+            guard timeline.initialized, !readingSearchTarget, let key else { return }
+            if !scrollState.nearLatest {
+                if previous != nil, history.last?.outgoing == false {
+                    unreadWhileScrolledUp += 1
+                }
+                return
+            }
+            guard !scrollState.isScrolling, timelineJump == nil,
                   scrollState.edge.shouldFollow(from: previous) else { return }
             positionTimeline(at: key, in: history, placement: .latest, animated: true)
+        }
+        .onChange(of: scrollState.nearLatest) { _, near in
+            if near { unreadWhileScrolledUp = 0 }
+        }
+        .overlay(alignment: .topTrailing) {
+            if let target = entryJumpTarget, timeline.initialized, !readingSearchTarget {
+                HStack(spacing: 6) {
+                    Button {
+                        highlightedOrigin = target.key.serverOrLocalID
+                        positionTimeline(at: target.key, in: history, placement: .top, animated: true)
+                        entryJumpTarget = nil
+                    } label: {
+                        Label(target.label, systemImage: "arrow.up")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.teal)
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        entryJumpTarget = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.regularMaterial, in: Capsule())
+                .shadow(radius: 2)
+                .padding(.trailing, 14)
+                .padding(.top, 10)
+            }
         }
         .overlay(alignment: .bottomTrailing) {
             ReturnToLatestOverlay(
@@ -1912,8 +2231,10 @@ private struct ConversationScreen: View {
                 readingSearchTarget: readingSearchTarget,
                 historyNewer: historyNewer,
                 jumping: timelineJump != nil,
-                hasLatest: latest != nil
+                hasLatest: latest != nil,
+                newMessageCount: unreadWhileScrolledUp
             ) {
+                unreadWhileScrolledUp = 0
                 returnToLatest(history, endingSearch: false)
             }
         }
@@ -1922,8 +2243,8 @@ private struct ConversationScreen: View {
                 GroupVoicePicker(workspace: native, store: store, chat: chat)
             }
         }
-        .sheet(isPresented: Binding(get: { galleryEntry != nil }, set: { if !$0 { galleryEntry = nil } }),
-               onDismiss: {
+        .fullScreenCover(isPresented: Binding(get: { galleryEntry != nil }, set: { if !$0 { galleryEntry = nil } }),
+                         onDismiss: {
             let origin = galleryOrigin
             galleryOrigin = nil
             guard let origin, canView, scenePhase == .active,
@@ -1947,6 +2268,9 @@ private struct ConversationScreen: View {
             }
         }
         .onAppear {
+            if entryUnreadCount == 0 {
+                entryUnreadCount = store.unread(in: chat.id)
+            }
             if !restoredComposerDraft { restoreComposerDraft() }
             syncTypingContext()
             isReadingForNotification = true
@@ -1980,6 +2304,8 @@ private struct ConversationScreen: View {
             updateNotificationReader()
             if scenePhase != .active {
                 attemptedRead = nil
+                multiSelecting = false
+                multiSelectedKeys.removeAll()
                 if isReadingForNotification { saveComposerDraft() }
                 saveReadingPosition()
                 pending = nil
@@ -1989,9 +2315,44 @@ private struct ConversationScreen: View {
                 unavailableCloudFavorite = false
             }
         }
-        .navigationTitle(remoteTypingTitle ?? store.currentTitle(chat))
+        .navigationTitle(remoteTypingTitle ?? resolvedConversationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if isOfficialAccountChat, let native {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        OfficialAccountProfileView(
+                            bizUsername: chat.id,
+                            displayTitle: resolvedConversationTitle,
+                            workspace: native,
+                            store: store
+                        )
+                    } label: {
+                        Label(AppLanguage.text("公众号资料"), systemImage: "person")
+                    }
+                }
+            }
+            if remoteTypingTitle == nil && (chat.id.hasSuffix("@kefu.openim") || chat.id.hasSuffix("@openim")) {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text(store.currentTitle(chat))
+                            .font(.headline)
+                            .lineLimit(1)
+                        WeComBadge(
+                            corpName: store.snapshot.directory?.contacts[chat.id]?.corpName,
+                            fallback: chat.id.hasSuffix("@kefu.openim") ? "微信客服" : "企业微信"
+                        )
+                    }
+                }
+            }
+            if multiSelecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(AppLanguage.text("取消")) {
+                        multiSelecting = false
+                        multiSelectedKeys.removeAll()
+                    }
+                }
+            }
             if let native, native.voiceDialSelection(for: chat, in: store) != nil {
                 ToolbarItem(placement: .topBarTrailing) {
                     VoiceDialButton(workspace: native, store: store, chat: chat, iconOnly: true)
@@ -2028,6 +2389,17 @@ private struct ConversationScreen: View {
                         }
                     }
                     if store.canReadLocalThread(chat.id) {
+                        Button {
+                            composerFocused = false
+                            showMultiSearch = true
+                        } label: {
+                            Label(AppLanguage.text("多维查找聊天内容"), systemImage: "magnifyingglass")
+                        }
+                        NavigationLink {
+                            ChatWallpaperPickerView(threadID: chat.id)
+                        } label: {
+                            Label(AppLanguage.text("当前聊天背景"), systemImage: "photo.on.rectangle.angled")
+                        }
                         NavigationLink {
                             ConversationMediaShelf(chat: chat, store: store, workspace: native) { thread, key in
                                 Conversation(chat: thread, store: store, native: native, initialSearchTarget: key)
@@ -2077,6 +2449,16 @@ private struct ConversationScreen: View {
                             .disabled(!canSend)
                         }
                     }
+                    Button {
+                        composerFocused = false
+                        showLocationPicker = true
+                    } label: { Label(AppLanguage.text("发送位置"), systemImage: "mappin.and.ellipse") }
+                    .disabled(!canSend)
+                    Button {
+                        composerFocused = false
+                        showLiveLocation = true
+                    } label: { Label(AppLanguage.text("共享实时位置"), systemImage: "location.circle") }
+                    .disabled(!canSend)
                     Button {
                         composerFocused = false
                         chooseSticker = true
@@ -2273,44 +2655,108 @@ private struct ConversationScreen: View {
                         }
                     }
                 }
-                ConversationComposerInputSection(
-                    chat: chat,
-                    store: store,
-                    native: native,
-                    canSend: canSend,
-                    scenePhase: scenePhase,
-                    isReadingForNotification: isReadingForNotification,
-                    restoredComposerDraft: restoredComposerDraft,
-                    importing: importing,
-                    openingPhoto: openingPhoto,
-                    importingVideo: importingVideo,
-                    importingFile: importingFile,
-                    hasAttachmentSendTask: attachmentSendTask != nil,
-                    hasVoiceSendTask: voiceSendTask != nil,
-                    typeSize: typeSize,
-                    quoting: quoting,
-                    mentioning: mentioning,
-                    mentioningEveryone: mentioningEveryone,
-                    composerDraft: composerDraft,
-                    selectedPhotos: $selectedPhotos,
-                    chooseMembers: $chooseMembers,
-                    chooseSticker: $chooseSticker,
-                    recordingVoice: $recordingVoice,
-                    confirmReloadComposer: $confirmReloadComposer,
-                    composerFocused: $composerFocused,
-                    permitsCombinedText: permitsCombinedText,
-                    importProviders: importProviders,
-                    sendAttachmentsFromComposer: sendAttachmentsFromComposer,
-                    prepareTextSend: { text in
-                        typingController?.onMessageSent(sentText: true)
-                        prepare(.compose(text.text, text.quote, text.mentions, everyone: text.mentionEveryone))
-                    },
-                    saveComposerDraft: saveComposerDraft
-                )
+                if multiSelecting {
+                    multiSelectToolBar
+                } else if isOfficialAccountChat && !effectiveBizMenus.isEmpty && !bizShowKeyboard {
+                    OfficialAccountBottomMenuBar(
+                        buttons: effectiveBizMenus,
+                        onSelect: { button in
+                            handleBizMenuTap(button)
+                        },
+                        onShowKeyboard: {
+                            bizShowKeyboard = true
+                        }
+                    )
+                } else {
+                    HStack(alignment: .bottom, spacing: 6) {
+                        if isOfficialAccountChat && !effectiveBizMenus.isEmpty {
+                            Button {
+                                composerFocused = false
+                                bizShowKeyboard = false
+                            } label: {
+                                Image(systemName: "line.3.horizontal.circle")
+                                    .font(.title3.weight(.semibold))
+                                    .frame(minWidth: 36, minHeight: 44)
+                            }
+                            .accessibilityLabel(AppLanguage.text("切换到自定义菜单"))
+                        }
+                        ConversationComposerInputSection(
+                            chat: chat,
+                            store: store,
+                            native: native,
+                            canSend: canSend,
+                            scenePhase: scenePhase,
+                            isReadingForNotification: isReadingForNotification,
+                            restoredComposerDraft: restoredComposerDraft,
+                            importing: importing,
+                            openingPhoto: openingPhoto,
+                            importingVideo: importingVideo,
+                            importingFile: importingFile,
+                            hasAttachmentSendTask: attachmentSendTask != nil,
+                            hasVoiceSendTask: voiceSendTask != nil,
+                            typeSize: typeSize,
+                            quoting: quoting,
+                            mentioning: mentioning,
+                            mentioningEveryone: mentioningEveryone,
+                            composerDraft: composerDraft,
+                            selectedPhotos: $selectedPhotos,
+                            chooseMembers: $chooseMembers,
+                            chooseSticker: $chooseSticker,
+                            recordingVoice: $recordingVoice,
+                            confirmReloadComposer: $confirmReloadComposer,
+                            composerFocused: $composerFocused,
+                            permitsCombinedText: permitsCombinedText,
+                            importProviders: importProviders,
+                            sendAttachmentsFromComposer: sendAttachmentsFromComposer,
+                            prepareTextSend: { text in
+                                typingController?.onMessageSent(sentText: true)
+                                prepare(.compose(text.text, text.quote, text.mentions, everyone: text.mentionEveryone))
+                            },
+                            saveComposerDraft: saveComposerDraft
+                        )
+                    }
+                }
             }
             .padding(.horizontal)
             .padding(.vertical, 7)
             .background(.thinMaterial)
+            .navigationDestination(isPresented: $showWeRunFromBiz) {
+                CardAndWeRunPanel(store: store, workspace: native)
+            }
+            .navigationDestination(item: $tingCategoryToOpen) { card in
+                TingCategoryDetailView(card: card, workspace: native, player: cardTingPlayer)
+            }
+            .navigationDestination(isPresented: $showMyWeRunHome) {
+                WeRunUserHomeView(
+                    target: WeRunHomeNavTarget(
+                        username: store.snapshot.account,
+                        displayName: native?.accountDisplayName ?? store.snapshot.account,
+                        initialSteps: 0,
+                        initialRank: 0,
+                        initialLikeCount: 0,
+                        initialIsLiked: false,
+                        initialCoverUrl: nil,
+                        rankId: nil,
+                        initialDonationUrl: nil
+                    ),
+                    store: store,
+                    workspace: native
+                )
+            }
+            .sheet(item: $bizOpenURL) { url in
+                WeChatWebViewerSheet(initialURL: url, workspace: native)
+            }
+            .alert(
+                AppLanguage.text("公众号菜单"),
+                isPresented: Binding(
+                    get: { bizActionNotice != nil },
+                    set: { if !$0 { bizActionNotice = nil } }
+                )
+            ) {
+                Button(AppLanguage.text("知道了"), role: .cancel) { bizActionNotice = nil }
+            } message: {
+                Text(bizActionNotice ?? "")
+            }
             .overlay(alignment: .top) {
                 if attachmentDropTarget {
                     Label("松开以添加到附件草稿", systemImage: "paperclip")
@@ -2323,9 +2769,15 @@ private struct ConversationScreen: View {
             }
             .onDrop(of: ProviderAttachmentBatch.contentTypes, isTargeted: $attachmentDropTarget, perform: importProviders)
             } else {
+                let businessKind = store.snapshot.directory?.contacts[chat.id]?.businessKind
+                let isOfficialOrService = businessKind == .service || businessKind == .official ||
+                    ConversationCategory.peerFamily(chat.id) == 3 || chat.id == "weixinguanhaozhushou"
+                let removedLabel = isOfficialOrService
+                    ? "未关注该服务号/公众号，仍可查看推送消息"
+                    : "已移出通讯录，仍可查看聊天记录"
                 Label(chat.group
                       ? (store.isGroupDeparted(chat.id) ? "已退出群聊，仍可查看本机聊天记录" : "退出结果待核对，暂不发送新消息")
-                      : (store.isContactRemoved(chat.id) ? "已移出通讯录，仍可查看聊天记录" : "删除结果待确认，暂不发送新消息"),
+                      : (store.isContactRemoved(chat.id) ? removedLabel : "删除结果待确认，暂不发送新消息"),
                       systemImage: "text.bubble")
                     .font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 44)
@@ -2443,6 +2895,33 @@ private struct ConversationScreen: View {
                 }
             }
         }
+        .modifier(ConversationMobileFeatureSheets(
+            chatID: chat.id,
+            store: store,
+            native: native,
+            showLocationPicker: $showLocationPicker,
+            showLiveLocation: $showLiveLocation,
+            ocrTargetImage: $ocrTargetImage,
+            pinnedTopNotice: $pinnedTopNotice,
+            locationNotice: $favoriteNotice
+        ))
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if chat.group, !pinnedTopMessages.isEmpty {
+                PinnedMessageBanner(
+                    items: pinnedTopMessages,
+                    name: { pinnedSenderName($0) }
+                ) { showPinnedSheet = true }
+            }
+        }
+        .sheet(isPresented: $showPinnedSheet) {
+            PinnedMessagesSheet(
+                roomID: chat.id,
+                native: native,
+                items: $pinnedTopMessages,
+                name: { pinnedSenderName($0) }
+            )
+        }
+        .task(id: chat.id) { await reloadPinnedTopMessages() }
         .sheet(item: $cardFriendTarget) { target in
             if let native {
                 ContactCardAddFriendSheet(
@@ -2457,22 +2936,7 @@ private struct ConversationScreen: View {
         }
         .alert("发送联系人名片？", isPresented: $confirmSendContactCard, presenting: pendingContactCardTarget) { target in
             Button("发送") {
-                pendingContactCardTarget = nil
-                guard !sendingContactCard, let native, canSend, scenePhase == .active,
-                      let lease = native.connectedInboxLease(store: store) else { return }
-                sendingContactCard = true
-                Task { @MainActor in
-                    defer { sendingContactCard = false }
-                    do {
-                        _ = try await native.sendContactCard(to: chat.id, contactUsername: target.id, store: store, lease: lease)
-                        // Read the account-bound timeline; a receipt is not a saved message.
-                        if scenePhase == .active, canView, store.usesIndexedHistory { updateHistory() }
-                    } catch ContactCardSendIssue.rejected {
-                        linkNotice = "服务端未接受这张名片。"
-                    } catch {
-                        linkNotice = "名片发送未确认，请先查看聊天记录，不要重复发送。"
-                    }
-                }
+                performSendContactCard(target)
             }
             Button(AppLanguage.text("取消"), role: .cancel) {
                 pendingContactCardTarget = nil
@@ -2563,7 +3027,7 @@ private struct ConversationScreen: View {
             }
         }
         .sheet(isPresented: $chooseSticker) {
-            StickerComposePanel(recipient: store.currentTitle(chat), simulated: native == nil, workspace: native) { sticker in
+            StickerComposePanel(recipient: store.currentTitle(chat), chatID: chat.id, simulated: native == nil, workspace: native) { sticker in
                 guard chooseSticker, canSend else { return }
                 chooseSticker = false
                 Task {
@@ -2600,27 +3064,7 @@ private struct ConversationScreen: View {
                 simulated: native == nil,
                 onRecordingChanged: { typingController?.onRecordingChanged($0) }
             ) { recording in
-                guard recordingVoice, canSend, scenePhase == .active, voiceSendTask == nil else { return }
-                typingController?.onMessageSent(sentText: false)
-                recordingVoice = false
-                voiceSendTask = Task {
-                    defer { voiceSendTask = nil }
-                    let driver: any VoiceSubmissionDriver
-                    if let native { driver = native } else { driver = FixtureTextDriver() }
-                    let result = await store.sendVoiceRecording(recording, to: chat.id,
-                                                                confirmedRecipient: chat.id, using: driver)
-                    if canView { returnToLatest(messages, endingSearch: readingSearchTarget) }
-                    switch result {
-                    case .complete: break
-                    case .notStarted:
-                        voiceStatus = "这次录音没有开始发送，请检查会话或连接状态。"
-                    case .stopped(let confirmed, let total, let uncertain):
-                        let summary = "已确认 \(confirmed)/\(total) 段。"
-                        voiceStatus = summary + (uncertain
-                            ? "有一段结果待确认，后续已停止。请先检查会话，不要重发整段录音。"
-                            : "发送已停止，未处理的语音段不会自动重发。")
-                    }
-                }
+                performSendVoiceRecording(recording)
             }
         }
         .sheet(item: $playingVoice) { selection in
@@ -2664,6 +3108,19 @@ private struct ConversationScreen: View {
         }
         .sheet(isPresented: $chooseMembers) {
             MemberPicker(chat: chat, store: store, workspace: native, chosen: $mentioning, everyone: $mentioningEveryone)
+        }
+        .sheet(isPresented: $showMultiSearch) {
+            ConversationMultiSearchSheet(chat: chat, messages: messages, store: store)
+        }
+        .sheet(item: $remindTargetMessage) { msg in
+            MessageRemindPickerSheet(message: msg, chatID: chat.id, workspace: native, store: store) { notice in
+                remindNotice = notice
+            }
+        }
+        .alert(AppLanguage.text("提示"), isPresented: Binding(get: { remindNotice != nil }, set: { if !$0 { remindNotice = nil } })) {
+            Button(AppLanguage.text("好"), role: .cancel) { remindNotice = nil }
+        } message: {
+            Text(remindNotice ?? "")
         }
         return conversationDialogs(for: AnyView(composerView))
     }
@@ -2764,6 +3221,7 @@ private struct ConversationScreen: View {
 
     private func systemNoticeRow(_ message: ChatMessage, highlighted: Bool) -> some View {
         let isPat = message.patNotice != nil || message.systemNoticeType == 10_002 || message.systemNoticeType == 62
+        let isPaymentNotice = message.body.hasPrefix("🧧 ")
         let displayText = message.patNotice.map { store.resolvedPatText($0, in: chat.id) } ?? message.body
         let involvesSelf = message.patNotice.map {
             $0.fromUser == store.snapshot.account || $0.pattedUser == store.snapshot.account
@@ -2773,7 +3231,7 @@ private struct ConversationScreen: View {
                 .font(.footnote.weight(isPat && involvesSelf ? .medium : .regular))
                 .foregroundStyle(isPat && involvesSelf ? Color.primary.opacity(0.75) : Color.secondary)
                 .multilineTextAlignment(.center)
-            if !isPat {
+            if !isPat && !isPaymentNotice {
                 messageTimestamp(message.date)
             }
         }
@@ -2828,12 +3286,118 @@ private struct ConversationScreen: View {
                 Label(AppLanguage.text("添加到本机收藏"), systemImage: "bookmark")
             }
         }
+        if message.attachedImage != nil && message.attachedImage?.variants.isEmpty == false {
+            Button {
+                openGallery(message.key)
+            } label: {
+                Label(AppLanguage.text("查看图片"), systemImage: "photo")
+            }
+        } else if message.attachedVideo != nil && message.attachedVideo?.copies.isEmpty == false {
+            Button {
+                openGallery(message.key)
+            } label: {
+                Label(AppLanguage.text("播放视频"), systemImage: "play.rectangle")
+            }
+        }
+        if message.attachedVoice != nil {
+            if translationStore.voiceTranscripts[message.key] != nil {
+                Button {
+                    translationStore.clearVoice(message.key)
+                } label: {
+                    Label(AppLanguage.text("收起转文字"), systemImage: "chevron.up")
+                }
+            }
+            Button {
+                Task {
+                    await translationStore.transcribeVoice(message: message, store: store, workspace: native, localWavURL: nil)
+                }
+            } label: {
+                Label(AppLanguage.text("转文字"), systemImage: "waveform.and.magnifyingglass")
+            }
+        } else if message.attachedImage == nil && message.attachedVideo == nil &&
+                  message.attachedFile == nil && message.attachedSticker == nil &&
+                  message.attachedLink == nil && !message.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if translationStore.textTranslations[message.key] != nil {
+                Button {
+                    translationStore.clearTranslation(message.key)
+                } label: {
+                    Label(AppLanguage.text("收起翻译"), systemImage: "chevron.up")
+                }
+            }
+            Button {
+                Task {
+                    await translationStore.translateText(message: message, workspace: native)
+                }
+            } label: {
+                Label(AppLanguage.text("翻译"), systemImage: "character.bubble")
+            }
+        }
+        if chat.group, let native {
+            Button {
+                Task {
+                    let res = await native.callMobileFeature("chatroom_top_msg", params: [
+                        "room": chat.id,
+                        "pin": true,
+                        "new_msg_id": UInt64(message.id) ?? 0,
+                        "msg_type": 1,
+                        "summary": String(message.body.prefix(80)),
+                        "sender": message.outgoing ? native.account : (message.groupSenderID ?? store.verifiedSender(message)?.id ?? native.account),
+                        "create_time": UInt32(max(0, message.timestamp)),
+                        "msg_str_id": message.id,
+                    ])
+                    switch res {
+                    case .success:
+                        pinnedTopNotice = AppLanguage.text("已将该消息设为群置顶")
+                        await reloadPinnedTopMessages()
+                    case .failure(let err):
+                        pinnedTopNotice = err.message
+                    }
+                }
+            } label: {
+                Label(AppLanguage.text("群置顶"), systemImage: "pin")
+            }
+        }
         if let native, message.threadID == chat.id, cloudFavoriteScope != nil,
            native.cloudFavoriteCopy(for: message, in: store) != nil {
             Button { reviewCloudFavorite(message) } label: {
                 Label("另存到微信云端收藏", systemImage: "bookmark.circle")
             }
             .disabled(native.cloudFavoritesWriting)
+        }
+        if canView, message.threadID == chat.id {
+            Button {
+                composerFocused = false
+                remindTargetMessage = message
+            } label: {
+                Label(AppLanguage.text("稍后提醒"), systemImage: "bell.badge")
+            }
+            if let native, native.phase == .connected,
+               !store.displayBody(message).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    let body = store.displayBody(message)
+                    Task {
+                        switch await native.callMobileFeature("light_tool_action", params: [
+                            "op": "lang_detect",
+                            "text": body,
+                        ]) {
+                        case .success(let reply):
+                            let lang = reply.lightTool?.detectedLang ?? AppLanguage.text("未知")
+                            remindNotice = "\(AppLanguage.text("识别语种"))：\(lang)"
+                        case .failure(let err):
+                            remindNotice = err.message
+                        }
+                    }
+                } label: {
+                    Label(AppLanguage.text("识别语种"), systemImage: "globe.badge.chevron.backward")
+                }
+            }
+            Button {
+                composerFocused = false
+                multiSelectedKeys = [message.key]
+                multiSelecting = true
+            } label: {
+                Label(AppLanguage.text("多选"), systemImage: "checkmark.circle")
+            }
         }
         if let native, canView, store.forwardCandidateLabel(message) != nil {
             Button {
@@ -2967,7 +3531,7 @@ private struct ConversationScreen: View {
                 .background(AppPalette.bubble(outgoing: message.outgoing), in: RoundedRectangle(cornerRadius: 17))
                 messageTimestamp(message.date)
             }
-            if !message.outgoing { Spacer(minLength: 40) }
+            if !message.outgoing, message.applicationMessage?.weRunRankCard == nil { Spacer(minLength: 40) }
         }
     }
 
@@ -2988,6 +3552,110 @@ private struct ConversationScreen: View {
         }
         let title = message.outgoing ? "我" : (store.verifiedSender(message)?.displayName ?? chat.title)
         return Chat(id: targetID, title: title, symbol: "person.fill", tint: chat.tint, group: false)
+    }
+
+    private var multiSelectToolBar: some View {
+        let count = multiSelectedKeys.count
+        return HStack(spacing: 12) {
+            Text(AppLanguage.text("已选 \(count) 项"))
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Spacer()
+            if let native, let scope = native.interactiveSendScope(store: store) {
+                Button {
+                    let candidates = messages.filter {
+                        $0.threadID == chat.id && multiSelectedKeys.contains($0.key) && store.forwardCandidateLabel($0) != nil
+                    }
+                    guard let first = candidates.first else { return }
+                    multiSelecting = false
+                    multiSelectedKeys.removeAll()
+                    plainForwardSelection = .init(id: first.key, scope: scope, candidates: candidates.map(\.key))
+                } label: {
+                    Label(AppLanguage.text("转发"), systemImage: "arrowshape.turn.up.right")
+                        .font(.subheadline)
+                }
+                .disabled(count == 0 || !messages.contains { multiSelectedKeys.contains($0.key) && store.forwardCandidateLabel($0) != nil })
+            }
+            Button {
+                copyMultiSelectedText()
+            } label: {
+                Label(AppLanguage.text("复制"), systemImage: "doc.on.doc")
+                    .font(.subheadline)
+            }
+            .disabled(count == 0)
+            Button {
+                let first = messages.first(where: { multiSelectedKeys.contains($0.key) })?.key
+                multiSelecting = false
+                multiSelectedKeys.removeAll()
+                batchExportTarget = BatchExportTarget(initialSelected: first)
+            } label: {
+                Label(AppLanguage.text("导出"), systemImage: "square.and.arrow.up")
+                    .font(.subheadline)
+            }
+            .disabled(count == 0)
+            if let native, native.phase == .connected {
+                let outgoingServerIds = messages.compactMap { msg -> UInt64? in
+                    let sidStr = msg.overwriteNewMsgId ?? msg.id
+                    guard msg.threadID == chat.id, multiSelectedKeys.contains(msg.key),
+                          msg.outgoing, TextDelivery.validServerID(sidStr),
+                          let sid = UInt64(sidStr) else { return nil }
+                    return sid
+                }
+                if !outgoingServerIds.isEmpty {
+                    Button {
+                        multiSelecting = false
+                        multiSelectedKeys.removeAll()
+                        Task {
+                            switch await native.callMobileFeature("msg_remind_action", params: [
+                                "op": "batch_revoke",
+                                "chat_name": chat.id,
+                                "msg_ids": outgoingServerIds,
+                            ]) {
+                            case .success(let reply):
+                                let n = reply.msgRemind?.revokedCount ?? UInt32(outgoingServerIds.count)
+                                remindNotice = AppLanguage.text("已提交批量撤回（\(n) 条）")
+                            case .failure(let err):
+                                remindNotice = err.message
+                            }
+                        }
+                    } label: {
+                        Label(AppLanguage.text("撤回"), systemImage: "arrow.uturn.backward")
+                            .font(.subheadline)
+                    }
+                }
+            }
+            Button(AppLanguage.text("取消")) {
+                multiSelecting = false
+                multiSelectedKeys.removeAll()
+            }
+            .font(.subheadline.weight(.medium))
+        }
+        .frame(minHeight: 44)
+    }
+
+    private func toggleMultiSelection(_ key: MessageKey) {
+        if multiSelectedKeys.contains(key) {
+            multiSelectedKeys.remove(key)
+        } else if multiSelectedKeys.count < 100 {
+            multiSelectedKeys.insert(key)
+        }
+    }
+
+    private func copyMultiSelectedText() {
+        let selected = messages.filter { $0.threadID == chat.id && multiSelectedKeys.contains($0.key) }
+        var parts: [String] = []
+        for msg in selected {
+            guard let text = store.currentCopyableChatText(for: msg.key) else { continue }
+            let sender = msg.outgoing ? AppLanguage.text("我") : (store.verifiedSender(msg)?.displayName ?? chat.title)
+            parts.append("\(sender):\n\(text)")
+        }
+        if !parts.isEmpty {
+            ChatClipboard.copy(parts.joined(separator: "\n\n"))
+            UIAccessibility.post(notification: .announcement, argument: AppLanguage.text("已复制选中消息"))
+        }
+        multiSelecting = false
+        multiSelectedKeys.removeAll()
     }
 
     private func triggerPat(targetUserID: String, animateKey: MessageKey?) {
@@ -3029,8 +3697,20 @@ private struct ConversationScreen: View {
 
     private func isStandaloneCard(_ message: ChatMessage) -> Bool {
         if message.callHistory != nil || message.isUnsupportedApplicationMessage { return false }
-        if store.sentMediaReference(for: message, cachedOnly: true) != nil { return false }
+        if let ref = store.sentMediaReference(for: message, cachedOnly: true) {
+            return ref.kind == .picture || ref.kind == .video || ref.kind == .sticker
+        }
+        if message.attachedImage != nil && message.attachedImage?.variants.isEmpty == false {
+            return true
+        }
+        if message.attachedVideo != nil && !message.isLocal && message.attachedVideo?.copies.isEmpty == false {
+            return true
+        }
+        if message.attachedSticker != nil && !message.isLocal && message.attachedSticker?.hasRenderableSource == true {
+            return true
+        }
         if message.applicationMessage?.paymentCard != nil { return true }
+        if message.applicationMessage?.weRunRankCard != nil { return true }
         if let app = message.applicationMessage, !app.placeholder, app.subtype == 2000 || app.subtype == 2001 {
             return true
         }
@@ -3049,7 +3729,7 @@ private struct ConversationScreen: View {
             !store.mentionsThisAccount(message)
         return HStack(alignment: .top, spacing: 8) {
             if message.outgoing { Spacer(minLength: 40) }
-            if !message.outgoing, let avatarChat = senderAvatar {
+            if !message.outgoing, message.applicationMessage?.weRunRankCard == nil, let avatarChat = senderAvatar {
                 Avatar(
                     chat: avatarChat,
                     size: 34,
@@ -3075,6 +3755,11 @@ private struct ConversationScreen: View {
                 }
             }
             VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
+                if standalone, let member = store.verifiedSender(message) {
+                    Text(member.displayName)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
                 VStack(alignment: .leading, spacing: 7) {
                     if let preview = store.preview(for: message, cachedOnly: true) {
                         QuotedContext(preview: preview) { id in
@@ -3106,7 +3791,7 @@ private struct ConversationScreen: View {
                         }
                         .buttonStyle(.bordered)
                     }
-                    if let member = store.verifiedSender(message) {
+                    if !standalone, let member = store.verifiedSender(message) {
                         Text(member.displayName).font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
@@ -3132,7 +3817,7 @@ private struct ConversationScreen: View {
                 .padding(.vertical, standalone ? 0 : 10)
                 .background(
                     standalone ? Color.clear : AppPalette.bubble(outgoing: message.outgoing),
-                    in: RoundedRectangle(cornerRadius: standalone ? 10 : 17)
+                    in: RoundedRectangle(cornerRadius: standalone ? 8 : 17, style: .continuous)
                 )
                 .overlay {
                     if !standalone {
@@ -3143,10 +3828,30 @@ private struct ConversationScreen: View {
                 }
                 .overlay {
                     if highlightedOrigin == message.id || searchAnchor == message.key {
-                        RoundedRectangle(cornerRadius: standalone ? 10 : 17)
+                        RoundedRectangle(cornerRadius: standalone ? 8 : 17, style: .continuous)
                             .strokeBorder(Color.teal.opacity(0.7), lineWidth: 1.5)
                             .allowsHitTesting(false)
                     }
+                }
+                if let state = translationStore.voiceTranscripts[message.key] ?? translationStore.textTranslations[message.key] {
+                    let isVoiceBanner = translationStore.voiceTranscripts[message.key] != nil
+                    InlineTranslationBanner(
+                        state: state,
+                        isVoice: isVoiceBanner,
+                        onRetranslate: {
+                            Task {
+                                if isVoiceBanner {
+                                    await translationStore.transcribeVoice(message: message, store: store, workspace: native, localWavURL: nil, forceRefresh: true)
+                                } else {
+                                    await translationStore.translateText(message: message, workspace: native, forceRefresh: true)
+                                }
+                            }
+                        },
+                        onDismiss: {
+                            translationStore.clearVoice(message.key)
+                            translationStore.clearTranslation(message.key)
+                        }
+                    )
                 }
                 if !message.outgoing, !message.isLocal, !store.isRecalled(message.serviceKey),
                    let native, message.attachedFile != nil || message.attachedImage != nil ||
@@ -3202,7 +3907,7 @@ private struct ConversationScreen: View {
                     }
                 }
             }
-            if !message.outgoing { Spacer(minLength: 40) }
+            if !message.outgoing, message.applicationMessage?.weRunRankCard == nil { Spacer(minLength: 40) }
         }
     }
 
@@ -3215,25 +3920,39 @@ private struct ConversationScreen: View {
                 .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
         } else if let record = message.callHistory {
             callHistoryBubble(record)
+        } else if let werunCard = message.applicationMessage?.weRunRankCard {
+            Button {
+                showWeRunFromBiz = true
+            } label: {
+                WeRunRankCardBubbleView(
+                    card: werunCard,
+                    messageTimestamp: message.timestamp,
+                    store: store,
+                    workspace: native
+                )
+            }
+            .buttonStyle(.plain)
         } else if let paymentCard = message.applicationMessage?.paymentCard {
+            let paymentState = store.effectivePaymentState(for: message)
             Button {
                 paymentSelection = PaymentSelection(message: message, card: paymentCard)
             } label: {
                 PaymentCardBubbleView(
                     message: message,
                     card: paymentCard,
-                    state: message.applicationMessage?.paymentState
+                    state: paymentState
                 )
             }
             .buttonStyle(.plain)
         } else if let app = message.applicationMessage, !app.placeholder, app.subtype == 2000 || app.subtype == 2001 {
+            let paymentState = store.effectivePaymentState(for: message)
             let fallbackKind = app.subtype == 2000 ? "transfer" : (app.paymentRole != nil ? "groupAA" : "redPacket")
             let fallbackCard = PaymentCardProjection(
                 kind: fallbackKind,
                 amountText: nil,
                 title: nil,
                 subtitle: nil,
-                initialStatus: app.paymentState?.status ?? 1,
+                initialStatus: paymentState?.status ?? 1,
                 beginTime: nil,
                 invalidTime: nil,
                 groupAARole: app.paymentRole,
@@ -3246,7 +3965,7 @@ private struct ConversationScreen: View {
                 PaymentCardBubbleView(
                     message: message,
                     card: fallbackCard,
-                    state: app.paymentState
+                    state: paymentState
                 )
             }
             .buttonStyle(.plain)
@@ -3294,6 +4013,21 @@ private struct ConversationScreen: View {
                 .accessibilityHint("打开播放页面，不会自动下载")
             } else if card.kind == .channels {
                 ChannelsLinkCardView(card: card, key: message.key, store: store, workspace: native, usesLiveLookup: false)
+            } else if card.kind == .notice,
+                      card.templateCard?.isMeaningful == true || !(card.readerArticles ?? []).isEmpty {
+                LinkCardView(
+                    card: card,
+                    showAction: canView,
+                    onOpenURL: { rawURL, reader in
+                        openCardURL(rawURL, for: message, reader: reader)
+                    },
+                    onOpenMiniProgram: { appID, username, pagePath in
+                        openCardMiniProgram(appID: appID, username: username, pagePath: pagePath, title: card.title)
+                    },
+                    onOpenTingPlaylist: { categoryID, title in
+                        openCardTingPlaylist(categoryID: categoryID, title: title ?? card.title)
+                    }
+                )
             } else if let link = store.webLink(in: message) {
                 VStack(alignment: .leading, spacing: 6) {
                     Button { showWebLink(link) } label: { LinkCardView(card: card, showAction: true) }
@@ -3357,6 +4091,20 @@ private struct ConversationScreen: View {
             ) {
                 miniProgramToOpen = miniLaunch
             }
+        } else if let richCard = message.applicationMessage?.richCard {
+            RichAppCardView(
+                card: richCard,
+                interactive: canView,
+                onOpenURL: { rawURL in
+                    openCardURL(rawURL, for: message, reader: false)
+                },
+                onOpenMiniProgram: { appID, username, pagePath in
+                    openCardMiniProgram(appID: appID, username: username, pagePath: pagePath, title: richCard.title)
+                },
+                onOpenTingPlaylist: { categoryID, title in
+                    openCardTingPlaylist(categoryID: categoryID, title: title ?? richCard.title)
+                }
+            )
         } else if let file = message.attachedFile {
             if file.uploading == true {
                 AttachmentCard(file: file, status: AppLanguage.text("上传中…"), action: nil)
@@ -3372,7 +4120,7 @@ private struct ConversationScreen: View {
                 Label("图片暂不可预览", systemImage: "photo")
                     .foregroundStyle(.secondary)
             } else {
-                InlinePictureBubbleSlot(key: message.key, store: store, workspace: native, scrollState: scrollState) {
+                InlinePictureBubbleSlot(key: message.key, attached: attached, store: store, workspace: native, scrollState: scrollState) {
                     openGallery(message.key)
                 }
             }
@@ -3515,6 +4263,8 @@ private struct ConversationScreen: View {
     private func imageGroupRow(groupID: String, messages: [ChatMessage], searchAnchor: MessageKey?) -> some View {
         let first = messages[0]
         let anchorIndex = searchAnchor.flatMap { anchor in messages.firstIndex(where: { $0.key == anchor }) }
+        let avatarChat = bubbleAvatarChat(for: first)
+        let patTarget = patTargetID(for: first)
         ImageGroupBubble(
             groupID: groupID,
             messages: messages,
@@ -3522,6 +4272,8 @@ private struct ConversationScreen: View {
             highlighted: anchorIndex != nil,
             saving: savingImageGroupID == groupID,
             senderName: store.verifiedSender(first)?.displayName,
+            avatarChat: avatarChat,
+            roomID: chat.group ? chat.id : nil,
             store: store,
             workspace: native,
             canView: canView,
@@ -3546,6 +4298,13 @@ private struct ConversationScreen: View {
                 guard canSend, !target.isLocal else { return }
                 quoting = target.key
                 composerFocused = true
+            },
+            onTapAvatar: {
+                guard canView, scenePhase == .active else { return }
+                avatarProfile = store.profileForIncomingAvatar(first, in: chat)
+            },
+            onPat: patTarget.map { target in
+                { triggerPat(targetUserID: target, animateKey: first.key) }
             }
         )
     }
@@ -3617,6 +4376,46 @@ private struct ConversationScreen: View {
         composerFocused = false
         opensArticleReader = reader && WeChatWebViewer.supportsReader(link.address)
         linkToOpen = link
+    }
+
+    private func openCardURL(_ rawURL: String, for message: ChatMessage, reader: Bool = false) {
+        guard let resolved = LinkCard.webAddress(rawURL) else { return }
+        showWebLink(
+            ChatWebLink(id: message.key, source: .plain(resolved.absoluteString), address: resolved),
+            reader: reader
+        )
+    }
+
+    private func openCardMiniProgram(appID: String?, username: String?, pagePath: String?, title: String?) {
+        guard canView, scenePhase == .active else { return }
+        composerFocused = false
+        miniProgramToOpen = MiniProgramLaunchInfo(
+            appId: appID ?? "",
+            username: username,
+            pagePath: pagePath,
+            scene: chat.group ? MiniProgramScene.groupChatCard.rawValue : MiniProgramScene.singleChatCard.rawValue,
+            title: title,
+            chatPeerId: chat.id,
+            accountUsername: native?.account,
+            accountDisplayName: native?.accountDisplayName
+        )
+    }
+
+    private func openCardTingPlaylist(categoryID: String, title: String?) {
+        guard canView, scenePhase == .active, !categoryID.isEmpty else { return }
+        composerFocused = false
+        tingCategoryToOpen = TingCardPayload(
+            cardId: categoryID,
+            categoryId: categoryID,
+            listenId: nil,
+            title: title ?? "听一听",
+            subTitle: "",
+            coverUrl: nil,
+            cardType: 2,
+            itemCount: 0,
+            isLiked: false,
+            previewTracks: []
+        )
     }
 
 
@@ -3759,6 +4558,63 @@ private struct ConversationScreen: View {
         return body
     }
 
+    private func handleBizMenuTap(_ button: BizMenuButtonPayload) {
+        let lowerVal = button.value.lowercased()
+        let lowerNative = (button.nativeUrl ?? "").lowercased()
+        let lowerEcsNative = (button.ecsNativeUri ?? "").lowercased()
+        if lowerNative.contains("rankmyhomepage")
+            || lowerVal.contains("rankmyhomepage")
+            || lowerEcsNative.contains("rankmyhomepage") {
+            showMyWeRunHome = true
+            return
+        }
+        if lowerNative.contains("devicerankview")
+            || lowerEcsNative.contains("devicerankview")
+            || (chat.id == "gh_43f2581f6fd6" && (
+                button.name.contains("排行") ||
+                button.name.contains("步数") ||
+                lowerVal.contains("rank") ||
+                lowerNative.contains("rank")
+            )) {
+            showWeRunFromBiz = true
+            return
+        }
+        if let launch = button.resolvedMiniProgramLaunch(
+            bizUsername: chat.id,
+            accountUsername: store.snapshot.account,
+            accountDisplayName: native?.accountDisplayName
+        ) {
+            miniProgramToOpen = launch
+            return
+        }
+        if let url = button.resolvedFallbackWebURL {
+            bizOpenURL = url
+            return
+        }
+        if button.buttonType == 5 {
+            bizActionNotice = AppLanguage.text("未能从菜单配置解析到小程序信息（\(button.name)）。")
+            return
+        }
+        guard let native, native.phase == .connected else {
+            bizActionNotice = AppLanguage.text("连接微信账号后可触发公众号菜单命令。")
+            return
+        }
+        Task {
+            let res = await native.callMobileFeature("biz_menu_click", params: [
+                "biz_username": chat.id,
+                "button_id": button.id,
+                "key": button.key,
+                "click_type": 1,
+            ])
+            switch res {
+            case .success:
+                await native.refresh()
+            case .failure(let err):
+                bizActionNotice = err.message
+            }
+        }
+    }
+
     private func syncTypingContext() {
         if typingController == nil {
             typingController = TypingIndicatorController { [weak native] threadID, active, mode in
@@ -3778,6 +4634,50 @@ private struct ConversationScreen: View {
             openAttachmentReview(media)
         } else {
             beginAttachmentSend(media, order: media.items.map(\.id), text: text)
+        }
+    }
+
+    private func performSendContactCard(_ target: Chat) {
+        pendingContactCardTarget = nil
+        guard !sendingContactCard, let native, canSend, scenePhase == .active,
+              let lease = native.connectedInboxLease(store: store) else { return }
+        sendingContactCard = true
+        Task { @MainActor in
+            defer { sendingContactCard = false }
+            do {
+                _ = try await native.sendContactCard(to: chat.id, contactUsername: target.id, store: store, lease: lease)
+                // Read the account-bound timeline; a receipt is not a saved message.
+                if scenePhase == .active, canView, store.usesIndexedHistory { updateHistory() }
+            } catch ContactCardSendIssue.rejected {
+                linkNotice = "服务端未接受这张名片。"
+            } catch {
+                linkNotice = "名片发送未确认，请先查看聊天记录，不要重复发送。"
+            }
+        }
+    }
+
+    private func performSendVoiceRecording(_ recording: VoiceRecording) {
+        guard recordingVoice, canSend, scenePhase == .active, voiceSendTask == nil else { return }
+        typingController?.onMessageSent(sentText: false)
+        recordingVoice = false
+        voiceSendTask = Task {
+            defer { voiceSendTask = nil }
+            let driver: any VoiceSubmissionDriver
+            if let native { driver = native } else { driver = FixtureTextDriver() }
+            let result = await store.sendVoiceRecording(recording, to: chat.id,
+                                                        confirmedRecipient: chat.id, using: driver)
+            if canView { returnToLatest(messages, endingSearch: readingSearchTarget) }
+            switch result {
+            case .complete: break
+            case .notStarted:
+                voiceStatus = "这次录音没有开始发送，请检查会话或连接状态。"
+            case .stopped(let confirmed, let total, let uncertain):
+                let summary = "已确认 \(confirmed)/\(total) 段。"
+                let detail = uncertain
+                    ? "有一段结果待确认，后续已停止。请先检查会话，不要重发整段录音。"
+                    : "发送已停止，未处理的语音段不会自动重发。"
+                voiceStatus = summary + detail
+            }
         }
     }
 
@@ -4059,6 +4959,7 @@ private struct ConversationMediaGallery: View {
     }
     @State private var loaded: GalleryRequest?
     @State private var items: [ConversationMediaEntry] = []
+    @State private var galleryPrefetchReader = UUID()
 
     private func permits(_ candidate: ConversationMediaEntry) -> Bool {
         authorized && entry == candidate &&
@@ -4067,11 +4968,15 @@ private struct ConversationMediaGallery: View {
 
     var body: some View {
         let scope = request
-        Group {
+        ZStack {
+            Color.black.ignoresSafeArea()
             if let entry, permits(entry), let controls = controls(for: entry, scope: scope) {
                 media(entry, controls: controls).id(entry.key)
-            } else { unavailable }
+            } else {
+                unavailable
+            }
         }
+        .preferredColorScheme(.dark)
         .task(id: scope) {
             guard scope.authorized else { items = []; loaded = nil; return }
             let result = try? await store.conversationGallery(in: scope.thread, allowChannels: scope.channels)
@@ -4079,6 +4984,14 @@ private struct ConversationMediaGallery: View {
             items = result ?? []
             loaded = result == nil ? nil : scope
             failedRequest = result == nil ? scope : nil
+        }
+        .task(id: "\(entry?.key.serverOrLocalID ?? "")|\(items.count)|\(loaded == scope)") {
+            guard scope.authorized, loaded == scope, let current = entry,
+                  let index = items.firstIndex(of: current) else { return }
+            workspace?.prefetchGalleryAdjacent(items, around: index, reader: galleryPrefetchReader, in: store)
+        }
+        .onDisappear {
+            workspace?.withdrawVisibleHistoryMedia(reader: galleryPrefetchReader, in: store)
         }
     }
 
@@ -4120,10 +5033,26 @@ private struct ConversationMediaGallery: View {
     }
 
     private var unavailable: some View {
-        NavigationStack {
+        ZStack {
+            Color.black.ignoresSafeArea()
             ContentUnavailableView("媒体已不可查看", systemImage: "lock",
                                    description: Text("原消息可能已撤回，或账户已断开。"))
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+                .foregroundStyle(.white)
+            VStack {
+                HStack {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                Spacer()
+            }
         }
     }
 }
@@ -4173,16 +5102,116 @@ private struct ConversationGalleryControls: View {
     }
 }
 
+private struct WeChatSightPlayIcon: View {
+    var isLoading: Bool = false
+    var progress: Double? = nil
+    var failed: Bool = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(.black.opacity(0.45))
+                .frame(width: 42, height: 42)
+            if failed {
+                Circle()
+                    .strokeBorder(.white.opacity(0.82), lineWidth: 1.5)
+                    .frame(width: 42, height: 42)
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+            } else if isLoading {
+                Circle()
+                    .stroke(.white.opacity(0.28), lineWidth: 2.5)
+                    .frame(width: 36, height: 36)
+                if let progress, progress > 0 {
+                    Circle()
+                        .trim(from: 0, to: CGFloat(min(max(progress, 0.04), 1)))
+                        .stroke(.white, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .frame(width: 36, height: 36)
+                        .rotationEffect(.degrees(-90))
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                }
+            } else {
+                Circle()
+                    .strokeBorder(.white.opacity(0.88), lineWidth: 1.5)
+                    .frame(width: 42, height: 42)
+                Image(systemName: "play.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .offset(x: 1.5)
+            }
+        }
+    }
+}
+
 private struct InlineMediaPlaceholder: View {
     let title: String
     let symbol: String
+    var size: CGSize = ConversationMediaTileSize.defaultPlaceholder
+    var isLoading: Bool = false
+    var progress: Double? = nil
+    var failed: Bool = false
+    var onRetry: (() -> Void)? = nil
 
     var body: some View {
-        Label(title, systemImage: symbol)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .frame(width: ConversationMediaTileSize.landscape.width, height: ConversationMediaTileSize.landscape.height)
-            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+        ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(.secondarySystemFill))
+            if failed {
+                VStack(spacing: 6) {
+                    Image(systemName: "arrow.clockwise.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    if let onRetry {
+                        Button(AppLanguage.text("点击重试"), action: onRetry)
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    } else {
+                        Text(AppLanguage.text("加载失败"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if isLoading {
+                VStack(spacing: 8) {
+                    if let progress, progress > 0 {
+                        ZStack {
+                            Circle()
+                                .stroke(.secondary.opacity(0.25), lineWidth: 3)
+                                .frame(width: 34, height: 34)
+                            Circle()
+                                .trim(from: 0, to: CGFloat(min(1, progress)))
+                                .stroke(Color(red: 0.03, green: 0.76, blue: 0.38), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                                .frame(width: 34, height: 34)
+                                .rotationEffect(.degrees(-90))
+                        }
+                    } else {
+                        ProgressView()
+                            .tint(.secondary)
+                    }
+                    Text(title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Image(systemName: symbol)
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
     }
 }
 
@@ -4205,22 +5234,26 @@ private struct SentMediaInline<Fallback: View>: View {
         let revision: UUID
     }
 
+    private var valid: Bool {
+        allowed && store.permitsSentMedia(reference, cachedOnly: true)
+    }
+
     private var request: LoadID? {
-        guard scene == .active, allowed, store.permitsSentMedia(reference, cachedOnly: true) else { return nil }
+        guard scene == .active, valid else { return nil }
         return .init(reference: reference, revision: store.sentMediaRevision)
     }
 
     var body: some View {
+        let currentMatch = valid && loaded?.reference == reference && loaded?.revision == store.sentMediaRevision
         Group {
-            if let request, request == loaded, let content {
+            if currentMatch, let content {
                 Button(action: open) {
                     switch content {
                     case .image(let frame):
                         InlineConversationPicture(picture: frame)
                             .overlay(alignment: .center) {
                                 if reference.kind == .video {
-                                    Image(systemName: "play.circle.fill").font(.largeTitle)
-                                        .foregroundStyle(.white).shadow(radius: 3)
+                                    WeChatSightPlayIcon(isLoading: false, progress: nil)
                                 }
                             }
                     case .sticker(let frames):
@@ -4239,9 +5272,15 @@ private struct SentMediaInline<Fallback: View>: View {
             }
         }
         .task(id: request) {
+            if !valid {
+                content = nil
+                loaded = nil
+                return
+            }
+            guard let request else { return }
+            if loaded == request, content != nil { return }
             content = nil
             loaded = nil
-            guard let request else { return }
             let ref = request.reference
             let cache = AccountMediaCache.shared
             guard await cache.hasCopy(ref.slot(), format: ref.kind.rawValue), !Task.isCancelled else { return }
@@ -4293,6 +5332,8 @@ private struct SentMediaPreviewPanel: View {
     @State private var voice = VoicePlayer()
     @State private var wave: Data?
     @State private var failed = false
+    @State private var shareStage: AttachmentStaging?
+    @State private var exportStage: AttachmentStaging?
 
     private struct LoadID: Equatable {
         let ref: SentMediaReference
@@ -4321,18 +5362,44 @@ private struct SentMediaPreviewPanel: View {
                     }
                     .buttonStyle(.borderedProminent)
                 } else if let stage {
-                    if QLPreviewController.canPreview(stage.url as NSURL) {
-                        SentQuickLook(stage: stage)
-                    } else {
-                        ShareLink(item: stage.url) { Label("共享文件", systemImage: "square.and.arrow.up") }
-                    }
+                    WeChatFilePreviewContent(
+                        fileURL: stage.url,
+                        fileName: stage.name,
+                        byteCount: stage.expectedBytes > 0 ? stage.expectedBytes : nil,
+                        onOpenExternal: { shareStage = stage },
+                        onSaveToFiles: { exportStage = stage }
+                    )
                 } else {
                     ProgressView()
                 }
             }
-            .navigationTitle(reference.kind.title)
+            .navigationTitle(stage?.name ?? reference.kind.title)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { clear(); dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("完成") { clear(); dismiss() } }
+                if let stage {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button { shareStage = stage } label: {
+                                Label(AppLanguage.text("用其他应用打开"), systemImage: "square.and.arrow.up")
+                            }
+                            Button { exportStage = stage } label: {
+                                Label(AppLanguage.text("保存到「文件」"), systemImage: "folder")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(item: $shareStage) { item in
+            WeChatActivityShareSheet(items: [item.url])
+        }
+        .sheet(item: $exportStage) { item in
+            VerifiedAttachmentExporter(file: item) { _ in
+                exportStage = nil
+            }
         }
         .task(id: request) {
             clear()
@@ -4370,27 +5437,9 @@ private struct SentMediaPreviewPanel: View {
         voice.stop()
         wave = nil
         stage = nil
+        shareStage = nil
+        exportStage = nil
     }
-}
-
-private struct SentQuickLook: UIViewControllerRepresentable {
-    let stage: AttachmentStaging
-    final class Coordinator: NSObject, QLPreviewControllerDataSource {
-        let stage: AttachmentStaging
-        init(_ stage: AttachmentStaging) { self.stage = stage }
-        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
-        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
-            stage.url as NSURL
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { .init(stage) }
-    func makeUIViewController(context: Context) -> QLPreviewController {
-        let controller = QLPreviewController()
-        controller.dataSource = context.coordinator
-        return controller
-    }
-    func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
 }
 
 /// No live download, resending, quoting or link actions for a recalled row.
@@ -4445,6 +5494,8 @@ private struct RecalledCachePanel: View {
     @State private var loading = true
     @State private var player: AVPlayer?
     @State private var audio: AVAudioPlayer?
+    @State private var shareStage: AttachmentStaging?
+    @State private var exportStage: AttachmentStaging?
 
     var body: some View {
         NavigationStack {
@@ -4457,7 +5508,14 @@ private struct RecalledCachePanel: View {
                     switch result {
                     case .video:
                         if let player { VideoPlayer(player: player) }
-                    case .file(let stage): SentQuickLook(stage: stage)
+                    case .file(let stage):
+                        WeChatFilePreviewContent(
+                            fileURL: stage.url,
+                            fileName: stage.name,
+                            byteCount: stage.expectedBytes > 0 ? stage.expectedBytes : nil,
+                            onOpenExternal: { shareStage = stage },
+                            onSaveToFiles: { exportStage = stage }
+                        )
                     case .voice:
                         Button("播放本机语音") {
                             guard scene == .active, workspace.messageInboxForDisplay === store,
@@ -4469,7 +5527,31 @@ private struct RecalledCachePanel: View {
                 }
             }
             .navigationTitle("已撤回 · 本机缓存")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                if case .file(let stage) = result {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button { shareStage = stage } label: {
+                                Label(AppLanguage.text("用其他应用打开"), systemImage: "square.and.arrow.up")
+                            }
+                            Button { exportStage = stage } label: {
+                                Label(AppLanguage.text("保存到「文件」"), systemImage: "folder")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(item: $shareStage) { item in
+            WeChatActivityShareSheet(items: [item.url])
+        }
+        .sheet(item: $exportStage) { item in
+            VerifiedAttachmentExporter(file: item) { _ in
+                exportStage = nil
+            }
         }
         .task(id: scene == .active && workspace.messageInboxForDisplay === store) {
             clear()
@@ -4509,8 +5591,13 @@ private struct InlineConversationPicture: View {
             Image(decorative: picture.images[0], scale: 1)
                 .resizable().scaledToFit()
                 .frame(width: tile.width, height: tile.height)
-                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .accessibilityLabel("图片预览")
         } else {
             TimelineView(.animation(minimumInterval: 1.0 / 30,
@@ -4522,12 +5609,26 @@ private struct InlineConversationPicture: View {
                 Image(decorative: frame, scale: 1)
                     .resizable().scaledToFit()
                     .frame(width: tile.width, height: tile.height)
-                    .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
             }
             .mediaRowVisibility { showing in
                 visible = showing
                 if showing { started = .now }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                Text("GIF")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 4))
+                    .padding(6)
             }
             .onDisappear { visible = false }
             .accessibilityLabel("图片预览")
@@ -4540,6 +5641,15 @@ private struct VideoCard: View {
     let note: String?
     let enabled: Bool
     var poster: CGImage? = nil
+    var reservedSize: CGSize = ConversationMediaTileSize.defaultPlaceholder
+    var isLoading: Bool = false
+    var progress: Double? = nil
+    var cached: Bool = false
+
+    private var sizeLabel: String? {
+        guard let bytes = video.copies.first?.byteCount, bytes > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
 
     var body: some View {
         if let poster {
@@ -4548,19 +5658,54 @@ private struct VideoCard: View {
                 .resizable().scaledToFit()
                 .frame(width: tile.width, height: tile.height)
                 .background(.black.opacity(0.92))
-                .overlay { Image(systemName: "play.circle.fill").font(.largeTitle).foregroundStyle(.white)
-                    .shadow(radius: 3) }
-                .overlay(alignment: .bottomTrailing) {
-                    if let duration = video.durationLabel {
-                        Text(duration).font(.caption.monospacedDigit()).foregroundStyle(.white)
-                            .padding(4).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
-                            .padding(6)
-                    }
+                .overlay {
+                    WeChatSightPlayIcon(isLoading: isLoading, progress: progress)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(alignment: .bottom) {
+                    ZStack(alignment: .bottom) {
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.60)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 32)
+                        HStack(spacing: 4) {
+                            if cached {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.9))
+                            } else if let sizeLabel {
+                                Text(sizeLabel)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.9))
+                            }
+                            Spacer()
+                            if let duration = video.durationLabel {
+                                Text(duration)
+                                    .font(.caption2.monospacedDigit().weight(.medium))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 6)
+                    }
+                    .allowsHitTesting(false)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .accessibilityLabel(["视频", video.durationLabel, note].compactMap { $0 }.joined(separator: "，"))
         } else if enabled {
-            InlineMediaPlaceholder(title: video.durationLabel.map { "视频 · " + $0 } ?? "视频", symbol: "play.rectangle")
+            InlineMediaPlaceholder(
+                title: video.durationLabel.map { "视频 · " + $0 } ?? "视频",
+                symbol: "play.fill",
+                size: reservedSize,
+                isLoading: isLoading,
+                progress: progress
+            )
         } else {
             label
         }
@@ -4659,6 +5804,11 @@ private struct VideoPlaybackPanel: View {
     @State private var exportSelection: StagedVideo?
     @State private var receivedBytes: UInt64 = 0
     @State private var exported = false
+    @State private var showChrome = true
+    @State private var originalKept: Bool?
+    @State private var keepBusy = false
+    @State private var saveToast: String?
+    @State private var dismissDragY: CGFloat = 0
 
     private var available: AttachedVideo? {
         guard permits() else { return nil }
@@ -4668,95 +5818,149 @@ private struct VideoPlaybackPanel: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let video = available,
-                   let copy = video.copies.first(where: { $0.kind == selected }) ?? video.copies.first {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            if video.copies.count > 1 {
-                                Picker("视频版本", selection: Binding {
-                                    copy.kind
-                                } set: { next in
-                                    clear()
-                                    selected = next
-                                }) {
-                                    ForEach(video.copies, id: \.kind) { entry in Text(entry.kind.title).tag(entry.kind) }
-                                }
-                                .pickerStyle(.segmented)
+        let backdropOpacity = max(0.25, 1.0 - Double(abs(dismissDragY)) / 420.0)
+        ZStack {
+            Color.black.opacity(backdropOpacity).ignoresSafeArea()
+            if let video = available,
+               let copy = video.copies.first(where: { $0.kind == selected }) ?? video.copies.first {
+                ZStack {
+                    if let playback {
+                        VideoPlayer(player: playback.player)
+                            .ignoresSafeArea()
+                    } else if !loading, verified == nil, let workspace,
+                              workspace.cachedVideo(key, kind: copy.kind) == nil {
+                        ZStack {
+                            if let poster = workspace.cachedVideoPoster(key, in: store, cachedOnly: true) {
+                                Image(decorative: poster, scale: 1)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
-                            if let playback {
-                                VideoPlayer(player: playback.player)
-                                    .frame(minHeight: 220, maxHeight: 440)
-                                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                            } else if !loading, verified == nil, let workspace,
-                                      workspace.cachedVideo(key, kind: copy.kind) == nil {
-                                VStack(spacing: 10) {
-                                    Text(ByteCountFormatter.string(fromByteCount: Int64(copy.byteCount), countStyle: .file))
-                                        .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                                    VideoStreamPreview(workspace: workspace, source: .message(key, video, copy),
-                                        permits: { permits() && workspace.inbox === store }, download: { load(copy, from: video) })
-                                        .id(copy.kind)
-                                    if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
-                                }
-                                .padding(.vertical, 16)
-                                .frame(maxWidth: .infinity, minHeight: 260)
-                                .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
-                            } else {
-                                VStack(spacing: 12) {
-                                    Image(systemName: "play.rectangle").font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
-                                    Text(failed ? AppLanguage.text("暂时无法下载") : (verified != nil ? AppLanguage.text("已校验，可以保存") : AppLanguage.text("下载后播放"))).font(.headline)
-                                    if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
-                                    Text(ByteCountFormatter.string(fromByteCount: Int64(copy.byteCount), countStyle: .file))
-                                        .font(.subheadline).foregroundStyle(.secondary)
-                                    if loading {
-                                        ProgressView(value: Double(min(receivedBytes, copy.byteCount)), total: Double(copy.byteCount)) {
-                                            Text(receivedBytes < copy.byteCount ? AppLanguage.text("正在下载…") : AppLanguage.text("正在校验…"))
-                                        }
-                                        .padding(.horizontal, 20)
-                                        Button("取消下载", role: .cancel) { clear() }
-                                    } else if verified == nil {
-                                        let cached = workspace?.cachedVideo(key, kind: copy.kind) != nil
-                                        Button(cached ? AppLanguage.text("播放已下载的视频") : (failed ? AppLanguage.text("重试下载") : AppLanguage.text("下载视频"))) { load(copy, from: video) }
-                                            .buttonStyle(.borderedProminent)
-                                            .frame(minHeight: 44)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, minHeight: 260)
-                                .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+                            VStack(spacing: 12) {
+                                VideoStreamPreview(
+                                    workspace: workspace,
+                                    source: .message(key, video, copy),
+                                    autoStart: true,
+                                    poster: workspace.cachedVideoPoster(key, in: store, cachedOnly: true),
+                                    permits: { permits() && workspace.inbox === store },
+                                    download: { load(copy, from: video) }
+                                )
+                                .id(copy.kind)
+                                if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
                             }
-                            if let verified {
-                                Button {
-                                    if available == video && verified.ready { exportSelection = verified }
-                                } label: {
-                                    Label(exported ? AppLanguage.text("已保存 · 再存一份") : AppLanguage.text("保存到「文件」"), systemImage: "square.and.arrow.down")
-                                }
-                                .buttonStyle(.bordered)
-                                if copy.kind == .original, let workspace {
-                                    KeepLocalOriginalButton(staging: verified.staging, url: verified.url, key: key,
-                                                            kind: .originalVideo, store: store, workspace: workspace)
-                                }
-                                if playback != nil, let source = PhotosMediaSource(video: verified) {
-                                    PhotosMediaSaveButton(source: source) {
-                                        scene == .active && available == video && self.verified === verified &&
-                                            playback != nil && exportSelection == nil
-                                    }
-                                    .id(source.id)
-                                }
-                            }
-                            Spacer(minLength: 0)
                         }
-                        .padding()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .offset(y: dismissDragY)
+                        .scaleEffect(max(0.75, 1.0 - abs(dismissDragY) / 700.0))
+                        .gesture(DragGesture(minimumDistance: 20)
+                            .onChanged { value in
+                                let dx = value.translation.width
+                                let dy = value.translation.height
+                                if abs(dy) > abs(dx) {
+                                    dismissDragY = dy
+                                }
+                            }
+                            .onEnded { value in
+                                let dx = value.translation.width
+                                let dy = value.translation.height
+                                if abs(dy) > abs(dx),
+                                   abs(dy) > 105 || abs(value.predictedEndTranslation.height) > 220 {
+                                    dismiss()
+                                    return
+                                }
+                                if let gallery, abs(dx) > abs(dy),
+                                   let direction = ConversationMediaEntry.swipe(
+                                    horizontal: Double(dx), vertical: Double(dy)) {
+                                    gallery.move(direction)
+                                }
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    dismissDragY = 0
+                                }
+                            })
+                    } else {
+                        ZStack {
+                            if let poster = workspace?.cachedVideoPoster(key, in: store, cachedOnly: true) {
+                                Image(decorative: poster, scale: 1)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .opacity(loading ? 0.55 : 0.78)
+                            }
+                            VStack(spacing: 14) {
+                                if loading {
+                                    let fraction = copy.byteCount > 0 ? min(1, Double(receivedBytes) / Double(copy.byteCount)) : nil
+                                    WeChatSightPlayIcon(isLoading: true, progress: fraction)
+                                    Text(receivedBytes < copy.byteCount ? AppLanguage.text("正在下载视频…") : AppLanguage.text("正在校验…"))
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.white)
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(copy.byteCount), countStyle: .file))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.white.opacity(0.75))
+                                    Button(AppLanguage.text("取消下载"), role: .cancel) { clear() }
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 6)
+                                        .background(.white.opacity(0.18), in: Capsule())
+                                } else if verified == nil {
+                                    let cached = workspace?.cachedVideo(key, kind: copy.kind) != nil
+                                    Button { load(copy, from: video) } label: {
+                                        VStack(spacing: 10) {
+                                            WeChatSightPlayIcon(isLoading: false, progress: nil, failed: failed)
+                                            Text(cached ? AppLanguage.text("播放已下载的视频") : (failed ? AppLanguage.text("点击重试下载") : AppLanguage.text("下载视频")))
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.white)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .offset(y: dismissDragY)
+                        .scaleEffect(max(0.75, 1.0 - abs(dismissDragY) / 700.0))
                     }
-                } else {
+
+                    if showChrome && abs(dismissDragY) < 12 {
+                        VStack {
+                            videoTopBar(video: video, currentCopy: copy)
+                            Spacer()
+                            videoBottomBar(video: video, currentCopy: copy)
+                        }
+                        .transition(.opacity)
+                    }
+                }
+            } else {
+                VStack(spacing: 16) {
                     ContentUnavailableView("视频已不可查看", systemImage: "lock")
+                        .foregroundStyle(.white)
+                }
+                .overlay(alignment: .topLeading) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
                 }
             }
-            .safeAreaInset(edge: .top, spacing: 0) { gallery }
-            .navigationTitle("视频")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
+
+            if let saveToast {
+                Text(saveToast)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.78), in: Capsule())
+                    .transition(.opacity)
+                    .zIndex(20)
+            }
         }
+        .preferredColorScheme(.dark)
         .task(id: key) {
             if permits(), enrichMetadata, workspace == nil || workspace?.inbox === store { store.enrichVideo(for: key) }
         }
@@ -4767,6 +5971,15 @@ private struct VideoPlaybackPanel: View {
                   let ready = await workspace.restoreCachedVideo(key, kind: copy.kind, in: store, permits: permits),
                   !Task.isCancelled, !loading, playback == nil, scene == .active, available == video else { return }
             load(copy, from: video, ready: ready)
+        }
+        .task(id: verified?.id) {
+            guard let movie = verified, let workspace,
+                  let copy = available?.copies.first(where: { $0.kind == selected }) ?? available?.copies.first,
+                  copy.kind == .original else {
+                originalKept = nil
+                return
+            }
+            originalKept = await workspace.isOriginalKept(movie.staging, key: key, kind: .originalVideo, quoted: false, in: store)
         }
         .task(id: staging?.id) {
             guard let target = staging else { return }
@@ -4786,6 +5999,209 @@ private struct VideoPlaybackPanel: View {
         .onDisappear { clear() }
     }
 
+    @ViewBuilder
+    private func videoTopBar(video: AttachedVideo, currentCopy: VideoCopy) -> some View {
+        HStack(spacing: 10) {
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(.black.opacity(0.45), in: Circle())
+            }
+            Spacer()
+            if let gallery, gallery.count > 0 {
+                HStack(spacing: 6) {
+                    Button { gallery.move(.previous) } label: {
+                        Image(systemName: "chevron.backward")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .disabled(gallery.position <= 0)
+                    .opacity(gallery.position <= 0 ? 0.35 : 1)
+                    Text("\(gallery.position + 1) / \(gallery.count)")
+                        .font(.subheadline.monospacedDigit().weight(.medium))
+                    Button { gallery.move(.next) } label: {
+                        Image(systemName: "chevron.forward")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .disabled(gallery.position + 1 >= gallery.count)
+                    .opacity(gallery.position + 1 >= gallery.count ? 0.35 : 1)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.45), in: Capsule())
+            }
+            Spacer()
+            HStack(spacing: 8) {
+                if video.copies.count > 1 {
+                    Menu {
+                        ForEach(video.copies, id: \.kind) { entry in
+                            Button {
+                                guard entry.kind != currentCopy.kind else { return }
+                                clear()
+                                selected = entry.kind
+                            } label: {
+                                if entry.kind == currentCopy.kind {
+                                    Label(entry.kind.title, systemImage: "checkmark")
+                                } else {
+                                    Text(entry.kind.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(currentCopy.kind.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(.black.opacity(0.45), in: Capsule())
+                    }
+                }
+                if let gallery {
+                    Button { gallery.locate() } label: {
+                        Image(systemName: "scope")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.black.opacity(0.45), in: Circle())
+                    }
+                    .accessibilityLabel("定位原消息")
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+    }
+
+    @ViewBuilder
+    private func videoBottomBar(video: AttachedVideo, currentCopy: VideoCopy) -> some View {
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(currentCopy.byteCount), countStyle: .file)
+        HStack(spacing: 10) {
+            if let verified, verified.ready {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+                    Text("\(currentCopy.kind.title) · \(sizeText)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.5), in: Capsule())
+            } else if !loading {
+                Button { load(currentCopy, from: video) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.subheadline)
+                        Text(failed ? AppLanguage.text("重试下载") : AppLanguage.text("下载 \(currentCopy.kind.title) (\(sizeText))"))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.55), in: Capsule())
+                }
+            }
+            Spacer()
+            if let verified, verified.ready {
+                Button {
+                    Task { await saveVideoToPhotos(verified, video: video) }
+                } label: {
+                    Image(systemName: "arrow.down.to.line")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(.black.opacity(0.5), in: Circle())
+                }
+                .accessibilityLabel(AppLanguage.text("保存到相册"))
+            }
+            Menu {
+                if let verified, verified.ready {
+                    Button {
+                        if available == video && verified.ready { exportSelection = verified }
+                    } label: {
+                        Label(exported ? AppLanguage.text("再存一份到「文件」") : AppLanguage.text("保存到「文件」"),
+                              systemImage: "folder")
+                    }
+                    if currentCopy.kind == .original, let workspace, let kept = originalKept {
+                        Button {
+                            guard !keepBusy else { return }
+                            keepBusy = true
+                            Task {
+                                let saved = await workspace.setOriginalKept(
+                                    !kept, staging: verified.staging, url: verified.url,
+                                    key: key, kind: .originalVideo, quoted: false, in: store)
+                                if !Task.isCancelled {
+                                    keepBusy = false
+                                    if saved {
+                                        originalKept = !kept
+                                        showVideoToast(!kept ? AppLanguage.text("已保留在本机") : AppLanguage.text("已取消保留"))
+                                    } else {
+                                        showVideoToast(AppLanguage.text("更新保留状态失败"))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(kept ? AppLanguage.text("取消保留在本机") : AppLanguage.text("保留原视频在本机"),
+                                  systemImage: kept ? "pin.slash" : "pin")
+                        }
+                    }
+                }
+                if let gallery {
+                    Button { gallery.locate() } label: {
+                        Label(AppLanguage.text("定位到聊天位置"), systemImage: "scope")
+                    }
+                }
+                if let failureLog {
+                    Button {
+                        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: failureLog.report]], options: [
+                            .localOnly: true, .expirationDate: Date().addingTimeInterval(600)
+                        ])
+                        showVideoToast(AppLanguage.text("已复制诊断日志"))
+                    } label: {
+                        Label(AppLanguage.text("复制诊断日志"), systemImage: "doc.on.doc")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(.black.opacity(0.5), in: Circle())
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 16)
+    }
+
+    private func showVideoToast(_ text: String) {
+        withAnimation { saveToast = text }
+        Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            if saveToast == text {
+                withAnimation { saveToast = nil }
+            }
+        }
+    }
+
+    private func saveVideoToPhotos(_ movie: StagedVideo, video: AttachedVideo) async {
+        guard scene == .active, available == video, movie.ready,
+              let source = PhotosMediaSource(video: movie) else { return }
+        let outcome = await BatchPhotosExporter.saveAll([source]) {
+            scene == .active && available == video && self.verified === movie && exportSelection == nil
+        }
+        if outcome.saved > 0 {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            showVideoToast(AppLanguage.text("视频已保存到相册"))
+        } else {
+            showVideoToast(outcome.permissionDenied ? AppLanguage.text("请在系统「设置」中允许保存视频") : AppLanguage.text("保存失败，请重试"))
+        }
+    }
+
     private func clear() {
         token = UUID()
         pending?.cancel()
@@ -4801,6 +6217,7 @@ private struct VideoPlaybackPanel: View {
         loading = false
         failed = false
         failureLog = nil
+        originalKept = nil
     }
 
     private struct CachedVideoDemand: Equatable {
@@ -4858,7 +6275,9 @@ private struct VideoPlaybackPanel: View {
                     }
                     return
                 }
-                playback = VideoPlayback(clip: movie, asset: asset)
+                let created = VideoPlayback(clip: movie, asset: asset)
+                playback = created
+                created.player.play()
                 await workspace?.publishCachedVideo(movie, key: key, kind: copy.kind) {
                     permits() && token == request && available == video && scene == .active
                 }
@@ -5054,29 +6473,33 @@ private struct AttachmentCard: View {
     let action: String?
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "doc")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(.teal)
-                .frame(width: 40, height: 44)
-                .background(.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(file.name)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
                     .lineLimit(2)
                     .truncationMode(.middle)
-                let detail = [file.sizeLabel, status].compactMap { $0 }.joined(separator: " · ")
-                if !detail.isEmpty {
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                HStack(spacing: 5) {
+                    let detail = [file.sizeLabel, status].compactMap { $0 }.joined(separator: " · ")
+                    if !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let action {
+                        Image(systemName: action)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
-            if let action {
-                Spacer(minLength: 4)
-                Image(systemName: action).font(.body).foregroundStyle(.secondary).accessibilityHidden(true)
-            }
+            Spacer(minLength: 8)
+            WeChatFileIconBadge(fileName: file.name, size: CGSize(width: 42, height: 48))
         }
-        .frame(minHeight: 44, alignment: .leading)
+        .frame(minWidth: 210, minHeight: 52, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 }
@@ -5095,6 +6518,7 @@ private struct ConversationAttachmentReview: View {
     @State private var items: [StagedConversationAttachment]
     @State private var includeText: Bool
     @State private var mergeAsImageGroup = true
+    @State private var editingPictureIndex: Int?
 
     init(draft: ConversationAttachmentDraft, recipient: String, simulated: Bool,
          text: ConversationComposerDraft?, quotePreview: String?, textPermitted: Bool,
@@ -5181,6 +6605,19 @@ private struct ConversationAttachmentReview: View {
                 ToolbarItem(placement: .cancellationAction) { Button("返回") { dismiss() } }
                 ToolbarItem(placement: .topBarTrailing) { EditButton() }
             }
+            .sheet(item: Binding(
+                get: { editingPictureIndex.map { EditingPictureTarget(index: $0) } },
+                set: { editingPictureIndex = $0?.index }
+            )) { target in
+                if target.index < items.count, case .picture(let pic) = items[target.index] {
+                    PreSendImageEditorSheet(jpegData: pic.picture.jpeg) { editedJpeg in
+                        if let outPic = OutgoingPicture(jpeg: editedJpeg, original: nil, convertedToJPEG: false) {
+                            items[target.index] = .picture(PickedPhoto(picture: outPic, firstFrameOnly: pic.firstFrameOnly))
+                        }
+                        editingPictureIndex = nil
+                    }
+                }
+            }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 5) {
                     Button { submit(order, includeText, mergeAsImageGroup) } label: {
@@ -5220,6 +6657,16 @@ private struct ConversationAttachmentReview: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text(size(entry.memoryBytes + entry.stagedBytes)).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let idx = items.firstIndex(where: { $0.id == entry.id }) {
+                Button {
+                    editingPictureIndex = idx
+                } label: {
+                    Label(AppLanguage.text("编辑"), systemImage: "pencil.tip.crop.circle")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
             }
         case .video(let item):
             if let poster = UIImage(data: item.payload.poster) {
@@ -5322,11 +6769,15 @@ private struct FileDownloadPanel: View {
     @State private var pending: AttachmentStaging?
     @State private var verified: AttachmentStaging?
     @State private var exportSelection: AttachmentStaging?
+    @State private var shareStaging: AttachmentStaging?
+    @State private var showFileInfoSheet = false
     @State private var transfer: Task<Void, Never>?
     @State private var receivedBytes: UInt64 = 0
     @State private var failed = false
     @State private var failureLog: DownloadDiagnostic?
     @State private var exported = false
+    @State private var userCancelled = false
+    @State private var autoStarted = false
     private var checkedCopy: AttachmentStaging? { verified ?? workspace?.cachedFile(key) }
 
     private var available: AttachedFile? {
@@ -5340,58 +6791,74 @@ private struct FileDownloadPanel: View {
         NavigationStack {
             Group {
                 if let file = available {
-                    Form {
-                        Section {
-                            AttachmentCard(file: file, status: exported ? AppLanguage.text("已保存") : (checkedCopy == nil ? nil : AppLanguage.text("已下载")), action: nil)
-                        }
-                        Section {
-                            if let verified = checkedCopy {
-                                Button {
-                                    if available == file && verified.ready { exportSelection = verified }
-                                } label: {
-                                    Label("保存到「文件」", systemImage: "square.and.arrow.down")
-                                }
-                                if let workspace {
-                                    KeepLocalOriginalButton(staging: verified, url: verified.url, key: key, kind: .file,
-                                                            store: store, workspace: workspace)
-                                }
-                            } else if let pending {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    ProgressView(value: Double(receivedBytes), total: Double(pending.expectedBytes)) {
-                                        Text(receivedBytes < pending.expectedBytes ? AppLanguage.text("正在下载…") : AppLanguage.text("正在校验…"))
-                                    }
-                                    Text(ByteCountFormatter.string(fromByteCount: Int64(receivedBytes), countStyle: .file)
-                                         + " / " + (file.sizeLabel ?? ""))
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                }
-                                Button("取消下载", role: .destructive) { clear() }
-                            } else {
-                                Button { download(file) } label: {
-                                    Label(failed ? AppLanguage.text("重新下载") : AppLanguage.text("下载文件"), systemImage: "arrow.down.circle")
-                                }
-                            }
-                            if failed {
-                                Text("暂时无法获取已校验的文件。请检查连接和剩余存储空间。")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                                if let failureLog { DownloadLogButton(diagnostic: failureLog) }
-                            }
-                        } footer: {
-                            Text("校验通过后才可保存。文件不会自动打开。")
-                        }
+                    if let staging = checkedCopy {
+                        WeChatFilePreviewContent(
+                            fileURL: staging.url,
+                            fileName: file.name,
+                            byteCount: file.byteCount,
+                            onOpenExternal: { shareStaging = staging },
+                            onSaveToFiles: { exportSelection = staging }
+                        )
+                    } else {
+                        downloadPromptView(file)
                     }
                 } else {
                     ContentUnavailableView("文件已不可查看", systemImage: "lock")
                 }
             }
-            .navigationTitle("文件")
+            .navigationTitle(available?.name ?? AppLanguage.text("文件"))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+                if let file = available, let staging = checkedCopy {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            minimizeToFloatingHub(file: file, staging: staging)
+                        } label: {
+                            Image(systemName: "rectangle.on.rectangle")
+                        }
+                        .accessibilityLabel(AppLanguage.text("浮窗"))
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button { shareStaging = staging } label: {
+                                Label(AppLanguage.text("用其他应用打开"), systemImage: "square.and.arrow.up")
+                            }
+                            Button {
+                                if available == file && staging.ready { exportSelection = staging }
+                            } label: {
+                                Label(AppLanguage.text("保存到「文件」"), systemImage: "folder")
+                            }
+                            Button {
+                                minimizeToFloatingHub(file: file, staging: staging)
+                            } label: {
+                                Label(AppLanguage.text("浮窗"), systemImage: "rectangle.on.rectangle")
+                            }
+                            Button { showFileInfoSheet = true } label: {
+                                Label(AppLanguage.text("文件信息与本机保留"), systemImage: "info.circle")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                }
+            }
         }
         .task(id: scene == .active ? available : nil) {
-            guard scene == .active, pending == nil, checkedCopy == nil, let file = available, let workspace,
-                  let cached = await workspace.restoreCachedFile(key, in: store, permits: permits),
-                  !Task.isCancelled, scene == .active, pending == nil, available == file else { return }
-            verified = cached
+            guard scene == .active, pending == nil, checkedCopy == nil, let file = available else { return }
+            if let workspace,
+               let cached = await workspace.restoreCachedFile(key, in: store, permits: permits),
+               !Task.isCancelled, scene == .active, pending == nil, available == file {
+                verified = cached
+                return
+            }
+            guard !Task.isCancelled, scene == .active, pending == nil, checkedCopy == nil,
+                  available == file, !failed, !userCancelled, !autoStarted,
+                  (file.byteCount ?? 0) <= 50 * 1024 * 1024 else { return }
+            autoStarted = true
+            download(file)
         }
         .task(id: pending?.id) {
             guard let staging = pending else { return }
@@ -5406,21 +6873,170 @@ private struct FileDownloadPanel: View {
                 exportSelection = nil
             }
         }
+        .sheet(item: $shareStaging) { staging in
+            WeChatActivityShareSheet(items: [staging.url])
+        }
+        .sheet(isPresented: $showFileInfoSheet) {
+            if let file = available, let staging = checkedCopy {
+                fileInfoSheet(file: file, staging: staging)
+            }
+        }
         .onChange(of: available) { _, _ in clear() }
-        .onChange(of: scene) { _, next in if next == .background { clear() } }
+        .onChange(of: scene) { _, next in
+            if next == .background {
+                cancelActiveTransfer()
+            }
+        }
         .onDisappear { clear() }
     }
 
-    private func clear() {
+    @ViewBuilder
+    private func downloadPromptView(_ file: AttachedFile) -> some View {
+        VStack(spacing: 18) {
+            Spacer()
+            WeChatFileIconBadge(fileName: file.name, size: CGSize(width: 76, height: 88))
+
+            VStack(spacing: 6) {
+                Text(file.name)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 28)
+                if let sizeLabel = file.sizeLabel {
+                    Text(sizeLabel)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let pending {
+                VStack(spacing: 10) {
+                    ProgressView(value: Double(receivedBytes), total: Double(max(pending.expectedBytes, 1)))
+                        .tint(Color(red: 0.027, green: 0.757, blue: 0.376))
+                        .frame(maxWidth: 260)
+                    let pct = pending.expectedBytes > 0
+                        ? Int((Double(receivedBytes) / Double(pending.expectedBytes) * 100).rounded())
+                        : 0
+                    let statusText = receivedBytes < pending.expectedBytes
+                        ? AppLanguage.text("正在下载 \(pct)%")
+                        : AppLanguage.text("正在校验文件…")
+                    Text("\(statusText) · \(ByteCountFormatter.string(fromByteCount: Int64(receivedBytes), countStyle: .file)) / \(file.sizeLabel ?? "")")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button(AppLanguage.text("取消接收"), role: .destructive) {
+                        userCancelled = true
+                        cancelActiveTransfer()
+                    }
+                    .buttonStyle(.bordered)
+                    .padding(.top, 6)
+                }
+                .padding(.top, 6)
+            } else {
+                VStack(spacing: 12) {
+                    Button {
+                        userCancelled = false
+                        download(file)
+                    } label: {
+                        Text(failed ? AppLanguage.text("重新下载") : AppLanguage.text("下载文件"))
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: 220, minHeight: 46)
+                            .background(Color(red: 0.027, green: 0.757, blue: 0.376), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+
+                    if failed {
+                        Text("暂时无法获取已校验的文件。请检查连接和剩余存储空间。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                        if let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                    }
+                }
+                .padding(.top, 10)
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func fileInfoSheet(file: AttachedFile, staging: AttachmentStaging) -> some View {
+        let visual = WeChatFileTypeVisual.resolve(for: file.name)
+        return NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 14) {
+                        WeChatFileIconBadge(fileName: file.name, size: CGSize(width: 44, height: 50))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(file.name).font(.headline).lineLimit(3)
+                            Text([visual.typeDescription, file.sizeLabel].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section {
+                    LabeledContent(AppLanguage.text("状态"), value: exported ? AppLanguage.text("已保存到「文件」") : AppLanguage.text("已下载并校验"))
+                    Button {
+                        showFileInfoSheet = false
+                        shareStaging = staging
+                    } label: {
+                        Label(AppLanguage.text("用其他应用打开"), systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        showFileInfoSheet = false
+                        if available == file && staging.ready { exportSelection = staging }
+                    } label: {
+                        Label(AppLanguage.text("保存到「文件」"), systemImage: "folder")
+                    }
+                    if let workspace {
+                        KeepLocalOriginalButton(staging: staging, url: staging.url, key: key, kind: .file,
+                                                store: store, workspace: workspace)
+                    }
+                } footer: {
+                    Text(AppLanguage.text("微信校验通过的文件可保留为本机原件或通过系统共享使用其他应用查看。"))
+                }
+            }
+            .navigationTitle(AppLanguage.text("文件信息"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("完成")) { showFileInfoSheet = false }
+                }
+            }
+        }
+    }
+
+    private func minimizeToFloatingHub(file: AttachedFile, staging: AttachmentStaging) {
+        let staged = WeChatFloatingFileStore.stageCopy(from: staging.url, fileName: file.name) ?? staging.url
+        FloatingTaskHub.shared.minimize(
+            kind: .file,
+            title: file.name,
+            subtitle: file.sizeLabel ?? "",
+            urlString: staged.path
+        )
+        dismiss()
+    }
+
+    private func cancelActiveTransfer() {
         transfer?.cancel()
         transfer = nil
         pending = nil
-        exportSelection = nil
-        verified = nil
         receivedBytes = 0
+    }
+
+    private func clear() {
+        cancelActiveTransfer()
+        exportSelection = nil
+        shareStaging = nil
+        showFileInfoSheet = false
+        verified = nil
         failed = false
         failureLog = nil
         exported = false
+        autoStarted = false
     }
 
     private func download(_ file: AttachedFile) {
@@ -5488,6 +7104,11 @@ private struct PicturePreviewPanel: View {
     @State private var originalFailed = false
     @State private var originalFailureLog: DownloadDiagnostic?
     @State private var originalExported = false
+    @State private var showChrome = true
+    @State private var dismissDragY: CGFloat = 0
+    @State private var originalKept: Bool?
+    @State private var keepBusy = false
+    @State private var saveToast: String?
     private var checkedOriginal: StagedOriginalPicture? { verifiedOriginal ?? (quoted ? nil : workspace?.cachedOriginal(key)) }
 
     private var offer: AttachedPicture? {
@@ -5508,145 +7129,513 @@ private struct PicturePreviewPanel: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                if offer != nil {
-                    if previews.count > 1 {
-                        Picker("版本", selection: Binding(
-                            get: { previewVariant ?? .standard },
-                            set: { requested = $0 }
-                        )) {
-                            ForEach(previews) { variant in Text(variant.title).tag(variant) }
+        let immediateCached = (!quoted && scene == .active)
+            ? workspace?.cachedConversationPicture(key, in: store, cachedOnly: true)
+            : nil
+        let displayedPicture = transcodedPreview ?? picture ?? immediateCached
+        let backdropOpacity = max(0.25, 1.0 - Double(abs(dismissDragY)) / 420.0)
+        ZStack {
+            Color.black.opacity(backdropOpacity).ignoresSafeArea()
+            if offer != nil {
+                if let displayedPicture {
+                    GeometryReader { proxy in
+                        let canvas = ConversationPictureCanvas(
+                            viewport: proxy.size,
+                            pixels: displayedPicture.images.first.map { CGSize(width: $0.width, height: $0.height) } ?? .zero,
+                            animated: displayedPicture.isAnimated,
+                            zoom: zoom,
+                            pinch: pinch
+                        )
+                        let zoomed = (zoom * pinch) > 1.01
+                        ScrollView([.vertical, .horizontal]) {
+                            pictureCanvas(displayedPicture)
+                                .frame(width: canvas.size.width, height: canvas.size.height)
+                                .contentShape(Rectangle())
+                                .accessibilityLabel(displayedPicture.isAnimated ? AppLanguage.text("动图预览") : AppLanguage.text("图片预览"))
                         }
-                        .pickerStyle(.segmented)
-                        .disabled(loading || originalPending != nil)
-                        .padding(.horizontal)
-                    }
-                    if loading {
-                        ProgressView("正在加载图片").frame(maxHeight: .infinity)
-                    } else if let picture = transcodedPreview ?? picture ?? (previewVariant == nil && scene == .active && !quoted
-                                ? workspace?.cachedConversationPicture(key, in: store) : nil) {
-                        GeometryReader { proxy in
-                            let canvas = ConversationPictureCanvas(viewport: proxy.size,
-                                pixels: picture.images.first.map { CGSize(width: $0.width, height: $0.height) } ?? .zero,
-                                animated: picture.isAnimated, zoom: zoom, pinch: pinch)
-                            ScrollView([.vertical, .horizontal]) {
-                                pictureCanvas(picture)
-                                    .frame(width: canvas.size.width, height: canvas.size.height)
-                                    .contentShape(Rectangle())
-                                    .accessibilityLabel(picture.isAnimated ? AppLanguage.text("动图预览") : AppLanguage.text("图片预览"))
+                        .scrollDisabled(!zoomed)
+                        .offset(y: zoomed ? 0 : dismissDragY)
+                        .scaleEffect(zoomed ? 1.0 : max(0.72, 1.0 - abs(dismissDragY) / 700.0))
+                        .simultaneousGesture(DragGesture(minimumDistance: 14)
+                            .onChanged { value in
+                                guard !zoomed else { return }
+                                let dx = value.translation.width
+                                let dy = value.translation.height
+                                if abs(dy) > abs(dx) {
+                                    dismissDragY = dy
+                                }
                             }
-                            .scrollDisabled(!canvas.tallStill && gallery != nil && canvas.canPage)
-                            .simultaneousGesture(DragGesture(minimumDistance: 30)
-                                .onEnded { drag in
-                                    guard canvas.canPage, scene == .active,
-                                          let gallery, let direction = ConversationMediaEntry.swipe(
-                                            horizontal: Double(drag.translation.width),
-                                            vertical: Double(drag.translation.height)) else { return }
+                            .onEnded { value in
+                                guard !zoomed else {
+                                    dismissDragY = 0
+                                    return
+                                }
+                                let dx = value.translation.width
+                                let dy = value.translation.height
+                                if abs(dy) > abs(dx),
+                                   abs(dy) > 105 || abs(value.predictedEndTranslation.height) > 220 {
+                                    dismiss()
+                                    return
+                                }
+                                if scene == .active, let gallery, abs(dx) > abs(dy),
+                                   let direction = ConversationMediaEntry.swipe(
+                                    horizontal: Double(dx), vertical: Double(dy)) {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     gallery.move(direction)
-                                }, including: gallery != nil && canvas.canPage ? .all : .none)
-                            .simultaneousGesture(MagnificationGesture()
-                                .updating($pinch) { value, state, _ in state = value }
-                                .onEnded { scale in zoom = min(max(zoom * scale, 1), 4) })
-                            .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
-                        }
-                        if transcodedPreview != nil {
-                            Text("转码副本 · 非原图")
-                                .font(.caption).foregroundStyle(.secondary)
-                        } else if picture.isAnimated {
-                            Button {
-                                togglePlayback(picture)
-                            } label: {
-                                Label(playingSince == nil ? AppLanguage.text("播放动图") : AppLanguage.text("暂停动图"),
-                                      systemImage: playingSince == nil ? "play.fill" : "pause.fill")
-                                    .font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 8)
-                                    .frame(minHeight: 32)
+                                }
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    dismissDragY = 0
+                                }
+                            }, including: !zoomed ? .all : .none)
+                        .simultaneousGesture(MagnificationGesture()
+                            .updating($pinch) { value, state, _ in state = value }
+                            .onEnded { scale in zoom = min(max(zoom * scale, 1), 4) })
+                        .onTapGesture(count: 2) {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                zoom = zoom > 1.05 ? 1 : 2.5
                             }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
-                        } else {
-                            Text(picture.limited
-                                 ? (originalOffer == nil ? AppLanguage.text("动图过大，仅显示首帧。") : AppLanguage.text("动图过大，仅显示首帧；可下载原图。"))
-                                 : AppLanguage.text("预览不会自动保存"))
-                                .font(.caption).foregroundStyle(.secondary)
                         }
-                        PreviewStillSaveControl(image: picture.images[0]) {
-                            permits() && scene == .active && offer != nil
-                        }.id(ObjectIdentifier(picture.images[0]))
-                    } else {
-                        ContentUnavailableView {
-                            Label(previewVariant == nil && originalOffer != nil ? AppLanguage.text("可下载原图")
-                                  : (failed ? AppLanguage.text("暂时无法加载图片") : AppLanguage.text("准备预览")), systemImage: "photo")
-                        } description: {
-                            Text(previewVariant == nil && originalOffer != nil ? AppLanguage.text("这张图没有可用的小图预览。")
-                                 : (failed ? AppLanguage.text("请检查连接，或尝试其他版本。") : AppLanguage.text("按需获取，不会自动保存。")))
-                        } actions: {
-                            if failed {
-                                Button("重试") { retryCount += 1 }
-                                if let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                        .onTapGesture {
+                            if zoom <= 1.01 && originalPending == nil {
+                                dismiss()
+                            } else {
+                                withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
+                            }
+                        }
+                        .contextMenu {
+                            Button {
+                                Task { await saveCurrentToPhotos(displayedPicture.images[0]) }
+                            } label: {
+                                Label(AppLanguage.text("保存图片到相册"), systemImage: "arrow.down.to.line")
+                            }
+                            if let originalOffer, checkedOriginal == nil, originalPending == nil {
+                                Button { downloadOriginal(originalOffer) } label: {
+                                    Label(AppLanguage.text("查看原图"), systemImage: "photo")
+                                }
+                            }
+                            if let original = checkedOriginal, original.ready {
+                                Button {
+                                    guard permits(), scene == .active else { return }
+                                    exportingOriginal = original
+                                } label: {
+                                    Label(AppLanguage.text("保存到「文件」"), systemImage: "folder")
+                                }
+                            }
+                            if let gallery {
+                                Button { gallery.locate() } label: {
+                                    Label(AppLanguage.text("定位到聊天位置"), systemImage: "scope")
+                                }
                             }
                         }
                     }
+                    .ignoresSafeArea()
+
+                    if loading && picture == nil {
+                        VStack {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini).tint(.white)
+                                Text(AppLanguage.text("加载清晰图中…"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.black.opacity(0.55), in: Capsule())
+                            .padding(.top, 56)
+                            Spacer()
+                        }
+                        .allowsHitTesting(false)
+                    }
+                } else if loading {
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
+                    ContentUnavailableView {
+                        Label(previewVariant == nil && originalOffer != nil ? AppLanguage.text("可下载原图")
+                              : (failed ? AppLanguage.text("暂时无法加载图片") : AppLanguage.text("准备预览")), systemImage: "photo")
+                            .foregroundStyle(.white)
+                    } description: {
+                        Text(previewVariant == nil && originalOffer != nil ? AppLanguage.text("这张图没有可用的小图预览。")
+                             : (failed ? AppLanguage.text("请检查连接，或尝试其他版本。") : AppLanguage.text("按需获取，不会自动保存。")))
+                            .foregroundStyle(.white.opacity(0.75))
+                    } actions: {
+                        if failed {
+                            Button("重试") { retryCount += 1 }
+                                .buttonStyle(.borderedProminent)
+                            if let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                if showChrome && abs(dismissDragY) < 12 {
+                    VStack {
+                        photoTopBar
+                        Spacer()
+                        photoBottomBar(displayedPicture: displayedPicture)
+                    }
+                    .transition(.opacity)
+                }
+            } else {
+                ZStack {
                     ContentUnavailableView("图片已不可查看", systemImage: "lock",
                                            description: Text("消息可能已撤回，或账户已断开。"))
+                        .foregroundStyle(.white)
+                    VStack {
+                        HStack {
+                            Button { dismiss() } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 36, height: 36)
+                                    .background(.white.opacity(0.16), in: Circle())
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        Spacer()
+                    }
                 }
             }
-            .padding(.vertical, 8)
-            .safeAreaInset(edge: .top, spacing: 0) { gallery }
-            .navigationTitle("图片预览")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+
+            if let saveToast {
+                Text(saveToast)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.78), in: Capsule())
+                    .transition(.opacity)
+                    .zIndex(20)
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if offer != nil, let originalOffer {
-                    originalControls(originalOffer)
-                        .padding(.horizontal, 20).padding(.vertical, 10)
-                        .background(.regularMaterial)
+        }
+        .preferredColorScheme(.dark)
+        .task(id: requestID) {
+            await load()
+            // A previously verified derivative is local-only on revisit.
+            if !Task.isCancelled, scene == .active, offer != nil, let workspace, checkedOriginal == nil,
+               picture == nil || previewVariant == .original,
+               originalPending == nil, let stage = try? StagedOriginalPicture.prepare(.unannounced),
+               let copy = try? await workspace.transcodedPicture(key, into: stage, quoted: quoted,
+                   cachedOnly: true, permits: permits), let bytes = await copy.displayStill(),
+               !Task.isCancelled, originalPending == nil, scene == .active {
+                transcodedPreview = try? await PicturePreviewPayload.still(bytes, limited: false).presentation()
+            }
+        }
+        .task(id: checkedOriginal?.id) {
+            guard let orig = checkedOriginal, let workspace else {
+                originalKept = nil
+                return
+            }
+            originalKept = await workspace.isOriginalKept(orig.staging, key: key, kind: .originalImage, quoted: quoted, in: store)
+        }
+        .task(id: originalPending?.id) {
+            guard let staging = originalPending else { return }
+            while originalPending === staging, !Task.isCancelled {
+                downloadedBytes = min(staging.currentBytes, staging.boundary.limit)
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
+        }
+        .sheet(item: $exportingOriginal) { original in
+            VerifiedAttachmentExporter(file: original.staging, exportURL: original.url) { saved in
+                if saved, offer != nil, checkedOriginal?.id == original.id { originalExported = true }
+                exportingOriginal = nil
+            }
+        }
+        .onChange(of: offer, initial: true) { _, next in
+            clearOriginal()
+            clearPreview()
+            originalOffer = next.flatMap { _ in workspace?.originalPictureOffer(key, quoted: quoted) }
+            retryCount += 1
+        }
+        .onChange(of: requested) { _, _ in transcodedPreview = nil }
+        .onChange(of: scene) { _, phase in
+            if phase != .active { pausePlayback() }
+            if phase == .background { clearPreview(); clearOriginal() }
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced { pausePlayback() }
+        }
+        .onDisappear { clearPreview(); clearOriginal() }
+    }
+
+    @ViewBuilder
+    private var photoTopBar: some View {
+        HStack(spacing: 10) {
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(.black.opacity(0.45), in: Circle())
+            }
+            Spacer()
+            if let gallery, gallery.count > 0 {
+                HStack(spacing: 6) {
+                    Button { gallery.move(.previous) } label: {
+                        Image(systemName: "chevron.backward")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .disabled(gallery.position <= 0)
+                    .opacity(gallery.position <= 0 ? 0.35 : 1)
+                    Text("\(gallery.position + 1) / \(gallery.count)")
+                        .font(.subheadline.monospacedDigit().weight(.medium))
+                    Button { gallery.move(.next) } label: {
+                        Image(systemName: "chevron.forward")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .disabled(gallery.position + 1 >= gallery.count)
+                    .opacity(gallery.position + 1 >= gallery.count ? 0.35 : 1)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.45), in: Capsule())
+            }
+            Spacer()
+            HStack(spacing: 8) {
+                if previews.count > 1 {
+                    Menu {
+                        ForEach(previews) { variant in
+                            Button {
+                                guard !loading && originalPending == nil else { return }
+                                requested = variant
+                            } label: {
+                                if variant == (previewVariant ?? .standard) {
+                                    Label(variant.title, systemImage: "checkmark")
+                                } else {
+                                    Text(variant.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        Text((previewVariant ?? .standard).title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(.black.opacity(0.45), in: Capsule())
+                    }
+                }
+                if let gallery {
+                    Button { gallery.locate() } label: {
+                        Image(systemName: "scope")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.black.opacity(0.45), in: Circle())
+                    }
+                    .accessibilityLabel("定位原消息")
                 }
             }
-            .task(id: requestID) {
-                await load()
-                // A previously verified derivative is local-only on revisit.
-                if !Task.isCancelled, scene == .active, offer != nil, let workspace, checkedOriginal == nil,
-                   picture == nil || previewVariant == .original,
-                   originalPending == nil, let stage = try? StagedOriginalPicture.prepare(.unannounced),
-                   let copy = try? await workspace.transcodedPicture(key, into: stage, quoted: quoted,
-                       cachedOnly: true, permits: permits), let bytes = await copy.displayStill(),
-                   !Task.isCancelled, originalPending == nil, scene == .active {
-                    transcodedPreview = try? await PicturePreviewPayload.still(bytes, limited: false).presentation()
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+    }
+
+    @ViewBuilder
+    private func photoBottomBar(displayedPicture: PicturePresentation?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if transcodedPreview != nil {
+                Text(AppLanguage.text("转码副本 · 非原图"))
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.45), in: Capsule())
+            } else if originalFailed {
+                Text(AppLanguage.text("未取得可校验的原图，可查看已加载版本或检查网络。"))
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.6), in: Capsule())
+            }
+            HStack(spacing: 10) {
+                if let staging = originalPending {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.mini).tint(.white)
+                        switch staging.boundary {
+                        case .exact(let size) where size > 0:
+                            let pct = Int((min(1.0, Double(downloadedBytes) / Double(size)) * 100).rounded())
+                            Text(downloadedBytes == size
+                                 ? AppLanguage.text("校验原图…")
+                                 : AppLanguage.text("下载原图 \(pct)%"))
+                                .font(.caption.monospacedDigit().weight(.medium))
+                        default:
+                            Text(downloadedBytes > 0
+                                 ? AppLanguage.text("已接收 \(pictureSizeLabel(downloadedBytes))")
+                                 : AppLanguage.text("下载原图…"))
+                                .font(.caption.monospacedDigit().weight(.medium))
+                        }
+                        Button { clearOriginal() } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.55), in: Capsule())
+                } else if let original = checkedOriginal {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+                        Text(AppLanguage.text("已下载原图 · \(pictureSizeLabel(original.byteCount))"))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.5), in: Capsule())
+                } else if let originalOffer {
+                    Button { downloadOriginal(originalOffer) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: originalFailed ? "arrow.clockwise" : "photo")
+                                .font(.caption.weight(.semibold))
+                            Text(originalFailed
+                                 ? AppLanguage.text("重试原图")
+                                 : (originalOffer.expectedBytes.map { "查看原图 (\(pictureSizeLabel($0)))" } ?? AppLanguage.text("查看原图")))
+                                .font(.caption.monospacedDigit().weight(.medium))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.55), in: Capsule())
+                    }
+                    .disabled(loading || scene != .active)
+                } else if let displayedPicture, displayedPicture.isAnimated {
+                    Button { togglePlayback(displayedPicture) } label: {
+                        Label(playingSince == nil ? AppLanguage.text("播放动图") : AppLanguage.text("暂停动图"),
+                              systemImage: playingSince == nil ? "play.fill" : "pause.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.black.opacity(0.55), in: Capsule())
+                    }
+                }
+
+                Spacer()
+
+                if let displayedPicture {
+                    Button {
+                        Task { await saveCurrentToPhotos(displayedPicture.images[0]) }
+                    } label: {
+                        Image(systemName: "arrow.down.to.line")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(.black.opacity(0.5), in: Circle())
+                    }
+                    .accessibilityLabel(AppLanguage.text("保存到相册"))
+                }
+
+                Menu {
+                    if let displayedPicture {
+                        Button {
+                            Task { await saveCurrentToPhotos(displayedPicture.images[0]) }
+                        } label: {
+                            Label(AppLanguage.text("保存到相册"), systemImage: "photo.badge.arrow.down")
+                        }
+                    }
+                    if let original = checkedOriginal, original.ready {
+                        Button {
+                            guard permits(), scene == .active else { return }
+                            exportingOriginal = original
+                        } label: {
+                            Label(originalExported ? AppLanguage.text("再存原图到「文件」") : AppLanguage.text("保存原图到「文件」"),
+                                  systemImage: "folder")
+                        }
+                        if let workspace, let kept = originalKept {
+                            Button {
+                                guard !keepBusy else { return }
+                                keepBusy = true
+                                Task {
+                                    let saved = await workspace.setOriginalKept(
+                                        !kept, staging: original.staging, url: original.url,
+                                        key: key, kind: .originalImage, quoted: quoted, in: store)
+                                    if !Task.isCancelled {
+                                        keepBusy = false
+                                        if saved {
+                                            originalKept = !kept
+                                            showPhotoToast(!kept ? AppLanguage.text("已保留原图在本机") : AppLanguage.text("已取消保留"))
+                                        } else {
+                                            showPhotoToast(AppLanguage.text("更新保留状态失败"))
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label(kept ? AppLanguage.text("取消保留原图") : AppLanguage.text("保留原图在本机"),
+                                      systemImage: kept ? "pin.slash" : "pin")
+                            }
+                        }
+                    }
+                    if let gallery {
+                        Button { gallery.locate() } label: {
+                            Label(AppLanguage.text("定位到聊天位置"), systemImage: "scope")
+                        }
+                    }
+                    if let log = originalFailureLog ?? failureLog {
+                        Button {
+                            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: log.report]], options: [
+                                .localOnly: true, .expirationDate: Date().addingTimeInterval(600)
+                            ])
+                            showPhotoToast(AppLanguage.text("已复制诊断日志"))
+                        } label: {
+                            Label(AppLanguage.text("复制诊断日志"), systemImage: "doc.on.doc")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(.black.opacity(0.5), in: Circle())
                 }
             }
-            .task(id: originalPending?.id) {
-                guard let staging = originalPending else { return }
-                while originalPending === staging, !Task.isCancelled {
-                    downloadedBytes = min(staging.currentBytes, staging.boundary.limit)
-                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-                }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 16)
+    }
+
+    private func showPhotoToast(_ text: String) {
+        withAnimation { saveToast = text }
+        Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            if saveToast == text {
+                withAnimation { saveToast = nil }
             }
-            .sheet(item: $exportingOriginal) { original in
-                VerifiedAttachmentExporter(file: original.staging, exportURL: original.url) { saved in
-                    if saved, offer != nil, checkedOriginal?.id == original.id { originalExported = true }
-                    exportingOriginal = nil
-                }
-            }
-            .onChange(of: offer, initial: true) { _, next in
-                clearOriginal()
-                clearPreview()
-                originalOffer = next.flatMap { _ in workspace?.originalPictureOffer(key, quoted: quoted) }
-                retryCount += 1
-            }
-            .onChange(of: requested) { _, _ in transcodedPreview = nil }
-            .onChange(of: scene) { _, phase in
-                if phase != .active { pausePlayback() }
-                if phase == .background { clearPreview(); clearOriginal() }
-            }
-            .onChange(of: reduceMotion) { _, reduced in
-                if reduced { pausePlayback() }
-            }
-            .onDisappear { clearPreview(); clearOriginal() }
+        }
+    }
+
+    private func saveCurrentToPhotos(_ displayImage: CGImage) async {
+        guard permits(), scene == .active, offer != nil else { return }
+        let source: PhotosMediaSource?
+        if let orig = checkedOriginal, orig.ready, let origSource = PhotosMediaSource(picture: orig) {
+            source = origSource
+        } else {
+            source = try? PhotosMediaSource.displayStill(displayImage)
+        }
+        guard let source else {
+            showPhotoToast(AppLanguage.text("当前图片暂时无法保存"))
+            return
+        }
+        let outcome = await BatchPhotosExporter.saveAll([source]) {
+            permits() && scene == .active && offer != nil
+        }
+        if outcome.saved > 0 {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            showPhotoToast(checkedOriginal != nil ? AppLanguage.text("原图已保存到相册") : AppLanguage.text("已保存到相册"))
+        } else {
+            showPhotoToast(outcome.permissionDenied ? AppLanguage.text("请在系统「设置」中允许保存照片") : AppLanguage.text("保存失败，请重试"))
         }
     }
 
@@ -5694,73 +7683,6 @@ private struct PicturePreviewPanel: View {
         picture = nil
         playingSince = nil
         pausedAt = 0
-    }
-
-    private func originalControls(_ originalOffer: OriginalPictureOffer) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let staging = originalPending {
-                switch staging.boundary {
-                case .exact(let size):
-                    ProgressView(value: Double(downloadedBytes), total: Double(size)) {
-                        Text(downloadedBytes == size ? AppLanguage.text("正在校验原图…") : AppLanguage.text("正在下载原图…"))
-                    }
-                case .atMost:
-                    ProgressView("正在下载并校验原图…")
-                    if downloadedBytes > 0 {
-                        Text(AppLanguage.text("media.received", defaultValue: "已接收 \(pictureSizeLabel(downloadedBytes))"))
-                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                    }
-                }
-                Button("取消下载", role: .cancel) { clearOriginal() }
-            } else if let original = checkedOriginal {
-                Button {
-                    guard permits(), scene == .active, workspace?.originalPictureOffer(key, quoted: quoted) == originalOffer,
-                          original.ready else { return }
-                    exportingOriginal = original
-                } label: {
-                    Label(originalExported ? AppLanguage.text("再次保存原图") : AppLanguage.text("保存原图到「文件」"), systemImage: "square.and.arrow.down")
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                }
-                .buttonStyle(.borderedProminent)
-                if let workspace {
-                    KeepLocalOriginalButton(staging: original.staging, url: original.url, key: key,
-                                            kind: .originalImage, quoted: quoted, store: store, workspace: workspace)
-                }
-                if let source = PhotosMediaSource(picture: original), let currentOffer = offer {
-                    PhotosMediaSaveButton(source: source) {
-                        scene == .active && offer == currentOffer && checkedOriginal?.id == original.id &&
-                            workspace?.originalPictureOffer(key, quoted: quoted) == originalOffer && exportingOriginal == nil
-                    }
-                    .id(source.id)
-                }
-                Text(pictureSizeLabel(original.byteCount))
-                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                Text(original.format == .wxgf
-                     ? AppLanguage.text("这是微信原始格式（WXGF），系统可能无法直接打开。")
-                     : AppLanguage.text("按原文件保存，可能包含拍摄时间、位置等信息。"))
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Button { downloadOriginal(originalOffer) } label: {
-                    HStack {
-                        Label(originalFailed ? AppLanguage.text("重新下载原图") : AppLanguage.text("下载原图"), systemImage: "arrow.down.circle")
-                        Spacer()
-                        Text(originalOffer.expectedBytes.map(pictureSizeLabel) ?? AppLanguage.text("大小未知"))
-                            .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    .frame(minHeight: 34)
-                }
-                .buttonStyle(.bordered)
-                .disabled(loading || scene != .active)
-                if transcodedPreview != nil {
-                    Text("没有取得原图，正在显示已校验的转码副本。")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if originalFailed {
-                    Text("未取得可校验的原图。文件可能已过期，请也检查连接和存储空间。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let originalFailureLog { DownloadLogButton(diagnostic: originalFailureLog) }
-                }
-            }
-        }
     }
 
     private func pictureSizeLabel(_ bytes: UInt64) -> String {
@@ -6056,6 +7978,8 @@ private struct ImageGroupBubble: View {
     let highlighted: Bool
     let saving: Bool
     let senderName: String?
+    let avatarChat: Chat?
+    let roomID: String?
     let store: DemoStore
     let workspace: NativeWorkspace?
     let canView: Bool
@@ -6064,20 +7988,32 @@ private struct ImageGroupBubble: View {
     let onSaveTargets: ([ChatMessage]) -> Void
     let onExpand: () -> Void
     let onQuote: (ChatMessage) -> Void
+    let onTapAvatar: (() -> Void)?
+    let onPat: (() -> Void)?
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var currentIndex: Int
+    @State private var dragOffset: CGFloat = 0
+    @State private var isHorizontalDragging = false
+    @State private var prefetchReader = UUID()
 
     init(groupID: String, messages: [ChatMessage], initialIndex: Int, highlighted: Bool,
-         saving: Bool, senderName: String?, store: DemoStore, workspace: NativeWorkspace?,
-         canView: Bool, canSend: Bool,
+         saving: Bool, senderName: String?, avatarChat: Chat?, roomID: String?,
+         store: DemoStore, workspace: NativeWorkspace?, canView: Bool, canSend: Bool,
          onOpenMessage: @escaping (ChatMessage) -> Void,
          onSaveTargets: @escaping ([ChatMessage]) -> Void,
          onExpand: @escaping () -> Void,
-         onQuote: @escaping (ChatMessage) -> Void) {
+         onQuote: @escaping (ChatMessage) -> Void,
+         onTapAvatar: (() -> Void)? = nil,
+         onPat: (() -> Void)? = nil) {
         self.groupID = groupID
         self.messages = messages
         self.initialIndex = initialIndex
         self.highlighted = highlighted
         self.saving = saving
         self.senderName = senderName
+        self.avatarChat = avatarChat
+        self.roomID = roomID
         self.store = store
         self.workspace = workspace
         self.canView = canView
@@ -6086,14 +8022,25 @@ private struct ImageGroupBubble: View {
         self.onSaveTargets = onSaveTargets
         self.onExpand = onExpand
         self.onQuote = onQuote
+        self.onTapAvatar = onTapAvatar
+        self.onPat = onPat
+        let clamped = min(max(0, initialIndex), max(0, messages.count - 1))
+        _currentIndex = State(initialValue: clamped)
+    }
+
+    private var safeIndex: Int {
+        min(max(0, currentIndex), max(0, messages.count - 1))
     }
 
     private var displayCount: Int {
         max(messages.count, messages.compactMap(\.imageGroupCount).max() ?? messages.count)
     }
 
-    private var previewCards: [ChatMessage] {
-        Array(messages.prefix(3))
+    private var visibleCards: [(offset: Int, message: ChatMessage)] {
+        guard !messages.isEmpty else { return [] }
+        let start = safeIndex
+        let end = min(messages.count, start + 3)
+        return (start..<end).map { ($0 - start, messages[$0]) }
     }
 
     private var photoTargets: [ChatMessage] {
@@ -6102,112 +8049,257 @@ private struct ImageGroupBubble: View {
         }
     }
 
-    private func cardScale(at depth: Int) -> CGFloat {
-        switch depth {
-        case 0: return 1.0
-        case 1: return 0.92
-        default: return 0.84
-        }
+    private func cardScale(at depth: CGFloat) -> CGFloat {
+        max(0.78, 1.0 - 0.07 * max(0, depth))
     }
 
-    private func cardOffsetX(at depth: Int) -> CGFloat {
-        switch depth {
-        case 0: return 0
-        case 1: return 11
-        default: return 20
-        }
+    private func cardOffsetX(at depth: CGFloat, direction: CGFloat) -> CGFloat {
+        let clamped = max(0, depth)
+        let mag: CGFloat = clamped <= 1 ? 11 * clamped : 11 + 9 * (clamped - 1)
+        return direction * mag
+    }
+
+    private func cardRotation(at depth: CGFloat, direction: CGFloat) -> Double {
+        let clamped = Double(max(0, depth))
+        let deg = clamped <= 1 ? 2.2 * clamped : 2.2 + 2.0 * (clamped - 1)
+        return Double(direction) * deg
+    }
+
+    private func cardMaskAlpha(at depth: CGFloat) -> Double {
+        min(0.32, 0.12 * Double(max(0, depth)))
     }
 
     private func cardBorderOpacity(at depth: Int) -> Double {
         switch depth {
         case 0: return 0.18
-        case 1: return 0.14
-        default: return 0.10
+        case 1: return 0.12
+        default: return 0.08
+        }
+    }
+
+    private func hasAnyError(in cards: [(offset: Int, message: ChatMessage)]) -> Bool {
+        guard let workspace else { return false }
+        return cards.contains { _, msg in
+            workspace.automaticMediaActivity.rows(for: msg.key).contains { $0.phase == .unavailable }
         }
     }
 
     var body: some View {
         let first = messages[0]
-        let cards = previewCards
-        let firstIsVideo = first.attachedVideo != nil || store.sentMediaReference(for: first, cachedOnly: true)?.kind == .video
-        let stackTrailingPadding: CGFloat = cards.count >= 3 ? 20 : (cards.count == 2 ? 11 : 0)
+        let activeMessage = messages[safeIndex]
+        let cards = visibleCards
+        let activeIsVideo = activeMessage.attachedVideo != nil || store.sentMediaReference(for: activeMessage, cachedOnly: true)?.kind == .video
+        let fanDirection: CGFloat = first.outgoing ? -1 : 1
+        let stackSidePadding: CGFloat = cards.count >= 3 ? 20 : (cards.count == 2 ? 11 : 0)
+        let anyError = hasAnyError(in: cards)
+        let forwardProgress = min(1, max(0, -dragOffset / 120))
+        let backwardProgress = min(1, max(0, dragOffset / 120))
+
         let expandPill = Button {
             onExpand()
         } label: {
-            Text("展开 \(displayCount)")
-                .font(.subheadline)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color(.secondarySystemFill), in: Capsule())
+            HStack(spacing: 4) {
+                if saving {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if anyError {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else {
+                    Image(systemName: "rectangle.stack")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text("展开 \(displayCount)")
+                    .font(.caption.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(.secondarySystemFill), in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("展开图片组，共 \(displayCount) 项")
 
-        let stackDeck = Button {
-            onOpenMessage(first)
-        } label: {
-            ZStack(alignment: .center) {
-                ForEach(Array(cards.indices.reversed()), id: \.self) { depth in
-                    let cardMsg = cards[depth]
-                    ImageGroupCardView(
-                        message: cardMsg,
-                        store: store,
-                        workspace: workspace,
-                        canView: canView
-                    )
-                    .frame(width: 170, height: 220)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(.primary.opacity(cardBorderOpacity(at: depth)), lineWidth: 0.6)
-                    }
-                    .scaleEffect(cardScale(at: depth))
-                    .offset(x: cardOffsetX(at: depth), y: 0)
-                    .zIndex(Double(3 - depth))
+        let swipeGesture = DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if !isHorizontalDragging {
+                    guard abs(dx) > abs(dy) * 1.15 else { return }
+                    isHorizontalDragging = true
+                }
+                if (safeIndex == 0 && dx > 0) || (safeIndex >= messages.count - 1 && dx < 0) {
+                    dragOffset = dx * 0.25
+                } else {
+                    dragOffset = max(-140, min(140, dx))
                 }
             }
-            .padding(.trailing, stackTrailingPadding)
-            .overlay(alignment: .topLeading) {
-                if saving {
-                    HStack(spacing: 5) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.white)
-                        Text("正在保存…")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.white)
+            .onEnded { value in
+                let wasDragging = isHorizontalDragging
+                isHorizontalDragging = false
+                guard wasDragging else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { dragOffset = 0 }
+                    return
+                }
+                let dx = value.translation.width
+                let predicted = value.predictedEndTranslation.width
+                if (dx < -42 || predicted < -85), safeIndex + 1 < messages.count {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
+                        currentIndex = safeIndex + 1
+                        dragOffset = 0
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .padding(8)
-                    .zIndex(5)
+                } else if (dx > 42 || predicted > 85), safeIndex > 0 {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
+                        currentIndex = safeIndex - 1
+                        dragOffset = 0
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        dragOffset = 0
+                    }
                 }
             }
-            .overlay {
-                if highlighted {
+
+        let stackDeck = ZStack(alignment: .center) {
+            ForEach(Array(cards.reversed()), id: \.message.key) { item in
+                let depth = item.offset
+                let isFront = depth == 0
+                let effectiveDepth: CGFloat = {
+                    if isFront { return 0 }
+                    if dragOffset < 0 { return max(0, CGFloat(depth) - forwardProgress) }
+                    if dragOffset > 0 && safeIndex > 0 { return CGFloat(depth) + backwardProgress }
+                    return CGFloat(depth)
+                }()
+                let xShift: CGFloat = isFront
+                    ? (dragOffset < 0 ? dragOffset : dragOffset * 0.15)
+                    : cardOffsetX(at: effectiveDepth, direction: fanDirection)
+                let tiltAngle: Angle = isFront
+                    ? .degrees(dragOffset < 0 ? Double(dragOffset / 32) : Double(fanDirection) * Double(backwardProgress) * 1.5)
+                    : .degrees(cardRotation(at: effectiveDepth, direction: fanDirection))
+                let frontOpacity: Double = isFront && dragOffset < 0 ? Double(1 - forwardProgress * 0.35) : 1.0
+
+                ImageGroupCardView(
+                    message: item.message,
+                    store: store,
+                    workspace: workspace,
+                    canView: canView,
+                    isActive: isFront,
+                    maskAlpha: isFront ? 0 : cardMaskAlpha(at: effectiveDepth)
+                )
+                .frame(width: 168, height: 214)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.teal.opacity(0.7), lineWidth: 1.5)
-                        .frame(width: 170, height: 220)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .allowsHitTesting(false)
+                        .strokeBorder(.primary.opacity(cardBorderOpacity(at: depth)), lineWidth: 0.5)
                 }
+                .scaleEffect(isFront && dragOffset > 0 && safeIndex > 0 ? max(0.93, 1.0 - 0.07 * backwardProgress) : cardScale(at: effectiveDepth))
+                .offset(x: xShift, y: 0)
+                .rotationEffect(tiltAngle, anchor: .bottom)
+                .opacity(frontOpacity)
+                .zIndex(Double(3 - depth))
+            }
+
+            if dragOffset > 0, safeIndex > 0 {
+                let prevMsg = messages[safeIndex - 1]
+                ImageGroupCardView(
+                    message: prevMsg,
+                    store: store,
+                    workspace: workspace,
+                    canView: canView,
+                    isActive: true,
+                    maskAlpha: 0
+                )
+                .frame(width: 168, height: 214)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.18), lineWidth: 0.5)
+                }
+                .offset(x: -140 * (1 - backwardProgress), y: 0)
+                .rotationEffect(.degrees(Double(-6 * (1 - backwardProgress))), anchor: .bottom)
+                .zIndex(5)
             }
         }
-        .buttonStyle(.plain)
+        .overlay(alignment: .topTrailing) {
+            if displayCount > 1 {
+                Text("\(safeIndex + 1)/\(displayCount)")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(.black.opacity(0.45), in: Capsule())
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if messages.count > 1 && messages.count <= 9 {
+                HStack(spacing: 4) {
+                    ForEach(0..<messages.count, id: \.self) { idx in
+                        Circle()
+                            .fill(idx == safeIndex ? Color.white : Color.white.opacity(0.45))
+                            .frame(width: idx == safeIndex ? 5 : 4, height: idx == safeIndex ? 5 : 4)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.28), in: Capsule())
+                .padding(.bottom, 7)
+                .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if saving {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                    Text("正在保存…")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.55), in: Capsule())
+                .padding(8)
+                .zIndex(6)
+            }
+        }
+        .padding(.leading, first.outgoing ? stackSidePadding : 0)
+        .padding(.trailing, first.outgoing ? 0 : stackSidePadding)
+        .overlay {
+            if highlighted {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.teal.opacity(0.75), lineWidth: 1.5)
+                    .frame(width: 168, height: 214)
+                    .frame(maxWidth: .infinity, alignment: first.outgoing ? .trailing : .leading)
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !isHorizontalDragging else { return }
+            onOpenMessage(activeMessage)
+        }
+        .simultaneousGesture(swipeGesture)
+        .accessibilityAddTraits(.isButton)
         .contextMenu {
+            Button {
+                onOpenMessage(activeMessage)
+            } label: {
+                Label(activeIsVideo ? "播放当前视频" : "查看当前图片", systemImage: activeIsVideo ? "play.circle" : "eye")
+            }
             Button {
                 onExpand()
             } label: {
                 Label("展开全部（\(displayCount) 项）", systemImage: "rectangle.expand.vertical")
-            }
-            Button {
-                onOpenMessage(first)
-            } label: {
-                Label(firstIsVideo ? "播放首条视频" : "查看首张图片", systemImage: firstIsVideo ? "play.circle" : "eye")
             }
             if !photoTargets.isEmpty {
                 Button {
@@ -6217,24 +8309,42 @@ private struct ImageGroupBubble: View {
                 }
                 .disabled(saving)
             }
-            if canSend && !first.isLocal {
+            if canSend && !activeMessage.isLocal {
                 Button {
-                    onQuote(first)
+                    onQuote(activeMessage)
                 } label: {
-                    Label("引用首条消息", systemImage: "quote.bubble")
+                    Label("引用当前消息", systemImage: "quote.bubble")
                 }
             }
         }
 
-        HStack {
+        HStack(alignment: .top, spacing: 8) {
             if first.outgoing { Spacer(minLength: 24) }
+            if !first.outgoing, let avatarChat {
+                Avatar(
+                    chat: avatarChat,
+                    size: 34,
+                    store: store,
+                    workspace: workspace,
+                    room: roomID
+                )
+                .contentShape(Rectangle())
+                .gesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { value in
+                    guard canView, scenePhase == .active else { return }
+                    switch value {
+                    case .first: onPat?()
+                    case .second: onTapAvatar?()
+                    }
+                })
+                .accessibilityHidden(true)
+            }
             VStack(alignment: first.outgoing ? .trailing : .leading, spacing: 4) {
                 if let senderName {
                     Text(senderName)
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-                HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: .center, spacing: 10) {
                     if first.outgoing {
                         expandPill
                         stackDeck
@@ -6244,9 +8354,9 @@ private struct ImageGroupBubble: View {
                     }
                 }
                 if let workspace, canView, !first.outgoing {
-                    ForEach(cards, id: \.key) { card in
-                        if card.attachedImage != nil {
-                            AutomaticMediaActivitySection(key: card.key, workspace: workspace, store: store)
+                    ForEach(cards, id: \.message.key) { item in
+                        if item.message.attachedImage != nil {
+                            AutomaticMediaActivitySection(key: item.message.key, workspace: workspace, store: store)
                         }
                     }
                 }
@@ -6254,7 +8364,33 @@ private struct ImageGroupBubble: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            if first.outgoing, let avatarChat {
+                Avatar(
+                    chat: avatarChat,
+                    size: 34,
+                    store: store,
+                    workspace: workspace,
+                    room: roomID
+                )
+                .onTapGesture(count: 2) { onPat?() }
+                .accessibilityHidden(true)
+            }
             if !first.outgoing { Spacer(minLength: 24) }
+        }
+        .onChange(of: messages.count) { _, newCount in
+            if currentIndex >= newCount {
+                currentIndex = max(0, newCount - 1)
+            }
+        }
+        .task(id: "\(groupID)|\(safeIndex)|\(canView)") {
+            guard canView, scenePhase == .active, let workspace else { return }
+            let end = min(messages.count, safeIndex + 3)
+            for idx in safeIndex..<end {
+                workspace.prefetchVisibleHistoryMedia(messages[idx].key, reader: prefetchReader, in: store)
+            }
+        }
+        .onDisappear {
+            workspace?.withdrawVisibleHistoryMedia(reader: prefetchReader, in: store)
         }
     }
 }
@@ -6265,9 +8401,12 @@ private struct ImageGroupCardView: View {
     let store: DemoStore
     let workspace: NativeWorkspace?
     let canView: Bool
+    var isActive: Bool = true
+    var maskAlpha: Double = 0
 
     @Environment(\.scenePhase) private var scene
     @State private var sentPicture: PicturePresentation?
+    @State private var retryReader = UUID()
 
     private var sentRef: SentMediaReference? {
         guard scene == .active, canView else { return nil }
@@ -6283,6 +8422,27 @@ private struct ImageGroupCardView: View {
     var body: some View {
         let cachedPic = workspace?.cachedConversationPicture(message.key, in: store, cachedOnly: true)
         let videoPoster = isVideo ? workspace?.cachedVideoPoster(message.key, in: store, cachedOnly: true) : nil
+        let activity = workspace?.automaticMediaActivity.rows(for: message.key).first {
+            if isVideo {
+                if case .movie = $0.id.kind { return true }
+                return $0.id.kind == .moviePoster
+            }
+            return $0.id.isPicturePreview
+        }
+        let isLoading = activity.map {
+            switch $0.phase {
+            case .fetching, .receiving, .verifying: return true
+            case .unavailable, .connectionLimit: return false
+            }
+        } ?? false
+        let progress: Double? = activity.flatMap {
+            if case .receiving(let bytes, let total) = $0.phase, total > 0 {
+                return min(1, Double(bytes) / Double(total))
+            }
+            return nil
+        }
+        let failed = activity?.phase == .unavailable
+
         ZStack {
             Color(.secondarySystemBackground)
             if let poster = videoPoster {
@@ -6297,36 +8457,70 @@ private struct ImageGroupCardView: View {
                 Image(systemName: "video.fill")
                     .font(.title2)
                     .foregroundStyle(.secondary)
+            } else if failed && isActive {
+                Button {
+                    guard scene == .active else { return }
+                    _ = workspace?.retryPicturePreview(message.key, reader: retryReader, in: store)
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise.circle.fill")
+                            .font(.title2)
+                        Text("点击重试")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            } else if let progress, progress > 0 {
+                ZStack {
+                    Circle()
+                        .stroke(.secondary.opacity(0.25), lineWidth: 3)
+                        .frame(width: 30, height: 30)
+                    Circle()
+                        .trim(from: 0, to: CGFloat(progress))
+                        .stroke(.white, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .frame(width: 30, height: 30)
+                        .rotationEffect(.degrees(-90))
+                }
             } else {
                 ProgressView()
+                    .controlSize(.small)
             }
             if isVideo {
-                Image(systemName: "play.circle.fill")
-                    .font(.system(size: 36))
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, .black.opacity(0.45))
+                WeChatSightPlayIcon(isLoading: isLoading, progress: progress, failed: failed)
                 if let duration = message.attachedVideo?.durationLabel {
                     VStack {
                         Spacer()
-                        HStack {
-                            Spacer()
+                        ZStack(alignment: .bottomTrailing) {
+                            LinearGradient(
+                                colors: [.clear, .black.opacity(0.58)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 28)
                             Text(duration)
                                 .font(.caption2.monospacedDigit().weight(.medium))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.black.opacity(0.55), in: Capsule())
-                                .padding(8)
+                                .padding(.horizontal, 8)
+                                .padding(.bottom, 6)
                         }
                     }
+                    .allowsHitTesting(false)
                 }
             }
+            if maskAlpha > 0 {
+                Color.black.opacity(maskAlpha)
+                    .allowsHitTesting(false)
+            }
         }
-        .frame(width: 170, height: 220)
+        .frame(width: 168, height: 214)
         .clipped()
         .task(id: sentRef?.id) {
-            sentPicture = nil
-            guard cachedPic == nil, let ref = sentRef else { return }
+            if !canView {
+                sentPicture = nil
+                return
+            }
+            guard cachedPic == nil, let ref = sentRef, sentPicture == nil else { return }
             let data = await AccountMediaCache.shared.load(
                 ref.slot(),
                 format: "picture",
@@ -6335,5 +8529,918 @@ private struct ImageGroupCardView: View {
             guard !Task.isCancelled, let data else { return }
             sentPicture = await sentPictureThumbnail(data)
         }
+        .onDisappear {
+            workspace?.withdrawVisibleHistoryMedia(reader: retryReader, in: store)
+        }
+    }
+}
+
+private struct EditingPictureTarget: Identifiable {
+    let index: Int
+    var id: Int { index }
+}
+
+private struct PencilKitCanvasRepresentable: UIViewRepresentable {
+    @Binding var canvasView: PKCanvasView
+    @Binding var isMosaicTool: Bool
+
+    func makeUIView(context: Context) -> PKCanvasView {
+        canvasView.backgroundColor = .clear
+        canvasView.isOpaque = false
+        canvasView.drawingPolicy = .anyInput
+        updateTool(canvasView)
+        return canvasView
+    }
+
+    func updateUIView(_ uiView: PKCanvasView, context: Context) {
+        updateTool(uiView)
+    }
+
+    private func updateTool(_ view: PKCanvasView) {
+        if isMosaicTool {
+            view.tool = PKInkingTool(.marker, color: UIColor.systemGray.withAlphaComponent(0.65), width: 26)
+        } else {
+            view.tool = PKInkingTool(.pen, color: UIColor.systemRed, width: 6)
+        }
+    }
+}
+
+@MainActor
+private struct PreSendImageEditorSheet: View {
+    let jpegData: Data
+    let onSave: (Data) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var baseImage: UIImage?
+    @State private var canvasView = PKCanvasView()
+    @State private var isMosaicMode = false
+    @State private var applyGlobalMosaic = false
+    @State private var cropSquare = false
+    @State private var rotationTurns = 0
+    @State private var captionText = ""
+    @State private var showCaptionPrompt = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                if let rendered = processedPreviewImage() {
+                    ZStack {
+                        Image(uiImage: rendered)
+                            .resizable()
+                            .scaledToFit()
+                            .overlay {
+                                PencilKitCanvasRepresentable(canvasView: $canvasView, isMosaicTool: $isMosaicMode)
+                            }
+                            .overlay(alignment: .bottom) {
+                                if !captionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Text(captionText)
+                                        .font(.headline.bold())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                                        .padding(.bottom, 16)
+                                }
+                            }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding()
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        Button {
+                            isMosaicMode = false
+                        } label: {
+                            Label(AppLanguage.text("画笔"), systemImage: "pencil.tip")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isMosaicMode ? .gray : .red)
+
+                        Button {
+                            isMosaicMode.toggle()
+                        } label: {
+                            Label(AppLanguage.text("涂抹遮挡"), systemImage: "checkerboard.rectangle")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isMosaicMode ? .teal : .gray)
+
+                        Button {
+                            applyGlobalMosaic.toggle()
+                        } label: {
+                            Label(AppLanguage.text(applyGlobalMosaic ? "取消马赛克" : "马赛克滤镜"), systemImage: "square.grid.3x3.fill")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            rotationTurns = (rotationTurns + 1) % 4
+                        } label: {
+                            Label(AppLanguage.text("旋转 90°"), systemImage: "rotate.right")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            cropSquare.toggle()
+                        } label: {
+                            Label(AppLanguage.text(cropSquare ? "原比例" : "1:1 裁剪"), systemImage: "crop")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            showCaptionPrompt = true
+                        } label: {
+                            Label(AppLanguage.text("文字标注"), systemImage: "textformat")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button(AppLanguage.text("清空笔迹"), role: .destructive) {
+                            canvasView.drawing = PKDrawing()
+                            captionText = ""
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.horizontal)
+                }
+                .padding(.bottom, 10)
+            }
+            .navigationTitle(AppLanguage.text("编辑图片"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AppLanguage.text("完成")) {
+                        if let out = exportEditedJPEG() {
+                            onSave(out)
+                        }
+                        dismiss()
+                    }
+                }
+            }
+            .alert(AppLanguage.text("添加文字标注"), isPresented: $showCaptionPrompt) {
+                TextField(AppLanguage.text("输入图片说明文字"), text: $captionText)
+                Button(AppLanguage.text("确定"), role: .cancel) {}
+            }
+            .task {
+                baseImage = UIImage(data: jpegData)
+            }
+        }
+    }
+
+    private func processedPreviewImage() -> UIImage? {
+        guard var img = baseImage else { return nil }
+        if rotationTurns > 0, let cg = img.cgImage {
+            let orient: UIImage.Orientation = switch rotationTurns {
+            case 1: .right
+            case 2: .down
+            case 3: .left
+            default: .up
+            }
+            img = UIImage(cgImage: cg, scale: img.scale, orientation: orient)
+        }
+        if cropSquare {
+            let side = min(img.size.width, img.size.height)
+            let rect = CGRect(
+                x: (img.size.width - side) / 2,
+                y: (img.size.height - side) / 2,
+                width: side,
+                height: side
+            )
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
+            img = renderer.image { _ in
+                img.draw(at: CGPoint(x: -rect.origin.x, y: -rect.origin.y))
+            }
+        }
+        if applyGlobalMosaic, let ci = CIImage(image: img) {
+            let filter = CIFilter.pixellate()
+            filter.inputImage = ci
+            filter.scale = Float(max(12, img.size.width / 32))
+            let ctx = CIContext()
+            if let out = filter.outputImage, let cg = ctx.createCGImage(out, from: ci.extent) {
+                img = UIImage(cgImage: cg)
+            }
+        }
+        return img
+    }
+
+    private func exportEditedJPEG() -> Data? {
+        guard let img = processedPreviewImage() else { return nil }
+        let size = img.size
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let finalImg = renderer.image { _ in
+            img.draw(in: CGRect(origin: .zero, size: size))
+            let canvasBounds = canvasView.bounds.size
+            if canvasBounds.width > 0 && canvasBounds.height > 0 {
+                let drawingImg = canvasView.drawing.image(from: canvasView.bounds, scale: img.scale)
+                drawingImg.draw(in: CGRect(origin: .zero, size: size))
+            }
+            let cleanCaption = captionText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanCaption.isEmpty {
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.boldSystemFont(ofSize: max(20, size.width * 0.045)),
+                    .foregroundColor: UIColor.white,
+                    .backgroundColor: UIColor.black.withAlphaComponent(0.55),
+                ]
+                let ns = cleanCaption as NSString
+                let textSize = ns.size(withAttributes: attrs)
+                ns.draw(
+                    at: CGPoint(x: (size.width - textSize.width) / 2, y: size.height - textSize.height - 24),
+                    withAttributes: attrs
+                )
+            }
+        }
+        return finalImg.jpegData(compressionQuality: 0.85)
+    }
+}
+
+private enum ConversationSearchCategory: String, CaseIterable, Identifiable {
+    case all, media, file, link, voice, payment
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return AppLanguage.text("全部")
+        case .media: return AppLanguage.text("图片/视频")
+        case .file: return AppLanguage.text("文件")
+        case .link: return AppLanguage.text("链接")
+        case .voice: return AppLanguage.text("语音")
+        case .payment: return AppLanguage.text("红包/转账")
+        }
+    }
+}
+
+@MainActor
+private struct ConversationMultiSearchSheet: View {
+    let chat: Chat
+    let messages: [ChatMessage]
+    let store: DemoStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var keyword = ""
+    @State private var category: ConversationSearchCategory = .all
+    @State private var filterByDate = false
+    @State private var selectedDate = Date()
+    @State private var selectedSender = ""
+
+    private var senders: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for m in messages where m.threadID == chat.id {
+            let s = (m.groupSenderID ?? (m.outgoing ? "我" : chat.title)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty && seen.insert(s).inserted {
+                out.append(s)
+            }
+        }
+        return out
+    }
+
+    private var filtered: [ChatMessage] {
+        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cal = Calendar.current
+        return messages.filter { m in
+            guard m.threadID == chat.id else { return false }
+            let senderLabel = (m.groupSenderID ?? (m.outgoing ? "我" : chat.title)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !selectedSender.isEmpty && senderLabel != selectedSender {
+                return false
+            }
+            if filterByDate, !cal.isDate(Date(timeIntervalSince1970: TimeInterval(m.timestamp)), inSameDayAs: selectedDate) {
+                return false
+            }
+            switch category {
+            case .all: break
+            case .media:
+                if m.attachedImage == nil && m.attachedVideo == nil { return false }
+            case .file:
+                if m.attachedFile == nil { return false }
+            case .link:
+                if m.attachedLink == nil { return false }
+            case .voice:
+                if m.attachedVoice == nil { return false }
+            case .payment:
+                if m.applicationMessage?.paymentCard == nil { return false }
+            }
+            if !q.isEmpty {
+                let text = store.displayBody(m).lowercased()
+                let fname = m.attachedFile?.name.lowercased() ?? ""
+                let ltitle = m.attachedLink?.title?.lowercased() ?? ""
+                if !text.contains(q) && !fname.contains(q) && !ltitle.contains(q) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(AppLanguage.text("筛选条件")) {
+                    TextField(AppLanguage.text("输入关键词"), text: $keyword)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(ConversationSearchCategory.allCases) { cat in
+                                let isSelected = (category == cat)
+                                Button {
+                                    category = cat
+                                } label: {
+                                    Text(cat.title)
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(isSelected ? .teal : .gray.opacity(0.35))
+                            }
+                        }
+                    }
+                    Toggle(AppLanguage.text("按日期筛选"), isOn: $filterByDate)
+                    if filterByDate {
+                        DatePicker(AppLanguage.text("选择日期"), selection: $selectedDate, displayedComponents: .date)
+                    }
+                    if chat.group && !senders.isEmpty {
+                        Picker(AppLanguage.text("按群成员"), selection: $selectedSender) {
+                            Text(AppLanguage.text("全部成员")).tag("")
+                            ForEach(senders, id: \.self) { s in
+                                Text(s).tag(s)
+                            }
+                        }
+                    }
+                }
+
+                Section("\(AppLanguage.text("匹配记录")) (\(filtered.count))") {
+                    if filtered.isEmpty {
+                        ContentUnavailableView(AppLanguage.text("无匹配记录"), systemImage: "magnifyingglass")
+                    } else {
+                        ForEach(Array(filtered.suffix(100).reversed().enumerated()), id: \.offset) { _, m in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(m.groupSenderID ?? (m.outgoing ? AppLanguage.text("我") : chat.title))
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.teal)
+                                    Spacer()
+                                    Text(Date(timeIntervalSince1970: TimeInterval(m.timestamp)), style: .date)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(store.displayBody(m))
+                                    .font(.subheadline)
+                                    .lineLimit(3)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text("查找聊天内容"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct MessageRemindPickerSheet: View {
+    let message: ChatMessage
+    let chatID: String
+    let workspace: NativeWorkspace?
+    let store: DemoStore
+    let onDone: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var customDate = Date().addingTimeInterval(3600)
+    @State private var saving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(AppLanguage.text("消息内容")) {
+                    Text(store.displayBody(message))
+                        .font(.subheadline)
+                        .lineLimit(4)
+                }
+
+                Section(AppLanguage.text("快速提醒")) {
+                    Button(AppLanguage.text("15 分钟后提醒")) {
+                        Task { await scheduleRemind(at: Date().addingTimeInterval(15 * 60)) }
+                    }
+                    Button(AppLanguage.text("1 小时后提醒")) {
+                        Task { await scheduleRemind(at: Date().addingTimeInterval(60 * 60)) }
+                    }
+                    Button(AppLanguage.text("3 小时后提醒")) {
+                        Task { await scheduleRemind(at: Date().addingTimeInterval(3 * 3600)) }
+                    }
+                    Button(AppLanguage.text("明天上午 9:00")) {
+                        let cal = Calendar.current
+                        let tomorrow = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
+                        let target = cal.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) ?? tomorrow
+                        Task { await scheduleRemind(at: target) }
+                    }
+                }
+
+                Section(AppLanguage.text("自定义时间")) {
+                    DatePicker(AppLanguage.text("提醒时间"), selection: $customDate, in: Date()...)
+                    Button(AppLanguage.text("设置提醒")) {
+                        Task { await scheduleRemind(at: customDate) }
+                    }
+                    .disabled(saving)
+                }
+            }
+            .navigationTitle(AppLanguage.text("稍后提醒"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func scheduleRemind(at date: Date) async {
+        saving = true
+        defer { saving = false }
+        let body = store.displayBody(message)
+        let content = UNMutableNotificationContent()
+        content.title = AppLanguage.text("微信消息提醒")
+        content.body = body.isEmpty ? AppLanguage.text("你有一条待处理消息") : body
+        content.sound = .default
+        let interval = max(5, date.timeIntervalSinceNow)
+        let req = UNNotificationRequest(
+            identifier: "xm_remind_\(UUID().uuidString)",
+            content: content,
+            trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
+        )
+        try? await UNUserNotificationCenter.current().add(req)
+
+        if let workspace, workspace.phase == .connected {
+            _ = await workspace.callMobileFeature("msg_remind_action", params: [
+                "op": "set",
+                "chat_name": chatID,
+                "title": String(body.prefix(40)),
+                "desc": body,
+                "trigger_time": UInt32(date.timeIntervalSince1970),
+                "new_msg_id": UInt64(message.overwriteNewMsgId ?? message.id) ?? 0,
+            ])
+        }
+        onDone(AppLanguage.text("已设置提醒，将在指定时间推送本地通知"))
+        dismiss()
+    }
+}
+
+
+private struct PinnedMessageBanner: View {
+    let items: [ChatRoomTopMsgItem]
+    let name: (ChatRoomTopMsgItem) -> String
+    let onTap: () -> Void
+
+    var body: some View {
+        if let first = items.first {
+            Button(action: onTap) {
+                HStack(spacing: 8) {
+                    Image(systemName: "pin.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text("\(name(first))：\(first.summary)")
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if items.count > 1 {
+                        Text("\(items.count)")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.orange))
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity)
+                .background(.ultraThinMaterial)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(AppLanguage.text("群置顶消息"))
+        }
+    }
+}
+
+private struct PinnedMessagesSheet: View {
+    let roomID: String
+    let native: NativeWorkspace?
+    @Binding var items: [ChatRoomTopMsgItem]
+    let name: (ChatRoomTopMsgItem) -> String
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var errorText: String?
+    @State private var removingID: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if items.isEmpty {
+                    ContentUnavailableView(AppLanguage.text("暂无置顶消息"), systemImage: "pin.slash")
+                }
+                ForEach(items) { item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(name(item)).font(.caption).foregroundStyle(.secondary)
+                        Text(item.summary).font(.body).lineLimit(4)
+                        Button(role: .destructive) {
+                            Task { await remove(item) }
+                        } label: {
+                            Label(AppLanguage.text("移除置顶"), systemImage: "pin.slash")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(removingID != nil)
+                    }
+                    .padding(.vertical, 2)
+                }
+                if let errorText {
+                    Text(errorText).font(.footnote).foregroundStyle(.red)
+                }
+            }
+            .navigationTitle(AppLanguage.text("群置顶消息"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AppLanguage.text("完成")) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func remove(_ item: ChatRoomTopMsgItem) async {
+        guard let native else { return }
+        removingID = item.id
+        errorText = nil
+        defer { removingID = nil }
+        let res = await native.callMobileFeature("chatroom_top_msg", params: [
+            "room": roomID,
+            "pin": false,
+            "new_msg_id": item.newMsgId,
+            "msg_type": item.msgType,
+            "summary": item.summary,
+            "sender": item.sender,
+            "create_time": item.createTime,
+            "msg_str_id": "\(item.newMsgId)",
+            "client_buf_base64": item.clientBufBase64 ?? "",
+        ])
+        switch res {
+        case .success:
+            items.removeAll { $0.id == item.id }
+        case .failure(let err):
+            errorText = err.message
+        }
+    }
+}
+
+@MainActor
+private final class WeRunLegacyCardBackfillCache {
+    struct Entry {
+        let key: String
+        let fetchedAt: Date
+        let ranks: [WeRunRankItem]
+        let profile: WeRunUserProfilePayload?
+        let history: [WeRunHistoryDayPayload]
+    }
+
+    static let shared = WeRunLegacyCardBackfillCache()
+
+    private var cached: [String: Entry] = [:]
+    private var inFlightTasks: [String: Task<Entry, Never>] = [:]
+
+    func fetch(workspace: NativeWorkspace, ownAccount: String, rankId: String? = nil) async -> Entry {
+        let cleanRankId = rankId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedRankId = (cleanRankId?.isEmpty == false) ? cleanRankId : nil
+        let cacheKey = "\(ownAccount)::\(normalizedRankId ?? "latest")"
+        if let entry = cached[cacheKey], Date().timeIntervalSince(entry.fetchedAt) < 60 {
+            return entry
+        }
+        if let task = inFlightTasks[cacheKey] {
+            return await task.value
+        }
+        let includeProfile = normalizedRankId == nil
+        let task = Task<Entry, Never> { @MainActor in
+            var ranks: [WeRunRankItem] = []
+            var params: [String: Any] = [:]
+            if let normalizedRankId {
+                params["rank_id"] = normalizedRankId
+            }
+            if case .success(let rankReply) = await workspace.callMobileFeature("werun_rank", params: params) {
+                ranks = rankReply.werunRank ?? []
+            }
+            var profile: WeRunUserProfilePayload? = nil
+            var history: [WeRunHistoryDayPayload] = []
+            if includeProfile, !ownAccount.isEmpty {
+                if case .success(let profileReply) = await workspace.callMobileFeature(
+                    "werun_profile",
+                    params: ["username": ownAccount]
+                ) {
+                    profile = profileReply.werunProfile
+                }
+                if case .success(let histReply) = await workspace.callMobileFeature(
+                    "werun_ext_action",
+                    params: ["op": "history", "username": ownAccount]
+                ) {
+                    history = histReply.werunExt?.history ?? []
+                }
+            }
+            return Entry(key: cacheKey, fetchedAt: Date(), ranks: ranks, profile: profile, history: history)
+        }
+        inFlightTasks[cacheKey] = task
+        let entry = await task.value
+        inFlightTasks.removeValue(forKey: cacheKey)
+        if !entry.ranks.isEmpty || entry.profile != nil || !entry.history.isEmpty {
+            cached[cacheKey] = entry
+        }
+        return entry
+    }
+}
+
+private func extractWeRunRankNumber(from rankDesc: String) -> String? {
+    let trimmed = rankDesc.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if trimmed.contains("冠军") {
+        return "1"
+    }
+    var digits = ""
+    for ch in trimmed {
+        if ch.isASCII && ch.isNumber {
+            digits.append(ch)
+        } else if !digits.isEmpty {
+            break
+        }
+    }
+    if let val = Int(digits), val > 0 {
+        return "\(val)"
+    }
+    return nil
+}
+
+@MainActor
+private struct WeRunRankCardBubbleView: View {
+    let card: WeRunRankCardProjection
+    let messageTimestamp: TimeInterval
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+
+    @State private var backfilledRank: String?
+    @State private var backfilledScore: String?
+    @State private var backfilledChampionUsername: String?
+    @State private var backfilledChampionNickname: String?
+
+    private let weRunGreen = Color(red: 0.03, green: 0.76, blue: 0.38)
+
+    private var effectiveRankDisplay: String {
+        !card.rankDisplay.isEmpty ? card.rankDisplay : (backfilledRank ?? "")
+    }
+
+    private var effectiveScoreDisplay: String {
+        !card.scoreDisplay.isEmpty ? card.scoreDisplay : (backfilledScore ?? "")
+    }
+
+    private var effectiveChampionUsername: String? {
+        if let user = card.championUsername, !user.isEmpty { return user }
+        if let backfilled = backfilledChampionUsername, !backfilled.isEmpty { return backfilled }
+        return nil
+    }
+
+    private var resolvedChampionDisplayName: String? {
+        if let champUser = effectiveChampionUsername, !champUser.isEmpty {
+            if store.isSelfAccount(champUser) {
+                if let own = workspace?.ownNickname?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !own.isEmpty {
+                    return own
+                }
+                return AppLanguage.text("我")
+            }
+            if let cached = store.snapshot.directory?.contacts[champUser]?.preferredName,
+               !cached.isEmpty, cached != champUser {
+                return cached
+            }
+            if let summaryTitle = store.chatSummary(for: champUser)?.title,
+               !summaryTitle.isEmpty, summaryTitle != champUser {
+                return summaryTitle
+            }
+        }
+        if let nick = card.championNickname, !nick.isEmpty,
+           nick != effectiveChampionUsername {
+            return nick
+        }
+        if let nick = backfilledChampionNickname, !nick.isEmpty,
+           nick != effectiveChampionUsername {
+            return nick
+        }
+        return nil
+    }
+
+    private func formattedChampionText(_ championTitle: String) -> String {
+        if let name = resolvedChampionDisplayName, !name.isEmpty,
+           !championTitle.contains(name) {
+            return "\(name) \(championTitle)"
+        }
+        return championTitle
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(effectiveRankDisplay.isEmpty ? "-" : effectiveRankDisplay)
+                        .font(.system(size: 38, weight: .regular, design: .rounded).monospacedDigit())
+                        .foregroundStyle(weRunGreen)
+                    Text(card.rankTitle.isEmpty ? AppLanguage.text("名次") : card.rankTitle)
+                        .font(.caption)
+                        .foregroundStyle(weRunGreen)
+                }
+
+                Spacer(minLength: 16)
+
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(effectiveScoreDisplay.isEmpty ? "0" : effectiveScoreDisplay)
+                        .font(.system(size: 32, weight: .regular, design: .rounded).monospacedDigit())
+                        .foregroundStyle(weRunGreen)
+                    Text(card.scoreTitle.isEmpty ? AppLanguage.text("步数") : card.scoreTitle)
+                        .font(.caption)
+                        .foregroundStyle(weRunGreen)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 20)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
+
+            let championLine = (card.championTitle?.isEmpty == false)
+                ? card.championTitle
+                : (effectiveChampionUsername != nil ? AppLanguage.text("夺得排行榜冠军") : nil)
+            if let championTitle = championLine, !championTitle.isEmpty {
+                HStack(spacing: 8) {
+                    championAvatar
+                    Text(formattedChampionText(championTitle))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                .padding(.horizontal, 4)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 6)
+        .task(id: effectiveChampionUsername) {
+            guard let champUser = effectiveChampionUsername, !champUser.isEmpty,
+                  !store.isSelfAccount(champUser),
+                  let workspace, workspace.phase == .connected else { return }
+            let known = store.snapshot.directory?.contacts[champUser]
+            if known == nil || known?.preferredName == champUser {
+                let proxy = store.chatSummary(for: champUser)
+                    ?? Chat(id: champUser, title: champUser, symbol: "person.fill", tint: 0, group: false)
+                workspace.prioritizeContactName(proxy, in: store)
+                _ = await workspace.refreshContact(champUser)
+            }
+        }
+        .task(id: "\(messageTimestamp)-\(card.rankId ?? "")-\(workspace?.phase == .connected)") {
+            let needsRank = card.rankDisplay.isEmpty
+            let needsScore = card.scoreDisplay.isEmpty
+            let needsChamp = (card.championUsername ?? "").isEmpty
+            guard needsRank || needsScore || needsChamp,
+                  let workspace, workspace.phase == .connected else { return }
+            let ownAccount = store.snapshot.account
+            guard !ownAccount.isEmpty else { return }
+
+            if let rid = card.rankId?.trimmingCharacters(in: .whitespacesAndNewlines), !rid.isEmpty {
+                let exact = await WeRunLegacyCardBackfillCache.shared.fetch(
+                    workspace: workspace,
+                    ownAccount: ownAccount,
+                    rankId: rid
+                )
+                if !exact.ranks.isEmpty {
+                    let own = exact.ranks.first(where: { $0.username == ownAccount })
+                    if needsRank, let rank = own?.rank, rank > 0 {
+                        backfilledRank = "\(rank)"
+                    }
+                    if needsScore, let steps = own?.steps {
+                        backfilledScore = "\(steps)"
+                    }
+                    if needsChamp, let champ = exact.ranks.first(where: { $0.rank == 1 }) ?? exact.ranks.first {
+                        backfilledChampionUsername = champ.username
+                        if !champ.nickname.isEmpty {
+                            backfilledChampionNickname = champ.nickname
+                        }
+                    }
+                    return
+                }
+            }
+
+            let result = await WeRunLegacyCardBackfillCache.shared.fetch(
+                workspace: workspace,
+                ownAccount: ownAccount,
+                rankId: nil
+            )
+            let cardDate = Date(timeIntervalSince1970: messageTimestamp)
+            let ownLatest = result.ranks.first(where: { $0.username == ownAccount })
+            if Calendar.current.isDateInToday(cardDate) {
+                if needsRank {
+                    if let rank = ownLatest?.rank, rank > 0 {
+                        backfilledRank = "\(rank)"
+                    } else if let pr = result.profile?.rank, pr > 0 {
+                        backfilledRank = "\(pr)"
+                    }
+                }
+                if needsScore {
+                    if let steps = ownLatest?.steps {
+                        backfilledScore = "\(steps)"
+                    } else if let todaySteps = result.profile?.todaySteps {
+                        backfilledScore = "\(todaySteps)"
+                    }
+                }
+                if needsChamp, let champ = result.ranks.first(where: { $0.rank == 1 }) ?? result.ranks.first {
+                    backfilledChampionUsername = champ.username
+                    if !champ.nickname.isEmpty {
+                        backfilledChampionNickname = champ.nickname
+                    }
+                }
+            } else {
+                let matchedHistory = result.history.first(where: {
+                    Calendar.current.isDate(
+                        Date(timeIntervalSince1970: TimeInterval($0.timestamp)),
+                        inSameDayAs: cardDate
+                    )
+                })
+                let matchedDay = result.profile?.recentSteps.first(where: {
+                    Calendar.current.isDate(
+                        Date(timeIntervalSince1970: TimeInterval($0.timestamp)),
+                        inSameDayAs: cardDate
+                    )
+                })
+                if needsScore {
+                    if let histSteps = matchedHistory?.steps, histSteps > 0 {
+                        backfilledScore = "\(histSteps)"
+                    } else if let matchedDay {
+                        backfilledScore = "\(matchedDay.steps)"
+                    }
+                }
+                if needsRank, let desc = matchedHistory?.rankDesc,
+                   let parsedRank = extractWeRunRankNumber(from: desc) {
+                    backfilledRank = parsedRank
+                    if parsedRank == "1" && needsChamp {
+                        backfilledChampionUsername = ownAccount
+                    }
+                }
+                let cardStepInt = UInt32(effectiveScoreDisplay.trimmingCharacters(in: .whitespacesAndNewlines))
+                    ?? matchedHistory?.steps
+                    ?? matchedDay?.steps
+                if let latestSteps = ownLatest?.steps, latestSteps > 0,
+                   cardStepInt == nil || latestSteps == cardStepInt {
+                    if needsRank, (backfilledRank ?? "").isEmpty, let rank = ownLatest?.rank, rank > 0 {
+                        backfilledRank = "\(rank)"
+                    }
+                    if needsChamp, let champ = result.ranks.first(where: { $0.rank == 1 }) ?? result.ranks.first {
+                        backfilledChampionUsername = champ.username
+                        if !champ.nickname.isEmpty {
+                            backfilledChampionNickname = champ.nickname
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var championAvatar: some View {
+        if let champUser = effectiveChampionUsername, !champUser.isEmpty {
+            let proxy = store.chatSummary(for: champUser)
+                ?? Chat(id: champUser, title: resolvedChampionDisplayName ?? champUser, symbol: "person.fill", tint: 0, group: false)
+            Avatar(chat: proxy, size: 24, store: store, workspace: workspace)
+                .clipShape(Circle())
+        } else if let thumb = card.thumbUrl, let url = URL(string: thumb) {
+            AsyncImage(url: url) { phase in
+                if case .success(let image) = phase {
+                    image.resizable().scaledToFill()
+                } else {
+                    fallbackBadge
+                }
+            }
+            .frame(width: 24, height: 24)
+            .clipShape(Circle())
+        } else {
+            fallbackBadge
+        }
+    }
+
+    private var fallbackBadge: some View {
+        Image(systemName: "figure.walk")
+            .font(.caption2.bold())
+            .foregroundStyle(weRunGreen)
+            .frame(width: 24, height: 24)
+            .background(weRunGreen.opacity(0.14), in: Circle())
     }
 }

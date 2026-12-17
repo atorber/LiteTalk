@@ -25,7 +25,7 @@ private enum DirectoryCategory: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-struct ContactsDirectory: View {
+struct LegacyContactsDirectory: View {
     let store: DemoStore
     var workspace: NativeWorkspace? = nil
     @State private var query = ""
@@ -40,7 +40,7 @@ struct ContactsDirectory: View {
             return store.categorizedDirectory(query)[.group] ?? []
         case .direct:
             return (store.categorizedDirectory(query)[.direct] ?? []).filter { row in
-                !row.id.hasSuffix("@openim") && store.snapshot.directory?.contacts[row.id]?.isWeComContact != true
+                !row.isKefuContact && !row.id.hasSuffix("@openim") && store.snapshot.directory?.contacts[row.id]?.isWeComContact != true
             }
         case .wecom:
             return store.wecomDirectory(query)
@@ -87,7 +87,19 @@ struct ContactsDirectory: View {
                             NavigationLink {
                                 IncomingFriendsPanel(workspace: workspace, store: store)
                             } label: {
-                                Label(AppLanguage.text("新的朋友"), systemImage: "person.crop.circle.badge.plus")
+                                HStack {
+                                    Label(AppLanguage.text("新的朋友"), systemImage: "person.crop.circle.badge.plus")
+                                    Spacer()
+                                    let unreadCount = store.unreadFriendRequestCount
+                                    if unreadCount > 0 {
+                                        Text("\(unreadCount)")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Color.red, in: Capsule())
+                                    }
+                                }
                             }
                             NavigationLink {
                                 FriendRequestPanel(workspace: workspace, store: store)
@@ -110,6 +122,36 @@ struct ContactsDirectory: View {
                                     let labelCount = store.contactLabels().count
                                     if labelCount > 0 {
                                         Text("\(labelCount)")
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            NavigationLink {
+                                FriendPermissionDirectoryPanel(store: store, workspace: workspace)
+                            } label: {
+                                HStack {
+                                    Label(AppLanguage.text("朋友权限"), systemImage: "person.2.badge.gearshape")
+                                    Spacer()
+                                    let restricted = (store.snapshot.directory?.contacts.values.filter { p in
+                                        p.blocked != true && (p.friendPrivacy?.chatsOnly == true || p.friendPrivacy?.hideMyPosts == true || p.friendPrivacy?.hideTheirPosts == true)
+                                    }.count) ?? 0
+                                    if restricted > 0 {
+                                        Text("\(restricted)")
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            NavigationLink {
+                                ContactBlacklistPanel(store: store, workspace: workspace)
+                            } label: {
+                                HStack {
+                                    Label(AppLanguage.text("黑名单"), systemImage: "nosign")
+                                    Spacer()
+                                    let blockedCount = (store.snapshot.directory?.contacts.values.filter { $0.blocked == true }.count) ?? 0
+                                    if blockedCount > 0 {
+                                        Text("\(blockedCount)")
                                             .font(.footnote)
                                             .foregroundStyle(.secondary)
                                     }
@@ -200,6 +242,15 @@ struct ContactsDirectory: View {
                             if chat.id.hasSuffix("@openim") {
                                 WeComBadge(corpName: store.snapshot.directory?.contacts[chat.id]?.corpName)
                             }
+                            if category == .group, store.isGroupSavedToContacts(chat.id) == false {
+                                Spacer(minLength: 6)
+                                Text(AppLanguage.text("未保存到通讯录"))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.12), in: Capsule())
+                            }
                         }
                     }
                     .onAppear { workspace?.prioritizeContactName(chat, in: store) }
@@ -219,8 +270,62 @@ struct DirectoryDetail: View {
     @State private var fetching = false
     @State private var failed = false
     @State private var pendingCall: (selection: VoiceDialSelection, video: Bool)?
+    @State private var liveFriendStatus: FriendTextStatusPayload?
+    @State private var likedFriendStatus = false
+    @State private var statusLikeNotice: String?
+    @State private var contactFinderCreator: FinderCreatorProfilePayload?
+    @State private var contactFinderFeeds: [FinderFeedPayload] = []
+    @State private var showContactFinderSheet = false
 
     private var visible: Bool { workspace.map { $0.phase == .connected && $0.inbox === store } ?? true }
+
+    private var supportsFriendStatus: Bool {
+        guard let workspace, !chat.group, !chat.id.hasSuffix("@openim"), !chat.id.hasPrefix("gh_"),
+              !chat.id.contains("@"), workspace.phase == .connected else { return false }
+        return chat.id.caseInsensitiveCompare(workspace.account) != .orderedSame
+    }
+
+    @ViewBuilder
+    private func friendStatusRow(_ ts: TextStatusSnapshotPayload) -> some View {
+        Section(AppLanguage.text("朋友的状态")) {
+            HStack(spacing: 12) {
+                Image(systemName: "face.smiling")
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Color.teal, in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ts.label).font(.subheadline.weight(.medium))
+                    if !ts.description.isEmpty && ts.description != ts.label {
+                        Text(ts.description).font(.footnote).foregroundStyle(.secondary).lineLimit(3)
+                    }
+                }
+                Spacer()
+                if !ts.statusId.isEmpty, let workspace {
+                    Button {
+                        Task {
+                            let res = await workspace.callMobileFeature("text_status_social", params: [
+                                "op": "like", "status_id": ts.statusId, "topic_id": ts.iconId,
+                                "username": chat.id, "cancel": likedFriendStatus,
+                            ])
+                            switch res {
+                            case .success: likedFriendStatus.toggle(); statusLikeNotice = nil
+                            case .failure(let err): statusLikeNotice = err.message
+                            }
+                        }
+                    } label: {
+                        Label(AppLanguage.text(likedFriendStatus ? "已赞" : "点赞"),
+                              systemImage: likedFriendStatus ? "heart.fill" : "heart")
+                            .font(.footnote)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(likedFriendStatus ? .pink : .accentColor)
+                }
+            }
+            if let statusLikeNotice {
+                Text(statusLikeNotice).font(.footnote).foregroundStyle(.red)
+            }
+        }
+    }
 
     var body: some View {
         Group {
@@ -282,6 +387,24 @@ struct DirectoryDetail: View {
                             }
                         }
                         .padding(.vertical, 6)
+                    }
+
+                    if chat.group, store.isGroupDeparted(chat.id) {
+                        Section {
+                            Label(AppLanguage.text("你已退出该群聊，仍可查看本机聊天记录"), systemImage: "rectangle.portrait.and.arrow.right")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if !chat.group, store.isContactRemoved(chat.id) {
+                        Section {
+                            Label(AppLanguage.text("该联系人已删除，仍可查看本机聊天记录"), systemImage: "person.crop.circle.badge.minus")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if supportsFriendStatus, let ts = liveFriendStatus?.snapshot ?? profile?.textStatus, ts.isActive {
+                        friendStatusRow(ts)
                     }
 
                     if chat.group {
@@ -451,6 +574,61 @@ struct DirectoryDetail: View {
                                 } label: {
                                     Label(AppLanguage.text("朋友圈"), systemImage: "photo.on.rectangle.angled")
                                 }
+                            }
+                        }
+
+                        if workspace != nil, let creator = contactFinderCreator {
+                            Section {
+                                Button {
+                                    showContactFinderSheet = true
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Label(AppLanguage.text("视频号"), systemImage: "play.rectangle.on.rectangle")
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        if contactFinderFeeds.isEmpty {
+                                            HStack(spacing: 6) {
+                                                if let avatar = creator.avatarUrl, let url = URL(string: avatar) {
+                                                    AsyncImage(url: url) { phase in
+                                                        if case .success(let image) = phase {
+                                                            image.resizable().scaledToFill()
+                                                        } else {
+                                                            Color.secondary.opacity(0.15)
+                                                        }
+                                                    }
+                                                    .frame(width: 24, height: 24)
+                                                    .clipShape(Circle())
+                                                }
+                                                if !creator.nickname.isEmpty {
+                                                    Text(creator.nickname)
+                                                        .font(.subheadline)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                        } else {
+                                            HStack(spacing: 4) {
+                                                ForEach(Array(contactFinderFeeds.prefix(3))) { feed in
+                                                    if let coverUrl = feed.coverUrl, let url = URL(string: coverUrl) {
+                                                        AsyncImage(url: url) { phase in
+                                                            if case .success(let image) = phase {
+                                                                image.resizable().scaledToFill()
+                                                            } else {
+                                                                Color.secondary.opacity(0.15)
+                                                            }
+                                                        }
+                                                        .frame(width: 38, height: 38)
+                                                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
 
@@ -651,6 +829,13 @@ struct DirectoryDetail: View {
                 }
                 .task(id: chat.id) {
                     guard let workspace else { return }
+                    if workspace.phase == .connected,
+                       !chat.isFileTransfer,
+                       chat.id.caseInsensitiveCompare(workspace.account) != .orderedSame,
+                       Chat.builtinFallback(for: chat.id) == nil,
+                       !Chat.isServerAvatarBuiltinPeer(chat.id) {
+                        workspace.schedulePeerStatusCheck([chat.id])
+                    }
                     if chat.group {
                         if chat.id.hasSuffix("@chatroom") {
                             let roster = store.roster(for: chat.id)
@@ -678,6 +863,61 @@ struct DirectoryDetail: View {
             }
         }
         .navigationTitle(chat.group ? AppLanguage.text("群聊详情") : (workspace.map { !$0.account.isEmpty && chat.id.caseInsensitiveCompare($0.account) == .orderedSame } ?? false ? AppLanguage.text("个人资料") : AppLanguage.text("联系人")))
+        .task(id: chat.id) {
+            guard supportsFriendStatus, let workspace else { return }
+            if case .success(let reply) = await workspace.callMobileFeature("text_status_friends_get", params: ["usernames": [chat.id]]) {
+                liveFriendStatus = reply.friendTextStatuses?.first(where: \.isActive)
+            }
+        }
+        .task(id: "\(chat.id)-\(store.snapshot.directory?.contacts[chat.id]?.finderUsername ?? "")-\(workspace?.phase == .connected)") {
+            contactFinderCreator = nil
+            contactFinderFeeds = []
+            guard let workspace, workspace.phase == .connected,
+                  !chat.group, !chat.isFileTransfer,
+                  !chat.id.hasPrefix("gh_"),
+                  Chat.builtinFallback(for: chat.id) == nil,
+                  !Chat.isServerAvatarBuiltinPeer(chat.id) else { return }
+            let direct = store.snapshot.directory?.contacts[chat.id]?.finderUsername
+            if let direct, !direct.isEmpty {
+                if case .success(let reply) = await workspace.callMobileFeature("finder_action", params: ["op": "user_page", "username": direct]) {
+                    contactFinderCreator = reply.finder?.creator ?? FinderCreatorProfilePayload(
+                        username: direct,
+                        nickname: store.currentTitle(chat),
+                        avatarUrl: nil,
+                        signature: "",
+                        followed: false,
+                        fansCount: 0,
+                        feedCount: 0
+                    )
+                    contactFinderFeeds = Array((reply.finder?.feeds ?? []).prefix(3))
+                } else {
+                    contactFinderCreator = FinderCreatorProfilePayload(
+                        username: direct,
+                        nickname: store.currentTitle(chat),
+                        avatarUrl: nil,
+                        signature: "",
+                        followed: false,
+                        fansCount: 0,
+                        feedCount: 0
+                    )
+                }
+            } else if case .success(let reply) = await workspace.callMobileFeature("finder_action", params: ["op": "contact_preview", "username": chat.id]),
+                      let creator = reply.finder?.creator,
+                      (!creator.username.isEmpty || !creator.nickname.isEmpty) {
+                contactFinderCreator = creator
+                contactFinderFeeds = Array((reply.finder?.feeds ?? []).prefix(3))
+            }
+        }
+        .sheet(isPresented: $showContactFinderSheet) {
+            if let creator = contactFinderCreator {
+                FinderCreatorProfileSheet(
+                    username: creator.username.isEmpty ? chat.id : creator.username,
+                    workspace: workspace,
+                    initialCreator: creator,
+                    initialFeeds: contactFinderFeeds
+                )
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -808,7 +1048,7 @@ struct NewConversationPanel: View {
 }
 
 @MainActor
-struct ContactLabelsPanel: View {
+struct LegacyContactLabelsPanel: View {
     let store: DemoStore
     let workspace: NativeWorkspace
     @Environment(\.scenePhase) private var scene

@@ -119,6 +119,9 @@ extension NativeWorkspace {
         updatingContactChanges = false
         updatingDirectoryNames = false
         updatingConversationMetadata = false
+        manualContactSyncHint = false
+        lastPinStateRefreshAt = nil
+        peerStatusCheckedAt.removeAll()
     }
 
     func receiving(_ owner: NativeLink, _ request: UUID, _ generation: UInt64) -> Bool {
@@ -168,6 +171,10 @@ extension NativeWorkspace {
             catchUpOnReusedLinkAt = nil
             plan.resumeExistingLink(at: resumedAt)
             momentsSyncHinted = true
+        }
+        if manualContactSyncHint {
+            manualContactSyncHint = false
+            plan.contacts.hinted = true
         }
         if nativeSignal { plan.needsPushSnapshot = true }
         if isPhoneDirectSetup, directNetworkAvailable == false { return true }
@@ -270,7 +277,18 @@ extension NativeWorkspace {
             // actions ahead of a large address book.
             await syncDirectory(owner, inbox: inbox, request: request, generation: generation, pageLimit: 1)
             guard mayContinue() else { return false }
-            if inbox.directoryStatus == .partial { plan.scheduleMaintenance(at: .now + .seconds(3)) }
+            if inbox.directoryStatus == .partial {
+                plan.scheduleMaintenance(at: .now + .seconds(3))
+            } else if inbox.directoryStatus == .updated {
+                if !plan.pending, !inbox.moreMessagesPending, !syncing, !syncingMomentsInteractions,
+                   !updatingOpenIMContacts, !workingContactEdit, activeScopedSends == 0 {
+                    await syncOpenIMContacts(force: true)
+                    guard mayContinue() else { return false }
+                }
+                if inbox.snapshot.contactChanges?.pending.isEmpty == false {
+                    plan.scheduleMaintenance(at: .now + .seconds(2))
+                }
+            }
         }
         if !syncing, activeScopedSends == 0, inbox.directoryStatus != .loading,
            let work = plan.contacts.work(inbox.snapshot.contactChanges ?? .init(),
@@ -538,14 +556,15 @@ extension NativeWorkspace {
             }
             #if os(iOS)
             if committed {
-                if inbox.isContactRemoved(peer) || invalidateAvatarIfDigestChanged(
+                let removedWithoutThread = inbox.isContactRemoved(peer) && !inbox.canViewLocalThread(peer)
+                if removedWithoutThread || invalidateAvatarIfDigestChanged(
                     peer: peer,
                     previousDigest: previousDigest,
                     newDigest: row.profile.avatarDigest
                 ) {
                     avatarDiskCache?.invalidate(.init(peer: peer, room: nil))
                     avatarCache.invalidate { $0.peer == peer }
-                    if inbox.isContactRemoved(peer) {
+                    if removedWithoutThread {
                         avatarEpoch = UUID()
                     }
                 }
@@ -557,6 +576,8 @@ extension NativeWorkspace {
 
     func refresh() async {
         await yieldAutomaticMedia()
+        manualContactSyncHint = true
+        receptionWake?.signal()
         let generation = appInForeground && receptionGeneration != 0 ? receptionGeneration : nil
         _ = await performRefresh(foreground: generation)
     }
@@ -603,7 +624,9 @@ extension NativeWorkspace {
             }
         }
         let admitCallEvents = !passive && !catchingUp && foreground != nil && !inbox.snapshot.cursor.isEmpty
+        let admitMigrationEvents = !passive && !inbox.snapshot.cursor.isEmpty
         var callEvents: [ForegroundCallEvent] = []
+        var migrationEvents: [IncomingMobileMigrationEvent] = []
         await inbox.refreshLive(authorized: allowed, queueReceivedMedia: queueNewMedia, mediaArrivalWindow: mediaArrivalWindow, didCommit: {
             #if os(iOS)
             if allowed() { self.applyMomentNoticeReads(in: inbox) }
@@ -634,6 +657,10 @@ extension NativeWorkspace {
             let noticeBaseline = self.foregroundNoticeDrain.committed(automatically: canCheckForegroundNotice,
                                                                          known: knownForLiveEvent,
                                                                          hasMore: inbox.moreMessagesPending)
+            if admitMigrationEvents, !migrationEvents.isEmpty {
+                self.applyIncomingMobileMigrationEvents(migrationEvents)
+                migrationEvents.removeAll(keepingCapacity: true)
+            }
             // A later burst can recall a message admitted in this burst.
             guard !inbox.moreMessagesPending else { return }
             if admitCallEvents { self.applyIncomingCallEvents(callEvents) }
@@ -687,6 +714,9 @@ extension NativeWorkspace {
             self.renewalEvidence.accepted("newSync")
             if admitCallEvents, let arrivals = page.callEvents, arrivals.count <= 16 {
                 callEvents.append(contentsOf: arrivals)
+            }
+            if admitMigrationEvents, let migrations = page.migrationEvents, migrations.count <= 16 {
+                migrationEvents.append(contentsOf: migrations)
             }
             for message in page.messages where !message.outgoing {
                 self.clearRemoteTyping(for: message.threadID)

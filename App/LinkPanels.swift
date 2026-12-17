@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 
 private let wechatMediaUserAgent =
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50"
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005123) NetType/WIFI Language/zh_CN"
 
 @MainActor
 final class MusicArtworkCache {
@@ -751,10 +751,29 @@ struct LinkCardView: View {
     let card: LinkCard
     var showAction = false
     var cover: UIImage? = nil
+    var onOpenURL: ((String, Bool) -> Void)? = nil
+    var onOpenMiniProgram: ((String?, String?, String?) -> Void)? = nil
+    var onOpenTingPlaylist: ((String, String?) -> Void)? = nil
 
     var body: some View {
         if card.kind == .music {
             MusicCardView(card: card, interactive: showAction)
+        } else if card.kind == .notice, let articles = card.readerArticles, !articles.isEmpty {
+            ReaderArticlesCardView(
+                articles: articles,
+                sourceTitle: card.source ?? card.title,
+                interactive: showAction,
+                onOpenURL: onOpenURL
+            )
+        } else if card.kind == .notice, let template = card.templateCard, template.isMeaningful {
+            TemplateMessageCardView(
+                template: template,
+                fallbackURL: card.url,
+                interactive: showAction,
+                onOpenURL: onOpenURL,
+                onOpenMiniProgram: onOpenMiniProgram,
+                onOpenTingPlaylist: onOpenTingPlaylist
+            )
         } else {
             standardCardBody
         }
@@ -782,10 +801,10 @@ struct LinkCardView: View {
                 .accessibilityHidden(true)
             }
             Text(verbatim: WeChatEmojiDisplay.bundled.render(card.headline))
-                .font(.subheadline.weight(.semibold)).lineLimit(3)
+                .font(.subheadline.weight(.semibold)).lineLimit(card.kind == .notice ? 4 : 3)
             if let summary = card.summary {
                 Text(verbatim: WeChatEmojiDisplay.bundled.render(summary))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(card.kind == .notice ? 12 : 3)
             }
             if let source = card.source, source != card.headline {
                 Text(source).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -811,6 +830,498 @@ struct LinkCardView: View {
         }
         .frame(minWidth: 120, minHeight: 44, alignment: .leading)
         .accessibilityElement(children: .combine)
+    }
+}
+
+private enum CardRenderPalette {
+    static func templateColor(_ raw: String?) -> Color? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let cleaned: String
+        if trimmed.hasPrefix("#") {
+            cleaned = String(trimmed.dropFirst())
+        } else if trimmed.lowercased().hasPrefix("0x") {
+            cleaned = String(trimmed.dropFirst(2))
+        } else {
+            cleaned = trimmed
+        }
+        guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else { return nil }
+        let r = Double((value >> 16) & 0xff) / 255.0
+        let g = Double((value >> 8) & 0xff) / 255.0
+        let b = Double(value & 0xff) / 255.0
+        return Color(red: r, green: g, blue: b)
+    }
+
+    static func formatPubTime(_ raw: UInt64?) -> String? {
+        guard let raw, raw > 0 else { return nil }
+        let seconds = raw > 1_000_000_000_000 ? TimeInterval(raw / 1000) : TimeInterval(raw)
+        let date = Date(timeIntervalSince1970: seconds)
+        let cal = Calendar.current
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = cal.isDateInToday(date) ? "HH:mm" : "M月d日 HH:mm"
+        return fmt.string(from: date)
+    }
+}
+
+private struct CardRemoteThumbnail: View {
+    let urlString: String?
+    let size: CGSize
+    var cornerRadius: CGFloat = 8
+    var fallbackSymbol: String = "doc.richtext"
+
+    var body: some View {
+        let validURL = urlString.flatMap { LinkCard.webAddress($0) }
+        Group {
+            if let validURL {
+                AsyncImage(url: validURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        placeholder
+                    }
+                }
+            } else {
+                placeholder
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+
+    private var placeholder: some View {
+        ZStack {
+            Color.secondary.opacity(0.12)
+            Image(systemName: fallbackSymbol)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct ReaderArticlesCardView: View {
+    let articles: [ReaderArticlePayload]
+    let sourceTitle: String?
+    var interactive = false
+    var onOpenURL: ((String, Bool) -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let sourceTitle, !sourceTitle.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "newspaper.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.teal)
+                    Text(verbatim: WeChatEmojiDisplay.bundled.render(sourceTitle))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if let pub = CardRenderPalette.formatPubTime(articles.first?.pubTime) {
+                        Spacer(minLength: 4)
+                        Text(pub)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            if let lead = articles.first {
+                articleLeadView(lead)
+            }
+            if articles.count > 1 {
+                ForEach(Array(articles.dropFirst().enumerated()), id: \.offset) { _, article in
+                    Divider()
+                    secondaryArticleRow(article)
+                }
+            }
+        }
+        .frame(minWidth: 210, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func articleLeadView(_ article: ReaderArticlePayload) -> some View {
+        let content = VStack(alignment: .leading, spacing: 6) {
+            if let cover = article.coverUrl, let coverURL = LinkCard.webAddress(cover) {
+                AsyncImage(url: coverURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        Color.secondary.opacity(0.12)
+                            .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 124)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            Text(verbatim: WeChatEmojiDisplay.bundled.render(article.title))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.leading)
+                .lineLimit(3)
+            if articles.count == 1, let digest = article.digest, !digest.isEmpty {
+                Text(verbatim: WeChatEmojiDisplay.bundled.render(digest))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(3)
+            }
+        }
+        if interactive, let url = article.url, let onOpenURL {
+            Button { onOpenURL(url, false) } label: { content }
+                .buttonStyle(.plain)
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
+    private func secondaryArticleRow(_ article: ReaderArticlePayload) -> some View {
+        let row = HStack(spacing: 10) {
+            Text(verbatim: WeChatEmojiDisplay.bundled.render(article.title))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.leading)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            CardRemoteThumbnail(
+                urlString: article.coverUrl,
+                size: CGSize(width: 42, height: 42),
+                cornerRadius: 6,
+                fallbackSymbol: "doc.text"
+            )
+        }
+        .contentShape(Rectangle())
+        if interactive, let url = article.url, let onOpenURL {
+            Button { onOpenURL(url, false) } label: { row }
+                .buttonStyle(.plain)
+        } else {
+            row
+        }
+    }
+}
+
+struct TemplateMessageCardView: View {
+    let template: TemplateCardPayload
+    var fallbackURL: String? = nil
+    var interactive = false
+    var onOpenURL: ((String, Bool) -> Void)? = nil
+    var onOpenMiniProgram: ((String?, String?, String?) -> Void)? = nil
+    var onOpenTingPlaylist: ((String, String?) -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            headerSection
+            if let firstData = template.firstData, !firstData.isEmpty {
+                Text(verbatim: WeChatEmojiDisplay.bundled.render(firstData))
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+            }
+            if let toplineValue = template.toplineValue, !toplineValue.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let key = template.toplineKey, !key.isEmpty {
+                        Text(verbatim: key)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(verbatim: toplineValue)
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(CardRenderPalette.templateColor(template.toplineColor) ?? .primary)
+                        .strikethrough(template.toplineStrike == true)
+                }
+                .padding(.vertical, 2)
+            }
+            if !template.lines.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(template.lines.enumerated()), id: \.offset) { _, line in
+                        HStack(alignment: .top, spacing: 8) {
+                            if let key = line.key, !key.isEmpty {
+                                Text(verbatim: key)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 64, maxWidth: 88, alignment: .leading)
+                            }
+                            Text(verbatim: WeChatEmojiDisplay.bundled.render(line.value))
+                                .font(.caption)
+                                .foregroundStyle(CardRenderPalette.templateColor(line.color) ?? .primary)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+            if let tip = template.middleTip, !tip.isEmpty {
+                Text(verbatim: WeChatEmojiDisplay.bundled.render(tip))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+            }
+            if let footer = template.footerText, !footer.isEmpty {
+                Text(verbatim: WeChatEmojiDisplay.bundled.render(footer))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if !template.actions.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(template.actions) { action in
+                        Divider()
+                        actionRow(action)
+                    }
+                }
+            } else if let fallbackURL, !fallbackURL.isEmpty, interactive, let onOpenURL {
+                Divider()
+                Button {
+                    onOpenURL(fallbackURL, false)
+                } label: {
+                    HStack {
+                        Text("查看详情")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.top, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(minWidth: 210, alignment: .leading)
+    }
+
+    private var headerSection: some View {
+        HStack(spacing: 6) {
+            if let iconUrl = template.iconUrl {
+                CardRemoteThumbnail(
+                    urlString: iconUrl,
+                    size: CGSize(width: 18, height: 18),
+                    cornerRadius: 9,
+                    fallbackSymbol: "bell.badge.fill"
+                )
+            } else {
+                Image(systemName: "bell.badge.fill")
+                    .font(.caption)
+                    .foregroundStyle(.teal)
+            }
+            if let name = template.displayName, !name.isEmpty {
+                Text(verbatim: WeChatEmojiDisplay.bundled.render(name))
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+            } else {
+                Text("服务通知")
+                    .font(.subheadline.weight(.semibold))
+            }
+            if let desc = template.displayNameDesc, !desc.isEmpty {
+                Text(verbatim: desc)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.secondary.opacity(0.12)))
+            }
+            Spacer(minLength: 4)
+            if let pub = CardRenderPalette.formatPubTime(template.pubTime) {
+                Text(pub)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func actionRow(_ action: TemplateActionItem) -> some View {
+        let iconName: String = {
+            if action.tingCategoryId != nil { return "music.note.list" }
+            if action.weappUsername != nil || action.weappAppID != nil { return "app.badge" }
+            return "chevron.right"
+        }()
+        let canTap = interactive && (
+            action.tingCategoryId != nil ||
+            action.weappUsername != nil ||
+            action.weappAppID != nil ||
+            action.url != nil
+        )
+        let label = HStack(spacing: 6) {
+            Text(verbatim: WeChatEmojiDisplay.bundled.render(action.word))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 6)
+            if let hint = action.hintWord, !hint.isEmpty {
+                Text(verbatim: hint)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Image(systemName: iconName)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+
+        if canTap {
+            Button {
+                if let tingCat = action.tingCategoryId, !tingCat.isEmpty {
+                    onOpenTingPlaylist?(tingCat, action.tingTitle ?? template.displayName)
+                } else if action.weappUsername != nil || action.weappAppID != nil {
+                    onOpenMiniProgram?(action.weappAppID, action.weappUsername, action.weappPath)
+                } else if let url = action.url {
+                    onOpenURL?(url, false)
+                }
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+        } else {
+            label
+        }
+    }
+}
+
+struct RichAppCardView: View {
+    let card: RichAppCardProjection
+    var interactive = false
+    var onOpenURL: ((String) -> Void)? = nil
+    var onOpenMiniProgram: ((String?, String?, String?) -> Void)? = nil
+    var onOpenTingPlaylist: ((String, String?) -> Void)? = nil
+
+    private var kindSymbol: String {
+        switch card.kind {
+        case "tingTrack", "tingPlaylist", "tingRoom": "headphones"
+        case "finderLive": "dot.radiowaves.left.and.right"
+        case "finderTopic", "finderColumn", "finderCollection": "play.square.stack"
+        case "product", "shop", "order": "bag.fill"
+        case "coupon": "ticket.fill"
+        case "giftCard": "gift.fill"
+        case "stickerPack": "face.smiling"
+        case "note": "note.text"
+        case "liveLocation": "location.circle.fill"
+        case "announcement": "megaphone.fill"
+        default: "square.grid.2x2"
+        }
+    }
+
+    private var accentColor: Color {
+        switch card.kind {
+        case "tingTrack", "tingPlaylist", "tingRoom": .green
+        case "finderLive", "finderTopic", "finderColumn", "finderCollection": .orange
+        case "product", "shop", "order", "coupon", "giftCard": .pink
+        case "liveLocation": .blue
+        default: .teal
+        }
+    }
+
+    private var isActionable: Bool {
+        interactive && (
+            (card.categoryId?.isEmpty == false && onOpenTingPlaylist != nil) ||
+            ((card.weappAppID != nil || card.weappUsername != nil) && onOpenMiniProgram != nil) ||
+            (card.url?.isEmpty == false && onOpenURL != nil)
+        )
+    }
+
+    var body: some View {
+        if isActionable {
+            Button(action: triggerPrimaryAction) {
+                cardContent
+            }
+            .buttonStyle(.plain)
+        } else {
+            cardContent
+        }
+    }
+
+    private func triggerPrimaryAction() {
+        if let catId = card.categoryId, !catId.isEmpty {
+            onOpenTingPlaylist?(catId, card.title)
+        } else if card.weappAppID != nil || card.weappUsername != nil {
+            onOpenMiniProgram?(card.weappAppID, card.weappUsername, card.weappPath)
+        } else if let url = card.url, !url.isEmpty {
+            onOpenURL?(url)
+        }
+    }
+
+    private var cardContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: kindSymbol)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accentColor)
+                Text(verbatim: card.badge ?? "应用卡片")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accentColor)
+                Spacer(minLength: 4)
+                if let status = card.statusText, !status.isEmpty {
+                    Text(verbatim: status)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                }
+            }
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let title = card.title, !title.isEmpty {
+                        Text(verbatim: WeChatEmojiDisplay.bundled.render(title))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                    }
+                    if let subtitle = card.subtitle, !subtitle.isEmpty {
+                        Text(verbatim: WeChatEmojiDisplay.bundled.render(subtitle))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                    }
+                    if let price = card.price, !price.isEmpty {
+                        Text(verbatim: price)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Spacer(minLength: 4)
+                if card.coverUrl != nil || card.avatarUrl != nil {
+                    CardRemoteThumbnail(
+                        urlString: card.coverUrl ?? card.avatarUrl,
+                        size: CGSize(width: 54, height: 54),
+                        cornerRadius: card.kind.hasPrefix("ting") ? 10 : 8,
+                        fallbackSymbol: kindSymbol
+                    )
+                }
+            }
+            if card.source != nil || card.extra != nil || isActionable {
+                HStack(spacing: 6) {
+                    if let source = card.source, !source.isEmpty {
+                        Text(verbatim: source)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if let extra = card.extra, !extra.isEmpty {
+                        Text(verbatim: extra)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                    if isActionable {
+                        Spacer(minLength: 4)
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 190, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 

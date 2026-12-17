@@ -327,6 +327,30 @@ impl<'a> MomentsRpcClient<'a> {
             .await
     }
 
+    pub async fn moments_post_cover_guarded<F>(
+        &self,
+        image: moments::MomentUploadedImage,
+        created_at: u32,
+        before_submit: F,
+    ) -> Result<Option<String>>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        self.rpc
+            .call_cgi_guarded(
+                move |state| {
+                    Ok((
+                        upstream::POST_CGI,
+                        Cow::Borrowed(upstream::POST_PATH),
+                        moments::cover_post_request(state, &image, created_at)?,
+                    ))
+                },
+                move |_, reply| moments::decode_cover_post_response(reply),
+                before_submit,
+            )
+            .await
+    }
+
     pub async fn moments_operation_guarded<F>(
         &self,
         id: u64,

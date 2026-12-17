@@ -536,13 +536,47 @@ final class VoicePlayer {
     private(set) var playing = false
     private(set) var progress = 0.0
     private(set) var duration = 0.0
+    var playbackRate: Float = 1.0 {
+        didSet {
+            player?.enableRate = true
+            player?.rate = playbackRate
+        }
+    }
+    var useEarpiece = false {
+        didSet {
+            if playing {
+                try? configureAudioRoute()
+                if let player, !player.isPlaying {
+                    player.play()
+                }
+            }
+        }
+    }
     var elapsed: Double { progress * duration }
+
+    private func configureAudioRoute() throws {
+        let session = AVAudioSession.sharedInstance()
+        if useEarpiece {
+            do {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+                try session.setActive(true)
+                try? session.overrideOutputAudioPort(.none)
+                return
+            } catch {
+                // Fall back to standard playback route on devices or states that reject playAndRecord.
+            }
+        }
+        try session.setCategory(.playback, mode: .spokenAudio)
+        try session.setActive(true)
+    }
 
     func start(_ wav: Data) throws {
         stop()
         guard VoiceWave.accepts(wav) else { throw VoiceIssue.unsupported }
         let player = try AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue)
         guard player.duration > 0, player.duration <= VoiceRecording.maxSeconds else { throw VoiceIssue.unsupported }
+        player.enableRate = true
+        player.rate = playbackRate
         duration = player.duration
         self.player = player
         do { try resume() } catch { stop(); throw error }
@@ -551,10 +585,10 @@ final class VoicePlayer {
     func resume() throws {
         guard let player else { throw VoiceIssue.unsupported }
         if progress >= 1 { seek(0) }
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .spokenAudio)
-        try session.setActive(true)
+        try configureAudioRoute()
         active = true
+        player.enableRate = true
+        player.rate = playbackRate
         guard player.prepareToPlay(), player.play() else { releaseSession(); throw VoiceIssue.unsupported }
         playing = true
     }

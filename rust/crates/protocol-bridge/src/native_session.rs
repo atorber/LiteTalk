@@ -30,6 +30,19 @@ use wechat_protocol::{
     ServiceRejected,
 };
 
+pub(crate) struct PreparedMiniProgramLaunch {
+    pub(crate) rpc: Arc<ExtensionRpcSession>,
+    pub(crate) account: String,
+    pub(crate) lease: wechat_protocol::AccountLease,
+    pub(crate) disk_cache: Option<wechat_ext_miniprogram::MiniProgramDiskCache>,
+    pub(crate) sessions: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, wechat_ext_miniprogram::MiniProgramSession>,
+        >,
+    >,
+    pub(crate) launch: wechat_ext_miniprogram::MiniProgramLaunchContext,
+}
+
 pub(crate) fn encode_image_send_with_group(
     state: &AccountState,
     destination: &str,
@@ -217,7 +230,7 @@ fn classify_login_poll(error: anyhow::Error) -> SessionError {
     }
 }
 
-fn classify(error: anyhow::Error) -> SessionError {
+pub(crate) fn classify(error: anyhow::Error) -> SessionError {
     classify_error(&error)
 }
 
@@ -1374,8 +1387,8 @@ pub struct NativeSession {
     note_conflict: Arc<std::sync::Mutex<Option<favorite_notes::Conflict>>>,
     favorite_save_readback:
         Arc<std::sync::Mutex<Option<native_session_favorites::PendingFavoriteReadback>>>,
-    client: NativeClient,
-    rpc: Arc<ExtensionRpcSession>,
+    pub(crate) client: NativeClient,
+    pub(crate) rpc: Arc<ExtensionRpcSession>,
     transport: ProtocolTransport,
     expected_account: String,
     sticker_library: crate::sticker_library::Library,
@@ -1631,7 +1644,7 @@ impl NativeSession {
         bind_cdn(config, timeout, &self.transport, scope)
     }
 
-    fn ensure_identity(&self) -> Result<(), SessionError> {
+    pub(crate) fn ensure_identity(&self) -> Result<(), SessionError> {
         let identity = self.client.account_identity().map_err(classify)?;
         if identity.own_username != self.expected_account {
             return Err(SessionError::AccountMismatch);
@@ -2323,40 +2336,61 @@ impl NativeSession {
             return Err(SessionError::Terminal);
         }
         let row = row.map_err(classify)?;
-        let mut joined = false;
+        let mut group_membership: Option<bool> = None;
         if crate::group_management::valid_room(peer) {
             let record =
                 directory::one_contact(row.clone(), peer).ok_or(SessionError::InvalidPage)?;
-            joined = match crate::group_management::membership(
-                Some(&record),
-                None,
-                &self.expected_account,
-                peer,
-            ) {
-                Some(joined) => joined,
-                None => {
+            let deleted = wechat_protocol::protobuf::decode(&record.raw)
+                .ok()
+                .and_then(|fields| wechat_protocol::protobuf::scalar(&fields, 58).ok())
+                .is_some_and(|v| v != 0);
+            if deleted {
+                group_membership = Some(false);
+            } else {
+                group_membership = crate::group_management::membership(
+                    Some(&record),
+                    None,
+                    &self.expected_account,
+                    peer,
+                );
+                if group_membership.is_none() {
                     let guard = current.clone();
-                    let roster = self
+                    match self
                         .client
                         .lookup_room_guarded(peer, 0, move || {
                             anyhow::ensure!(guard(), "Group contact sync scope ended");
                             Ok(())
                         })
                         .await
-                        .map_err(classify)?;
-                    crate::group_management::membership(
-                        Some(&record),
-                        Some(&roster),
-                        &self.expected_account,
-                        peer,
-                    ) == Some(true)
+                    {
+                        Ok(roster) => {
+                            group_membership = crate::group_management::membership(
+                                Some(&record),
+                                Some(&roster),
+                                &self.expected_account,
+                                peer,
+                            );
+                        }
+                        Err(err) => {
+                            let classified = classify(err);
+                            if matches!(
+                                classified,
+                                SessionError::Terminal
+                                    | SessionError::ServiceRequiresApproval
+                                    | SessionError::AccountMismatch
+                            ) {
+                                return Err(classified);
+                            }
+                            group_membership = None;
+                        }
+                    }
                 }
-            };
+            }
         }
         if !current() {
             return Err(SessionError::Terminal);
         }
-        crate::contact_changes::observation(row, peer, &self.expected_account, joined)
+        crate::contact_changes::observation(row, peer, &self.expected_account, group_membership)
             .ok_or(SessionError::InvalidPage)
     }
 
@@ -2483,11 +2517,14 @@ impl NativeSession {
         if !lease.current() || !authorized.load(Ordering::Acquire) {
             return Err(SessionError::Terminal);
         }
+        let state = self.client.export_account_state().map_err(classify)?;
+        let rpc = wechat_ext_compat::contact_ops::build_rich_search_contact_rpc(&state, query)
+            .map_err(|_| SessionError::InvalidPage)?;
         let check = lease.clone();
         let allowed = authorized.clone();
-        let result = tokio::time::timeout(
+        let raw = tokio::time::timeout(
             std::time::Duration::from_secs(23),
-            self.client.search_contact_guarded(query, move || {
+            self.client.contact_rpc_raw_guarded(&rpc, move || {
                 anyhow::ensure!(
                     check.current() && allowed.load(Ordering::Acquire),
                     "Discovery authorization ended"
@@ -2501,10 +2538,17 @@ impl NativeSession {
         if !lease.current() || !authorized.load(Ordering::Acquire) {
             return Err(SessionError::Terminal);
         }
+        let matches =
+            wechat_ext_compat::contact_ops::decode_rich_contact_search(&raw, query)
+                .map_err(classify)?;
+        if matches.is_empty() {
+            return Err(SessionError::Rejected);
+        }
         self.friends
-            .remember(
+            .remember_rich(
                 &self.expected_account,
-                result,
+                query,
+                matches,
                 lease,
                 std::time::Instant::now(),
             )
@@ -2612,6 +2656,136 @@ impl NativeSession {
         };
         self.friend_accepts.finish(&key, outcome);
         outcome
+    }
+
+    pub(crate) async fn reject_incoming_friend(
+        &mut self,
+        intent: crate::friend_inbox::RejectIntent,
+        authorized: Arc<AtomicBool>,
+    ) -> crate::friends::Outcome {
+        use crate::friends::Outcome;
+        if self.ensure_identity().is_err() || !authorized.load(Ordering::Acquire) {
+            return Outcome::NotSubmitted;
+        }
+        let Ok(now) = self.transport.clock.unix_time_secs() else {
+            return Outcome::NotSubmitted;
+        };
+        let Ok(lease) = self.client.account_lease() else {
+            return Outcome::NotSubmitted;
+        };
+        if !lease.current() {
+            return Outcome::NotSubmitted;
+        }
+        let (key, target) = match self
+            .friend_accepts
+            .admit_reject(&self.expected_account, &intent, now)
+        {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        if target.username.ends_with("@openim") {
+            self.friend_accepts.finish(&key, Outcome::Accepted);
+            return Outcome::Accepted;
+        }
+        let Ok(state) = self.client.export_account_state() else {
+            self.friend_accepts.finish(&key, Outcome::NotSubmitted);
+            return Outcome::NotSubmitted;
+        };
+        let Ok(rpc) = crate::friend_inbox::verify_user_rpc(&state, &target, 4, "") else {
+            self.friend_accepts.finish(&key, Outcome::NotSubmitted);
+            return Outcome::NotSubmitted;
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(28),
+            self.client.contact_rpc_raw_guarded(&rpc, move || {
+                if lease.current() && authorized.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Friend rejection authorization ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            }),
+        )
+        .await;
+        let outcome = match result {
+            Ok(Ok(raw)) => match wechat_protocol::decode_contact_request(&raw) {
+                Ok(reply) if reply.service_code == 0 => Outcome::Accepted,
+                Ok(_) => Outcome::Rejected,
+                Err(error) if wechat_protocol::ServiceRejected::find(&error).is_some() => {
+                    Outcome::Rejected
+                }
+                Err(_) => Outcome::NeedsReview,
+            },
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => Outcome::NotSubmitted,
+            Ok(Err(error)) if is_session_rejected(&error) => Outcome::AuthorizationEnded,
+            Ok(Err(error)) if wechat_protocol::ServiceRejected::find(&error).is_some() => {
+                Outcome::Rejected
+            }
+            _ => Outcome::NeedsReview,
+        };
+        self.friend_accepts.finish(&key, outcome);
+        outcome
+    }
+
+    pub(crate) async fn reply_incoming_friend(
+        &mut self,
+        intent: crate::friend_inbox::ReplyIntent,
+        authorized: Arc<AtomicBool>,
+    ) -> crate::friends::Outcome {
+        use crate::friends::Outcome;
+        if self.ensure_identity().is_err() || !authorized.load(Ordering::Acquire) {
+            return Outcome::NotSubmitted;
+        }
+        let Ok(now) = self.transport.clock.unix_time_secs() else {
+            return Outcome::NotSubmitted;
+        };
+        let Ok(lease) = self.client.account_lease() else {
+            return Outcome::NotSubmitted;
+        };
+        if !lease.current() {
+            return Outcome::NotSubmitted;
+        }
+        let (target, opcode, text) = match self
+            .friend_accepts
+            .admit_reply(&self.expected_account, &intent, now)
+        {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let Ok(state) = self.client.export_account_state() else {
+            return Outcome::NotSubmitted;
+        };
+        let Ok(rpc) = crate::friend_inbox::verify_user_rpc(&state, &target, opcode, &text) else {
+            return Outcome::NotSubmitted;
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(28),
+            self.client.contact_rpc_raw_guarded(&rpc, move || {
+                if lease.current() && authorized.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Friend reply authorization ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            }),
+        )
+        .await;
+        match result {
+            Ok(Ok(raw)) => match wechat_protocol::decode_contact_request(&raw) {
+                Ok(reply) if reply.service_code == 0 => Outcome::Accepted,
+                Ok(_) => Outcome::Rejected,
+                Err(error) if wechat_protocol::ServiceRejected::find(&error).is_some() => {
+                    Outcome::Rejected
+                }
+                Err(_) => Outcome::NeedsReview,
+            },
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => Outcome::NotSubmitted,
+            Ok(Err(error)) if is_session_rejected(&error) => Outcome::AuthorizationEnded,
+            Ok(Err(error)) if wechat_protocol::ServiceRejected::find(&error).is_some() => {
+                Outcome::Rejected
+            }
+            _ => Outcome::NeedsReview,
+        }
     }
 
     /// Read the selected oversized forward from account transport, never a URL.
@@ -7055,6 +7229,27 @@ impl NativeSession {
                 peer, &meta
             )]));
         }
+        if let Some(peer) = peers.first().filter(|peer| peer.ends_with("@kefu.openim")) {
+            let detail = wechat_ext_compat::openim_ext::fetch_openim_kefu_contact_guarded(
+                &self.rpc,
+                peer,
+                move || {
+                    anyhow::ensure!(before(), "Directory name scope ended");
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(classify)?;
+            if !current() {
+                return Err(SessionError::Terminal);
+            }
+            let mut details = vec![detail];
+            let corp_names = self.resolve_openim_details(&mut details, current).await;
+            return Ok(serde_json::json!([directory::openim_detail_view(
+                &details[0],
+                corp_names[0].as_deref(),
+            )]));
+        }
         if let Some(peer) = peers.first().filter(|peer| peer.ends_with("@openim")) {
             let raw = self
                 .client
@@ -7191,19 +7386,16 @@ impl NativeSession {
             .map(wechat_ext_miniprogram::MiniProgramDiskCache::new)
     }
 
-    pub(crate) async fn miniprogram_launch(
+    pub(crate) fn prepare_miniprogram_launch(
         &self,
         mut launch: wechat_ext_miniprogram::MiniProgramLaunchContext,
         cache_dir: Option<String>,
-        allowed: Arc<AtomicBool>,
-        scope: Arc<AtomicBool>,
-    ) -> Result<serde_json::Value, SessionError> {
+        allowed: &Arc<AtomicBool>,
+        scope: &Arc<AtomicBool>,
+    ) -> Result<PreparedMiniProgramLaunch, SessionError> {
         self.ensure_identity()?;
         let lease = self.client.account_lease().map_err(classify)?;
-        let current = move || {
-            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
-        };
-        if !current() {
+        if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
             return Err(SessionError::Terminal);
         }
         if launch
@@ -7213,8 +7405,46 @@ impl NativeSession {
         {
             return Err(SessionError::Terminal);
         }
-        launch.account_username = Some(self.moments_account().to_string());
+        let account = self.moments_account().to_string();
+        launch.account_username = Some(account.clone());
         let disk_cache = self.resolve_miniprogram_cache(cache_dir.as_deref());
+        Ok(PreparedMiniProgramLaunch {
+            rpc: self.rpc.clone(),
+            account,
+            lease,
+            disk_cache,
+            sessions: self.miniprogram_sessions.clone(),
+            launch,
+        })
+    }
+
+    pub(crate) async fn execute_miniprogram_launch(
+        prepared: PreparedMiniProgramLaunch,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+        progress: Option<&wechat_ext_miniprogram::LaunchProgressTracker>,
+    ) -> Result<serde_json::Value, SessionError> {
+        let PreparedMiniProgramLaunch {
+            rpc,
+            account,
+            lease,
+            disk_cache,
+            sessions,
+            launch,
+        } = prepared;
+        let current = Arc::new({
+            let lease = lease.clone();
+            let allowed = allowed.clone();
+            let scope = scope.clone();
+            move || {
+                lease.current()
+                    && allowed.load(Ordering::Acquire)
+                    && scope.load(Ordering::Acquire)
+            }
+        });
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
         static NEXT_MP_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let session_id = format!(
             "mp_{}_{}_{}",
@@ -7229,13 +7459,16 @@ impl NativeSession {
                 .unwrap_or(0),
             NEXT_MP_SESSION.fetch_add(1, Ordering::Relaxed)
         );
-        let session_res = wechat_ext_miniprogram::MiniProgramSession::launch_remote_cached(
+        let session_res = wechat_ext_miniprogram::MiniProgramSession::launch_remote_cached_with_progress(
             session_id.clone(),
-            &self.rpc,
+            &rpc,
             launch,
             disk_cache.as_ref(),
+            progress,
+            current.clone(),
         )
         .await;
+        let logs = progress.map(|p| p.snapshot().logs).unwrap_or_default();
         let (session, _) = match session_res {
             Ok(s) => s,
             Err(e) => {
@@ -7244,8 +7477,9 @@ impl NativeSession {
                 }
                 return Ok(serde_json::json!({
                     "kind": "miniprogram_launch_error",
-                    "account": self.moments_account(),
+                    "account": account,
                     "error": format!("{e:#}"),
+                    "logs": logs,
                 }));
             }
         };
@@ -7261,7 +7495,7 @@ impl NativeSession {
                 session.launch.username.clone().unwrap_or_default()
             };
             if !usage_user.is_empty() {
-                let bg_rpc = self.rpc.clone();
+                let bg_rpc = rpc.clone();
                 let ver_type = session.launch.version_type;
                 let launch_scene = session.launch.scene;
                 tokio::spawn(async move {
@@ -7279,24 +7513,37 @@ impl NativeSession {
         }
         let reply = serde_json::json!({
             "kind": "miniprogram_launch",
-            "account": self.moments_account(),
+            "account": account,
             "sessionId": session_id,
             "bootUrl": format!("wxapp://{app_id}/__boot__.html"),
             "launchInfo": session.launch,
             "metadata": session.metadata,
             "appConfig": session.package.config,
+            "logs": logs,
         });
-        let mut guard = self.miniprogram_sessions.lock().await;
+        let mut guard = sessions.lock().await;
         if guard.len() >= 16 {
             // Do not evict a random parent, active tab or pending authorization.
             return Ok(serde_json::json!({
                 "kind": "miniprogram_launch_error",
-                "account": self.moments_account(),
+                "account": account,
                 "error": "打开的小程序过多，请先关闭已打开的小程序。",
+                "logs": logs,
             }));
         }
         guard.insert(session_id, session);
         Ok(reply)
+    }
+
+    pub(crate) async fn miniprogram_launch(
+        &self,
+        launch: wechat_ext_miniprogram::MiniProgramLaunchContext,
+        cache_dir: Option<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        let prepared = self.prepare_miniprogram_launch(launch, cache_dir, &allowed, &scope)?;
+        Self::execute_miniprogram_launch(prepared, allowed, scope, None).await
     }
 
     pub(crate) fn miniprogram_sessions_handle(
@@ -7544,7 +7791,11 @@ impl NativeSession {
                             }
                         }
                         Ok(sub) => {
-                            let page_configs = sub.config.page.clone();
+                            let mut page_configs = serde_json::to_value(&sub.config.page)
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                            if let Some(map) = page_configs.as_object_mut() {
+                                wechat_ext_miniprogram::runtime::normalize_webview_renderer_in_page_configs(map);
+                            }
                             let mut loaded_plugins = Vec::new();
                             if let Some(sub_plugins) = sub.config.plugins.as_object() {
                                 for pval in sub_plugins.values() {
@@ -8246,15 +8497,56 @@ impl NativeSession {
             return Err(SessionError::Terminal);
         }
         let before = current.clone();
-        let source = if peer.ends_with("@app") {
-            let meta = self.lookup_wxa_peer_meta(peer).await?;
-            let raw = meta.icon_url.trim().to_owned();
-            if let Some(rest) = raw.strip_prefix("http://") {
-                Some(format!("https://{rest}"))
-            } else {
-                Some(raw)
+        let upgrade_avatar_https = |raw: String| -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 4096 {
+                return None;
             }
-        } else if peer.ends_with("@openim") {
+            let candidate = if let Some(rest) = trimmed.strip_prefix("http://") {
+                format!("https://{rest}")
+            } else {
+                trimmed.to_owned()
+            };
+            let parsed = url::Url::parse(&candidate).ok()?;
+            if parsed.scheme() != "https"
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.port().is_some()
+                || parsed.fragment().is_some()
+            {
+                return None;
+            }
+            let host = parsed.host_str()?;
+            let allowed = wechat_protocol::media::validate_avatar_url(&candidate).is_ok()
+                || host.ends_with(".qlogo.cn")
+                || host.ends_with(".qpic.cn")
+                || wechat_ext_compat::media_ext::AVATAR_HOSTS.contains(&host);
+            allowed.then_some(candidate)
+        };
+        let is_kefu = peer.ends_with("@kefu.openim");
+        let is_openim = !is_kefu && peer.ends_with("@openim");
+        let is_app = peer.ends_with("@app");
+        let can_batch_head_img =
+            !is_app && !is_kefu && !is_openim && !peer.ends_with("@chatroom");
+        let source = if is_app {
+            let meta = self.lookup_wxa_peer_meta(peer).await?;
+            upgrade_avatar_https(meta.icon_url)
+        } else if is_kefu {
+            let detail = wechat_ext_compat::openim_ext::fetch_openim_kefu_contact_guarded(
+                &self.rpc,
+                peer,
+                move || {
+                    anyhow::ensure!(before(), "Avatar identity scope ended");
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(classify)?;
+            detail
+                .small_avatar_url
+                .or(detail.large_avatar_url)
+                .and_then(upgrade_avatar_https)
+        } else if is_openim {
             let raw = self
                 .client
                 .lookup_openim_contact_raw_guarded(peer, room, None, move || {
@@ -8263,9 +8555,12 @@ impl NativeSession {
                 })
                 .await
                 .map_err(classify)?;
-            wechat_protocol::openim::decode_response(&raw, peer)
-                .map_err(classify)?
+            let decoded = wechat_protocol::openim::decode_response(&raw, peer).map_err(classify)?;
+            decoded
                 .small_avatar_url
+                .filter(|u| !u.is_empty())
+                .or(decoded.large_avatar_url)
+                .and_then(upgrade_avatar_https)
         } else {
             let reply = self
                 .client
@@ -8273,76 +8568,102 @@ impl NativeSession {
                     anyhow::ensure!(before(), "Avatar identity scope ended");
                     Ok(())
                 })
-                .await
-                .map_err(classify)?;
-            directory::one_contact(reply, peer)
-                .ok_or(SessionError::InvalidPage)?
-                .small_avatar_url
-        }
-        .filter(|url| !url.is_empty() && url.len() <= 4096)
-        .ok_or(SessionError::MediaUnavailable)?;
-        let parsed_avatar = wechat_protocol::media::validate_avatar_url(&source).ok();
-        let fallback_url = if parsed_avatar.is_none() && peer.ends_with("@app") {
-            url::Url::parse(&source).ok().filter(|u| {
-                u.scheme() == "https"
-                    && u.username().is_empty()
-                    && u.password().is_none()
-                    && u.port().is_none()
-                    && u.fragment().is_none()
-                    && u.host_str().is_some_and(|h| {
-                        h.ends_with(".qlogo.cn")
-                            || h.ends_with(".qpic.cn")
-                            || wechat_ext_compat::media_ext::AVATAR_HOSTS.contains(&h)
-                    })
-            })
-        } else {
-            None
-        };
-        if let Some(parsed) = &parsed_avatar {
-            if parsed.scheme() != "https" {
-                return Err(SessionError::NotApproved);
-            }
-        } else if fallback_url.is_none() {
-            return Err(SessionError::MediaUnavailable);
-        }
-        if !current() {
-            return Err(SessionError::Terminal);
-        }
-        let cancellable = current.clone();
-        let bytes = if parsed_avatar.is_some() {
-            tokio::select! {
-                result = wechat_protocol::media::download_advertised_avatar_async(&source, self.transport.http.as_ref()) =>
-                    result.map_err(|_| SessionError::MediaUnavailable)?,
-                () = async move {
-                    while cancellable() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; }
-                } => return Err(SessionError::Terminal),
-            }
-        } else {
-            let url = fallback_url.ok_or(SessionError::MediaUnavailable)?;
-            let req = wechat_protocol::transport::HttpRequest {
-                method: wechat_protocol::transport::HttpMethod::Get,
-                url,
-                headers: vec![("Accept-Encoding".into(), "identity".into())],
-                body: Vec::new(),
-                timeout: std::time::Duration::from_secs(20),
-                max_response_bytes: crate::avatars::MAX_SOURCE,
-            };
-            tokio::select! {
-                result = self.transport.http.send(req) => {
-                    let resp = result.map_err(|_| SessionError::MediaUnavailable)?;
-                    if resp.status != 200 || resp.body.is_empty() {
-                        return Err(SessionError::MediaUnavailable);
-                    }
-                    resp.body
+                .await;
+            match reply {
+                Ok(reply) => directory::one_contact(reply, peer)
+                    .and_then(|c| c.small_avatar_url.or(c.large_avatar_url))
+                    .and_then(upgrade_avatar_https),
+                Err(err) if can_batch_head_img => {
+                    let _ = err;
+                    None
                 }
-                () = async move {
-                    while cancellable() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; }
-                } => return Err(SessionError::Terminal),
+                Err(err) => return Err(classify(err)),
             }
         };
         if !current() {
             return Err(SessionError::Terminal);
         }
+        let mut image_bytes: Option<Vec<u8>> = None;
+        if let Some(source) = source {
+            let parsed_avatar = wechat_protocol::media::validate_avatar_url(&source).ok();
+            let fallback_url = if parsed_avatar.is_none() {
+                url::Url::parse(&source).ok().filter(|u| {
+                    u.scheme() == "https"
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                        && u.port().is_none()
+                        && u.fragment().is_none()
+                        && u.host_str().is_some_and(|h| {
+                            h.ends_with(".qlogo.cn")
+                                || h.ends_with(".qpic.cn")
+                                || wechat_ext_compat::media_ext::AVATAR_HOSTS.contains(&h)
+                        })
+                })
+            } else {
+                None
+            };
+            let cancellable = current.clone();
+            if parsed_avatar.is_some() {
+                let downloaded = tokio::select! {
+                    result = wechat_protocol::media::download_advertised_avatar_async(&source, self.transport.http.as_ref()) => result.ok(),
+                    () = async move {
+                        while cancellable() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; }
+                    } => return Err(SessionError::Terminal),
+                };
+                if downloaded
+                    .as_deref()
+                    .and_then(crate::pictures::avatar_thumbnail)
+                    .is_some()
+                {
+                    image_bytes = downloaded;
+                }
+            } else if let Some(url) = fallback_url {
+                let req = wechat_protocol::transport::HttpRequest {
+                    method: wechat_protocol::transport::HttpMethod::Get,
+                    url,
+                    headers: vec![("Accept-Encoding".into(), "identity".into())],
+                    body: Vec::new(),
+                    timeout: std::time::Duration::from_secs(20),
+                    max_response_bytes: crate::avatars::MAX_SOURCE,
+                };
+                let downloaded = tokio::select! {
+                    result = self.transport.http.send(req) => {
+                        result.ok().filter(|resp| resp.status == 200 && !resp.body.is_empty()).map(|resp| resp.body)
+                    }
+                    () = async move {
+                        while cancellable() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; }
+                    } => return Err(SessionError::Terminal),
+                };
+                if downloaded
+                    .as_deref()
+                    .and_then(crate::pictures::avatar_thumbnail)
+                    .is_some()
+                {
+                    image_bytes = downloaded;
+                }
+            }
+        }
+        if image_bytes.is_none() && can_batch_head_img {
+            if !current() {
+                return Err(SessionError::Terminal);
+            }
+            let guard_current = current.clone();
+            image_bytes = wechat_ext_compat::media_ext::fetch_head_img_guarded(
+                &self.rpc,
+                peer,
+                crate::avatars::MAX_SOURCE,
+                move || {
+                    anyhow::ensure!(guard_current(), "Avatar identity scope ended");
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(classify)?;
+        }
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let bytes = image_bytes.ok_or(SessionError::MediaUnavailable)?;
         let image =
             crate::pictures::avatar_thumbnail(&bytes).ok_or(SessionError::MediaUnavailable)?;
         if current() {
@@ -8364,6 +8685,25 @@ impl NativeSession {
             let meta = self.lookup_wxa_peer_meta(peer).await?;
             self.ensure_identity()?;
             return Ok(directory::wxa_contact_view(peer, &meta));
+        }
+        if peer.ends_with("@kefu.openim") {
+            let lease = self.client.account_lease().map_err(classify)?;
+            let detail = wechat_ext_compat::openim_ext::fetch_openim_kefu_contact_guarded(
+                &self.rpc,
+                peer,
+                || Ok(()),
+            )
+            .await
+            .map_err(classify)?;
+            self.ensure_identity()?;
+            let mut details = vec![detail];
+            let corp_names = self
+                .resolve_openim_details(&mut details, move || lease.current())
+                .await;
+            return Ok(directory::openim_detail_view(
+                &details[0],
+                corp_names[0].as_deref(),
+            ));
         }
         if peer.ends_with("@openim") {
             let lease = self.client.account_lease().map_err(classify)?;

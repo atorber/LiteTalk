@@ -7,7 +7,8 @@ use super::{
 };
 use crate::{
     crypto::package_digest_matches, rpc_batch_get_download_urls_with_profile,
-    DownloadRequestProfile, DownloadUrlItem, DownloadUrlReqSpec,
+    rpc_get_wxa_cdn_download_url, CdnDownloadUrlReqSpec, DownloadRequestProfile, DownloadUrlItem,
+    DownloadUrlReqSpec,
 };
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::{timeout_at, Instant};
@@ -168,15 +169,22 @@ fn approved_url(value: &str) -> Outcome<Url> {
                 host,
                 "wxapp.tc.qq.com"
                     | "wxapp.tc.qq.com.cn"
+                    | "wxqcloud.qq.com"
+                    | "wxqcloud.qq.com.cn"
                     | "dldir1.qq.com"
                     | "dldir1v6.qq.com"
                     | "servicewechat.com"
+                    | "res.wx.qq.com"
             ) || host.ends_with(".wxapp.tc.qq.com")
+                || host.ends_with(".wxapp.tc.qq.com.cn")
+                || host.ends_with(".wxqcloud.qq.com")
+                || host.ends_with(".wxqcloud.qq.com.cn")
                 // Plugin package delivery can use the same WXS/GTIMG CDN
                 // families as other WeChat downloads. Keep this limited to
                 // Tencent-operated domains; an arbitrary host (even a valid
                 // HTTPS URL) must not be fetched on a server's instruction.
                 || host.ends_with(".wxs.qq.com")
+                || host.ends_with(".wxs.qq.com.cn")
                 || host.ends_with(".gtimg.com")
                 || host.ends_with(".gtimg.cn")
                 || host.ends_with(".weixin.qq.com")
@@ -300,32 +308,90 @@ pub(super) async fn download(
         request_source_scene: Some(scene),
         ..Default::default()
     };
-    let items = match timeout_at(
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(12))
+        .build();
+    if let Ok(items) = timeout_at(
         deadline,
         rpc_batch_get_download_urls_with_profile(rpc, &specs, profile),
     )
     .await
     {
-        Ok(Ok(items)) => items,
-        Ok(Err(_)) => {
-            for (_, pin) in &jobs {
-                status.insert(pin.provider.clone(), "deliveryUnavailable");
+        match items {
+            Ok(items) => {
+                transfer(&jobs, &items, deadline, pkg, cache, status, |url| {
+                    let local = client.as_ref().ok().cloned();
+                    async move { body(local.ok_or("transport")?, url).await }
+                })
+                .await;
             }
-            return;
+            Err(_) => {
+                for (_, pin) in &jobs {
+                    status.insert(pin.provider.clone(), "deliveryUnavailable");
+                }
+            }
         }
-        Err(_) => return,
+    } else {
+        return;
+    }
+
+    // Fallback to CGI 1139 (GetWxaCdnDownloadUrl) for pinned plugins that were
+    // not resolved by the batch endpoint.
+    let Some(client) = client.ok() else {
+        return;
     };
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(4))
-        .build();
-    transfer(&jobs, &items, deadline, pkg, cache, status, |url| {
-        let local = client.as_ref().ok().cloned();
-        async move { body(local.ok_or("transport")?, url).await }
-    })
-    .await;
+    for (dep, pin) in &jobs {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if pin.resolve_latest || pin.inner_version == 0 || !valid_digest(&pin.md5) {
+            continue;
+        }
+        if matches!(
+            status.get(&pin.provider).copied(),
+            Some("download" | "cache" | "digestMismatch" | "badPackage" | "versionMismatch" | "limit")
+        ) {
+            continue;
+        }
+        let Ok(res) = timeout_at(
+            deadline,
+            rpc_get_wxa_cdn_download_url(
+                rpc,
+                CdnDownloadUrlReqSpec {
+                    app_id: pin.provider.clone(),
+                    app_version: pin.inner_version,
+                    version_md5: Some(pin.md5.clone()),
+                    package_type: 6,
+                    module_name: Some("__PLUGINCODE__".to_string()),
+                    scene,
+                },
+            ),
+        )
+        .await
+        else {
+            break;
+        };
+        match res {
+            Ok(res) if res.ret == 0 && !res.url.is_empty() => {
+                let code = match approved_url(&res.url) {
+                    Ok(url) => match timeout_at(deadline, body(client.clone(), url)).await {
+                        Ok(Ok(bytes)) => commit(pkg, dep, pin, &bytes, cache).unwrap_or_else(|e| e),
+                        Ok(Err(e)) => e,
+                        Err(_) => "timeout",
+                    },
+                    Err(e) => e,
+                };
+                status.insert(pin.provider.clone(), code);
+            }
+            Ok(res) if res.ret != 0 => {
+                status.insert(pin.provider.clone(), "denied");
+            }
+            _ => {}
+        }
+    }
 }
 
 // Keep at most two CDN bodies in flight, and give each sibling the full
@@ -822,9 +888,11 @@ mod tests {
         .is_err());
         for url in [
             "http://wxapp.tc.qq.com/x",
+            "http://launchwxacode.wxqcloud.qq.com.cn/a",
             "https://user@wxapp.tc.qq.com/a",
             "https://127.0.0.1/x",
             "https://wxapp.tc.qq.com.invalid/a",
+            "https://evil.wxqcloud.qq.com.cn.invalid/a",
             "https://wxapp.tc.qq.com:8443/a",
             "file:///x",
             "https://wxapp.tc.qq.com/a#b",
@@ -834,6 +902,8 @@ mod tests {
         for url in [
             "https://wxa.wxs.qq.com/wxadown/wxapkg/fixture.wxapkg",
             "https://wx.gtimg.com/fixture.wxapkg",
+            "https://launchwxacode.wxqcloud.qq.com.cn/weapp/release_encrypt/fixture.wxapkg",
+            "https://cdn.wxapp.tc.qq.com.cn/fixture.wxapkg",
         ] {
             assert!(approved_url(url).is_ok(), "{url}");
         }

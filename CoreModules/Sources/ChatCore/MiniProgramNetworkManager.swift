@@ -47,6 +47,11 @@ struct MiniProgramNetworkPolicy: Sendable {
         case .business:
             if host == "mp.weixin.qq.com", (url.port ?? 443) == 443,
                url.path == "/s" || url.path.hasPrefix("/s/") { return true }
+            // First-party WeChat / TenPay pages that official mini programs embed as <web-view>
+            // (账单明细、客服、交易问题等).
+            if (url.port ?? 443) == 443,
+               ["tenpay.wechatpay.cn", "payapp.wechatpay.cn", "wx.tenpay.com", "payapp.weixin.qq.com",
+                "pay.weixin.qq.com", "kf.qq.com", "weixin110.qq.com", "support.weixin.qq.com"].contains(host) { return true }
             domains = metadata.bizDomains
         }
         return (domains ?? []).contains { raw in
@@ -157,7 +162,7 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
         let host = "Macintosh; Intel Mac OS X \(version)"
         #endif
         let identifier = appId.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }.prefix(80)
-        return "Mozilla/5.0 (\(host)) AppleWebKit/605.1.15 (KHTML, like Gecko) MicroMessenger/8.0.50(0x18003230) Language/zh_CN miniProgram/\(identifier)"
+        return "Mozilla/5.0 (\(host)) AppleWebKit/605.1.15 (KHTML, like Gecko) MicroMessenger/8.0.81(0x18005130) Language/zh_CN miniProgram/\(identifier)"
     }
     private let emitEvent: EventEmitter
     private let isolatedSockets: Bool
@@ -201,7 +206,7 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
     }
 
     private var stopped = false
-    private static let maxResponseBytes = 20 * 1024 * 1024
+    private static let maxResponseBytes = 128 * 1024 * 1024
     private var nextTaskNum: Int = 1
     private var requestTasks: [Int: RequestContext] = [:]
     private var requestIdToTaskIdent: [String: Int] = [:]

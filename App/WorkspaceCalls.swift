@@ -67,6 +67,8 @@ extension NativeWorkspace {
 
     func protectedDataWillLock() {
         cancelPairingIfActive()
+        stopMediaMonitor()
+        resetAutomaticMedia()
         if isPhoneDirectSetup, phase == .connected {
             if passivePhoneReceive, backgroundKeepAliveEnabled, voiceDisplay == nil, parkedSessionLease == nil {
                 lockedBackgroundHintOnly = true

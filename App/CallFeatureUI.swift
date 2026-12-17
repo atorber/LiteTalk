@@ -73,6 +73,33 @@ struct IncomingConferenceBanner: View {
     }
 }
 
+struct IncomingMobileMigrationBanner: View {
+    let subtitle: String
+    let phoneIP: String?
+    let accept: () -> Void
+    let decline: () -> Void
+    let hide: () -> Void
+
+    var body: some View {
+        IncomingInvitationCard(symbol: "iphone.and.arrow.right.inward",
+                               hideLabel: "隐藏迁移提示", hideHint: "稍后处理，不会拒绝手机端请求",
+                               hide: hide, hasActions: true) {
+            Text(AppLanguage.text("手机请求导出聊天记录")).font(.subheadline.weight(.semibold))
+            Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+            if let ip = phoneIP, !ip.isEmpty {
+                Text(AppLanguage.text("来源局域网：\(ip)")).font(.caption2).foregroundStyle(.tertiary)
+            }
+        } actions: { expanded in
+            IncomingInvitationAction(title: "拒绝", symbol: "xmark",
+                                     hint: "拒绝本次手机导出请求", emphasis: .destructive,
+                                     expanded: expanded, action: decline)
+            IncomingInvitationAction(title: "接收", symbol: "arrow.down.circle",
+                                     hint: "开始从手机接收聊天记录", emphasis: .primary,
+                                     expanded: expanded, action: accept)
+        }
+    }
+}
+
 private struct IncomingInvitationCard<Details: View, Actions: View>: View {
     let symbol: String
     let hideLabel: LocalizedStringKey

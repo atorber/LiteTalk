@@ -22,11 +22,17 @@ struct AttachedPicture: Codable, Equatable {
     // Opaque authenticated AddMsg. Never present this data to the UI or copy
     // it to a share sheet. The account inbox uses complete file protection.
     let protectedPacket: Data?
+    var thumbWidth: Int? = nil
+    var thumbHeight: Int? = nil
+    var contentDigest: String? = nil
 
     var isValid: Bool {
         Set(variants).count == variants.count && variants.count <= 3 &&
             (variants.isEmpty ? protectedPacket == nil :
-                (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? false))
+                (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? false)) &&
+            (thumbWidth.map { (1...16_384).contains($0) } ?? true) &&
+            (thumbHeight.map { (1...16_384).contains($0) } ?? true) &&
+            (contentDigest.map { $0.utf8.count == 32 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } } ?? true)
     }
 
     func enriches(_ previous: Self) -> Bool {

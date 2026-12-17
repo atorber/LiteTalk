@@ -1750,3 +1750,63 @@ fn video_media(
         video.total_size,
     ))
 }
+
+/// Build one CGI 209 (`/cgi-bin/micromsg-bin/mmsnspost`) Type-7 cover replacement request.
+/// Matches WeChat 8.0.81 `WCBGImgLogic::SetBGImgByImg`: `contentStyle = 7`, `postBgimgType = 1` (tag 8).
+pub fn cover_post_request(
+    state: &AccountState,
+    image: &MomentUploadedImage,
+    created_at: u32,
+) -> Result<Vec<u8>> {
+    wechat_protocol::ordinary_identity(&state.own_username)?;
+    ensure!(created_at != 0, "Missing Moments cover timestamp");
+    validate_locator(&image.url)?;
+    validate_locator(&image.thumb_url)?;
+    validate_dimensions(image.width, image.height, image.total_size)?;
+
+    let escaped_user = xml_escape(&state.own_username);
+    let escaped_url = xml_escape(&image.url);
+    let escaped_thumb = xml_escape(&image.thumb_url);
+    let xml = format!(
+        "<TimelineObject><id>0</id><username>{user}</username><createTime>{created_at}</createTime><contentDesc></contentDesc><contentDescShowType>0</contentDescShowType><contentDescScene>0</contentDescScene><private>0</private><sightFolded>0</sightFolded><showFlag>0</showFlag><snsCoverOffset>0</snsCoverOffset><ContentObject><contentStyle>7</contentStyle><title></title><description></description><contentUrl></contentUrl><mediaList><media><id>0</id><type>2</type><title></title><description></description><private>0</private><url type=\"1\">{url}</url><thumb type=\"1\">{thumb}</thumb><size width=\"{w}\" height=\"{h}\" totalSize=\"{size}\"/></media></mediaList></ContentObject></TimelineObject>",
+        user = escaped_user,
+        url = escaped_url,
+        thumb = escaped_thumb,
+        w = image.width,
+        h = image.height,
+        size = image.total_size,
+    );
+
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in image.url.as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let client_id = format!("sns_bg_{created_at}_{hash:08x}");
+    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
+    let fields = vec![
+        p::bytes(1, &base),
+        p::bytes(2, &p::buffer(xml.as_bytes())),
+        p::uint(5, 0),
+        p::uint(6, 0),
+        p::bytes(7, client_id.as_bytes()),
+        p::uint(8, 1),
+    ];
+    let body = p::message(&fields)?;
+    ensure!(body.len() <= MAX_BODY, "Moments cover request too large");
+    Ok(body)
+}
+
+/// Decode one CGI 209 cover-update response (`BaseResponse.Ret == 0`) and return optional `snsObject.id`.
+pub fn decode_cover_post_response(raw: &[u8]) -> Result<Option<String>> {
+    ensure!(raw.len() <= MAX_BODY, "Moments cover reply too large");
+    let fields = p::decode(raw)?;
+    ret(&fields)?;
+    let object_id = p::optional_data(&fields, 2)?
+        .and_then(|b| p::decode(b).ok())
+        .and_then(|of| match p::optional(&of, 1).ok().flatten() {
+            Some(p::Value::Varint(id)) if *id != 0 => Some(id.to_string()),
+            _ => None,
+        });
+    Ok(object_id)
+}

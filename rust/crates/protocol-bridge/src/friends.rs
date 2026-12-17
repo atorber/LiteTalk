@@ -56,14 +56,19 @@ struct Discovery {
 
 #[derive(Default)]
 pub(crate) struct Friends {
-    discovery: Option<Discovery>,
+    discoveries: Vec<Discovery>,
     attempted: HashSet<String>,
     operations: HashSet<String>,
 }
 
 pub(crate) fn valid_query(value: &str) -> bool {
-    (1..=512).contains(&value.len())
-        && value
+    let len = value.len();
+    if !(1..=512).contains(&len) {
+        return false;
+    }
+    let body = value.strip_prefix('+').unwrap_or(value);
+    !body.is_empty()
+        && body
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
@@ -91,7 +96,7 @@ pub(crate) fn valid_greeting(value: &str) -> bool {
 
 impl Friends {
     pub(crate) fn clear_discovery(&mut self) {
-        self.discovery = None;
+        self.discoveries.clear();
     }
 
     pub(crate) fn remember(
@@ -110,7 +115,7 @@ impl Friends {
         let can_request = target_key(&target.username)
             .is_some_and(|peer| peer != account.to_lowercase() && !self.attempted.contains(&peer))
             && !target.ticket.trim().is_empty()
-            && target.scene == 3
+            && matches!(target.scene, 1 | 3 | 15 | 17)
             && self.attempted.len() < MAX_PEERS
             && self.operations.len() < MAX_OPERATIONS;
         let reference = if can_request {
@@ -125,7 +130,7 @@ impl Friends {
             "validForSeconds": if reference.is_some() { VALIDITY.as_secs() } else { 0 },
         });
         if let Some(reference) = reference {
-            self.discovery = Some(Discovery {
+            self.discoveries.push(Discovery {
                 reference,
                 target,
                 fresh_until: now + VALIDITY,
@@ -133,6 +138,114 @@ impl Friends {
             });
         }
         Ok(display)
+    }
+
+    pub(crate) fn remember_rich(
+        &mut self,
+        account: &str,
+        query: &str,
+        matches: Vec<wechat_ext_compat::contact_ops::RichContactSearchMatch>,
+        lease: AccountLease,
+        now: Instant,
+    ) -> anyhow::Result<Value> {
+        self.clear_discovery();
+        anyhow::ensure!(
+            lease.current() && valid_query(query) && !matches.is_empty(),
+            "Invalid discovery result"
+        );
+        let mut candidate_values = Vec::new();
+        for item in matches.into_iter().take(16) {
+            if !safe_id(&item.username) {
+                continue;
+            }
+            let is_official =
+                item.username.starts_with("gh_") || (item.verify_flag & 0x8) != 0;
+            let can_request = !is_official
+                && target_key(&item.username)
+                    .is_some_and(|peer| {
+                        peer != account.to_lowercase() && !self.attempted.contains(&peer)
+                    })
+                && !item.ticket.trim().is_empty()
+                && matches!(item.scene, 1 | 3 | 15 | 17)
+                && self.attempted.len() < MAX_PEERS
+                && self.operations.len() < MAX_OPERATIONS;
+            let reference = if can_request {
+                Some(URL_SAFE_NO_PAD.encode(wechat_protocol::crypto::random::<24>()?))
+            } else {
+                None
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert("query".into(), json!(query));
+            obj.insert("peer".into(), json!(item.username));
+            obj.insert("reference".into(), json!(reference));
+            obj.insert(
+                "validForSeconds".into(),
+                json!(if reference.is_some() {
+                    VALIDITY.as_secs()
+                } else {
+                    0
+                }),
+            );
+            obj.insert("scene".into(), json!(item.scene));
+            obj.insert("matchType".into(), json!(item.match_type));
+            obj.insert("isOpenIM".into(), json!(item.username.ends_with("@openim")));
+            obj.insert("verifyFlag".into(), json!(item.verify_flag));
+            if let Some(ref nick) = item.nickname {
+                obj.insert("nickname".into(), json!(nick));
+            }
+            if let Some(ref alias) = item.alias {
+                obj.insert("alias".into(), json!(alias));
+            }
+            if let Some(ref avatar) = item.avatar_url {
+                obj.insert("avatarUrl".into(), json!(avatar));
+            }
+            if let Some(sex) = item.sex {
+                obj.insert("sex".into(), json!(sex));
+            }
+            if let Some(ref province) = item.province {
+                obj.insert("province".into(), json!(province));
+            }
+            if let Some(ref city) = item.city {
+                obj.insert("city".into(), json!(city));
+            }
+            if let Some(ref country) = item.country {
+                obj.insert("country".into(), json!(country));
+            }
+            if let Some(ref sig) = item.signature {
+                obj.insert("signature".into(), json!(sig));
+            }
+            if let Some(ref vinfo) = item.verify_info {
+                obj.insert("verifyInfo".into(), json!(vinfo));
+            }
+            if let Some(ref app_id) = item.openim_app_id {
+                obj.insert("openIMAppId".into(), json!(app_id));
+            }
+            if let Some(ref popup) = item.popup_info_msg {
+                obj.insert("popupInfoMsg".into(), json!(popup));
+            }
+            if let Some(ref ref_token) = reference {
+                self.discoveries.push(Discovery {
+                    reference: ref_token.clone(),
+                    target: ContactRequestTarget {
+                        username: item.username,
+                        ticket: item.ticket,
+                        scene: item.scene,
+                    },
+                    fresh_until: now + VALIDITY,
+                    lease: lease.clone(),
+                });
+            }
+            candidate_values.push(Value::Object(obj));
+        }
+        anyhow::ensure!(!candidate_values.is_empty(), "No usable discovery match");
+        let mut primary = match candidate_values.first().cloned() {
+            Some(Value::Object(map)) => map,
+            _ => unreachable!(),
+        };
+        if candidate_values.len() > 1 {
+            primary.insert("candidates".into(), Value::Array(candidate_values));
+        }
+        Ok(Value::Object(primary))
     }
 
     pub(crate) fn remember_contact_card(
@@ -151,7 +264,7 @@ impl Friends {
         let can_request = target_key(&target.username)
             .is_some_and(|peer| peer != account.to_lowercase() && !self.attempted.contains(&peer))
             && !target.ticket.trim().is_empty()
-            && matches!(target.scene, 3 | 17)
+            && matches!(target.scene, 1 | 3 | 15 | 17)
             && self.attempted.len() < MAX_PEERS
             && self.operations.len() < MAX_OPERATIONS;
         let reference = if can_request {
@@ -166,7 +279,7 @@ impl Friends {
             "validForSeconds": if reference.is_some() { VALIDITY.as_secs() } else { 0 },
         });
         if let Some(reference) = reference {
-            self.discovery = Some(Discovery {
+            self.discoveries.push(Discovery {
                 reference,
                 target,
                 fresh_until: now + VALIDITY,
@@ -200,19 +313,21 @@ impl Friends {
         if self.attempted.contains(&key) || self.operations.contains(&intent.operation) {
             return Err(Outcome::NeedsReview);
         }
-        let Some(found) = self.discovery.as_ref() else {
+        let Some(pos) = self.discoveries.iter().position(|found| {
+            found.reference == intent.reference && found.target.username == intent.peer
+        }) else {
             return Err(Outcome::NotSubmitted);
         };
-        if found.reference != intent.reference
-            || found.target.username != intent.peer
-            || now >= found.fresh_until
+        let found = &self.discoveries[pos];
+        if now >= found.fresh_until
             || !found.lease.current()
             || self.attempted.len() >= MAX_PEERS
             || self.operations.len() >= MAX_OPERATIONS
         {
             return Err(Outcome::NotSubmitted);
         }
-        let found = self.discovery.take().ok_or(Outcome::NotSubmitted)?;
+        let found = self.discoveries.swap_remove(pos);
+        self.discoveries.clear();
         self.attempted.insert(key.clone());
         self.operations.insert(intent.operation);
         Ok((

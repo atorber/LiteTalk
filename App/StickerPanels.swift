@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct StickerSelection: Identifiable {
@@ -111,7 +112,7 @@ extension View {
 }
 
 @MainActor
-private final class InlineStickerFramesCache {
+final class InlineStickerFramesCache {
     static let shared = InlineStickerFramesCache()
     private final class Box: NSObject {
         let frames: StickerFrames
@@ -119,14 +120,35 @@ private final class InlineStickerFramesCache {
     }
     private let cache: NSCache<NSString, Box> = {
         let c = NSCache<NSString, Box>()
-        c.countLimit = 24
+        c.countLimit = 48
+        c.totalCostLimit = 24 * 1024 * 1024
         return c
     }()
-    func get(_ key: MessageKey, digest: String?) -> StickerFrames? {
-        cache.object(forKey: "\(key.threadID)|\(key.serverOrLocalID)|\(digest ?? "")" as NSString)?.frames
+    private func cacheKey(key: MessageKey?, digest: String?, maxEdge: Int) -> NSString {
+        if let digest, AttachedSticker.validDigest(digest) {
+            return "md5|\(digest)|\(maxEdge)" as NSString
+        }
+        return "msg|\(key?.threadID ?? "")|\(key?.serverOrLocalID ?? "")|\(maxEdge)" as NSString
     }
-    func put(_ frames: StickerFrames, key: MessageKey, digest: String?) {
-        cache.setObject(Box(frames), forKey: "\(key.threadID)|\(key.serverOrLocalID)|\(digest ?? "")" as NSString)
+    private func frameCost(_ frames: StickerFrames) -> Int {
+        frames.images.reduce(0) { $0 + $1.width * $1.height * 4 }
+    }
+    func get(_ key: MessageKey, digest: String?, maxEdge: Int = 144) -> StickerFrames? {
+        cache.object(forKey: cacheKey(key: key, digest: digest, maxEdge: maxEdge))?.frames
+    }
+    func put(_ frames: StickerFrames, key: MessageKey, digest: String?, maxEdge: Int = 144) {
+        cache.setObject(Box(frames), forKey: cacheKey(key: key, digest: digest, maxEdge: maxEdge), cost: max(1, frameCost(frames)))
+    }
+    func get(digest: String, maxEdge: Int) -> StickerFrames? {
+        guard AttachedSticker.validDigest(digest) else { return nil }
+        return cache.object(forKey: cacheKey(key: nil, digest: digest, maxEdge: maxEdge))?.frames
+    }
+    func put(_ frames: StickerFrames, digest: String, maxEdge: Int) {
+        guard AttachedSticker.validDigest(digest) else { return }
+        cache.setObject(Box(frames), forKey: cacheKey(key: nil, digest: digest, maxEdge: maxEdge), cost: max(1, frameCost(frames)))
+    }
+    func clearAll() {
+        cache.removeAllObjects()
     }
 }
 
@@ -149,6 +171,7 @@ struct InlineStickerBubble: View {
         let data: Data?
         let cacheRevision: UUID?
         let queueRevision: UUID?
+        let workspaceReady: Bool
     }
 
     private struct Decoded {
@@ -157,15 +180,17 @@ struct InlineStickerBubble: View {
     }
 
     var body: some View {
-        let onScreen = visible && scene == .active && store.sticker(for: key, cachedOnly: true) == sticker
+        let validSticker = store.sticker(for: key, cachedOnly: true) == sticker
+        let onScreen = visible && validSticker
+        let workspaceReady = workspace.map { $0.phase == .connected && $0.appInForeground } ?? true
         let cachedFrames = onScreen ? InlineStickerFramesCache.shared.get(key, digest: sticker.digest) : nil
         let original = (onScreen && cachedFrames == nil) ? workspace?.cachedStickerAnimation(key, in: store, cachedOnly: true) : nil
-        let demand: Demand? = (onScreen && cachedFrames == nil && (original != nil || sticker.protectedPacket != nil))
-            ? .init(source: sticker, data: original, cacheRevision: workspace?.verifiedStickerCacheRevision, queueRevision: workspace?.downloadQueueRevision) : nil
+        let demand: Demand? = (onScreen && scene == .active && workspaceReady && cachedFrames == nil && (original != nil || sticker.protectedPacket != nil))
+            ? .init(source: sticker, data: original, cacheRevision: workspace?.verifiedStickerCacheRevision, queueRevision: workspace?.downloadQueueRevision, workspaceReady: workspaceReady) : nil
         let still = (onScreen && cachedFrames == nil) ? workspace?.cachedStickerThumbnail(key, in: store, cachedOnly: true) : nil
         Group {
-            if let frames = cachedFrames ?? (decoded?.demand == demand && onScreen ? decoded?.frames : nil) {
-                AnimatedSticker(frames: frames, animated: onScreen && scrollState?.isScrolling != true)
+            if let frames = cachedFrames ?? (decoded?.demand.source == sticker && onScreen ? decoded?.frames : nil) {
+                AnimatedSticker(frames: frames, animated: onScreen && scene == .active && scrollState?.isScrolling != true)
             } else if let still {
                 Image(decorative: still, scale: 1).resizable().scaledToFit()
             } else {
@@ -182,8 +207,11 @@ struct InlineStickerBubble: View {
         }
         .task(id: demand) {
             guard !Task.isCancelled else { return }
-            decoded = nil
+            if decoded?.demand.source != (demand?.source ?? sticker) || !validSticker {
+                decoded = nil
+            }
             guard let demand else { return }
+            if decoded?.demand == demand { return }
             do {
                 let bytes: Data
                 if let cached = demand.data { bytes = cached }
@@ -192,7 +220,7 @@ struct InlineStickerBubble: View {
                     bytes = cached
                 } else { bytes = try store.demoSticker(for: key) }
                 let frames = try await StickerFrames.presentation(bytes, maxDisplayEdge: 144)
-                guard !Task.isCancelled, visible, scene == .active, store.sticker(for: key) == demand.source else { return }
+                guard !Task.isCancelled, visible, store.sticker(for: key) == demand.source else { return }
                 InlineStickerFramesCache.shared.put(frames, key: key, digest: demand.source.digest)
                 decoded = .init(demand: demand, frames: frames)
             } catch { /* Keep the thumbnail or the manual-open placeholder. */ }
@@ -204,12 +232,14 @@ struct InlineStickerBubble: View {
 @MainActor
 struct StickerComposePanel: View {
     let recipient: String
+    var chatID: String = ""
     let simulated: Bool
     var workspace: NativeWorkspace? = nil
     let submit: (OutgoingSticker) -> Void
     @Environment(\.dismiss) private var dismiss
 
     private enum TrayTab: Hashable {
+        case search
         case saved
         case pack(String)
         case builtin
@@ -247,6 +277,18 @@ struct StickerComposePanel: View {
     @State private var reading = false
     @State private var message: String?
     @State private var pending: Task<Void, Never>?
+    @State private var searchQuery = ""
+    @State private var searchItems: [EmojiItemSummaryPayload] = []
+    @State private var searchLoading = false
+    @State private var searchError: String?
+    @State private var searchCursor: String?
+    @State private var searchSessionId: String?
+    @State private var searchHasMore = false
+    @State private var loadingMoreSearch = false
+    @State private var savingFavoriteID: String?
+    @State private var preparedThumbs: [String: UIImage] = [:]
+
+    private let quickSearchKeywords = ["开心", "谢谢", "哈哈", "点赞", "晚安", "加油", "委屈", "OK"]
 
     private var isConnected: Bool { workspace?.phase == .connected }
 
@@ -284,6 +326,17 @@ struct StickerComposePanel: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                }
+                if isConnected && tab != .search {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            tab = .search
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                        }
+                        .accessibilityLabel(AppLanguage.text("联想搜图"))
+                        .disabled(mutating || sendingID != nil)
+                    }
                 }
                 if tab == .saved, isConnected, !savedIDs.isEmpty {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -400,6 +453,9 @@ struct StickerComposePanel: View {
     private var collectionTabs: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                tabChip(selected: tab == .search, title: AppLanguage.text("搜表情"), systemImage: "magnifyingglass", pack: nil) {
+                    tab = .search
+                }
                 tabChip(selected: tab == .saved, title: "收藏", systemImage: "heart.fill", pack: nil) {
                     tab = .saved
                 }
@@ -447,6 +503,12 @@ struct StickerComposePanel: View {
     @ViewBuilder
     private var trayBody: some View {
         switch tab {
+        case .search:
+            if let workspace {
+                searchTray(workspace: workspace)
+            } else {
+                builtinGrid
+            }
         case .saved:
             if let workspace {
                 savedGrid(workspace: workspace)
@@ -461,6 +523,333 @@ struct StickerComposePanel: View {
             }
         case .builtin:
             builtinGrid
+        }
+    }
+
+    @ViewBuilder
+    private func searchTray(workspace: NativeWorkspace) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    TextField(AppLanguage.text("输入关键词搜表情，如开心、谢谢"), text: $searchQuery)
+                        .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
+                        .submitLabel(.search)
+                        .onSubmit {
+                            Task { await runEmojiSearch(reset: true) }
+                        }
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                            searchItems = []
+                            searchError = nil
+                            searchCursor = nil
+                            searchHasMore = false
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+
+                Button(AppLanguage.text("搜索")) {
+                    Task { await runEmojiSearch(reset: true) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
+                .disabled(searchLoading || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 14)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(quickSearchKeywords, id: \.self) { kw in
+                        Button {
+                            searchQuery = kw
+                            Task { await runEmojiSearch(reset: true) }
+                        } label: {
+                            Text(AppLanguage.text(String.LocalizationValue(kw)))
+                                .font(.caption)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.secondary.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+
+            if searchLoading {
+                ProgressView(AppLanguage.text("正在联想表情…"))
+                    .frame(maxWidth: .infinity, minHeight: 140)
+            } else if searchItems.isEmpty {
+                ContentUnavailableView(
+                    AppLanguage.text(searchError == nil ? "输入关键词联想搜图" : "暂未找到相关表情"),
+                    systemImage: "magnifyingglass",
+                    description: Text(searchError ?? AppLanguage.text("输入如「开心」「赞」「晚安」后点击搜索，点按表情即可直接发送。"))
+                )
+                .frame(maxWidth: .infinity, minHeight: 160)
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                    ForEach(searchItems) { item in
+                        Button {
+                            Task { await sendSearchedEmoji(item) }
+                        } label: {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color.secondary.opacity(0.08))
+                                searchEmojiThumb(item: item, workspace: workspace)
+                                    .padding(4)
+                                if sendingID == item.id || savingFavoriteID == item.id {
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(.ultraThinMaterial)
+                                    ProgressView()
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .aspectRatio(1, contentMode: .fit)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sendingID != nil || savingFavoriteID != nil)
+                        .accessibilityLabel(item.meaning.isEmpty ? AppLanguage.text("联想表情") : item.meaning)
+                        .contextMenu {
+                            Button {
+                                Task { await sendSearchedEmoji(item) }
+                            } label: {
+                                Label(AppLanguage.text("发送表情"), systemImage: "paperplane")
+                            }
+                            Button {
+                                Task { await saveSearchedEmoji(item) }
+                            } label: {
+                                Label(AppLanguage.text("添加到收藏表情"), systemImage: "heart")
+                            }
+                        }
+                        .task(id: item.id) {
+                            await preloadThumbIfNeeded(item: item, workspace: workspace)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+
+                if searchHasMore, searchCursor != nil {
+                    HStack {
+                        Spacer()
+                        if loadingMoreSearch {
+                            ProgressView()
+                        } else {
+                            Button(AppLanguage.text("加载更多")) {
+                                Task { await runEmojiSearch(reset: false) }
+                            }
+                            .font(.subheadline)
+                            .foregroundStyle(.teal)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func searchEmojiThumb(item: EmojiItemSummaryPayload, workspace: NativeWorkspace) -> some View {
+        if let local = preparedThumbs[item.id] {
+            Image(uiImage: local)
+                .resizable()
+                .scaledToFit()
+        } else if let urlStr = item.thumbUrl ?? item.url, let url = URL(string: urlStr) {
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().scaledToFit()
+                case .failure:
+                    Image(systemName: "face.smiling")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                default:
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+        } else {
+            ProgressView()
+                .controlSize(.small)
+        }
+    }
+
+    private func preloadThumbIfNeeded(item: EmojiItemSummaryPayload, workspace: NativeWorkspace) async {
+        guard item.thumbUrl == nil, item.url == nil, preparedThumbs[item.id] == nil else { return }
+        if let path = await prepareEmojiLocalPath(item: item, workspace: workspace),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+            if let img = UIImage(data: data) {
+                preparedThumbs[item.id] = img
+            } else if let frames = try? await StickerFrames.presentation(data, maxDisplayEdge: 144),
+                      let cg = frames.images.first {
+                preparedThumbs[item.id] = UIImage(cgImage: cg)
+            }
+        }
+    }
+
+    private func prepareEmojiLocalPath(item: EmojiItemSummaryPayload, workspace: NativeWorkspace) async -> String? {
+        var params: [String: Any] = ["md5": item.md5]
+        if let url = item.url { params["url"] = url }
+        if let enc = item.encryptUrl { params["encrypt_url"] = enc }
+        if let aes = item.aesKey { params["aes_key"] = aes }
+        if let thumb = item.thumbUrl { params["thumb_url"] = thumb }
+        if let ext = item.externUrl { params["extern_url"] = ext }
+        if case .success(let reply) = await workspace.callMobileFeature("prepare_emoji_sticker", params: params) {
+            return reply.preparedEmoji?.localPath
+        }
+        return nil
+    }
+
+    private func prepareSearchedSticker(_ item: EmojiItemSummaryPayload, workspace: NativeWorkspace) async throws -> OutgoingSticker {
+        var params: [String: Any] = ["md5": item.md5]
+        if let url = item.url { params["url"] = url }
+        if let enc = item.encryptUrl { params["encrypt_url"] = enc }
+        if let aes = item.aesKey { params["aes_key"] = aes }
+        if let thumb = item.thumbUrl { params["thumb_url"] = thumb }
+        if let ext = item.externUrl { params["extern_url"] = ext }
+
+        let localPath: String
+        switch await workspace.callMobileFeature("prepare_emoji_sticker", params: params) {
+        case .success(let reply):
+            guard let p = reply.preparedEmoji?.localPath, !p.isEmpty else {
+                throw StickerIssue.unsupported
+            }
+            localPath = p
+        case .failure(let err):
+            throw NSError(domain: "EmojiSearch", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: MobileFeatureError.friendly(err.message) ?? err.message
+            ])
+        }
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: localPath))
+        if let direct = try? await OutgoingSticker.prepare(bytes) {
+            return direct
+        }
+        let fallbackCG: CGImage?
+        if let ui = UIImage(data: bytes)?.cgImage {
+            fallbackCG = ui
+        } else if let frames = try? await StickerFrames.presentation(bytes, maxDisplayEdge: 512) {
+            fallbackCG = frames.images.first
+        } else {
+            fallbackCG = nil
+        }
+        if let cg = fallbackCG {
+            let fitted = try StickerFrames.fitFrame(cg, edge: 512)
+            if let png = UIImage(cgImage: fitted).pngData() {
+                return try await OutgoingSticker.prepare(png)
+            }
+        }
+        throw StickerIssue.unsupported
+    }
+
+    private func runEmojiSearch(reset: Bool = true) async {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, let workspace, isConnected else { return }
+        message = nil
+        if reset {
+            searchCursor = nil
+            searchSessionId = nil
+            searchHasMore = false
+            searchLoading = true
+            searchError = nil
+        } else {
+            guard searchHasMore, let cursor = searchCursor, !cursor.isEmpty, !loadingMoreSearch else { return }
+            loadingMoreSearch = true
+        }
+        defer {
+            searchLoading = false
+            loadingMoreSearch = false
+        }
+        var params: [String: Any] = ["op": "recommend", "query": q]
+        if !chatID.isEmpty {
+            params["chat_id"] = chatID
+        }
+        if !reset {
+            if let cursor = searchCursor, !cursor.isEmpty {
+                params["cursor_base64"] = cursor
+            }
+            if let sid = searchSessionId, !sid.isEmpty {
+                params["session_id"] = sid
+            }
+        }
+        switch await workspace.callMobileFeature("emoji_store_action", params: params) {
+        case .success(let reply):
+            let incoming = reply.emojiStore?.items ?? []
+            if reset {
+                searchItems = incoming
+            } else {
+                var seen = Set(searchItems.map(\.id))
+                for item in incoming where !seen.contains(item.id) {
+                    searchItems.append(item)
+                    seen.insert(item.id)
+                }
+            }
+            searchCursor = reply.emojiStore?.nextCursorBase64
+            searchSessionId = reply.emojiStore?.sessionId ?? searchSessionId
+            searchHasMore = (reply.emojiStore?.hasMore ?? false) && (searchCursor?.isEmpty == false)
+            if reset && incoming.isEmpty {
+                searchError = AppLanguage.text("没有找到相关表情，换个关键词试试。")
+            } else {
+                searchError = nil
+            }
+        case .failure(let err):
+            if reset {
+                searchItems = []
+            }
+            searchError = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func sendSearchedEmoji(_ item: EmojiItemSummaryPayload) async {
+        guard let workspace, sendingID == nil else { return }
+        sendingID = item.id
+        message = nil
+        defer { sendingID = nil }
+        do {
+            let draft = try await prepareSearchedSticker(item, workspace: workspace)
+            guard !Task.isCancelled else { return }
+            submit(draft)
+            dismiss()
+        } catch {
+            if !Task.isCancelled {
+                message = error.localizedDescription.isEmpty
+                    ? AppLanguage.text("该表情暂时无法发送。")
+                    : error.localizedDescription
+            }
+        }
+    }
+
+    private func saveSearchedEmoji(_ item: EmojiItemSummaryPayload) async {
+        guard let workspace, savingFavoriteID == nil, sendingID == nil else { return }
+        savingFavoriteID = item.id
+        message = nil
+        defer { savingFavoriteID = nil }
+        do {
+            let draft = try await prepareSearchedSticker(item, workspace: workspace)
+            let outcome = await workspace.savePreparedSticker(draft)
+            guard !Task.isCancelled else { return }
+            message = outcome == .accepted
+                ? AppLanguage.text("已添加到收藏表情。")
+                : outcome.title
+            if outcome == .accepted {
+                await refreshLibrary()
+            }
+        } catch {
+            if !Task.isCancelled {
+                message = error.localizedDescription.isEmpty
+                    ? AppLanguage.text("暂时无法收藏该表情。")
+                    : error.localizedDescription
+            }
         }
     }
 
@@ -960,5 +1349,179 @@ struct StickerPreviewPanel: View {
     private struct Load: Equatable {
         let source: AttachedSticker?
         let retry: Int
+    }
+}
+
+// MARK: - 表情商店
+
+@MainActor
+struct EmojiStoreAndRecommendPanel: View {
+    let workspace: NativeWorkspace?
+
+    @State private var packs: [EmojiStorePackPayload] = []
+    @State private var selectedPack: EmojiStorePackPayload?
+    @State private var loading = false
+    @State private var storeError: String?
+    @State private var storeCursor: String?
+    @State private var storeHasMore = false
+    @State private var loadingMoreStore = false
+
+    var body: some View {
+        List {
+            if loading {
+                ProgressView(AppLanguage.text("正在加载表情…"))
+            } else if packs.isEmpty {
+                ContentUnavailableView(
+                    AppLanguage.text("暂无表情专辑"),
+                    systemImage: "face.smiling",
+                    description: Text(storeError ?? AppLanguage.text("连接微信账号后可浏览表情商店。"))
+                )
+            } else {
+                ForEach(Array(packs.enumerated()), id: \.offset) { _, pack in
+                    Button {
+                        selectedPack = pack
+                    } label: {
+                        HStack(spacing: 12) {
+                            if let urlStr = pack.iconUrl, let url = URL(string: urlStr) {
+                                AsyncImage(url: url) { phase in
+                                    if case .success(let img) = phase {
+                                        img.resizable().scaledToFill()
+                                    } else {
+                                        Color.secondary.opacity(0.15)
+                                    }
+                                }
+                                .frame(width: 48, height: 48)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(pack.packName).font(.headline).foregroundStyle(.primary)
+                                if !pack.packDesc.isEmpty {
+                                    Text(pack.packDesc).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            Text(pack.price.isEmpty ? AppLanguage.text("免费") : pack.price)
+                                .font(.caption)
+                                .foregroundStyle(.teal)
+                        }
+                    }
+                }
+                if storeHasMore, storeCursor != nil {
+                    HStack {
+                        Spacer()
+                        if loadingMoreStore {
+                            ProgressView()
+                        } else {
+                            Button(AppLanguage.text("加载更多")) {
+                                Task { await loadStore(reset: false) }
+                            }
+                            .foregroundStyle(.teal)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .refreshable { await loadStore(reset: true) }
+        .navigationTitle(AppLanguage.text("表情商店"))
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $selectedPack) { pack in
+            EmojiPackDetailSheet(pack: pack, workspace: workspace)
+        }
+        .task { await loadStore(reset: true) }
+    }
+
+    private func loadStore(reset: Bool = true) async {
+        guard let workspace, workspace.phase == .connected else { return }
+        if reset {
+            storeCursor = nil
+            storeHasMore = false
+            loading = true
+        } else {
+            guard storeHasMore, let cursor = storeCursor, !cursor.isEmpty, !loadingMoreStore else { return }
+            loadingMoreStore = true
+        }
+        defer {
+            loading = false
+            loadingMoreStore = false
+        }
+        var params: [String: Any] = ["op": "list", "req_type": 5]
+        if !reset, let cursor = storeCursor, !cursor.isEmpty {
+            params["cursor_base64"] = cursor
+        }
+        switch await workspace.callMobileFeature("emoji_store_action", params: params) {
+        case .success(let reply):
+            let incoming = reply.emojiStore?.packs ?? []
+            if reset {
+                packs = incoming
+            } else {
+                var seen = Set(packs.map { $0.productId })
+                for pack in incoming where !seen.contains(pack.productId) {
+                    packs.append(pack)
+                    seen.insert(pack.productId)
+                }
+            }
+            storeCursor = reply.emojiStore?.nextCursorBase64
+            storeHasMore = (reply.emojiStore?.hasMore ?? false) && (storeCursor?.isEmpty == false)
+            storeError = nil
+        case .failure(let err):
+            storeError = err.message
+        }
+    }
+}
+
+@MainActor
+private struct EmojiPackDetailSheet: View {
+    let pack: EmojiStorePackPayload
+    let workspace: NativeWorkspace?
+    @Environment(\.dismiss) private var dismiss
+    @State private var detail: EmojiStorePackPayload?
+    @State private var items: [EmojiItemSummaryPayload] = []
+    @State private var loading = true
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text(detail?.packDesc ?? pack.packDesc)
+                        .font(.subheadline)
+                }
+                if loading {
+                    ProgressView(AppLanguage.text("正在加载专辑详情…"))
+                } else {
+                    Section("\(AppLanguage.text("表情列表")) (\(items.count))") {
+                        ForEach(Array(items.enumerated()), id: \.offset) { _, it in
+                            HStack(spacing: 12) {
+                                if let urlStr = it.thumbUrl ?? it.url, let url = URL(string: urlStr) {
+                                    AsyncImage(url: url) { phase in
+                                        if case .success(let img) = phase { img.resizable().scaledToFit() }
+                                    }
+                                    .frame(width: 48, height: 48)
+                                }
+                                Text(it.meaning.isEmpty ? it.md5 : it.meaning).font(.subheadline)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(pack.packName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+            }
+            .task {
+                guard let workspace, workspace.phase == .connected else { loading = false; return }
+                if case .success(let reply) = await workspace.callMobileFeature("emoji_store_action", params: [
+                    "op": "detail",
+                    "product_id": pack.productId,
+                ]) {
+                    detail = reply.emojiStore?.detailPack
+                    items = reply.emojiStore?.items ?? []
+                }
+                loading = false
+            }
+        }
     }
 }

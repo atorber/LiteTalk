@@ -7457,10 +7457,10 @@
         windowHeight: h,
         statusBarHeight: topInset,
         language: 'zh_CN',
-        version: '8.0.50',
+        version: '8.0.81',
         system: 'iOS 18.0',
         platform: 'ios',
-        SDKVersion: '3.5.0',
+        SDKVersion: '3.17.5',
         theme: currentTheme,
         host: { env: 'WeChat', appId: '' },
         safeArea: { top: topInset, left: 0, right: w, bottom: Math.max(0, h - bottomInset), width: w, height: Math.max(0, h - topInset - bottomInset) }
@@ -7501,19 +7501,19 @@
     },
     getAppBaseInfo: function () {
       return {
-        SDKVersion: '3.5.0',
+        SDKVersion: '3.17.5',
         enableDebug: false,
         host: { env: 'WeChat', appId: '' },
         language: 'zh_CN',
         theme: currentTheme,
-        version: '8.0.50'
+        version: '8.0.81'
       };
     },
     getSystemSetting: function () { return { bluetoothEnabled: true, locationEnabled: true, wifiEnabled: true, deviceOrientation: 'portrait' }; },
     getAppAuthorizeSetting: function () { return { albumAuthorized: 'authorized', cameraAuthorized: 'authorized', locationAuthorized: 'authorized', microphoneAuthorized: 'authorized', notificationAuthorized: 'authorized' }; },
     getDeviceBenchmarkInfo: function (opts) { return wrapAsync(opts, function (ok) { ok({ benchmarkLevel: 50, modelLevel: 50, errMsg: 'getDeviceBenchmarkInfo:ok' }); }); },
     getRendererUserAgent: function () {
-      return Promise.resolve((typeof navigator !== 'undefined' && navigator.userAgent) || 'MicroMessenger/8.0.50');
+      return Promise.resolve((typeof navigator !== 'undefined' && navigator.userAgent) || 'MicroMessenger/8.0.81');
     },
     loadFontFace: function (opts) {
       opts = opts || {};
@@ -9850,7 +9850,14 @@
     onUserTriggerTranslation: function () {},
     onAgentHandoff: function () {},
     preloadAssets: function (opts) { return wrapAsync(opts, function (ok) { ok({ errMsg: 'preloadAssets:ok' }); }); },
-    openBusinessView: function (opts) { return wrapAsync(opts, function (_, fail) { fail({ errMsg: 'openBusinessView:fail unsupported' }); }); },
+    openLiteApp: function (opts) { return wrapAsync(opts, function (ok, fail) { sendToHost('openLiteApp', opts || {}, function (s, res) { s ? ok(res) : fail(res); }); }); },
+    openWCPaySpecificView: function (opts) { return wrapAsync(opts, function (ok, fail) { sendToHost('openWCPaySpecificView', opts || {}, function (s, res) { s ? ok(res) : fail(res); }); }); },
+    openUrl: function (opts) { return wrapAsync(opts, function (ok, fail) { sendToHost('openUrl', opts || {}, function (s, res) { s ? ok(res) : fail(res); }); }); },
+    private_openUrl: function (opts) { return wrapAsync(opts, function (ok, fail) { sendToHost('private_openUrl', opts || {}, function (s, res) { s ? ok(res) : fail(res); }); }); },
+    openEmbeddedMiniProgram: function (opts) { return wrapAsync(opts, function (ok, fail) { sendToHost('openEmbeddedMiniProgram', opts || {}, function (s, res) { s ? ok(res) : fail(res); }); }); },
+    openBizProfile: function (opts) { return wrapAsync(opts, function (ok, fail) { sendToHost('openBizProfile', opts || {}, function (s, res) { s ? ok(res) : fail(res); }); }); },
+    openOfficialAccountProfile: function (opts) { return wrapAsync(opts, function (ok, fail) { sendToHost('openOfficialAccountProfile', opts || {}, function (s, res) { s ? ok(res) : fail(res); }); }); },
+    openBusinessView: function (opts) { return wrapAsync(opts, function (ok, fail) { sendToHost('openBusinessView', opts || {}, function (s, res) { s ? ok(res) : fail(res); }); }); },
     openChannelsLive: function (opts) { return wrapAsync(opts, function (_, fail) { fail({ errMsg: 'openChannelsLive:fail unsupported' }); }); },
     getChannelsLiveInfo: function (opts) { return wrapAsync(opts, function (_, fail) { fail({ errMsg: 'getChannelsLiveInfo:fail unsupported' }); }); },
     getChannelsLiveNoticeInfo: function (opts) { return wrapAsync(opts, function (_, fail) { fail({ errMsg: 'getChannelsLiveNoticeInfo:fail unsupported' }); }); },

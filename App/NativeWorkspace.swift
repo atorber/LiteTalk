@@ -164,6 +164,8 @@ struct NativeReply: Decodable {
     let appConfig: MiniProgramAppConfig?
     let mime: String?
     let bodyBase64: String?
+    let progress: MiniProgramLaunchProgress?
+    let logs: [String]?
     let ok: Bool?
     let result: JSONAnyValue?
     let starred: [MiniProgramUsageItem]?
@@ -206,6 +208,7 @@ struct NativeReply: Decodable {
     let groupManagement: GroupManagementRead?
     let groupQRCode: GroupQRCodePayload?
     let groupAnnouncement: GroupAnnouncement?
+    let mobileFeature: MobileFeatureReply?
     let saved: Bool?
     let groupEdit: GroupEditResult?
     let threadPreferences: ThreadPreferences?
@@ -225,7 +228,7 @@ struct NativeReply: Decodable {
         case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteCatalog, cloudFavoriteDetail, cloudFavoriteWrite
         case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, rawXML, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedForwardStandard, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, historyDigest, accepted, directory, directoryNames, directoryTools, directoryOutcome, openIMDeleted, openIMContactCursor, sharedCursor, openIMRefresh, labels, contact, roster, avatar, channelsCover, conversationContacts,
              webA8Key,
-             sessionId, bootUrl, launchInfo, metadata, appConfig, mime, bodyBase64, ok, result, starred, recent, items,
+             sessionId, bootUrl, launchInfo, metadata, appConfig, mime, bodyBase64, progress, logs, ok, result, starred, recent, items,
              imagePreview, previewLimited, pictureMotion, mediaGroups, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, savedLoginUpdated, renewalResult, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupQRCode, groupAnnouncement, saved,
@@ -238,7 +241,7 @@ struct NativeReply: Decodable {
         case nextOffset = "next_offset"
         case hasMore = "has_more"
         case syncTransport
-        case patReply, groupNoteReply, paymentKey, paymentReply, redPacketReply, dataType, fileExt, title, mediaBytes
+        case patReply, groupNoteReply, paymentKey, paymentReply, redPacketReply, dataType, fileExt, title, mediaBytes, mobileFeature
     }
 }
 
@@ -491,7 +494,10 @@ struct ForegroundInboxPlan {
         case received(ForegroundHeartbeatReply), notNeeded, busy, failed
     }
 
-    mutating func resumeExistingLink(at date: Date) { scheduling.resumeExistingLink(at: date) }
+    mutating func resumeExistingLink(at date: Date) {
+        scheduling.resumeExistingLink(at: date)
+        contacts.hinted = true
+    }
     func shouldHeartbeat(at now: ContinuousClock.Instant, busy: Bool) -> Bool { scheduling.shouldHeartbeat(at: now, busy: busy) }
     mutating func completeHeartbeat(_ result: HeartbeatResult, at now: ContinuousClock.Instant) {
         switch result {
@@ -660,6 +666,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var openIMContactsSyncedLease: UUID?
     var updatingOpenIMContacts = false
     var openIMSyncError: String?
+    @ObservationIgnored var peerStatusCheckedAt: [String: ContinuousClock.Instant] = [:]
     @ObservationIgnored var threadPreferenceSnapshot: ThreadPreferences?
     @ObservationIgnored var threadPreferenceEpoch = UUID()
     @ObservationIgnored var diskFileSignal: FileTransferSignal?
@@ -821,6 +828,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var automaticMediaQueue = AutomaticMediaQueue()
     @ObservationIgnored var nextAutomaticMediaAfter: ContinuousClock.Instant?
     var automaticMediaCache = AutomaticMediaCache()
+    @ObservationIgnored var inFlightStickers: [String: Task<Data, Error>] = [:]
+    @ObservationIgnored var inFlightPreviews: [String: Task<PicturePresentation, Error>] = [:]
     #if os(iOS)
     var mediaStills = MediaStillCache()
     #endif
@@ -845,6 +854,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var foregroundChatNotice: ForegroundChatNotice?
     var foregroundMessageDiagnostic: String?
     @ObservationIgnored var foregroundChatNoticeExpiry: Task<Void, Never>?
+    var incomingMobileMigration: IncomingMobileMigrationEvent?
+    var activeMobileMigrationSheet: IncomingMobileMigrationEvent?
+    @ObservationIgnored var seenMobileMigrationIDs: Set<String> = []
+    @ObservationIgnored var incomingMobileMigrationExpiry: Task<Void, Never>?
     #if os(iOS)
     @ObservationIgnored var foregroundChatSoundPacer = ForegroundChatSoundPacer()
     @ObservationIgnored var foregroundCallSoundPacer = ForegroundCallSoundPacer()
@@ -934,6 +947,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
     var updatingContactChanges = false
     var updatingDirectoryNames = false
+    @ObservationIgnored var manualContactSyncHint = false
+    @ObservationIgnored var lastPinStateRefreshAt: ContinuousClock.Instant? = nil
     @ObservationIgnored var directoryNameRound = UUID()
     @ObservationIgnored var displayedNamePeers: [String] = []
     @ObservationIgnored var directoryInventory = ForegroundDirectorySchedule()
@@ -2390,7 +2405,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             if wasRestoring { retire(as: .idle, keepingMessageInbox: true); return }
             #endif
             stopMediaMonitor()
-            resetAutomaticMedia()
+            pauseAutomaticMediaForBackground()
             if !suspendingScene || !canSuspendDisplayedPairing {
                 cancelPairingIfActive()
             }
@@ -2447,6 +2462,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         ensureLocalInboxOpen()
         if accountStore?.snapshot.account == account { accountStore?.resumeMediaCleanup() }
         setupMediaMonitor()
+        startAutomaticMediaIfAllowed()
         startForegroundReception(catchUpOnReturn: catchUpOnReturn)
         #if os(iOS)
         monitorDirectPath()

@@ -10,6 +10,7 @@ struct AttachedFile: Codable, Equatable {
     let protectedPacket: Data?
     var sourceSHA256: String? = nil
     var uploading: Bool? = nil
+    var contentDigest: String? = nil
 
     var isValid: Bool {
         Self.validName(name) && (byteCount.map { $0 > 0 } ?? true) &&
@@ -18,7 +19,8 @@ struct AttachedFile: Codable, Equatable {
             (protectedPacket.map {
                 !$0.isEmpty && $0.count <= 24 * 1024 && (byteCount ?? 0) > 0 &&
                     (byteCount ?? 0) <= Self.maxDownloadBytes
-            } ?? true)
+            } ?? true) &&
+            (contentDigest.map { $0.utf8.count == 32 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } } ?? true)
     }
 
     var sizeLabel: String? {
@@ -1046,12 +1048,12 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
         }
     }
     static let maxQueued = 12
-    static let maxCacheBytes = 32 * mib
-    static let maxCacheItems = 12
+    static let maxCacheBytes = 96 * mib
+    static let maxCacheItems = 96
 
     var mode: Mode = .wifi
     var loadVisiblePreviews: Bool? = nil
-    var limitBytes: UInt64 = 2 * Self.mib
+    var limitBytes: UInt64 = 5 * Self.mib
     // The old single limit remains the default for each unconfigured category.
     var categoryOverrides: [Category: UInt64]? = nil
     var isValid: Bool {
@@ -1103,7 +1105,7 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
         if mode == .off && visiblePreviewsEnabled {
             var result = self
             result.mode = .wifi
-            result.limitBytes = Self.mib
+            result.limitBytes = 5 * Self.mib
             return result
         }
         return self
@@ -1117,7 +1119,7 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
         case .off: return false
         case .wifi: return network.wifi && !network.expensive && !network.cellular
         case .cellular: return network.cellular && !network.wifi
-        case .any: return network.wifi || network.cellular
+        case .any: return true
         }
     }
 
@@ -1128,11 +1130,31 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
 }
 
 enum ConversationMediaTileSize {
-    static let landscape = CGSize(width: 210, height: 145)
-    static let portrait = CGSize(width: 145, height: 200)
+    static let landscape = CGSize(width: 184, height: 128)
+    static let portrait = CGSize(width: 132, height: 184)
+    static let defaultPlaceholder = CGSize(width: 148, height: 132)
 
     static func fitting(width: Int, height: Int) -> CGSize {
-        width > 0 && height > width ? portrait : landscape
+        guard width > 0, height > 0 else { return defaultPlaceholder }
+        let ratio = min(2.3, max(0.42, CGFloat(width) / CGFloat(height)))
+        let maxW: CGFloat = 184
+        let maxH: CGFloat = 204
+        let minSide: CGFloat = 72
+        var w = maxW
+        var h = w / ratio
+        if h > maxH {
+            h = maxH
+            w = h * ratio
+        }
+        if w < minSide {
+            w = minSide
+            h = min(maxH, w / ratio)
+        }
+        if h < minSide {
+            h = minSide
+            w = min(maxW, h * ratio)
+        }
+        return CGSize(width: w.rounded(), height: h.rounded())
     }
 }
 
@@ -1329,10 +1351,14 @@ struct AutomaticMediaItem: Equatable {
         }
         if let picture = row.attachedImage, picture.isValid, let packet = picture.protectedPacket {
             var results: [Self] = []
+            let configuredLimit = policy.limit(for: .picture)
             func allowed(_ variant: PictureVariant) -> UInt64? {
-                guard picture.variants.contains(variant), let bytes = reservation(variant.rawValue, packet),
-                      policy.admits(bytes, for: .picture) else { return nil }
-                return bytes
+                guard picture.variants.contains(variant), let bytes = reservation(variant.rawValue, packet) else { return nil }
+                if variant == .standard, configuredLimit > 0 {
+                    let standardCap = min(12 * MediaDownloadPolicy.mib, max(configuredLimit, 5 * MediaDownloadPolicy.mib))
+                    return (1...standardCap).contains(bytes) ? bytes : nil
+                }
+                return policy.admits(bytes, for: .picture) ? bytes : nil
             }
             if let bytes = allowed(.standard) {
                 results.append(.init(key: row.key, offer: .preview(picture, .standard, bytes: bytes),
@@ -1446,6 +1472,11 @@ struct AutomaticMediaQueue {
         attempted.remove(item.workSlot)
         attemptOrder.removeAll { $0 == item.workSlot }
         enqueue(item, visibleReader: visibleReader)
+    }
+
+    mutating func releaseAttempt(_ slot: AutomaticMediaItem.Slot) {
+        attempted.remove(slot)
+        attemptOrder.removeAll { $0 == slot }
     }
 
     mutating func retain(_ keep: (AutomaticMediaItem) -> Bool) {
@@ -1622,6 +1653,13 @@ struct AutomaticMediaCache {
         if let existing = bySlot.removeValue(forKey: item.slot) {
             entries.removeAll { $0.item.slot == item.slot }
             bytes &-= existing.copy.storageBytes
+        }
+        if case .preview(let variant) = item.slot.kind, variant == .standard || variant == .original {
+            let thumbSlot = AutomaticMediaItem.Slot(key: item.key, kind: .preview(.thumbnail))
+            if let existingThumb = bySlot.removeValue(forKey: thumbSlot) {
+                entries.removeAll { $0.item.slot == thumbSlot }
+                bytes &-= existingThumb.copy.storageBytes
+            }
         }
         while !entries.isEmpty && (entries.count >= MediaDownloadPolicy.maxCacheItems ||
                 bytes + stored > MediaDownloadPolicy.maxCacheBytes) {
@@ -1843,11 +1881,14 @@ actor AccountMediaCache {
         fileprivate let account: String
         fileprivate let name: String
         fileprivate let category: DownloadCacheCategory
+        fileprivate let variant: String
 
         init(account: String, key: MessageKey, variant: String, packet: Data) {
             self.category = .fromVariant(variant)
             self.account = Self.hash(Data(account.utf8))
             self.name = Self.prefix(key) + Self.hash(Data(variant.utf8) + Data([0]) + packet)
+            let safe = String(variant.map { ($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")) ? $0 : "-" })
+            self.variant = safe.isEmpty ? "default" : safe
         }
 
         // Same basename as VerifiedStickerCache. Avoid per-byte formatting
@@ -2157,23 +2198,103 @@ actor AccountMediaCache {
         return nil
     }
 
-    func save(_ slot: Slot, data: Data, format: String) {
+    func save(_ slot: Slot, data: Data, format: String, contentDigest: String? = nil) {
         guard (1...32 * 1024 * 1024).contains(data.count) else { return }
-        try? write(slot, bytes: UInt64(data.count), format: format) { output in
+        let ok = (try? write(slot, bytes: UInt64(data.count), format: format) { output in
             try output.write(contentsOf: data)
             return MCPFileIdentity.digest(data)
+        }) != nil
+        if ok, let contentDigest {
+            recordContentAlias(slot: slot, digest: contentDigest, format: format, bytes: UInt64(data.count))
         }
     }
 
-    func save(_ slot: Slot, staging: AttachmentStaging, url: URL, receipt: AttachmentReceipt, format: String) {
+    func save(_ slot: Slot, staging: AttachmentStaging, url: URL, receipt: AttachmentReceipt, format: String, contentDigest: String? = nil) {
         guard receipt.isValid, staging.ready(at: url, confirmedBytes: receipt.byteCount),
               let input = open(url, count: receipt.byteCount) else { return }
-        try? write(slot, bytes: receipt.byteCount, format: format) { output in
+        let ok = (try? write(slot, bytes: receipt.byteCount, format: format) { output in
             let digest = try transfer(input, count: receipt.byteCount, to: output)
             guard digest == receipt.sha256, staging.ready(at: url, confirmedBytes: receipt.byteCount)
             else { throw FileChoiceError.changed }
             return digest
+        }) != nil
+        if ok, let contentDigest {
+            recordContentAlias(slot: slot, digest: contentDigest, format: format, bytes: receipt.byteCount)
         }
+    }
+
+    private struct ContentAlias: Codable {
+        let slot: String
+        let format: String
+        let bytes: UInt64
+    }
+
+    private static func validContentDigest(_ value: String) -> Bool {
+        value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private func contentAliasFile(accountHash: String, category: DownloadCacheCategory, digest: String, variantTag: String) throws -> URL {
+        let dir = try folder(accountHash).appendingPathComponent("by-content", isDirectory: true)
+        return dir.appendingPathComponent("\(category.rawValue)-\(variantTag)-\(digest).json")
+    }
+
+    private func recordContentAlias(slot: Slot, digest: String, format: String, bytes: UInt64) {
+        guard Self.validContentDigest(digest),
+              let file = try? contentAliasFile(accountHash: slot.account, category: slot.category, digest: digest, variantTag: "\(slot.variant)-\(format)")
+        else { return }
+        let dir = file.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: attributes)
+        if let data = try? JSONEncoder().encode(ContentAlias(slot: slot.name, format: format, bytes: bytes)) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    func loadByContent(digest: String, intoSlot target: Slot, format: String, maximum: Int) -> Data? {
+        if let direct = load(target, format: format, maximum: maximum) { return direct }
+        guard Self.validContentDigest(digest),
+              let aliasURL = try? contentAliasFile(accountHash: target.account, category: target.category, digest: digest, variantTag: "\(target.variant)-\(format)"),
+              let aliasData = try? Data(contentsOf: aliasURL),
+              let alias = try? JSONDecoder().decode(ContentAlias.self, from: aliasData),
+              MediaCacheIndex.validSlot(alias.slot),
+              alias.format == format, alias.bytes <= UInt64(maximum),
+              let root = try? folder(target.account) else { return nil }
+        let sourceDir = root.appendingPathComponent(alias.slot)
+        guard let (info, _) = receipt(in: sourceDir, at: Date()),
+              info.format == format, info.bytes == alias.bytes,
+              let handle = open(sourceDir.appendingPathComponent("payload"), count: info.bytes),
+              let data = try? handle.read(upToCount: Int(info.bytes) + 1), data.count == Int(info.bytes),
+              MCPFileIdentity.digest(data) == info.sha256, !Task.isCancelled else { return nil }
+        save(target, data: data, format: format, contentDigest: digest)
+        return data
+    }
+
+    func restoreByContent(digest: String, intoSlot target: Slot, to staging: AttachmentStaging, formats: Set<String>) -> Receipt? {
+        if let direct = restore(target, to: staging, formats: formats) { return direct }
+        guard Self.validContentDigest(digest) else { return nil }
+        for fmt in formats {
+            guard let aliasURL = try? contentAliasFile(accountHash: target.account, category: target.category, digest: digest, variantTag: "\(target.variant)-\(fmt)"),
+                  let aliasData = try? Data(contentsOf: aliasURL),
+                  let alias = try? JSONDecoder().decode(ContentAlias.self, from: aliasData),
+                  MediaCacheIndex.validSlot(alias.slot),
+                  alias.format == fmt, alias.bytes <= staging.boundary.limit,
+                  staging.expectedBytes == 0 || alias.bytes == staging.expectedBytes,
+                  let root = try? folder(target.account) else { continue }
+            let sourceDir = root.appendingPathComponent(alias.slot)
+            guard let (info, _) = receipt(in: sourceDir, at: Date()),
+                  info.format == fmt, info.bytes == alias.bytes,
+                  let handle = open(sourceDir.appendingPathComponent("payload"), count: info.bytes) else { continue }
+            let output = FileHandle(fileDescriptor: staging.descriptor, closeOnDealloc: false)
+            if (try? transfer(handle, count: info.bytes, to: output)) == info.sha256,
+               !Task.isCancelled, staging.ready(at: staging.url, confirmedBytes: info.bytes) {
+                save(target, staging: staging, url: staging.url, receipt: .init(byteCount: info.bytes, sha256: info.sha256), format: fmt, contentDigest: digest)
+                return info
+            }
+            do {
+                try output.truncate(atOffset: 0)
+                try output.seek(toOffset: 0)
+            } catch { return nil }
+        }
+        return nil
     }
 
     private func write(_ slot: Slot, bytes: UInt64, format: String, kept: Bool = false, persistent: Bool = false,

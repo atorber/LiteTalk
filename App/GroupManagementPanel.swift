@@ -148,6 +148,16 @@ struct GroupManagementPanel: View {
                             } label: {
                                 Label(AppLanguage.text("消息免打扰 / 置顶聊天"), systemImage: "bell.badge")
                             }
+                            NavigationLink {
+                                GroupAdvancedManagementView(
+                                    room: chat.id,
+                                    members: snapshot?.roster.members ?? [],
+                                    isOwner: snapshot?.roster.members.first { $0.id == workspace.account }?.role == .owner,
+                                    workspace: workspace
+                                )
+                            } label: {
+                                Label(AppLanguage.text("群管理进阶（管理员 / 置顶 / 验证 / 转让）"), systemImage: "shield.lefthalf.filled")
+                            }
                         }
                         Section {
                             editButton(.leave)
@@ -229,7 +239,10 @@ struct GroupManagementPanel: View {
             let latest = try await workspace.loadGroupManagement(chat.id)
             guard available, scene == .active, !Task.isCancelled else { return }
             snapshot = latest
-            savedToContacts = latest?.savedToContacts ?? false
+            savedToContacts = latest?.savedToContacts ?? (store.isGroupSavedToContacts(chat.id) ?? false)
+            if let saved = latest?.savedToContacts {
+                store.recordGroupSavedToContacts(chat.id, saved: saved)
+            }
             if wasPending && pending == nil { notice = left ? AppLanguage.text("微信已确认退出群聊。") : GroupEditStatus.confirmed.title }
         } catch {
             if available && scene == .active && !Task.isCancelled { notice = AppLanguage.text("暂时无法核对完整群资料。") }
@@ -704,5 +717,354 @@ private struct GroupEditSheet: View {
     private var reviewRows: [Choice] {
         let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
         return checked.sorted().map { byID[$0] ?? Choice(id: $0, name: $0) }
+    }
+}
+
+@MainActor
+private struct GroupAdvancedManagementView: View {
+    let room: String
+    let members: [GroupMember]
+    let isOwner: Bool
+    let workspace: NativeWorkspace
+
+    @State private var requireVerify = false
+    @State private var onlyAdminTopic = false
+    @State private var topMessages: [ChatRoomTopMsgItem] = []
+    @State private var targetUser = ""
+    @State private var todoTitle = ""
+    @State private var todoIdInput = ""
+    @State private var inviteTicket = ""
+    @State private var qrToRevoke = ""
+    @State private var watchUsers: Set<String> = []
+    @State private var confirmTransfer = false
+    @State private var busy = false
+    @State private var statusMessage: String?
+
+    var body: some View {
+        Form {
+            Section(AppLanguage.text("进群验证与群名权限")) {
+                Toggle(AppLanguage.text("群聊邀请确认（需群主或管理员确认）"), isOn: $requireVerify)
+                    .onChange(of: requireVerify) { _, next in
+                        Task { await toggleVerify(next) }
+                    }
+                    .disabled(busy)
+                Toggle(AppLanguage.text("仅群主和管理员可修改群聊名称"), isOn: $onlyAdminTopic)
+                    .onChange(of: onlyAdminTopic) { _, next in
+                        Task { await toggleOnlyAdminTopic(next) }
+                    }
+                    .disabled(busy)
+            }
+
+            Section(AppLanguage.text("群待办与特别关注")) {
+                TextField(AppLanguage.text("待办内容（如：请填写接龙）"), text: $todoTitle)
+                Button(AppLanguage.text("发起群待办")) {
+                    Task { await createTodo() }
+                }
+                .disabled(busy || todoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                TextField(AppLanguage.text("待办 ID（完成/撤回用）"), text: $todoIdInput)
+                Button(AppLanguage.text("标记群待办完成")) {
+                    Task { await replyTodo() }
+                }
+                .disabled(busy || todoIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if !targetUser.isEmpty {
+                    let watched = watchUsers.contains(targetUser)
+                    Button(AppLanguage.text(watched ? "取消特别关注所选成员" : "特别关注所选成员（消息强提醒）")) {
+                        Task { await toggleWatchMember() }
+                    }
+                    .disabled(busy)
+                }
+            }
+
+            Section(AppLanguage.text("进群审批与二维码管理")) {
+                TextField(AppLanguage.text("入群审批 Ticket"), text: $inviteTicket)
+                Button(AppLanguage.text("通过所选成员入群审批")) {
+                    Task { await approveInvite() }
+                }
+                .disabled(busy || inviteTicket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || targetUser.isEmpty)
+
+                TextField(AppLanguage.text("要撤销的群二维码内容 / URL"), text: $qrToRevoke)
+                Button(AppLanguage.text("撤销当前群二维码"), role: .destructive) {
+                    Task { await revokeQRCode() }
+                }
+                .disabled(busy || qrToRevoke.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            Section(AppLanguage.text("群置顶消息")) {
+                if topMessages.isEmpty {
+                    Text(AppLanguage.text("暂无已读取的置顶消息（可在聊天内长按消息点击「群置顶」）"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(topMessages) { item in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.summary.isEmpty ? AppLanguage.text("置顶消息 #\(item.topId)") : item.summary)
+                                    .font(.subheadline)
+                                Text(topSenderName(item)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(AppLanguage.text("解除"), role: .destructive) {
+                                Task { await unpin(item) }
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+
+            Section(AppLanguage.text("群管理员与转让")) {
+                if !members.isEmpty {
+                    Picker(AppLanguage.text("选择群成员"), selection: $targetUser) {
+                        Text(AppLanguage.text("请选择")).tag("")
+                        ForEach(members, id: \.id) { m in
+                            Text(m.displayName.isEmpty ? m.id : m.displayName).tag(m.id)
+                        }
+                    }
+                } else {
+                    TextField(AppLanguage.text("成员微信号 (wxid)"), text: $targetUser)
+                }
+                Button(AppLanguage.text("设为管理员")) {
+                    guard !busy, !targetUser.isEmpty else { return }
+                    busy = true
+                    Task { await setAdmin(add: true) }
+                }
+                .disabled(busy || targetUser.isEmpty)
+
+                Button(AppLanguage.text("移除管理员"), role: .destructive) {
+                    guard !busy, !targetUser.isEmpty else { return }
+                    busy = true
+                    Task { await setAdmin(add: false) }
+                }
+                .disabled(busy || targetUser.isEmpty)
+                if isOwner {
+                    Button(AppLanguage.text("转让群主给所选成员"), role: .destructive) {
+                        confirmTransfer = true
+                    }
+                    .disabled(busy || targetUser.isEmpty)
+                }
+            }
+
+            if let statusMessage {
+                Section {
+                    Text(statusMessage).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle(AppLanguage.text("群管理进阶"))
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await loadTop() }
+        .alert(AppLanguage.text("确认转让群主？"), isPresented: $confirmTransfer) {
+            Button(AppLanguage.text("确认转让"), role: .destructive) {
+                Task { await transferOwner() }
+            }
+            Button(AppLanguage.text("取消"), role: .cancel) {}
+        } message: {
+            Text(AppLanguage.text("转让后你将失去群主权限，且无法撤销。"))
+        }
+    }
+
+    private func topSenderName(_ item: ChatRoomTopMsgItem) -> String {
+        let id = item.sender.isEmpty ? (item.opUserName ?? "") : item.sender
+        if id.isEmpty { return AppLanguage.text("群成员") }
+        if let m = members.first(where: { $0.id == id }), !m.displayName.isEmpty { return m.displayName }
+        return id.hasPrefix("wxid_") ? AppLanguage.text("群成员") : id
+    }
+
+    private func loadTop() async {
+        if case .success(let reply) = await workspace.callMobileFeature("chatroom_top_msg_detail", params: [
+            "room": room,
+            "top_ids": [Int](),
+        ]) {
+            topMessages = reply.topMessages ?? []
+        }
+        if case .success(let detailReply) = await workspace.callMobileFeature("chat_room_extra_action", params: [
+            "op": "detail",
+            "room": room,
+        ]), let ann = detailReply.chatRoomExtra?.announcement, !ann.isEmpty {
+            statusMessage = "\(AppLanguage.text("群公告"))：\(ann)"
+        }
+    }
+
+    private func toggleOnlyAdminTopic(_ on: Bool) async {
+        busy = true
+        defer { busy = false }
+        switch await workspace.callMobileFeature("chat_room_extra_action", params: [
+            "op": "only_admin_topic",
+            "room": room,
+            "enabled": on,
+        ]) {
+        case .success:
+            statusMessage = on ? AppLanguage.text("已设为仅群主和管理员可改群名") : AppLanguage.text("已允许所有成员修改群名")
+        case .failure(let err):
+            statusMessage = err.message
+        }
+    }
+
+    private func createTodo() async {
+        let t = todoTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        switch await workspace.callMobileFeature("chat_room_extra_action", params: [
+            "op": "todo_alter",
+            "room": room,
+            "title": t,
+            "enabled": true,
+        ]) {
+        case .success:
+            todoTitle = ""
+            statusMessage = AppLanguage.text("已发起群待办")
+        case .failure(let err):
+            statusMessage = err.message
+        }
+    }
+
+    private func replyTodo() async {
+        let tid = todoIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tid.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        switch await workspace.callMobileFeature("chat_room_extra_action", params: [
+            "op": "todo_reply",
+            "room": room,
+            "todo_id": tid,
+        ]) {
+        case .success:
+            todoIdInput = ""
+            statusMessage = AppLanguage.text("已回复完成群待办")
+        case .failure(let err):
+            statusMessage = err.message
+        }
+    }
+
+    private func toggleWatchMember() async {
+        guard !targetUser.isEmpty else { return }
+        var next = watchUsers
+        if next.contains(targetUser) { next.remove(targetUser) } else { next.insert(targetUser) }
+        busy = true
+        defer { busy = false }
+        switch await workspace.callMobileFeature("chat_room_extra_action", params: [
+            "op": "watch_members",
+            "room": room,
+            "usernames": Array(next),
+        ]) {
+        case .success:
+            watchUsers = next
+            statusMessage = next.contains(targetUser) ? AppLanguage.text("已设为群特别关注成员") : AppLanguage.text("已取消特别关注")
+        case .failure(let err):
+            statusMessage = err.message
+        }
+    }
+
+    private func approveInvite() async {
+        guard !targetUser.isEmpty, !inviteTicket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        switch await workspace.callMobileFeature("chat_room_extra_action", params: [
+            "op": "approve_invite",
+            "room": room,
+            "usernames": [targetUser],
+            "ticket": inviteTicket.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]) {
+        case .success:
+            inviteTicket = ""
+            statusMessage = AppLanguage.text("已通过进群审批")
+        case .failure(let err):
+            statusMessage = err.message
+        }
+    }
+
+    private func revokeQRCode() async {
+        let qr = qrToRevoke.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !qr.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        switch await workspace.callMobileFeature("chat_room_extra_action", params: [
+            "op": "revoke_qrcode",
+            "room": room,
+            "qrcode": qr,
+        ]) {
+        case .success:
+            qrToRevoke = ""
+            statusMessage = AppLanguage.text("已撤销群二维码")
+        case .failure(let err):
+            statusMessage = err.message
+        }
+    }
+
+    private func unpin(_ item: ChatRoomTopMsgItem) async {
+        busy = true
+        defer { busy = false }
+        let res = await workspace.callMobileFeature("chatroom_top_msg", params: [
+            "room": room,
+            "pin": false,
+            "new_msg_id": item.newMsgId,
+            "msg_type": item.msgType,
+            "summary": item.summary,
+            "sender": item.sender,
+            "create_time": item.createTime,
+            "msg_str_id": "\(item.newMsgId)",
+            "client_buf_base64": item.clientBufBase64 ?? "",
+        ])
+        switch res {
+        case .success:
+            topMessages.removeAll { $0.id == item.id }
+            statusMessage = AppLanguage.text("已解除置顶")
+        case .failure(let err):
+            statusMessage = err.message
+        }
+    }
+
+    private func toggleVerify(_ on: Bool) async {
+        busy = true
+        defer { busy = false }
+        let res = await workspace.callMobileFeature("mod_chatroom_access_verify", params: [
+            "room": room,
+            "require_approval": on,
+        ])
+        switch res {
+        case .success:
+            statusMessage = on ? AppLanguage.text("已开启进群验证") : AppLanguage.text("已关闭进群验证")
+        case .failure(let err):
+            statusMessage = err.message
+        }
+    }
+
+    private func setAdmin(add: Bool) async {
+        guard !targetUser.isEmpty else {
+            busy = false
+            return
+        }
+        busy = true
+        statusMessage = nil
+        defer { busy = false }
+        let res = await workspace.callMobileFeature("set_chatroom_admin", params: [
+            "room": room,
+            "usernames": [targetUser],
+            "add": add,
+        ])
+        switch res {
+        case .success:
+            statusMessage = add ? AppLanguage.text("已添加群管理员") : AppLanguage.text("已移除群管理员")
+        case .failure(let err):
+            statusMessage = err.message
+        }
+    }
+
+    private func transferOwner() async {
+        guard !targetUser.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        let res = await workspace.callMobileFeature("transfer_chatroom_owner", params: [
+            "room": room,
+            "new_owner": targetUser,
+        ])
+        switch res {
+        case .success:
+            statusMessage = AppLanguage.text("已转让群主")
+        case .failure(let err):
+            statusMessage = err.message
+        }
     }
 }

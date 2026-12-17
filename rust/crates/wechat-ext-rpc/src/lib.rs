@@ -41,6 +41,11 @@ pub enum ExtensionService {
     ContactLabels,
     WebView,
     MiniProgram,
+    Profile,
+    GroupAdvanced,
+    VoiceTranslate,
+    Location,
+    Ecosystem,
 }
 
 impl ExtensionService {
@@ -53,6 +58,11 @@ impl ExtensionService {
             Self::ContactLabels => "Contact labels service",
             Self::WebView => "WebView A8Key service",
             Self::MiniProgram => "Mini Program service",
+            Self::Profile => "Profile service",
+            Self::GroupAdvanced => "Group management service",
+            Self::VoiceTranslate => "Voice and translation service",
+            Self::Location => "Location service",
+            Self::Ecosystem => "Ecosystem service",
         }
     }
 }

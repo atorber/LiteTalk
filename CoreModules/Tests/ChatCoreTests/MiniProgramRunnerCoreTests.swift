@@ -1476,6 +1476,31 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
         _ = nm.operateRequestTask(params: ["requestTaskId": tid, "operationType": "abort"])
         nm.cancelAll()
     }
+
+    @MainActor
+    func testLaunchProgressDecodingAndDiagnosticLogFormatting() throws {
+        let json = """
+        {"stage":"downloading","message":"正在下载小程序主包…","fraction":0.5,"downloadedBytes":2048,"totalBytes":4096,"packageLabel":"__APP__(pt=13)","logs":["[+10ms] [init] app_id=wxde8ac0a21135c07d"]}
+        """
+        let progress = try JSONDecoder().decode(MiniProgramLaunchProgress.self, from: Data(json.utf8))
+        XCTAssertEqual(progress.stage, "downloading")
+        XCTAssertEqual(progress.fraction, 0.5)
+        XCTAssertEqual(progress.downloadedBytes, 2048)
+        XCTAssertEqual(progress.totalBytes, 4096)
+        XCTAssertEqual(progress.packageLabel, "__APP__(pt=13)")
+        XCTAssertEqual(progress.logs, ["[+10ms] [init] app_id=wxde8ac0a21135c07d"])
+
+        let launch = MiniProgramLaunchInfo(appId: "wxde8ac0a21135c07d", title: "美团")
+        let state = MiniProgramRuntimeState(launch: launch)
+        state.launchProgress = progress
+        state.launchLogs = progress.logs
+        let formatted = state.formattedDiagnosticLog(launch: launch, error: "测试错误")
+        XCTAssertTrue(formatted.contains("wxde8ac0a21135c07d"))
+        XCTAssertTrue(formatted.contains("__APP__(pt=13)"))
+        XCTAssertTrue(formatted.contains("50%"))
+        XCTAssertTrue(formatted.contains("测试错误"))
+        XCTAssertTrue(formatted.contains("[+10ms] [init] app_id=wxde8ac0a21135c07d"))
+    }
 }
 
 private final class LockedBox<T>: @unchecked Sendable {

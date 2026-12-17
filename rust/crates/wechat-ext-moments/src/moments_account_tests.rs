@@ -282,3 +282,91 @@ async fn moments_standard_upload_shares_pinned_route_and_never_retries_in_plaint
     }
     assert_eq!(closed.0.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn decode_sns_download_cdn_config_handles_negative_seq_packed_ports_and_group_fallbacks() {
+    let account = fixture_state();
+    let group_with_ip = |ip: &str| {
+        [
+            p::uint(1, 1),
+            p::uint(2, account.uin.into()),
+            p::bytes(6, &p::bytes(1, ip.as_bytes())),
+            p::bytes(8, &p::buffer(b"key")),
+        ]
+        .concat()
+    };
+    let normal_group = group_with_ip("1.1.1.1");
+    let app_group = group_with_ip("8.8.8.8");
+    let sns_group = group_with_ip("9.9.9.9");
+
+    // 1. Negative sequence (-1 sign-extended) and packed ports [443, 80] in field 5.
+    let rule_neg = [
+        p::uint(1, (-1i32) as i64 as u64),
+        p::uint(2, 3),
+        p::uint(3, 150),
+        p::uint(4, 20205),
+        p::uint(5, 2),
+        p::uint(6, 7),
+    ]
+    .concat();
+    let packed_ports = vec![0xbb, 0x03, 0x50]; // varints 443, 80
+    let config = [
+        p::uint(1, 7),
+        p::uint(2, 2),
+        p::uint(3, u32::from_le_bytes([4, 4, 4, 4]).into()),
+        p::bytes(7, &packed_ports),
+        p::bytes(8, b"auth"),
+    ]
+    .concat();
+    let table = [
+        p::uint(1, 1),
+        p::uint(2, account.uin.into()),
+        p::bytes(7, &config),
+        p::bytes(8, &rule_neg),
+    ]
+    .concat();
+    let reply_rule = [
+        p::bytes(1, &p::uint(1, 0)),
+        p::bytes(2, &normal_group),
+        p::bytes(5, &p::buffer(&table)),
+    ]
+    .concat();
+    let thumb_route = SnsNormalCdnRoute {
+        app_protocol: 3,
+        scene: 150,
+        file_type: 20205,
+        operation: 2,
+    };
+    let pin = decode_sns_download_cdn_config(&reply_rule, &account, thumb_route).unwrap();
+    assert_eq!(pin.server_ips, [std::net::Ipv4Addr::new(4, 4, 4, 4)]);
+
+    // 2. Field 5 has no matching rule -> falls back to AppDnsInfo (field 4).
+    let other_route = SnsNormalCdnRoute {
+        app_protocol: 3,
+        scene: 102,
+        file_type: 20202,
+        operation: 2,
+    };
+    let reply_app_fallback = [
+        p::bytes(1, &p::uint(1, 0)),
+        p::bytes(2, &normal_group),
+        p::bytes(3, &sns_group),
+        p::bytes(4, &app_group),
+        p::bytes(5, &p::buffer(&table)),
+    ]
+    .concat();
+    let pin_app =
+        decode_sns_download_cdn_config(&reply_app_fallback, &account, other_route).unwrap();
+    assert_eq!(pin_app.server_ips, [std::net::Ipv4Addr::new(8, 8, 8, 8)]);
+
+    // 3. Field 5 absent and field 4 unusable/absent -> falls back to SnsDnsInfo (field 3).
+    let reply_sns_fallback = [
+        p::bytes(1, &p::uint(1, 0)),
+        p::bytes(2, &normal_group),
+        p::bytes(3, &sns_group),
+    ]
+    .concat();
+    let pin_sns =
+        decode_sns_download_cdn_config(&reply_sns_fallback, &account, thumb_route).unwrap();
+    assert_eq!(pin_sns.server_ips, [std::net::Ipv4Addr::new(9, 9, 9, 9)]);
+}

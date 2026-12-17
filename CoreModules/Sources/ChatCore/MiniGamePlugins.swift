@@ -72,6 +72,8 @@ struct MiniGamePlugins: Sendable {
     struct Packet: Sendable {
         let alias: String
         let provider: String
+        let version: String
+        let context: String
         let entry: String
         let moduleEntry: String?
         let delivery: String
@@ -79,8 +81,8 @@ struct MiniGamePlugins: Sendable {
         let sources: [String: String]
 
         var arguments: [String: Any] {
-            var args: [String: Any] = ["alias": alias, "provider": provider, "entry": entry,
-                                       "mount": mount, "sources": sources]
+            var args: [String: Any] = ["alias": alias, "provider": provider, "version": version,
+                                       "context": context, "entry": entry, "mount": mount, "sources": sources]
             args["moduleEntry"] = moduleEntry
             return args
         }
@@ -98,8 +100,15 @@ struct MiniGamePlugins: Sendable {
                 switch code {
                 case 0:
                     return ("info", "小游戏插件 \(packet.alias)：\(packet.delivery)，隔离入口已加载。")
+                case 10:
+                    return ("info", "小游戏插件 \(packet.alias)：\(packet.delivery)，游戏上下文入口已加载。")
                 case 1: reason = "隔离环境不可用"
                 case 2: reason = "初始化超时"
+                case 4: reason = "入口脚本执行异常"
+                case 5: reason = "模块路径或依赖解析失败"
+                case 6: reason = "编译入口未注册"
+                case 7: reason = "导出对象不兼容"
+                case 8: reason = "入口脚本语法不兼容"
                 default: reason = "入口或导出不兼容"
                 }
                 return ("warn", Self.message(packet.alias, reason))
@@ -114,6 +123,8 @@ struct MiniGamePlugins: Sendable {
     private struct Dependency: Sendable {
         let alias: String
         let provider: String
+        let version: String
+        let context: String
         let root: String
         let entry: String
         let moduleEntry: String?
@@ -148,7 +159,7 @@ struct MiniGamePlugins: Sendable {
                 let id = row["provider"] as? String, id.hasPrefix("wx"), id.utf8.count == 18,
                 id.utf8.dropFirst(2).allSatisfy(MiniGameScript.isHex),
                 aliases.filter({ $0 == name }).count == 1, providers.filter({ $0 == id }).count == 1,
-                row["context"] as? String == "isolatedContext",
+                let context = row["context"] as? String, ["isolatedContext", "gameContext"].contains(context),
                 let version = row["version"] as? String, Self.validVersion(version)
             else {
                 warnings.append(invalid)
@@ -229,7 +240,7 @@ struct MiniGamePlugins: Sendable {
             case "download": delivery = "下载包校验通过"
             default: delivery = "内置脚本校验通过"
             }
-            dependencies.append(Dependency(alias: name, provider: id, root: root, entry: entry,
+            dependencies.append(Dependency(alias: name, provider: id, version: version, context: context, root: root, entry: entry,
                                            moduleEntry: moduleEntry, delivery: delivery, mount: mount, files: files))
         }
     }
@@ -247,7 +258,7 @@ struct MiniGamePlugins: Sendable {
 
     func load(sessionID: String, loader: MiniProgramAssetLoader) async throws -> Prepared {
         var result = Prepared(warnings: warnings)
-        let deadline = ContinuousClock.now + .seconds(4)
+        let deadline = ContinuousClock.now + .seconds(12)
         for dep in dependencies {
             var sources = [String: String]()
             for item in dep.files {
@@ -266,8 +277,8 @@ struct MiniGamePlugins: Sendable {
                 result.warnings.append(Prepared.message(dep.alias, reason))
                 continue
             }
-            result.packets.append(Packet(alias: dep.alias, provider: dep.provider, entry: dep.entry,
-                                         moduleEntry: dep.moduleEntry, delivery: dep.delivery,
+            result.packets.append(Packet(alias: dep.alias, provider: dep.provider, version: dep.version, context: dep.context,
+                                         entry: dep.entry, moduleEntry: dep.moduleEntry, delivery: dep.delivery,
                                          mount: dep.mount, sources: sources))
         }
         return result

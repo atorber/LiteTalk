@@ -11,6 +11,50 @@ import UIKit
 import UserNotifications
 #endif
 
+@MainActor
+final class SharedDecodedMediaCache {
+    static let shared = SharedDecodedMediaCache()
+    private final class PictureBox: NSObject {
+        let presentation: PicturePresentation
+        init(_ presentation: PicturePresentation) { self.presentation = presentation }
+    }
+    private final class ImageBox: NSObject {
+        let image: CGImage
+        init(_ image: CGImage) { self.image = image }
+    }
+    private let pictures: NSCache<NSString, PictureBox> = {
+        let c = NSCache<NSString, PictureBox>()
+        c.totalCostLimit = 96 * 1024 * 1024
+        return c
+    }()
+    private let posters: NSCache<NSString, ImageBox> = {
+        let c = NSCache<NSString, ImageBox>()
+        c.countLimit = 128
+        return c
+    }()
+    func picture(account: String, variant: String, digest: String?) -> PicturePresentation? {
+        guard let digest, !digest.isEmpty else { return nil }
+        return pictures.object(forKey: "\(account)|\(variant)|\(digest)" as NSString)?.presentation
+    }
+    func storePicture(_ presentation: PicturePresentation, account: String, variant: String, digest: String?) {
+        guard let digest, !digest.isEmpty else { return }
+        let cost = presentation.images.reduce(0) { $0 + $1.width * $1.height * 4 }
+        pictures.setObject(PictureBox(presentation), forKey: "\(account)|\(variant)|\(digest)" as NSString, cost: max(1, cost))
+    }
+    func poster(account: String, digest: String?) -> CGImage? {
+        guard let digest, !digest.isEmpty else { return nil }
+        return posters.object(forKey: "\(account)|video-poster|\(digest)" as NSString)?.image
+    }
+    func storePoster(_ image: CGImage, account: String, digest: String?) {
+        guard let digest, !digest.isEmpty else { return }
+        posters.setObject(ImageBox(image), forKey: "\(account)|video-poster|\(digest)" as NSString)
+    }
+    func clearAll() {
+        pictures.removeAllObjects()
+        posters.removeAllObjects()
+    }
+}
+
 #if os(iOS)
 struct MediaStillCache {
     private var order: [MessageKey] = []
@@ -19,6 +63,12 @@ struct MediaStillCache {
     func image(for key: MessageKey, packet: Data) -> CGImage? {
         guard let hit = byKey[key], hit.packet == packet else { return nil }
         return hit.image
+    }
+
+    mutating func touch(_ key: MessageKey) {
+        guard byKey[key] != nil else { return }
+        order.removeAll { $0 == key }
+        order.append(key)
     }
 
     mutating func set(_ image: CGImage, for key: MessageKey, packet: Data) {
@@ -166,7 +216,7 @@ extension NativeWorkspace {
     private func keepableOriginal(_ staging: AttachmentStaging, key: MessageKey, kind: LocalMediaStatus.Variant,
                                   quoted: Bool, in store: DemoStore) -> AccountMediaCache.VerifiedOriginal? {
         guard canManageLocalStorage(in: store), !cleaningLocalStorage,
-              store.canReadLocalThread(key.threadID), !store.isRecalled(key),
+              store.canViewLocalThread(key.threadID), !store.isRecalled(key),
               let original = staging.keepableOriginal else { return nil }
         let slot: AccountMediaCache.Slot?
         switch kind {
@@ -341,6 +391,7 @@ extension NativeWorkspace {
     func changeMediaPolicy(_ policy: MediaDownloadPolicy) -> Bool {
         guard phase == .connected, let inbox, inbox.saveMediaDownloadPolicy(policy) else { return false }
         resetAutomaticMedia()
+        stopMediaMonitor()
         setupMediaMonitor()
         return true
     }
@@ -415,9 +466,32 @@ extension NativeWorkspace {
         #if os(iOS)
         mediaStills.removeAll()
         #endif
+        SharedDecodedMediaCache.shared.clearAll()
+        InlineStickerFramesCache.shared.clearAll()
         automaticMediaCachedBytes = 0
         automaticMediaActivity = .init()
         automaticBusyRetries.removeAll()
+        for task in inFlightStickers.values { task.cancel() }
+        inFlightStickers.removeAll()
+        for task in inFlightPreviews.values { task.cancel() }
+        inFlightPreviews.removeAll()
+    }
+
+    func pauseAutomaticMediaForBackground() {
+        mediaScanAfter = nil
+        mediaSelectionTurn = 0
+        mediaQueueReadRetries = 0
+        nextAutomaticMediaAfter = nil
+        cancelAutomaticMedia(discardDurable: false)
+        mediaClearingPending = false
+        automaticMediaToken = UUID()
+        automaticMediaQueue = .init()
+        automaticMediaActivity = .init()
+        automaticBusyRetries.removeAll()
+        for task in inFlightStickers.values { task.cancel() }
+        inFlightStickers.removeAll()
+        for task in inFlightPreviews.values { task.cancel() }
+        inFlightPreviews.removeAll()
     }
 
     func yieldAutomaticMedia(prefer slot: AutomaticMediaItem.Slot? = nil) async {
@@ -709,12 +783,21 @@ extension NativeWorkspace {
         }
     }
 
+    func prefetchGalleryAdjacent(_ entries: [ConversationMediaEntry], around index: Int, reader: UUID, in store: DemoStore) {
+        guard appInForeground, phase == .connected, inbox === store, !entries.isEmpty else { return }
+        for offset in [-1, 1] {
+            let candidate = index + offset
+            guard entries.indices.contains(candidate) else { continue }
+            prefetchVisibleHistoryMedia(entries[candidate].key, reader: reader, in: store)
+        }
+    }
+
     /// A retry is an explicit new attempt at this preview only. It must not
     /// enable original-photo downloads or bypass the user's network policy.
     func retryPicturePreview(_ key: MessageKey, reader: UUID, in store: DemoStore) -> Bool {
         guard foregroundInboxScope(store: store) != nil, !cleaningLocalStorage, !mediaClearingPending,
               mediaQueueBlockedAccount != account, !pausesAutomaticMediaForCall,
-              store.canReadLocalThread(key.threadID),
+              store.canViewLocalThread(key.threadID),
               let row = store.localReadMessage(key, thread: key.threadID), !store.isRecalled(row.serviceKey),
               row.attachedImage != nil else { return false }
         let policy = store.mediaDownloadPolicy.visiblePolicy
@@ -771,7 +854,7 @@ extension NativeWorkspace {
     private func hasInlineMedia(_ item: AutomaticMediaItem, in store: DemoStore) -> Bool {
         #if os(iOS)
         switch item.offer {
-        case .preview: return cachedConversationPicture(item.key, in: store) != nil
+        case .preview(_, let variant, _): return hasCachedPictureVariant(item.key, variant: variant, in: store)
         case .moviePoster: return cachedVideoPoster(item.key, in: store) != nil
         default: break
         }
@@ -801,7 +884,7 @@ extension NativeWorkspace {
 
     private func pendingMediaVariants(_ arrival: SQLiteInbox.MediaArrival, row: ChatMessage?, in inbox: DemoStore)
         -> [AutomaticMediaItem] {
-        guard let row, inbox.canReadLocalThread(row.threadID), !inbox.isRecalled(row.serviceKey),
+        guard let row, inbox.canViewLocalThread(row.threadID), !inbox.isRecalled(row.serviceKey),
               AutomaticMediaItem.supportsDurableArrival(row) else { return [] }
         let policy = inbox.mediaDownloadPolicy
         let candidates = AutomaticMediaItem.plans(row, policy: policy, originalBytes: {
@@ -1007,18 +1090,41 @@ extension NativeWorkspace {
                 claimedSlot = item.workSlot
                 self.automaticMediaWaiting = max(self.automaticMediaWaiting, self.automaticMediaQueue.count)
                 guard canStart(), item.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground),
-                      self.stillOffers(item, inbox: inbox) else { return }
+                      self.stillOffers(item, inbox: inbox) else {
+                    if durable == nil {
+                        self.automaticMediaQueue.releaseAttempt(item.workSlot)
+                        if inScope(), self.stillOffers(item, inbox: inbox),
+                           item.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground) {
+                            self.automaticMediaQueue.requeue(item)
+                            self.automaticMediaWaiting = self.automaticMediaQueue.count
+                            self.scheduleMediaResume(at: .now.advanced(by: .milliseconds(500)))
+                        }
+                    }
+                    return
+                }
                 attempted = true
                 if item.slot.isPicturePreview {
                     let outcome = await self.fetchAutomaticPicture(item, inbox: inbox, token: token,
                                                                    inScope: inScope, canStart: canStart)
+                    if outcome == .interrupted && durable == nil {
+                        self.automaticMediaQueue.releaseAttempt(item.workSlot)
+                        if inScope(), self.stillOffers(item, inbox: inbox), !self.hasInlineMedia(item, in: inbox),
+                           item.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground) {
+                            self.automaticMediaQueue.requeue(item)
+                            self.automaticMediaWaiting = self.automaticMediaQueue.count
+                            self.scheduleMediaResume(at: .now.advanced(by: .milliseconds(500)))
+                        }
+                    }
                     // One durable receipt for the plan, even when the thumbnail won.
                     if let durable, inScope(), outcome != .interrupted {
                         await persist(durable, bit: item.slot.kind.arrivalBit, retry: outcome == .retry)
                     }
                     return
                 }
-                guard let signal = try? FileTransferSignal() else { return }
+                guard let signal = try? FileTransferSignal() else {
+                    if durable == nil { self.automaticMediaQueue.releaseAttempt(item.workSlot) }
+                    return
+                }
                 self.automaticMediaActivity.begin(item)
                 defer {
                     if self.lease == owner, self.inbox === inbox {
@@ -1031,14 +1137,24 @@ extension NativeWorkspace {
                         try await self.prefetch(item, token: token)
                     }
                     guard inScope(), item.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground),
-                          self.stillOffers(item, inbox: inbox) else { return }
+                          self.stillOffers(item, inbox: inbox) else {
+                        if durable == nil { self.automaticMediaQueue.releaseAttempt(item.workSlot) }
+                        return
+                    }
                     if self.cachedMedia(item.key, kind: item.slot.kind) == nil {
                         self.cacheAutomaticMedia(item, copy: copy)
                     }
                     self.automaticBusyRetries.removeValue(forKey: item.slot)
                     if let durable { await persist(durable, bit: item.slot.kind.arrivalBit, retry: false) }
                 } catch {
-                    guard inScope(), self.stillOffers(item, inbox: inbox) else { return }
+                    guard inScope(), self.stillOffers(item, inbox: inbox) else {
+                        if durable == nil { self.automaticMediaQueue.releaseAttempt(item.workSlot) }
+                        return
+                    }
+                    if error is CancellationError {
+                        if durable == nil { self.automaticMediaQueue.releaseAttempt(item.workSlot) }
+                        return
+                    }
                     let diagnostic = DownloadDiagnostic(.init(.media(item.slot)), error: error)
                     if diagnostic.failure.code == .busy {
                         if let durable {
@@ -1224,6 +1340,7 @@ extension NativeWorkspace {
               !syncing, !hasBlockingScopedSend, inbox.video(for: key) == video, let packet = video.protectedPacket
         else { throw NativeIssue.unavailable }
         let cache = accountMediaSlot(key, "video-poster", packet)
+        let digest = video.posterDigest ?? video.contentDigest
         let request = lease, cacheToken = automaticMediaToken
         func allowed() -> Bool {
             !Task.isCancelled && current(owner, request) && automaticMediaToken == cacheToken &&
@@ -1231,7 +1348,10 @@ extension NativeWorkspace {
         }
         let payload: PicturePreviewPayload
         let presentation: PicturePresentation
-        if let existing = await cachedPresentation(cache) {
+        if let hit = SharedDecodedMediaCache.shared.poster(account: account, digest: digest) {
+            guard allowed() else { throw NativeIssue.unavailable }
+            presentation = .init(images: [hit], ends: [], cycles: nil, limited: false)
+        } else if let existing = await cachedPresentation(cache, contentDigest: digest) {
             guard allowed() else { throw NativeIssue.unavailable }
             presentation = existing
         } else {
@@ -1250,13 +1370,21 @@ extension NativeWorkspace {
             payload = .still(still, limited: false)
             presentation = try await payload.presentation()
             guard allowed() else { throw NativeIssue.unavailable }
-            await storePresentation(payload, at: cache)
+            await storePresentation(payload, at: cache, contentDigest: digest)
         }
         guard allowed(), let frame = presentation.images.first else { throw NativeIssue.unavailable }
+        SharedDecodedMediaCache.shared.storePoster(frame, account: account, digest: digest)
         #if os(iOS)
         rememberMediaStill(frame, key: key, packet: packet)
         #endif
         return presentation
+    }
+
+    private func picturePreviewSlotVariant(_ variant: PictureVariant) -> String {
+        switch variant {
+        case .standard: "picture-preview-standard-v2"
+        case .thumbnail, .original: "picture-preview-" + variant.rawValue
+        }
     }
 
     private func accountMediaSlot(_ key: MessageKey, _ variant: String, _ packet: Data,
@@ -1264,15 +1392,20 @@ extension NativeWorkspace {
         .init(account: account, key: key, variant: quoted ? "quote-" + variant : variant, packet: packet)
     }
 
-    private func cachedPresentation(_ slot: AccountMediaCache.Slot) async -> PicturePresentation? {
-        guard let data = await AccountMediaCache.shared.load(slot, format: "preview", maximum: 2 * 1024 * 1024),
-              let payload = try? PropertyListDecoder().decode(PicturePreviewPayload.self, from: data) else { return nil }
+    private func cachedPresentation(_ slot: AccountMediaCache.Slot, contentDigest: String? = nil) async -> PicturePresentation? {
+        let data: Data?
+        if let contentDigest {
+            data = await AccountMediaCache.shared.loadByContent(digest: contentDigest, intoSlot: slot, format: "preview", maximum: 2 * 1024 * 1024)
+        } else {
+            data = await AccountMediaCache.shared.load(slot, format: "preview", maximum: 2 * 1024 * 1024)
+        }
+        guard let data, let payload = try? PropertyListDecoder().decode(PicturePreviewPayload.self, from: data) else { return nil }
         return try? await payload.presentation()
     }
 
-    private func storePresentation(_ payload: PicturePreviewPayload, at slot: AccountMediaCache.Slot) async {
+    private func storePresentation(_ payload: PicturePreviewPayload, at slot: AccountMediaCache.Slot, contentDigest: String? = nil) async {
         if let data = try? PropertyListEncoder().encode(payload) {
-            await AccountMediaCache.shared.save(slot, data: data, format: "preview")
+            await AccountMediaCache.shared.save(slot, data: data, format: "preview", contentDigest: contentDigest)
         }
     }
 
@@ -1292,7 +1425,7 @@ extension NativeWorkspace {
                 messageInboxForDisplay === store && store.isRecalled(row.serviceKey)
         }
         if let picture = row.attachedImage, let packet = picture.protectedPacket {
-            let variants = ["picture-preview-standard", "picture-preview-thumbnail", "picture-original-still"]
+            let variants = ["picture-preview-standard-v2", "picture-preview-standard", "picture-preview-thumbnail", "picture-original-still"]
             for variant in variants {
                 guard allowed() else { return nil }
                 if let preview = await cachedPresentation(accountMediaSlot(key, variant, packet)), allowed() {
@@ -1349,40 +1482,60 @@ extension NativeWorkspace {
         guard phase == .connected, appInForeground, inbox === store,
               let row = store.localReadMessage(key, thread: key.threadID) else { return }
         let owner = lease, generation = automaticMediaToken
-        var candidates: [(AutomaticMediaItem, String, Data)] = []
+        var candidates: [(AutomaticMediaItem, String, Data, String?, PictureVariant?)] = []
         if let picture = row.attachedImage, let packet = picture.protectedPacket {
             for variant: PictureVariant in [.standard, .thumbnail] where picture.variants.contains(variant) {
                 candidates.append((.init(key: key, offer: .preview(picture, variant, bytes: 1)),
-                                   "picture-preview-" + variant.rawValue, packet))
+                                   picturePreviewSlotVariant(variant), packet, picture.contentDigest, variant))
             }
         }
         if let sticker = row.attachedSticker, let packet = sticker.thumbnailPacket {
             candidates.append((.init(key: key, offer: .stickerThumbnail(sticker, bytes: 1)),
-                               "sticker-thumbnail", packet))
+                               "sticker-thumbnail", packet, nil, nil))
         }
-        for (item, variant, packet) in candidates {
+        var restoredStandard = false
+        for (item, variant, packet, contentDigest, pictureVariant) in candidates {
+            if pictureVariant == .thumbnail && restoredStandard { continue }
             guard !Task.isCancelled, lease == owner, automaticMediaToken == generation,
                   phase == .connected, appInForeground, inbox === store, stillOffers(item, inbox: store) else { return }
-            if cachedMedia(key, kind: item.slot.kind) != nil { continue }
-            guard let image = await cachedPresentation(accountMediaSlot(key, variant, packet)) else { continue }
+            if cachedMedia(key, kind: item.slot.kind) != nil {
+                if pictureVariant == .standard { restoredStandard = true }
+                continue
+            }
+            if let pictureVariant,
+               let shared = SharedDecodedMediaCache.shared.picture(account: account, variant: pictureVariant.rawValue, digest: contentDigest) {
+                cacheAutomaticMedia(item, copy: .preview(shared))
+                if pictureVariant == .standard { restoredStandard = true }
+                continue
+            }
+            guard let image = await cachedPresentation(accountMediaSlot(key, variant, packet), contentDigest: contentDigest) else { continue }
             guard !Task.isCancelled, lease == owner, automaticMediaToken == generation,
                   phase == .connected, appInForeground, inbox === store, stillOffers(item, inbox: store) else { return }
+            if let pictureVariant {
+                SharedDecodedMediaCache.shared.storePicture(image, account: account, variant: pictureVariant.rawValue, digest: contentDigest)
+                if pictureVariant == .standard { restoredStandard = true }
+            }
             cacheAutomaticMedia(item, copy: .preview(image))
         }
         #if os(iOS)
         if let picture = row.attachedImage, let packet = picture.protectedPacket,
            cachedConversationPicture(key, in: store) == nil,
-           let image = await cachedPresentation(accountMediaSlot(key, "picture-original-still", packet))?.images.first,
+           let image = await cachedPresentation(accountMediaSlot(key, "picture-original-still", packet), contentDigest: picture.contentDigest)?.images.first,
            !Task.isCancelled, lease == owner, automaticMediaToken == generation, appInForeground,
            phase == .connected, inbox === store, store.picture(for: key) == picture {
             rememberMediaStill(image, key: key, packet: packet)
         }
         if let video = row.attachedVideo, let packet = video.protectedPacket,
-           cachedVideoPoster(key, in: store) == nil,
-           let image = await cachedPresentation(accountMediaSlot(key, "video-poster", packet))?.images.first,
-           !Task.isCancelled, lease == owner, automaticMediaToken == generation, appInForeground,
-           phase == .connected, inbox === store, store.video(for: key) == video {
-            rememberMediaStill(image, key: key, packet: packet)
+           cachedVideoPoster(key, in: store) == nil {
+            let posterDigest = video.posterDigest ?? video.contentDigest
+            if let hit = SharedDecodedMediaCache.shared.poster(account: account, digest: posterDigest) {
+                rememberMediaStill(hit, key: key, packet: packet)
+            } else if let image = await cachedPresentation(accountMediaSlot(key, "video-poster", packet), contentDigest: posterDigest)?.images.first,
+                      !Task.isCancelled, lease == owner, automaticMediaToken == generation, appInForeground,
+                      phase == .connected, inbox === store, store.video(for: key) == video {
+                SharedDecodedMediaCache.shared.storePoster(image, account: account, digest: posterDigest)
+                rememberMediaStill(image, key: key, packet: packet)
+            }
         }
         #endif
         if let voice = row.attachedVoice, let packet = voice.protectedPacket, !hasCachedVoice(key),
@@ -1398,9 +1551,12 @@ extension NativeWorkspace {
 
     #if os(iOS)
     func cachedVideoPoster(_ key: MessageKey, in store: DemoStore, cachedOnly: Bool = false) -> CGImage? {
-        guard inbox === store, phase == .connected, appInForeground, let packet = store.video(for: key, cachedOnly: cachedOnly)?.protectedPacket
+        guard inbox === store, phase == .connected, canAccessPairingData,
+              let video = store.video(for: key, cachedOnly: cachedOnly),
+              let packet = video.protectedPacket
         else { return nil }
-        return mediaStills.image(for: key, packet: packet)
+        if let hit = mediaStills.image(for: key, packet: packet) { return hit }
+        return SharedDecodedMediaCache.shared.poster(account: account, digest: video.posterDigest ?? video.contentDigest)
     }
 
     private func rememberMediaStill(_ image: CGImage, key: MessageKey, packet: Data) {
@@ -1486,17 +1642,67 @@ extension NativeWorkspace {
         cachedConversationPicture(key, in: store)?.images.first
     }
 
+    func hasCachedPictureVariant(_ key: MessageKey, variant: PictureVariant, in store: DemoStore, cachedOnly: Bool = false) -> Bool {
+        guard inbox === store, store.canViewLocalThread(key.threadID) else { return false }
+        let accepted: [PictureVariant]
+        switch variant {
+        case .standard: accepted = [.standard, .original]
+        case .original: accepted = [.original]
+        case .thumbnail: accepted = [.standard, .original, .thumbnail]
+        }
+        for item in accepted {
+            if cachedMedia(key, kind: .preview(item), cachedOnly: cachedOnly) != nil {
+                return true
+            }
+        }
+        if variant == .original && cachedMedia(key, kind: .original, cachedOnly: cachedOnly) != nil {
+            return true
+        }
+        guard phase == .connected, canAccessPairingData,
+              let attached = store.picture(for: key, cachedOnly: cachedOnly),
+              let packet = attached.protectedPacket else { return false }
+        if variant != .original && mediaStills.image(for: key, packet: packet) != nil {
+            return true
+        }
+        if let digest = attached.contentDigest {
+            for item in accepted {
+                if SharedDecodedMediaCache.shared.picture(account: account, variant: item.rawValue, digest: digest) != nil {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func hasPreferredConversationPicture(_ key: MessageKey, in store: DemoStore, cachedOnly: Bool = false) -> Bool {
+        if store.picture(for: key, cachedOnly: cachedOnly)?.variants.contains(.standard) == true {
+            return hasCachedPictureVariant(key, variant: .standard, in: store, cachedOnly: cachedOnly)
+        }
+        return cachedConversationPicture(key, in: store, cachedOnly: cachedOnly) != nil
+    }
+
     func cachedConversationPicture(_ key: MessageKey, in store: DemoStore, cachedOnly: Bool = false) -> PicturePresentation? {
-        guard inbox === store, store.canReadLocalThread(key.threadID) else { return nil }
+        guard inbox === store, store.canViewLocalThread(key.threadID) else { return nil }
         for variant: PictureVariant in [.standard, .original, .thumbnail] {
             if let entry = cachedMedia(key, kind: .preview(variant), cachedOnly: cachedOnly),
                case .preview(let presentation) = entry.copy {
                 return presentation
             }
         }
-        guard phase == .connected, appInForeground, let packet = store.picture(for: key, cachedOnly: cachedOnly)?.protectedPacket,
-              let still = mediaStills.image(for: key, packet: packet) else { return nil }
-        return .init(images: [still], ends: [], cycles: nil, limited: false)
+        guard phase == .connected, canAccessPairingData,
+              let attached = store.picture(for: key, cachedOnly: cachedOnly),
+              let packet = attached.protectedPacket else { return nil }
+        if let still = mediaStills.image(for: key, packet: packet) {
+            return .init(images: [still], ends: [], cycles: nil, limited: false)
+        }
+        if let digest = attached.contentDigest {
+            for variant: PictureVariant in [.standard, .original, .thumbnail] {
+                if let shared = SharedDecodedMediaCache.shared.picture(account: account, variant: variant.rawValue, digest: digest) {
+                    return shared
+                }
+            }
+        }
+        return nil
     }
 
     func extractMediaGroups(for messages: [ChatMessage]) async -> [MessageKey: (id: String, count: Int?)] {
@@ -1533,14 +1739,14 @@ extension NativeWorkspace {
     #endif
 
     func cachedStickerAnimation(_ key: MessageKey, in store: DemoStore, cachedOnly: Bool = false) -> Data? {
-        guard inbox === store, store.canReadLocalThread(key.threadID),
+        guard inbox === store, store.canViewLocalThread(key.threadID),
               let entry = cachedMedia(key, kind: .sticker, cachedOnly: cachedOnly), case .sticker(let bytes) = entry.copy else { return nil }
         return bytes
     }
 
     func restoreVerifiedStickerAnimation(_ key: MessageKey, in store: DemoStore) async -> Data? {
         guard phase == .connected, appInForeground, inbox === store,
-              store.canReadLocalThread(key.threadID), let sticker = store.sticker(for: key),
+              store.canViewLocalThread(key.threadID), let sticker = store.sticker(for: key),
               let packet = sticker.protectedPacket, let digest = sticker.digest,
               let length = prefetchReservation("sticker_length", key: key, packet: packet),
               let cache = try? VerifiedStickerCache.appCache(account: account) else { return nil }
@@ -1557,14 +1763,14 @@ extension NativeWorkspace {
     }
 
     func cachedStickerThumbnail(_ key: MessageKey, in store: DemoStore, cachedOnly: Bool = false) -> CGImage? {
-        guard inbox === store, store.canReadLocalThread(key.threadID),
+        guard inbox === store, store.canViewLocalThread(key.threadID),
               let entry = cachedMedia(key, kind: .stickerThumbnail, cachedOnly: cachedOnly),
               case .preview(let still) = entry.copy else { return nil }
         return still.images.first
     }
 
     private func cachedMedia(_ key: MessageKey, kind: AutomaticMediaItem.Slot.Kind, cachedOnly: Bool = false) -> AutomaticMediaCache.Entry? {
-        guard phase == .connected, appInForeground, let inbox else { return nil }
+        guard phase == .connected, canAccessPairingData, let inbox else { return nil }
         let slot = AutomaticMediaItem.Slot(key: key, kind: kind)
         guard let entry = automaticMediaCache.entry(for: slot),
               stillOffers(entry.item, inbox: inbox, cachedOnly: cachedOnly),
@@ -1603,14 +1809,21 @@ extension NativeWorkspace {
               let owner = link, let inbox,
               let image = source(inbox), image.variants.contains(variant),
               let packet = image.protectedPacket else { throw NativeIssue.unavailable }
-        let cache = accountMediaSlot(key, "picture-preview-" + variant.rawValue, packet, quoted: quoted)
+        let cache = accountMediaSlot(key, picturePreviewSlotVariant(variant), packet, quoted: quoted)
+        let digest = image.contentDigest
         let request = lease, generation = automaticMediaToken
         func valid() -> Bool {
             permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
                 phase == .connected && automaticMediaToken == generation && source(inbox) == image
         }
-        if let restored = await cachedPresentation(cache) {
+        if !quoted, let shared = SharedDecodedMediaCache.shared.picture(account: account, variant: variant.rawValue, digest: digest) {
             guard valid() else { throw NativeIssue.unavailable }
+            cacheAutomaticMedia(.init(key: key, offer: .preview(image, variant, bytes: reservation ?? 1)), copy: .preview(shared))
+            return shared
+        }
+        if let restored = await cachedPresentation(cache, contentDigest: digest) {
+            guard valid() else { throw NativeIssue.unavailable }
+            SharedDecodedMediaCache.shared.storePicture(restored, account: account, variant: variant.rawValue, digest: digest)
             if !quoted {
                 cacheAutomaticMedia(.init(key: key, offer: .preview(image, variant, bytes: reservation ?? 1)), copy: .preview(restored))
             }
@@ -1618,6 +1831,13 @@ extension NativeWorkspace {
         }
         guard valid() else { throw NativeIssue.unavailable }
         try checkAvailability()
+        let flightKey = !quoted ? digest.map { "\(account)|\(variant.rawValue)|\($0)" } : nil
+        if let flightKey, let existing = inFlightPreviews[flightKey] {
+            let shared = try await existing.value
+            guard valid() else { throw NativeIssue.unavailable }
+            cacheAutomaticMedia(.init(key: key, offer: .preview(image, variant, bytes: reservation ?? 1)), copy: .preview(shared))
+            return shared
+        }
         let tracked = reservation == nil ? trackDownload(.attachment(key, kind: slot, quoted: quoted)) : nil
         var verifiedForTasks = false
         defer { finishDownload(tracked, completed: verifiedForTasks) }
@@ -1627,33 +1847,36 @@ extension NativeWorkspace {
             if reservation != nil { activeAutomaticMediaFetches -= 1 }
             activeScopedSends -= 1
         }
-        var control: [String: Any] = ["media": pictureLookup(key, packet: packet), "variant": variant.rawValue]
-        if let reservation { control["reservation"] = reservation }
-        let reply = try await owner.picturePreview(control)
-        guard permits(), acceptsRead(reply, owner: owner, request: request), !Task.isCancelled,
-              source(inbox) == image else { throw NativeIssue.unavailable }
-        guard reply.kind == "image" else { throw mediaRejection(reply, work: tracked) }
-        let payload: PicturePreviewPayload
-        switch (reply.imagePreview, reply.pictureMotion) {
-        case (let still?, nil): payload = .still(still, limited: reply.previewLimited == true)
-        case (nil, let motion?) where reply.previewLimited != true: payload = .motion(motion)
-        default: throw NativeIssue.invalidReply
-        }
-        let rendered = try await observeDownloadFailure(tracked) {
-            do { return try await payload.presentation() }
-            catch {
-                if Task.isCancelled { throw CancellationError() }
-                throw DownloadDiagnostic.Failure(stage: .decode, code: .unsupported)
+        let fetchTask = Task<PicturePresentation, Error> {
+            var control: [String: Any] = ["media": pictureLookup(key, packet: packet), "variant": variant.rawValue]
+            if let reservation { control["reservation"] = reservation }
+            let reply = try await owner.picturePreview(control)
+            guard acceptsRead(reply, owner: owner, request: request), !Task.isCancelled else { throw NativeIssue.unavailable }
+            guard reply.kind == "image" else { throw mediaRejection(reply, work: tracked) }
+            let payload: PicturePreviewPayload
+            switch (reply.imagePreview, reply.pictureMotion) {
+            case (let still?, nil): payload = .still(still, limited: reply.previewLimited == true)
+            case (nil, let motion?) where reply.previewLimited != true: payload = .motion(motion)
+            default: throw NativeIssue.invalidReply
             }
+            let rendered = try await observeDownloadFailure(tracked) {
+                do { return try await payload.presentation() }
+                catch {
+                    if Task.isCancelled { throw CancellationError() }
+                    throw DownloadDiagnostic.Failure(stage: .decode, code: .unsupported)
+                }
+            }
+            SharedDecodedMediaCache.shared.storePicture(rendered, account: account, variant: variant.rawValue, digest: digest)
+            await storePresentation(payload, at: cache, contentDigest: digest)
+            return rendered
         }
-        guard permits(), !Task.isCancelled, acceptsRead(reply, owner: owner, request: request),
-              source(inbox) == image else { throw NativeIssue.unavailable }
-        guard valid() else { throw NativeIssue.unavailable }
+        if let flightKey { inFlightPreviews[flightKey] = fetchTask }
+        defer { if let flightKey { inFlightPreviews.removeValue(forKey: flightKey) } }
+        let rendered = try await fetchTask.value
+        guard permits(), !Task.isCancelled, valid() else { throw NativeIssue.unavailable }
         if !quoted {
             cacheAutomaticMedia(.init(key: key, offer: .preview(image, variant, bytes: reservation ?? 1)), copy: .preview(rendered))
         }
-        await storePresentation(payload, at: cache)
-        guard valid() else { throw NativeIssue.unavailable }
         verifiedForTasks = true
         return rendered
     }
@@ -1696,7 +1919,13 @@ extension NativeWorkspace {
             permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
                 phase == .connected && automaticMediaToken == generation && source(inbox) == offer
         }
-        if let cached = await AccountMediaCache.shared.restore(disk, to: staging, formats: ["jpg", "png", "gif", "webp", "wxgf"]),
+        let originalFormats: Set<String> = ["jpg", "png", "gif", "webp", "wxgf"]
+        let cachedOriginal = if let digest = offer.contentDigest {
+            await AccountMediaCache.shared.restoreByContent(digest: digest, intoSlot: disk, to: staging, formats: originalFormats)
+        } else {
+            await AccountMediaCache.shared.restore(disk, to: staging, formats: originalFormats)
+        }
+        if let cached = cachedOriginal,
            let format = OriginalPictureReceipt.Format(rawValue: cached.format) {
             guard valid() else { throw NativeIssue.unavailable }
             let copy = try StagedOriginalPicture(staging: staging, receipt: .init(
@@ -1727,7 +1956,7 @@ extension NativeWorkspace {
             cacheAutomaticMedia(.init(key: key, offer: .original(offer, bytes: copy.byteCount)), copy: .original(copy))
         }
         staging.keepableOriginal = .init(slot: disk, receipt: receipt.file, format: receipt.format.rawValue)
-        await AccountMediaCache.shared.save(disk, staging: staging, url: copy.url, receipt: receipt.file, format: receipt.format.rawValue)
+        await AccountMediaCache.shared.save(disk, staging: staging, url: copy.url, receipt: receipt.file, format: receipt.format.rawValue, contentDigest: offer.contentDigest)
         guard valid() else { throw NativeIssue.unavailable }
         #if os(iOS)
         if !quoted, cachedConversationPicture(key, in: inbox) == nil, let still = await copy.displayStill(), valid(),
@@ -2046,7 +2275,12 @@ extension NativeWorkspace {
             privateThread?.destroyCutoff == nil && permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
                 phase == .connected && automaticMediaToken == generation && inbox.file(for: key) == file
         }
-        if let cached = await AccountMediaCache.shared.restore(disk, to: staging, formats: ["file"]) {
+        let cachedFile = if let digest = file.contentDigest {
+            await AccountMediaCache.shared.restoreByContent(digest: digest, intoSlot: disk, to: staging, formats: ["file"])
+        } else {
+            await AccountMediaCache.shared.restore(disk, to: staging, formats: ["file"])
+        }
+        if let cached = cachedFile {
             guard valid() else { throw NativeIssue.unavailable }
             staging.keepableOriginal = .init(slot: disk, receipt: .init(byteCount: cached.bytes, sha256: cached.sha256), format: cached.format)
             cacheAutomaticMedia(.init(key: key, offer: .file(file)), copy: .file(staging))
@@ -2074,7 +2308,7 @@ extension NativeWorkspace {
         clearAutomaticIssue(key, kind: .file)
         cacheAutomaticMedia(.init(key: key, offer: .file(file)), copy: .file(staging))
         staging.keepableOriginal = .init(slot: disk, receipt: verified, format: "file")
-        await AccountMediaCache.shared.save(disk, staging: staging, url: staging.url, receipt: verified, format: "file")
+        await AccountMediaCache.shared.save(disk, staging: staging, url: staging.url, receipt: verified, format: "file", contentDigest: file.contentDigest)
         guard valid() else { throw NativeIssue.unavailable }
         retainPrivateAttachment(file, staging: staging, key: key, in: inbox)
         verifiedForTasks = true
@@ -2225,7 +2459,12 @@ extension NativeWorkspace {
             permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
                 phase == .connected && automaticMediaToken == generation && inbox.video(for: key) == video
         }
-        if let cached = await AccountMediaCache.shared.restore(disk, to: staging, formats: ["mp4", "mov"]),
+        let cachedVideo = if copy == .original, let digest = video.contentDigest {
+            await AccountMediaCache.shared.restoreByContent(digest: digest, intoSlot: disk, to: staging, formats: ["mp4", "mov"])
+        } else {
+            await AccountMediaCache.shared.restore(disk, to: staging, formats: ["mp4", "mov"])
+        }
+        if let cached = cachedVideo,
            let format = VideoFileReceipt.Format(rawValue: cached.format) {
             guard valid() else { throw NativeIssue.unavailable }
             let receipt = AttachmentReceipt(byteCount: cached.bytes, sha256: cached.sha256)
@@ -2257,7 +2496,7 @@ extension NativeWorkspace {
         if copy == .original {
             staging.keepableOriginal = .init(slot: disk, receipt: verified.file, format: verified.format.rawValue)
         }
-        await AccountMediaCache.shared.save(disk, staging: staging, url: staging.url, receipt: verified.file, format: verified.format.rawValue)
+        await AccountMediaCache.shared.save(disk, staging: staging, url: staging.url, receipt: verified.file, format: verified.format.rawValue, contentDigest: copy == .original ? video.contentDigest : nil)
         guard valid() else { throw NativeIssue.unavailable }
         if !automatic { clearAutomaticIssue(key, kind: .movie(copy)) }
         verifiedForTasks = true
@@ -2619,10 +2858,20 @@ extension NativeWorkspace {
             guard permits(), !Task.isCancelled, source(inbox) == sticker else { throw StickerDownloadIssue.cancelled }
             return cached
         }
+        if let expectedLen = prefetchReservation("sticker_length", key: key, packet: packet),
+           let tileHit = StickerTileLoader.shared.cachedBytes(id: digest),
+           UInt64(tileHit.count) == expectedLen,
+           AttachedSticker.identity(tileHit) == digest {
+            if !quoted, let cache = try? VerifiedStickerCache.appCache(account: account) {
+                try? cache.save(tileHit, key: key, digest: digest, length: expectedLen)
+            }
+            guard permits(), !Task.isCancelled, source(inbox) == sticker else { throw StickerDownloadIssue.cancelled }
+            return tileHit
+        }
         let quotedDisk = accountMediaSlot(key, "sticker-original", packet, quoted: true)
         let cacheOwner = lease, cacheGeneration = automaticMediaToken
-        if quoted, let cached = await AccountMediaCache.shared.load(quotedDisk, format: "sticker",
-                                                                    maximum: StickerFrames.receiveLimit),
+        if quoted, let cached = await AccountMediaCache.shared.loadByContent(digest: digest, intoSlot: quotedDisk, format: "sticker",
+                                                                             maximum: StickerFrames.receiveLimit),
            AttachedSticker.identity(cached) == digest,
            prefetchReservation("sticker_length", key: key, packet: packet) == UInt64(cached.count) {
             guard permits(), !Task.isCancelled, lease == cacheOwner, automaticMediaToken == cacheGeneration,
@@ -2633,6 +2882,17 @@ extension NativeWorkspace {
         guard permits(), !Task.isCancelled, phase == .connected, self.inbox === inbox,
               self.link === owner, source(inbox) == sticker else { throw StickerDownloadIssue.cancelled }
         guard reservation == nil || (!syncing && !hasBlockingScopedSend) else { throw StickerDownloadIssue.busy }
+        let stickerFlightKey = "\(account)|\(digest)"
+        if let existing = inFlightStickers[stickerFlightKey] {
+            let shared = try await existing.value
+            guard permits(), !Task.isCancelled, current(owner, lease), phase == .connected,
+                  self.inbox === inbox, appInForeground, source(inbox) == sticker else { throw StickerDownloadIssue.cancelled }
+            if !quoted {
+                clearAutomaticIssue(key, kind: .sticker)
+                cacheAutomaticMedia(.init(key: key, offer: .sticker(sticker, bytes: UInt64(shared.count))), copy: .sticker(shared))
+            }
+            return shared
+        }
         let generation = automaticMediaToken
         let tracked = reservation == nil ? trackDownload(.attachment(key, kind: .sticker, quoted: quoted)) : nil
         var verifiedForTasks = false
@@ -2644,14 +2904,22 @@ extension NativeWorkspace {
             if reservation != nil { activeAutomaticMediaFetches -= 1 }
             activeScopedSends -= 1
         }
-        var control: [String: Any] = ["media": pictureLookup(key, packet: packet)]
-        if let reservation { control["reservation"] = reservation }
-        let data = try await observeDownloadFailure(tracked) {
-            try await fetchStickerMedia(control, owner: owner, allowRetry: reservation == nil) {
-                permits() && self.current(owner, request) && self.phase == .connected &&
-                    self.inbox === inbox && self.appInForeground && source(inbox) == sticker
+        let fetchTask = Task<Data, Error> {
+            var control: [String: Any] = ["media": pictureLookup(key, packet: packet)]
+            if let reservation { control["reservation"] = reservation }
+            let data = try await observeDownloadFailure(tracked) {
+                try await fetchStickerMedia(control, owner: owner, allowRetry: reservation == nil) {
+                    self.current(owner, request) && self.phase == .connected &&
+                        self.inbox === inbox && self.appInForeground && source(inbox) == sticker
+                }
             }
+            guard AttachedSticker.identity(data) == digest else { throw StickerDownloadIssue.integrity }
+            StickerTileLoader.shared.cacheVerifiedBytes(id: digest, bytes: data)
+            return data
         }
+        inFlightStickers[stickerFlightKey] = fetchTask
+        defer { inFlightStickers.removeValue(forKey: stickerFlightKey) }
+        let data = try await fetchTask.value
         guard permits(), current(owner, request), phase == .connected, self.inbox === inbox, appInForeground,
               source(inbox) == sticker, !Task.isCancelled else { throw StickerDownloadIssue.cancelled }
         guard AttachedSticker.identity(data) == digest else { throw StickerDownloadIssue.integrity }

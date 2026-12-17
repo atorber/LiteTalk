@@ -53,6 +53,7 @@ fn decode_control(bytes: &[u8]) -> Option<Request> {
             "sync_openim_contacts" if bytes.len() <= 896 * 1024 => (),
             "miniprogram_launch" if bytes.len() <= 4 * 1024 * 1024 => (),
             "miniprogram_bridge" if bytes.len() <= 512 * 1024 => (),
+            "mobile_feature" if bytes.len() <= 3 * 1024 * 1024 => (),
             _ => return None,
         }
     }
@@ -824,6 +825,13 @@ enum Request {
         launch: wechat_ext_miniprogram::MiniProgramLaunchContext,
         #[serde(default)]
         cache_dir: Option<String>,
+        #[serde(default)]
+        launch_id: Option<String>,
+    },
+    #[serde(rename = "miniprogram_launch_progress")]
+    MiniProgramLaunchProgress {
+        generation: u64,
+        launch_id: String,
     },
     #[serde(rename = "miniprogram_asset")]
     MiniProgramAsset {
@@ -1122,6 +1130,13 @@ enum Request {
         generation: u64,
         room: String,
     },
+    #[serde(rename = "mobile_feature")]
+    MobileFeature {
+        generation: u64,
+        feature: String,
+        #[serde(default)]
+        params: Value,
+    },
     #[serde(rename = "sync_openim_contacts")]
     SyncOpenImContacts {
         generation: u64,
@@ -1205,6 +1220,12 @@ enum Request {
     },
     AcceptIncomingFriend {
         intent: crate::friend_inbox::Intent,
+    },
+    RejectIncomingFriend {
+        intent: crate::friend_inbox::RejectIntent,
+    },
+    ReplyIncomingFriend {
+        intent: crate::friend_inbox::ReplyIntent,
     },
     ExpandCard {
         generation: u64,
@@ -1332,6 +1353,10 @@ pub struct XMNativeSession {
             >,
         >,
     >,
+    miniprogram_launch_progress: Mutex<
+        std::collections::HashMap<String, wechat_ext_miniprogram::LaunchProgressTracker>,
+    >,
+    migration: Arc<crate::chat_migration::MigrationCoordinator>,
     foreground: Foreground,
 }
 
@@ -1488,6 +1513,8 @@ impl XMNativeSession {
             forwarded_cdn: Mutex::new(None),
             typing_cache: Mutex::default(),
             miniprogram_sessions: Mutex::new(None),
+            miniprogram_launch_progress: Mutex::new(std::collections::HashMap::new()),
+            migration: Arc::new(crate::chat_migration::MigrationCoordinator::default()),
             foreground: Foreground::default(),
         })
     }
@@ -1644,6 +1671,7 @@ impl XMNativeSession {
         let _scene = self.scene.lock().ok();
         self.allowed.store(false, Ordering::Release);
         self.foreground.disable();
+        self.migration.cancel();
     }
 
     async fn pairing_cancelled(&self) {
@@ -2692,10 +2720,13 @@ impl XMNativeSession {
                                 );
                             }
                             let prev_synckey = cache.synckey();
-                            match self.runtime.block_on(tokio::time::timeout(
-                                Duration::from_secs(10),
-                                client.sync_typing_tickets(prev_synckey, scene),
-                            )) {
+                            match self.runtime.block_on(async {
+                                tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    client.sync_typing_tickets(prev_synckey, scene),
+                                )
+                                .await
+                            }) {
                                 Ok(Ok(page)) => {
                                     let more = page.continue_flag != 0
                                         && !page.items.is_empty()
@@ -2798,7 +2829,141 @@ impl XMNativeSession {
                     problem("not_found")
                 }
             }
+            Request::MiniProgramLaunchProgress {
+                generation,
+                launch_id,
+            } => self.read_miniprogram_launch_progress(generation, &launch_id),
+            Request::MiniProgramLaunch {
+                generation,
+                launch,
+                cache_dir,
+                launch_id,
+            } => self.run_miniprogram_launch(generation, launch, cache_dir, launch_id),
             _ => problem("invalid_request"),
+        }
+    }
+
+    fn read_miniprogram_launch_progress(&self, generation: u64, launch_id: &str) -> Value {
+        if self.foreground.permit(generation).is_none() || !self.is_allowed() {
+            return problem("cancelled");
+        }
+        let progress = self
+            .miniprogram_launch_progress
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(launch_id).map(|t| t.snapshot()));
+        match progress {
+            Some(p) => json!({
+                "kind": "miniprogram_launch_progress",
+                "progress": p,
+            }),
+            None => json!({
+                "kind": "miniprogram_launch_progress",
+            }),
+        }
+    }
+
+    fn run_miniprogram_launch(
+        &self,
+        generation: u64,
+        launch: wechat_ext_miniprogram::MiniProgramLaunchContext,
+        cache_dir: Option<String>,
+        launch_id: Option<String>,
+    ) -> Value {
+        let Some(scope) = self.foreground.permit(generation) else {
+            return problem("cancelled");
+        };
+        let prepared = {
+            let Some(state) = self.lock_operation_wait(Duration::from_secs(5)) else {
+                return problem("busy");
+            };
+            if self.foreground.permit(generation).is_none() || !self.is_allowed() {
+                return problem("cancelled");
+            }
+            let SessionState::Active(session) = &*state else {
+                return problem("invalid_state");
+            };
+            match session.prepare_miniprogram_launch(launch, cache_dir, &self.allowed, &scope) {
+                Ok(p) => p,
+                Err(error) => return session_problem(error),
+            }
+        };
+        self.run_miniprogram_launch_prepared(prepared, launch_id, scope)
+    }
+
+    fn run_miniprogram_launch_prepared(
+        &self,
+        prepared: crate::native_session::PreparedMiniProgramLaunch,
+        launch_id: Option<String>,
+        scope: Arc<AtomicBool>,
+    ) -> Value {
+        let sessions_handle = prepared.sessions.clone();
+        let account = prepared.account.clone();
+        let tracker = wechat_ext_miniprogram::LaunchProgressTracker::new();
+        struct ProgressGuard<'a> {
+            map: &'a Mutex<
+                std::collections::HashMap<String, wechat_ext_miniprogram::LaunchProgressTracker>,
+            >,
+            key: Option<String>,
+        }
+        impl Drop for ProgressGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(key) = self.key.take() {
+                    if let Ok(mut guard) = self.map.lock() {
+                        guard.remove(&key);
+                    }
+                }
+            }
+        }
+        let guard_key = launch_id.filter(|id| !id.is_empty() && id.len() <= 128);
+        if let Some(ref key) = guard_key {
+            if let Ok(mut guard) = self.miniprogram_launch_progress.lock() {
+                if guard.len() < 16 {
+                    guard.insert(key.clone(), tracker.clone());
+                }
+            }
+        }
+        let _progress_guard = ProgressGuard {
+            map: &self.miniprogram_launch_progress,
+            key: guard_key,
+        };
+        match self.runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(120),
+                crate::native_session::NativeSession::execute_miniprogram_launch(
+                    prepared,
+                    self.allowed.clone(),
+                    scope.clone(),
+                    Some(&tracker),
+                ),
+            )
+            .await
+        }) {
+            Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => {
+                if let Ok(mut guard) = self.miniprogram_sessions.lock() {
+                    *guard = Some(sessions_handle);
+                }
+                reply
+            }
+            Ok(Ok(_)) => json!({
+                "kind": "miniprogram_launch_error",
+                "account": account,
+                "error": "小程序启动已取消",
+                "logs": tracker.snapshot().logs,
+            }),
+            Ok(Err(error)) => {
+                let mut reply = session_problem(error);
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("logs".to_string(), json!(tracker.snapshot().logs));
+                }
+                reply
+            }
+            Err(_) => json!({
+                "kind": "miniprogram_launch_error",
+                "account": account,
+                "error": "拉取或解包小程序超时（120秒），可复制日志排查原因。",
+                "logs": tracker.snapshot().logs,
+            }),
         }
     }
 
@@ -2823,6 +2988,44 @@ impl XMNativeSession {
                 ))
         {
             return problem("cancelled");
+        }
+        if let Request::MobileFeature {
+            feature, params, ..
+        } = &request
+        {
+            if matches!(
+                feature.as_str(),
+                "migration_start" | "migration_poll" | "migration_cancel"
+            ) {
+                let cmd = match crate::mobile_features::decode_mobile_command(feature, params.clone()) {
+                    Ok(cmd) => cmd,
+                    Err(err) => return session_problem(err),
+                };
+                match cmd {
+                    crate::mobile_features::MobileFeatureCommand::MigrationStart {
+                        ticket_id,
+                        staging_dir,
+                    } => {
+                        return match self.migration.start_import(
+                            self.runtime.handle(),
+                            &ticket_id,
+                            std::path::PathBuf::from(staging_dir),
+                        ) {
+                            Ok(()) => json!({"kind": "mobileFeature", "mobileFeature": {"ok": true}}),
+                            Err(err) => problem(&err.to_string()),
+                        };
+                    }
+                    crate::mobile_features::MobileFeatureCommand::MigrationPoll => {
+                        let progress = self.migration.poll_and_drain();
+                        return json!({"kind": "mobileFeature", "mobileFeature": {"migrationProgress": progress}});
+                    }
+                    crate::mobile_features::MobileFeatureCommand::MigrationCancel => {
+                        self.migration.cancel();
+                        return json!({"kind": "mobileFeature", "mobileFeature": {"ok": true}});
+                    }
+                    _ => {}
+                }
+            }
         }
         let Ok(mut state) = self.state.try_lock() else {
             return problem("busy");
@@ -3816,6 +4019,161 @@ impl XMNativeSession {
                     "groupQRCode",
                 )
             }
+            Request::MobileFeature {
+                generation,
+                feature,
+                params,
+            } => {
+                let cmd = match crate::mobile_features::decode_mobile_command(&feature, params) {
+                    Ok(cmd) => cmd,
+                    Err(err) => return session_problem(err),
+                };
+                if matches!(
+                    cmd,
+                    crate::mobile_features::MobileFeatureCommand::MigrationInspectQr { .. }
+                ) {
+                    if let crate::mobile_features::MobileFeatureCommand::MigrationInspectQr {
+                        raw_uri,
+                    } = cmd
+                    {
+                        let summary = wechat_ext_compat::ecosystem_ext::inspect_migration_qr(&raw_uri);
+                        return json!({"kind": "mobileFeature", "mobileFeature": {"migrationQr": summary}});
+                    }
+                }
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                if let crate::mobile_features::MobileFeatureCommand::MigrationResolveQr { raw_uri } = cmd {
+                    return match self.runtime.block_on(session.resolve_migration_qr_guarded(
+                        &raw_uri,
+                        self.allowed.clone(),
+                        scope,
+                    )) {
+                        Ok(resolved) if self.is_allowed() => {
+                            let info = self.migration.store_resolved(resolved);
+                            json!({"kind": "mobileFeature", "mobileFeature": {"migrationConnectInfo": info}})
+                        }
+                        Ok(_) => problem("cancelled"),
+                        Err(crate::mobile_features::MobileFeatureError::Session(err)) => {
+                            session_problem(err)
+                        }
+                        Err(crate::mobile_features::MobileFeatureError::Detail(msg)) => {
+                            problem(&msg)
+                        }
+                    };
+                }
+                if let crate::mobile_features::MobileFeatureCommand::MigrationAcceptMobile {
+                    phone_ip,
+                    contact_name: _,
+                    scene,
+                    pc_name,
+                    wifi_name,
+                    local_ips,
+                    staging_dir,
+                } = cmd
+                {
+                    let (listener, addrs) = match self.runtime.block_on(
+                        crate::chat_migration::bind_local_migration_listener(&phone_ip, &local_ips),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => return problem(&err.to_string()),
+                    };
+                    let effective_scene = if scene == 0 { 100 } else { scene };
+                    return match self.runtime.block_on(session.create_migration_server_guarded(
+                        &addrs,
+                        &pc_name,
+                        &wifi_name,
+                        effective_scene,
+                        self.allowed.clone(),
+                        scope,
+                    )) {
+                        Ok(created) if self.is_allowed() => {
+                            let ticket = crate::chat_migration::MigrationTicket {
+                                id: created.id,
+                                key: created.key,
+                                hello: zeroize::Zeroizing::new(created.hello),
+                                ok: zeroize::Zeroizing::new(created.ok),
+                                endpoints: addrs,
+                                pc_name,
+                                pc_acct_name: created.own_account.clone(),
+                                wifi_name,
+                                estimated_bytes: 0,
+                                encry_flag: created.encry_flag,
+                                own_account: created.own_account,
+                            };
+                            match self.migration.start_server_import(
+                                self.runtime.handle(),
+                                listener,
+                                ticket,
+                                std::path::PathBuf::from(staging_dir),
+                                &phone_ip,
+                                effective_scene,
+                            ) {
+                                Ok(info) => {
+                                    json!({"kind": "mobileFeature", "mobileFeature": {"migrationConnectInfo": info}})
+                                }
+                                Err(err) => problem(&err.to_string()),
+                            }
+                        }
+                        Ok(_) => problem("cancelled"),
+                        Err(crate::mobile_features::MobileFeatureError::Session(err)) => {
+                            session_problem(err)
+                        }
+                        Err(crate::mobile_features::MobileFeatureError::Detail(msg)) => {
+                            problem(&msg)
+                        }
+                    };
+                }
+                if let crate::mobile_features::MobileFeatureCommand::MigrationNotifyStop {
+                    code,
+                    server_id,
+                } = cmd
+                {
+                    let effective_code = if code == 20 { 20 } else { 19 };
+                    let effective_sid = if server_id.trim().is_empty() {
+                        self.migration.active_server_id()
+                    } else {
+                        Some(server_id)
+                    };
+                    self.migration.cancel();
+                    return match self.runtime.block_on(session.send_migration_stop_notify_guarded(
+                        effective_code,
+                        effective_sid.as_deref(),
+                        self.allowed.clone(),
+                        scope,
+                    )) {
+                        Ok(()) if self.is_allowed() => {
+                            json!({"kind": "mobileFeature", "mobileFeature": {"ok": true}})
+                        }
+                        Ok(_) => problem("cancelled"),
+                        Err(crate::mobile_features::MobileFeatureError::Session(err)) => {
+                            session_problem(err)
+                        }
+                        Err(crate::mobile_features::MobileFeatureError::Detail(msg)) => {
+                            problem(&msg)
+                        }
+                    };
+                }
+                match self.runtime.block_on(session.run_mobile_feature(
+                    cmd,
+                    self.allowed.clone(),
+                    scope,
+                )) {
+                    Ok(value) if self.is_allowed() => {
+                        json!({"kind": "mobileFeature", "mobileFeature": value})
+                    }
+                    Ok(_) => problem("cancelled"),
+                    Err(crate::mobile_features::MobileFeatureError::Session(err)) => {
+                        session_problem(err)
+                    }
+                    Err(crate::mobile_features::MobileFeatureError::Detail(msg)) => {
+                        problem(&msg)
+                    }
+                }
+            }
             Request::SetGroupRemark {
                 generation,
                 room,
@@ -4718,6 +5076,7 @@ impl XMNativeSession {
                 generation,
                 launch,
                 cache_dir,
+                launch_id,
             } => {
                 let Some(scope) = self.foreground.permit(generation) else {
                     return problem("cancelled");
@@ -4725,29 +5084,22 @@ impl XMNativeSession {
                 let SessionState::Active(session) = &*state else {
                     return problem("invalid_state");
                 };
-                match self.runtime.block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(30),
-                        session.miniprogram_launch(
-                            launch,
-                            cache_dir,
-                            self.allowed.clone(),
-                            scope.clone(),
-                        ),
-                    )
-                    .await
-                }) {
-                    Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => {
-                        if let Ok(mut guard) = self.miniprogram_sessions.lock() {
-                            *guard = Some(session.miniprogram_sessions_handle());
-                        }
-                        reply
-                    }
-                    Ok(Ok(_)) => problem("cancelled"),
-                    Ok(Err(error)) => session_problem(error),
-                    Err(_) => problem("timeout"),
-                }
+                let prepared = match session.prepare_miniprogram_launch(
+                    launch,
+                    cache_dir,
+                    &self.allowed,
+                    &scope,
+                ) {
+                    Ok(p) => p,
+                    Err(error) => return session_problem(error),
+                };
+                drop(state);
+                self.run_miniprogram_launch_prepared(prepared, launch_id, scope)
             }
+            Request::MiniProgramLaunchProgress {
+                generation,
+                launch_id,
+            } => self.read_miniprogram_launch_progress(generation, &launch_id),
             Request::MiniProgramAsset {
                 generation,
                 session_id,
@@ -5185,6 +5537,32 @@ impl XMNativeSession {
                 let outcome = self
                     .runtime
                     .block_on(session.accept_incoming_friend(intent, self.allowed.clone()));
+                if outcome == crate::friends::Outcome::AuthorizationEnded {
+                    problem("approval_required")
+                } else {
+                    json!({"kind":outcome.kind()})
+                }
+            }
+            Request::RejectIncomingFriend { intent } => {
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                let outcome = self
+                    .runtime
+                    .block_on(session.reject_incoming_friend(intent, self.allowed.clone()));
+                if outcome == crate::friends::Outcome::AuthorizationEnded {
+                    problem("approval_required")
+                } else {
+                    json!({"kind":outcome.kind()})
+                }
+            }
+            Request::ReplyIncomingFriend { intent } => {
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                let outcome = self
+                    .runtime
+                    .block_on(session.reply_incoming_friend(intent, self.allowed.clone()));
                 if outcome == crate::friends::Outcome::AuthorizationEnded {
                     problem("approval_required")
                 } else {
@@ -5975,8 +6353,8 @@ pub unsafe extern "C" fn xm_session_call_forwarded(
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return envelope(problem("invalid_handle"));
     };
-    let Some(request) = (unsafe { checked_bytes(input, len, MAX_REQUEST) })
-        .and_then(|bytes| serde_json::from_slice::<Request>(bytes).ok())
+    let Some(request) = (unsafe { checked_bytes(input, len, MAX_FORWARD_REQUEST) })
+        .and_then(decode_control)
     else {
         return envelope(problem("invalid_request"));
     };
@@ -6970,7 +7348,7 @@ pub unsafe extern "C" fn xm_session_send_sticker(
     };
     let control = unsafe { checked_bytes(control, len, 4096) }
         .and_then(|bytes| serde_json::from_slice::<PictureInput>(bytes).ok());
-    let gif = unsafe { checked_bytes(gif, gif_len, crate::stickers::MAX_GIF) };
+    let gif = unsafe { checked_bytes(gif, gif_len, crate::stickers::MAX_SEND_BYTES) };
     match (control, gif) {
         (Some(input), Some(gif)) => envelope(handle.send_sticker(input, gif)),
         _ => envelope(delivery_result(TextOutcome::NotSubmitted)),
@@ -7026,7 +7404,7 @@ pub unsafe extern "C" fn xm_session_fetch_sticker(
 #[no_mangle]
 pub unsafe extern "C" fn xm_sticker_can_send(input: *const u8, len: usize) -> u8 {
     u8::from(
-        unsafe { checked_bytes(input, len, crate::stickers::MAX_GIF) }
+        unsafe { checked_bytes(input, len, crate::stickers::MAX_SEND_BYTES) }
             .is_some_and(|bytes| crate::stickers::valid_image(bytes, true)),
     )
 }
@@ -7486,6 +7864,43 @@ mod tests {
     }
 
     #[test]
+    fn decodes_mobile_feature_actions() {
+        for (payload, expected) in [
+            (r#"{"action":"mobile_feature","generation":1,"feature":"personal_qrcode","params":{"style":0}}"#, "personal_qrcode"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"translate_text","params":{"text":"hello","target_lang":"zh_CN"}}"#, "translate_text"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"send_location","params":{"recipient":"wxid_a","latitude":31.2,"longitude":121.4,"name":"Test"}}"#, "send_location"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"mod_pat_suffix","params":{"suffix":"的头"}}"#, "mod_pat_suffix"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"get_online_info","params":{}}"#, "get_online_info"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"global_web_search","params":{"query":"swift","category":"articles"}}"#, "global_web_search"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"text_status_icons","params":{}}"#, "text_status_icons"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"ting_action","params":{"op":"discover"}}"#, "ting_action"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"finder_action","params":{"op":"search","query":"test"}}"#, "finder_action"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"migration_inspect_qr","params":{"raw_uri":"weixin://dl/chatmigrate?ip=192.168.1.2&port=9900"}}"#, "migration_inspect_qr"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"get_own_profile","params":{}}"#, "get_own_profile"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"ext_device_action","params":{"op":"lock","device_type":14,"uuid":"u1"}}"#, "ext_device_action"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"biz_menu_click","params":{"biz_username":"gh_test","button_id":1,"key":"k1"}}"#, "biz_menu_click"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"werun_like","params":{"username":"wxid_f","rank_id":"r1","like":true}}"#, "werun_like"),
+        ] {
+            let req = decode_control(payload.as_bytes());
+            assert!(
+                matches!(req, Some(Request::MobileFeature { ref feature, .. }) if feature == expected),
+                "failed to decode {expected}"
+            );
+            if let Some(Request::MobileFeature { feature, params, .. }) = req {
+                assert!(crate::mobile_features::decode_mobile_command(&feature, params).is_ok());
+            }
+        }
+        let big_b64 = "A".repeat(100_000);
+        let big_req = format!(
+            r#"{{"action":"mobile_feature","generation":1,"feature":"upload_hd_head_img","params":{{"jpeg_base64":"{big_b64}"}}}}"#
+        );
+        assert!(matches!(
+            decode_control(big_req.as_bytes()),
+            Some(Request::MobileFeature { ref feature, .. }) if feature == "upload_hd_head_img"
+        ));
+    }
+
+    #[test]
     fn decodes_web_a8key_action() {
         let req = decode_control(
             br#"{"action":"web_a8key","generation":1,"url":"https://mp.weixin.qq.com/s/abc","scene":1,"reason":0,"platform":"ios","friend_username":"wxid_a","cookie_base64":"AQID"}"#,
@@ -7549,7 +7964,7 @@ mod tests {
         );
         assert!(matches!(
             launch_req,
-            Some(Request::MiniProgramLaunch { generation: 2, ref launch, cache_dir: None })
+            Some(Request::MiniProgramLaunch { generation: 2, ref launch, cache_dir: None, launch_id: None })
                 if launch.app_id == "wx123" && launch.scene == 1007
         ));
 

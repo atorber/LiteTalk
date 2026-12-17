@@ -64,6 +64,14 @@ struct AttachedVideo: Codable, Equatable {
     let copies: [VideoCopy]
     let protectedPacket: Data?
     var originalSource: OriginalVideoSource? = nil
+    var thumbWidth: Int? = nil
+    var thumbHeight: Int? = nil
+    var contentDigest: String? = nil
+    var posterDigest: String? = nil
+
+    private static func validHex32(_ value: String) -> Bool {
+        value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
 
     var isValid: Bool {
         (seconds.map { (1...86_400).contains($0) } ?? true) &&
@@ -71,7 +79,11 @@ struct AttachedVideo: Codable, Equatable {
             copies.allSatisfy { (1...Self.maxReceiveBytes).contains($0.byteCount) } &&
             (originalSource.map { $0.isValid && copies.isEmpty && protectedPacket == nil } ?? true) &&
             (copies.isEmpty ? protectedPacket == nil :
-                (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? false))
+                (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? false)) &&
+            (thumbWidth.map { (1...16_384).contains($0) } ?? true) &&
+            (thumbHeight.map { (1...16_384).contains($0) } ?? true) &&
+            (contentDigest.map(Self.validHex32) ?? true) &&
+            (posterDigest.map(Self.validHex32) ?? true)
     }
 
     func enriches(_ previous: AttachedVideo) -> Bool {

@@ -1172,7 +1172,7 @@ impl Library {
     {
         if !permit()
             || !valid_digest(id)
-            || !stickers::valid_image(gif, true)
+            || !stickers::valid_maker_image(gif)
             || stickers::digest(gif) != id
             || text_send::client_id(operation.as_bytes()) == 0
         {

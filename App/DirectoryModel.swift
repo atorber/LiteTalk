@@ -243,7 +243,7 @@ struct DirectoryPage: Decodable {
 }
 
 struct ForegroundDirectorySchedule {
-    static let reconciliationInterval: TimeInterval = 24 * 60 * 60
+    static let reconciliationInterval: TimeInterval = 15 * 60
     private var next: ContinuousClock.Instant?
 
     func due(at now: ContinuousClock.Instant, cache: DirectoryCache? = nil, date: Date = .now) -> Bool {
@@ -303,6 +303,9 @@ struct ContactChangePage: Codable {
     let deferred: [DeferredContactChange]
     var rosterVersions: [String: UInt32]? = nil
     var announcementVersions: [String: UInt32]? = nil
+    var pinUpdates: [String: Bool]? = nil
+    var muteUpdates: [String: Bool]? = nil
+    var groupSavedUpdates: [String: Bool]? = nil
     var batchDigest: String? = nil
     var eventPositions: [Int]? = nil
 
@@ -313,15 +316,24 @@ struct ContactChangePage: Codable {
 
     func valid(own: String) -> Bool {
         let versions = (rosterVersions ?? [:]).merging(announcementVersions ?? [:], uniquingKeysWith: min)
+        let pins = pinUpdates ?? [:]
+        let mutes = muteUpdates ?? [:]
+        let savedGroups = groupSavedUpdates ?? [:]
         return cursor.count <= 65_536 && (!more || !cursor.isEmpty) &&
             events.count + deferred.count <= Self.maximumCommands &&
             deferred.allSatisfy { $0.payload.count <= Self.archiveChunkBytes } &&
             deferred.reduce(0, { $0 + $1.payload.count }) <= Self.maximumBytes &&
             versions.count <= Self.maximumCommands &&
             versions.allSatisfy { $0.value > 0 && GroupCreationDraft.validRoom($0.key) } &&
+            pins.count <= Self.maximumCommands &&
+            mutes.count <= Self.maximumCommands &&
+            savedGroups.count <= Self.maximumCommands &&
+            pins.keys.allSatisfy { ContactChangeCheckpoint.validTarget($0, own: own) } &&
+            mutes.keys.allSatisfy { ContactChangeCheckpoint.validTarget($0, own: own) } &&
+            savedGroups.keys.allSatisfy { GroupCreationDraft.validRoom($0) } &&
             events.allSatisfy { event in
                 ContactChangeCheckpoint.validTarget(event.peer, own: own) &&
-                    (event.kind != .remove || ContactRemarkSnapshot.validPeer(event.peer)) &&
+                    (event.kind != .remove || ContactRemarkSnapshot.validPeer(event.peer) || ContactRemarkSnapshot.validBusinessPeer(event.peer)) &&
                     (event.kind != .depart || GroupCreationDraft.validRoom(event.peer))
             }
     }
@@ -371,7 +383,7 @@ struct ContactChangeObservation: Decodable {
     func valid(peer: String, own: String) -> Bool {
         profile.id == peer && ContactChangeCheckpoint.validTarget(peer, own: own) &&
             DirectoryCache.validLabel(profile.displayName) &&
-            (member == nil || ContactRemarkSnapshot.validPeer(peer)) &&
+            (member == nil || ContactRemarkSnapshot.validPeer(peer) || ContactRemarkSnapshot.validBusinessPeer(peer) || GroupCreationDraft.validRoom(peer)) &&
             (preferences.map {
                 (member == true || GroupCreationDraft.validRoom(peer)) && $0.valid(for: peer, own: own)
             } ?? true)
@@ -554,6 +566,18 @@ struct DirectorySortKey: Comparable {
         self.id = id
     }
 
+    /// A-Z initial used for the contact index; anything else groups under "#".
+    var sectionLetter: String {
+        for byte in primary {
+            switch byte {
+            case UInt8(ascii: "A")...UInt8(ascii: "Z"): return String(UnicodeScalar(byte))
+            case UInt8(ascii: "a")...UInt8(ascii: "z"): return String(UnicodeScalar(byte - 32))
+            default: continue
+            }
+        }
+        return "#"
+    }
+
     static func < (lhs: Self, rhs: Self) -> Bool {
         if lhs.primary != rhs.primary { return lhs.primary.lexicographicallyPrecedes(rhs.primary) }
         if !lhs.label.utf8.elementsEqual(rhs.label.utf8) { return lhs.label.utf8.lexicographicallyPrecedes(rhs.label.utf8) }
@@ -598,6 +622,7 @@ struct ContactProfile: Codable, Equatable, Identifiable {
     var contactDescription: String? = nil
     var isOpenIM: Bool? = nil
     var openIMRoomSaved: Bool? = nil
+    var savedToContacts: Bool? = nil
     var preferenceVersion: String? = nil
     var corpName: String? = nil
     var openIMAppId: String? = nil
@@ -611,6 +636,8 @@ struct ContactProfile: Codable, Equatable, Identifiable {
     var contactCreateTime: UInt32? = nil
     var friendPrivacy: FriendPrivacy? = nil
     var avatarDigest: String? = nil
+    var textStatus: TextStatusSnapshotPayload? = nil
+    var finderUsername: String? = nil
 
     var isWeComContact: Bool { isOpenIM == true || id.hasSuffix("@openim") }
 
@@ -630,6 +657,10 @@ struct ContactProfile: Codable, Equatable, Identifiable {
         starred = starred ?? other.starred
         blocked = blocked ?? other.blocked
         folded = folded ?? other.folded
+        savedToContacts = savedToContacts ?? other.savedToContacts
+        openIMRoomSaved = openIMRoomSaved ?? other.openIMRoomSaved
+        textStatus = textStatus ?? other.textStatus
+        finderUsername = finderUsername ?? other.finderUsername
     }
 
     func mergingOpenIMDetails(from previous: ContactProfile?) -> Self {
@@ -1040,7 +1071,11 @@ struct DirectoryCache: Codable, Equatable {
               createdRooms?.allSatisfy(GroupCreationDraft.validRoom) ?? true,
               departedRooms?.allSatisfy(GroupCreationDraft.validRoom) ?? true,
               departedRooms?.isDisjoint(with: createdRooms ?? []) ?? true,
-              removedContacts?.allSatisfy({ ContactRemarkSnapshot.validPeer($0) || Self.validOpenIM($0) }) ?? true,
+              removedContacts?.allSatisfy({
+                  ContactRemarkSnapshot.validPeer($0) ||
+                  ContactRemarkSnapshot.validBusinessPeer($0) ||
+                  Self.validOpenIM($0)
+              }) ?? true,
               (openIMContactCursor?.count ?? 0) <= 65_536, (openIMLegacyCursor?.count ?? 0) <= 65_536,
               Self.validOpenIMRefresh(openIMRefresh ?? []),
               contacts.allSatisfy({ $0.key == $0.value.id && Self.validID($0.key) && $0.value.hasValidNames }),
@@ -1109,6 +1144,11 @@ struct ContactRemarkSnapshot: Decodable, Equatable {
 
     static func validPeer(_ id: String) -> Bool {
         DirectoryCache.validID(id) && id.utf8.count <= 256 && !id.contains("@") && !id.hasPrefix("gh_")
+    }
+
+    static func validBusinessPeer(_ id: String) -> Bool {
+        DirectoryCache.validID(id) && id.utf8.count <= 256 && id.hasPrefix("gh_") && !id.contains("@")
+            && !["gh_22b87fa7cb3c", "gh_43f2581f6fd6"].contains(id.lowercased())
     }
 
     static func validRemark(_ value: String) -> Bool {
@@ -1728,7 +1768,10 @@ struct ThreadPreferences: Codable, Equatable {
     var folded: Bool? { groupFolded ?? directFolded }
 
     static func validThread(_ id: String) -> Bool {
-        GroupCreationDraft.validRoom(id) || ContactRemarkSnapshot.validPeer(id) || DirectoryCache.validOpenIM(id)
+        GroupCreationDraft.validRoom(id)
+            || ContactRemarkSnapshot.validPeer(id)
+            || ContactRemarkSnapshot.validBusinessPeer(id)
+            || DirectoryCache.validOpenIM(id)
     }
 
     func valid(for threadID: String, own: String) -> Bool {

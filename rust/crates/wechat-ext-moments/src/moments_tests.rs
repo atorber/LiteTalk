@@ -429,12 +429,19 @@ fn object_decodes_location_element_when_city_or_poi_present() {
 #[test]
 fn user_page_response_decodes_ret_tips_and_cursor() {
     let obj = post(555, xml(), &[]);
+    let sns_user_info = p::message(&[
+        p::uint(1, 1),
+        p::bytes(2, b"http://mmsns.qpic.cn/mmsns/bg_test_1/0"),
+        p::uint(3, 987654321),
+    ])
+    .unwrap();
     let reply = p::message(&[
         p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
         p::bytes(2, b"md5_first"),
         p::uint(3, 1),
         p::bytes(4, &obj),
         p::uint(5, 12),
+        p::bytes(6, &sns_user_info),
         p::bytes(12, "朋友仅展示最近三天的朋友圈".as_bytes()),
     ])
     .unwrap();
@@ -445,6 +452,11 @@ fn user_page_response_decodes_ret_tips_and_cursor() {
     assert_eq!(page.cursor.max_id, 555);
     assert_eq!(page.total_count, Some(12));
     assert_eq!(page.ret_tips.as_deref(), Some("朋友仅展示最近三天的朋友圈"));
+    assert_eq!(
+        page.cover_url.as_deref(),
+        Some("https://mmsns.qpic.cn/mmsns/bg_test_1/0")
+    );
+    assert_eq!(page.cover_object_id.as_deref(), Some("987654321"));
     assert!(!page.unchanged);
     assert!(!page.reached_end);
 
@@ -1525,4 +1537,31 @@ fn md5_only_comment_emoji_is_marked_available() {
     let invalid = p::message(&[p::bytes(1, b"not_an_md5")]).unwrap();
     let emoji_invalid = parse_test_emoji(&invalid).unwrap();
     assert!(!emoji_invalid.available);
+}
+
+#[test]
+fn cover_post_request_and_response_match_wechat_8081() {
+    let state = fixture_state();
+    let image = MomentUploadedImage {
+        url: "https://mmsns.qpic.cn/mmsns/bg_test/0".into(),
+        thumb_url: "https://mmsns.qpic.cn/mmsns/bg_test/150".into(),
+        width: 1080,
+        height: 960,
+        total_size: 204800,
+    };
+    let raw_req = cover_post_request(&state, &image, 1_700_000_123).unwrap();
+    let fields = p::decode(&raw_req).unwrap();
+    assert_eq!(p::scalar(&fields, 8).unwrap(), 1);
+    let xml = String::from_utf8(p::unbuffer(p::data(&fields, 2).unwrap()).unwrap()).unwrap();
+    assert!(xml.contains("<contentStyle>7</contentStyle>"));
+    assert!(xml.contains("<snsCoverOffset>0</snsCoverOffset>"));
+    assert!(xml.contains("https://mmsns.qpic.cn/mmsns/bg_test/0"));
+
+    let obj = p::message(&[p::uint(1, 555666777)]).unwrap();
+    let resp = p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+        p::bytes(2, &obj),
+    ])
+    .unwrap();
+    assert_eq!(decode_cover_post_response(&resp).unwrap().as_deref(), Some("555666777"));
 }

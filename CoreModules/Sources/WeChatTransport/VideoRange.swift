@@ -1,11 +1,22 @@
 import CWeChatProtocol
 import Foundation
 
+public enum VideoStreamFormat: UInt8, Sendable {
+    case mp4 = 0
+    case mov = 1
+}
+
+public struct VideoStreamOpenError: Error, Sendable {
+    public let detail: String
+    public init(detail: String) { self.detail = detail }
+}
+
 /// One foreground-only capability. Native code owns the selected representation;
 /// this API cannot accept arbitrary locators, headers or credentials.
 public final class RustVideoStream: @unchecked Sendable {
     public static let window = 512 * 1024
     public let length: Int64
+    public let format: VideoStreamFormat
     private let pointer: OpaquePointer
     private let queue = DispatchQueue(label: "dev.agentwechat.xiaomei.video-range", qos: .userInitiated)
 
@@ -16,6 +27,7 @@ public final class RustVideoStream: @unchecked Sendable {
             return nil
         }
         length = valid
+        format = VideoStreamFormat(rawValue: xm_video_stream_format(stream)) ?? .mp4
         pointer = stream
     }
 
@@ -57,12 +69,26 @@ extension RustSession {
             try Task.checkCancellation()
             let stream: RustVideoStream = try await withCheckedThrowingContinuation { continuation in
                 mediaQueue.async { [self] in
+                    var errBytes = [UInt8](repeating: 0, count: 160)
+                    var errLen: Int = 0
                     let pointer = input.withUnsafeBytes { buffer in
-                        xm_session_open_video_stream(handle, buffer.bindMemory(to: UInt8.self).baseAddress,
-                                                     buffer.count, signal.pointer)
+                        errBytes.withUnsafeMutableBufferPointer { errBuf in
+                            xm_session_open_video_stream_detail(
+                                handle,
+                                buffer.bindMemory(to: UInt8.self).baseAddress,
+                                buffer.count,
+                                signal.pointer,
+                                errBuf.baseAddress,
+                                errBuf.count,
+                                &errLen
+                            )
+                        }
                     }
                     guard let pointer, let stream = RustVideoStream(pointer) else {
-                        continuation.resume(throwing: OperationError.unavailable)
+                        let detail = errLen > 0
+                            ? String(decoding: errBytes.prefix(min(errLen, errBytes.count)), as: UTF8.self)
+                            : "unavailable"
+                        continuation.resume(throwing: VideoStreamOpenError(detail: detail))
                         return
                     }
                     continuation.resume(returning: stream)

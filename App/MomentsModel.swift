@@ -59,6 +59,9 @@ struct MomentsUserPageReply: Decodable {
     let md5: String
     let retTips: String?
     let unchanged: Bool
+    var coverUrl: String? = nil
+    var coverObjectId: String? = nil
+    var coverPost: MomentPost? = nil
     var valid: Bool {
         posts.count <= 500 && Set(posts.map(\.id)).count == posts.count && posts.allSatisfy(\.valid)
     }

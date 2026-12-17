@@ -1,3 +1,4 @@
+import AVFoundation
 import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -23,11 +24,13 @@ private final class PreviewLoader: NSObject, @preconcurrency AVAssetResourceLoad
     private var pages: [Int64: Data] = [:]
     private var recent: [Int64] = []
     private(set) var failed = false
+    private(set) var lastErrorDetail: String?
     let asset: AVURLAsset
     let player: AVPlayer
 
     init(stream: RustVideoStream, allowed: @escaping () -> Bool) throws {
-        guard let url = URL(string: "litetalk-video://asset/\(UUID().uuidString).mp4") else {
+        let ext = stream.format == .mov ? "mov" : "mp4"
+        guard let url = URL(string: "litetalk-video://asset/\(UUID().uuidString).\(ext)") else {
             throw NativeIssue.unavailable
         }
         self.url = url
@@ -52,7 +55,9 @@ private final class PreviewLoader: NSObject, @preconcurrency AVAssetResourceLoad
                         shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
         guard request.request.url == url, current, !request.isCancelled, !failed else { return false }
         if let info = request.contentInformationRequest {
-            info.contentType = UTType.mpeg4Movie.identifier
+            info.contentType = stream.format == .mov
+                ? UTType.quickTimeMovie.identifier
+                : UTType.mpeg4Movie.identifier
             info.contentLength = stream.length
             info.isByteRangeAccessSupported = true
         }
@@ -108,9 +113,14 @@ private final class PreviewLoader: NSObject, @preconcurrency AVAssetResourceLoad
                     }
                     let count = min(RustVideoStream.window, Int(stream.length - page))
                     let task = Task { [weak self, stream] in
-                        let result = try? await stream.read(offset: page, count: count)
-                        guard !Task.isCancelled else { return }
-                        self?.complete(page, bytes: result)
+                        do {
+                            let bytes = try await stream.read(offset: page, count: count)
+                            guard !Task.isCancelled else { return }
+                            self?.complete(page, bytes: bytes, errorDetail: nil)
+                        } catch {
+                            guard !Task.isCancelled else { return }
+                            self?.complete(page, bytes: nil, errorDetail: "read(\(page)/\(count)): \(error.localizedDescription)")
+                        }
                     }
                     flights[page] = Flight(task: task, waiting: [id])
                 }
@@ -136,13 +146,14 @@ private final class PreviewLoader: NSObject, @preconcurrency AVAssetResourceLoad
         if recent.count > 8 { pages.removeValue(forKey: recent.removeFirst()) }
     }
 
-    private func complete(_ page: Int64, bytes: Data?) {
+    private func complete(_ page: Int64, bytes: Data?, errorDetail: String?) {
         guard let flight = flights.removeValue(forKey: page) else { return }
         flight.eviction?.cancel()
         let waiters = flight.waiting
         guard current, let bytes else {
             guard !waiters.isEmpty else { return }
             failed = true
+            if let errorDetail { lastErrorDetail = errorDetail }
             for id in waiters { finish(id, error: NativeIssue.unavailable) }
             return
         }
@@ -218,12 +229,15 @@ struct VideoStreamPreview: View {
     let workspace: NativeWorkspace
     let source: VideoPreviewSource
     var autoStart = false
+    var poster: CGImage? = nil
     let permits: () -> Bool
     let download: (() -> Void)?
     @Environment(\.scenePhase) private var scene
     @State private var session: PreviewLoader?
     @State private var token: UUID?
     @State private var failed = false
+    @State private var errorDetail: String?
+    @State private var copiedDiagnostic = false
     @State private var started = false
     @State private var preparing = false
 
@@ -246,12 +260,42 @@ struct VideoStreamPreview: View {
                     Button("停止播放") { stop() }.font(.subheadline).frame(minHeight: 44)
                 }
             } else if token != nil {
-                ProgressView("正在准备播放…").frame(minHeight: 84)
+                ZStack {
+                    if let poster {
+                        Image(decorative: poster, scale: 1)
+                            .resizable().scaledToFit()
+                            .frame(maxHeight: 220)
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                            .opacity(0.45)
+                    }
+                    ProgressView("正在准备播放…").frame(minHeight: 84)
+                }
                 Button("取消", role: .cancel) { stop() }.frame(minHeight: 44)
             } else {
+                if let poster, !failed {
+                    Image(decorative: poster, scale: 1)
+                        .resizable().scaledToFit()
+                        .frame(maxHeight: 200)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
                 if failed {
                     Text(download == nil ? "暂时无法在线播放，请稍后重试。" : "暂时无法在线播放，可重试或下载完整视频。")
                         .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if let errorDetail {
+                        Text(errorDetail)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                        Button {
+                            ChatClipboard.copy(errorDetail)
+                            copiedDiagnostic = true
+                        } label: {
+                            Label(copiedDiagnostic ? "已复制诊断日志" : "复制诊断日志", systemImage: copiedDiagnostic ? "checkmark" : "doc.on.doc")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                    }
                 }
                 Button { start() } label: {
                     Label(failed ? AppLanguage.text("重试播放") : AppLanguage.text("在线播放"), systemImage: "play.fill")
@@ -286,20 +330,26 @@ struct VideoStreamPreview: View {
         guard active, token == nil else { return }
         started = true
         failed = false
+        errorDetail = nil
+        copiedDiagnostic = false
         token = UUID()
     }
 
-    private func stop(failure: Bool = false) {
+    private func stop(failure: Bool = false, detail: String? = nil) {
         token = nil
         session?.stop()
         session = nil
         failed = failure
+        if failure, let detail { errorDetail = detail }
         preparing = false
     }
 
     private func open(_ id: UUID) async {
         guard token == id, !Task.isCancelled else { return }
-        guard active, let owner = workspace.link, let control = source.control else { stop(failure: true); return }
+        guard active, let owner = workspace.link, let control = source.control else {
+            stop(failure: true, detail: "preview: inactive or missing control")
+            return
+        }
         let lease = workspace.lease, generation = workspace.receptionGeneration
         let cache = workspace.automaticMediaToken
         func allowed() -> Bool {
@@ -307,24 +357,43 @@ struct VideoStreamPreview: View {
         }
         await workspace.yieldAutomaticMedia()
         guard allowed() else { if token == id { stop() }; return }
-        guard workspace.activeScopedSends == 0 else { stop(failure: true); return }
+        guard workspace.activeScopedSends == 0 else {
+            stop(failure: true, detail: "preview: busy with active transfer (\(workspace.activeScopedSends))")
+            return
+        }
         do {
             let stream = try await owner.openVideoStream(account: workspace.account, generation: generation, source: control)
             guard allowed() else { throw CancellationError() }
+            #if os(iOS)
+            if workspace.voiceDisplay == nil {
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                try? AVAudioSession.sharedInstance().setActive(true)
+            }
+            #endif
             let preview = try PreviewLoader(stream: stream, allowed: allowed)
             session = preview
             preparing = true
             preview.player.play()
             let deadline = ContinuousClock.now + .seconds(60)
             while allowed(), stream.isCurrent, let item = preview.player.currentItem {
-                if item.status == .failed || preview.player.status == .failed || preview.failed ||
-                    (preparing && ContinuousClock.now >= deadline) { throw NativeIssue.unavailable }
+                if item.status == .failed || preview.player.status == .failed || preview.failed {
+                    let detail = preview.lastErrorDetail
+                        ?? item.error?.localizedDescription
+                        ?? preview.player.error?.localizedDescription
+                        ?? "avplayer failed"
+                    throw VideoStreamOpenError(detail: detail)
+                }
+                if preparing && ContinuousClock.now >= deadline {
+                    throw VideoStreamOpenError(detail: "avplayer prepare timeout")
+                }
                 if preparing && item.status == .readyToPlay { preparing = false }
                 try await Task.sleep(for: .milliseconds(250))
             }
             if token == id { stop() }
+        } catch let err as VideoStreamOpenError {
+            if token == id { stop(failure: allowed() && !Task.isCancelled, detail: err.detail) }
         } catch {
-            if token == id { stop(failure: allowed() && !Task.isCancelled) }
+            if token == id { stop(failure: allowed() && !Task.isCancelled, detail: error.localizedDescription) }
         }
     }
 }

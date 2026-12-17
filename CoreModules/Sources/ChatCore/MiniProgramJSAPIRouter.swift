@@ -73,6 +73,18 @@ public final class MiniProgramDualRuntimeCoordinator {
             }
             lock.withLock { cloud = mode }
         }
+        private static let wechatCloudSupported: Set<String> = [
+            "cloud", "cloud.init", "cloud.Cloud", "cloud.CloudID",
+            "cloud.callFunction", "cloud.callContainer",
+            "cloud.database", "cloud.uploadFile", "cloud.downloadFile",
+            "cloud.getTempFileURL", "cloud.deleteFile",
+        ]
+        func setWeChatCloud(appID: String, env: String = "") {
+            let src = MiniProgramCloudAPI.source(env: env, appID: appID, snapshotWatch: false, wechatNative: true)
+            lock.withLock {
+                if cloud == nil { cloud = (src, Self.wechatCloudSupported) }
+            }
+        }
         func cloudSource() -> String? { lock.withLock { cloud?.source } }
         func supportsCloud(_ schema: String) -> Bool? { lock.withLock { cloud?.supported.contains(schema) } }
 
@@ -283,6 +295,7 @@ public final class MiniProgramDualRuntimeCoordinator {
     private var gameFingerprint: GameFingerprint?
     private var reentryFingerprint: GameFingerprint?
     private var gameStartupWatchdog: Task<Void, Never>?
+    private var gameDiagSeen = Set<String>()
     private var gameSurfaceDeadline: Task<Void, Never>?
     private var checkingGameSurface = false
     private var recheckGameSurface = false
@@ -294,7 +307,34 @@ public final class MiniProgramDualRuntimeCoordinator {
     private let gameButtons = MiniGameUserButton.Presenter()
     #endif
     private var cloud: MiniProgramCloud?
-    var cloudEnvironment: String? { cloud?.binding.endpoint.env }
+    private var wechatCloud: MiniProgramWeChatCloud?
+    var cloudEnvironment: String? { cloud?.binding.endpoint.env ?? wechatCloud?.envCache }
+    var isWeChatCloudActive: Bool { wechatCloud != nil }
+
+    @discardableResult
+    func configureWeChatCloud(
+        env: String = "",
+        transport: MiniProgramCloudHTTP = .live
+    ) -> Bool {
+        guard !isBooted, !isTornDown, cloud == nil, wechatCloud == nil else { return false }
+        let client = MiniProgramWeChatCloud(
+            env: env,
+            session: session,
+            files: fileSystem,
+            transport: transport,
+            bridge: bridgeHandler,
+            publishTransfer: { [weak self] info in
+                self?.serviceRuntime?.subscribeHandler(
+                    event: "onLtCloudTransfer", paramsJSON: Self.jsonString(info))
+            },
+            onDiagnostic: { [weak self] msg in
+                self?.appendDiagnostic(kind: "warn", message: msg)
+            }
+        )
+        wechatCloud = client
+        snapshot.setWeChatCloud(appID: session.launchInfo.appId, env: env)
+        return true
+    }
     var canReviewCloud: Bool {
         #if os(iOS)
         if let page = currentPage,
@@ -475,6 +515,8 @@ public final class MiniProgramDualRuntimeCoordinator {
 
     public var onChildReturnExtraData: (@MainActor ([String: Any]) -> Void)?
     public var onOpenChannels: ((String, [String: Any]) -> Void)?
+    public var onOpenWebURL: ((URL) -> Void)?
+    public var onOpenOfficialAccount: ((String) -> Void)?
     var canChooseAttachments = false
     private var attachmentChoice: CheckedContinuation<String?, Never>?
 
@@ -748,6 +790,11 @@ public final class MiniProgramDualRuntimeCoordinator {
             cfgObj["statusBarHeight"] = statusH
             cfgObj["theme"] = theme
             cfgObj["env"] = ["USER_DATA_PATH": "wxfile://usr"]
+            cfgObj["appContactInfo"] = Self.buildAppContactInfo(
+                metadata: session.metadata,
+                launchInfo: session.launchInfo,
+                existing: cfgObj["appContactInfo"]
+            )
 
             let spList = (cfgObj["subPackages"] as? [[String: Any]]) ?? (cfgObj["subpackages"] as? [[String: Any]]) ?? []
             let spRoots = spList.compactMap { ($0["root"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }.filter { !$0.isEmpty }
@@ -1135,6 +1182,8 @@ public final class MiniProgramDualRuntimeCoordinator {
         next.packageReadiness = readiness
         next.onChildReturnExtraData = onChildReturnExtraData
         next.onOpenChannels = onOpenChannels
+        next.onOpenWebURL = onOpenWebURL
+        next.onOpenOfficialAccount = onOpenOfficialAccount
         next.canChooseAttachments = canChooseAttachments
         #if os(macOS)
         next.usesPhoneViewForTesting = usesPhoneViewForTesting
@@ -1174,7 +1223,8 @@ public final class MiniProgramDualRuntimeCoordinator {
         let (vp, scale) = currentViewportAndDPR()
         snapshot.setMetrics(viewport: vp, pixelRatio: scale, theme: currentTheme(supportsDarkMode: false))
         refreshSystemStatus()
-        let sdk = configuration["SDKVersion"] as? String ?? ""
+        let rawSDK = (configuration["SDKVersion"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sdk = rawSDK.isEmpty ? "3.17.5" : rawSDK
         let version = configuration["envVersion"] as? String ?? "release"
         let appId = session.launchInfo.appId
         wxConfigDict = [
@@ -1234,6 +1284,9 @@ public final class MiniProgramDualRuntimeCoordinator {
             "device": buildDeviceInfoDict(event: "getDeviceInfo"),
             "window": buildWindowInfoDict(event: "getWindowInfo"),
             "menu": handleSyncJSAPI(event: "getMenuButtonBoundingClientRect", params: [:]) ?? [:],
+            "systemSetting": buildSystemSettingDict(event: "getSystemSetting"),
+            "appAuthorizeSetting": buildAppAuthorizeSettingDict(event: "getAppAuthorizeSetting"),
+            "battery": handleSyncJSAPI(event: "getBatteryInfoSync", params: [:]) ?? ["level": 100, "isCharging": false, "errMsg": "getBatteryInfoSync:ok"],
             "account": [
                 "miniProgram": ["appId": appId, "envVersion": version, "version": String(session.metadata.appVersion)]
             ],
@@ -1297,6 +1350,14 @@ public final class MiniProgramDualRuntimeCoordinator {
     private func awaitGameFrame(_ page: MiniProgramPageViewInstance) async -> RenderResult {
         var attempts = 0
         var last: MiniGameRuntime.FrameProbe?
+        var reportedDiags = Set<String>()
+        func collectRuntimeDiags() async {
+            if let items = try? await page.webView.evaluateJavaScript("globalThis.__ltGameDiag ? globalThis.__ltGameDiag() : []") as? [String] {
+                for item in items where reportedDiags.insert(item).inserted {
+                    appendDiagnostic(kind: "warn", message: "小游戏运行时异常：\(item)")
+                }
+            }
+        }
         while attempts < 60 {
             guard !isTornDown, !Task.isCancelled, currentPage === page, page.isLoaded else {
                 return .failed("小游戏启动已中止。")
@@ -1320,7 +1381,10 @@ public final class MiniProgramDualRuntimeCoordinator {
                         checkGameSurface(page)
                         return .paused
                     }
-                    if probe.status < 0 { return .failed(MiniGameRuntime.message(for: probe.status)) }
+                    if probe.status < 0 {
+                        await collectRuntimeDiags()
+                        return .failed(MiniGameRuntime.message(for: probe.status))
+                    }
                     if probe.status == 1 {
                         gameStartupWatchdog?.cancel()
                         gameStartupWatchdog = nil
@@ -1330,11 +1394,13 @@ public final class MiniProgramDualRuntimeCoordinator {
                     }
                     if attempts == 6 || attempts == 26 || attempts == 60 {
                         appendDiagnostic(kind: "info", message: "小游戏等待首帧：\(probe.summary)")
+                        await collectRuntimeDiags()
                     }
                 }
             }
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return .failed("小游戏启动已中止。") }
         }
+        await collectRuntimeDiags()
         return .failed(last?.timeout ?? "小游戏入口已执行，但未收到画布状态。")
     }
 
@@ -1373,7 +1439,8 @@ public final class MiniProgramDualRuntimeCoordinator {
         let entry = independent ? root ?? "__APP__" : "__APP__"
         let lazy = wxConfigDict["isLazyLoad"] as? Bool == true
         var attempts = 0
-        while attempts < 60 {
+        var waitTicks = 0
+        while attempts < 60 && waitTicks < 150 {
             guard currentPage === page, !isTornDown, !Task.isCancelled else { return .failed("页面切换已取消") }
             guard page.isLoaded, page.loadError == nil else { return .failed(page.loadError ?? "页面进程已停止") }
             if !canRestoreDocument {
@@ -1382,7 +1449,8 @@ public final class MiniProgramDualRuntimeCoordinator {
             }
             if !enteredBackground {
                 let epoch = visibilityEpoch
-                attempts += 1
+                waitTicks += 1
+                if inFlightSubPackages.isEmpty { attempts += 1 }
                 if !serviceEntries.contains(entry) {
                     let status = await serviceRuntime?.packageState(root:entry, lazy:lazy)
                     if epoch != visibilityEpoch || !canRestoreDocument { attempts -= 1; continue }
@@ -1423,7 +1491,12 @@ public final class MiniProgramDualRuntimeCoordinator {
             documentWasLost(page, missedPaint: true)
             return .paused
         }
-        return .failed(serviceEntries.contains(entry) ? "页面未能完成渲染，请重试或打开备用网页。" : "小程序服务入口未能启动，请重试。")
+        if serviceEntries.contains(entry) {
+            let diag = await page.renderDiagnostics()
+            appendDiagnostic(kind: "warn", message: "渲染超时诊断：\(diag)")
+            return .failed("页面未能完成渲染，请重试或打开备用网页。")
+        }
+        return .failed("小程序服务入口未能启动，请重试。")
     }
 
     private func monitorRender(_ page: MiniProgramPageViewInstance) {
@@ -1446,6 +1519,8 @@ public final class MiniProgramDualRuntimeCoordinator {
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        wechatCloud?.teardown()
+        wechatCloud = nil
         exitCheckpoint?.cancel()
         exitCheckpoint = nil
         saveWindow.cancel()
@@ -3327,18 +3402,27 @@ public final class MiniProgramDualRuntimeCoordinator {
         reply: @escaping @Sendable (String) -> Void
     ) -> String? {
         if event == "ltCloudOperation" {
-            guard paramsJSON.utf8.count <= 1_048_576 && callbackId > 0 else {
+            guard paramsJSON.utf8.count <= 5_242_880 && callbackId > 0 else {
                 return MiniProgramCloud.errorJSON(.invalid)
             }
             Task { @MainActor [weak self] in
-                guard let self, !self.isTornDown, !self.enteredBackground, let client = self.cloud, !client.binding.game else {
+                guard let self, !self.isTornDown, !self.enteredBackground else {
                     reply(MiniProgramCloud.errorJSON(.unavailable))
                     return
                 }
-                let result = await client.call(paramsJSON, callback: callbackId)
-                reply(
-                    self.cloud === client && !self.enteredBackground ? result : MiniProgramCloud.errorJSON(.interrupted)
-                )
+                if let client = self.cloud, !client.binding.game {
+                    let result = await client.call(paramsJSON, callback: callbackId)
+                    reply(
+                        self.cloud === client && !self.enteredBackground ? result : MiniProgramCloud.errorJSON(.interrupted)
+                    )
+                } else if let wc = self.wechatCloud {
+                    let result = await wc.call(paramsJSON, callback: callbackId)
+                    reply(
+                        self.wechatCloud === wc && !self.enteredBackground ? result : MiniProgramCloud.errorJSON(.interrupted)
+                    )
+                } else {
+                    reply(MiniProgramCloud.errorJSON(.unavailable))
+                }
             }
             return nil
         }
@@ -3386,6 +3470,15 @@ public final class MiniProgramDualRuntimeCoordinator {
         let params: [String: Any]
         if isMiniGame {
             guard !isTornDown, let page = currentPage, page.webviewId == webviewId else { return }
+            if event == "ltGameDiag" {
+                if callbackId == 0, paramsJSON.utf8.count <= 512, gameDiagSeen.count < 20,
+                   let obj = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) as? [String: Any],
+                   let msg = obj["message"] as? String, !msg.isEmpty, msg.count <= 160,
+                   gameDiagSeen.insert(msg).inserted {
+                    appendDiagnostic(kind: "warn", message: "小游戏运行日志：\(msg)")
+                }
+                return
+            }
             if event == "ltGameSurfaceChanged" {
                 if callbackId == 0, paramsJSON == "{}" { checkGameSurface(page) }
                 return
@@ -3408,7 +3501,7 @@ public final class MiniProgramDualRuntimeCoordinator {
                 }
                 return
             }
-            guard !enteredBackground, callbackId > 0, paramsJSON.utf8.count <= 2 * 1024 * 1024,
+            guard !enteredBackground, callbackId > 0, paramsJSON.utf8.count <= 48 * 1024 * 1024,
                 MiniGameRuntime.allows(event),
                 let fields = try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8)) as? [String: Any],
                 fields["storageId"] == nil,
@@ -3916,7 +4009,16 @@ public final class MiniProgramDualRuntimeCoordinator {
                 if event == "loadLibFiles" {
                     script = try? await MiniProgramPublicLibStore.shared.loadText(
                         name: path, sessionId: session.sessionId, assetLoader: assetLoader)
-                } else { script = await loadAssetText(path: path) }
+                } else {
+                    if let loaded = await loadAssetText(path: path) {
+                        script = loaded
+                    } else if let modName = snapshot.matchUnloadedSubPackage(for: path),
+                              await deliverModule(modName), !isTornDown, !Task.isCancelled {
+                        script = await loadAssetText(path: path)
+                    } else {
+                        script = nil
+                    }
+                }
                 budget -= script?.utf8.count ?? 0
                 guard budget >= 0, event != "loadLibFiles" || script != nil else {
                     reply(Self.jsonString(["errMsg": "\(event):fail cannot load script"]))
@@ -3927,6 +4029,7 @@ public final class MiniProgramDualRuntimeCoordinator {
             guard let scripts = MiniProgramScriptBatch.resolve(
                 paths, sources: sources, layer: .view, loadedEntries: event == "loadJsFiles" ? page.loadedViewEntries : []
             ) else {
+                appendDiagnostic(kind: "warn", message: "loadJsFiles 解析失败：\(paths.prefix(4).joined(separator: ", "))")
                 reply(Self.jsonString(["errMsg": "\(event):fail cannot load script"]))
                 return
             }
@@ -4049,16 +4152,28 @@ public final class MiniProgramDualRuntimeCoordinator {
                 success = await transition(type: event, url: params["url"] as? String ?? "", routeId: id)
             }
             reply(Self.jsonString(["errMsg": success ? "\(event):ok" : "\(event):fail page unavailable"]))
-        case "navigateToMiniProgram", "openEmbeddedMiniProgram":
+        case "navigateToMiniProgram", "openEmbeddedMiniProgram", "navigateToMiniProgramDirectly", "sdk_navigateToMiniProgram":
             let targetAppId = (params["appId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if targetAppId.range(of: "^wx[0-9a-fA-F]{16}$", options: .regularExpression) != nil,
+            let rawUser = ((params["userName"] ?? params["username"]) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let normUser = (!rawUser.isEmpty && !rawUser.hasSuffix("@app") && rawUser.hasPrefix("gh_")) ? "\(rawUser)@app" : rawUser
+            let isAppIdValid = targetAppId.range(of: "^wx[0-9a-fA-F]{16}$", options: .regularExpression) != nil
+            let isUserValid = normUser.hasPrefix("gh_")
+            if targetAppId == session.launchInfo.appId,
+               let inAppPath = (params["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !inAppPath.isEmpty {
+                let ok = await navigateTo(url: inAppPath)
+                reply(Self.jsonString(["errMsg": ok ? "\(event):ok" : "\(event):fail page unavailable"]))
+                return
+            }
+            if (isAppIdValid || isUserValid),
                targetAppId != session.launchInfo.appId, state.childLaunch == nil,
                state.embeddedChildLaunch == nil, childReturn == nil, permissions.canPrompt, !enteredBackground,
                canRestoreDocument, let source = currentPage, source.isLoaded,
                webviewId == 0 || webviewId == source.webviewId {
                 let phase = visibilityEpoch
+                let labelTarget = isAppIdValid ? targetAppId : normUser
                 guard await permissions.ask(title: "打开其他小程序",
-                    message: "「\(session.launchInfo.displayTitle)」将跳转至 \(targetAppId)。",
+                    message: "「\(session.launchInfo.displayTitle)」将跳转至 \(labelTarget)。",
                     allow: "打开", deny: "取消"), phase == visibilityEpoch, !enteredBackground,
                       canRestoreDocument, currentPage === source, source.isLoaded, !Task.isCancelled else {
                     reply(Self.jsonString(["errMsg": "\(event):fail cancel"]))
@@ -4068,9 +4183,11 @@ public final class MiniProgramDualRuntimeCoordinator {
                 let extraMap = extraRaw.reduce(into: [String: String]()) { $0[$1.key] = "\($1.value)" }
                 let isEmbedded = (event == "openEmbeddedMiniProgram")
                 let returnID = UUID()
+                let resolvedRefId = isAppIdValid ? targetAppId : normUser
                 let childItem = MiniProgramRuntimeState.ChildLaunchItem(
                     launch: MiniProgramLaunchInfo(
                         appId: targetAppId,
+                        username: normUser.isEmpty ? nil : normUser,
                         pagePath: params["path"] as? String,
                         scene: 1037,
                         referrerInfo: MiniProgramReferrerInfo(appId: session.launchInfo.appId, extraData: extraMap),
@@ -4081,11 +4198,11 @@ public final class MiniProgramDualRuntimeCoordinator {
                     onReturnExtraData: { [weak self] returnedExtra in
                         guard let self, !self.isTornDown else { return }
                         guard let pending = self.childReturn, pending.id == returnID,
-                              pending.appId == targetAppId, pending.extra == nil else { return }
-                        self.childReturn = (returnID, targetAppId, returnedExtra)
+                              pending.appId == resolvedRefId, pending.extra == nil else { return }
+                        self.childReturn = (returnID, resolvedRefId, returnedExtra)
                     }
                 )
-                childReturn = (returnID, targetAppId, nil)
+                childReturn = (returnID, resolvedRefId, nil)
                 notifyAppBackground()
                 if isEmbedded {
                     state.embeddedChildLaunch = childItem
@@ -4094,6 +4211,7 @@ public final class MiniProgramDualRuntimeCoordinator {
                 }
                 reply(Self.jsonString(["errMsg": "\(event):ok"]))
             } else {
+                showHostNotice("无法打开目标小程序", token: token, webviewId: webviewId)
                 reply(Self.jsonString(["errMsg": "\(event):fail missing appId"]))
             }
         case "navigateBackMiniProgram":
@@ -5761,7 +5879,7 @@ public final class MiniProgramDualRuntimeCoordinator {
                 return
             }
             state.shareRequest = request
-        case "getPrivacySetting", "requirePrivacyAuthorize", "openPrivacyContract", "private_openUrl":
+        case "getPrivacySetting", "requirePrivacyAuthorize", "openPrivacyContract":
             guard let guide = await permissions.privacyGuide(), !isTornDown, !enteredBackground else {
                 reply(Self.jsonString(["errMsg":"\(event):fail verified privacy guide unavailable"]))
                 return
@@ -5781,8 +5899,7 @@ public final class MiniProgramDualRuntimeCoordinator {
                 }
                 return
             }
-            guard event == "openPrivacyContract" || params["url"] as? String == guide.url.absoluteString,
-                  await permissions.ask(title: "查看隐私保护指引",
+            guard await permissions.ask(title: "查看隐私保护指引",
                       message: "将在浏览器中打开\(guide.title)（\(guide.url.host ?? "")）。打开不代表同意。",
                       allow: "查看", deny: "取消"), !isTornDown, !enteredBackground else {
                 reply(Self.jsonString(["errMsg":"\(event):fail cancel or unverified URL"])); return
@@ -5795,6 +5912,104 @@ public final class MiniProgramDualRuntimeCoordinator {
             let opened = false
             #endif
             reply(Self.jsonString(["errMsg":opened ? "\(event):ok" : "\(event):fail cannot open guide"]))
+        case "private_openUrl":
+            if let guide = await permissions.privacyGuide(),
+               params["url"] as? String == guide.url.absoluteString {
+                guard !isTornDown, !enteredBackground, permissions.canPrompt,
+                      await permissions.ask(title: "查看隐私保护指引",
+                          message: "将在浏览器中打开\(guide.title)（\(guide.url.host ?? "")）。打开不代表同意。",
+                          allow: "查看", deny: "取消"), !isTornDown, !enteredBackground else {
+                    reply(#"{"errMsg":"private_openUrl:fail cancel or unverified URL"}"#)
+                    return
+                }
+                #if canImport(UIKit)
+                let opened = await UIApplication.shared.open(guide.url)
+                #elseif canImport(AppKit)
+                let opened = NSWorkspace.shared.open(guide.url)
+                #else
+                let opened = false
+                #endif
+                reply(Self.jsonString(["errMsg": opened ? "private_openUrl:ok" : "private_openUrl:fail cannot open guide"]))
+                return
+            }
+            if let url = Self.extractHTTPURL(params), !isTornDown, !enteredBackground {
+                let ok = await openExternalWebURL(url)
+                reply(Self.jsonString(["errMsg": ok ? "private_openUrl:ok" : "private_openUrl:fail cannot open url"]))
+            } else {
+                showHostNotice("无效网页链接，无法打开", token: token, webviewId: webviewId)
+                reply(#"{"errMsg":"private_openUrl:fail invalid url"}"#)
+            }
+        case "openUrl", "openWebViewUseFastLoad", "pushNativeWebView", "openOfficialAccountArticle", "openUrlByExtBrowser",
+             "openUrlByExtBrowser2", "openUrlByExtBrowser3", "saaaOpenUrl", "innerOpenPageLink":
+            guard !isTornDown, !enteredBackground, let url = Self.extractHTTPURL(params) else {
+                showHostNotice("无效网页链接，无法打开", token: token, webviewId: webviewId)
+                reply(Self.jsonString(["errMsg": "\(event):fail invalid url"]))
+                return
+            }
+            let ok = await openExternalWebURL(url)
+            if !ok { showHostNotice("无法打开网页", token: token, webviewId: webviewId) }
+            reply(Self.jsonString(["errMsg": ok ? "\(event):ok" : "\(event):fail cannot open url"]))
+        case "openBusinessView":
+            let businessType = (params["businessType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !businessType.isEmpty, !isTornDown, !enteredBackground, canRestoreDocument else {
+                reply(#"{"errMsg":"openBusinessView:fail invalid businessType"}"#)
+                return
+            }
+            let res = await bridgeHandler(session.sessionId, "openBusinessView", rawParamsJSON)
+            let obj = MiniProgramHostPermissions.object(res.resultJSON) ?? [:]
+            let targetAppId = (obj["appId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let samePath = ((obj["pathAndQuery"] as? String)?.isEmpty == false ? (obj["pathAndQuery"] as? String) : (obj["path"] as? String)) ?? ""
+            if res.ok, targetAppId == session.launchInfo.appId, !samePath.isEmpty, !isTornDown, !enteredBackground {
+                let ok = await navigateTo(url: samePath)
+                reply(Self.jsonString(["errMsg": ok ? "openBusinessView:ok" : "openBusinessView:fail page unavailable"]))
+            } else if res.ok,
+               targetAppId.range(of: "^wx[0-9a-fA-F]{16}$", options: .regularExpression) != nil,
+               targetAppId != session.launchInfo.appId,
+               state.childLaunch == nil, state.embeddedChildLaunch == nil {
+                let extraRaw = params["extraData"] as? [String: Any] ?? [:]
+                let extraMap = extraRaw.reduce(into: [String: String]()) { $0[$1.key] = "\($1.value)" }
+                let path = ((obj["pathAndQuery"] as? String)?.isEmpty == false ? (obj["pathAndQuery"] as? String) : (obj["path"] as? String))
+                let child = MiniProgramLaunchInfo(
+                    appId: targetAppId,
+                    pagePath: path,
+                    scene: 1037,
+                    referrerInfo: MiniProgramReferrerInfo(appId: session.launchInfo.appId, extraData: extraMap),
+                    accountUsername: session.launchInfo.accountUsername,
+                    accountDisplayName: session.launchInfo.accountDisplayName
+                )
+                notifyAppBackground()
+                state.childLaunch = MiniProgramRuntimeState.ChildLaunchItem(launch: child, isEmbedded: false)
+                reply(#"{"errMsg":"openBusinessView:ok"}"#)
+            } else if let url = Self.extractHTTPURL(obj) ?? Self.extractHTTPURL(params) {
+                let ok = await openExternalWebURL(url)
+                reply(Self.jsonString(["errMsg": ok ? "openBusinessView:ok" : "openBusinessView:fail cannot open url"]))
+            } else {
+                appendDiagnostic(kind: "warn", message: "openBusinessView(\(businessType)): 仅支持微信官方内置页面")
+                showHostNotice("该功能（\(businessType)）为微信原生页面，请在微信官方客户端查看", token: token, webviewId: webviewId)
+                reply(res.ok ? #"{"errMsg":"openBusinessView:fail unsupported"}"# : res.resultJSON)
+            }
+        case "openBizProfile", "openOfficialAccountProfile", "openOfficialAccountChat":
+            let username = ((params["username"] ?? params["userName"]) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !username.isEmpty, let onOpenOfficialAccount {
+                onOpenOfficialAccount(username)
+                reply(Self.jsonString(["errMsg": "\(event):ok"]))
+            } else {
+                showHostNotice("暂不支持打开该公众号主页", token: token, webviewId: webviewId)
+                reply(Self.jsonString(["errMsg": "\(event):fail unavailable"]))
+            }
+        case "openLiteApp", "openWCPaySpecificView", "jumpToWCPayMessage",
+             "openOfflinePayView", "openHKOfflinePayView", "openWCPayCardList",
+             "openWCPayLQTDetail", "openWCPayLQTSave", "openWCPayLQTDepositPlan",
+             "openWCPayLQTDepositPlanAdd", "launchApplication", "launchApplicationDirectly",
+             "openCard", "openECAddCardView":
+            if let url = Self.extractHTTPURL(params), !isTornDown, !enteredBackground {
+                let ok = await openExternalWebURL(url)
+                reply(Self.jsonString(["errMsg": ok ? "\(event):ok" : "\(event):fail cannot open url"]))
+            } else {
+                appendDiagnostic(kind: "warn", message: "原生跳转受限: \(event)")
+                showHostNotice("该功能为微信原生支付/LiteApp页面，请在微信官方客户端查看", token: token, webviewId: webviewId)
+                reply(Self.jsonString(["errMsg": "\(event):fail unsupported"]))
+            }
         case "openAddress", "chooseAddress":
             let owner = webviewId == 0 ? currentPage?.webviewId : webviewId
             guard let owner, let table = await MiniProgramRegions.load(), owner == currentPage?.webviewId,
@@ -5906,7 +6121,130 @@ public final class MiniProgramDualRuntimeCoordinator {
         // Remaining methods are handled by the session-bound Rust bridge.
         default:
             let res = await bridgeHandler(session.sessionId, event, rawParamsJSON)
+            let lowered = event.lowercased()
+            if !res.ok, res.resultJSON.contains("unsupported bridge method"),
+               ["open", "jump", "navigate", "launch", "pay", "bill", "liteapp"].contains(where: { lowered.contains($0) }) {
+                appendDiagnostic(kind: "warn", message: "未支持的跳转接口: \(event)")
+                showHostNotice("暂不支持该页面跳转（\(event)）", token: token, webviewId: webviewId)
+            }
             reply(res.resultJSON)
+        }
+    }
+
+    static func buildAppContactInfo(
+        metadata: MiniProgramMetadata,
+        launchInfo: MiniProgramLaunchInfo,
+        existing: Any? = nil
+    ) -> [String: Any] {
+        var appContactInfo = (existing as? [String: Any]) ?? [:]
+        var stablePassThrough = (appContactInfo["stablePassThroughInfo"] as? [String: Any]) ?? [:]
+        if let raw = metadata.stablePassThroughInfoJson?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let data = raw.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in parsed where stablePassThrough[k] == nil {
+                stablePassThrough[k] = v
+            }
+        }
+
+        var mergedDomains: [String] = []
+        var seen = Set<String>()
+        func appendHost(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let host: String
+            if trimmed.contains("://"), let parsed = URL(string: trimmed)?.host {
+                host = parsed.lowercased()
+            } else {
+                host = trimmed.split(separator: "/", maxSplits: 1).first.map(String.init)?.lowercased() ?? ""
+            }
+            guard !host.isEmpty, seen.insert(host).inserted else { return }
+            mergedDomains.append(host)
+        }
+
+        for entry in (stablePassThrough["wxa_open_url_domain_list"] as? [String]) ?? [] {
+            appendHost(entry)
+        }
+        for entry in metadata.openUrlDomains ?? [] {
+            appendHost(entry)
+        }
+        for entry in metadata.bizDomains ?? [] {
+            appendHost(entry)
+        }
+        if !launchInfo.isBuiltInDemo && launchInfo.localWxapkgBase64 == nil {
+            for host in [
+                "tenpay.wechatpay.cn",
+                "payapp.wechatpay.cn",
+                "wx.tenpay.com",
+                "payapp.weixin.qq.com",
+                "pay.weixin.qq.com",
+                "mp.weixin.qq.com",
+                "kf.qq.com",
+                "weixin110.qq.com",
+                "support.weixin.qq.com",
+                "channels.weixin.qq.com",
+                "game.weixin.qq.com"
+            ] {
+                appendHost(host)
+            }
+        }
+        stablePassThrough["wxa_open_url_domain_list"] = mergedDomains
+        appContactInfo["stablePassThroughInfo"] = stablePassThrough
+        return appContactInfo
+    }
+
+    private static func extractHTTPURL(_ params: [String: Any], depth: Int = 0) -> URL? {
+        func http(_ raw: String?) -> URL? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+            let decoded = raw.removingPercentEncoding ?? raw
+            for candidate in [raw, decoded] {
+                if let url = URL(string: candidate), let scheme = url.scheme?.lowercased(),
+                   scheme == "http" || scheme == "https", url.host?.isEmpty == false { return url }
+            }
+            return nil
+        }
+        let urlKeys = ["url", "link", "webUrl", "fallbackUrl", "defaultUrl", "redirect_url", "redirectUrl", "h5Url", "jumpUrl"]
+        for key in urlKeys {
+            if let url = http(params[key] as? String) { return url }
+        }
+        // Query strings such as `url=https%3A%2F%2F...` inside query / liteAppQuery / path.
+        for key in ["query", "liteAppQuery", "path", "pathAndQuery", "queryString"] {
+            guard let raw = params[key] as? String, !raw.isEmpty else { continue }
+            let query = raw.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).last.map(String.init) ?? raw
+            for pair in query.split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1).map(String.init)
+                guard kv.count == 2, urlKeys.contains(kv[0]) else { continue }
+                if let url = http(kv[1]) { return url }
+            }
+        }
+        guard depth < 2 else { return nil }
+        for key in ["extraData", "data", "jumpInfo"] {
+            if let nested = params[key] as? [String: Any], let url = extractHTTPURL(nested, depth: depth + 1) { return url }
+        }
+        return nil
+    }
+
+    private func openExternalWebURL(_ url: URL) async -> Bool {
+        if let onOpenWebURL {
+            onOpenWebURL(url)
+            return true
+        }
+        #if canImport(UIKit)
+        return await UIApplication.shared.open(url)
+        #elseif canImport(AppKit)
+        return NSWorkspace.shared.open(url)
+        #else
+        return false
+        #endif
+    }
+
+    private func showHostNotice(_ message: String, token: String, webviewId: Int) {
+        guard !enteredBackground, !isTornDown else { return }
+        if let page = currentPage {
+            displayToast(message, icon: "none", mask: false, duration: 2200,
+                         owner: .init(token, page.webviewId, webviewId, [:]))
+        } else {
+            state.toastText = message
         }
     }
 
@@ -6277,6 +6615,9 @@ public final class MiniProgramDualRuntimeCoordinator {
             assetLoader: assetLoader,
             fileSystem: fileSystem,
             networkManager: networkManager,
+            cloudResolver: { [weak self] cloudID in
+                await self?.wechatCloud?.resolveCloudURL(cloudID)
+            },
             onViewInvoke: { [weak self] wvId, event, paramsJSON, cbId in
                 guard let source = self?.findPage(webviewId: wvId) else { return }
                 Task { @MainActor [weak self, weak source] in
@@ -6419,9 +6760,26 @@ public final class MiniProgramDualRuntimeCoordinator {
         }
         let mod = (obj["moduleName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackModuleName
         if let pageConfigs = obj["pageConfigs"] as? [String: Any], !pageConfigs.isEmpty {
+            func forceWebview(_ dict: [String: Any]) -> [String: Any] {
+                var out = dict
+                if let r = out["renderer"] as? String, r == "skyline" {
+                    out["renderer"] = "webview"
+                } else if let r = out["renderer"] as? [String: Any], r["default"] as? String == "skyline" {
+                    out["renderer"] = "webview"
+                }
+                return out
+            }
             var existingPages = wxConfigDict["page"] as? [String: Any] ?? [:]
             for (k, v) in pageConfigs {
-                existingPages[k] = v
+                if var pageDict = v as? [String: Any] {
+                    pageDict = forceWebview(pageDict)
+                    if let win = pageDict["window"] as? [String: Any] {
+                        pageDict["window"] = forceWebview(win)
+                    }
+                    existingPages[k] = pageDict
+                } else {
+                    existingPages[k] = v
+                }
             }
             wxConfigDict["page"] = existingPages
         }
@@ -6964,11 +7322,12 @@ public final class MiniProgramDualRuntimeCoordinator {
             "windowHeight": winH,
             "statusBarHeight": safeTop,
             "language": "zh_CN",
-            "version": "8.0.50",
+            "version": "8.0.81",
             "system": sysName,
             "platform": platformName,
             "fontSizeSetting": 16,
             "SDKVersion": "3.17.5",
+            "benchmarkLevel": 50,
             "enableDebug": device.enableDebug,
             "host": ["env": "WeChat"],
             "albumAuthorized": m.albumAuth,
@@ -7013,6 +7372,7 @@ public final class MiniProgramDualRuntimeCoordinator {
             "system": sysName,
             "platform": platformName,
             "cpuType": "Apple",
+            "benchmarkLevel": 50,
             "memorySize": Int(ProcessInfo.processInfo.physicalMemory / 1_048_576)
         ]
     }
@@ -7058,7 +7418,7 @@ public final class MiniProgramDualRuntimeCoordinator {
             "enableDebug": device.enableDebug,
             "host": ["env": "WeChat"],
             "language": "zh_CN",
-            "version": "8.0.50",
+            "version": "8.0.81",
             "theme": m.theme,
             "fontSizeSetting": 16
         ]

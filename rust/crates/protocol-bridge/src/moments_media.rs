@@ -83,6 +83,13 @@ pub(crate) struct Job {
     )>,
     preview: bool,
     lease: wechat_protocol::AccountLease,
+    sns_cdn: Option<(
+        wechat_protocol::moments::SnsMediaSource,
+        wechat_protocol::moments::SnsDownloadTarget,
+        Arc<wechat_ext_rpc::ExtensionRpcSession>,
+        wechat_protocol::transport::ProtocolTransport,
+        Option<Arc<AtomicBool>>,
+    )>,
 }
 impl Job {
     pub fn new(
@@ -98,7 +105,19 @@ impl Job {
             comment_emoji: None,
             preview,
             lease,
+            sns_cdn: None,
         }
+    }
+    pub fn with_sns_cdn(
+        mut self,
+        source: wechat_protocol::moments::SnsMediaSource,
+        target: wechat_protocol::moments::SnsDownloadTarget,
+        rpc: Arc<wechat_ext_rpc::ExtensionRpcSession>,
+        transport: wechat_protocol::transport::ProtocolTransport,
+        direct_cdn: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        self.sns_cdn = Some((source, target, rpc, transport, direct_cdn));
+        self
     }
     pub fn channels(
         tickets: Arc<crate::channels_playback::TicketCache>,
@@ -116,6 +135,7 @@ impl Job {
             preview: false,
             lease,
             profile,
+            sns_cdn: None,
         }
     }
     pub fn comment_emoji(
@@ -132,6 +152,7 @@ impl Job {
             comment_emoji: Some((emoji, client, http)),
             preview: false,
             lease,
+            sns_cdn: None,
         }
     }
     pub fn current(&self) -> bool {
@@ -196,6 +217,21 @@ impl Job {
                     .await
                     .map_err(|_| Failure::new("media_transport", "body"))?
             } else if let Some(source) = &self.source {
+                if let Some((cdn_src, target, rpc, transport, direct_cdn)) = &self.sns_cdn {
+                    if let Some(bytes) = download_sns_cdn(
+                        cdn_src,
+                        *target,
+                        rpc,
+                        transport,
+                        direct_cdn.as_ref(),
+                        &self.lease,
+                        &current,
+                    )
+                    .await?
+                    {
+                        return Ok(bytes);
+                    }
+                }
                 crate::native_transport::moments_get(source, cap, &self.profile).await
             } else {
                 Err(Failure::new("media_no_source", "url"))
@@ -487,6 +523,89 @@ async fn try_emoji_sources(
         }
     }
     Err(last_error)
+}
+
+async fn download_sns_cdn(
+    cdn_src: &wechat_protocol::moments::SnsMediaSource,
+    target: wechat_protocol::moments::SnsDownloadTarget,
+    rpc: &Arc<wechat_ext_rpc::ExtensionRpcSession>,
+    transport: &wechat_protocol::transport::ProtocolTransport,
+    direct_cdn: Option<&Arc<AtomicBool>>,
+    lease: &wechat_protocol::AccountLease,
+    current: &(impl Fn() -> bool + Send + Sync),
+) -> Result<Option<Vec<u8>>, Failure> {
+    use wechat_protocol::moments::{self, SnsDownloadCarrier, SnsDownloadTarget};
+    if !current() {
+        return Err(SessionError::Terminal.into());
+    }
+    let fence = || {
+        anyhow::ensure!(current(), "Moments CDN scope ended");
+        Ok(())
+    };
+    let (scene, file_type) = if target == SnsDownloadTarget::VideoThumb {
+        (150, 20205)
+    } else {
+        (moments::SNS_VIDEO_APP_TYPE, moments::SNS_VIDEO_FILE_TYPE)
+    };
+    let reply = rpc
+        .cdn_bootstrap_guarded(
+            |state, raw| {
+                let routes = moments::decode_sns_cdn_routes(raw, state)?;
+                if moments::sns_download_carrier(&routes, cdn_src, target)
+                    != SnsDownloadCarrier::Cdn
+                {
+                    return Ok(None);
+                }
+                let config = wechat_ext_moments::decode_sns_download_cdn_config(
+                    raw,
+                    state,
+                    wechat_ext_moments::SnsNormalCdnRoute {
+                        app_protocol: 3,
+                        scene,
+                        file_type,
+                        operation: 2,
+                    },
+                )?;
+                Ok(Some((routes, config)))
+            },
+            &fence,
+        )
+        .await;
+    if !current() {
+        return Err(SessionError::Terminal.into());
+    }
+    let (routes, config) = match reply {
+        Ok(Some(pair)) => pair,
+        _ => return Ok(None),
+    };
+    let scope = direct_cdn.map(|allowed| {
+        let lease = lease.clone();
+        let allowed = allowed.clone();
+        Arc::new(move || lease.current() && allowed.load(Ordering::Acquire))
+            as crate::native_transport::CdnFence
+    });
+    let Ok(streams) =
+        crate::native_transport::bind_sns_cdn_download_streams(&config, transport, scope)
+    else {
+        return Ok(None);
+    };
+    let cdn_fut = moments::download_sns_video_cdn(
+        &routes,
+        cdn_src,
+        target,
+        streams.as_ref(),
+        transport.http.as_ref(),
+        transport.clock.as_ref(),
+    );
+    let wait = std::time::Duration::from_secs(if target == SnsDownloadTarget::VideoThumb {
+        30
+    } else {
+        120
+    });
+    match tokio::time::timeout(wait, cdn_fut).await {
+        Ok(Ok((reply, _))) => Ok(reply.into_plain().ok()),
+        _ => Ok(None),
+    }
 }
 
 async fn fetch_comment_emoji(

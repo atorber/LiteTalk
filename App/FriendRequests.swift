@@ -1,13 +1,75 @@
 import Foundation
 
-struct FriendDiscovery: Codable, Equatable {
+struct FriendDiscovery: Codable, Equatable, Hashable, Sendable {
     let query: String
     let peer: String
     let reference: String?
     let validForSeconds: UInt32
+    var nickname: String? = nil
+    var alias: String? = nil
+    var avatarUrl: String? = nil
+    var sex: Int? = nil
+    var province: String? = nil
+    var city: String? = nil
+    var country: String? = nil
+    var signature: String? = nil
+    var verifyFlag: UInt32? = nil
+    var verifyInfo: String? = nil
+    var matchType: UInt32? = nil
+    var scene: UInt32? = nil
+    var isOpenIM: Bool? = nil
+    var openIMAppId: String? = nil
+    var popupInfoMsg: String? = nil
+    var candidates: [FriendDiscovery]? = nil
+
+    var allCandidates: [FriendDiscovery] {
+        if let candidates, !candidates.isEmpty {
+            return candidates
+        }
+        return [self]
+    }
+
+    var displayName: String {
+        let trimmed = nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty { return trimmed }
+        if let alias = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+            return alias
+        }
+        return peer
+    }
+
+    var regionText: String? {
+        let parts = [country, province, city]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " ")
+    }
+
+    var isWeCom: Bool { isOpenIM == true || peer.hasSuffix("@openim") }
+
+    var isOfficialAccount: Bool {
+        peer.hasPrefix("gh_") || ((verifyFlag ?? 0) & 0x8) != 0
+    }
+
+    var sourceDescription: String {
+        switch scene ?? (matchType == 2 ? 15 : matchType == 1 ? 1 : 3) {
+        case 15: return AppLanguage.text("通过搜索手机号")
+        case 1: return AppLanguage.text("通过搜索 QQ 号")
+        case 17: return AppLanguage.text("通过名片分享")
+        default: return AppLanguage.text("通过搜索微信号")
+        }
+    }
 
     var isValid: Bool {
-        guard Self.validIdentity(query), Self.validIdentity(peer) else { return false }
+        if let candidates, !candidates.isEmpty {
+            return Self.validQuery(query) && candidates.allSatisfy { $0.isSingleValid }
+        }
+        return isSingleValid
+    }
+
+    private var isSingleValid: Bool {
+        guard Self.validQuery(query), Self.validIdentity(peer) else { return false }
         guard let reference else { return validForSeconds == 0 }
         return validForSeconds == 600 && Self.targetKey(peer) != nil && reference.utf8.count == 32 &&
             reference.utf8.allSatisfy { Self.idByte($0) }
@@ -18,7 +80,22 @@ struct FriendDiscovery: Codable, Equatable {
     }
 
     static func validQuery(_ value: String) -> Bool {
-        validIdentity(value) && value.utf8.allSatisfy(idByte)
+        guard validIdentity(value) else { return false }
+        let body = value.hasPrefix("+") ? Substring(value.dropFirst()) : Substring(value)
+        return !body.isEmpty && body.utf8.allSatisfy(idByte)
+    }
+
+    static func normalizeQuery(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+        let strippedSpaces = trimmed.replacingOccurrences(of: " ", with: "")
+        let plusCount = strippedSpaces.filter { $0 == "+" }.count
+        let looksPhone = strippedSpaces.allSatisfy { $0.isASCII && ($0.isNumber || $0 == "+" || $0 == "-") }
+            && plusCount <= 1 && (!strippedSpaces.contains("+") || strippedSpaces.hasPrefix("+"))
+        if looksPhone {
+            return strippedSpaces.replacingOccurrences(of: "-", with: "")
+        }
+        return trimmed
     }
 
     static func targetKey(_ peer: String) -> String? {
@@ -66,7 +143,7 @@ struct FriendPrivacy: Codable, Equatable, Sendable {
 }
 
 enum FriendRequestOutcome: String, Codable, Equatable {
-    case submitting, accepted, added, rejected, notSubmitted, needsReview
+    case submitting, accepted, added, rejected, declined, notSubmitted, needsReview
 
     var blocksAnotherRequest: Bool {
         self == .submitting || self == .accepted || self == .added || self == .needsReview
@@ -78,6 +155,7 @@ enum FriendRequestOutcome: String, Codable, Equatable {
         case .accepted: AppLanguage.text("微信已接受申请，等待对方处理")
         case .added: AppLanguage.text("微信已确认添加，联系人资料以通讯录同步为准。")
         case .rejected: AppLanguage.text("微信未接受申请")
+        case .declined: AppLanguage.text("已拒绝好友申请")
         case .notSubmitted: AppLanguage.text("申请未提交")
         }
     }
@@ -108,6 +186,9 @@ final class FriendRequestJournal {
         let submittedAt: UInt32
         var outcome: FriendRequestOutcome
         var reviewFingerprint: String? = nil
+        var nickname: String? = nil
+        var avatarURL: String? = nil
+        var greeting: String? = nil
 
         var id: String { operation }
         var key: String? { FriendDiscovery.targetKey(peer) }
@@ -177,13 +258,21 @@ final class FriendRequestJournal {
         records.first { $0.operation == operation && $0.reviewFingerprint != nil }
     }
 
-    func begin(peer: String, reviewed: ReviewedFriendSend? = nil, now: Date = Date()) throws -> Record {
+    func begin(peer: String, reviewed: ReviewedFriendSend? = nil,
+               nickname: String? = nil, avatarURL: String? = nil, greeting: String? = nil,
+               now: Date = Date()) throws -> Record {
         let stamp = now.timeIntervalSince1970.rounded(.down)
         guard let key = FriendDiscovery.targetKey(peer), key != account.lowercased(),
               record(for: peer)?.outcome.blocksAnotherRequest != true,
               stamp.isFinite, (1...Double(UInt32.max)).contains(stamp) else { throw FriendIssue.unavailable }
+        let trimmedNick = nickname?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAvatar = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGreeting = greeting?.trimmingCharacters(in: .whitespacesAndNewlines)
         let record = Record(operation: reviewed?.operation ?? UUID().uuidString.lowercased(), peer: peer,
-                            submittedAt: UInt32(stamp), outcome: .submitting, reviewFingerprint: reviewed?.fingerprint)
+                            submittedAt: UInt32(stamp), outcome: .submitting, reviewFingerprint: reviewed?.fingerprint,
+                            nickname: (trimmedNick?.isEmpty == false) ? trimmedNick : nil,
+                            avatarURL: (trimmedAvatar?.isEmpty == false) ? trimmedAvatar : nil,
+                            greeting: (trimmedGreeting?.isEmpty == false) ? trimmedGreeting : nil)
         let remainder = records.filter { $0.key != key || $0.reviewFingerprint != nil }
         guard remainder.count < 512, TextDelivery.protocolID(for: record.operation) != 0,
               !records.contains(where: { $0.operation == record.operation }) else { throw FriendIssue.unavailable }
@@ -220,7 +309,7 @@ enum FriendRequestDirection: String, Codable, CaseIterable, Identifiable {
     var id: Self { self }
 
     func includes(_ event: IncomingFriendEvent) -> Bool {
-        self == .all || event.incoming == (self == .incoming)
+        self == .all || event.effectiveIncoming == (self == .incoming)
     }
 }
 
@@ -261,6 +350,17 @@ enum FriendHistoryDeletionResult: Equatable {
     }
 }
 
+enum FriendRequestDisplayStatus: Equatable {
+    case pendingIncoming
+    case added
+    case waitingOutgoing
+    case declined
+    case expired
+    case submitting
+    case needsReview
+    case unavailable
+}
+
 struct IncomingFriendEvent: Codable, Equatable, Identifiable {
     static let maxAge: TimeInterval = 259_200
     static let maxPacket = 32 * 1024
@@ -273,6 +373,25 @@ struct IncomingFriendEvent: Codable, Equatable, Identifiable {
     let eligible: Bool
     let sourceHash: String
     var protectedPacket: Data?
+    var opcode: UInt32? = nil
+    var scene: UInt32? = nil
+    var msgFromMe: Bool? = nil
+    var encryptedUsername: String? = nil
+    var nickname: String? = nil
+    var alias: String? = nil
+    var avatarURL: String? = nil
+    var bigAvatarURL: String? = nil
+    var chatroomUsername: String? = nil
+    var sourceUsername: String? = nil
+    var sourceNickname: String? = nil
+    var sex: UInt32? = nil
+    var region: String? = nil
+    var signature: String? = nil
+    var suspiciousWarning: String? = nil
+    var openIMAppId: String? = nil
+    var openIMDescWordingId: String? = nil
+    var corpName: String? = nil
+    var openIMVerifyStatus: UInt32? = nil
 
     var id: String { peer + "\u{0}" + serverID }
     var peerKey: String? { FriendDiscovery.targetKey(peer) }
@@ -281,6 +400,156 @@ struct IncomingFriendEvent: Codable, Equatable, Identifiable {
     // greeting, verification material, or plaintext identity of the row.
     var replayIdentity: String? {
         peerKey.map { ForwardedRecord.hash(Data(($0 + "\u{0}" + serverID).utf8)) }
+    }
+
+    var isWeCom: Bool {
+        peer.hasSuffix("@openim") || (openIMAppId?.isEmpty == false)
+    }
+
+    @MainActor
+    func resolvedCorpName(in store: DemoStore) -> String? {
+        let candidates = [
+            store.snapshot.directory?.contacts[peer]?.corpName,
+            corpName,
+            extractPacketAttribute("openimdesc"),
+        ]
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    var effectiveNickname: String? {
+        let trimmed = nickname?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    var isMessageSentByMe: Bool {
+        if let msgFromMe { return msgFromMe }
+        return !incoming
+    }
+
+    var isVerifyRequestFromMe: Bool {
+        switch opcode {
+        case 6: return !isMessageSentByMe
+        case 5, 1, 2: return isMessageSentByMe
+        default: return !incoming
+        }
+    }
+
+    var effectiveIncoming: Bool {
+        !isVerifyRequestFromMe
+    }
+
+    private func extractPacketAttribute(_ name: String) -> String? {
+        guard let packet = protectedPacket, !packet.isEmpty,
+              let text = String(data: packet, encoding: .utf8) ?? String(data: packet, encoding: .isoLatin1) else {
+            return nil
+        }
+        let pattern = "\\b\(NSRegularExpression.escapedPattern(for: name))=\"([^\"]*)\""
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        let raw = String(text[range])
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : raw
+    }
+
+    var resolvedEncryptedUsername: String? {
+        if let existing = encryptedUsername?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+            return existing
+        }
+        return extractPacketAttribute("encryptusername")
+    }
+
+    var encryptedPeerKey: String? {
+        resolvedEncryptedUsername.flatMap(FriendDiscovery.targetKey)
+    }
+
+    var resolvedAvatarURL: String? {
+        if let existing = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+            return existing
+        }
+        for attr in ["smallheadimgurl", "bigheadimgurl"] {
+            if let url = extractPacketAttribute(attr),
+               url.hasPrefix("https://") || url.hasPrefix("http://") {
+                return url
+            }
+        }
+        return nil
+    }
+
+    var sexLabel: String? {
+        switch sex {
+        case 1: return AppLanguage.text("男")
+        case 2: return AppLanguage.text("女")
+        default: return nil
+        }
+    }
+
+    @MainActor
+    func displayName(in store: DemoStore) -> String {
+        if let profile = store.snapshot.directory?.contacts[peer] {
+            if let remark = profile.remark?.trimmingCharacters(in: .whitespacesAndNewlines), !remark.isEmpty {
+                return remark
+            }
+            if let nick = profile.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+                return nick
+            }
+        }
+        if let effectiveNickname { return effectiveNickname }
+        if let alias = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty { return alias }
+        return peer
+    }
+
+    @MainActor
+    func sourceDescription(in store: DemoStore) -> String? {
+        guard let scene else { return nil }
+        let isIn = effectiveIncoming
+        switch scene {
+        case 3:
+            return isIn ? AppLanguage.text("对方通过搜索微信号添加") : AppLanguage.text("通过搜索微信号添加")
+        case 6:
+            return AppLanguage.text("对方添加你为朋友")
+        case 8, 14:
+            if let roomID = chatroomUsername?.trimmingCharacters(in: .whitespacesAndNewlines), !roomID.isEmpty {
+                let roomName = store.snapshot.directory?.contacts[roomID]?.nickname?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let roomName, !roomName.isEmpty {
+                    return isIn ? "对方通过群聊“\(roomName)”添加" : "通过群聊“\(roomName)”添加"
+                }
+            }
+            return isIn ? AppLanguage.text("对方通过群聊添加") : AppLanguage.text("通过群聊添加")
+        case 10, 11, 13:
+            return isIn ? AppLanguage.text("对方通过手机通讯录添加") : AppLanguage.text("通过手机通讯录添加")
+        case 15:
+            return isIn ? AppLanguage.text("对方通过搜索手机号添加") : AppLanguage.text("通过搜索手机号添加")
+        case 17:
+            let sharer = sourceNickname?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? sourceUsername?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let sharer, !sharer.isEmpty {
+                return isIn ? "对方通过\(sharer)分享的名片添加" : "通过\(sharer)分享的名片添加"
+            }
+            return isIn ? AppLanguage.text("对方通过名片分享添加") : AppLanguage.text("通过名片分享添加")
+        case 18:
+            return isIn ? AppLanguage.text("对方通过附近的人添加") : AppLanguage.text("通过附近的人添加")
+        case 25:
+            return isIn ? AppLanguage.text("对方通过漂流瓶添加") : AppLanguage.text("通过漂流瓶添加")
+        case 30:
+            return isIn ? AppLanguage.text("对方通过扫一扫添加") : AppLanguage.text("通过扫一扫添加")
+        default:
+            return nil
+        }
     }
 
     var isValid: Bool {
@@ -300,11 +569,37 @@ struct IncomingFriendEvent: Codable, Equatable, Identifiable {
     }
 
     func sameEvent(as other: Self) -> Bool {
-        var a = self
-        var b = other
-        a.protectedPacket = nil
-        b.protectedPacket = nil
-        return a == b
+        peer == other.peer &&
+            serverID == other.serverID &&
+            timestamp == other.timestamp &&
+            greeting == other.greeting &&
+            effectiveIncoming == other.effectiveIncoming &&
+            (eligible == other.eligible || (!effectiveIncoming && opcode == 6)) &&
+            sourceHash == other.sourceHash
+    }
+
+    func mergingMetadata(from newer: Self) -> Self {
+        var copy = self
+        if copy.opcode == nil { copy.opcode = newer.opcode }
+        if copy.scene == nil { copy.scene = newer.scene }
+        if copy.msgFromMe == nil { copy.msgFromMe = newer.msgFromMe }
+        if copy.encryptedUsername == nil { copy.encryptedUsername = newer.encryptedUsername }
+        if copy.nickname == nil { copy.nickname = newer.nickname }
+        if copy.alias == nil { copy.alias = newer.alias }
+        if copy.avatarURL == nil { copy.avatarURL = newer.avatarURL }
+        if copy.bigAvatarURL == nil { copy.bigAvatarURL = newer.bigAvatarURL }
+        if copy.chatroomUsername == nil { copy.chatroomUsername = newer.chatroomUsername }
+        if copy.sourceUsername == nil { copy.sourceUsername = newer.sourceUsername }
+        if copy.sourceNickname == nil { copy.sourceNickname = newer.sourceNickname }
+        if copy.sex == nil { copy.sex = newer.sex }
+        if copy.region == nil { copy.region = newer.region }
+        if copy.signature == nil { copy.signature = newer.signature }
+        if copy.suspiciousWarning == nil { copy.suspiciousWarning = newer.suspiciousWarning }
+        if copy.openIMAppId == nil { copy.openIMAppId = newer.openIMAppId }
+        if copy.openIMDescWordingId == nil { copy.openIMDescWordingId = newer.openIMDescWordingId }
+        if copy.corpName == nil { copy.corpName = newer.corpName }
+        if copy.openIMVerifyStatus == nil { copy.openIMVerifyStatus = newer.openIMVerifyStatus }
+        return copy
     }
 
     static func ordered(_ left: Self, _ right: Self) -> Bool {
@@ -342,4 +637,18 @@ protocol FriendAcceptanceDriver {
     var account: String { get }
     func submitFriendAcceptance(_ record: FriendAcceptanceRecord,
                                 request: IncomingFriendEvent, privacy: FriendPrivacy) async -> FriendRequestOutcome
+    func submitFriendRejection(_ record: FriendAcceptanceRecord,
+                               request: IncomingFriendEvent) async -> FriendRequestOutcome
+    func submitFriendReply(_ request: IncomingFriendEvent, text: String) async -> FriendRequestOutcome
+}
+
+extension FriendAcceptanceDriver {
+    func submitFriendRejection(_ record: FriendAcceptanceRecord,
+                               request: IncomingFriendEvent) async -> FriendRequestOutcome {
+        .notSubmitted
+    }
+
+    func submitFriendReply(_ request: IncomingFriendEvent, text: String) async -> FriendRequestOutcome {
+        .notSubmitted
+    }
 }

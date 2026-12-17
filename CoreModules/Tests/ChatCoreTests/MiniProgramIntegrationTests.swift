@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import AVFoundation
+import Compression
 import CoreImage
 import CryptoKit
 import UniformTypeIdentifiers
@@ -222,7 +223,7 @@ final class MiniProgramIntegrationTests: XCTestCase {
         onClose: @escaping () -> Void = {},
         cloudTransport: MiniProgramCloudHTTP? = nil,
         cloudLogin: Bool = false, cloudWrites: Bool = false, cloudWatch: Bool = false, cloudGateway: Bool = false,
-        gameCloud: Bool = false, gamePublisher: Bool = false,
+        gameCloud: Bool = false, gamePublisher: Bool = false, wechatCloud: Bool = false,
         bridge: @escaping MiniProgramBridgeHandler = { _, event, _ in
             .init(ok: false, resultJSON: #"{"errMsg":"\#(event):fail offline fixture"}"#)
         }, run: @MainActor (Host) async throws -> Void
@@ -318,6 +319,8 @@ final class MiniProgramIntegrationTests: XCTestCase {
                 session, login: cloudLogin, writes: cloudWrites, watch: cloudWatch, routes: cloudGateway,
                 game: gameCloud)
             XCTAssertTrue(host.configureCloud(grant, transport: cloudTransport, owner: { true }))
+        } else if wechatCloud {
+            XCTAssertTrue(host.configureWeChatCloud())
         }
         host.updateNetwork(connected: network != "none", type: network, wifiAvailable: network == "wifi")
         if let duringLaunch {
@@ -432,6 +435,23 @@ final class MiniProgramIntegrationTests: XCTestCase {
         XCTAssertNil(resolve([nil, nil], loaded: entries, names: paths.map { "/.." + $0 }))
         XCTAssertNil(resolve([nil, nil, nil, nil], loaded: entries,
                              names: paths + ["/sub/chunk_1.common.js", "/sub/chunk_1.appservice.js"]))
+    }
+
+    func testPerComponentLazyBatchAllowsMissingCommonCompanion() {
+        func resolve(_ paths: [String], _ sources: [String?], _ layer: MiniProgramScriptBatch.Layer = .service)
+            -> [String]? {
+            MiniProgramScriptBatch.resolve(paths, sources: sources, layer: layer)?.map { $0.0 }
+        }
+        let mtSvc = ["index/pages/mt/mt.common.js", "index/pages/mt/mt.appservice.js"]
+        XCTAssertEqual(resolve(mtSvc, [nil, "define()"], .service), [mtSvc[1]])
+        let npmView = ["npm/@mtfe/yoda/index.common.js", "npm/@mtfe/yoda/index.webview.js"]
+        XCTAssertEqual(resolve(npmView, [nil, "$gwx()"], .view), [npmView[1]])
+
+        XCTAssertNil(resolve(["../bad/a.common.js", "../bad/a.appservice.js"], [nil, "code()"], .service))
+        XCTAssertNil(resolve(["", "index/pages/mt/mt.appservice.js"], [nil, "code()"], .service))
+        XCTAssertNil(resolve(mtSvc, [nil, "code()"], .view))
+        XCTAssertNil(resolve(["index/pages/mt/mt.common.js", "other/page.appservice.js"], [nil, "code()"], .service))
+        XCTAssertNil(resolve(mtSvc, [nil, "   "], .service))
     }
 
     func testLazyCustomTabBarLoadsComponentBatch() async throws {
@@ -680,6 +700,98 @@ final class MiniProgramIntegrationTests: XCTestCase {
                 XCTAssertFalse(accepted)
                 XCTAssertTrue(host.currentPage === original)
             }
+        }
+    }
+
+    func testSkylineLazySubpackageDefersGenerateFuncReadyAndSanitizesPageConfig() async throws {
+        let root = "kangaroo-chat/"
+        let route = root + "pages/chat/index"
+        let html = "/__dual__/html_script/\(route).html"
+        let config: [String: Any] = [
+            "isLazyLoad": true,
+            "subPackages": [["root": root, "pages": ["pages/chat/index"]]],
+            "pages": ["pages/index/index", route],
+            "page": ["pages/index/index.html": ["window": [String: String]()]],
+        ]
+        let files: [String: String] = [
+            "/common.app.js": """
+                var __wxAppCode__ = __wxAppCode__ || {};
+                __wxAppCode__['pages/index/index.json'] = {usingComponents:{}};
+                var __LAZY_CODE_LOADING_CHUNK_MAP__ = {'pages/index/index':'chunk_1'};
+                """,
+            "/appservice.app.js": "App({});",
+            "/chunk_1.appservice.js": "__wxRoute='pages/index/index'; __wxRouteBegin=true; Page({});",
+            "/\(root)common.app.js": """
+                var __wxAppCode__=__wxAppCode__||{};
+                var __LAZY_CODE_LOADING_CHUNK_MAP__=__LAZY_CODE_LOADING_CHUNK_MAP__||{};
+                __wxAppCode__['\(route).json']={usingComponents:{}};
+                __LAZY_CODE_LOADING_CHUNK_MAP__['\(route)']='\(root)chunk_15';
+                """,
+            "/webview.app.js": """
+                window.requestAnimationFrame=f=>setTimeout(()=>f(performance.now()),16);
+                window.cancelAnimationFrame=id=>clearTimeout(id);
+                window.__pageFrameEndTime__=Date.now();
+                __mainPageFrameReady__();
+                """,
+            "/\(root)webview.app.js": """
+                window.readySignals=0;
+                document.addEventListener("generateFuncReady",()=>window.readySignals++);
+                window.__subPageFrameEndTime__=Date.now();
+                __subPageFrameReady__('/\(root)');
+                """,
+            "/\(root)appservice.app.js": "void 0;",
+            "/\(root)chunk_15.appservice.js": """
+                __wxRoute='\(route)';__wxRouteBegin=true;
+                Page({data:{message:''},onShow:function(){setTimeout(()=>this.setData({message:'KefuReady'}),100)}});
+                """,
+            "\(root)chunk_15.webview.js": """
+                window.$gwx16_XC_7=()=>env=>({tag:'wx-page',attr:{},children:(env.message?.__value__??env.message)?[
+                  {tag:'wx-view',attr:{},children:[String(env.message?.__value__??env.message)]}]:[]});
+                __wxAppCode__['\(route).wxml']=$gwx16_XC_7();
+                __wxAppCode__['\(route).wxss']=()=>{};
+                """,
+            "/__dual__/page_scripts.json?path=" + route: Self.json([
+                "route": route,
+                "requestedRenderer": "skyline",
+                "subpackageRoot": "/" + root,
+                "scripts": ["/common.app.js", "/webview.app.js", "/\(root)common.app.js", "/\(root)webview.app.js", html],
+            ]),
+            html: """
+                var __setCssStartTime__=Date.now();if(typeof __insertRootCompCss__==='function')__insertRootCompCss__('\(route)');else __wxAppCode__['\(route).wxss']();;var __setCssEndTime__=Date.now();(function(){var gf=$gwx16_XC_7('./\(route).wxml');if(window.__wxAppCodeReadyCallback__)window.__wxAppCodeReadyCallback__(gf);else document.dispatchEvent(new CustomEvent('generateFuncReady',{detail:{generateFunc:gf}}));})();
+                """,
+        ]
+        try await withDual(app: "throw new Error('wrong entry')", config: config, files: files,
+                           phoneView: true, bridge: { _, event, _ in
+            guard event == "loadSubPackage" else { return .init(ok: false, resultJSON: "{}") }
+            return .init(ok: true, resultJSON: Self.json([
+                "moduleName": "/" + root,
+                "errMsg": "loadSubPackage:ok",
+                "serviceScripts": ["./\(root)common.app.js", "./\(root)appservice.app.js"],
+                "pageConfigs": [
+                    route + ".html": [
+                        "renderer": "skyline",
+                        "window": ["renderer": "skyline", "navigationBarTitleText": "客服"],
+                    ]
+                ],
+            ]))
+        }) { host in
+            try await waitFor { host.state.webContentReady }
+            let opened = await host.navigateTo(url: "/" + route)
+            guard opened else { return XCTFail("\(host.state.diagnosticLogs.suffix(5))") }
+            let page = try XCTUnwrap(host.currentPage)
+            XCTAssertEqual(page.route, route)
+            let text = try await page.webView.evaluateJavaScript("document.body.innerText.trim()") as? String
+            XCTAssertEqual(text, "KefuReady")
+            let signals = try await page.webView.evaluateJavaScript("window.readySignals") as? Int
+            XCTAssertEqual(signals, 1)
+            let pageRenderer = try await page.webView.evaluateJavaScript(
+                "(window.__wxConfig?._page ?? window.__wxConfig?.page)?.['\(route).html']?.renderer") as? String
+            XCTAssertEqual(pageRenderer, "webview")
+            let winRenderer = try await page.webView.evaluateJavaScript(
+                "(window.__wxConfig?._page ?? window.__wxConfig?.page)?.['\(route).html']?.window?.renderer") as? String
+            XCTAssertEqual(winRenderer, "webview")
+            XCTAssertTrue(host.state.diagnosticLogs.contains { $0.contains("Skyline 页面使用 WebView 兼容渲染") })
+            XCTAssertFalse(host.state.diagnosticLogs.contains { $0.contains("页面未能完成渲染") })
         }
     }
 
@@ -8728,6 +8840,180 @@ final class MiniProgramIntegrationTests: XCTestCase {
             try await Task.sleep(for:.milliseconds(130))
             _ = try await page.webView.evaluateJavaScript("GameGlobal.review();void 0")
             try await waitFor { self.storage(host,"changed") == "wifi:true:2;none:false:2" }
+        }
+    }
+
+    func testMiniGameWXWebAssemblyAndUnityAPIs() async throws {
+        let wasmBytes = Data([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b
+        ])
+        func encodeBrotli(_ input: Data) -> Data {
+            var dst = Data(count: max(64, input.count * 2))
+            let count = input.withUnsafeBytes { srcRaw in
+                dst.withUnsafeMutableBytes { dstRaw in
+                    compression_encode_buffer(
+                        dstRaw.bindMemory(to: UInt8.self).baseAddress!, dstRaw.count,
+                        srcRaw.bindMemory(to: UInt8.self).baseAddress!, srcRaw.count,
+                        nil, COMPRESSION_BROTLI)
+                }
+            }
+            dst.count = count
+            return dst
+        }
+        let wasmBr = encodeBrotli(wasmBytes)
+        let helloBr = encodeBrotli(Data("unity-ok".utf8))
+        XCTAssertFalse(wasmBr.isEmpty)
+        XCTAssertFalse(helloBr.isEmpty)
+
+        let app = """
+            (async () => {
+              const sys = wx.getSystemInfoSync();
+              const setting = wx.getSystemSetting();
+              const bench = await wx.getDeviceBenchmarkInfo();
+              const r1 = await WXWebAssembly.instantiate("mod.wasm", {});
+              const r2 = await WXWebAssembly.instantiate("mod.wasm.br", {});
+              const fs = wx.getFileSystemManager();
+              const comp = await new Promise((resolve, reject) =>
+                fs.readCompressedFile({ filePath: "hello.txt.br", compressionAlgorithm: "br", success: resolve, fail: reject })
+              );
+              const text = String.fromCharCode(...new Uint8Array(comp.data));
+              wx.setStorageSync("wasm_result", [
+                wx.canIUse("WXWebAssembly"),
+                wx.canIUse("WXWebAssembly.instantiate"),
+                sys.benchmarkLevel,
+                sys.version,
+                setting.errMsg,
+                bench.benchmarkLevel,
+                r1.instance.exports.add(20, 22),
+                r2.instance.exports.add(10, 32),
+                text
+              ].join("|"));
+              wx.createCanvas().getContext("2d").fillRect(0, 0, 1, 1);
+            })().catch(e => wx.setStorageSync("wasm_error", String(e)));
+            """
+        let test = gameWithPlugins(app, [])
+        let assets: [String: Data] = [
+            "/mod.wasm": wasmBytes,
+            "/mod.wasm.br": wasmBr,
+            "/hello.txt.br": helloBr,
+        ]
+        try await withDual(app: "", config: test.config, files: test.files, assets: assets, network: "wifi",
+                           phoneView: true, gamePublisher: true) { host in
+            try await waitFor {
+                self.storage(host, "wasm_result") != nil
+                    || self.storage(host, "wasm_error") != nil
+                    || host.state.errorMessage != nil
+            }
+            XCTAssertNil(self.storage(host, "wasm_error"))
+            XCTAssertNil(host.state.errorMessage, "\(host.state.diagnosticLogs)")
+            XCTAssertEqual(
+                self.storage(host, "wasm_result"),
+                "true|true|50|8.0.56|getSystemSetting:ok|50|42|42|unity-ok")
+        }
+    }
+
+    func testWeChatCloudWorksInLazyLoadSubContext() async throws {
+        let route = "pages/index/index"
+        let config: [String: Any] = [
+            "isLazyLoad": true,
+            "entryPagePath": route + ".html",
+            "pages": [route],
+            "page": [route + ".html": ["window": [String: Any]()]],
+        ]
+        let common = """
+            var __wxAppCode__ = __wxAppCode__ || {};
+            __wxAppCode__['\(route).json'] = { usingComponents: {} };
+            """
+        let view = """
+            \(common)
+            window.__wxAppCode__["\(route).wxml"] = function() {
+              return { tag: "wx-page", attr: {}, children: [{ tag: "wx-view", attr: {}, children: ["cloud"] }] };
+            };
+            window.__wxAppCode__["\(route).wxss"] = function() {};
+            """
+        let files: [String: String] = [
+            "/common.app.js": common,
+            "/appservice.app.js": """
+                App({
+                  onLaunch: function () {
+                    wx.cloud.init({ env: "tcb-advanced-a656fc", traceUser: true });
+                  }
+                });
+                """,
+            "/pages/index/index.appservice.js": """
+                __wxRoute="\(route)"; __wxRouteBegin=true; __wxAppCurrentFile__="\(route).js";
+                define("\(route).js", function(require, module, exports) {
+                  Page({
+                    onLoad: function () {
+                      Promise.all([
+                        wx.cloud.callFunction({ name: "wxaqrcode", data: { type: "square", opt: undefined } }),
+                        wx.cloud.database().collection("reserves").get()
+                      ]).then(function(results) {
+                        wx.setStorageSync("wc_lazy_ok", results[0].result.fileID + "|" + results[1].data[0].title);
+                      }).catch(function(err) {
+                        wx.setStorageSync("wc_lazy_err", err.errMsg || String(err));
+                      });
+                    }
+                  });
+                }, { isPage: true, currentFile: "\(route).js" });
+                require("\(route).js");
+                """,
+        ]
+        try await withDual(
+            app: "",
+            view: view,
+            config: config,
+            files: files,
+            network: "wifi",
+            phoneView: true,
+            wechatCloud: true,
+            bridge: { _, event, paramsJSON in
+                guard event == "operateWXData",
+                      let params = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) as? [String: Any],
+                      let envelope = params["data"] as? [String: Any],
+                      envelope["api_name"] as? String == "qbase_commapi",
+                      let inner = envelope["data"] as? [String: Any],
+                      let api = inner["qbase_api_name"] as? String
+                else {
+                    return .init(ok: false, resultJSON: #"{"errMsg":"\#(event):fail offline fixture"}"#)
+                }
+                let payload: [String: Any]
+                switch api {
+                case "tcbapi_init":
+                    payload = ["baseresponse": ["errcode": 0, "errmsg": "ok"], "env": "tcb-advanced-a656fc"]
+                case "tcbapi_slowcallfunction_v2":
+                    payload = [
+                        "baseresponse": ["errcode": 0],
+                        "status": 1,
+                        "func_request_id": "req-lazy-1",
+                        "service_errcode": 0,
+                        "data": #"{"fileID":"cloud://tcb-advanced-a656fc.bucket/qr.png"}"#,
+                    ]
+                case "tcbapi_db_querydocument":
+                    payload = [
+                        "baseresponse": ["errcode": 0],
+                        "data_list": #"["{\"_id\":\"r1\",\"title\":\"ok-sub2\"}"]"#,
+                        "total": 1,
+                    ]
+                default:
+                    payload = ["baseresponse": ["errcode": -1, "errmsg": "unexpected"]]
+                }
+                let dataJSON = String(decoding: try! JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+                let outerJSON = String(decoding: try! JSONSerialization.data(withJSONObject: ["data": dataJSON]), as: UTF8.self)
+                return .init(ok: true, resultJSON: outerJSON)
+            }
+        ) { host in
+            try await self.waitFor {
+                self.storage(host, "wc_lazy_ok") != nil || self.storage(host, "wc_lazy_err") != nil
+            }
+            XCTAssertNil(self.storage(host, "wc_lazy_err"))
+            XCTAssertEqual(
+                self.storage(host, "wc_lazy_ok"),
+                "cloud://tcb-advanced-a656fc.bucket/qr.png|ok-sub2")
         }
     }
 }

@@ -1,5 +1,6 @@
 import ChatCore
 import SwiftUI
+import UIKit
 
 /// Full-screen Mini Program runner sheet wired to `NativeWorkspace` (with built-in offline demo fallback).
 @MainActor
@@ -27,46 +28,44 @@ struct MiniProgramLaunchSheet: View {
         MiniProgramRunnerView(
             launch: enrichedLaunch,
             launcher: { info in
-                if info.isBuiltInDemo {
-                    let appId = info.appId.isEmpty ? "wx_litetalk_demo" : info.appId
-                    return MiniProgramSessionHandle(
-                        sessionId: "offline_demo",
-                        bootUrl: "wxapp://\(appId)/__boot__.html",
-                        launchInfo: info,
-                        metadata: MiniProgramMetadata(
-                            appId: appId,
-                            username: info.username ?? "gh_demo@app",
-                            nickname: info.displayTitle,
-                            iconUrl: "",
-                            signature: "跨平台内置演示小程序",
-                            appVersion: info.version ?? 1
-                        ),
-                        appConfig: MiniProgramBuiltInDemo.appConfig
-                    )
+                if info.isBuiltInDemo || MiniProgramBuiltInCatalog.app(for: info) != nil {
+                    return MiniProgramBuiltInCatalog.makeSessionHandle(for: info)
                 }
                 guard let workspace else {
                     throw NSError(
                         domain: "MiniProgram",
                         code: -10,
-                        userInfo: [NSLocalizedDescriptionKey: "当前未连接微信，无法从微信 CDN 下载远程小程序；可点击下方备用网页或运行内置演示小程序。"]
+                        userInfo: [NSLocalizedDescriptionKey: "当前未连接微信，无法从微信 CDN 下载远程小程序；可点击下方备用网页或运行内置小程序。"]
                     )
                 }
                 return try await workspace.launchMiniProgram(info)
             },
+            launchWithProgress: { info, onProgress in
+                if info.isBuiltInDemo || MiniProgramBuiltInCatalog.app(for: info) != nil {
+                    return MiniProgramBuiltInCatalog.makeSessionHandle(for: info)
+                }
+                guard let workspace else {
+                    throw MiniProgramLaunchError(
+                        message: "当前未连接微信，无法从微信 CDN 下载远程小程序；可点击下方备用网页或运行内置小程序。",
+                        logs: ["[swift] workspace is nil (not connected)"]
+                    )
+                }
+                return try await workspace.launchMiniProgram(info, onProgress: onProgress)
+            },
             assetLoader: { sessionId, path in
-                if sessionId == "offline_demo" {
-                    return MiniProgramBuiltInDemo.asset(for: path, launch: enrichedLaunch)
+                if MiniProgramBuiltInCatalog.isBuiltInSessionId(sessionId) {
+                    return MiniProgramBuiltInCatalog.asset(forSessionId: sessionId, path: path, launch: enrichedLaunch)
                 }
                 guard let remoteAssetLoader else { throw MiniProgramAssetError.sessionEnded }
                 return try await remoteAssetLoader(sessionId, path)
             },
             bridgeHandler: { sessionId, method, paramsJSON in
-                if sessionId == "offline_demo" {
-                    // The built-in example only posts UI events. Never return login,
+                if MiniProgramBuiltInCatalog.isBuiltInSessionId(sessionId) {
+                    // Built-in packages only post UI/chrome events. Never return login,
                     // phone or payment credentials, even as mock success.
                     return MiniProgramBridgeResult(ok: false,
                         resultJSON: #"{"errMsg":"offlineDemo:fail unsupported"}"#,
-                        error: "离线演示不支持微信账号操作")
+                        error: "离线内置小程序不支持微信账号操作")
                 }
                 guard let workspace else {
                     return MiniProgramBridgeResult(ok: false, resultJSON: #"{"errMsg":"offline"}"#, error: "offline")
@@ -103,8 +102,56 @@ struct MiniProgramLaunchSheet: View {
                 workspace?.miniProgramForegroundStatus(id) ?? .ended
             },
             retryForeground: { [weak workspace] id in workspace?.retryMiniProgramReturn(id) },
+            onOpenWebURL: { [weak workspace] url in
+                // Present from the topmost controller: a child mini program may already be covering
+                // this view, and a SwiftUI sheet on the covered parent would silently never show.
+                TopSheetPresenter.present(WeChatWebViewerSheet(initialURL: url, workspace: workspace))
+            },
+            onOpenOfficialAccount: { [weak workspace] username in
+                TopSheetPresenter.present(HostOfficialAccountSheet(username: username, workspace: workspace))
+            },
             onDismiss: { dismiss() }
         )
+    }
+}
+
+@MainActor
+private struct HostOfficialAccountSheet: View {
+    let username: String
+    let workspace: NativeWorkspace?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            OfficialAccountProfileView(
+                bizUsername: username,
+                displayTitle: workspace?.inbox?.snapshot.directory?.contacts[username]?.displayName ?? username,
+                workspace: workspace,
+                store: workspace?.inbox
+            )
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+enum TopSheetPresenter {
+    static func present<V: View>(_ view: V) {
+        guard let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive })
+                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let root = scene.windows.first(where: \.isKeyWindow)?.rootViewController
+                ?? scene.windows.first?.rootViewController else { return }
+        var top = root
+        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+        let host = UIHostingController(rootView: view)
+        host.modalPresentationStyle = .pageSheet
+        top.present(host, animated: true)
     }
 }
 
@@ -468,6 +515,8 @@ struct MiniProgramDirectoryPanel: View {
     @State private var showAllRecent = false
     @State private var resumeHint: MiniProgramResumeHint?
     @State private var showAllStarred = false
+    @State private var editingRecent = false
+    @State private var actionNotice: String?
     @State private var showManualLauncher = false
     @State private var searchText = ""
     @State private var searchResults: [MiniProgramSearchItem] = []
@@ -505,6 +554,61 @@ struct MiniProgramDirectoryPanel: View {
         #else
         Color.white
         #endif
+    }
+
+    private func filteredBuiltIns() -> [MiniProgramBuiltInApp] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return MiniProgramBuiltInCatalog.allApps }
+        return MiniProgramBuiltInCatalog.allApps.filter {
+            $0.title.lowercased().contains(q)
+                || $0.subtitle.lowercased().contains(q)
+                || $0.appId.lowercased().contains(q)
+                || $0.username.lowercased().contains(q)
+                || ($0.fallbackWebURL?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    private func builtInAppsCard(title: String, apps: [MiniProgramBuiltInApp]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+            ForEach(Array(apps.enumerated()), id: \.element.id) { index, app in
+                if index > 0 {
+                    Divider()
+                }
+                Button {
+                    activeLaunch = MiniProgramBuiltInCatalog.makeLaunchInfo(
+                        for: app,
+                        accountUsername: workspace?.account,
+                        accountDisplayName: workspace?.accountDisplayName
+                    )
+                } label: {
+                    HStack(spacing: 12) {
+                        MiniProgramAppIconView(iconUrl: nil, fallbackName: app.iconFallback, size: 40)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(app.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        Image(systemName: "play.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.tint)
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(adaptiveCardBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func filteredItems(_ items: [MiniProgramUsageItem]) -> [MiniProgramUsageItem] {
@@ -555,6 +659,11 @@ struct MiniProgramDirectoryPanel: View {
                 }
 
                 if !trimmedQuery.isEmpty {
+                    let matchedBuiltIns = filteredBuiltIns()
+                    if !matchedBuiltIns.isEmpty {
+                        builtInAppsCard(title: "内置小程序（匹配）", apps: matchedBuiltIns)
+                    }
+
                     onlineSearchResultsCard
 
                     let localMatches: [MiniProgramUsageItem] = {
@@ -584,7 +693,8 @@ struct MiniProgramDirectoryPanel: View {
                             items: showAllRecent ? filteredRecent : Array(filteredRecent.prefix(8)),
                             totalCount: filteredRecent.count,
                             expanded: $showAllRecent,
-                            emptyLoading: loading && recent.isEmpty
+                            emptyLoading: loading && recent.isEmpty,
+                            isRecent: true
                         )
                     }
 
@@ -663,40 +773,7 @@ struct MiniProgramDirectoryPanel: View {
                 .padding(16)
                 .background(adaptiveCardBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-                Button {
-                    activeLaunch = MiniProgramLaunchInfo(
-                        appId: "wx_litetalk_demo",
-                        username: "gh_litetalk_demo@app",
-                        pagePath: "pages/index/index?from=settings",
-                        query: ["from": "settings"],
-                        scene: MiniProgramScene.discoveryRecent.rawValue,
-                        version: 1,
-                        title: "LiteTalk 小程序演示",
-                        sourceDisplayName: "内置运行时",
-                        accountUsername: workspace?.account,
-                        accountDisplayName: workspace?.accountDisplayName,
-                        isBuiltInDemo: true
-                    )
-                } label: {
-                    HStack(spacing: 12) {
-                        MiniProgramAppIconView(iconUrl: nil, fallbackName: "演", size: 40)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("内置跨平台演示小程序")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Text("WXML / WXSS / JSBridge 本地运行时测试")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "play.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(.tint)
-                    }
-                    .padding(14)
-                    .background(adaptiveCardBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
+                builtInAppsCard(title: "内置小程序（离线可用）", apps: MiniProgramBuiltInCatalog.allApps)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
@@ -748,6 +825,9 @@ struct MiniProgramDirectoryPanel: View {
                 await triggerOnlineSearch(reset: true)
             }
         }
+        .alert("小程序", isPresented: Binding(get: { actionNotice != nil }, set: { if !$0 { actionNotice = nil } })) {
+            Button("好", role: .cancel) { actionNotice = nil }
+        } message: { Text(actionNotice ?? "") }
         .onChange(of: workspace?.account) { _, _ in refreshResumeHint() }
         .onChange(of: activeLaunch) { _, current in
             if current == nil {
@@ -776,7 +856,8 @@ struct MiniProgramDirectoryPanel: View {
         items: [MiniProgramUsageItem],
         totalCount: Int,
         expanded: Binding<Bool>,
-        emptyLoading: Bool
+        emptyLoading: Bool,
+        isRecent: Bool = false
     ) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -784,6 +865,14 @@ struct MiniProgramDirectoryPanel: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
+                if isRecent, !items.isEmpty {
+                    Button(editingRecent ? "完成" : "编辑") {
+                        withAnimation(.easeInOut(duration: 0.2)) { editingRecent.toggle() }
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.tint)
+                    .buttonStyle(.plain)
+                }
                 if totalCount > 8 {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -812,7 +901,7 @@ struct MiniProgramDirectoryPanel: View {
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 16) {
                     ForEach(items) { item in
-                        usageGridItem(item)
+                        usageGridItem(item, removable: isRecent && editingRecent)
                     }
                 }
             }
@@ -891,9 +980,13 @@ struct MiniProgramDirectoryPanel: View {
         )
     }
 
-    private func usageGridItem(_ item: MiniProgramUsageItem) -> some View {
+    private func usageGridItem(_ item: MiniProgramUsageItem, removable: Bool = false) -> some View {
         Button {
-            openRecent(item)
+            if removable {
+                Task { await removeRecent(item) }
+            } else {
+                openRecent(item)
+            }
         } label: {
             VStack(spacing: 7) {
                 MiniProgramAppIconView(
@@ -909,6 +1002,15 @@ struct MiniProgramDirectoryPanel: View {
                     .frame(maxWidth: .infinity)
             }
             .contentShape(Rectangle())
+            .overlay(alignment: .topTrailing) {
+                if removable {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.title3)
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .red)
+                        .offset(x: 4, y: -4)
+                }
+            }
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -918,6 +1020,8 @@ struct MiniProgramDirectoryPanel: View {
                 } label: {
                     Label(item.isStar ? "取消常用" : "添加到常用", systemImage: item.isStar ? "star.slash" : "star")
                 }
+            }
+            if !item.username.isEmpty || !item.appId.isEmpty {
                 Button(role: .destructive) {
                     Task { await removeRecent(item) }
                 } label: {
@@ -933,26 +1037,43 @@ struct MiniProgramDirectoryPanel: View {
         let res = await workspace.invokeMiniProgramBridge(sessionId: "", method: "updateUsageRecord", paramsJSON: payload)
         if res.ok {
             await refreshUsage()
+        } else {
+            actionNotice = res.error ?? "未能更新常用小程序，请重试"
         }
     }
 
     private func removeRecent(_ item: MiniProgramUsageItem) async {
-        guard let workspace, !item.username.isEmpty else { return }
+        guard let workspace else { return }
         let account = workspace.account
-        let payload = "{\"username\":\"\(item.username)\",\"versionType\":\(item.versionType),\"recordType\":1,\"isDelete\":true}"
-        let res = await workspace.invokeMiniProgramBridge(sessionId: "", method: "updateUsageRecord", paramsJSON: payload)
-        if res.ok, workspace.account == account {
-            if let hint = resumeHint, hint.matches(item, account: account) {
-                hint.dismiss()
-                refreshResumeHint()
-            }
-            recent.removeAll { $0.id == item.id }
-            workspace.miniProgramLocalLaunchTimes.removeValue(forKey: "\(workspace.account)|\(item.id)")
-            if var cached = workspace.miniProgramUsageCache, cached.account == workspace.account {
-                cached.recent.removeAll { $0.id == item.id }
-                workspace.miniProgramUsageCache = cached
+        var username = item.username
+        if username.isEmpty, !item.appId.isEmpty {
+            username = await workspace.lookupMiniProgramMetadata(appId: item.appId, username: nil)?.username ?? ""
+        }
+        if !username.isEmpty {
+            let escaped = username.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let payload = "{\"username\":\"\(escaped)\",\"versionType\":\(item.versionType),\"recordType\":1,\"isDelete\":true}"
+            let res = await workspace.invokeMiniProgramBridge(sessionId: "", method: "updateUsageRecord", paramsJSON: payload)
+            guard res.ok else {
+                actionNotice = res.error ?? "未能从微信服务器移除，请重试"
+                return
             }
         }
+        guard workspace.account == account else { return }
+        if let hint = resumeHint, hint.matches(item, account: account) {
+            hint.dismiss()
+            refreshResumeHint()
+        }
+        let removed = recent.filter { other in
+            other.id == item.id
+                || (other.versionType == item.versionType
+                    && ((!username.isEmpty && other.username == username)
+                        || (!item.appId.isEmpty && other.appId == item.appId)))
+        }
+        recent.removeAll { other in removed.contains(where: { $0.id == other.id }) }
+        for r in removed {
+            workspace.miniProgramLocalLaunchTimes.removeValue(forKey: "\(account)|\(r.id)")
+        }
+        workspace.persistMiniProgramUsageCache(starred: starred, recent: recent)
     }
 
     private func refreshUsage() async {
@@ -990,7 +1111,7 @@ struct MiniProgramDirectoryPanel: View {
             guard !Task.isCancelled, !resolved.isEmpty else { continue }
             applyMetadataBatch(resolved, to: &recent)
             applyMetadataBatch(resolved, to: &starred)
-            workspace.miniProgramUsageCache = (workspace.account, starred, recent)
+            workspace.persistMiniProgramUsageCache(starred: starred, recent: recent)
         }
     }
 

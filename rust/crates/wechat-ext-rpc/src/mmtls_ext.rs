@@ -11,10 +11,19 @@ use wechat_protocol::transport::{Clock, HttpMethod, HttpRequest, HttpTransport};
 use wechat_protocol::MAX_MESSAGE_BYTES;
 
 const MAX_RECORD_PLAINTEXT: usize = u16::MAX as usize - 16;
-const ALLOWED_PREFIXES: [&str; 2] = ["/cgi-bin/mmbiz-bin/", "/cgi-bin/mmsearch-bin/"];
+const ALLOWED_PREFIXES: [&str; 4] = [
+    "/cgi-bin/mmbiz-bin/",
+    "/cgi-bin/mmsearch-bin/",
+    "/cgi-bin/mmlistenappsvr/",
+    "/cgi-bin/spr-bin/",
+];
 
 pub(crate) fn is_extended_route(path: &str) -> bool {
-    ALLOWED_PREFIXES.iter().any(|p| path.starts_with(p))
+    path == "/cgi-bin/micromsg-bin/getconnectinfo"
+        || path == "/cgi-bin/micromsg-bin/bakchatcreateqrcode"
+        || path == "/cgi-bin/micromsg-bin/statusnotify"
+        || path == "/cgi-bin/mmpay-bin/newaaquerydetail"
+        || ALLOWED_PREFIXES.iter().any(|p| path.starts_with(p))
 }
 
 pub(crate) fn validate_extended_route(path: &str) -> Result<()> {
@@ -267,6 +276,8 @@ mod tests {
             "/cgi-bin/mmbiz-bin/wxaapp/batchgetwxadownloadurl",
             "/cgi-bin/mmbiz-bin/wxaapp_getauthinfo",
             "/cgi-bin/mmsearch-bin/searchsuggestion",
+            "/cgi-bin/mmlistenappsvr/discover",
+            "/cgi-bin/spr-bin/webtranslationh5",
         ] {
             assert!(validate_extended_route(ok).is_ok(), "{ok}");
         }

@@ -293,7 +293,7 @@ struct VoicePlaybackPanel: View {
     private var available: AttachedVoice? {
         guard permits() else { return nil }
         if let workspace,
-           workspace.phase != .connected || workspace.inbox !== store || !store.canReadLocalThread(key.threadID) { return nil }
+           workspace.phase != .connected || workspace.inbox !== store || !store.canViewLocalThread(key.threadID) { return nil }
         guard let voice = store.voice(for: key), voice.protectedPacket != nil else { return nil }
         return voice
     }
@@ -333,6 +333,31 @@ struct VoicePlaybackPanel: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(preparingExport != nil || exporting != nil)
+
+                                HStack(spacing: 12) {
+                                    Button {
+                                        let next: Float = player.playbackRate == 1.0 ? 1.5 : (player.playbackRate == 1.5 ? 2.0 : 1.0)
+                                        player.playbackRate = next
+                                    } label: {
+                                        Label(
+                                            String(format: "%.1fx", player.playbackRate),
+                                            systemImage: "gauge.with.dots.needle.67percent"
+                                        )
+                                        .font(.subheadline)
+                                    }
+                                    .buttonStyle(.bordered)
+
+                                    Button {
+                                        player.useEarpiece.toggle()
+                                    } label: {
+                                        Label(
+                                            AppLanguage.text(player.useEarpiece ? "听筒播放" : "扬声器播放"),
+                                            systemImage: player.useEarpiece ? "ear" : "speaker.wave.2"
+                                        )
+                                        .font(.subheadline)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
                             }
                             if failed {
                                 Text(AppLanguage.text("暂时无法播放，或此语音格式不受支持。")).font(.footnote).foregroundStyle(.secondary)

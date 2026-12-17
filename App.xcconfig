@@ -15,6 +15,7 @@ LT_DEVICE_ENTITLEMENTS_YES = App/MiniProgramDevices.entitlements
 CODE_SIGN_ENTITLEMENTS = $(LT_DEVICE_ENTITLEMENTS_$(MINIPROGRAM_DEVICE_SERVICES))
 INFOPLIST_KEY_CFBundleDisplayName = 小而美
 INFOPLIST_KEY_NSMicrophoneUsageDescription = 用于你选择录制的语音消息、确认的通话及你授权的小程序录音。通话接通后默认静音。
+INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = 仅在你主动点击语音转文字且需要本机离线识别时使用。
 INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = 仅将你确认保存的图片、视频或二维码添加到「照片」，不会获取相册读取权限。
 INFOPLIST_KEY_NSCameraUsageDescription = 仅在你主动开启视频通话镜头，或允许小程序预览、扫码、拍照和录像时使用摄像头。
 INFOPLIST_KEY_NSLocalNetworkUsageDescription = 用于你明确启用的微信扫码局域网确认和小程序设备发现。

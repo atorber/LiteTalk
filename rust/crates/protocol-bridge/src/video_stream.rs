@@ -20,6 +20,14 @@ use wechat_protocol::{
 };
 
 pub(crate) const WINDOW: usize = 512 * 1024;
+const MAX_BUFFERED_FALLBACK_BYTES: u64 = 16 * 1024 * 1024;
+const SMALL_PROBE_FALLBACK_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContainerFormat {
+    Mp4 = 0,
+    Mov = 1,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +62,10 @@ enum Source {
 }
 
 enum Seed {
-    Chat(DownloadPlan),
+    Chat {
+        plan: DownloadPlan,
+        copy: videos::CopyKind,
+    },
     Channels(ChannelsPost),
     Moments(SnsMediaSource),
     Favorite(super::favorite_assets::Selection),
@@ -133,16 +144,20 @@ impl NativeSession {
                     packet.len() <= videos::MAX_PACKET.div_ceil(3) * 4,
                     "invalid packet"
                 );
-                Seed::Chat(
-                    videos::plan_for(
-                        &STANDARD.decode(packet)?,
-                        &input.account,
-                        &thread,
-                        &server_id,
-                        copy,
-                    )
-                    .context("invalid video")?,
+                let mut plan = videos::plan_for(
+                    &STANDARD.decode(packet)?,
+                    &input.account,
+                    &thread,
+                    &server_id,
+                    copy,
                 )
+                .context("invalid video")?;
+                if matches!(copy, videos::CopyKind::Standard) {
+                    if let DownloadPlan::Cdn(ref mut desc) = plan {
+                        desc.strict_size = false;
+                    }
+                }
+                Seed::Chat { plan, copy }
             }
             Source::Channels {
                 thread,
@@ -218,7 +233,7 @@ async fn sns_route(
                 }
                 // On a phone the mobile pin list must match the authenticated download
                 // rule, never the chat or upload servers. No untrusted redirect targets.
-                let config = wechat_ext_moments::decode_sns_normal_cdn_config(
+                let config = wechat_ext_moments::decode_sns_download_cdn_config(
                     raw,
                     state,
                     wechat_ext_moments::SnsNormalCdnRoute {
@@ -249,7 +264,8 @@ async fn sns_route(
     } else {
         None
     };
-    let streams = crate::native_transport::bind_sns_cdn_streams(&config, &owner.transport, scope)?;
+    let streams =
+        crate::native_transport::bind_sns_cdn_download_streams(&config, &owner.transport, scope)?;
     Ok(Some(SnsCdn { routes, streams }))
 }
 
@@ -261,6 +277,7 @@ enum Carrier {
         CdnRangeProbe,
     ),
     Tp(media::TpMediaDescriptor, CdnRangeProbe),
+    Buffered(Vec<u8>),
     Channels(ChannelsMedia, Vec<u8>),
     Moments(
         MomentsRangeHttp,
@@ -272,11 +289,12 @@ enum Carrier {
 
 pub(crate) struct Playback {
     pub length: u64,
+    pub format: ContainerFormat,
     transport: ProtocolTransport,
     carrier: Carrier,
 }
 
-fn check_prefix(prefix: &[u8], total: u64, cap: usize) -> Result<()> {
+fn check_prefix(prefix: &[u8], total: u64, cap: usize) -> Result<ContainerFormat> {
     ensure!(
         (16..=cap as u64).contains(&total)
             && prefix.len() >= 16
@@ -286,35 +304,124 @@ fn check_prefix(prefix: &[u8], total: u64, cap: usize) -> Result<()> {
     );
     let size = u32::from_be_bytes(prefix[..4].try_into()?) as usize;
     ensure!(
-        (16..=prefix.len()).contains(&size) && size.is_multiple_of(4) && &prefix[8..12] != b"qt  ",
+        (16..=prefix.len()).contains(&size) && size.is_multiple_of(4),
         "unsupported file type"
     );
+    let format = if &prefix[8..12] == b"qt  " {
+        ContainerFormat::Mov
+    } else {
+        ContainerFormat::Mp4
+    };
     if prefix.len() as u64 == total {
+        let detected = wechat_media::inspect_video_container(prefix)?;
         ensure!(
-            wechat_media::inspect_video_container(prefix)? == "video/mp4",
+            matches!(detected, "video/mp4" | "video/quicktime"),
             "unsupported container"
         );
     }
-    Ok(())
+    Ok(format)
 }
 
-fn check_chat(probe: &CdnRangeProbe, expected: Option<u64>, md5: Option<&str>) -> Result<()> {
-    ensure!(
-        expected == Some(probe.total_plaintext_bytes)
-            && !probe.server_selected
-            && probe
-                .substituted_filetype
-                .is_none_or(|kind| kind == media::MediaQuality::Video.filetype())
-            && md5
-                .zip(probe.server_md5.as_deref())
-                .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b)),
-        "different representation"
-    );
+fn check_chat(
+    probe: &CdnRangeProbe,
+    expected: Option<u64>,
+    md5: Option<&str>,
+    allow_server_selected: bool,
+) -> Result<ContainerFormat> {
+    if allow_server_selected && probe.server_selected {
+        ensure!(
+            probe.server_md5.is_some()
+                && probe
+                    .substituted_filetype
+                    .is_none_or(|kind| kind == media::MediaQuality::Video.filetype() || kind == 9)
+                && (16..=media::MAX_VIDEO_DOWNLOAD_BYTES as u64)
+                    .contains(&probe.total_plaintext_bytes),
+            "different representation"
+        );
+    } else {
+        ensure!(
+            expected == Some(probe.total_plaintext_bytes)
+                && !probe.server_selected
+                && probe
+                    .substituted_filetype
+                    .is_none_or(|kind| kind == media::MediaQuality::Video.filetype())
+                && md5
+                    .zip(probe.server_md5.as_deref())
+                    .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b)),
+            "different representation"
+        );
+    }
     check_prefix(
         &probe.head_bytes,
         probe.total_plaintext_bytes,
         media::MAX_VIDEO_DOWNLOAD_BYTES,
     )
+}
+
+fn is_stale_probe_error(error: &anyhow::Error) -> bool {
+    wechat_protocol::CdnHttpStatus::find(error).is_some()
+        || wechat_protocol::ServiceRejected::find(error).is_some_and(|r| r.code == -5_103_017)
+}
+
+async fn fallback_download_chat_buffered(
+    owner: &NativeSession,
+    plan: &DownloadPlan,
+    copy: videos::CopyKind,
+    fence: &impl Fn() -> Result<()>,
+) -> Result<(u64, ContainerFormat, Carrier)> {
+    let mut plan = plan.clone();
+    let expected_cap = plan.expected_bytes();
+    ensure!(
+        expected_cap.is_none_or(|n| n <= MAX_BUFFERED_FALLBACK_BYTES),
+        "video too large for buffered fallback"
+    );
+    if matches!(copy, videos::CopyKind::Standard) {
+        if let DownloadPlan::Cdn(ref mut desc) = plan {
+            desc.strict_size = false;
+        }
+    }
+    let http = owner.transport.http.as_ref();
+    let clock = owner.transport.clock.as_ref();
+    let mut bytes = Vec::new();
+    let receipt = match &plan {
+        DownloadPlan::Cdn(desc) => {
+            let config = if let Some(route) = videos::cdn_route(desc) {
+                owner.client.large_cdn_config_guarded(route, fence).await?
+            } else {
+                owner.client.cdn_config_guarded(fence).await?
+            };
+            fence()?;
+            let cdn = owner.bind_cdn(config, Duration::from_secs(25))?;
+            let progress = |pos: u64, total: Option<u64>| {
+                fence()?;
+                ensure!(
+                    pos <= MAX_BUFFERED_FALLBACK_BYTES
+                        && total.is_none_or(|t| t <= MAX_BUFFERED_FALLBACK_BYTES),
+                    "video exceeds buffered limit"
+                );
+                Ok(())
+            };
+            cdn.download_to_with_progress_async(desc, cdn.http.as_ref(), clock, progress, &mut bytes)
+                .await?
+        }
+        DownloadPlan::Tp(desc) => {
+            let progress = |pos: u64, total: Option<u64>| {
+                fence()?;
+                ensure!(
+                    pos <= MAX_BUFFERED_FALLBACK_BYTES
+                        && total.is_none_or(|t| t <= MAX_BUFFERED_FALLBACK_BYTES),
+                    "video exceeds buffered limit"
+                );
+                Ok(())
+            };
+            media::fetch_tp_media_to_async(desc, http, clock, progress, &mut bytes).await?
+        }
+    };
+    fence()?;
+    ensure!(videos::verifies(&receipt, &plan), "media_integrity_failed");
+    let total = bytes.len() as u64;
+    let format = check_prefix(&bytes, total, MAX_BUFFERED_FALLBACK_BYTES as usize)?;
+    Ok((total, format, Carrier::Buffered(bytes)))
 }
 
 impl Prepared {
@@ -355,6 +462,7 @@ impl Prepared {
         };
         Ok(Opened {
             length: playback.length,
+            format: playback.format,
             slot,
             state: AsyncMutex::new((playback, spare)),
         })
@@ -383,7 +491,7 @@ impl Prepared {
         let transport = owner.transport.clone();
         let http = transport.http.as_ref();
         let clock = transport.clock.as_ref();
-        let (length, carrier) = match self.seed {
+        let (length, format, carrier) = match self.seed {
             Seed::Favorite(_) => anyhow::bail!("unresolved favorite"),
             Seed::Storage(desc) => {
                 let config = owner.client.cdn_config_guarded(&fence).await?;
@@ -392,31 +500,99 @@ impl Prepared {
                 let probe = cdn
                     .probe_favorite_range_async(&desc, cdn.http.as_ref(), clock)
                     .await?;
-                check_chat(&probe, desc.expected_bytes, desc.expected_md5.as_deref())?;
+                let format = check_chat(&probe, desc.expected_bytes, desc.expected_md5.as_deref(), false)?;
                 (
                     probe.total_plaintext_bytes,
+                    format,
                     Carrier::Favorite(cdn, desc, probe),
                 )
             }
-            Seed::Chat(DownloadPlan::Cdn(desc)) => {
-                let config = if let Some(route) = videos::cdn_route(&desc) {
-                    owner.client.large_cdn_config_guarded(route, &fence).await?
-                } else {
-                    owner.client.cdn_config_guarded(&fence).await?
-                };
-                fence()?;
-                let cdn = owner.bind_cdn(config, Duration::from_secs(25))?;
-                let probe = cdn
-                    .probe_media_range_async(&desc, cdn.http.as_ref(), clock)
-                    .await?;
-                check_chat(&probe, desc.expected_bytes, desc.expected_md5.as_deref())?;
-                (probe.total_plaintext_bytes, Carrier::Cdn(cdn, desc, probe))
+            Seed::Chat {
+                plan: DownloadPlan::Cdn(ref desc),
+                copy,
+            } => {
+                let allow_server_selected = matches!(copy, videos::CopyKind::Standard);
+                let mut retried_stale = false;
+                loop {
+                    let config = if let Some(route) = videos::cdn_route(desc) {
+                        owner.client.large_cdn_config_guarded(route, &fence).await?
+                    } else {
+                        owner.client.cdn_config_guarded(&fence).await?
+                    };
+                    fence()?;
+                    let cdn = owner.bind_cdn(config, Duration::from_secs(25))?;
+                    match cdn
+                        .probe_media_range_async(desc, cdn.http.as_ref(), clock)
+                        .await
+                    {
+                        Ok(probe) => {
+                            let format = check_chat(
+                                &probe,
+                                desc.expected_bytes,
+                                desc.expected_md5.as_deref(),
+                                allow_server_selected,
+                            )?;
+                            break (
+                                probe.total_plaintext_bytes,
+                                format,
+                                Carrier::Cdn(cdn, desc.clone(), probe),
+                            );
+                        }
+                        Err(error)
+                            if (media::RangeUnsupported::find(&error).is_some()
+                                || desc
+                                    .expected_bytes
+                                    .is_some_and(|n| n <= SMALL_PROBE_FALLBACK_BYTES))
+                                && desc
+                                    .expected_bytes
+                                    .is_none_or(|n| n <= MAX_BUFFERED_FALLBACK_BYTES) =>
+                        {
+                            break fallback_download_chat_buffered(
+                                &owner,
+                                &DownloadPlan::Cdn(desc.clone()),
+                                copy,
+                                &fence,
+                            )
+                            .await?;
+                        }
+                        Err(error) if !retried_stale && is_stale_probe_error(&error) => {
+                            retried_stale = true;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             }
-            Seed::Chat(DownloadPlan::Tp(desc)) => {
-                let probe = media::probe_tp_media_range_async(&desc, http, clock).await?;
-                check_chat(&probe, desc.expected_bytes, desc.expected_md5.as_deref())?;
-                (probe.total_plaintext_bytes, Carrier::Tp(desc, probe))
-            }
+            Seed::Chat {
+                plan: DownloadPlan::Tp(ref desc),
+                copy,
+            } => match media::probe_tp_media_range_async(desc, http, clock).await {
+                Ok(probe) => {
+                    let format = check_chat(&probe, desc.expected_bytes, desc.expected_md5.as_deref(), false)?;
+                    (
+                        probe.total_plaintext_bytes,
+                        format,
+                        Carrier::Tp(desc.clone(), probe),
+                    )
+                }
+                Err(error)
+                    if (media::RangeUnsupported::find(&error).is_some()
+                        || desc
+                            .expected_bytes
+                            .is_some_and(|n| n <= SMALL_PROBE_FALLBACK_BYTES))
+                        && desc
+                            .expected_bytes
+                            .is_none_or(|n| n <= MAX_BUFFERED_FALLBACK_BYTES) =>
+                {
+                    fallback_download_chat_buffered(
+                        &owner,
+                        &DownloadPlan::Tp(desc.clone()),
+                        copy,
+                        &fence,
+                    )
+                    .await?
+                }
+                Err(error) => return Err(error),
+            },
             Seed::Channels(post) => {
                 let video = channels_playback::resolve_with_limit(
                     &owner.channel_tickets,
@@ -432,8 +608,8 @@ impl Prepared {
                 };
                 fence()?;
                 let (total, prefix) = channel_window(&material, http, 0, 131_071, None).await?;
-                check_prefix(&prefix, total, channels_playback::MAX_STREAM_LENGTH)?;
-                (total, Carrier::Channels(material, prefix))
+                let format = check_prefix(&prefix, total, channels_playback::MAX_STREAM_LENGTH)?;
+                (total, format, Carrier::Channels(material, prefix))
             }
             Seed::Moments(source) => {
                 let tls = MomentsRangeHttp::new(&source, owner.moments_http_profile.clone())?;
@@ -462,17 +638,22 @@ impl Prepared {
                         Err(error) => return Err(error),
                     }
                 };
-                check_prefix(
+                let format = check_prefix(
                     &probe.prefix_plain,
                     probe.total_bytes,
                     moments::MAX_SNS_VIDEO_BYTES,
                 )?;
-                (probe.total_bytes, Carrier::Moments(tls, source, probe, cdn))
+                (
+                    probe.total_bytes,
+                    format,
+                    Carrier::Moments(tls, source, probe, cdn),
+                )
             }
         };
         fence()?;
         Ok(Playback {
             length,
+            format,
             transport,
             carrier,
         })
@@ -493,6 +674,7 @@ fn end_of(start: u64, len: usize, total: u64) -> Option<u64> {
 /// once more, only before delivering this window and only for the same variant.
 pub(crate) struct Opened {
     pub length: u64,
+    pub format: ContainerFormat,
     slot: Slot,
     state: AsyncMutex<(Arc<Playback>, Option<Prepared>)>,
 }
@@ -517,6 +699,35 @@ impl Opened {
             .is_some_and(|entry| Arc::ptr_eq(&entry.value, &state.0))
         {
             *slot = None;
+        }
+        if media::RangeUnsupported::find(&error).is_some() {
+            if let Some(prepared) = state.1.take() {
+                if let Seed::Chat { ref plan, copy } = prepared.seed {
+                    if plan
+                        .expected_bytes()
+                        .is_none_or(|n| n <= MAX_BUFFERED_FALLBACK_BYTES)
+                    {
+                        let (total, format, carrier) =
+                            fallback_download_chat_buffered(&prepared.owner, plan, copy, &fence)
+                                .await?;
+                        ensure!(
+                            self.length == total && self.format == format,
+                            "changed video"
+                        );
+                        let new = Arc::new(Playback {
+                            length: total,
+                            format,
+                            transport: prepared.owner.transport.clone(),
+                            carrier,
+                        });
+                        state.0 = new;
+                        drop(slot);
+                        fence()?;
+                        return state.0.read(start, len).await;
+                    }
+                }
+            }
+            return Err(error);
         }
         if wechat_protocol::CdnHttpStatus::find(&error).is_none()
             && !error.is::<moments::SnsRouteStale>()
@@ -551,6 +762,7 @@ impl Playback {
             Carrier::Favorite(_, _, p) | Carrier::Cdn(_, _, p) | Carrier::Tp(_, p) => {
                 (&p.variant_tag, &p.head_bytes)
             }
+            Carrier::Buffered(buf) => ("buffered", &buf[..buf.len().min(64)]),
             Carrier::Channels(_, prefix) => ("channels", prefix),
             Carrier::Moments(_, _, probe, _) => ("moments", &probe.prefix_plain),
         }
@@ -561,35 +773,65 @@ impl Playback {
         let http = self.transport.http.as_ref();
         let mut bytes = Vec::with_capacity(len);
         match &self.carrier {
+            Carrier::Buffered(buf) => {
+                bytes.extend_from_slice(&buf[start as usize..=end as usize]);
+            }
             Carrier::Favorite(cdn, desc, probe) => {
-                cdn.stream_favorite_range_async(
-                    desc,
-                    probe,
-                    start,
-                    end,
-                    cdn.http.as_ref(),
-                    clock,
-                    &mut bytes,
-                )
-                .await?;
+                let prefix_len = probe.head_bytes.len() as u64;
+                let next = start.max(prefix_len);
+                if start < next {
+                    bytes.extend_from_slice(
+                        &probe.head_bytes[start as usize..next.min(end + 1) as usize],
+                    );
+                }
+                if next <= end {
+                    cdn.stream_favorite_range_async(
+                        desc,
+                        probe,
+                        next,
+                        end,
+                        cdn.http.as_ref(),
+                        clock,
+                        &mut bytes,
+                    )
+                    .await?;
+                }
             }
             Carrier::Cdn(cdn, desc, probe) => {
-                cdn.stream_media_range_async(
-                    desc,
-                    probe,
-                    start,
-                    end,
-                    cdn.http.as_ref(),
-                    clock,
-                    &mut bytes,
-                )
-                .await?;
+                let prefix_len = probe.head_bytes.len() as u64;
+                let next = start.max(prefix_len);
+                if start < next {
+                    bytes.extend_from_slice(
+                        &probe.head_bytes[start as usize..next.min(end + 1) as usize],
+                    );
+                }
+                if next <= end {
+                    cdn.stream_media_range_async(
+                        desc,
+                        probe,
+                        next,
+                        end,
+                        cdn.http.as_ref(),
+                        clock,
+                        &mut bytes,
+                    )
+                    .await?;
+                }
             }
             Carrier::Tp(desc, probe) => {
-                media::stream_tp_media_range_async(
-                    desc, probe, start, end, http, clock, &mut bytes,
-                )
-                .await?;
+                let prefix_len = probe.head_bytes.len() as u64;
+                let next = start.max(prefix_len);
+                if start < next {
+                    bytes.extend_from_slice(
+                        &probe.head_bytes[start as usize..next.min(end + 1) as usize],
+                    );
+                }
+                if next <= end {
+                    media::stream_tp_media_range_async(
+                        desc, probe, next, end, http, clock, &mut bytes,
+                    )
+                    .await?;
+                }
             }
             Carrier::Channels(material, prefix) => {
                 let next = start.max(prefix.len() as u64);
@@ -754,11 +996,14 @@ mod tests {
         assert_eq!(end_of(u64::MAX, 1, u64::MAX), None);
         assert_eq!(end_of(0, WINDOW + 1, u64::MAX), None);
         let head = b"\0\0\0\x10ftypisom\0\0\0\0";
-        assert!(check_prefix(head, 40, 40).is_ok());
+        assert_eq!(check_prefix(head, 40, 40).unwrap(), ContainerFormat::Mp4);
         assert!(check_prefix(head, 41, 40).is_err());
         assert!(check_prefix(head, 16, 40).is_err());
         assert!(check_prefix(b"<html>not a movie</html>", 60, 80).is_err());
-        assert!(check_prefix(b"\0\0\0\x10ftypqt  \0\0\0\0", 40, 80).is_err());
+        assert_eq!(
+            check_prefix(b"\0\0\0\x10ftypqt  \0\0\0\0", 40, 80).unwrap(),
+            ContainerFormat::Mov
+        );
     }
 
     /// Exercise the actual upstream encrypted reader at the prefix, random
@@ -850,10 +1095,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                check_chat(&probe, desc.expected_bytes, None).unwrap();
-                assert!(check_chat(&probe, Some(1), None).is_err());
+                check_chat(&probe, desc.expected_bytes, None, false).unwrap();
+                assert!(check_chat(&probe, Some(1), None, false).is_err());
                 let playback = Playback {
                     length: probe.total_plaintext_bytes,
+                    format: ContainerFormat::Mp4,
                     transport,
                     carrier: Carrier::Tp(desc, probe),
                 };
@@ -941,6 +1187,216 @@ mod tests {
             sink.chunk(vec![1, 2, 3, 4]).await.unwrap();
             assert!(sink.chunk(vec![5]).await.is_err());
             assert_eq!(sink.bytes, [1, 2, 3, 4]);
+        });
+    }
+
+    #[test]
+    fn video_stream_accepts_server_selected_standard_copy_and_rejects_original() {
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        use std::sync::Arc;
+        use wechat_protocol::media::{
+            pack_cdn, unpack_cdn, CdnClient, CdnConfig, CdnFields, MediaDescriptor, MediaQuality,
+        };
+        use wechat_protocol::transport::{HttpRequest, HttpResponse, SystemClock};
+
+        let mut data = videos::DEMO_CLIP.to_vec();
+        data.resize(65_536 + 123, 0);
+        let key = vec![0x24; 16];
+        let cipher = aes::Aes128::new_from_slice(&key).unwrap();
+        let mut encrypted = data.clone();
+        let padding = 16 - data.len() % 16;
+        encrypted.resize(data.len() + padding, padding as u8);
+        for block in encrypted.as_chunks_mut::<16>().0 {
+            cipher.encrypt_block(aes::Block::from_mut_slice(block));
+        }
+        let server_md5 = hex::encode(wechat_protocol::crypto::md5(&data));
+
+        struct TranscodedCdn {
+            encrypted: Vec<u8>,
+            raw_size: usize,
+            raw_md5: String,
+        }
+        impl HttpTransport for TranscodedCdn {
+            fn send<'a>(&'a self, req: HttpRequest) -> TransportFuture<'a, Result<HttpResponse>> {
+                Box::pin(async move {
+                    let fields = unpack_cdn(&req.body)?;
+                    let start = fields
+                        .get("rangestart")
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let end = fields
+                        .get("rangeend")
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(self.encrypted.len() - 1)
+                        .min(self.encrypted.len() - 1);
+                    let reply = CdnFields::from([
+                        ("retcode".into(), b"0".to_vec()),
+                        ("rangestart".into(), start.to_string().into_bytes()),
+                        ("rangeend".into(), end.to_string().into_bytes()),
+                        ("totalsize".into(), self.encrypted.len().to_string().into_bytes()),
+                        ("istrans".into(), b"13".to_vec()),
+                        ("videoformat".into(), b"1".to_vec()),
+                        ("ver".into(), b"0".to_vec()),
+                        ("substituteftype".into(), b"9".to_vec()),
+                        ("rawfilesize".into(), self.raw_size.to_string().into_bytes()),
+                        ("rawfilemd5".into(), self.raw_md5.as_bytes().to_vec()),
+                        ("filedata".into(), self.encrypted[start..=end].to_vec()),
+                    ]);
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: pack_cdn(&reply)?,
+                    })
+                })
+            }
+        }
+        let cdn_http = Arc::new(TranscodedCdn {
+            encrypted,
+            raw_size: data.len(),
+            raw_md5: server_md5,
+        });
+        let client = CdnClient::new(
+            CdnConfig {
+                version: 1,
+                uin: 12345,
+                client_version: 456,
+                client_os_type: "fixture".into(),
+                auth_key: b"fixture-auth".to_vec(),
+                server_ips: vec!["1.1.1.1".parse().unwrap()],
+                front_id: 0,
+                location: None,
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let desc = MediaDescriptor {
+            file_id: "fixture-id".into(),
+            aes_key: key,
+            quality: MediaQuality::Video,
+            expected_bytes: Some(200_000),
+            expected_md5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            strict_size: false,
+            expires_at: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let probe = client
+                .probe_media_range_async(&desc, cdn_http.as_ref(), &SystemClock::new())
+                .await
+                .unwrap();
+            assert!(probe.server_selected);
+            assert_eq!(
+                check_chat(
+                    &probe,
+                    desc.expected_bytes,
+                    desc.expected_md5.as_deref(),
+                    true
+                )
+                .unwrap(),
+                ContainerFormat::Mp4
+            );
+            assert!(check_chat(
+                &probe,
+                desc.expected_bytes,
+                desc.expected_md5.as_deref(),
+                false
+            )
+            .is_err());
+        });
+    }
+
+    #[test]
+    fn video_stream_serves_head_bytes_and_buffered_fallback_without_network() {
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use wechat_protocol::transport::{HttpRequest, HttpResponse, SystemClock};
+        struct CountingTp {
+            encrypted: Vec<u8>,
+            calls: AtomicUsize,
+        }
+        impl HttpTransport for CountingTp {
+            fn send<'a>(&'a self, _req: HttpRequest) -> TransportFuture<'a, Result<HttpResponse>> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(HttpResponse {
+                        status: 206,
+                        headers: vec![(
+                            "Content-Range".into(),
+                            format!("bytes 0-{}/{}", self.encrypted.len() - 1, self.encrypted.len()),
+                        )],
+                        body: self.encrypted.clone(),
+                    })
+                })
+            }
+        }
+        let data = videos::DEMO_CLIP.to_vec();
+        let key = vec![0x11; 16];
+        let cipher = aes::Aes128::new_from_slice(&key).unwrap();
+        let mut encrypted = data.clone();
+        let padding = 16 - data.len() % 16;
+        encrypted.resize(data.len() + padding, padding as u8);
+        for block in encrypted.as_chunks_mut::<16>().0 {
+            cipher.encrypt_block(aes::Block::from_mut_slice(block));
+        }
+        let fixture = Arc::new(CountingTp {
+            encrypted,
+            calls: AtomicUsize::new(0),
+        });
+        let tcp = crate::native_transport::ApprovedTcp::new([(
+            "unused.invalid".into(),
+            "127.0.0.1:1".parse().unwrap(),
+        )])
+        .unwrap();
+        let transport = ProtocolTransport::new(
+            Arc::new(tcp),
+            fixture.clone(),
+            Arc::new(SystemClock::new()),
+        );
+        let desc = media::TpMediaDescriptor {
+            url: "https://wwfile.work.weixin.qq.com/fixture".into(),
+            auth_key: "fixture".into(),
+            aes_key: key,
+            quality: media::MediaQuality::Video,
+            expected_bytes: Some(data.len() as u64),
+            expected_md5: None,
+            strict_size: true,
+            expires_at: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let probe = media::probe_tp_media_range_async(
+                &desc,
+                transport.http.as_ref(),
+                transport.clock.as_ref(),
+            )
+            .await
+            .unwrap();
+            let calls_after_probe = fixture.calls.load(Ordering::Relaxed);
+            let tp_playback = Playback {
+                length: data.len() as u64,
+                format: ContainerFormat::Mp4,
+                transport: transport.clone(),
+                carrier: Carrier::Tp(desc, probe),
+            };
+            assert_eq!(tp_playback.read(0, data.len()).await.unwrap(), data);
+            assert_eq!(fixture.calls.load(Ordering::Relaxed), calls_after_probe);
+
+            let buffered_playback = Playback {
+                length: data.len() as u64,
+                format: ContainerFormat::Mp4,
+                transport,
+                carrier: Carrier::Buffered(data.clone()),
+            };
+            assert_eq!(buffered_playback.read(8, 32).await.unwrap(), data[8..40]);
         });
     }
 }

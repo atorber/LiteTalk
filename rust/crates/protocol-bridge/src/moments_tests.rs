@@ -568,6 +568,8 @@ fn user_page_deletion_check_marks_missing_posts_only_when_not_restricted() {
     let restricted = MomentsUserPage {
         prunes_older: false,
         oldest_regular: None,
+        cover_url: None,
+        cover_object_id: None,
         posts: vec![],
         cursor: UserPageCursor::default(),
         total_count: None,
@@ -584,6 +586,8 @@ fn user_page_deletion_check_marks_missing_posts_only_when_not_restricted() {
     let mut unrestricted = MomentsUserPage {
         prunes_older: false,
         oldest_regular: Some(100),
+        cover_url: None,
+        cover_object_id: None,
         posts: vec![user_post_new],
         cursor: UserPageCursor::default(),
         total_count: Some(1),

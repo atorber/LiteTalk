@@ -57,6 +57,10 @@ struct MiniProgramDeviceState: Sendable {
                 #else
                 return 0
                 #endif
+            case 560, 632, 844, 1295, 1479: return release ? 1 : 0 // openBizProfile, navigateToMiniProgramDirectly, openUrlForPlugin, openBusinessView, openOfficialAccountProfile
+            // Verified against WAServiceMainContext.js 3.17.5: without these bits the library rejects
+            // the call with "no permission" before the host ever sees it (账单/客服等官方页面静默无响应).
+            case 991, 1002, 1007, 1115, 1161, 1202, 1298, 1346, 1425, 1502, 1567: return release ? 1 : 0
             case 606: return metadata.udpDomains?.isEmpty == false ? 1 : 0
             case 1025: return metadata.tcpDomains?.isEmpty == false ? 1 : 0
             case 740, 909: return release ? 1 : 0 // share result, timeline menu

@@ -571,6 +571,8 @@ async fn main_package_fallback_downloads_next_candidate_after_http_404() {
         vec![candidate("/missing.wxapkg"), candidate("/usable.wxapkg")],
         1605,
         &mut log,
+        None,
+        std::sync::Arc::new(|| true),
     )
     .await
     .expect("the second candidate should succeed after the first returns 404");
@@ -807,8 +809,7 @@ fn wxa_attr_sync_merging_preserves_cached_fields_and_updates_version() {
         modules: vec![WxaModuleInfo {
             name: "__APP__".into(),
             md5: "oldmd5".into(),
-            independent: false,
-            widgets: vec![],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1834,6 +1835,46 @@ fn batch_wxa_attr_sync_and_short_link_and_usage_codecs() {
     )
     .unwrap();
     assert!(!usage_req.is_empty());
+    {
+        let f = wechat_protocol::protobuf::decode(&usage_req).unwrap();
+        let varint_tag = |tag: u32| -> Option<u64> {
+            f.iter().find(|x| x.number == tag).and_then(|x| match x.value {
+                p::Value::Varint(v) => Some(v),
+                _ => None,
+            })
+        };
+        assert_eq!(varint_tag(2), Some(1001));
+        assert_eq!(varint_tag(3), Some(0)); // isFromBackground
+        assert_eq!(varint_tag(4), Some(0)); // versionType
+        assert_eq!(varint_tag(5), Some(2)); // recordType
+        assert_eq!(varint_tag(6), Some(1)); // opType=add
+        assert_eq!(
+            wechat_protocol::protobuf::optional_data(&f, 7).unwrap(),
+            Some(&b"gh_abc@app"[..])
+        );
+        assert_eq!(varint_tag(8), Some(0)); // reason
+    }
+    let del_usage_req = crate::protocol::encode_update_wxa_usage_record_request(
+        &acct,
+        "gh_abc@app",
+        0,
+        1,
+        1001,
+        true,
+    )
+    .unwrap();
+    {
+        let f = wechat_protocol::protobuf::decode(&del_usage_req).unwrap();
+        let varint_tag = |tag: u32| -> Option<u64> {
+            f.iter().find(|x| x.number == tag).and_then(|x| match x.value {
+                p::Value::Varint(v) => Some(v),
+                _ => None,
+            })
+        };
+        assert_eq!(varint_tag(5), Some(1)); // recordType=recent
+        assert_eq!(varint_tag(6), Some(2)); // opType=delete
+        assert_eq!(varint_tag(8), Some(1)); // reason=1
+    }
     let preverify_req = crate::protocol::encode_jsapi_preverify_request(
         &acct,
         "wx999",
@@ -1843,6 +1884,50 @@ fn batch_wxa_attr_sync_and_short_link_and_usage_codecs() {
     )
     .unwrap();
     assert!(!preverify_req.is_empty());
+
+    let base_req = wechat_protocol::wire::base_request(&acct.device, acct.uin, 0).unwrap();
+    let biz_req = crate::protocol::encode_launch_business_wxaapp_request(
+        &base_req,
+        "wxpay_bill",
+        "from=bill",
+        "wx1234567890abcdef",
+        "",
+        1,
+    )
+    .unwrap();
+    let bf = p::decode(&biz_req).unwrap();
+    assert_eq!(
+        bf.iter()
+            .find(|f| f.number == 2)
+            .and_then(|f| match &f.value {
+                p::Value::Bytes(b) => std::str::from_utf8(b).ok(),
+                _ => None,
+            }),
+        Some("wxpay_bill")
+    );
+
+    let lite = p::message(&[
+        p::bytes(1, b"wxalite_bill"),
+        p::bytes(2, b"pages/detail/index"),
+        p::bytes(3, b"tab=all"),
+    ])
+    .unwrap();
+    let err_info = p::message(&[p::uint(1, 0), p::bytes(2, b"ok")]).unwrap();
+    let biz_resp = p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+        p::bytes(2, b"wxabcdef0123456789"),
+        p::bytes(3, b"pages/bill/index?a=1"),
+        p::bytes(7, b"pages/bill/index"),
+        p::bytes(8, &lite),
+        p::bytes(9, &err_info),
+    ])
+    .unwrap();
+    let biz_res = crate::protocol::decode_launch_business_wxaapp_response(&biz_resp).unwrap();
+    assert_eq!(biz_res.app_id, "wxabcdef0123456789");
+    assert_eq!(biz_res.path_and_query, "pages/bill/index?a=1");
+    assert_eq!(biz_res.lite_app_id.as_deref(), Some("wxalite_bill"));
+    assert_eq!(biz_res.lite_app_page.as_deref(), Some("pages/detail/index"));
+    assert_eq!(biz_res.errcode, 0);
 }
 
 #[test]
@@ -2702,6 +2787,43 @@ fn nested_network_lists_override_flat_keys_and_revoke_explicitly() {
 }
 
 #[test]
+fn stable_pass_through_info_populates_open_url_domains_and_round_trips() {
+    let kv = |key: &str, value: &str| {
+        p::message(&[p::bytes(1, key.as_bytes()), p::bytes(2, value.as_bytes())]).unwrap()
+    };
+    let raw = p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+        p::bytes(2, b"ver"),
+        p::bytes(3, &kv("WxaAppVersionInfo", r#"{"AppVersion":12}"#)),
+        p::bytes(
+            3,
+            &kv(
+                "StablePassThroughInfo",
+                r#"{"wxa_open_url_domain_list":["tenpay.wechatpay.cn","kf.qq.com","tenpay.wechatpay.cn"]}"#,
+            ),
+        ),
+        p::bytes(5, b"wx0d87bfbf7254037a"),
+    ])
+    .unwrap();
+    let meta = protocol::decode_wxa_attr_sync_response(&raw).unwrap();
+    assert_eq!(
+        meta.open_url_domains,
+        vec!["tenpay.wechatpay.cn", "kf.qq.com"]
+    );
+    assert_eq!(
+        meta.stable_pass_through_info_json.as_deref(),
+        Some(r#"{"wxa_open_url_domain_list":["tenpay.wechatpay.cn","kf.qq.com","tenpay.wechatpay.cn"]}"#)
+    );
+    let round_trip: MiniProgramMetadata =
+        serde_json::from_value(serde_json::to_value(&meta).unwrap()).unwrap();
+    assert_eq!(round_trip.open_url_domains, meta.open_url_domains);
+    assert_eq!(
+        round_trip.stable_pass_through_info_json,
+        meta.stable_pass_through_info_json
+    );
+}
+
+#[test]
 fn module_alias_renderer_and_plugin_paths_are_bound_to_manifest() {
     let config = wxapkg::parse_app_config(br#"{"renderer":"skyline","subPackages":[{"name":"catalog","root":"pages/catalog/"}],"page":{"pages/catalog/home.html":{"renderer":"skyline"}}}"#);
     let mut package = MiniProgramPackage {
@@ -2950,4 +3072,168 @@ fn mini_game_plan_never_turns_a_broken_page_or_an_incidental_script_into_a_game(
         let cfg = build_official_wx_config_json(&pkg, &MiniProgramLaunchContext::default(), None);
         assert!(cfg.get("__ltMiniGame").is_none());
     }
+}
+
+#[test]
+fn modular_app_prioritizes_app_module_and_without_lib_md5_before_integrated_widgets() {
+    use crate::protocol::{apply_attr_kv, WxaModuleInfo, WxaWidgetInfo};
+
+    let mut meta = crate::MiniProgramMetadata::default();
+    let version_json = serde_json::json!({
+        "AppVersion": 1605,
+        "VersionMD5": "00000000000000000000000000000012",
+        "without_lib_md5": "00000000000000000000000000000013",
+        "UseModule": 1,
+        "widget_list": [
+            {"package_type": 12, "wxapkg_md5": "00000000000000000000000000000012"}
+        ],
+        "module_list": [
+            {
+                "name": "__APP__",
+                "md5": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "without_lib_md5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "separated_plugin_list": [{"provider": "wx4d2deeab3aed6e5a", "inner_version": 1}]
+            },
+            {
+                "name": "waimai-mt/",
+                "md5": "cccccccccccccccccccccccccccccccc"
+            }
+        ]
+    });
+    apply_attr_kv(&mut meta, "WxaAppVersionInfo", &version_json.to_string());
+
+    assert!(meta.use_module);
+    assert_eq!(meta.without_lib_md5, "00000000000000000000000000000013");
+    let app_mod = meta.modules.iter().find(|m| m.name == "__APP__").unwrap();
+    assert!(app_mod.has_separated_plugins);
+    assert_eq!(app_mod.without_lib_md5, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+    let candidates = crate::main_package_short_candidates(&meta);
+    assert_eq!(candidates[0], (13, Some("__APP__".to_string())));
+    assert_eq!(candidates[1], (4, Some("__APP__".to_string())));
+    assert!(candidates.iter().position(|c| c == &(12, None)).unwrap() > 1);
+
+    assert_eq!(
+        crate::lookup_main_md5(&meta).as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    assert_eq!(
+        crate::lookup_package_md5(&meta, 13, Some("__APP__")).as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    assert_eq!(
+        crate::lookup_package_md5(&meta, 4, Some("__APP__")).as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(
+        crate::lookup_package_md5(&meta, 12, None).as_deref(),
+        Some("00000000000000000000000000000012")
+    );
+
+    // Modular app without separated_plugin_list prefers pt=4 before pt=13 and before pt=12.
+    let plain_mod_meta = crate::MiniProgramMetadata {
+        use_module: true,
+        widgets: vec![WxaWidgetInfo {
+            package_type: 12,
+            md5: "99999999999999999999999999999999".to_string(),
+        }],
+        modules: vec![WxaModuleInfo {
+            name: "__APP__".to_string(),
+            md5: "11111111111111111111111111111111".to_string(),
+            without_lib_md5: String::new(),
+            has_separated_plugins: false,
+            independent: false,
+            widgets: vec![],
+        }],
+        ..Default::default()
+    };
+    let plain_candidates = crate::main_package_short_candidates(&plain_mod_meta);
+    assert_eq!(plain_candidates[0], (4, Some("__APP__".to_string())));
+    assert_eq!(
+        crate::lookup_main_md5(&plain_mod_meta).as_deref(),
+        Some("11111111111111111111111111111111")
+    );
+}
+
+#[test]
+fn modular_app_places_modular_pt4_before_integrated_pt22_widget() {
+    let meta = MiniProgramMetadata {
+        app_id: "wxde8ac0a21135c07d".to_string(),
+        use_module: true,
+        modules: vec![crate::WxaModuleInfo {
+            name: "__APP__".to_string(),
+            md5: "11111111111111111111111111111111".to_string(),
+            without_lib_md5: String::new(),
+            has_separated_plugins: false,
+            independent: false,
+            widgets: vec![crate::WxaWidgetInfo {
+                package_type: 22,
+                md5: "22222222222222222222222222222222".to_string(),
+            }],
+        }],
+        ..Default::default()
+    };
+    let candidates = crate::main_package_short_candidates(&meta);
+    assert_eq!(candidates[0], (4, Some("__APP__".to_string())));
+    let pt4_pos = candidates.iter().position(|c| c == &(4, Some("__APP__".to_string()))).unwrap();
+    let pt22_pos = candidates.iter().position(|c| c == &(22, None)).unwrap();
+    assert!(pt4_pos < pt22_pos);
+}
+
+#[test]
+fn meituan_style_app_with_empty_page_frame_and_split_bundles_parses_and_boots() {
+    let raw = MiniProgramPackage::build_plain_wxapkg(&[
+        (
+            "/app-config.json",
+            br#"{"entryPagePath":"index/pages/mt/mt.html","pages":["index/pages/mt/mt"]}"#,
+        ),
+        ("/page-frame.js", b""),
+        ("/app-service.js", b"App({})"),
+        ("/appservice.app.js", b"define('index/pages/mt/mt.js', function(){});"),
+        ("/app-wxss.js", b"var __wxAppData={};"),
+        ("/webview.app.js", b"$gwx('index/pages/mt/mt.wxml')();"),
+        ("/common.app.js", b"var __common=1;"),
+    ])
+    .unwrap();
+    let pkg = MiniProgramPackage::from_raw_wxapkg(&raw, "wxde8ac0a21135c07d").unwrap();
+    let cfg = build_official_wx_config_json(&pkg, &MiniProgramLaunchContext::default(), None);
+    assert_eq!(cfg["appId"], "wxde8ac0a21135c07d");
+    assert_eq!(cfg["entryPagePath"], "index/pages/mt/mt.html");
+}
+
+#[test]
+fn subpackage_page_configs_rewrite_skyline_renderer_to_webview() {
+    let mut raw = serde_json::json!({
+        "kangaroo-chat/pages/chat/index.html": {
+            "renderer": "skyline",
+            "window": {
+                "renderer": { "default": "skyline" },
+                "navigationBarTitleText": "客服"
+            }
+        },
+        "kangaroo-chat/pages/web/index.html": {
+            "renderer": "webview",
+            "window": {
+                "navigationBarTitleText": "网页"
+            }
+        }
+    });
+    let map = raw.as_object_mut().unwrap();
+    runtime::normalize_webview_renderer_in_page_configs(map);
+    assert_eq!(
+        map["kangaroo-chat/pages/chat/index.html"]["renderer"],
+        serde_json::json!("webview")
+    );
+    assert_eq!(
+        map["kangaroo-chat/pages/chat/index.html"]["window"]["renderer"],
+        serde_json::json!("webview")
+    );
+    assert_eq!(
+        map["kangaroo-chat/pages/chat/index.html"]["window"]["navigationBarTitleText"],
+        serde_json::json!("客服")
+    );
+    assert_eq!(
+        map["kangaroo-chat/pages/web/index.html"]["renderer"],
+        serde_json::json!("webview")
+    );
 }

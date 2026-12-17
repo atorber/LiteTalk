@@ -10,7 +10,7 @@ let package = Package(
         .library(name: "WeChatTransport", targets: ["WeChatTransport"]),
     ],
     targets: [
-        .target(name: "ChatCore", resources: [.copy("MiniProgramRegions")]),
+        .target(name: "ChatCore", resources: [.copy("MiniProgramRegions"), .copy("MiniProgramBuiltIns")]),
         .target(name: "ChatStorage", dependencies: ["ChatCore"], linkerSettings: [.linkedLibrary("sqlite3")]),
         .target(name: "CWeChatProtocol"),
         .target(name: "WeChatTransport", dependencies: ["ChatCore", "CWeChatProtocol"]),

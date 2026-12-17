@@ -59,6 +59,8 @@ pub const PATH_JSAPI_PREVERIFY: &str = "/cgi-bin/mmbiz-bin/jsapi-preverify";
 
 pub const CGI_GET_RUNTIME_SESSION: u16 = 3540;
 pub const PATH_GET_RUNTIME_SESSION: &str = "/cgi-bin/mmbiz-bin/wxabusiness/getruntimesession";
+pub const CGI_LAUNCH_BIZ_WXA_APP: u16 = 1268;
+pub const PATH_LAUNCH_BIZ_WXA_APP: &str = "/cgi-bin/mmbiz-bin/wxabusiness/launchbizwxaapp";
 pub const WXA_RUNTIME_APP_ID: &str = "wxd7f003a9a2679061";
 
 pub use wechat_ext_rpc::{
@@ -110,6 +112,10 @@ pub struct WxaModuleInfo {
     pub name: String,
     #[serde(default)]
     pub md5: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub without_lib_md5: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_separated_plugins: bool,
     #[serde(default)]
     pub independent: bool,
     #[serde(default)]
@@ -151,6 +157,10 @@ pub struct MiniProgramMetadata {
     pub app_version: u32,
     #[serde(default)]
     pub version_md5: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub without_lib_md5: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_separated_plugins: bool,
     #[serde(default)]
     pub modules: Vec<WxaModuleInfo>,
     #[serde(default)]
@@ -184,6 +194,10 @@ pub struct MiniProgramMetadata {
     pub tcp_domains: Vec<String>,
     #[serde(default)]
     pub udp_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_url_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_pass_through_info_json: Option<String>,
     #[serde(default)]
     pub open_id: Option<String>,
     #[serde(default)]
@@ -678,6 +692,19 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
                     .to_owned();
+                meta.without_lib_md5 = json
+                    .get("without_lib_md5")
+                    .or_else(|| json.get("WithoutLibMd5"))
+                    .or_else(|| json.get("withoutLibMd5"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                meta.has_separated_plugins = json
+                    .get("separated_plugin_list")
+                    .or_else(|| json.get("separatedPluginList"))
+                    .or_else(|| json.get("SeparatedPluginList"))
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty());
                 if let Some(u) = json.get("UseModule") {
                     meta.use_module = json_truthy(u);
                 }
@@ -703,6 +730,19 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
                             .to_string();
+                        let without_lib_md5 = item
+                            .get("without_lib_md5")
+                            .or_else(|| item.get("WithoutLibMd5"))
+                            .or_else(|| item.get("withoutLibMd5"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let has_separated_plugins = item
+                            .get("separated_plugin_list")
+                            .or_else(|| item.get("separatedPluginList"))
+                            .or_else(|| item.get("SeparatedPluginList"))
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|a| !a.is_empty());
                         let independent = item
                             .get("Independent")
                             .or_else(|| item.get("independent"))
@@ -722,10 +762,12 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                                 meta.plugins.push(pl);
                             }
                         }
-                        if !md5.is_empty() || !widgets.is_empty() {
+                        if !md5.is_empty() || !without_lib_md5.is_empty() || !widgets.is_empty() {
                             meta.modules.push(WxaModuleInfo {
                                 name,
                                 md5,
+                                without_lib_md5,
+                                has_separated_plugins,
                                 independent,
                                 widgets,
                             });
@@ -784,6 +826,37 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                             .map(str::to_owned)
                             .collect();
                     }
+                }
+            }
+        }
+        "StablePassThroughInfo" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if trimmed.len() <= 64 * 1024 {
+                meta.stable_pass_through_info_json = Some(trimmed.to_string());
+            }
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Some(list) = json
+                    .get("wxa_open_url_domain_list")
+                    .or_else(|| json.pointer("/stablePassThroughInfo/wxa_open_url_domain_list"))
+                    .and_then(|v| v.as_array())
+                {
+                    let mut domains = Vec::new();
+                    for entry in list {
+                        if let Some(raw) = entry.as_str() {
+                            let host = raw.trim();
+                            if !host.is_empty()
+                                && !domains
+                                    .iter()
+                                    .any(|existing: &String| existing.eq_ignore_ascii_case(host))
+                            {
+                                domains.push(host.to_string());
+                            }
+                        }
+                    }
+                    meta.open_url_domains = domains;
                 }
             }
         }
@@ -1600,6 +1673,100 @@ pub async fn rpc_launch_wxa_app(
     .context("launchwxaapp RPC failed")
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchBusinessWxaappResult {
+    pub app_id: String,
+    pub path_and_query: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lite_app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lite_app_page: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lite_app_query: Option<String>,
+    pub errcode: i32,
+    pub errmsg: String,
+}
+
+/// Encode `LaunchBusinessWxaappRequest` (CGI 1268).
+pub fn encode_launch_business_wxaapp_request(
+    base_req: &[u8],
+    business_type: &str,
+    query: &str,
+    referrer_appid: &str,
+    referrer_url: &str,
+    source: u32,
+) -> Result<Vec<u8>> {
+    let mut parts = vec![
+        p::bytes(1, base_req),
+        p::bytes(2, business_type.as_bytes()),
+    ];
+    if !query.is_empty() {
+        parts.push(p::bytes(3, query.as_bytes()));
+    }
+    if !referrer_appid.is_empty() {
+        parts.push(p::bytes(4, referrer_appid.as_bytes()));
+    }
+    if !referrer_url.is_empty() {
+        parts.push(p::bytes(5, referrer_url.as_bytes()));
+    }
+    parts.push(p::uint(6, u64::from(source)));
+    p::message(&parts)
+}
+
+/// Decode `LaunchBusinessWxaappResponse` (CGI 1268).
+pub fn decode_launch_business_wxaapp_response(raw: &[u8]) -> Result<LaunchBusinessWxaappResult> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "wxa_reply_too_large");
+    let fields = p::decode(raw)?;
+    ExtensionServiceRejected::check(ExtensionService::MiniProgram, p::base_code(&fields)?)?;
+
+    let mut out = LaunchBusinessWxaappResult {
+        app_id: opt_str(&fields, 2)?.unwrap_or_default(),
+        path_and_query: opt_str(&fields, 3)?.unwrap_or_default(),
+        path: opt_str(&fields, 7)?.unwrap_or_default(),
+        ..Default::default()
+    };
+    if let Some(lite_raw) = p::optional_data(&fields, 8)? {
+        if let Ok(lf) = p::decode(lite_raw) {
+            out.lite_app_id = opt_str(&lf, 1)?.filter(|s| !s.is_empty());
+            out.lite_app_page = opt_str(&lf, 2)?.filter(|s| !s.is_empty());
+            out.lite_app_query = opt_str(&lf, 3)?.filter(|s| !s.is_empty());
+        }
+    }
+    if let Some(err_raw) = p::optional_data(&fields, 9)? {
+        if let Ok(ef) = p::decode(err_raw) {
+            out.errcode = opt_u64(&ef, 1)?.unwrap_or(0) as i32;
+            out.errmsg = opt_str(&ef, 2)?.unwrap_or_default();
+        }
+    }
+    Ok(out)
+}
+
+pub async fn rpc_launch_business_wxaapp(
+    rpc: &ExtensionRpcSession,
+    business_type: &str,
+    query: &str,
+    referrer_appid: &str,
+    referrer_url: &str,
+) -> Result<LaunchBusinessWxaappResult> {
+    let btype = business_type.to_owned();
+    let q = query.to_owned();
+    let ref_app = referrer_appid.to_owned();
+    let ref_url = referrer_url.to_owned();
+    rpc.call_cgi_guarded(
+        move |state| {
+            let base = wire::base_request(&state.device, state.uin, 0)?;
+            let body = encode_launch_business_wxaapp_request(&base, &btype, &q, &ref_app, &ref_url, 1)?;
+            Ok((CGI_LAUNCH_BIZ_WXA_APP, Cow::Borrowed(PATH_LAUNCH_BIZ_WXA_APP), body))
+        },
+        |_state, reply| decode_launch_business_wxaapp_response(reply),
+        || Ok(()),
+    )
+    .await
+    .context("launchbizwxaapp RPC failed")
+}
+
 pub async fn rpc_batch_get_download_urls(
     rpc: &ExtensionRpcSession,
     specs: &[DownloadUrlReqSpec],
@@ -1924,7 +2091,19 @@ pub async fn rpc_js_authorize_confirm(
 }
 
 /// Download a `.wxapkg` from WeChat CDN over HTTPS and verify optional MD5.
+const MAX_CDN_WXAPKG_BYTES: usize = 256 * 1024 * 1024;
+
 pub async fn download_wxapkg_from_cdn(url: &str, expected_md5: Option<&str>) -> Result<Vec<u8>> {
+    download_wxapkg_from_cdn_with_progress(url, expected_md5, || true, |_, _| {}).await
+}
+
+pub async fn download_wxapkg_from_cdn_with_progress(
+    url: &str,
+    expected_md5: Option<&str>,
+    should_continue: impl Fn() -> bool,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>> {
+    ensure!(should_continue(), "[cdn_download] cancelled");
     let parsed = url::Url::parse(url).context("Invalid CDN download URL")?;
     ensure!(
         parsed.scheme() == "https" || parsed.scheme() == "http",
@@ -1932,18 +2111,44 @@ pub async fn download_wxapkg_from_cdn(url: &str, expected_md5: Option<&str>) -> 
     );
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(20))
         .build()
         .context("[cdn_download] client init")?;
     let host = parsed.host_str().unwrap_or("?").to_string();
-    let resp = client
+    let mut resp = client
         .get(parsed)
         .send()
         .await
         .with_context(|| format!("[cdn_download] request to {host} failed"))?;
     let status = resp.status();
     anyhow::ensure!(status.is_success(), "[cdn_download] {host} HTTP {status}");
-    let bytes = resp.bytes().await.context("[cdn_download] body")?.to_vec();
+    let total_bytes = resp.content_length().filter(|&len| len > 0);
+    if let Some(total) = total_bytes {
+        ensure!(
+            total as usize <= MAX_CDN_WXAPKG_BYTES,
+            "[cdn_download] {host} content-length {total} exceeds limit"
+        );
+    }
+    let mut bytes = Vec::with_capacity(
+        total_bytes
+            .and_then(|t| usize::try_from(t).ok())
+            .map_or(0, |t| t.min(8 * 1024 * 1024)),
+    );
+    on_progress(0, total_bytes);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("[cdn_download] {host} stream chunk failed"))?
+    {
+        ensure!(should_continue(), "[cdn_download] cancelled");
+        ensure!(
+            bytes.len().saturating_add(chunk.len()) <= MAX_CDN_WXAPKG_BYTES,
+            "[cdn_download] {host} body exceeds 256 MiB limit"
+        );
+        bytes.extend_from_slice(&chunk);
+        on_progress(bytes.len() as u64, total_bytes);
+    }
     ensure!(
         crate::crypto::package_digest_matches(&bytes, expected_md5),
         "Downloaded .wxapkg MD5 mismatch"
@@ -2145,15 +2350,20 @@ pub fn encode_update_wxa_usage_record_request(
     scene: u32,
     is_delete: bool,
 ) -> Result<Vec<u8>> {
+    // Verified against WeChat 8.0.81 UpdateWxaUsageRecordRequest:
+    // 1 baseRequest, 2 scene, 3 isFromBackground, 4 versionType, 5 recordType,
+    // 6 opType, 7 username, 8 reason.
     let base = wire::base_request(&account.device, account.uin, 0)?;
     let op_type = if is_delete { 2u64 } else { 1u64 };
     p::message(&[
         p::bytes(1, &base),
         p::uint(2, u64::from(scene)),
-        p::uint(3, u64::from(record_type)),
-        p::uint(4, op_type),
-        p::bytes(5, username.as_bytes()),
-        p::uint(6, u64::from(version_type)),
+        p::uint(3, 0),
+        p::uint(4, u64::from(version_type)),
+        p::uint(5, u64::from(record_type)),
+        p::uint(6, op_type),
+        p::bytes(7, username.as_bytes()),
+        p::uint(8, if is_delete { 1 } else { 0 }),
     ])
 }
 

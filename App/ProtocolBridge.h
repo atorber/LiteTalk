@@ -88,7 +88,11 @@ void xm_file_transfer_free(XMFileTransfer *transfer);
 typedef struct XMVideoStream XMVideoStream;
 XMVideoStream *xm_session_open_video_stream(const XMNativeSession *owner, const uint8_t *input,
                                             size_t len, const XMFileTransfer *signal);
+XMVideoStream *xm_session_open_video_stream_detail(const XMNativeSession *owner, const uint8_t *input,
+                                                   size_t len, const XMFileTransfer *signal,
+                                                   uint8_t *err_buf, size_t err_cap, size_t *err_len);
 uint64_t xm_video_stream_length(const XMVideoStream *stream);
+uint8_t xm_video_stream_format(const XMVideoStream *stream);
 size_t xm_video_stream_read(const XMVideoStream *stream, uint64_t offset, uint8_t *output,
                             size_t len, const XMFileTransfer *signal);
 void xm_video_stream_free(XMVideoStream *stream);

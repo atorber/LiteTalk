@@ -546,6 +546,11 @@ final class StickerTileLoader {
         memoryCache[id]
     }
 
+    func cacheVerifiedBytes(id: String, bytes: Data) {
+        guard AttachedSticker.validDigest(id), !bytes.isEmpty else { return }
+        storeInMemory(id: id, bytes: bytes)
+    }
+
     func cachedPackIcon(pack: String) -> Data? {
         packIconCache[pack]
     }
@@ -719,8 +724,13 @@ struct StickerGridTile: View {
         .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .task(id: id) {
+            if let hit = InlineStickerFramesCache.shared.get(digest: id, maxEdge: 160) {
+                frames = hit
+                return
+            }
             if let cached = StickerTileLoader.shared.cachedBytes(id: id),
                let decoded = try? await StickerFrames.presentation(cached, maxDisplayEdge: 160) {
+                InlineStickerFramesCache.shared.put(decoded, digest: id, maxEdge: 160)
                 frames = decoded
                 return
             }
@@ -732,7 +742,10 @@ struct StickerGridTile: View {
                     restoreAdded: restoreAdded
                 )
                 let decoded = try await StickerFrames.presentation(bytes, maxDisplayEdge: 160)
-                if !Task.isCancelled { frames = decoded }
+                if !Task.isCancelled {
+                    InlineStickerFramesCache.shared.put(decoded, digest: id, maxEdge: 160)
+                    frames = decoded
+                }
             } catch {
                 if !Task.isCancelled { failed = true }
             }
@@ -797,7 +810,7 @@ struct StickerLibraryAssetPanel: View {
                 }
                 stage = .decode
                 let presented = try await StickerFrames.presentation(bytes)
-                let outgoing = try? await OutgoingSticker.prepare(bytes)
+                let outgoing = try? await OutgoingSticker.prepare(bytes, frames: presented)
                 guard !Task.isCancelled, workspace.phase == .connected else { return }
                 frames = presented
                 draft = outgoing

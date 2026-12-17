@@ -35,6 +35,14 @@
 		A10000000000000000000101 /* GroupNotePanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000101 /* GroupNotePanels.swift */; };
 		A10000000000000000000102 /* BatchExportPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000102 /* BatchExportPanel.swift */; };
 		A10000000000000000000103 /* GroupQRCodeSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000103 /* GroupQRCodeSheet.swift */; };
+		A10000000000000000000104 /* MobileFeaturesBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000104 /* MobileFeaturesBridge.swift */; };
+		A10000000000000000000105 /* QRScannerAndPersonalQR.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000105 /* QRScannerAndPersonalQR.swift */; };
+		A10000000000000000000106 /* MessageTranslateAndOCR.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000106 /* MessageTranslateAndOCR.swift */; };
+		A10000000000000000000107 /* LocationAndTrackRoomPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000107 /* LocationAndTrackRoomPanels.swift */; };
+		A10000000000000000000108 /* ProfileAndOnlineDevicesPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000108 /* ProfileAndOnlineDevicesPanels.swift */; };
+		A10000000000000000000109 /* OfficialAccountsAndSearchPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000109 /* OfficialAccountsAndSearchPanels.swift */; };
+		A1000000000000000000010A /* TextStatusAndTingPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000010A /* TextStatusAndTingPanels.swift */; };
+		A1000000000000000000010B /* FinderAndUtilitiesPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000010B /* FinderAndUtilitiesPanels.swift */; };
 		A100000000000000000000FC /* MathFormulaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000FC /* MathFormulaView.swift */; };
 		A100000000000000000000FD /* RichMessageContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000FD /* RichMessageContentView.swift */; };
 		A10000000000000000000017 /* FriendRequests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000020 /* FriendRequests.swift */; };
@@ -103,6 +111,25 @@
 		F2FB00000000000000000001 /* FavoritesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000001 /* FavoritesModel.swift */; };
 		F2FB00000000000000000002 /* FavoritesPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000002 /* FavoritesPanel.swift */; };
 		F2FB00000000000000000003 /* CloudFavoritesPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000003 /* CloudFavoritesPanel.swift */; };
+		A1000000000000000000F001 /* ContactsHome.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F001 /* ContactsHome.swift */; };
+		A1000000000000000000F002 /* ContactLabelsUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F002 /* ContactLabelsUI.swift */; };
+		A1000000000000000000F003 /* OfficialAccountsHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F003 /* OfficialAccountsHub.swift */; };
+		A1000000000000000000F004 /* DiscoverAndMeTabs.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F004 /* DiscoverAndMeTabs.swift */; };
+		A1000000000000000000F101 /* PiliPlusModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F101 /* PiliPlusModels.swift */; };
+		A1000000000000000000F102 /* PiliPlusAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F102 /* PiliPlusAPI.swift */; };
+		A1000000000000000000F103 /* PiliPlusPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F103 /* PiliPlusPlayerView.swift */; };
+		A1000000000000000000F104 /* PiliPlusShareSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F104 /* PiliPlusShareSupport.swift */; };
+		A1000000000000000000F105 /* PiliPlusVideoDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F105 /* PiliPlusVideoDetailView.swift */; };
+		A1000000000000000000F106 /* PiliPlusTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F106 /* PiliPlusTabView.swift */; };
+		A1000000000000000000F107 /* PiliPlusSettingsAndModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F107 /* PiliPlusSettingsAndModels.swift */; };
+		A1000000000000000000F108 /* PiliPlusAPIExtended.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F108 /* PiliPlusAPIExtended.swift */; };
+		A1000000000000000000F109 /* PiliPlusMediaServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F109 /* PiliPlusMediaServices.swift */; };
+		A1000000000000000000F110 /* PiliPlusPGCAndMediaViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F110 /* PiliPlusPGCAndMediaViews.swift */; };
+		A1000000000000000000F111 /* PiliPlusDynamicsAndMessagesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F111 /* PiliPlusDynamicsAndMessagesView.swift */; };
+		A1000000000000000000F112 /* PiliPlusAccountAndManagementViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F112 /* PiliPlusAccountAndManagementViews.swift */; };
+		A1000000000000000000F113 /* PiliPlusSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F113 /* PiliPlusSettingsView.swift */; };
+		A1000000000000000000F114 /* PiliPlusAPIComplete.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F114 /* PiliPlusAPIComplete.swift */; };
+		A1000000000000000000F115 /* PiliPlusExtraFeatureViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F115 /* PiliPlusExtraFeatureViews.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -147,6 +174,14 @@
 		A20000000000000000000101 /* GroupNotePanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupNotePanels.swift; sourceTree = "<group>"; };
 		A20000000000000000000102 /* BatchExportPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchExportPanel.swift; sourceTree = "<group>"; };
 		A20000000000000000000103 /* GroupQRCodeSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupQRCodeSheet.swift; sourceTree = "<group>"; };
+		A20000000000000000000104 /* MobileFeaturesBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileFeaturesBridge.swift; sourceTree = "<group>"; };
+		A20000000000000000000105 /* QRScannerAndPersonalQR.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerAndPersonalQR.swift; sourceTree = "<group>"; };
+		A20000000000000000000106 /* MessageTranslateAndOCR.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageTranslateAndOCR.swift; sourceTree = "<group>"; };
+		A20000000000000000000107 /* LocationAndTrackRoomPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationAndTrackRoomPanels.swift; sourceTree = "<group>"; };
+		A20000000000000000000108 /* ProfileAndOnlineDevicesPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileAndOnlineDevicesPanels.swift; sourceTree = "<group>"; };
+		A20000000000000000000109 /* OfficialAccountsAndSearchPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfficialAccountsAndSearchPanels.swift; sourceTree = "<group>"; };
+		A2000000000000000000010A /* TextStatusAndTingPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextStatusAndTingPanels.swift; sourceTree = "<group>"; };
+		A2000000000000000000010B /* FinderAndUtilitiesPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FinderAndUtilitiesPanels.swift; sourceTree = "<group>"; };
 		A200000000000000000000FC /* MathFormulaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MathFormulaView.swift; sourceTree = "<group>"; };
 		A200000000000000000000FD /* RichMessageContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RichMessageContentView.swift; sourceTree = "<group>"; };
 		A20000000000000000000020 /* FriendRequests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FriendRequests.swift; sourceTree = "<group>"; };
@@ -214,6 +249,25 @@
 		F2FA00000000000000000001 /* FavoritesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesModel.swift; sourceTree = "<group>"; };
 		F2FA00000000000000000002 /* FavoritesPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesPanel.swift; sourceTree = "<group>"; };
 		F2FA00000000000000000003 /* CloudFavoritesPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudFavoritesPanel.swift; sourceTree = "<group>"; };
+		A2000000000000000000F001 /* ContactsHome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContactsHome.swift; sourceTree = "<group>"; };
+		A2000000000000000000F002 /* ContactLabelsUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContactLabelsUI.swift; sourceTree = "<group>"; };
+		A2000000000000000000F003 /* OfficialAccountsHub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfficialAccountsHub.swift; sourceTree = "<group>"; };
+		A2000000000000000000F004 /* DiscoverAndMeTabs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoverAndMeTabs.swift; sourceTree = "<group>"; };
+		A2000000000000000000F101 /* PiliPlusModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusModels.swift; sourceTree = "<group>"; };
+		A2000000000000000000F102 /* PiliPlusAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusAPI.swift; sourceTree = "<group>"; };
+		A2000000000000000000F103 /* PiliPlusPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusPlayerView.swift; sourceTree = "<group>"; };
+		A2000000000000000000F104 /* PiliPlusShareSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusShareSupport.swift; sourceTree = "<group>"; };
+		A2000000000000000000F105 /* PiliPlusVideoDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusVideoDetailView.swift; sourceTree = "<group>"; };
+		A2000000000000000000F106 /* PiliPlusTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusTabView.swift; sourceTree = "<group>"; };
+		A2000000000000000000F107 /* PiliPlusSettingsAndModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusSettingsAndModels.swift; sourceTree = "<group>"; };
+		A2000000000000000000F108 /* PiliPlusAPIExtended.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusAPIExtended.swift; sourceTree = "<group>"; };
+		A2000000000000000000F109 /* PiliPlusMediaServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusMediaServices.swift; sourceTree = "<group>"; };
+		A2000000000000000000F110 /* PiliPlusPGCAndMediaViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusPGCAndMediaViews.swift; sourceTree = "<group>"; };
+		A2000000000000000000F111 /* PiliPlusDynamicsAndMessagesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusDynamicsAndMessagesView.swift; sourceTree = "<group>"; };
+		A2000000000000000000F112 /* PiliPlusAccountAndManagementViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusAccountAndManagementViews.swift; sourceTree = "<group>"; };
+		A2000000000000000000F113 /* PiliPlusSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusSettingsView.swift; sourceTree = "<group>"; };
+		A2000000000000000000F114 /* PiliPlusAPIComplete.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusAPIComplete.swift; sourceTree = "<group>"; };
+		A2000000000000000000F115 /* PiliPlusExtraFeatureViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiliPlusExtraFeatureViews.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -313,6 +367,33 @@
 				A20000000000000000000101 /* GroupNotePanels.swift */,
 				A20000000000000000000102 /* BatchExportPanel.swift */,
 				A20000000000000000000103 /* GroupQRCodeSheet.swift */,
+				A20000000000000000000104 /* MobileFeaturesBridge.swift */,
+				A20000000000000000000105 /* QRScannerAndPersonalQR.swift */,
+				A20000000000000000000106 /* MessageTranslateAndOCR.swift */,
+				A20000000000000000000107 /* LocationAndTrackRoomPanels.swift */,
+				A20000000000000000000108 /* ProfileAndOnlineDevicesPanels.swift */,
+				A2000000000000000000F004 /* DiscoverAndMeTabs.swift */,
+				A2000000000000000000F003 /* OfficialAccountsHub.swift */,
+				A2000000000000000000F002 /* ContactLabelsUI.swift */,
+				A2000000000000000000F001 /* ContactsHome.swift */,
+				A2000000000000000000F101 /* PiliPlusModels.swift */,
+				A2000000000000000000F102 /* PiliPlusAPI.swift */,
+				A2000000000000000000F103 /* PiliPlusPlayerView.swift */,
+				A2000000000000000000F104 /* PiliPlusShareSupport.swift */,
+				A2000000000000000000F105 /* PiliPlusVideoDetailView.swift */,
+				A2000000000000000000F106 /* PiliPlusTabView.swift */,
+				A2000000000000000000F107 /* PiliPlusSettingsAndModels.swift */,
+				A2000000000000000000F108 /* PiliPlusAPIExtended.swift */,
+				A2000000000000000000F109 /* PiliPlusMediaServices.swift */,
+				A2000000000000000000F110 /* PiliPlusPGCAndMediaViews.swift */,
+				A2000000000000000000F111 /* PiliPlusDynamicsAndMessagesView.swift */,
+				A2000000000000000000F112 /* PiliPlusAccountAndManagementViews.swift */,
+				A2000000000000000000F113 /* PiliPlusSettingsView.swift */,
+				A2000000000000000000F114 /* PiliPlusAPIComplete.swift */,
+				A2000000000000000000F115 /* PiliPlusExtraFeatureViews.swift */,
+				A20000000000000000000109 /* OfficialAccountsAndSearchPanels.swift */,
+				A2000000000000000000010A /* TextStatusAndTingPanels.swift */,
+				A2000000000000000000010B /* FinderAndUtilitiesPanels.swift */,
 				A200000000000000000000FC /* MathFormulaView.swift */,
 				A200000000000000000000FD /* RichMessageContentView.swift */,
 				A20000000000000000000020 /* FriendRequests.swift */,
@@ -568,6 +649,33 @@
 				A10000000000000000000101 /* GroupNotePanels.swift in Sources */,
 				A10000000000000000000102 /* BatchExportPanel.swift in Sources */,
 				A10000000000000000000103 /* GroupQRCodeSheet.swift in Sources */,
+				A10000000000000000000104 /* MobileFeaturesBridge.swift in Sources */,
+				A10000000000000000000105 /* QRScannerAndPersonalQR.swift in Sources */,
+				A10000000000000000000106 /* MessageTranslateAndOCR.swift in Sources */,
+				A10000000000000000000107 /* LocationAndTrackRoomPanels.swift in Sources */,
+				A10000000000000000000108 /* ProfileAndOnlineDevicesPanels.swift in Sources */,
+				A1000000000000000000F004 /* DiscoverAndMeTabs.swift in Sources */,
+				A1000000000000000000F003 /* OfficialAccountsHub.swift in Sources */,
+				A1000000000000000000F002 /* ContactLabelsUI.swift in Sources */,
+				A1000000000000000000F001 /* ContactsHome.swift in Sources */,
+				A1000000000000000000F101 /* PiliPlusModels.swift in Sources */,
+				A1000000000000000000F102 /* PiliPlusAPI.swift in Sources */,
+				A1000000000000000000F103 /* PiliPlusPlayerView.swift in Sources */,
+				A1000000000000000000F104 /* PiliPlusShareSupport.swift in Sources */,
+				A1000000000000000000F105 /* PiliPlusVideoDetailView.swift in Sources */,
+				A1000000000000000000F106 /* PiliPlusTabView.swift in Sources */,
+				A1000000000000000000F107 /* PiliPlusSettingsAndModels.swift in Sources */,
+				A1000000000000000000F108 /* PiliPlusAPIExtended.swift in Sources */,
+				A1000000000000000000F109 /* PiliPlusMediaServices.swift in Sources */,
+				A1000000000000000000F110 /* PiliPlusPGCAndMediaViews.swift in Sources */,
+				A1000000000000000000F111 /* PiliPlusDynamicsAndMessagesView.swift in Sources */,
+				A1000000000000000000F112 /* PiliPlusAccountAndManagementViews.swift in Sources */,
+				A1000000000000000000F113 /* PiliPlusSettingsView.swift in Sources */,
+				A1000000000000000000F114 /* PiliPlusAPIComplete.swift in Sources */,
+				A1000000000000000000F115 /* PiliPlusExtraFeatureViews.swift in Sources */,
+				A10000000000000000000109 /* OfficialAccountsAndSearchPanels.swift in Sources */,
+				A1000000000000000000010A /* TextStatusAndTingPanels.swift in Sources */,
+				A1000000000000000000010B /* FinderAndUtilitiesPanels.swift in Sources */,
 				A100000000000000000000FC /* MathFormulaView.swift in Sources */,
 				A100000000000000000000FD /* RichMessageContentView.swift in Sources */,
 				A10000000000000000000017 /* FriendRequests.swift in Sources */,

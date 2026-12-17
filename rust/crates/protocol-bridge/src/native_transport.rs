@@ -601,6 +601,23 @@ pub(crate) fn bind_sns_cdn_streams(
     transport: &ProtocolTransport,
     scope: Option<CdnFence>,
 ) -> anyhow::Result<Arc<dyn StreamTransport>> {
+    bind_sns_cdn_streams_with_sni(config, transport, scope, "sni.wxapp.tc.qq.com")
+}
+
+pub(crate) fn bind_sns_cdn_download_streams(
+    config: &CdnConfig,
+    transport: &ProtocolTransport,
+    scope: Option<CdnFence>,
+) -> anyhow::Result<Arc<dyn StreamTransport>> {
+    bind_sns_cdn_streams_with_sni(config, transport, scope, "wxapp.tc.qq.com")
+}
+
+fn bind_sns_cdn_streams_with_sni(
+    config: &CdnConfig,
+    transport: &ProtocolTransport,
+    scope: Option<CdnFence>,
+    server_name: &'static str,
+) -> anyhow::Result<Arc<dyn StreamTransport>> {
     match scope {
         Some(current) => {
             config.validate()?;
@@ -610,7 +627,11 @@ pub(crate) fn bind_sns_cdn_streams(
                     .into_iter()
                     .map(|ip| (ip.to_string(), (ip, 443).into())),
             )?;
-            Ok(Arc::new(AuthenticatedSnsCdnStreams { routes, current }))
+            Ok(Arc::new(AuthenticatedSnsCdnStreams {
+                routes,
+                current,
+                server_name,
+            }))
         }
         None => Ok(transport.streams.clone()),
     }
@@ -619,6 +640,7 @@ pub(crate) fn bind_sns_cdn_streams(
 struct AuthenticatedSnsCdnStreams {
     routes: ApprovedTcp,
     current: CdnFence,
+    server_name: &'static str,
 }
 
 // The standard Moments uploader opens TLS itself via StreamTransport. Do not
@@ -666,7 +688,7 @@ impl StreamTransport for AuthenticatedSnsCdnStreams {
     ) -> TransportFuture<'a, anyhow::Result<Box<dyn AsyncByteStream>>> {
         Box::pin(async move {
             anyhow::ensure!(
-                (self.current)() && port == 443 && server_name == "sni.wxapp.tc.qq.com",
+                (self.current)() && port == 443 && server_name == self.server_name,
                 EndpointError::NotApproved
             );
             let address = self.routes.resolve(host, port)?;
@@ -2641,6 +2663,7 @@ mod tests {
         let adapter = AuthenticatedSnsCdnStreams {
             routes,
             current: Arc::new(move || gate.load(Ordering::Acquire)),
+            server_name: "sni.wxapp.tc.qq.com",
         };
         let sni = "sni.wxapp.tc.qq.com";
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2674,6 +2697,51 @@ mod tests {
                 .write_all(b"fixture", Duration::ZERO)
                 .await
                 .unwrap_err()
+                .is::<EndpointError>());
+        });
+    }
+
+    #[test]
+    fn moments_download_tls_only_allows_scoped_numeric_destinations_and_download_sni() {
+        let enabled = Arc::new(AtomicBool::new(true));
+        let gate = enabled.clone();
+        let routes =
+            ApprovedTcp::new([("1.1.1.1".to_owned(), "1.1.1.1:443".parse().unwrap())]).unwrap();
+        let adapter = AuthenticatedSnsCdnStreams {
+            routes,
+            current: Arc::new(move || gate.load(Ordering::Acquire)),
+            server_name: "wxapp.tc.qq.com",
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for (host, port, name) in [
+                ("1.1.1.2", 443, "wxapp.tc.qq.com"),
+                ("1.1.1.1", 80, "wxapp.tc.qq.com"),
+                ("1.1.1.1", 443, "sni.wxapp.tc.qq.com"),
+                ("1.1.1.1", 443, "other.invalid"),
+            ] {
+                assert!(adapter
+                    .connect_tls(host, port, name, Duration::ZERO)
+                    .await
+                    .err()
+                    .unwrap()
+                    .is::<EndpointError>());
+            }
+            // Admitted SNI + IP + port passes admission and fails on zero timeout, not EndpointError.
+            assert!(!adapter
+                .connect_tls("1.1.1.1", 443, "wxapp.tc.qq.com", Duration::ZERO)
+                .await
+                .err()
+                .unwrap()
+                .is::<EndpointError>());
+            enabled.store(false, Ordering::Release);
+            assert!(adapter
+                .connect_tls("1.1.1.1", 443, "wxapp.tc.qq.com", Duration::ZERO)
+                .await
+                .err()
+                .unwrap()
                 .is::<EndpointError>());
         });
     }

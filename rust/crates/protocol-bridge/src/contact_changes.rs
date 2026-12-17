@@ -24,7 +24,9 @@ pub(crate) fn batch_digest(value: &impl serde::Serialize) -> Option<String> {
 
 pub(crate) fn valid_target(id: &str, own: &str) -> bool {
     !id.eq_ignore_ascii_case(own)
-        && (crate::contact_remark::valid_peer(id, own) || crate::group_management::valid_room(id))
+        && (crate::contact_remark::valid_peer(id, own)
+            || crate::contact_remark::valid_business_peer(id, own)
+            || crate::group_management::valid_room(id))
 }
 
 pub(crate) fn cursor(encoded: &str) -> Option<Vec<u8>> {
@@ -44,13 +46,22 @@ pub(crate) struct Hints {
     pub peers: std::collections::BTreeSet<String>,
     pub rosters: std::collections::BTreeMap<String, u32>,
     pub announcements: std::collections::BTreeMap<String, u32>,
+    pub pin_updates: std::collections::BTreeMap<String, bool>,
+    pub mute_updates: std::collections::BTreeMap<String, bool>,
+    pub group_saved_updates: std::collections::BTreeMap<String, bool>,
 }
 
 impl Hints {
+    pub fn clear_peer_flags(&mut self, peer: &str) {
+        self.pin_updates.remove(peer);
+        self.mute_updates.remove(peer);
+        self.group_saved_updates.remove(peer);
+    }
+
     pub fn observe(&mut self, payload: &[u8], own: &str) -> Option<String> {
         use wechat_protocol::protobuf as p;
         let record = wire::decode_contact_record(payload).ok()?;
-        let peer = record.username;
+        let peer = record.username.clone();
         if !valid_target(&peer, own) {
             return None;
         }
@@ -65,6 +76,18 @@ impl Hints {
                         }
                     }
                 }
+            }
+            if let Some(saved) = wechat_ext_compat::group_ext::is_group_saved_to_contacts(&record)
+            {
+                self.group_saved_updates.insert(peer.clone(), saved);
+            }
+        }
+        if let Ok(flags) = wechat_ext_compat::contact_ops::thread_preference_flags(&record) {
+            if let Some(pinned) = flags.pinned {
+                self.pin_updates.insert(peer.clone(), pinned);
+            }
+            if let Some(muted) = flags.muted {
+                self.mute_updates.insert(peer.clone(), muted);
             }
         }
         self.peers.insert(peer.clone());
@@ -101,6 +124,7 @@ pub(crate) fn page(batch: ContactSyncBatch, prior: &[u8], own: &str) -> Option<V
         } else if family == crate::SyncKind::Removal {
             if let Some(peer) = crate::contact_removal::event(payload, own) {
                 if valid_target(&peer, own) {
+                    hints.clear_peer_flags(&peer);
                     let kind = if crate::group_management::valid_room(&peer) {
                         "depart"
                     } else {
@@ -125,6 +149,8 @@ pub(crate) fn page(batch: ContactSyncBatch, prior: &[u8], own: &str) -> Option<V
         "batchDigest":batch_digest, "eventPositions":positions,
         "events":events, "deferred":deferred,
         "rosterVersions":hints.rosters, "announcementVersions":hints.announcements,
+        "pinUpdates":hints.pin_updates, "muteUpdates":hints.mute_updates,
+        "groupSavedUpdates":hints.group_saved_updates,
     }))
 }
 
@@ -132,18 +158,41 @@ pub(crate) fn observation(
     result: wire::ContactLookup,
     peer: &str,
     own: &str,
-    group_joined: bool,
+    group_membership: Option<bool>,
 ) -> Option<Value> {
     if !valid_target(peer, own) {
         return None;
     }
     let record = crate::directory::one_contact(result, peer)?;
-    let membership = crate::contact_removal::observe(&record, own).map(|row| row.member);
+    let is_room = crate::group_management::valid_room(peer);
+    let membership = if is_room {
+        let (delete_flag, in_room) = wechat_protocol::protobuf::decode(&record.raw)
+            .ok()
+            .map(|fields| {
+                let delete_flag = wechat_protocol::protobuf::scalar(&fields, 58)
+                    .ok()
+                    .unwrap_or(0);
+                let in_room = wechat_protocol::protobuf::scalar(&fields, 85).ok();
+                (delete_flag, in_room)
+            })
+            .unwrap_or((0, None));
+        if delete_flag != 0 || in_room == Some(2) || group_membership == Some(false) {
+            Some(false)
+        } else if delete_flag == 0 && (in_room == Some(1) || group_membership == Some(true)) {
+            Some(true)
+        } else {
+            None
+        }
+    } else {
+        crate::contact_removal::observe_membership(&record, own)
+    };
     let profile = crate::directory::contact_view(&record);
     // Keep room authorization separate from ordinary-contact membership:
     // a label cannot grant room membership or make a departed room writable.
-    let preferences = if membership == Some(true) || group_joined {
-        crate::thread_preferences::observe(record, peer, own, group_joined).map(|row| row.view())
+    let room_joined =
+        membership == Some(true) || (is_room && group_membership == Some(true) && membership != Some(false));
+    let preferences = if membership == Some(true) || (is_room && room_joined) {
+        crate::thread_preferences::observe(record, peer, own, room_joined).map(|row| row.view())
     } else {
         None
     };
@@ -285,17 +334,197 @@ mod tests {
             results: vec![0],
         };
         let mut record = crate::contact_remark::fixture_record("peer", "Observed", 3, b"");
-        assert!(observation(wire(record.clone()), "other", "self", false).is_none());
-        assert!(observation(wire(record.clone()), "peer", "peer", false).is_none());
+        assert!(observation(wire(record.clone()), "other", "self", None).is_none());
+        assert!(observation(wire(record.clone()), "peer", "peer", None).is_none());
         let mut incomplete = record.clone();
         incomplete.raw = p::bytes(1, &p::bytes(1, b"peer"));
-        let partial = observation(wire(incomplete), "peer", "self", false).unwrap();
+        let partial = observation(wire(incomplete), "peer", "self", None).unwrap();
         assert!(partial["member"].is_null());
         assert!(partial["preferences"].is_null());
         record.large_avatar_url = Some("https://ignored.invalid".to_string());
-        let verified = observation(wire(record), "peer", "self", false).unwrap();
+        let verified = observation(wire(record), "peer", "self", None).unwrap();
         assert_eq!(verified["member"], true);
         assert_eq!(verified["profile"]["displayName"], "Observed");
         assert!(!verified.to_string().contains("ignored.invalid"));
+
+        // Ordinary peer with partial bitMask = 0x801, bitVal = 0x800 (not MMContact) -> member == false
+        let partial_removed = crate::contact_remark::fixture_record("peer", "Removed", 0x800, b"");
+        let partial_removed_obs = observation(wire(partial_removed), "peer", "self", None).unwrap();
+        assert_eq!(partial_removed_obs["member"], false);
+
+        // Ordinary peer with partial bitMask = 0x1, bitVal = 0 -> member == false
+        let bit1_only = wire::ContactRecord {
+            raw: [
+                p::bytes(1, &p::bytes(1, b"peer")),
+                p::bytes(2, &p::bytes(1, b"Removed")),
+                p::uint(7, 1),
+                p::uint(8, 0),
+            ]
+            .concat(),
+            ..crate::contact_remark::fixture_record("peer", "Removed", 0, b"")
+        };
+        let bit1_obs = observation(wire(bit1_only), "peer", "self", None).unwrap();
+        assert_eq!(bit1_obs["member"], false);
+
+        // Ordinary peer with deleteFlag tag 58 = 1 -> member == false
+        let mut del_flag_rec = crate::contact_remark::fixture_record("peer", "Deleted", 3, b"");
+        del_flag_rec.raw.extend(p::uint(58, 1));
+        let del_flag_obs = observation(wire(del_flag_rec), "peer", "self", None).unwrap();
+        assert_eq!(del_flag_obs["member"], false);
+
+        // Business (gh_*) unfollow & pin sync + @chatroom QuitChatRoom (CmdId 16) / isInChatRoom==2 / deleteFlag==1 / group_membership
+        let biz_rec = crate::contact_remark::fixture_record("gh_service123", "服务号A", 0x800, b"");
+        let biz_obs = observation(wire(biz_rec), "gh_service123", "self", None).unwrap();
+        assert_eq!(biz_obs["member"], false);
+        let biz_bit1 = wire::ContactRecord {
+            raw: [
+                p::bytes(1, &p::bytes(1, b"gh_service123")),
+                p::bytes(2, &p::bytes(1, "服务号A".as_bytes())),
+                p::uint(7, 1),
+                p::uint(8, 0),
+            ]
+            .concat(),
+            ..crate::contact_remark::fixture_record("gh_service123", "服务号A", 0, b"")
+        };
+        let biz_bit1_obs = observation(wire(biz_bit1), "gh_service123", "self", None).unwrap();
+        assert_eq!(biz_bit1_obs["member"], false);
+        let biz_pinned = crate::contact_remark::fixture_record("gh_service123", "服务号A", 0x801, b"");
+        let biz_obs_pinned = observation(wire(biz_pinned), "gh_service123", "self", None).unwrap();
+        assert_eq!(biz_obs_pinned["member"], true);
+        assert_eq!(biz_obs_pinned["preferences"]["pinned"], true);
+
+        // @chatroom with isInChatRoom == 2 -> member == false, preferences == null
+        let mut room_rec = crate::contact_remark::fixture_record("12345@chatroom", "群聊", 0x800, b"");
+        room_rec.raw.extend(p::uint(85, 2));
+        let room_departed = observation(wire(room_rec), "12345@chatroom", "self", Some(true)).unwrap();
+        assert_eq!(room_departed["member"], false);
+        assert!(room_departed["preferences"].is_null());
+
+        // @chatroom with deleteFlag == 1 -> member == false, preferences == null
+        let mut room_del_flag = crate::contact_remark::fixture_record("12345@chatroom", "群聊", 0x800, b"");
+        room_del_flag.raw.extend(p::uint(58, 1));
+        let room_del_obs = observation(wire(room_del_flag), "12345@chatroom", "self", Some(true)).unwrap();
+        assert_eq!(room_del_obs["member"], false);
+        assert!(room_del_obs["preferences"].is_null());
+
+        // @chatroom with group_membership == Some(false) -> member == false, preferences == null
+        let room_absent = crate::contact_remark::fixture_record("12345@chatroom", "群聊", 0x800, b"");
+        let room_absent_obs = observation(wire(room_absent), "12345@chatroom", "self", Some(false)).unwrap();
+        assert_eq!(room_absent_obs["member"], false);
+        assert!(room_absent_obs["preferences"].is_null());
+
+        // @chatroom with group_membership == Some(true) -> member == true
+        let room_active = crate::contact_remark::fixture_record("12345@chatroom", "群聊", 0x800, b"");
+        let room_active_obs = observation(wire(room_active), "12345@chatroom", "self", Some(true)).unwrap();
+        assert_eq!(room_active_obs["member"], true);
+        assert_eq!(room_active_obs["preferences"]["pinned"], true);
+
+        let quit_page = page(
+            ContactSyncBatch {
+                cursor: fixture_cursor(4),
+                continuation: vec![],
+                raw: vec![],
+                commands: vec![
+                    wire::SyncCommand { id: 16, payload: p::bytes(1, &p::bytes(1, b"12345@chatroom")) },
+                    wire::SyncCommand { id: 7, payload: p::bytes(1, &p::bytes(1, b"gh_service123")) },
+                ],
+            },
+            &[],
+            "self",
+        )
+        .unwrap();
+        assert_eq!(
+            quit_page["events"],
+            json!([
+                {"kind":"depart","peer":"12345@chatroom"},
+                {"kind":"remove","peer":"gh_service123"}
+            ])
+        );
+    }
+
+    #[test]
+    fn contact_changes_project_pin_and_mute_updates_from_mod_contact() {
+        let mod_contact = |user: &str, mask: u32, val: u32| {
+            [
+                p::bytes(1, &p::bytes(1, user.as_bytes())),
+                p::uint(7, u64::from(mask)),
+                p::uint(8, u64::from(val)),
+            ]
+            .concat()
+        };
+        let batch_page = page(
+            ContactSyncBatch {
+                cursor: fixture_cursor(9),
+                continuation: vec![],
+                raw: vec![],
+                commands: vec![
+                    wire::SyncCommand {
+                        id: 2,
+                        payload: mod_contact("friend_pin", 0x801, 0x801),
+                    },
+                    wire::SyncCommand {
+                        id: 2,
+                        payload: mod_contact("friend_unpin", 0xa01, 0x201),
+                    },
+                    wire::SyncCommand {
+                        id: 17,
+                        payload: mod_contact("12345@chatroom", 0x801, 0x801),
+                    },
+                    wire::SyncCommand {
+                        id: 2,
+                        payload: mod_contact("gh_service1", 0x801, 0x801),
+                    },
+                    wire::SyncCommand {
+                        id: 2,
+                        payload: mod_contact("friend_removed", 0x801, 0x801),
+                    },
+                    wire::SyncCommand {
+                        id: 4,
+                        payload: p::bytes(1, &p::bytes(1, b"friend_removed")),
+                    },
+                    wire::SyncCommand {
+                        id: 2,
+                        payload: mod_contact("friend_uncovered", 0x1, 0x801),
+                    },
+                ],
+            },
+            &fixture_cursor(8),
+            "self",
+        )
+        .unwrap();
+
+        assert_eq!(
+            batch_page["pinUpdates"],
+            json!({
+                "friend_pin": true,
+                "friend_unpin": false,
+                "12345@chatroom": true,
+                "gh_service1": true,
+            })
+        );
+        assert_eq!(batch_page["muteUpdates"], json!({"friend_unpin": true}));
+        assert_eq!(
+            batch_page["groupSavedUpdates"],
+            json!({"12345@chatroom": true})
+        );
+
+        let unsaved_page = page(
+            ContactSyncBatch {
+                cursor: fixture_cursor(10),
+                continuation: vec![],
+                raw: vec![],
+                commands: vec![wire::SyncCommand {
+                    id: 2,
+                    payload: mod_contact("12345@chatroom", u32::MAX, 0),
+                }],
+            },
+            &fixture_cursor(9),
+            "self",
+        )
+        .unwrap();
+        assert_eq!(
+            unsaved_page["groupSavedUpdates"],
+            json!({"12345@chatroom": false})
+        );
     }
 }

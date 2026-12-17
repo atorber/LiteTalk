@@ -558,7 +558,7 @@ struct MiniProgramWebRenderer {
                     }else if(k==="src"){
                       const url=print(data);
                       if(url.length>8192||url.includes("\\")||url.trim()!==url||/[\u0000-\u001f]/.test(url))continue;
-                      if((!url.includes(":")&&!url.startsWith("//"))||url.startsWith("wxfile://"))attr.src=url;
+                      if((!url.includes(":")&&!url.startsWith("//"))||url.startsWith("wxfile://")||url.startsWith("cloud://"))attr.src=url;
                       else {
                         const image=publicImages && !n.ref && (n.tag==="image"||n.tag==="cover-image");
                         if(/^https:\/\//i.test(url)||(image&&/^(http:)?\/\//i.test(url))){

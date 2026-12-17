@@ -533,6 +533,7 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
 
     private var schemeHandler: MiniProgramURLSchemeHandler?
     private var wxFileHandler: MiniProgramWxFileSchemeHandler?
+    private var cloudSchemeHandler: MiniProgramCloudSchemeHandler?
     private var isWebViewReady = false
     private(set) var loadError: String?
     var onProcessFailure: ((Int) -> Void)?
@@ -571,6 +572,7 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         assetLoader: @escaping MiniProgramAssetLoader,
         fileSystem: MiniProgramFileSystem,
         networkManager: MiniProgramNetworkManager? = nil,
+        cloudResolver: (@MainActor (String) async -> URL?)? = nil,
         onViewInvoke: @escaping (_ webviewId: Int, _ event: String, _ paramsJSON: String, _ callbackId: Int) -> Void,
         onViewPublish: @escaping (_ webviewId: Int, _ event: String, _ paramsJSON: String) -> Void
     ) {
@@ -596,6 +598,11 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         config.setURLSchemeHandler(wxAppHandler, forURLScheme: MiniProgramPolicy.urlScheme)
         config.setURLSchemeHandler(wxAppHandler, forURLScheme: "webphttps")
         config.setURLSchemeHandler(wxFileHandler, forURLScheme: "wxfile")
+        if let cloudResolver {
+            let cloudHandler = MiniProgramCloudSchemeHandler(resolver: cloudResolver)
+            config.setURLSchemeHandler(cloudHandler, forURLScheme: "cloud")
+            self.cloudSchemeHandler = cloudHandler
+        }
 
         self.webView = WKWebView(frame: .zero, configuration: config)
         self.schemeHandler = wxAppHandler
@@ -742,6 +749,7 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
     private(set) var routeScripts: [String] = []
     private(set) var documentLost = false
     private(set) var firstView = false
+    private var waitedForLazyInject = false
     var acceptsDocumentEvents: Bool { !documentLost && !isTornDownFlag }
 
     public func loadRoute(
@@ -757,6 +765,7 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
     ) async {
         guard isPreloaded, !isTornDownFlag, !Task.isCancelled else { return }
         isLoaded = false
+        waitedForLazyInject = false
         self.route = route
         loadedViewEntries.removeAll()
         self.rawPath = rawPath
@@ -780,6 +789,17 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         ])
         let fontRecordsJSON = fontFaceRecords.isEmpty ? "[]" : Self.jsonString(fontFaceRecords)
         let preamble = """
+        if (!window.__ltErrorHooked) {
+          window.__ltErrorHooked = true;
+          window.__ltLastViewError = '';
+          const rec = m => {
+            if (!window.__ltLastViewError && m) {
+              window.__ltLastViewError = String(m).replace(/https?:\\/\\/\\S+/gi, '<url>').slice(0, 120);
+            }
+          };
+          window.addEventListener('error', e => rec(e?.error?.name ? (e.error.name + ': ' + (e.error.message || '')) : e?.message));
+          window.addEventListener('unhandledrejection', e => rec(e?.reason?.name ? (e.reason.name + ': ' + (e.reason.message || '')) : e?.reason));
+        }
         window.__deviceInfo__ = \(devJSON);
         window.__wxConfig = \(cfgJSON);
         window.__fontFaceRecords__ = \(fontRecordsJSON);
@@ -812,9 +832,9 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
                 if scriptPath == "/__dual__/html_script/\(route).html", let renderer {
                     do {
                         waitsForComponentInjection = try await prepareInlineTemplate(
-                            renderer, deferReady: !isFirstPage && !renderer.skyline
+                            renderer, deferReady: !isFirstPage
                                 && wxConfigDict["isLazyLoad"] as? Bool == true
-                                && Self.isCompiledPageBootstrap(code, route: route))
+                                && Self.isCompiledPageBootstrap(code, route: route, packageRoot: renderer.packageRoot))
                     } catch { loadError = "页面视图分块加载失败：\(route.prefix(120))"; return }
                     guard !isTornDownFlag, !Task.isCancelled else { return }
                     if waitsForComponentInjection { continue }
@@ -854,6 +874,25 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
             }
         }
         guard loadError == nil, !isTornDownFlag, !Task.isCancelled else { return }
+        if let renderer, wxConfigDict["isLazyLoad"] as? Bool == true {
+            if !renderer.packageRoot.isEmpty,
+               !loadedViewEntries.contains("/\(renderer.packageRoot)/webview.app.js") {
+                _ = try? await webView.callAsyncJavaScript("""
+                    if (typeof window.__subPageFrameEndTime__ !== "number") {
+                      window.__subPageFrameEndTime__ = Date.now();
+                      if (typeof window.__subPageFrameReady__ === "function") window.__subPageFrameReady__(rootArg);
+                    }
+                    """, arguments: ["rootArg": "/\(renderer.packageRoot)/"], in: nil, contentWorld: .page)
+            }
+            let prefix = renderer.packageRoot.isEmpty ? "" : renderer.packageRoot + "/"
+            if !isFirstPage, !waitsForComponentInjection,
+               loadedViewEntries.contains("/" + prefix + "common.app.js"),
+               loadedViewEntries.contains("/" + prefix + "webview.app.js"),
+               await isLazyComponentInjectionReady(renderer) {
+                waitsForComponentInjection = true
+            }
+        }
+        waitedForLazyInject = waitsForComponentInjection
         // Non-initial lazy routes receive generateFuncReady from WAWebview
         // after its component definitions arrive. Never race it with a second signal.
         if let renderer, !waitsForComponentInjection {
@@ -1130,16 +1169,39 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
 
     /// Only defer the compiler's CSS + generateFuncReady wrapper. Pages
     /// containing additional application scripts must still execute them.
-    static func isCompiledPageBootstrap(_ code: String, route: String) -> Bool {
-        let start = "var __setCssStartTime__=Date.now();if(typeof __insertRootCompCss__==='function')"
-            + "__insertRootCompCss__('\(route)');else __wxAppCode__['\(route).wxss']();;"
-            + "var __setCssEndTime__=Date.now();(function(){var gf=$gwx"
-        let end = "('./\(route).wxml');if(window.__wxAppCodeReadyCallback__)window.__wxAppCodeReadyCallback__(gf);"
+    static func isCompiledPageBootstrap(_ code: String, route: String, packageRoot: String = "") -> Bool {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "var __setCssStartTime__=Date.now();if(typeof __insertRootCompCss__==='function')"
+            + "__insertRootCompCss__('\(route)');else __wxAppCode__['\(route).wxss']();"
+        let mid = "var __setCssEndTime__=Date.now();(function(){var gf=$gwx"
+        let starts = [prefix + ";" + mid, prefix + "\n" + mid]
+        guard let start = starts.first(where: { trimmed.hasPrefix($0) }) else { return false }
+        var wxmlTargets = ["./\(route).wxml"]
+        let normRoot = packageRoot.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !normRoot.isEmpty, route.hasPrefix(normRoot + "/") {
+            wxmlTargets.append("./\(route.dropFirst(normRoot.count + 1)).wxml")
+        }
+        let tail = "');if(window.__wxAppCodeReadyCallback__)window.__wxAppCodeReadyCallback__(gf);"
             + "else document.dispatchEvent(new CustomEvent('generateFuncReady',{detail:{generateFunc:gf}}));})();"
-        guard code.hasPrefix(start), code.hasSuffix(end) else { return false }
-        return code.dropFirst(start.count).dropLast(end.count).utf8.allSatisfy {
+        guard let end = wxmlTargets.map({ "('\($0)" + tail }).first(where: { trimmed.hasSuffix($0) }) else {
+            return false
+        }
+        return trimmed.dropFirst(start.count).dropLast(end.count).utf8.allSatisfy {
             $0 == 95 || (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
         }
+    }
+
+    private func isLazyComponentInjectionReady(_ renderer: MiniProgramWebRenderer) async -> Bool {
+        let prefix = renderer.packageRoot.isEmpty ? "" : renderer.packageRoot + "/"
+        return (try? await webView.callAsyncJavaScript("""
+            const sdkReady = typeof window.__pageFrameEndTime__ === "number" &&
+                (!prefix || typeof window.__subPageFrameEndTime__ === "number");
+            if (!sdkReady) return false;
+            if (window.__wxAppCode__?.[route + ".wxml"] != null) return true;
+            return typeof __LAZY_CODE_LOADING_CHUNK_MAP__ === "object" &&
+                __LAZY_CODE_LOADING_CHUNK_MAP__ !== null &&
+                Object.prototype.hasOwnProperty.call(__LAZY_CODE_LOADING_CHUNK_MAP__, route);
+            """, arguments: ["route": renderer.route, "prefix": prefix], in: nil, contentWorld: .page) as? Bool) ?? false
     }
 
     /// A split package's HTML calls its WXSS and compiled $gwx immediately,
@@ -1154,12 +1216,12 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
             const sdkReady = deferReady && typeof window.__pageFrameEndTime__ === "number" &&
                 (!prefix || typeof window.__subPageFrameEndTime__ === "number");
             if (registered()) return sdkReady;
-            if (typeof __LAZY_CODE_LOADING_CHUNK_MAP__ !== "object") return false;
-            const map = __LAZY_CODE_LOADING_CHUNK_MAP__;
-            if (!map || !Object.prototype.hasOwnProperty.call(map, route)) return;
-            const name = map[route];
-            if (typeof name !== "string" || !name.startsWith(prefix) ||
-                !/^chunk_[0-9]+$/.test(name.slice(prefix.length))) return;
+            const map = typeof __LAZY_CODE_LOADING_CHUNK_MAP__ === "object" ? __LAZY_CODE_LOADING_CHUNK_MAP__ : null;
+            const mapped = map && Object.prototype.hasOwnProperty.call(map, route) ? map[route] : null;
+            const name = typeof mapped === "string" ? mapped : route;
+            if (typeof name !== "string" || !name.startsWith(prefix)) return false;
+            const rel = name.slice(prefix.length);
+            if (!rel || rel.split("/").some(s => !s || s === "." || s === "..")) return false;
             await new Promise((resolve, reject) => {
                 const timeout = setTimeout(() => reject(new Error("view chunk timeout")), 4000);
                 wx.loadJsFileToWebview([name + ".common.js", name + ".webview.js"], () => {
@@ -1198,6 +1260,27 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
         })()
         """
         return (try? await webView.evaluateJavaScript(script) as? Bool) ?? false
+    }
+
+    func renderDiagnostics() async -> String {
+        guard isLoaded, !isTornDownFlag else {
+            return "route=\(route) loaded=\(isLoaded) tornDown=\(isTornDownFlag)"
+        }
+        let skyline = renderer?.skyline ?? false
+        let deferred = waitedForLazyInject
+        let raw = try? await webView.callAsyncJavaScript("""
+            const genFunc = typeof window.__generateFunc__ === 'function';
+            const wxml = !!(window.__wxAppCode__ && window.__wxAppCode__[route + '.wxml'] != null);
+            const pf = typeof window.__pageFrameEndTime__ === 'number';
+            const spf = typeof window.__subPageFrameEndTime__ === 'number';
+            const fw = String(window.__componentFramework__ || 'exparser');
+            const nodes = document.body ? document.body.querySelectorAll('*').length : -1;
+            const err = String(window.__ltLastViewError || '');
+            let s = `route=${route} skyline=${skyline} deferred=${deferred} genFunc=${genFunc} wxml=${wxml} pf=${pf} spf=${spf} fw=${fw} nodes=${nodes}`;
+            if (err) s += ` err=${err}`;
+            return s;
+            """, arguments: ["route": route, "skyline": skyline, "deferred": deferred], in: nil, contentWorld: .page) as? String
+        return raw ?? "route=\(route) skyline=\(skyline) deferred=\(deferred) eval=failed"
     }
 
     func inject(_ script: String) async -> Bool {

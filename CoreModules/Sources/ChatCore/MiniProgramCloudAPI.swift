@@ -6,9 +6,15 @@ import Foundation
 /// service VM. This fallback exposes no credentials, hosts, or raw HTTP primitive.
 /// Every operation is validated a second time by the native session.
 enum MiniProgramCloudAPI {
-    static func source(env: String = "", appID: String = "", snapshotWatch: Bool = false) -> String {
+    static func source(
+        env: String = "",
+        appID: String = "",
+        snapshotWatch: Bool = false,
+        wechatNative: Bool = false
+    ) -> String {
         let args = String(
-            decoding: (try? JSONSerialization.data(withJSONObject: [env, appID, snapshotWatch] as [Any]))
+            decoding: (try? JSONSerialization.data(
+                withJSONObject: [env, appID, snapshotWatch, wechatNative] as [Any]))
                 ?? Data("[]".utf8), as: UTF8.self)
         return script + "\n)(globalThis," + args + ");"
     }
@@ -39,7 +45,7 @@ enum MiniProgramCloudAPI {
     private static let script = #"""
         (function(g,settings){
           "use strict";
-          const [env,appid,snapshotWatch]=settings;
+          const [env,appid,snapshotWatch,wechatNative]=settings;
           if(g.__cloudSDKMain__ && typeof g.__cloudSDKMain__.getCloudAPI==="function")return;
           const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
           // The subcontext's global bridge is only a facade. Capture the SDK
@@ -69,11 +75,12 @@ enum MiniProgramCloudAPI {
               return {$date:{$numberLong:String(value.getTime())}}
             }
             if(value instanceof RegExp)return {$regularExpression:{pattern:value.source,options:value.flags}};
-            if(Array.isArray(value)){if(value.length>4096)invalid();return value.map(v=>encode(v,depth+1,budget))}
+            if(Array.isArray(value)){if(value.length>4096)invalid();return value.map(v=>v===undefined?null:encode(v,depth+1,budget))}
             if(ArrayBuffer.isView(value)||value instanceof ArrayBuffer||Object.prototype.toString.call(value)!=="[object Object]")invalid();
             const out=Object.create(null);
             for(const key of Object.keys(value)){
               if(["__proto__","prototype","constructor"].includes(key))invalid();
+              if(value[key]===undefined)continue;
               if((budget.units-=key.length)<0)invalid();
               out[key]=encode(value[key],depth+1,budget);
             }
@@ -94,6 +101,9 @@ enum MiniProgramCloudAPI {
               }
               if(k==="$numberDecimal")return v;
             }
+            if(value.type==="Buffer"&&Array.isArray(value.data)){
+              return new Uint8Array(value.data).buffer
+            }
             for(const key of keys){
               if(key==="__proto__")invalid();
               value[key]=fromEJSON(value[key],depth+1);
@@ -102,7 +112,7 @@ enum MiniProgramCloudAPI {
           }
           const transfers=new Map(), watches=new Map();
           let serial=0,revoked=false;
-          if(env&&typeof bridge?.on==="function"){
+          if((env||wechatNative)&&typeof bridge?.on==="function"){
             bridge.on("onLtCloudRevoked",()=>{
               revoked=true;
               for(const item of Array.from(watches.values()))item.fail(issue("database.watch","access revoked"));
@@ -141,16 +151,17 @@ enum MiniProgramCloudAPI {
             transfers.set(id,task);
             return task
           }
-          function invoke(method,params,options,allowed,format){
+          function invoke(method,params,options,allowed,format,activeEnv){
             const task=(method==="uploadFile"||method==="downloadFile")&&hasCallbacks(options)?fileTask():null;
+            const opEnv=activeEnv??env;
             const promise=new Promise((resolve,reject)=>{
-              if(!env)return reject(issue(method,"WACloud SDK unavailable"));
+              if(!wechatNative&&!env)return reject(issue(method,"WACloud SDK unavailable"));
               if(revoked)return reject(issue(method,"access revoked"));
               if(!allowed)return reject(issue(method,"cloud not initialized or environment mismatch"));
               if(!bridge||typeof bridge.invoke!=="function")return reject(issue(method,"service unavailable"));
               try{
                 const args=encode(params());
-                const message={method,env,arguments:args};
+                const message={method,env:opEnv,arguments:args};
                 const dispatch=()=>bridge.invoke("ltCloudOperation",message,raw=>{
                   try {
                     if(revoked)return reject(issue(method,"access revoked"));
@@ -161,7 +172,7 @@ enum MiniProgramCloudAPI {
                       if(raw?.requestID)error.requestID=raw.requestID;
                       reject(error);return
                     }
-                    const result={...raw,errMsg:"cloud."+method+":ok"};
+                    const result={...raw,errMsg:raw.cloudErrMsg||("cloud."+method+":ok")};
                     resolve(format?format(result):result)
                   }catch(_){reject(issue(method,"invalid cloud response"))}
                 });
@@ -276,7 +287,15 @@ enum MiniProgramCloudAPI {
               serverDate:(options={})=>{
                 const offset=options.offset??0;
                 if(!Number.isSafeInteger(offset))invalid();
-                return {$tcb_server_date:{offset}}
+                return wechatNative?{$date:offset}:{$tcb_server_date:{offset}}
+              },
+              Geo:{
+                Point:(longitude,latitude)=>({type:"Point",coordinates:[longitude,latitude]}),
+                LineString:(points)=>({type:"LineString",coordinates:points.map(p=>Array.isArray(p)?p:p.coordinates)}),
+                Polygon:(lines)=>({type:"Polygon",coordinates:lines.map(l=>Array.isArray(l)?l:l.coordinates)}),
+                MultiPoint:(points)=>({type:"MultiPoint",coordinates:points.map(p=>Array.isArray(p)?p:p.coordinates)}),
+                MultiLineString:(lines)=>({type:"MultiLineString",coordinates:lines.map(l=>Array.isArray(l)?l:l.coordinates)}),
+                MultiPolygon:(polygons)=>({type:"MultiPolygon",coordinates:polygons.map(p=>Array.isArray(p)?p:p.coordinates)})
               },
               createCollection:(name,o)=>handle(Promise.reject(issue("database.createCollection","requires server-side collection management")),o)};
             if(txn){
@@ -397,9 +416,20 @@ enum MiniProgramCloudAPI {
           }
           function makeCloud(initial={},child=false,plugin=false){
             let ready=false;
+            let currentEnv=(wechatNative&&typeof initial?.env==="string"&&initial.env!=="DYNAMIC_CURRENT_ENV")?initial.env:env;
+            let envMap=(wechatNative&&initial?.env&&typeof initial.env==="object"&&!Array.isArray(initial.env))?{...initial.env}:{};
+            const pickEnv=(val)=>typeof val==="string"&&val&&val!=="DYNAMIC_CURRENT_ENV"?val:"";
             const scope=o=>{
               if(!o)return true;
               if(typeof o!=="object")return false;
+              if(wechatNative){
+                for(const k of ["env","resourceEnv","envId"]){
+                  const v=o[k];
+                  if(v==null)continue;
+                  if(typeof v!=="string"&&(typeof v!=="object"||Array.isArray(v)))return false;
+                }
+                return true;
+              }
               for(const k of ["resourceAppid","resourceAppID","resourceAppId","appid","appId"])if(o[k]!=null&&o[k]!==appid)return false;
               for(const k of ["env","resourceEnv","envId"]){
                 const v=o[k];
@@ -411,15 +441,51 @@ enum MiniProgramCloudAPI {
               }
               return true
             };
-            const call=(key,o,args,cfg,fn)=>invoke(key,args,o,ready&&!plugin&&scope(cfg)&&scope(o?.config)&&scope(o),fn);
+            const serviceBucket=k=>{
+              if(k==="callFunction")return "functions";
+              if(k==="callContainer"||k==="connectContainer")return "container";
+              if(k.startsWith("database."))return "database";
+              if(["uploadFile","downloadFile","getTempFileURL","deleteFile"].includes(k))return "storage";
+              return "";
+            };
+            const resolveCallEnv=(key,o,cfg)=>{
+              if(!wechatNative)return currentEnv;
+              const bucket=serviceBucket(key);
+              return pickEnv(o?.config?.env)||pickEnv(cfg?.env)||pickEnv(o?.env)||
+                (bucket&&pickEnv(envMap[bucket]))||currentEnv;
+            };
+            const call=(key,o,args,cfg,fn)=>invoke(key,args,o,ready&&!plugin&&scope(cfg)&&scope(o?.config)&&scope(o),fn,resolveCallEnv(key,o,cfg));
             const api={
               get inited(){return ready&&!revoked},
-              DYNAMIC_CURRENT_ENV:env||undefined,
+              get DYNAMIC_CURRENT_ENV(){return currentEnv||(wechatNative?"DYNAMIC_CURRENT_ENV":undefined)},
               Cloud:function(o){return makeCloud(o,true,plugin)},
-              CloudID:function(id){return {cloudID:id,[special]:true}},
+              CloudID:function(id){return wechatNative?{__ltCloudID:String(id)}:{cloudID:id,[special]:true}},
               CDN:function(target){return {target,[special]:true}},
               services:{Gateway:function(init){return gatewayAPI(call,init)}},
               init(o={}){
+                if(wechatNative){
+                  const requested=pickEnv(o?.env);
+                  if(requested)currentEnv=requested;
+                  if(o?.env&&typeof o.env==="object"&&!Array.isArray(o.env))envMap={...envMap,...o.env};
+                  ready=!revoked&&!plugin&&scope(initial)&&scope(o);
+                  if(ready&&bridge&&typeof bridge.invoke==="function"){
+                    const p=new Promise((resolve,reject)=>{
+                      bridge.invoke("ltCloudOperation",{method:"init",env:currentEnv,arguments:{env:currentEnv,traceUser:o?.traceUser!==false}},raw=>{
+                        if(raw&&raw.errMsg==="ltCloudOperation:ok"){
+                          if(typeof raw.env==="string"&&raw.env)currentEnv=raw.env;
+                          resolve({errMsg:"cloud.init:ok",env:currentEnv});
+                        }else{
+                          resolve({errMsg:"cloud.init:ok",env:currentEnv});
+                        }
+                      });
+                    });
+                    if(!child&&!hasCallbacks(o))return;
+                    return handle(p,o);
+                  }
+                  if(!child&&!hasCallbacks(o))return;
+                  const outcome=ready?Promise.resolve({errMsg:"cloud.init:ok"}):Promise.reject(issue("init","environment mismatch"));
+                  return handle(outcome,o);
+                }
                 ready=!!env&&!revoked&&!plugin&&scope(initial)&&scope(o);
                 if(!child&&!hasCallbacks(o))return;
                 const outcome=ready?Promise.resolve({errMsg:"cloud.init:ok"}):
@@ -429,15 +495,16 @@ enum MiniProgramCloudAPI {
               callFunction:o=>call("callFunction",o,()=>({name:o.name,data:o.data??{}})),
               callContainer:o=>call("callContainer",o,()=>{
                 const headers=o.header||{}, keys=Object.keys(headers);
-                if(!keys.every(k=>["x-wx-service","content-type","accept"].includes(k.toLowerCase())))invalid();
+                if(!wechatNative&&!keys.every(k=>["x-wx-service","content-type","accept"].includes(k.toLowerCase())))invalid();
                 const services=keys.filter(k=>k.toLowerCase()==="x-wx-service");
                 if(services.length>1)invalid();
                 const service=services.length?headers[services[0]]:o.service;
                 if(!service||(o.service!=null&&o.service!==service)||o.followRedirect===true)invalid();
                 if(o.responseType!=null&&o.responseType!=="text")invalid();
                 if(o.dataType!=null&&!["json","text"].includes(o.dataType))invalid();
-                for(const k of keys)if(k.toLowerCase()==="content-type"&&!/^application\/json(?:;|$)/i.test(headers[k]))invalid();
+                if(!wechatNative)for(const k of keys)if(k.toLowerCase()==="content-type"&&!/^application\/json(?:;|$)/i.test(headers[k]))invalid();
                 const args={service,path:o.path,verb:String(o.method||"GET").toUpperCase(),data:o.data??{}};
+                if(wechatNative&&keys.length)args.header=headers;
                 if(o.dataType!=null)args.dataType=o.dataType;
                 if(o.timeout!=null)args.timeout=o.timeout;
                 return args

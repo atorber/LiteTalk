@@ -842,9 +842,56 @@ struct MusicCardPayload: Codable, Equatable, Sendable {
     }
 }
 
+struct TemplateKVLine: Codable, Equatable, Sendable {
+    let key: String?
+    let value: String
+    var color: String? = nil
+}
+
+struct TemplateActionItem: Codable, Equatable, Sendable, Identifiable {
+    var id: String { "\(word)|\(url ?? "")|\(weappUsername ?? "")|\(weappPath ?? "")|\(tingCategoryId ?? "")" }
+    let word: String
+    var url: String? = nil
+    var hintWord: String? = nil
+    var weappUsername: String? = nil
+    var weappPath: String? = nil
+    var weappAppID: String? = nil
+    var tingCategoryId: String? = nil
+    var tingTitle: String? = nil
+}
+
+struct TemplateCardPayload: Codable, Equatable, Sendable {
+    var iconUrl: String? = nil
+    var displayName: String? = nil
+    var displayNameDesc: String? = nil
+    var pubTime: UInt64? = nil
+    var firstData: String? = nil
+    var toplineKey: String? = nil
+    var toplineValue: String? = nil
+    var toplineColor: String? = nil
+    var toplineStrike: Bool? = nil
+    var lines: [TemplateKVLine] = []
+    var middleTip: String? = nil
+    var footerText: String? = nil
+    var actions: [TemplateActionItem] = []
+
+    var isMeaningful: Bool {
+        displayName != nil || firstData != nil || toplineValue != nil || !lines.isEmpty || middleTip != nil || footerText != nil || !actions.isEmpty
+    }
+}
+
+struct ReaderArticlePayload: Codable, Equatable, Sendable, Identifiable {
+    var id: String { "\(title)|\(url ?? "")|\(pubTime ?? 0)" }
+    let title: String
+    var digest: String? = nil
+    var url: String? = nil
+    var coverUrl: String? = nil
+    var pubTime: UInt64? = nil
+}
+
 struct LinkCard: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
-        case link, music, video, channels
+        case link, music, video, channels, notice
 
         var title: String {
             switch self {
@@ -852,6 +899,7 @@ struct LinkCard: Codable, Equatable, Sendable {
             case .music: "音乐分享"
             case .video: "视频链接"
             case .channels: "视频号"
+            case .notice: "服务推送"
             }
         }
 
@@ -860,6 +908,7 @@ struct LinkCard: Codable, Equatable, Sendable {
             case .link: "link"
             case .music: "music.note"
             case .video, .channels: "play.rectangle"
+            case .notice: "bell.badge"
             }
         }
     }
@@ -874,6 +923,8 @@ struct LinkCard: Codable, Equatable, Sendable {
     var hasChannelsCover: Bool? = nil
     var channelsCoverPacket: Data? = nil
     var music: MusicCardPayload? = nil
+    var templateCard: TemplateCardPayload? = nil
+    var readerArticles: [ReaderArticlePayload]? = nil
 
     var coverEvidence: Data? {
         guard kind == .channels, hasChannelsCover != false else { return nil }
@@ -889,7 +940,7 @@ struct LinkCard: Codable, Equatable, Sendable {
     }
 
     var isValid: Bool {
-        (title != nil || summary != nil || url != nil || source != nil || channelsPacket != nil || hasChannelsCover == true || music != nil) &&
+        (title != nil || summary != nil || url != nil || source != nil || channelsPacket != nil || hasChannelsCover == true || music != nil || templateCard?.isMeaningful == true || (readerArticles?.isEmpty == false)) &&
         (title.map { Self.safeText($0, max: 16_384) } ?? true) &&
         (summary.map { Self.safeText($0, max: 16_384) } ?? true) &&
         (source.map { Self.safeText($0, max: 1024) } ?? true) &&
@@ -959,9 +1010,22 @@ struct LinkCard: Codable, Equatable, Sendable {
     }
 
     func matches(_ query: String) -> Bool {
-        [title, summary, url, source, music?.singer, music?.album, music?.appName]
-            .compactMap { $0 }
-            .contains { $0.localizedStandardContains(query) }
+        if [title, summary, url, source, music?.singer, music?.album, music?.appName,
+            templateCard?.displayName, templateCard?.firstData, templateCard?.toplineValue,
+            templateCard?.middleTip, templateCard?.footerText]
+            .compactMap({ $0 })
+            .contains(where: { $0.localizedStandardContains(query) }) {
+            return true
+        }
+        if let lines = templateCard?.lines,
+           lines.contains(where: { ($0.key?.localizedStandardContains(query) ?? false) || $0.value.localizedStandardContains(query) }) {
+            return true
+        }
+        if let articles = readerArticles,
+           articles.contains(where: { $0.title.localizedStandardContains(query) || ($0.digest?.localizedStandardContains(query) ?? false) }) {
+            return true
+        }
+        return false
     }
 
     static func draft(title: String, address: String, summary: String, thumb: String) -> LinkCard? {

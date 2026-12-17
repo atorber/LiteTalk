@@ -6,8 +6,9 @@
 enum MiniGamePluginBridge {
     static let source = #"""
         \#(MiniGamePluginWorker.source)
-        function gamePlugins(host,wx,info,packets,unavailable){
-          const modules=new Map(),channels=new Set(),bindingsByName=new Map(),codes=packets.map(()=>1);
+        function gamePlugins(host,wx,info,packets,unavailable,game,onPluginError){
+          const modules=new Map(),gameContextAliases=new Set(),enginePlugins=new Map(),channels=new Set(),bindingsByName=new Map(),codes=packets.map(()=>1);
+          let hostRequire=null;
           let closed=false;
           const denied=()=>unavailable(-3);
           function details(source,keys){
@@ -156,6 +157,42 @@ enum MiniGamePluginBridge {
                   }
                 })
               }
+              function preboundProxy(refId,keys,constants){
+                const ref={id:refId,errors:new Set(),keys:new Set(keys),methods:new Map(),picture:null};
+                refs.set(refId,ref);
+                function invoke(key,args){
+                  if(!live||ref.failed)denied();
+                  if(key==="getCanvas")return ref.picture;
+                  if(key==="getTouchEventHandler"&&ref.touch)return ref.touch;
+                  if(key==="on"&&args[0]==="error"&&typeof args[1]==="function")ref.errors.add(args[1]);
+                  if(key==="off"&&args[0]==="error"){
+                    if(args[1])ref.errors.delete(args[1]);else ref.errors.clear()
+                  }
+                  const call={op:"method",owner:refId,key,args:encode(args,refId,key)};
+                  if(key==="getRankManager"||key==="getTouchEventHandler"){
+                    const handle=reference(call);
+                    if(key==="getTouchEventHandler")ref.touch=handle;
+                    return handle
+                  }
+                  if(/^(on|off|once)($|[A-Z])|^touch(Start|Move|End|Cancel)Handler$/.test(key)){
+                    enqueue(call);return
+                  }
+                  return request(call)
+                }
+                return new Proxy(Object.create(null),{
+                  get(_,key){
+                    if(typeof key!=="string"||["then","constructor","__proto__","prototype","toJSON"].includes(key))
+                      return undefined;
+                    if(constants&&Object.hasOwn(constants,key))return constants[key];
+                    if(!ref.keys.has(key))return undefined;
+                    if(!ref.methods.has(key)){
+                      if(ref.methods.size>=256)denied();
+                      ref.methods.set(key,(...args)=>invoke(key,args))
+                    }
+                    return ref.methods.get(key)
+                  }
+                })
+              }
               function exportsOf(message){
                 const wrap=key=>function(...args){
                   const action={op:"root",key,args:encode(args,0,key),construct:!!new.target};
@@ -163,7 +200,10 @@ enum MiniGamePluginBridge {
                 };
                 const out=message.keys.includes("")?wrap(""):Object.create(null);
                 for(const key of message.keys)if(key)out[key]=wrap(key);
-                for(const [key,value] of Object.entries(message.constants))out[key]=value;
+                for(const [key,value] of Object.entries(message.constants||{}))out[key]=value;
+                for(const [key,desc] of Object.entries(message.objects||{})){
+                  out[key]=preboundProxy(desc.id,desc.keys||[],desc.constants)
+                }
                 return out
               }
               function picture(ref,p){
@@ -181,7 +221,7 @@ enum MiniGamePluginBridge {
               }
               function receive(message){
                 if(!live)return;
-                if(message.op==="fault"){stop();return}
+                if(message.op==="fault"){stop(Number.isInteger(message.code)?message.code:3);return}
                 if(!ready){
                   if(message.op!=="ready"){stop();return}
                   modules.set(packet.alias,exportsOf(message));
@@ -223,7 +263,231 @@ enum MiniGamePluginBridge {
               }catch(_){stop(1)}
             })
           }
+          function evaluateInGameContext(packet,scope=game,fallbackRequire=null){
+            const {entry,provider,sources,moduleEntry}=packet;
+            const cache=new Map(),registry=new Map();
+            let pluginFactory,registeredMain,providerRoot;
+            function failCode(code){const e=new Error("Game plugin unavailable");e.__ltCode=code;throw e}
+            function canonical(raw,parent=""){
+              if(typeof raw!=="string"||!raw||raw.length>512)failCode(5);
+              if(packet.root&&raw.startsWith(packet.root))raw=raw.slice(packet.root.length);
+              if(packet.mount){
+                for(const base of [packet.mount+"/","/"+packet.mount+"/"]){
+                  if(!raw.startsWith(base))continue;
+                  raw=raw.slice(base.length);
+                  if(raw.startsWith("__")||raw.startsWith("/")||raw.split("/").includes(".."))failCode(5);
+                  break
+                }
+              }
+              const roots=["plugin-private://","plugin://","__plugin__/","/__plugin__/",
+                           "__plugins__/","/__plugins__/"];
+              for(const scheme of roots){
+                if(!raw.startsWith(scheme))continue;
+                const prefix=scheme+provider+"/";
+                if(!raw.startsWith(prefix)||raw.slice(prefix.length).split("/").includes(".."))failCode(5);
+                raw=raw.slice(prefix.length);
+                break
+              }
+              if(/[\\:%?#\u0000-\u001f]/.test(raw)||raw.startsWith("/"))failCode(5);
+              const parts=raw.startsWith(".")?parent.split("/").slice(0,-1):[];
+              for(const p of raw.split("/")){
+                if(p===".")continue;
+                if(p===".."){if(!parts.length)failCode(5);parts.pop()}
+                else if(!p)failCode(5);else parts.push(p)
+              }
+              if(!parts.length||parts[0].startsWith("__"))failCode(5);
+              return parts.join("/")
+            }
+            function define(name,deps,maybeFn){
+              const fn=typeof deps==="function"?deps:maybeFn;
+              const trimmed=typeof name==="string"?name.replace(/\/$/,""):"";
+              if(moduleEntry!==undefined&&(trimmed==="__plugin__/"+provider||trimmed==="__plugins__/"+provider||
+                 trimmed==="/__plugin__/"+provider||trimmed==="/__plugins__/"+provider)){
+                if(providerRoot||typeof fn!=="function")failCode(6);
+                providerRoot=fn;
+                return
+              }
+              const path=canonical(name);
+              if(path.endsWith(".json"))failCode(5);
+              if(typeof fn!=="function"||registry.size>=8192||registry.has(path))failCode(5);
+              if(moduleEntry!==undefined){
+                if(path===entry)failCode(6);
+                if(path===moduleEntry||path+".js"===moduleEntry){
+                  const scopedName=trimmed.replace(/^\//,"");
+                  if(scopedName!=="__plugin__/"+provider+"/"+path&&scopedName!=="__plugins__/"+provider+"/"+path)failCode(6);
+                  registeredMain=name;
+                  if(path+".js"===moduleEntry&&!registry.has(moduleEntry))registry.set(moduleEntry,fn)
+                }
+              }
+              registry.set(path,fn)
+            }
+            function definePlugin(id,fn){
+              if(typeof id!=="string"||
+                  ![provider,"plugin://"+provider,"plugin-private://"+provider,
+                    "__plugin__/"+provider,"/__plugin__/"+provider,
+                    "__plugins__/"+provider,"/__plugins__/"+provider].includes(id.replace(/\/$/,""))||
+                  pluginFactory||typeof fn!=="function")failCode(6);
+              pluginFactory=fn
+            }
+            function load(id,parent=""){
+              const base=canonical(id,parent);
+              const key=[base,base+".js",base+".json",base+"/index.js"].find(k=>registry.has(k)||Object.hasOwn(sources,k));
+              if(!key){
+                if(typeof fallbackRequire==="function")return fallbackRequire(id);
+                failCode(5)
+              }
+              if(cache.has(key))return cache.get(key).exports;
+              const mod={id:key,exports:{},loaded:false};
+              const local=name=>load(name,key);
+              mod.require=local;cache.set(key,mod);
+              try{
+                if(key.endsWith(".json")){
+                  if(!Object.hasOwn(sources,key))failCode(5);
+                  mod.exports=JSON.parse(sources[key],(k,v)=>{
+                    if(["constructor","prototype","__proto__"].includes(k))failCode(5);
+                    return v
+                  });
+                  mod.loaded=true;return mod.exports
+                }
+                const fn=registry.get(key)||Function("scope",
+                  "with(scope){return function(require,module,exports,define,definePlugin,requirePlugin,__filename,__dirname){\n"+
+                  sources[key]+"\n}}")(scope);
+                fn.call(mod.exports,local,mod,mod.exports,define,definePlugin,requirePlugin,key,key.split("/").slice(0,-1).join("/"));
+                mod.loaded=true;return mod.exports
+              }catch(e){cache.delete(key);throw e}
+            }
+            if(scope!==game){scope.define=define;scope.definePlugin=definePlugin;scope.require=load}
+            let exported=load(entry);
+            if(moduleEntry!==undefined&&!pluginFactory){
+              if(!registeredMain||!registry.has(moduleEntry))failCode(6);
+              if(!providerRoot)return load(registeredMain);
+              let linked=false;
+              const forward=name=>{
+                const key=name===provider+"/"+moduleEntry?moduleEntry:canonical(name);
+                if(key!==moduleEntry&&key+".js"!==moduleEntry)failCode(6);
+                linked=true;return load(registeredMain)
+              };
+              const root={exports:{},require:forward};
+              providerRoot.call(root.exports,forward,root,root.exports);
+              if(!linked)failCode(6);
+              return root.exports
+            }
+            if(pluginFactory){
+              const mod={exports:{}};
+              pluginFactory(define,load,mod,mod.exports,scope,scope.wx||wx,undefined,undefined,undefined,undefined,
+                undefined,undefined,host.console,()=>failCode(4));
+              exported=mod.exports
+            }else if(registry.has(entry)&&typeof exported==="object"&&exported&&!Object.keys(exported).length){
+              cache.delete(entry);exported=load(entry)
+            }
+            return exported
+          }
+          function launchGameContext(packet,index){
+            try{
+              const exported=evaluateInGameContext(packet);
+              if(!exported||!["function","object"].includes(typeof exported)){codes[index]=7;return}
+              modules.set(packet.alias,exported);
+              gameContextAliases.add(packet.alias);
+              codes[index]=10
+            }catch(e){
+              codes[index]=e?.__ltCode||(e instanceof SyntaxError?8:4)
+            }
+          }
+          function isEnginePlugin(packet){
+            return packet.alias==="UnityPlugin"||packet.provider==="wxe5a48f1ed5f544b7"||
+              packet.provider==="wx70d8aa25ec591f7a"
+          }
+          function findEnginePlugin(alias){
+            if(typeof alias!=="string"||!alias)return null;
+            if(enginePlugins.has(alias))return enginePlugins.get(alias);
+            const stripped=alias.replace(/^plugin:\/\//,"").replace(/\/+$/,"");
+            for(const entry of enginePlugins.values()){
+              if(entry.packet.alias===stripped||entry.packet.provider===stripped)return entry
+            }
+            return null
+          }
+          function registerEnginePlugin(packet,index){
+            if(!Object.hasOwn(packet.sources,packet.entry)){codes[index]=5;return}
+            enginePlugins.set(packet.alias,{packet,loaded:false,exported:null,pluginScope:null,pluginCustomEnv:null,
+              customEnv:Object.assign(Object.create(null),{wx})});
+            codes[index]=10
+          }
+          function loadEnginePlugin(alias,options){
+            const entry=findEnginePlugin(alias);
+            if(!entry||closed)denied();
+            const blockedEnvKeys=["__proto__","constructor","prototype","define","definePlugin","requirePlugin",
+              "requireHostModule","GameGlobal","window","global","self","globalThis","wx","customEnv","pluginEnv"];
+            if(options&&options.customEnv&&typeof options.customEnv==="object"){
+              for(const key of Object.keys(options.customEnv)){
+                if(["__proto__","constructor","prototype"].includes(key))continue;
+                entry.customEnv[key]=options.customEnv[key];
+                if(entry.pluginCustomEnv&&key!=="wx")entry.pluginCustomEnv[key]=options.customEnv[key];
+                if(entry.pluginScope&&!blockedEnvKeys.includes(key))entry.pluginScope[key]=options.customEnv[key]
+              }
+            }
+            if(entry.loaded)return entry.exported;
+            try{
+              const pluginScope=Object.create(game);
+              const activeWx=entry.customEnv.wx||wx;
+              const pluginWx=Object.create(activeWx);
+              pluginWx.getAccountInfoSync=()=>({
+                ...(typeof activeWx.getAccountInfoSync==="function"?activeWx.getAccountInfoSync():{}),
+                plugin:{appId:entry.packet.provider,version:entry.packet.version||""}
+              });
+              const pluginCustomEnv=Object.assign(Object.create(null),entry.customEnv,{wx:pluginWx});
+              for(const key of Object.keys(entry.customEnv)){
+                if(!blockedEnvKeys.includes(key))pluginScope[key]=entry.customEnv[key]
+              }
+              Object.assign(pluginScope,{
+                GameGlobal:pluginScope,window:pluginScope,global:pluginScope,self:pluginScope,globalThis:pluginScope,
+                wx:pluginWx,customEnv:pluginCustomEnv,
+                pluginEnv:{platform:info.device?.platform||"ios",customEnv:pluginCustomEnv,wx:pluginWx},
+                requireHostModule(name){
+                  if(typeof name==="string"&&Object.hasOwn(pluginCustomEnv,name))return pluginCustomEnv[name];
+                  if(typeof hostRequire==="function")return hostRequire(name);
+                  throw new Error("Host module not found")
+                }
+              });
+              entry.pluginScope=pluginScope;entry.pluginCustomEnv=pluginCustomEnv;
+              const exported=evaluateInGameContext(entry.packet,pluginScope,options&&options.enableRequireHostModule?hostRequire:null);
+              if(exported==null||!["function","object"].includes(typeof exported)){
+                const e=new Error("Game plugin unavailable");e.__ltCode=7;throw e
+              }
+              entry.exported=exported;entry.loaded=true;
+              return exported
+            }catch(e){
+              const code=e?.__ltCode||(e instanceof SyntaxError?8:e instanceof ReferenceError?9:e instanceof TypeError?10:4);
+              const detail=String((e?.name||"Error")+": "+(e?.message||""));
+              if(typeof onPluginError==="function")onPluginError(code,detail);
+              denied()
+            }
+          }
           function requirePlugin(alias,options,fail){
+            if(!closed&&findEnginePlugin(alias)){
+              if(typeof options==="function"||typeof fail==="function"){
+                queueMicrotask(()=>{
+                  if(closed)return;
+                  try{
+                    const mod=loadEnginePlugin(alias,null);
+                    if(typeof options==="function")options(mod)
+                  }catch(_){
+                    if(typeof fail==="function")fail({errMsg:"requirePlugin:fail unavailable"})
+                  }
+                });
+                return
+              }
+              return loadEnginePlugin(alias,options)
+            }
+            if(!closed&&typeof alias==="string"&&gameContextAliases.has(alias)){
+              if(typeof options==="function"||typeof fail==="function"){
+                queueMicrotask(()=>{
+                  if(closed)return;
+                  if(typeof options==="function")options(modules.get(alias))
+                });
+                return
+              }
+              return modules.get(alias)
+            }
             if(typeof options==="function"||typeof fail==="function"){
               queueMicrotask(()=>{
                 if(closed)return;
@@ -258,7 +522,16 @@ enum MiniGamePluginBridge {
           }
           requirePlugin.async=async(alias,options)=>requirePlugin(alias,options);
           return {
-            ready:Promise.all(packets.map(launch)).then(()=>codes),
+            boot(requireFn){
+              hostRequire=requireFn||null;
+              return Promise.all(packets.map((packet,index)=>
+                isEnginePlugin(packet)
+                  ? Promise.resolve(registerEnginePlugin(packet,index))
+                  : packet.context==="gameContext"
+                    ? Promise.resolve(launchGameContext(packet,index))
+                    : launch(packet,index)
+              )).then(()=>codes)
+            },
             requirePlugin,
             workerInfo:()=>environment,
             update(message){
@@ -273,7 +546,7 @@ enum MiniGamePluginBridge {
               }
               for(const channel of channels)channel.send(message)
             },
-            close(){closed=true;for(const channel of channels)channel.stop();modules.clear()}
+            close(){closed=true;for(const channel of channels)channel.stop();modules.clear();enginePlugins.clear();gameContextAliases.clear()}
           }
         }
         """#

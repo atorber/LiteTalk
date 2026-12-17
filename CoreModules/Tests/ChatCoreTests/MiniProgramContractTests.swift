@@ -1003,4 +1003,41 @@ final class MiniProgramContractTests: XCTestCase {
         XCTAssertFalse(raw.contains("subscriptionsSetting"))
         XCTAssertTrue(raw.contains("scope.userInfo"))
     }
+
+    func testOpenUrlAppContactInfoAndFirstPartyBusinessAllowlist() throws {
+        let json = """
+        {
+          "appId": "wx0d87bfbf7254037a",
+          "username": "gh_test@app",
+          "nickname": "我的账单",
+          "iconUrl": "",
+          "signature": "",
+          "appVersion": 12,
+          "openUrlDomains": ["tenpay.wechatpay.cn", "kf.qq.com"],
+          "stablePassThroughInfoJson": "{\\"wxa_open_url_domain_list\\":[\\"tenpay.wechatpay.cn\\",\\"payapp.wechatpay.cn\\"]}"
+        }
+        """
+        let meta = try JSONDecoder().decode(MiniProgramMetadata.self, from: Data(json.utf8))
+        XCTAssertEqual(meta.openUrlDomains, ["tenpay.wechatpay.cn", "kf.qq.com"])
+        XCTAssertNotNil(meta.stablePassThroughInfoJson)
+
+        let legacyJson = """
+        {"appId":"wx_legacy","username":"gh@app","nickname":"Legacy","iconUrl":"","signature":"","appVersion":1}
+        """
+        let legacyMeta = try JSONDecoder().decode(MiniProgramMetadata.self, from: Data(legacyJson.utf8))
+        XCTAssertNil(legacyMeta.openUrlDomains)
+        XCTAssertNil(legacyMeta.stablePassThroughInfoJson)
+
+        let launch = MiniProgramLaunchInfo(appId: "wx0d87bfbf7254037a")
+        let contactInfo = MiniProgramDualRuntimeCoordinator.buildAppContactInfo(metadata: meta, launchInfo: launch)
+        let stable = try XCTUnwrap(contactInfo["stablePassThroughInfo"] as? [String: Any])
+        let list = try XCTUnwrap(stable["wxa_open_url_domain_list"] as? [String])
+        XCTAssertTrue(list.contains("tenpay.wechatpay.cn"))
+        XCTAssertTrue(list.contains("payapp.wechatpay.cn"))
+        XCTAssertTrue(list.contains("kf.qq.com"))
+
+        let policy = MiniProgramNetworkPolicy(meta)
+        XCTAssertTrue(policy.allows(try XCTUnwrap(URL(string: "https://tenpay.wechatpay.cn/userroll/readtemplate?t=userroll/index_tmpl")), for: .business))
+        XCTAssertTrue(policy.allows(try XCTUnwrap(URL(string: "https://payapp.wechatpay.cn/mchqcplatform/outerapi/mmpaymchqcweb/BankTradeQuery/index.html")), for: .business))
+    }
 }

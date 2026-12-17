@@ -573,8 +573,11 @@ impl NativeClientGuardedExt for NativeClient {
     ) -> Result<String> {
         use md5::{Digest, Md5};
         ensure!(
-            wechat_media::inspect_image(gif)?.content_type == "image/gif",
-            "Expected an original GIF sticker"
+            matches!(
+                wechat_media::inspect_image(gif)?.content_type.as_str(),
+                "image/gif" | "image/png" | "image/jpeg" | "image/x-wxgf"
+            ),
+            "Expected an original GIF, PNG, JPEG, or WXGF sticker"
         );
         let md5 = hex::encode(Md5::digest(gif));
         let mut offset = 0u32;
@@ -595,7 +598,8 @@ impl NativeClientGuardedExt for NativeClient {
             if let Some(id) = ack.server_id {
                 last_server_id = id;
             }
-            if ack.next_offset as usize >= gif.len() && !probe {
+            if ack.next_offset as usize >= gif.len() {
+                ensure!(!last_server_id.is_empty(), "Missing sticker receipt");
                 return Ok(last_server_id);
             }
             probe = false;

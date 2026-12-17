@@ -172,6 +172,9 @@ struct PaymentCardBubbleView: View {
             return [2, 3, 4, 5, 6].contains(effectiveTransferStatus)
         case "redPacket":
             return state?.label(outgoing: message.outgoing) != nil
+        case "groupAA":
+            if let s = state?.status, [2, 3, 4].contains(s) { return true }
+            return state?.receive == 2
         default:
             return false
         }
@@ -207,6 +210,7 @@ struct PaymentCardBubbleView: View {
             }
             .frame(width: 34, height: 40)
             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .opacity(isSettledOrExpired ? 0.72 : 1.0)
         case "groupAA":
             Circle()
                 .strokeBorder(.white.opacity(0.92), lineWidth: 1.8)
@@ -248,6 +252,9 @@ struct PaymentCardBubbleView: View {
         case "redPacket":
             return state?.label(outgoing: message.outgoing) ?? ""
         case "groupAA":
+            if let label = state?.label(outgoing: message.outgoing), !label.isEmpty {
+                return label
+            }
             switch card.groupAARole {
             case "creator": return "我发起的群收款"
             case "payer": return "待我付款"
@@ -318,7 +325,9 @@ struct PaymentCardBubbleView: View {
 
     private var footerText: String {
         switch card.kind {
-        case "redPacket": return "红包"
+        case "redPacket":
+            if let excl = card.exclusiveReceiver, !excl.isEmpty { return "专属红包" }
+            return "红包"
         case "groupAA":
             if let count = card.payerCount, count > 0 { return "群收款 · \(count) 人参与" }
             return "群收款"
@@ -340,6 +349,7 @@ struct PaymentDetailSheet: View {
     @State private var cover: RedPacketReply?
     @State private var packetProblem: RedPacketProblem?
     @State private var detail: RedPacketReply?
+    @State private var aaDetail: GroupAADetailPayload?
     @State private var errorMessage: String?
     @State private var needsSigningKey = false
     @State private var inlineSigningKey = ""
@@ -581,7 +591,7 @@ struct PaymentDetailSheet: View {
     }
 
     private var effectiveTransferStatus: UInt8 {
-        card.transferStatus(message.applicationMessage?.paymentState)
+        card.transferStatus(store.effectivePaymentState(for: message))
     }
 
     private func transferStatusText(_ status: Int) -> String? {
@@ -652,17 +662,85 @@ struct PaymentDetailSheet: View {
     }
 
     private var groupAASection: some View {
-        Section("群收款说明") {
-            if let role = card.groupAARole {
-                let roleText = switch role {
-                case "creator": "我发起的群收款（成员付款后将自动入账）"
-                case "payer": "我列为本笔群收款的付款人"
-                default: "原消息未将本账号列为付款人"
+        Section("群收款详情") {
+            if loading {
+                ProgressView("正在查询群收款状态…")
+            } else if let aa = aaDetail {
+                let stateText = switch aa.state {
+                case 2: AppLanguage.text("已收齐")
+                case 3: AppLanguage.text("已停止收款")
+                case 4: AppLanguage.text("已过期")
+                default: AppLanguage.text("收款中")
                 }
-                Text(roleText).font(.subheadline)
+                HStack {
+                    Text(AppLanguage.text("收款状态"))
+                    Spacer()
+                    Text(stateText)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(aa.state == 2 ? .green : (aa.state == 1 ? .orange : .secondary))
+                }
+                HStack {
+                    Text(AppLanguage.text("收款进度"))
+                    Spacer()
+                    Text("\(aa.paidNum)/\(aa.planNum) 人 · \(yuan(Int64(aa.paidAmount))) / \(yuan(Int64(aa.planAmount)))")
+                        .font(.subheadline.monospacedDigit())
+                }
+                if aa.roleTotalAmount > 0 {
+                    HStack {
+                        Text(aa.role == 1 ? AppLanguage.text("我发起总金额") : AppLanguage.text("我需付款"))
+                        Spacer()
+                        Text(yuan(Int64(aa.roleTotalAmount)))
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                    }
+                }
+                if !aa.payers.isEmpty {
+                    let members = store.roster(for: message.threadID)?.members ?? []
+                    ForEach(aa.payers) { payer in
+                        let payerLabel: String = {
+                            if store.isSelfAccount(payer.payerUsername) { return "我" }
+                            if let member = members.first(where: { $0.id == payer.payerUsername }),
+                               !member.displayName.isEmpty {
+                                return member.displayName
+                            }
+                            if let chat = store.chats.first(where: { $0.id == payer.payerUsername }),
+                               !chat.title.isEmpty {
+                                return chat.title
+                            }
+                            return payer.payerUsername
+                        }()
+                        HStack {
+                            Text(payerLabel)
+                                .font(.subheadline)
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(yuan(Int64(payer.totalPayAmount)))
+                                    .font(.subheadline.monospacedDigit())
+                                Text(payer.payState == 2 ? AppLanguage.text("已付款") : (payer.payState == 3 ? AppLanguage.text("已退款") : AppLanguage.text("待付款")))
+                                    .font(.caption2)
+                                    .foregroundStyle(payer.payState == 2 ? .green : .secondary)
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let role = card.groupAARole {
+                    let roleText = switch role {
+                    case "creator": "我发起的群收款（成员付款后将自动入账）"
+                    case "payer": "我列为本笔群收款的付款人"
+                    default: "原消息未将本账号列为付款人"
+                    }
+                    Text(roleText).font(.subheadline)
+                }
+                if let count = card.payerCount, count > 0 {
+                    Text("参与人数：\(count) 人").font(.caption).foregroundStyle(.secondary)
+                }
             }
-            if let count = card.payerCount, count > 0 {
-                Text("参与人数：\(count) 人").font(.caption).foregroundStyle(.secondary)
+            if card.protectedPacket != nil, workspace != nil {
+                Button(aaDetail == nil ? AppLanguage.text("查询群收款状态") : AppLanguage.text("刷新群收款状态")) {
+                    Task { await loadLiveStatus() }
+                }
+                .font(.footnote)
+                .disabled(loading)
             }
             Text("群收款付款需在官方微信客户端使用支付密码/面容确认。")
                 .font(.caption)
@@ -685,14 +763,13 @@ struct PaymentDetailSheet: View {
     }
 
     private func loadLiveStatus() async {
-        if card.kind == "groupAA" { return }
         guard let workspace else {
             if card.kind == "redPacket" { showPacketProblem(.offline) }
             else { errorMessage = "当前账户未连接，暂无法查询状态。" }
             return
         }
         guard let packet = card.protectedPacket else {
-            errorMessage = "该历史消息同步于旧版本，缺少原始报文，暂无法查询或操作；新收发的转账/红包可直接查询和领取。"
+            errorMessage = "该历史消息同步于旧版本，缺少原始报文，暂无法查询或操作；新收发的转账/红包/群收款可直接查询。"
             return
         }
         guard !loading, !acting else { return }
@@ -706,6 +783,28 @@ struct PaymentDetailSheet: View {
                 detail = nil
                 let check = try await workspace.redPacket(.check, message: message, store: store)
                 await applyCover(check, workspace: workspace)
+            } else if card.kind == "groupAA" {
+                switch await workspace.fetchGroupAADetail(peer: message.threadID, messageID: message.id, packet: packet) {
+                case .success(let fetched):
+                    aaDetail = fetched
+                    if fetched.retcode != 0, !fetched.retmsg.isEmpty {
+                        errorMessage = fetched.retmsg
+                    } else if PaymentUpdate.validKey(fetched.paymentKey) {
+                        let update = PaymentUpdate(
+                            thread: message.threadID,
+                            key: fetched.paymentKey,
+                            sourceID: message.id,
+                            sequence: nil,
+                            stamp: UInt32(max(1, Int(Date().timeIntervalSince1970))),
+                            kind: .groupAA,
+                            status: UInt8(clamping: max(1, min(4, fetched.state))),
+                            receive: (1...3).contains(fetched.roleState) ? UInt8(fetched.roleState) : nil
+                        )
+                        store.recordLocalPaymentObservation(update)
+                    }
+                case .failure(let err):
+                    errorMessage = err.message
+                }
             } else if card.kind == "transfer" {
                 let (key, query) = try await workspace.transferQuery(
                     peer: message.threadID,
@@ -835,11 +934,23 @@ struct PaymentDetailSheet: View {
     }
 
     private func syncRedPacketState(_ reply: RedPacketReply) {
-        guard let key = message.applicationMessage?.paymentKey,
-              let status = reply.hbStatus, (3...6).contains(status),
-              let received = reply.receiveStatus, (0...2).contains(received) else { return }
-        let hbStatus = UInt8(status)
-        let recStatus = UInt8(received)
+        guard let key = message.applicationMessage?.paymentKey else { return }
+        let recInt: Int
+        if reply.outcome == .opened || reply.receiveStatus == 2 {
+            recInt = 2
+        } else if let r = reply.receiveStatus, (0...2).contains(r) {
+            recInt = r
+        } else {
+            return
+        }
+        let statusInt: Int
+        if let s = reply.hbStatus, (3...6).contains(s) {
+            statusInt = s
+        } else if reply.hbStatus == 2 || recInt == 2 {
+            statusInt = 3
+        } else {
+            return
+        }
         let update = PaymentUpdate(
             thread: message.threadID,
             key: key,
@@ -847,8 +958,8 @@ struct PaymentDetailSheet: View {
             sequence: nil,
             stamp: UInt32(max(1, Int(Date().timeIntervalSince1970))),
             kind: .redPacket,
-            status: hbStatus,
-            receive: recStatus
+            status: UInt8(statusInt),
+            receive: UInt8(recInt)
         )
         store.recordLocalPaymentObservation(update)
     }

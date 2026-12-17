@@ -165,7 +165,7 @@ enum StickerMaker {
         }
         defer { xm_session_reply_free(reply) }
         try Task.checkCancellation()
-        guard let bytes = reply.bytes, (1...OutgoingSticker.maxBytes).contains(reply.len)
+        guard let bytes = reply.bytes, (1...OutgoingSticker.makerMaxBytes).contains(reply.len)
         else { throw StickerIssue.unsupported }
         return try OutgoingSticker(Data(bytes: bytes, count: reply.len))
     }

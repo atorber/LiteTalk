@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 pub(crate) const MAX_PACKET: usize = 24 * 1024;
 pub(crate) use wechat_media::MAX_STICKER_BYTES as MAX_GIF;
 pub(crate) const MAX_DOWNLOAD: usize = wechat_media::MAX_IMAGE_BYTES;
+pub(crate) const MAX_SEND_BYTES: usize = MAX_DOWNLOAD;
 /// The verified original limit excludes the final AES-PKCS#7 block.
 pub(crate) const MAX_WIRE_DOWNLOAD: usize = MAX_DOWNLOAD + 16;
 pub(crate) const BUILTIN_COUNT: usize = 3;
@@ -55,7 +56,7 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 }
 
 fn image_header_allowed(bytes: &[u8], sending: bool) -> bool {
-    let limit = if sending { MAX_GIF } else { MAX_DOWNLOAD };
+    let limit = if sending { MAX_SEND_BYTES } else { MAX_DOWNLOAD };
     !bytes.is_empty()
         && bytes.len() <= limit
         && (bytes.starts_with(b"GIF87a")
@@ -72,12 +73,38 @@ pub(crate) fn valid_image(bytes: &[u8], sending: bool) -> bool {
             .is_ok_and(|info| permitted_image(&info, sending))
 }
 
+/// Maker and Saved-upload stickers remain bound to the 1 MiB / 512px / 60-frame cap.
+pub(crate) fn valid_maker_image(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= MAX_GIF
+        && image_header_allowed(bytes, true)
+        && wechat_ext_compat::still_image::inspect_still_image(bytes)
+            .is_ok_and(|info| permitted_maker_image(&info))
+}
+
 /// The maker returns the inspection for these exact bytes. Apply the
 /// tighter phone limits without decoding all GIF frames a second time.
 pub(crate) fn valid_prepared(image: &wechat_media::PreparedStickerImage) -> bool {
     image.duration_ms <= 10_000
+        && !image.bytes.is_empty()
+        && image.bytes.len() <= MAX_GIF
         && image_header_allowed(&image.bytes, true)
-        && permitted_image(&image.inspection, true)
+        && permitted_maker_image(&image.inspection)
+}
+
+fn permitted_maker_image(info: &wechat_media::ImageInspection) -> bool {
+    if info.content_type == "image/x-wxgf" {
+        return (1..=4096).contains(&info.width)
+            && (1..=4096).contains(&info.height)
+            && u64::from(info.width) * u64::from(info.height) <= 16_000_000;
+    }
+    matches!(
+        info.content_type.as_str(),
+        "image/gif" | "image/png" | "image/jpeg"
+    ) && (1..=512).contains(&info.width)
+        && (1..=512).contains(&info.height)
+        && (1..=60).contains(&info.frames)
+        && u64::from(info.width) * u64::from(info.height) * u64::from(info.frames) <= 12_000_000
 }
 
 fn permitted_image(info: &wechat_media::ImageInspection, sending: bool) -> bool {
@@ -93,10 +120,9 @@ fn permitted_image(info: &wechat_media::ImageInspection, sending: bool) -> bool 
         matches!(
             info.content_type.as_str(),
             "image/gif" | "image/png" | "image/jpeg"
-        ) && (1..=512).contains(&info.width)
-            && (1..=512).contains(&info.height)
-            && (1..=60).contains(&info.frames)
-            && u64::from(info.width) * u64::from(info.height) * u64::from(info.frames) <= 12_000_000
+        ) && (1..=4096).contains(&info.width)
+            && (1..=4096).contains(&info.height)
+            && u64::from(info.width) * u64::from(info.height) <= 16_000_000
     } else {
         // The shared inspector already verifies the complete GIF/WebP
         // and bounds the decoded animation. Playback has its own limits.
@@ -1294,7 +1320,7 @@ fn offer(message: &AddMessage, account: &str) -> Option<Offer> {
     }
 }
 
-fn aes_key(value: &str) -> Option<Vec<u8>> {
+pub(crate) fn aes_key(value: &str) -> Option<Vec<u8>> {
     if value.len() != 32 {
         return None;
     }
@@ -1303,7 +1329,7 @@ fn aes_key(value: &str) -> Option<Vec<u8>> {
 
 /// The upstream primitives own CBC (IV=key) and CDN ECB padding checks.
 /// Only the mobile library and comment carriers also admit a zero IV.
-fn decrypt_variants<T>(
+pub(crate) fn decrypt_variants<T>(
     ciphertext: &[u8],
     key: &[u8],
     allow_zero_iv: bool,
@@ -2148,7 +2174,8 @@ mod tests {
         };
         for sample in [gif(640, 2), gif(8, 61), gif(8, 121)] {
             assert!(valid_image(&sample, false));
-            assert!(!valid_image(&sample, true));
+            assert!(valid_image(&sample, true));
+            assert!(!valid_maker_image(&sample));
             let still = still_preview(&sample).unwrap();
             assert_eq!(
                 wechat_ext_compat::still_image::inspect_still_image(&still)
@@ -2159,6 +2186,24 @@ mod tests {
             assert!(!valid_image(&sample[..sample.len() - 1], false));
             assert!(still_preview(&sample[..sample.len() - 1]).is_err());
         }
+
+        // Valid GIF exceeding 1 MiB maker cap can still be sent in chat, while maker rejects it.
+        let mut oversized_maker = gif(8, 2);
+        let trailer = oversized_maker.pop().unwrap();
+        assert_eq!(trailer, 0x3b);
+        let mut remaining = (MAX_GIF + 1024).saturating_sub(oversized_maker.len());
+        oversized_maker.extend_from_slice(&[0x21, 0xfe]);
+        while remaining > 0 {
+            let chunk = remaining.min(250);
+            oversized_maker.push(chunk as u8);
+            oversized_maker.extend(std::iter::repeat_n(b'A', chunk));
+            remaining -= chunk;
+        }
+        oversized_maker.push(0);
+        oversized_maker.push(0x3b);
+        assert!(oversized_maker.len() > MAX_GIF);
+        assert!(valid_image(&oversized_maker, true));
+        assert!(!valid_maker_image(&oversized_maker));
     }
 
     #[test]

@@ -621,7 +621,7 @@ final class MiniProgramHostPermissions {
         func permitted(_ value: Any?, depth: Int) -> Bool {
             guard depth < 6 else { return false }
             if let text = value as? String {
-                guard text.utf8.count <= 2_097_152, let item = object(text) else { return false }
+                guard text.utf8.count <= 5_242_880, let item = object(text) else { return false }
                 return permitted(item, depth: depth + 1)
             }
             guard let item = value as? [String: Any] else { return false }

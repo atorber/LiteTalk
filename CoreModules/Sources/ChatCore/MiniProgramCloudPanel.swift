@@ -24,6 +24,7 @@ struct MiniProgramCloudPanel: View {
     private typealias Grant = MiniProgramCloudBinding
     let review: MiniProgramCloudReview
     let activeEnvironment: String?
+    var wechatCloudActive: Bool = false
     let disconnect: @MainActor () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var gateway: String = ""
@@ -68,7 +69,12 @@ struct MiniProgramCloudPanel: View {
             Form {
                 Section("当前小程序") {
                     Text(review.session.launchInfo.appId).font(.body.monospaced())
-                    if let activeEnvironment {
+                    if wechatCloudActive {
+                        Text("已接入微信原生云开发 (qbase_commapi)")
+                        if let activeEnvironment, !activeEnvironment.isEmpty {
+                            Text("当前环境：\(activeEnvironment)").font(.footnote).foregroundStyle(.secondary)
+                        }
+                    } else if let activeEnvironment {
                         Text("本次授权：\(activeEnvironment)")
                         Button("断开云开发", role: .destructive) {
                             disconnect()

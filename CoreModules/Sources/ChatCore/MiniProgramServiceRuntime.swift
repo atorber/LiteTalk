@@ -13,6 +13,28 @@ import Compression
 enum MiniProgramScriptBatch {
     enum Layer: String { case service = ".appservice.js", view = ".webview.js" }
 
+    private static func isSafeComponentStem(_ stem: String) -> Bool {
+        guard !stem.isEmpty, stem.utf8.count <= 500,
+              !stem.contains(":"), !stem.contains("\\"),
+              !stem.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) else {
+            return false
+        }
+        let normalized: Substring
+        if stem.hasPrefix("./") {
+            normalized = stem.dropFirst(2)
+        } else if stem.hasPrefix("/") {
+            normalized = stem.dropFirst(1)
+        } else {
+            normalized = stem[...]
+        }
+        let segments = normalized.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.isEmpty else { return false }
+        return segments.allSatisfy { seg in
+            !seg.isEmpty && seg != "." && seg != ".."
+                && seg.range(of: #"^[A-Za-z0-9_.@-]+\z"#, options: .regularExpression) != nil
+        }
+    }
+
     static func resolve(_ paths: [String], sources: [String?], layer: Layer,
                         loadedEntries: Set<String> = []) -> [(String, String)]? {
         guard (1...256).contains(paths.count), paths.count == sources.count else { return nil }
@@ -26,10 +48,9 @@ enum MiniProgramScriptBatch {
                 continue
             }
             guard sources[i] == nil, i + 1 < paths.count, path.utf8.count <= 512,
-                  path.range(of: #"^(?:\./|/)?(?:[A-Za-z0-9_-]+/)*(?:chunk_[0-9]+|__COMMON__)\.common\.js\z"#,
-                             options: .regularExpression) != nil,
-                  paths[i + 1] == String(path.dropLast(".common.js".count)) + layer.rawValue
-            else { return nil }
+                  path.hasSuffix(".common.js") else { return nil }
+            let stem = String(path.dropLast(".common.js".count))
+            guard isSafeComponentStem(stem), paths[i + 1] == stem + layer.rawValue else { return nil }
 
             if path.hasSuffix("__COMMON__.common.js") {
                 // A virtual pair represents code already registered by this package's
@@ -873,13 +894,28 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                 scripts.append((name, code))
             }
             for (name, code) in scripts {
+                if ctxId != 1 && name == "WACloud.js", let main = self.mainContext {
+                    if self.loadedLibraries[1]?.contains(name) != true {
+                        guard self.installScript(code, named: name, in: main) else { return 0 }
+                        self.loadedLibraries[1, default: []].insert(name)
+                    }
+                    if let sdk = main.objectForKeyedSubscript("__cloudSDKMain__"), !sdk.isUndefined, !sdk.isNull {
+                        target.setObject(sdk, forKeyedSubscript: "__cloudSDKMain__" as NSString)
+                        let subSDK = main.objectForKeyedSubscript("__cloudSDK__")
+                        target.setObject(
+                            (subSDK != nil && !subSDK!.isUndefined && !subSDK!.isNull) ? subSDK! : sdk,
+                            forKeyedSubscript: "__cloudSDK__" as NSString
+                        )
+                        self.loadedLibraries[ctxId, default: []].insert(name)
+                        continue
+                    }
+                    if let getter = main.objectForKeyedSubscript("getCloudSDKGlobalVar"), !getter.isUndefined, !getter.isNull {
+                        target.setObject(getter, forKeyedSubscript: "getCloudSDKGlobalVar" as NSString)
+                    }
+                }
                 if self.loadedLibraries[ctxId]?.contains(name) != true {
                     guard self.installScript(code, named: name, in: target) else { return 0 }
                     self.loadedLibraries[ctxId, default: []].insert(name)
-                }
-                if ctxId != 1 && name == "WACloud.js", self.loadedLibraries[1]?.contains(name) != true {
-                    guard let main = self.mainContext, self.installScript(code, named: name, in: main) else { return 0 }
-                    self.loadedLibraries[1, default: []].insert(name)
                 }
             }
             return 1

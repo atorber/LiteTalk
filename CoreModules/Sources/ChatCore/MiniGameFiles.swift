@@ -15,6 +15,8 @@ enum MiniGameFiles {
         "saveFile": ["tempFilePath", "filePath"], "getFileInfo": ["filePath"], "getSavedFileList": [],
         "getSavedFileInfo": ["filePath"], "removeSavedFile": ["filePath"], "truncate": ["filePath"],
         "open": ["filePath"], "close": [], "read": [], "write": [], "fstat": [], "ftruncate": [],
+        "readCompressedFile": ["filePath"],
+        "unzip": ["zipFilePath", "targetPath"], "readZipEntry": ["filePath"],
     ]
 
     static func perform(_ text: String, on fs: MiniProgramFileSystem) -> String? {
@@ -30,8 +32,17 @@ enum MiniGameFiles {
         -> String?
     {
         guard let keys = methods[method], input.count <= 10, input["storageId"] == nil else { return nil }
+        if synchronous, ["unzip", "readZipEntry"].contains(method) { return nil }
         var params = input
-        let maximum = synchronous ? limit : 10 * limit
+        if method == "unzip", params["targetPath"] == nil, let dir = params["targetDirectory"] {
+            params["targetPath"] = dir
+            params.removeValue(forKey: "targetDirectory")
+        }
+        let maximum = synchronous ? limit : (["readFile", "readCompressedFile"].contains(method) ? 128 * limit : 64 * limit)
+        let writeMax = synchronous ? limit : 64 * limit
+        if method == "readCompressedFile", let algo = params["compressionAlgorithm"] as? String {
+            guard ["br", "brotli"].contains(algo.lowercased()) else { return nil }
+        }
         for name in ["position", "offset", "length", "bufferCapacity"] {
             if let value = params[name], !(value is NSNull) {
                 guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
@@ -48,7 +59,7 @@ enum MiniGameFiles {
             guard let capacity = params["bufferCapacity"] as? Int, capacity <= maximum else { return nil }
         }
         if method == "truncate" || method == "ftruncate" {
-            guard let size = (params["length"] ?? 0) as? Int, size <= 10 * limit else { return nil }
+            guard let size = (params["length"] ?? 0) as? Int, size <= 64 * limit else { return nil }
         }
         if let raw = params.removeValue(forKey: "__nativeBuffers__") {
             guard !synchronous, ["write", "appendFile", "writeFile"].contains(method), params["data"] == nil,
@@ -68,8 +79,9 @@ enum MiniGameFiles {
                 let resolved = fs.resolve(path)
             else { return nil }
             let reading =
-                ["access", "stat", "readFile", "readdir", "getFileInfo", "getSavedFileInfo"].contains(method)
-                || key == "srcPath" || (method == "open" && (params["flag"] as? String ?? "r") == "r")
+                ["access", "stat", "readFile", "readdir", "getFileInfo", "getSavedFileInfo", "readCompressedFile"].contains(method)
+                || key == "srcPath" || key == "zipFilePath" || method == "readZipEntry"
+                || (method == "open" && (params["flag"] as? String ?? "r") == "r")
             switch resolved {
             case .local(let url, let writable):
                 guard path.hasPrefix("wxfile://"), reading || writable,
@@ -103,7 +115,8 @@ enum MiniGameFiles {
             case .package(let name):
                 guard reading, !path.contains(":"),
                     !name.trimmingCharacters(in: CharacterSet(charactersIn: "/")).hasPrefix("__"),
-                    !name.lowercased().hasSuffix(".js"), ["readFile", "stat", "access", "getFileInfo"].contains(method)
+                    !name.lowercased().hasSuffix(".js"),
+                    ["readFile", "stat", "access", "getFileInfo", "readCompressedFile", "unzip", "readZipEntry"].contains(method)
                 else { return nil }
                 let relative = name.split(separator: "/").joined(separator: "/")
                 guard !relative.isEmpty, !relative.hasPrefix("__") else { return nil }
@@ -114,8 +127,8 @@ enum MiniGameFiles {
         if ["writeFile", "appendFile", "write"].contains(method) {
             guard let value = params["data"] as? String else { return nil }
             if params["encoding"] as? String == "base64" {
-                guard let data = Data(base64Encoded: value), data.count <= limit else { return nil }
-            } else if value.utf8.count > limit {
+                guard let data = Data(base64Encoded: value), data.count <= writeMax else { return nil }
+            } else if value.utf8.count > writeMax {
                 return nil
             }
         }
@@ -148,6 +161,7 @@ enum MiniGameFiles {
           return result
         }
         fs.readFileSync=(filePath,encoding,position,length)=>syncFile("readFile",{filePath,encoding,position,length}).data;
+        fs.readCompressedFileSync=(o={})=>syncFile("readCompressedFile",o).data;
         for(const op of ["writeFile","appendFile"])
           fs[op+"Sync"]=(filePath,data,encoding)=>{syncFile(op,{filePath,data,encoding})};
         fs.accessSync=path=>{syncFile("access",{path})};

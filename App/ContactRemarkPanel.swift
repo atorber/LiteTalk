@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 @MainActor
@@ -16,6 +17,10 @@ struct ContactRemarkPanel: View {
     @State private var note: String?
     @State private var selection = UUID()
     @State private var readTask: Task<Void, Never>?
+    @State private var descDraft = ""
+    @State private var phonesDraft = ""
+    @State private var cardImgPhoto: PhotosPickerItem?
+    @State private var deepNotice: String?
 
     private struct ProposedChange {
         let baseline: ContactRemarkSnapshot
@@ -84,6 +89,55 @@ struct ContactRemarkPanel: View {
                         }
                         if let note { Text(verbatim: note).font(.footnote).foregroundStyle(.secondary) }
                     }
+
+                    Section(AppLanguage.text("描述、电话与备注图片")) {
+                        TextField(AppLanguage.text("添加描述文字"), text: $descDraft, axis: .vertical)
+                            .lineLimit(2...4)
+                        Button(AppLanguage.text("保存描述")) {
+                            Task {
+                                switch await workspace.callMobileFeature("contact_deep_remark", params: [
+                                    "op": "mod_desc",
+                                    "username": peer,
+                                    "description": descDraft,
+                                ]) {
+                                case .success: deepNotice = AppLanguage.text("已保存联系人描述")
+                                case .failure(let err): deepNotice = err.message
+                                }
+                            }
+                        }
+                        TextField(AppLanguage.text("电话号码（多个用逗号分隔）"), text: $phonesDraft)
+                            .keyboardType(.phonePad)
+                        Button(AppLanguage.text("保存电话列表")) {
+                            let list = phonesDraft.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                            Task {
+                                switch await workspace.callMobileFeature("contact_deep_remark", params: [
+                                    "op": "mod_phones",
+                                    "username": peer,
+                                    "phones": list,
+                                ]) {
+                                case .success: deepNotice = AppLanguage.text("已保存电话号码")
+                                case .failure(let err): deepNotice = err.message
+                                }
+                            }
+                        }
+                        PhotosPicker(selection: $cardImgPhoto, matching: .images) {
+                            Label(AppLanguage.text("上传备注名片图片"), systemImage: "photo")
+                        }
+                        Button(AppLanguage.text("删除备注图片"), role: .destructive) {
+                            Task {
+                                switch await workspace.callMobileFeature("contact_deep_remark", params: [
+                                    "op": "delete_card_img",
+                                    "username": peer,
+                                ]) {
+                                case .success: deepNotice = AppLanguage.text("已删除备注图片")
+                                case .failure(let err): deepNotice = err.message
+                                }
+                            }
+                        }
+                        if let deepNotice {
+                            Text(deepNotice).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
                 }
             } else {
                 ContentUnavailableView("账户已断开", systemImage: "lock")
@@ -96,6 +150,23 @@ struct ContactRemarkPanel: View {
         .onChange(of: scene) { _, phase in
             if phase == .background { clear() }
             if phase == .active && live == nil { reload() }
+        }
+        .onChange(of: cardImgPhoto) { _, item in
+            guard let item else { return }
+            cardImgPhoto = nil
+            Task {
+                guard let data = try? await item.loadTransferable(type: Data.self),
+                      let ui = UIImage(data: data),
+                      let jpeg = ui.jpegData(compressionQuality: 0.8) else { return }
+                switch await workspace.callMobileFeature("contact_deep_remark", params: [
+                    "op": "upload_card_img",
+                    "username": peer,
+                    "image_base64": jpeg.base64EncodedString(),
+                ]) {
+                case .success: deepNotice = AppLanguage.text("已上传备注图片")
+                case .failure(let err): deepNotice = err.message
+                }
+            }
         }
         .alert("修改微信备注？", isPresented: $confirm, presenting: confirmation) { proposed in
             Button(proposed.desired.isEmpty ? AppLanguage.text("确认清除") : AppLanguage.text("确认保存"), role: proposed.desired.isEmpty ? .destructive : nil) {

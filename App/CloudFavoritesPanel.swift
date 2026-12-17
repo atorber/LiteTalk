@@ -351,6 +351,8 @@ struct CloudFavoritesPanel: View {
     @State private var creating: CloudFavoriteEditor.Mode?
     @State private var newNote: CloudNoteTarget?
     @State private var catalogSelection: CatalogSelection?
+    @State private var starredFavIds: Set<UInt32> = []
+    @State private var favStarNotice: String?
     @State private var thumbnails = FavoriteThumbnailCache()
     @State private var quota: (scope: TagIndexScope, info: CloudFavoritesPage.Quota)?
     @State private var reviewAlert = false
@@ -580,6 +582,11 @@ struct CloudFavoritesPanel: View {
             Button("取消", role: .cancel) {}
         } message: { _ in
             Text("重新从微信读取收藏，不删除现有列表，不会重新提交任何写入。可能需要更多流量和时间。")
+        }
+        .alert(AppLanguage.text("星标收藏"), isPresented: Binding(get: { favStarNotice != nil }, set: { if !$0 { favStarNotice = nil } })) {
+            Button(AppLanguage.text("好"), role: .cancel) { favStarNotice = nil }
+        } message: {
+            Text(favStarNotice ?? "")
         }
         .sheet(item: $catalogSelection) { selected in
             CloudCatalogSheet(workspace: workspace, inbox: inbox, selection: selected,
@@ -987,6 +994,27 @@ struct CloudFavoritesPanel: View {
                                                 batchSelection.count >= CloudFavoriteDeleteBatch.countRange.upperBound))
                     } else {
                         favoriteNavigationLink(item, account: account)
+                            .swipeActions(edge: .leading) {
+                                let isStarred = starredFavIds.contains(item.id)
+                                Button {
+                                    Task {
+                                        let next = !isStarred
+                                        switch await workspace.callMobileFeature("fav_star_action", params: [
+                                            "fav_id": item.id,
+                                            "star": next,
+                                        ]) {
+                                        case .success:
+                                            if next { starredFavIds.insert(item.id) } else { starredFavIds.remove(item.id) }
+                                            favStarNotice = next ? AppLanguage.text("已设为星标置顶收藏") : AppLanguage.text("已取消星标置顶")
+                                        case .failure(let err):
+                                            favStarNotice = err.message
+                                        }
+                                    }
+                                } label: {
+                                    Label(AppLanguage.text(isStarred ? "取消星标" : "星标"), systemImage: isStarred ? "star.slash" : "star.fill")
+                                }
+                                .tint(.orange)
+                            }
                     }
                 }
             }
@@ -1754,6 +1782,8 @@ private struct CloudFavoriteDetail: View {
     @State private var failed = false
     @State private var editingTags = false
     @State private var catalogSelection: CatalogSelection?
+    @State private var starredFavIds: Set<UInt32> = []
+    @State private var favStarNotice: String?
     @State private var editingText = false
     @State private var editingLink = false
     @State private var editingNote: CloudNoteTarget?

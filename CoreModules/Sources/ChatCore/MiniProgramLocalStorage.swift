@@ -1017,7 +1017,7 @@ public final class MiniProgramFileSystem: @unchecked Sendable {
             return ["errMsg": "readCompressedFile:fail no such file"]
         }
         let algo = compressionAlgorithm.lowercased()
-        let decompressed: Data? = (algo == "br" || algo == "brotli") ? Self.decompressBrotli(data) : nil
+        let decompressed: Data? = (algo == "br" || algo == "brotli") ? Self.decompressBrotli(data, maxBytes: 128 * 1024 * 1024) : nil
         guard let out = decompressed else {
             return ["errMsg": "readCompressedFile:fail decompress failed"]
         }
@@ -1079,11 +1079,11 @@ public final class MiniProgramFileSystem: @unchecked Sendable {
         }
     }
 
-    static func decompressBrotli(_ input: Data) -> Data? {
+    static func decompressBrotli(_ input: Data, maxBytes: Int = 32 * 1024 * 1024) -> Data? {
         guard !input.isEmpty else { return Data() }
         return input.withUnsafeBytes { rawBuf -> Data? in
             guard let srcPtr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            let limit = 32 * 1024 * 1024 + 1
+            let limit = maxBytes + 1
             var capacity = min(limit, max(65_536, input.count * 4))
             while capacity <= limit {
                 var dst = Data(count: capacity)
@@ -1122,6 +1122,7 @@ public final class MiniProgramWxFileSchemeHandler: NSObject, WKURLSchemeHandler 
             return
         }
         let rawURL = reqURL.absoluteString
+        let wantsWasm = urlSchemeTask.request.value(forHTTPHeaderField: "Accept") == "application/wasm"
         let fs = self.fileSystem
         pending[taskID] = Task { @MainActor [weak self] in
             defer { self?.pending.removeValue(forKey: taskID) }
@@ -1129,6 +1130,13 @@ public final class MiniProgramWxFileSchemeHandler: NSObject, WKURLSchemeHandler 
             let result = await Task.detached(priority: .userInitiated) { () -> (Data, String)? in
                 guard case .local(let file, _)? = fs.resolve(rawURL),
                       let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return nil }
+                if wantsWasm {
+                    let wasm = file.pathExtension.lowercased() == "br"
+                        ? MiniProgramFileSystem.decompressBrotli(data, maxBytes: 96 * 1024 * 1024)
+                        : data
+                    guard let wasm, wasm.starts(with: [0x00, 0x61, 0x73, 0x6d]) else { return nil }
+                    return (wasm, "wasm")
+                }
                 return (data, file.pathExtension)
             }.value
             guard !Task.isCancelled, self != nil else { return }
@@ -1162,6 +1170,83 @@ public final class MiniProgramWxFileSchemeHandler: NSObject, WKURLSchemeHandler 
         case "mp3": return "audio/mpeg"
         case "wav": return "audio/wav"
         case "json": return "application/json"
+        case "wasm": return "application/wasm"
+        default: return "application/octet-stream"
+        }
+    }
+}
+
+/// Resolves and serves `cloud://` asset URLs inside MiniProgram `WKWebView`s.
+public final class MiniProgramCloudSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let resolver: @MainActor (String) async -> URL?
+    private var pending: [ObjectIdentifier: Task<Void, Never>] = [:]
+
+    public init(resolver: @escaping @MainActor (String) async -> URL?) {
+        self.resolver = resolver
+        super.init()
+    }
+
+    public func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let taskID = ObjectIdentifier(urlSchemeTask)
+        guard let reqURL = urlSchemeTask.request.url else {
+            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+            return
+        }
+        let rawURL = reqURL.absoluteString
+        let resolve = self.resolver
+        pending[taskID] = Task { @MainActor [weak self] in
+            defer { self?.pending.removeValue(forKey: taskID) }
+            guard !Task.isCancelled, let resolved = await resolve(rawURL), !Task.isCancelled else {
+                if !Task.isCancelled {
+                    urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+                }
+                return
+            }
+            do {
+                let (data, urlResp) = try await URLSession.shared.data(from: resolved)
+                guard !Task.isCancelled, self != nil else { return }
+                let mime = (urlResp as? HTTPURLResponse)?.mimeType ?? Self.mimeType(for: resolved.pathExtension)
+                guard let response = HTTPURLResponse(
+                    url: reqURL,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": mime,
+                        "Content-Length": String(data.count),
+                        "Access-Control-Allow-Origin": "*",
+                        "Cache-Control": "public, max-age=300",
+                    ]
+                ) else {
+                    urlSchemeTask.didFailWithError(URLError(.cannotDecodeContentData))
+                    return
+                }
+                urlSchemeTask.didReceive(response)
+                guard !Task.isCancelled else { return }
+                urlSchemeTask.didReceive(data)
+                if !Task.isCancelled { urlSchemeTask.didFinish() }
+            } catch {
+                if !Task.isCancelled { urlSchemeTask.didFailWithError(error) }
+            }
+        }
+    }
+
+    public func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        pending.removeValue(forKey: ObjectIdentifier(urlSchemeTask))?.cancel()
+    }
+
+    private static func mimeType(for ext: String) -> String {
+        switch ext.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "svg": return "image/svg+xml"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
+        case "json": return "application/json"
+        case "wasm": return "application/wasm"
         default: return "application/octet-stream"
         }
     }

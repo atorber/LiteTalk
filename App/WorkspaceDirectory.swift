@@ -26,18 +26,24 @@ extension NativeWorkspace {
         let epoch = avatarEpoch
         guard avatarConfigured, !cleaningLocalStorage, phase == .connected, inbox === store, appInForeground, canAccessPairingData,
               receptionGeneration != 0, !peer.isEmpty, peer.utf8.count <= 128,
-              !store.isContactRemoved(peer),
               store.contactRemovalAttempt(for: peer) == nil else { return nil }
         let isSelf = !account.isEmpty && peer.caseInsensitiveCompare(account) == .orderedSame
         let family = ConversationCategory.peerFamily(peer)
-        guard family == 3 || family == 4 || (room == nil && ((family == 2 && peer.hasSuffix("@chatroom")) || (family == 5 && peer.hasSuffix("@app")))) else { return nil }
+        let isServerBuiltin = room == nil && family == 1 && Chat.isServerAvatarBuiltinPeer(peer)
+        guard family == 3 || family == 4 || isServerBuiltin ||
+              (room == nil && ((family == 2 && peer.hasSuffix("@chatroom")) || (family == 5 && peer.hasSuffix("@app")))) else { return nil }
         if let room {
-            guard room.hasSuffix("@chatroom"), store.knownGroupChat(room) != nil,
+            guard !store.isContactRemoved(peer),
+                  room.hasSuffix("@chatroom"), store.knownGroupChat(room) != nil,
                   let roster = store.roster(for: room), roster.complete,
                   roster.members.contains(where: { $0.id == account }),
                   roster.members.contains(where: { $0.id == peer }) else { return nil }
         } else if !isSelf {
-            guard store.canMessageIdentity(peer) else { return nil }
+            let alwaysAllowedBuiltin = peer == Chat.fileTransferID || peer == "weixin" ||
+                peer == "brandsessionholder" || peer == "brandservicesessionholder" ||
+                peer == "service_officialaccounts" || peer == "notifymessage"
+            guard store.canMessageIdentity(peer) || store.canViewLocalThread(peer) ||
+                  (isServerBuiltin && (store.isKnownIdentity(peer) || alwaysAllowedBuiltin)) else { return nil }
         }
         return .init(key: .init(peer: peer, room: room), epoch: epoch)
     }
@@ -250,7 +256,7 @@ extension NativeWorkspace {
 
     func discoverFriend(_ wxID: String, permitted: () -> Bool) async throws -> FriendDiscovery {
         guard !Task.isCancelled, phase == .connected, let owner = link,
-              !syncing, !discoveringFriend, !submittingFriend, !workingContactEdit,
+              !discoveringFriend, !submittingFriend, !workingContactEdit,
               FriendDiscovery.validQuery(wxID), permitted()
         else { throw FriendIssue.unavailable }
         forgetFriendDiscovery()
@@ -266,8 +272,8 @@ extension NativeWorkspace {
         if reply.error == "rejected" { throw FriendIssue.noUsableMatch }
         guard reply.kind == "discovery", let result = reply.discovery, result.query == wxID, result.isValid
         else { throw FriendIssue.unavailable }
-        if result.reference != nil {
-            friendDiscovery = (result, start.advanced(by: .seconds(Int64(result.validForSeconds))))
+        if result.allCandidates.contains(where: { $0.reference != nil }) {
+            friendDiscovery = (result, start.advanced(by: .seconds(Int64(max(result.validForSeconds, result.allCandidates.map(\.validForSeconds).max() ?? 0)))))
         }
         return result
     }
@@ -355,9 +361,10 @@ extension NativeWorkspace {
 
     func submitFriend(_ selected: FriendDiscovery, greeting: String, privacy: FriendPrivacy,
                       reviewed: ReviewedFriendSend?, permitted: () -> Bool) async -> FriendRequestOutcome {
-        guard !Task.isCancelled, phase == .connected, let owner = link, !syncing, !discoveringFriend, !submittingFriend, !workingContactEdit,
+        guard !Task.isCancelled, phase == .connected, let owner = link, !discoveringFriend, !submittingFriend, !workingContactEdit,
               selected.isValid, privacy.valid(for: selected.peer), let ref = selected.reference, let proof = friendDiscovery,
-              proof.match == selected, ContinuousClock.now < proof.until,
+              (proof.match == selected || proof.match.allCandidates.contains(selected)),
+              ContinuousClock.now < proof.until,
               FriendDiscovery.validGreeting(greeting), permitted(),
               let journal = try? friendRequestJournal()
         else { return .notSubmitted }
@@ -369,7 +376,13 @@ extension NativeWorkspace {
                 return receipt.outcome == .submitting ? .needsReview : receipt.outcome
             }
         }
-        guard let record = try? journal.begin(peer: selected.peer, reviewed: reviewed) else { return .notSubmitted }
+        guard let record = try? journal.begin(
+            peer: selected.peer,
+            reviewed: reviewed,
+            nickname: selected.nickname,
+            avatarURL: selected.avatarUrl,
+            greeting: greeting
+        ) else { return .notSubmitted }
         let request = lease
         forgetFriendDiscovery()
         submittingFriend = true
@@ -435,6 +448,87 @@ extension NativeWorkspace {
         } catch { return .needsReview }
     }
 
+    func submitFriendRejection(_ record: FriendAcceptanceRecord,
+                               request: IncomingFriendEvent) async -> FriendRequestOutcome {
+        guard !Task.isCancelled, phase == .connected, let owner = link,
+              !syncing, !discoveringFriend, !submittingFriend, !workingContactEdit,
+              let packet = request.protectedPacket,
+              inbox?.ownsPendingAcceptance(record, request: request) == true else { return .notSubmitted }
+        let leaseToken = lease
+        submittingFriend = true
+        activeScopedSends += 1
+        defer { submittingFriend = false; activeScopedSends -= 1 }
+        let intent: [String: Any] = [
+            "account": account,
+            "operation": record.operation,
+            "peer": record.peer,
+            "server_id": record.serverID,
+            "packet": packet.base64EncodedString()
+        ]
+        do {
+            let reply = try await owner.call(["action": "reject_incoming_friend", "intent": intent])
+            if current(owner, leaseToken), reply.error == "approval_required" {
+                retire(as: .failed(issue(reply.error)))
+            }
+            switch reply.kind {
+            case "friend_request_accepted": return .declined
+            case "not_submitted": return .notSubmitted
+            case "rejected": return .declined
+            default: return .needsReview
+            }
+        } catch { return .needsReview }
+    }
+
+    func submitFriendReply(_ request: IncomingFriendEvent, text: String) async -> FriendRequestOutcome {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !Task.isCancelled, phase == .connected, let owner = link,
+              !syncing, !discoveringFriend, !submittingFriend, !workingContactEdit,
+              !trimmed.isEmpty, !request.peer.hasSuffix("@openim"),
+              let packet = request.protectedPacket else { return .notSubmitted }
+        let leaseToken = lease
+        submittingFriend = true
+        activeScopedSends += 1
+        defer { submittingFriend = false; activeScopedSends -= 1 }
+        let intent: [String: Any] = [
+            "account": account,
+            "operation": UUID().uuidString.lowercased(),
+            "peer": request.peer,
+            "server_id": request.serverID,
+            "packet": packet.base64EncodedString(),
+            "reply_text": trimmed
+        ]
+        do {
+            let reply = try await owner.call(["action": "reply_incoming_friend", "intent": intent])
+            if current(owner, leaseToken), reply.error == "approval_required" {
+                retire(as: .failed(issue(reply.error)))
+            }
+            switch reply.kind {
+            case "friend_request_accepted": return .accepted
+            case "not_submitted": return .notSubmitted
+            case "rejected": return .rejected
+            default: return .needsReview
+            }
+        } catch { return .needsReview }
+    }
+
+    func refreshAfterFriendAccepted(peer: String, remark: String? = nil) async {
+        guard phase == .connected else { return }
+        if peer.hasSuffix("@openim") {
+            await syncOpenIMContacts(force: true)
+        } else {
+            _ = await refreshContact(peer)
+        }
+        if let trimmed = remark?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty,
+           !peer.hasSuffix("@openim"),
+           let inbox,
+           ContactRemarkSnapshot.validRemark(trimmed),
+           let baseline = try? await loadContactRemark(peer) {
+            _ = await inbox.updateContactRemark(from: baseline, desired: trimmed, using: self)
+        }
+        await refresh()
+    }
+
     #if os(iOS)
     @discardableResult
     func invalidateAvatarIfDigestChanged(
@@ -473,9 +567,69 @@ extension NativeWorkspace {
             guard receiving(owner, request, generation), !workingContactEdit else { return }
             _ = try? await loadContactRemoval(peer)
         }
+        await refreshPinnedStates(in: inbox)
+        if inbox.directoryStatus == .updated {
+            schedulePeerStatusCheck(inbox.activeStatusAuditPeers(limit: 48), minInterval: .seconds(120))
+        }
         receptionWake?.signal()
         if inbox.snapshot.directory?.contacts[account] == nil, receiving(owner, request, generation) {
             _ = await refreshContact(account)
+        }
+    }
+
+    func schedulePeerStatusCheck(_ peers: [String], minInterval: Duration = .seconds(300)) {
+        guard phase == .connected, appInForeground, let inbox else { return }
+        let now = ContinuousClock.now
+        var seen: Set<String> = []
+        var due: [String] = []
+        for peer in peers where seen.insert(peer).inserted {
+            if let last = peerStatusCheckedAt[peer], now < last + minInterval {
+                continue
+            }
+            peerStatusCheckedAt[peer] = now
+            due.append(peer)
+        }
+        guard !due.isEmpty else { return }
+        if inbox.enqueueContactStatusChecks(due) > 0 {
+            receptionWake?.signal()
+        }
+    }
+
+    func wakeForegroundSync() {
+        receptionWake?.signal()
+    }
+
+    func refreshPinnedStates(in store: DemoStore, force: Bool = false) async {
+        guard phase == .connected, let owner = link, self.inbox === store,
+              receptionGeneration != 0, store.hasOpenLiveInbox else { return }
+        let now = ContinuousClock.now
+        if !force, let last = lastPinStateRefreshAt, now < last + .seconds(30) {
+            return
+        }
+        lastPinStateRefreshAt = now
+        let request = lease, generation = receptionGeneration
+        let candidates = store.pinSyncCandidateIDs(limit: force ? 24 : 12)
+        guard !candidates.isEmpty else { return }
+        let openIM = candidates.filter { DirectoryCache.validOpenIM($0) }
+        let standard = candidates.filter { !DirectoryCache.validOpenIM($0) }
+        if !openIM.isEmpty {
+            await syncOpenIMContacts(force: true)
+        }
+        var index = 0
+        while index < standard.count {
+            let end = min(index + 2, standard.count)
+            let batch = Array(standard[index..<end])
+            index = end
+            guard !Task.isCancelled, receiving(owner, request, generation), self.inbox === store else { return }
+            if let reply = try? await owner.call(["action": "directory_names", "generation": generation, "peers": batch]),
+               receiving(owner, request, generation), self.inbox === store,
+               acceptsRead(reply, owner: owner, request: request),
+               reply.kind == "directory_names", let rows = reply.directoryNames {
+                _ = store.rememberRefreshedPinStates(rows, requested: batch)
+            }
+            if index < standard.count {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
         }
     }
 
@@ -1270,6 +1424,7 @@ extension NativeWorkspace {
                   reply.kind == "group_saved_set", reply.accepted == true else {
                 return .failure(.init(message: reply.error ?? AppLanguage.text("更新通讯录保存状态失败")))
             }
+            inbox.recordGroupSavedToContacts(room, saved: saved)
             return .success(())
         } catch {
             return .failure(.init(message: error.localizedDescription))
@@ -1406,6 +1561,13 @@ extension NativeWorkspace {
     }
 
     func launchMiniProgram(_ launch: MiniProgramLaunchInfo) async throws -> MiniProgramSessionHandle {
+        try await launchMiniProgram(launch, onProgress: nil)
+    }
+
+    func launchMiniProgram(
+        _ launch: MiniProgramLaunchInfo,
+        onProgress: (@Sendable (MiniProgramLaunchProgress) -> Void)?
+    ) async throws -> MiniProgramSessionHandle {
         guard !Task.isCancelled, phase == .connected, appInForeground, let owner = link,
               receptionGeneration != 0 else {
             throw NSError(domain: "MiniProgram", code: -1, userInfo: [NSLocalizedDescriptionKey: "当前未连接微信会话"])
@@ -1424,20 +1586,71 @@ extension NativeWorkspace {
         }
         let launchData = try JSONEncoder().encode(enriched)
         let launchObj = try JSONSerialization.jsonObject(with: launchData)
+        let launchId = UUID().uuidString
         var payload: [String: Any] = [
             "action": "miniprogram_launch",
             "generation": generation,
-            "launch": launchObj
+            "launch": launchObj,
+            "launch_id": launchId
         ]
         if let cacheDir = miniProgramCacheDirectoryPath() {
             payload["cache_dir"] = cacheDir
         }
-        let reply = try await owner.call(payload)
+
+        final class LogBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var logs: [String] = []
+            func update(_ newLogs: [String]) {
+                lock.lock()
+                if newLogs.count >= logs.count { logs = newLogs }
+                lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock(); defer { lock.unlock() }; return logs
+            }
+        }
+        let logBox = LogBox()
+        let pollTask: Task<Void, Never>? = onProgress.map { progressCallback in
+            Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(200))
+                    guard !Task.isCancelled else { break }
+                    if let pReply = try? await owner.callForwarded([
+                        "action": "miniprogram_launch_progress",
+                        "generation": generation,
+                        "launch_id": launchId
+                    ]), let progress = pReply.progress {
+                        logBox.update(progress.logs)
+                        progressCallback(progress)
+                    }
+                }
+            }
+        }
+        defer { pollTask?.cancel() }
+
+        let reply: NativeReply
+        do {
+            reply = try await owner.callForwarded(payload)
+        } catch {
+            var logs = logBox.snapshot()
+            logs.append("[swift] callForwarded error: \(error.localizedDescription)")
+            throw MiniProgramLaunchError(message: error.localizedDescription, logs: logs)
+        }
+        pollTask?.cancel()
+        if let replyLogs = reply.logs, !replyLogs.isEmpty {
+            logBox.update(replyLogs)
+        }
         guard scene == receptionSceneEpoch, receiving(owner, request, generation),
-              canAccessPairingData, logoutRecord == nil else { throw CancellationError() }
+              canAccessPairingData, logoutRecord == nil else {
+            var logs = logBox.snapshot()
+            logs.append("[swift] session/epoch changed during launch")
+            throw MiniProgramLaunchError(message: "打开小程序时连接已切换，请重试。", logs: logs)
+        }
         if reply.kind == "miniprogram_launch_error" {
-            throw NSError(domain: "MiniProgram", code: -4,
-                          userInfo: [NSLocalizedDescriptionKey: reply.error ?? "小程序启动失败"])
+            throw MiniProgramLaunchError(
+                message: reply.error ?? "小程序启动失败",
+                logs: logBox.snapshot()
+            )
         }
         guard receiving(owner, request, generation),
               acceptsRead(reply, owner: owner, request: request),
@@ -1449,7 +1662,10 @@ extension NativeWorkspace {
               let appConfig = reply.appConfig,
               reply.account == account, launchInfo.accountUsername == account,
               miniProgramBindings.register(sessionId, account: account, owner: owner) else {
-            throw NSError(domain: "MiniProgram", code: -3, userInfo: [NSLocalizedDescriptionKey: reply.error ?? "小程序启动失败"])
+            throw MiniProgramLaunchError(
+                message: reply.error ?? "小程序启动失败",
+                logs: logBox.snapshot()
+            )
         }
         recordMiniProgramLaunch(launch: launchInfo, metadata: metadata)
         return MiniProgramSessionHandle(
@@ -1642,8 +1858,65 @@ extension NativeWorkspace {
         }
     }
 
+    private struct PersistedMiniProgramUsage: Codable {
+        let account: String
+        let starred: [MiniProgramUsageItem]
+        let recent: [MiniProgramUsageItem]
+        let localLaunchTimes: [String: UInt32]
+    }
+
+    private func miniProgramUsageFileURL() -> URL? {
+        miniProgramDataDirectoryURL()?.appendingPathComponent("usage-history.json", isDirectory: false)
+    }
+
+    private func loadPersistedMiniProgramUsageIfNeeded() {
+        guard !account.isEmpty,
+              miniProgramUsageCache?.account != account,
+              let url = miniProgramUsageFileURL(),
+              let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode(PersistedMiniProgramUsage.self, from: data),
+              saved.account == account else { return }
+        let sortedRecent = Self.sortRecentMiniPrograms(saved.recent)
+        miniProgramUsageCache = (account, saved.starred, sortedRecent)
+        for (k, v) in saved.localLaunchTimes where k.hasPrefix("\(account)|") {
+            miniProgramLocalLaunchTimes[k] = max(miniProgramLocalLaunchTimes[k] ?? 0, v)
+        }
+        for item in saved.starred + sortedRecent where !item.nickname.isEmpty || !item.iconUrl.isEmpty {
+            let meta = MiniProgramMetadata(
+                appId: item.appId,
+                username: item.username,
+                nickname: item.nickname,
+                iconUrl: item.iconUrl,
+                appVersion: item.appVersion
+            )
+            if !item.appId.isEmpty { miniProgramMetadataCache[item.appId] = meta }
+            if !item.username.isEmpty { miniProgramMetadataCache[item.username] = meta }
+        }
+    }
+
+    func persistMiniProgramUsageCache(starred: [MiniProgramUsageItem], recent: [MiniProgramUsageItem]) {
+        guard !account.isEmpty else { return }
+        let sortedRecent = Array(Self.sortRecentMiniPrograms(recent).prefix(60))
+        let trimmedStarred = Array(starred.prefix(60))
+        miniProgramUsageCache = (account, trimmedStarred, sortedRecent)
+        guard let url = miniProgramUsageFileURL() else { return }
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let scopedTimes = miniProgramLocalLaunchTimes.filter { $0.key.hasPrefix("\(account)|") }
+        let doc = PersistedMiniProgramUsage(
+            account: account,
+            starred: trimmedStarred,
+            recent: sortedRecent,
+            localLaunchTimes: scopedTimes
+        )
+        if let data = try? JSONEncoder().encode(doc) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtection])
+        }
+    }
+
     func recordMiniProgramLaunch(launch: MiniProgramLaunchInfo, metadata: MiniProgramMetadata) {
         guard !launch.isBuiltInDemo, !account.isEmpty else { return }
+        loadPersistedMiniProgramUsageIfNeeded()
         let username = metadata.username.isEmpty ? (launch.username ?? "") : metadata.username
         let appId = metadata.appId.isEmpty ? launch.appId : metadata.appId
         guard !username.isEmpty || !appId.isEmpty else { return }
@@ -1675,17 +1948,27 @@ extension NativeWorkspace {
         let currentStarred = (miniProgramUsageCache?.account == account) ? (miniProgramUsageCache?.starred ?? []) : []
         var currentRecent = (miniProgramUsageCache?.account == account) ? (miniProgramUsageCache?.recent ?? []) : []
         currentRecent.insert(item, at: 0)
-        miniProgramUsageCache = (account, currentStarred, Self.sortRecentMiniPrograms(currentRecent))
+        persistMiniProgramUsageCache(starred: currentStarred, recent: currentRecent)
+
+        if !username.isEmpty, phase == .connected {
+            let escapedUser = username.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let paramsJSON = "{\"username\":\"\(escapedUser)\",\"versionType\":\(launch.versionType),\"recordType\":1,\"isDelete\":false}"
+            Task { [weak self] in
+                _ = await self?.invokeMiniProgramBridge(sessionId: "", method: "updateUsageRecord", paramsJSON: paramsJSON)
+            }
+        }
     }
 
     func cachedMiniProgramUsageList() -> (starred: [MiniProgramUsageItem], recent: [MiniProgramUsageItem])? {
+        loadPersistedMiniProgramUsageIfNeeded()
         guard let cached = miniProgramUsageCache, cached.account == account else { return nil }
         return (cached.starred, Self.sortRecentMiniPrograms(cached.recent))
     }
 
     func fetchMiniProgramUsageList(historyCount: UInt32 = 30) async -> (starred: [MiniProgramUsageItem], recent: [MiniProgramUsageItem]) {
+        loadPersistedMiniProgramUsageIfNeeded()
         guard !Task.isCancelled, phase == .connected, appInForeground, let owner = link,
-              receptionGeneration != 0 else { return ([], []) }
+              receptionGeneration != 0 else { return cachedMiniProgramUsageList() ?? ([], []) }
         let generation = receptionGeneration
         var payload: [String: Any] = [
             "action": "miniprogram_usage_list",
@@ -1696,8 +1979,7 @@ extension NativeWorkspace {
             payload["cache_dir"] = cacheDir
         }
         guard let reply = try? await owner.call(payload),
-              reply.kind == "miniprogram_usage_list" else { return ([], []) }
-        let now = UInt32(max(0, Date().timeIntervalSince1970))
+              reply.kind == "miniprogram_usage_list" else { return cachedMiniProgramUsageList() ?? ([], []) }
         let mergeInMemory: (MiniProgramUsageItem) -> MiniProgramUsageItem = { item in
             var copy = item
             let cached = (!copy.appId.isEmpty ? self.miniProgramMetadataCache[copy.appId] : nil)
@@ -1707,8 +1989,7 @@ extension NativeWorkspace {
                 if copy.nickname.isEmpty && !cached.nickname.isEmpty { copy.nickname = cached.nickname }
                 if copy.iconUrl.isEmpty && !cached.iconUrl.isEmpty { copy.iconUrl = cached.iconUrl }
             }
-            if let localTs = self.miniProgramLocalLaunchTimes["\(self.account)|\(copy.id)"],
-               now >= localTs, now - localTs <= 180 {
+            if let localTs = self.miniProgramLocalLaunchTimes["\(self.account)|\(copy.id)"] {
                 copy.updateTime = max(copy.updateTime, localTs)
             }
             return copy
@@ -1717,15 +1998,14 @@ extension NativeWorkspace {
         var recent = (reply.recent ?? []).map(mergeInMemory)
         if let prev = miniProgramUsageCache, prev.account == account {
             for cachedItem in prev.recent {
-                if let localTs = miniProgramLocalLaunchTimes["\(account)|\(cachedItem.id)"],
-                   now >= localTs, now - localTs <= 180,
+                if miniProgramLocalLaunchTimes["\(account)|\(cachedItem.id)"] != nil,
                    !recent.contains(where: {
                        $0.versionType == cachedItem.versionType && (
                            (!cachedItem.username.isEmpty && $0.username == cachedItem.username)
                                || (!cachedItem.appId.isEmpty && $0.appId == cachedItem.appId)
                        )
                    }) {
-                    recent.append(cachedItem)
+                    recent.append(mergeInMemory(cachedItem))
                 }
             }
         }
@@ -1741,7 +2021,7 @@ extension NativeWorkspace {
             if !item.appId.isEmpty { miniProgramMetadataCache[item.appId] = meta }
             if !item.username.isEmpty { miniProgramMetadataCache[item.username] = meta }
         }
-        miniProgramUsageCache = (account, starred, recent)
+        persistMiniProgramUsageCache(starred: starred, recent: recent)
         return (starred, recent)
     }
 

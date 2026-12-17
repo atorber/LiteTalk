@@ -6,7 +6,8 @@ enum MiniGamePluginWorker {
     static let source = #"""
         function pluginWorker(){
           "use strict";
-          function invalid(){throw new Error("Game plugin unavailable")}
+          function fault(code){const e=new Error("Game plugin unavailable");e.__ltCode=code;throw e}
+          function invalid(code=3){fault(code)}
           function keyOK(key){
             return typeof key==="string"&&/^[A-Za-z_$][A-Za-z0-9_$]{0,95}$/.test(key)&&
               !["constructor","prototype","__proto__","then","caller","callee","arguments"].includes(key)
@@ -30,7 +31,7 @@ enum MiniGamePluginWorker {
             const clone=value=>JSON.parse(JSON.stringify(value));
             let hidden=info.hidden;
             const gameTimers=installGameTimers(game,hidden);
-            for(const name of ["Show","Hide","WindowResize"]){
+            for(const name of ["Show","Hide","WindowResize","Error","MemoryWarning"]){
               const set=new Set();events.set(name,set);
               wx["on"+name]=fn=>{if(typeof fn==="function")set.add(fn)};
               wx["off"+name]=fn=>{if(fn)set.delete(fn);else set.clear()}
@@ -38,8 +39,13 @@ enum MiniGamePluginWorker {
             for(const [name,key] of Object.entries({getSystemInfoSync:"system",getWindowInfo:"window",
                 getAppBaseInfo:"app",getDeviceInfo:"device",getMenuButtonBoundingClientRect:"menu"}))
               wx[name]=()=>clone(info[key]);
+            wx.env=Object.freeze({USER_DATA_PATH:"wxfile://usr"});
             wx.getPerformance=()=>performance;
             wx.canIUse=name=>typeof wx[name]==="function";
+            wx.getExptInfoSync=()=>({});
+            wx.triggerGC=()=>{};wx.reportEvent=()=>{};wx.reportUserBehaviorBranchAnalytics=()=>{};
+            const noopLog={log(){},debug(){},info(){},warn(){},error(){},setFilterMsg(){},addFilterMsg(){},in(){},tag(){return noopLog}};
+            wx.getRealtimeLogManager=()=>noopLog;wx.getLogManager=()=>noopLog;
             const frames=new Map();
             let next=0;
             function tick(id){
@@ -65,9 +71,13 @@ enum MiniGamePluginWorker {
               };
               wx.createCanvas=()=>wx.createOffscreenCanvas()
             }
+            const isIOS=info.device?.platform==="ios";
+            wx.isHighPerformanceMode=()=>isIOS;
             Object.assign(game,{GameGlobal:game,global:game,window:game,globalThis:game,self:game,wx,
               customEnv:Object.freeze({wx}),requireHostModule:invalid,requireMiniProgram:invalid,
               requirePlugin:invalid,requestAnimationFrame:frame,cancelAnimationFrame:cancel,
+              isIOSHighPerformanceMode:isIOS,isIOSHighPerformanceModePlus:isIOS,isWKWebView:true,
+              console:self.console,TextDecoder:self.TextDecoder,TextEncoder:self.TextEncoder,
               innerWidth:info.window.windowWidth,innerHeight:info.window.windowHeight,
               devicePixelRatio:info.window.pixelRatio});
             return {game,update(data){
@@ -94,13 +104,13 @@ enum MiniGamePluginWorker {
             if(moduleEntry!==undefined&&(entry!=="plugin.js"||typeof moduleEntry!=="string"||
                !moduleEntry.endsWith(".js")||moduleEntry===entry||Object.hasOwn(sources,moduleEntry)))invalid();
             function canonical(raw,parent=""){
-              if(typeof raw!=="string"||!raw||raw.length>512)invalid();
+              if(typeof raw!=="string"||!raw||raw.length>512)invalid(5);
               if(packet.root&&raw.startsWith(packet.root))raw=raw.slice(packet.root.length);
               if(packet.mount){
                 for(const base of [packet.mount+"/","/"+packet.mount+"/"]){
                   if(!raw.startsWith(base))continue;
                   raw=raw.slice(base.length);
-                  if(raw.startsWith("__")||raw.startsWith("/")||raw.split("/").includes(".."))invalid();
+                  if(raw.startsWith("__")||raw.startsWith("/")||raw.split("/").includes(".."))invalid(5);
                   break
                 }
               }
@@ -111,36 +121,41 @@ enum MiniGamePluginWorker {
               for(const scheme of roots){
                 if(!raw.startsWith(scheme))continue;
                 const prefix=scheme+provider+"/";
-                if(!raw.startsWith(prefix)||raw.slice(prefix.length).split("/").includes(".."))invalid();
+                if(!raw.startsWith(prefix)||raw.slice(prefix.length).split("/").includes(".."))invalid(5);
                 raw=raw.slice(prefix.length);
                 break
               }
-              if(/[\\:%?#\u0000-\u001f]/.test(raw)||raw.startsWith("/"))invalid();
+              if(/[\\:%?#\u0000-\u001f]/.test(raw)||raw.startsWith("/"))invalid(5);
               const parts=raw.startsWith(".")?parent.split("/").slice(0,-1):[];
               for(const p of raw.split("/")){
                 if(p===".")continue;
-                if(p===".."){if(!parts.length)invalid();parts.pop()}
-                else if(!p)invalid();else parts.push(p)
+                if(p===".."){if(!parts.length)invalid(5);parts.pop()}
+                else if(!p)invalid(5);else parts.push(p)
               }
-              if(!parts.length||parts[0].startsWith("__"))invalid();
+              if(!parts.length||parts[0].startsWith("__"))invalid(5);
               return parts.join("/")
             }
-            function define(name,fn){
+            function define(name,deps,maybeFn){
+              const fn=typeof deps==="function"?deps:maybeFn;
+              const trimmed=typeof name==="string"?name.replace(/\/$/,""):"";
               // Bundles can also register a provider root (without a path).
               // It is a forwarding factory, never a globally importable path.
-              if(moduleEntry!==undefined&&(name==="__plugin__/"+provider||name==="__plugins__/"+provider)){
-                if(providerRoot||typeof fn!=="function")invalid();
+              if(moduleEntry!==undefined&&(trimmed==="__plugin__/"+provider||trimmed==="__plugins__/"+provider||
+                 trimmed==="/__plugin__/"+provider||trimmed==="/__plugins__/"+provider)){
+                if(providerRoot||typeof fn!=="function")invalid(6);
                 providerRoot=fn;
                 return
               }
               const path=canonical(name);
-              if(path.endsWith(".json"))invalid();
-              if(typeof fn!=="function"||registry.size>=4096||registry.has(path))invalid();
+              if(path.endsWith(".json"))invalid(5);
+              if(typeof fn!=="function"||registry.size>=4096||registry.has(path))invalid(5);
               if(moduleEntry!==undefined){
-                if(path===entry)invalid();
-                if(path===moduleEntry){
-                  if(name!=="__plugin__/"+provider+"/"+path&&name!=="__plugins__/"+provider+"/"+path)invalid();
-                  registeredMain=name
+                if(path===entry)invalid(6);
+                if(path===moduleEntry||path+".js"===moduleEntry){
+                  const scopedName=trimmed.replace(/^\//,"");
+                  if(scopedName!=="__plugin__/"+provider+"/"+path&&scopedName!=="__plugins__/"+provider+"/"+path)invalid(6);
+                  registeredMain=name;
+                  if(path+".js"===moduleEntry&&!registry.has(moduleEntry))registry.set(moduleEntry,fn)
                 }
               }
               registry.set(path,fn)
@@ -150,22 +165,22 @@ enum MiniGamePluginWorker {
                   ![provider,"plugin://"+provider,"plugin-private://"+provider,
                     "__plugin__/"+provider,"/__plugin__/"+provider,
                     "__plugins__/"+provider,"/__plugins__/"+provider].includes(id.replace(/\/$/,""))||
-                  pluginFactory||typeof fn!=="function")invalid();
+                  pluginFactory||typeof fn!=="function")invalid(6);
               pluginFactory=fn
             }
             function load(id,parent=""){
               const base=canonical(id,parent);
               const key=[base,base+".js",base+".json",base+"/index.js"].find(k=>registry.has(k)||Object.hasOwn(sources,k));
-              if(!key)invalid();
+              if(!key)invalid(5);
               if(cache.has(key))return cache.get(key).exports;
               const mod={id:key,exports:{},loaded:false};
               const local=name=>load(name,key);
               mod.require=local;cache.set(key,mod);
               try{
                 if(key.endsWith(".json")){
-                  if(!Object.hasOwn(sources,key))invalid();
+                  if(!Object.hasOwn(sources,key))invalid(5);
                   mod.exports=JSON.parse(sources[key],(key,value)=>{
-                    if(["constructor","prototype","__proto__"].includes(key))invalid();
+                    if(["constructor","prototype","__proto__"].includes(key))invalid(5);
                     return value
                   });
                   mod.loaded=true;return mod.exports
@@ -180,23 +195,23 @@ enum MiniGamePluginWorker {
             }
             Object.assign(game,{define,definePlugin,require:load});
             let exports=load(entry);
-            if(moduleEntry!==undefined){
+            if(moduleEntry!==undefined&&!pluginFactory){
               // The filename alone is not enough. Never substitute the
               // container's exports or guess a module in another namespace.
-              if(pluginFactory||!registeredMain||!registry.has(moduleEntry))invalid();
+              if(!registeredMain||!registry.has(moduleEntry))invalid(6);
               if(!providerRoot)return load(registeredMain);
               let linked=false;
               const forward=name=>{
                 // The generated root uses the bare provider prefix only on
                 // this edge. Do not give ordinary require() a new namespace.
                 const key=name===provider+"/"+moduleEntry?moduleEntry:canonical(name);
-                if(key!==moduleEntry&&key+".js"!==moduleEntry)invalid();
+                if(key!==moduleEntry&&key+".js"!==moduleEntry)invalid(6);
                 linked=true;
                 return load(registeredMain)
               };
               const root={exports:{},require:forward};
               providerRoot.call(root.exports,forward,root,root.exports);
-              if(!linked)invalid();
+              if(!linked)invalid(6);
               return root.exports
             }
             if(pluginFactory){
@@ -294,19 +309,39 @@ enum MiniGamePluginWorker {
             };
             const updateNetwork=packet.moduleEntry&&info.publicInfo?installPluginEnv(game,packet,info,custom):null;
             const exported=evaluate(packet,game);
-            if(!exported||!["function","object"].includes(typeof exported))invalid();
-            const roots=new Map(),constants=Object.create(null);
+            if(!exported||!["function","object"].includes(typeof exported))invalid(7);
+            const refs=new Map(),callbacks=new Map(),inFlight=new Set(),latest=new Map();
+            let nextExportRef=100000;
+            const roots=new Map(),constants=Object.create(null),objects=Object.create(null);
             if(typeof exported==="function")roots.set("",exported);
             for(const key of Object.getOwnPropertyNames(exported)){
               if(!keyOK(key)||key==="__esModule"||
                  (typeof exported==="function"&&["name","length"].includes(key)))continue;
               const value=exported[key];
-              if(typeof value==="function")roots.set(key,value);
-              else constants[key]=dataValue(value)
+              if(typeof value==="function"){roots.set(key,value);continue}
+              if(value&&typeof value==="object"&&!Array.isArray(value)){
+                try{constants[key]=dataValue(value);continue}catch(_){}
+                const objMethods=methods(value);
+                if(objMethods.length&&refs.size<128){
+                  const refId="exp_"+(++nextExportRef);
+                  refs.set(refId,value);
+                  const objConstants=Object.create(null);
+                  for(const prop of Object.getOwnPropertyNames(value)){
+                    if(!keyOK(prop)||objMethods.includes(prop))continue;
+                    try{
+                      const v=value[prop];
+                      if(v!==undefined&&typeof v!=="function")objConstants[prop]=dataValue(v);
+                    }catch(_){}
+                  }
+                  objects[key]={id:refId,keys:objMethods,constants:objConstants};
+                }
+                continue;
+              }
+              if(value!==undefined){try{constants[key]=dataValue(value)}catch(_){}}
             }
-            if(!roots.size&&!Object.keys(constants).length)invalid();
-            if(roots.size+Object.keys(constants).length>128)invalid();
-            const refs=new Map(),callbacks=new Map(),inFlight=new Set(),latest=new Map();
+            const totalExports=roots.size+Object.keys(objects).length+Object.keys(constants).length;
+            if(!totalExports)invalid(7);
+            if(totalExports>512)invalid(7);
             function emit(id,owner,args,draw){
               if(draw&&inFlight.has(owner)){latest.set(owner,{id,args});return}
               const picture=draw?surface(refs.get(owner)):null;
@@ -381,12 +416,12 @@ enum MiniGamePluginWorker {
                 else if(message.op==="visibility"||message.op==="size")update(message)
               }catch(_){post({op:"fault"})}
             };
-            post({op:"ready",keys:[...roots.keys()],constants})
+            post({op:"ready",keys:[...roots.keys()],constants,objects})
           }
           self.addEventListener("message",event=>{
             const port=event.ports[0];
             try{limitWorker();start(port,event.data.packet,event.data.info)}
-            catch(_){port.postMessage({op:"fault"})}
+            catch(e){const code=e?.__ltCode||(e instanceof SyntaxError?8:4);port.postMessage({op:"fault",code})}
           },{once:true})
         }
         """#

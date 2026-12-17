@@ -114,6 +114,11 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
                 view["folded"] = json!(folded);
             }
         }
+        if requested.ends_with("@chatroom") {
+            if let Some(saved) = wechat_ext_compat::group_ext::is_group_saved_to_contacts(entry) {
+                view["savedToContacts"] = json!(saved);
+            }
+        }
     }
     if !peer_identity::is_builtin_peer(requested) && !requested.contains('@') {
         let star = wechat_protocol::ContactMark::Star.bit();
@@ -148,6 +153,9 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
             }
             if let Some(privacy) = extras.friend_privacy {
                 view["friendPrivacy"] = json!(privacy);
+            }
+            if let Some(ts) = extras.text_status {
+                view["textStatus"] = json!(ts);
             }
         }
         if let Ok(ids) = wechat_ext_compat::contact_labels::label_ids(entry) {
@@ -223,6 +231,11 @@ pub(crate) fn openim_detail_view(detail: &OpenImContactDetail, corp_name: Option
     if let Some(flag) = detail.contact_type {
         view["starred"] = json!(flag & wechat_protocol::ContactMark::Star.bit() != 0);
         view["blocked"] = json!(flag & wechat_protocol::ContactMark::Block.bit() != 0);
+        view["pinned"] = json!(flag & 0x800 != 0);
+        view["muted"] = json!(flag & 0x200 != 0);
+    }
+    if let Some(finder) = label(detail.finder_username.as_deref()) {
+        view["finderUsername"] = json!(finder);
     }
     if let Some(digest) = avatar_digest(detail.small_avatar_url.as_deref()) {
         view["avatarDigest"] = json!(digest);
@@ -262,7 +275,7 @@ pub(crate) fn valid_name_peers(peers: &[String], own: &str) -> bool {
                 && if let Some((prefix, suffix)) = id.split_once('@') {
                     !prefix.is_empty()
                         && match suffix {
-                            "openim" | "app" => peers.len() == 1,
+                            "openim" | "kefu.openim" | "app" => peers.len() == 1,
                             "chatroom" | "im.chatroom" | "qy_g" => true,
                             _ => false,
                         }
@@ -584,6 +597,14 @@ mod tests {
             "owner"
         ));
         assert!(valid_name_peers(&["x@openim".into()], "owner"));
+        assert!(valid_name_peers(
+            &["25984990263409911@kefu.openim".into()],
+            "owner"
+        ));
+        assert!(!valid_name_peers(
+            &["25984990263409911@kefu.openim".into(), "peer".into()],
+            "owner"
+        ));
         let pair = |contacts, results| ContactLookup { contacts, results };
         let exact = name_contacts(pair(vec![row.clone()], vec![0, 1]), &peers).unwrap();
         assert_eq!(exact[0]["displayName"], "Local remark");

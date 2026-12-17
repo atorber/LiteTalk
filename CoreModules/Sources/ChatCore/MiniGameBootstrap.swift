@@ -13,7 +13,7 @@ enum MiniGameBootstrap {
           let begun=false,status=0,painted=false;
           // Counters only: never expose paths, URLs, JS messages, user data or pixels.
           const progress={modules:0,canvases:0,context:0,draws:0,scheduled:0,ticks:0,wakeups:0,
-            images:0,loaded:0,imageErrors:0,networkErrors:0,errors:0,pluginMisses:0};
+            images:0,loaded:0,imageErrors:0,networkErrors:0,errors:0,pluginMisses:0,pluginError:0};
           const failures=new WeakMap();
           function unavailable(code){
             if(code===-3&&!painted)progress.pluginMisses++;
@@ -29,8 +29,25 @@ enum MiniGameBootstrap {
           Object.defineProperty(host,"__ltStartGame",{value:async function(scripts,info,saved,packets=[]){
             if(begun)return [-1];
             begun=true;
-            const wx=Object.create(null), game=Object.create(null);
+            const wx=Object.create(null), game={};
             const doc=host.document,clock=host.performance;
+            const diagMessages=[];
+            const diagFs=new Set(["readFile","readCompressedFile","writeFile","unzip","readZipEntry","saveFile"]);
+            function hostOf(u){try{return new URL(String(u)).host||"?"}catch(_){return "?"}}
+            function pushDiag(prefix,err){
+              if(diagMessages.length>=16)return;
+              const raw=err&&typeof err==="object"?((err.name||"Error")+": "+(err.message||"")):String(err??"");
+              const sanitized=raw
+                .replace(/https?:\/\/([^\/\s:?#]+)\S*/gi,"<$1>")
+                .replace(/(?:wxapp|wxfile|blob|data):\/\/\S+/gi,"<url>")
+                .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g,"<path>")
+                .replace(/\s+/g," ").trim().slice(0,140);
+              const line="["+prefix+"] "+(sanitized||"unknown");
+              if(diagMessages.includes(line))return;
+              diagMessages.push(line);
+              try{host.webkit.messageHandlers.invokeHandler.postMessage({event:"ltGameDiag",paramsString:JSON.stringify({message:line}),callbackId:0})}catch(_){}
+            }
+            Object.defineProperty(host,"__ltGameDiag",{value:()=>diagMessages.slice()});
             const invokeHandler=host.webkit.messageHandlers.invokeHandler;
             const callbacks=new Map(),events=new Map(),tasks=new Map(),frames=new Map(),audios=new Set();
             const has=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
@@ -46,10 +63,19 @@ enum MiniGameBootstrap {
             info.system.pixelRatio=info.system.devicePixelRatio=density;
             const resources=info.resources||[];
             delete info.resources;
-            const dependencies=gamePlugins(host,wx,info,packets,unavailable);
+            const isIOS=info.device?.platform==="ios";
+            const bufferURLs=new Map();
+            let bufferBytes=0;
+            const dependencies=gamePlugins(host,wx,info,packets,unavailable,game,
+              (code,detail)=>{
+                if(!painted&&!progress.pluginError)progress.pluginError=code;
+                if(detail)pushDiag("plugin",detail);
+              });
             function stop(){
               if(stopped)return;
               stopped=true;gameTimers.close();userButtons.clear();closeInteractions();dependencies.close();cancelPackageLoads();
+              for(const url of bufferURLs.keys()){try{host.URL.revokeObjectURL(url)}catch(_){}}
+              bufferURLs.clear();bufferBytes=0;
               for(const context of contexts)context.stop();
               interruptedWorker=null;
               for(const id of frames.keys())cancelFrame(id);
@@ -68,6 +94,7 @@ enum MiniGameBootstrap {
             const fire=(name,data)=>send(events.get(name),data);
             function report(e){
               if(!painted)progress.errors++;
+              if(e)pushDiag("async",e);
               fire("Error",{message:"Mini Game runtime error",stack:""})
             }
             for(const name of ["Show","Hide","AppShow","AppHide","Error","WindowResize","DeviceOrientationChange",
@@ -100,13 +127,13 @@ enum MiniGameBootstrap {
                 if(body.data instanceof ArrayBuffer||ArrayBuffer.isView(body.data)){
                   let data=body.data,bytes=data instanceof ArrayBuffer?new Uint8Array(data):
                     new Uint8Array(data.buffer,data.byteOffset,data.byteLength);
-                  if(bytes.byteLength>1048576)throw new Error();
+                  if(bytes.byteLength>33554432)throw new Error();
                   let text="";
                   for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));
                   body={...body,data:undefined,__nativeBuffers__:[{key:"data",base64:host.btoa(text)}]}
                 }
                 const paramsString=JSON.stringify(body);
-                if(paramsString.length>2097152)throw new Error();
+                if(paramsString.length>50331648)throw new Error();
                 invokeHandler.postMessage({event,paramsString,callbackId:id});return id
               }catch(_){
                 callbacks.delete(id);queueMicrotask(()=>reply({errMsg:event+":fail invalid arguments"}))
@@ -132,7 +159,11 @@ enum MiniGameBootstrap {
                       r={...r,authSetting:settings}
                     }
                     success(name,callbacks,r)
-                  }else reject(name,callbacks,String(r?.errMsg||"unavailable").replace(/^.*?:fail\s*/,""))
+                  }else{
+                    const why=String(r?.errMsg||"unavailable").replace(/^.*?:fail\s*/,"");
+                    if(diagFs.has(name))pushDiag("fs",name+": "+why);
+                    reject(name,callbacks,why)
+                  }
                 })
               }
               return callbacksOrPromise(o,run)
@@ -175,14 +206,53 @@ enum MiniGameBootstrap {
               }
             }});
             wx.env={USER_DATA_PATH:"wxfile://usr"};
-            wx.getPerformance=()=>clock;
+            wx.getPerformance=()=>({
+              now:()=>clock.now(),
+              timeOrigin:clock.timeOrigin||0,
+              createObserver:()=>({observe(){},disconnect(){}})
+            });
             wx.getLaunchOptionsSync=()=>copy(info.launch);
             let entered=info.launch;
             wx.getEnterOptionsSync=()=>copy(entered);
             for(const [name,key] of Object.entries({getSystemInfoSync:"system",getMenuButtonBoundingClientRect:"menu",
-              getDeviceInfo:"device",getWindowInfo:"window",getAccountInfoSync:"account",getAppBaseInfo:"app"}))
+              getDeviceInfo:"device",getWindowInfo:"window",getAccountInfoSync:"account",getAppBaseInfo:"app",
+              getSystemSetting:"systemSetting",getAppAuthorizeSetting:"appAuthorizeSetting",getBatteryInfoSync:"battery"}))
               wx[name]=()=>copy(info[key]);
             wx.getSystemInfo=o=>queueMicrotask(()=>success("getSystemInfo",o,wx.getSystemInfoSync()));
+            wx.getSystemInfoAsync=o=>callbacksOrPromise(o,cb=>queueMicrotask(()=>success("getSystemInfoAsync",cb,wx.getSystemInfoSync())));
+            wx.getRendererUserAgent=()=>Promise.resolve((host.navigator&&host.navigator.userAgent)||"MicroMessenger/8.0.81");
+            wx.isHighPerformanceMode=()=>isIOS;
+            wx.updateWeChatApp=o=>callbacksOrPromise(o,cb=>queueMicrotask(()=>success("updateWeChatApp",cb)));
+            wx.createBufferURL=buffer=>{
+              if(stopped||typeof host.URL?.createObjectURL!=="function"||typeof host.Blob!=="function")return "";
+              let view;
+              if(buffer instanceof ArrayBuffer)view=new Uint8Array(buffer);
+              else if(ArrayBuffer.isView(buffer))view=new Uint8Array(buffer.buffer,buffer.byteOffset,buffer.byteLength);
+              else return "";
+              const size=view.byteLength;
+              if(bufferURLs.size>=128||bufferBytes+size>64*1024*1024)return "";
+              const url=host.URL.createObjectURL(new host.Blob([view]));
+              bufferURLs.set(url,size);bufferBytes+=size;
+              return url
+            };
+            wx.revokeBufferURL=url=>{
+              if(typeof url!=="string"||!bufferURLs.has(url))return false;
+              const size=bufferURLs.get(url)||0;
+              bufferURLs.delete(url);bufferBytes=Math.max(0,bufferBytes-size);
+              try{host.URL.revokeObjectURL(url)}catch(_){}
+              return true
+            };
+            wx.createWebAudioContext=()=>{
+              const Ctor=host.AudioContext||host.webkitAudioContext;
+              return Ctor?new Ctor():undefined
+            };
+            wx.createImageData=(a,b,c)=>{
+              if(typeof host.ImageData!=="function")return undefined;
+              return c!==undefined?new host.ImageData(a,b,c):new host.ImageData(a,b)
+            };
+            wx.getBatteryInfo=o=>callbacksOrPromise(o,cb=>queueMicrotask(()=>success("getBatteryInfo",cb,wx.getBatteryInfoSync())));
+            wx.getDeviceBenchmarkInfo=o=>callbacksOrPromise(o,cb=>queueMicrotask(()=>success("getDeviceBenchmarkInfo",cb,{benchmarkLevel:50,modelLevel:1})));
+            wx.getExptInfoSync=()=>({});
             for(const name of ["login","authorize","getSetting","openSetting","getNetworkType","getPrivacySetting",
               "requirePrivacyAuthorize","showModal","showActionSheet","showToast","hideToast","showLoading","hideLoading",
               "setKeepScreenOn","vibrateShort","vibrateLong","exitMiniProgram","saveFile","getFileInfo","getSavedFileList","removeSavedFile"])
@@ -205,15 +275,64 @@ enum MiniGameBootstrap {
             \#(MiniProgramCloudAPI.gameSource)
             \#(MiniGameInteractions.source)
             \#(MiniGameUserButton.source)
-            wx.canIUse=name=>typeof name==="string"&&(cloudFeatures.has(name)||(!blocked.has(name)&&typeof wx[name]==="function"&&
-              !["reportEvent","triggerGC","getRealtimeLogManager","getLogManager"].includes(name)));
+            const nativeWasm=host.WebAssembly;
+            function resolveWasmURL(source){
+              if(typeof source!=="string"||!source||source.length>1024||/[\\\0?#]/.test(source))throw new Error("WXWebAssembly: invalid module path");
+              if(source.startsWith("wxfile://")){
+                const url=new URL(source);
+                if(url.protocol!=="wxfile:"||url.username||url.password||url.pathname.split("/").includes(".."))throw new Error("WXWebAssembly: invalid module path");
+                return url.href;
+              }
+              if(source.includes(":"))throw new Error("WXWebAssembly: invalid module path");
+              const trimmed=source.replace(/^\.?\//,"");
+              const parts=trimmed.split("/");
+              if(!parts.length||parts.some(p=>!p||p===".."||p.startsWith("__")))throw new Error("WXWebAssembly: invalid module path");
+              const url=new URL(trimmed,doc.baseURI);
+              if(url.protocol!=="wxapp:"||url.origin!==new URL(doc.baseURI).origin)throw new Error("WXWebAssembly: invalid module path");
+              return url.href;
+            }
+            async function fetchWasmBytes(source){
+              const url=resolveWasmURL(source);
+              const res=await host.fetch(url,{headers:{Accept:"application/wasm"}});
+              if(!res.ok)throw new Error("WXWebAssembly: failed to load module");
+              return await res.arrayBuffer();
+            }
+            const wasmFail=e=>{pushDiag("wasm",e);throw e};
+            const wxWasm=nativeWasm?Object.freeze({
+              instantiate(source,imports={}){
+                if(typeof source==="string")return fetchWasmBytes(source).then(buf=>nativeWasm.instantiate(buf,imports)).catch(wasmFail);
+                return nativeWasm.instantiate(source,imports).catch(wasmFail);
+              },
+              compile(source){
+                if(typeof source==="string")return fetchWasmBytes(source).then(buf=>nativeWasm.compile(buf)).catch(wasmFail);
+                return nativeWasm.compile(source).catch(wasmFail);
+              },
+              validate:nativeWasm.validate,Module:nativeWasm.Module,Instance:nativeWasm.Instance,
+              Memory:nativeWasm.Memory,Table:nativeWasm.Table,Global:nativeWasm.Global,
+              CompileError:nativeWasm.CompileError,LinkError:nativeWasm.LinkError,RuntimeError:nativeWasm.RuntimeError
+            }):undefined;
+            wx.canIUse=name=>{
+              if(typeof name!=="string"||!name)return false;
+              if(cloudFeatures.has(name))return true;
+              if(name.startsWith("cloud."))return false;
+              if((name==="WXWebAssembly"||name.startsWith("WXWebAssembly."))&&wxWasm)return true;
+              const root=name.split(".")[0];
+              return !blocked.has(root)&&typeof wx[root]==="function"&&
+                !["reportEvent","reportPerformance","reportMonitor","reportScene","getABTestConfig",
+                  "triggerGC","getRealtimeLogManager","getLogManager"].includes(root);
+            };
             wx.isChatTool=()=>false;
             wx.triggerGC=()=>{};
             wx.reportUserBehaviorBranchAnalytics=()=>{};
-            const logger={debug(){},info(){},warn(){},error(){},setFilterMsg(){},addFilterMsg(){}};
+            const logger={log(){},debug(){},info(){},warn(){},error(){},setFilterMsg(){},addFilterMsg(){},in(){},tag(){return logger}};
             wx.getRealtimeLogManager=()=>logger;
             wx.getLogManager=()=>logger;
             wx.reportEvent=()=>{};
+            wx.reportPerformance=()=>{};
+            wx.reportMonitor=()=>{};
+            wx.reportScene=()=>{};
+            wx.getABTestConfig=()=>({});
+            wx.setEnableDebug=(o={})=>callbacksOrPromise(o,cb=>queueMicrotask(()=>success("setEnableDebug",cb)));
             const updates={};
             for(const name of ["CheckForUpdate","UpdateReady","UpdateFailed"]){
               const set=new Set();events.set(name,set);
@@ -225,7 +344,7 @@ enum MiniGameBootstrap {
             const fs=Object.create(null);
             for(const name of ["readFile","writeFile","appendFile","unlink","mkdir","rmdir","readdir","access","copyFile",
               "saveFile","getSavedFileList","getSavedFileInfo","removeSavedFile","getFileInfo","rename","truncate",
-              "open","close","write","ftruncate"])fs[name]=o=>request(name,o);
+              "open","close","write","ftruncate","readCompressedFile","unzip","readZipEntry"])fs[name]=o=>request(name,o);
             \#(MiniGameFiles.source)
             wx.getFileSystemManager=()=>fs;
 
@@ -255,10 +374,10 @@ enum MiniGameBootstrap {
               const task={},listeners=new Map();
               let ended=false,started=false,wantsAbort=false;
               const args={};
-              for(const k of ["url","header","method","timeout","data","responseType","name","formData","filePath","protocols"])
+              for(const k of ["url","header","method","timeout","data","responseType","name","formData","filePath","protocols","enableChunked","redirect"])
                 if(has(o,k))args[k]=o[k];
               args[key]=id;
-              for(const what of ["HeadersReceived","ProgressUpdate","Open","Close","Message","Error"]){
+              for(const what of ["HeadersReceived","ProgressUpdate","Open","Close","Message","Error","ChunkReceived"]){
                 const set=new Set();listeners.set(what,set);
                 task["on"+what]=fn=>add(set,fn);
                 task["off"+what]=fn=>remove(set,fn)
@@ -284,6 +403,7 @@ enum MiniGameBootstrap {
                 if(ended)return;
                 if(r.state==="headersReceived")return notify("HeadersReceived",r);
                 if(r.state==="progressUpdate")return notify("ProgressUpdate",r);
+                if(r.state==="chunked")return notify("ChunkReceived",{data:r.data});
                 if(socket){
                   const what=({open:"Open",close:"Close",message:"Message",fail:"Error",error:"Error"})[r.state];
                   if(what)notify(what,r);
@@ -293,13 +413,16 @@ enum MiniGameBootstrap {
                 }
                 if(r.state==="success"){
                   finish();
+                  if(Number.isInteger(r.statusCode)&&r.statusCode>=400)pushDiag("net",name+" status="+r.statusCode+" host="+hostOf(o.url));
                   if(type==="Request"&&typeof r.data==="string"&&(o.dataType??"json")==="json"){
                     try{r.data=JSON.parse(r.data)}catch(_){}
                   }
                   success(name,o,r)
                 }else if(r.state==="fail"){
                   if(!painted&&!wantsAbort)progress.networkErrors++;
-                  finish();reject(name,o,wantsAbort?"abort":String(r.errMsg||"request failed").split(":fail ").pop())
+                  const why=wantsAbort?"abort":String(r.errMsg||"request failed").split(":fail ").pop();
+                  if(!wantsAbort)pushDiag("net",name+" fail host="+hostOf(o.url)+": "+why);
+                  finish();reject(name,o,why)
                 }
               }});
               const create="create"+type+"Task";
@@ -307,8 +430,10 @@ enum MiniGameBootstrap {
                 if(ended)return;
                 if(r.errMsg!==create+":ok"||String(r[key])!==id){
                   if(!painted&&!wantsAbort)progress.networkErrors++;
+                  const why=String(r.errMsg||"task unavailable").split(":fail ").pop();
+                  pushDiag("net",name+" create fail host="+hostOf(o.url)+": "+why);
                   if(socket)notify("Error",r);
-                  finish();reject(name,o,String(r.errMsg||"task unavailable").split(":fail ").pop());return
+                  finish();reject(name,o,why);return
                 }
                 started=true;
                 if(wantsAbort)operation("abort");
@@ -670,22 +795,56 @@ enum MiniGameBootstrap {
             }
             \#(MiniGameModules.source)
             \#(MiniGameWorkers.source)
+            for(const key of [
+              "Object","Function","Array","Number","String","Boolean","Symbol","BigInt",
+              "Math","Date","RegExp","JSON","Error","TypeError","RangeError","ReferenceError","SyntaxError","URIError","EvalError",
+              "Promise","Map","Set","WeakMap","WeakSet","Proxy","Reflect",
+              "ArrayBuffer","DataView","Int8Array","Uint8Array","UintClampedArray",
+              "Int16Array","Uint16Array","Int32Array","Uint32Array","Float32Array","Float64Array",
+              "BigInt64Array","BigUint64Array","Intl",
+              "isNaN","isFinite","parseInt","parseFloat","escape","unescape","encodeURI","decodeURI",
+              "URLSearchParams","ImageData","Event","CustomEvent","EventTarget","DOMException",
+              "AbortController","AbortSignal","HTMLElement","HTMLCanvasElement","HTMLImageElement","HTMLVideoElement",
+              "AudioContext","webkitAudioContext","OffscreenCanvas","crypto","structuredClone"
+            ]){
+              if(host[key]!==undefined)game[key]=host[key];
+            }
+            if(typeof host.queueMicrotask==="function")game.queueMicrotask=host.queueMicrotask.bind(host);
+            game.screen={
+              width:info.window.windowWidth,height:info.window.windowHeight,
+              availWidth:info.window.windowWidth,availHeight:info.window.windowHeight,
+              colorDepth:24,pixelDepth:24
+            };
+            game.location={
+              href:"https://game.local/",origin:"https://game.local",protocol:"https:",
+              host:"game.local",hostname:"game.local",port:"",pathname:"/",search:"",hash:""
+            };
             Object.assign(game,{GameGlobal:game,wx,window:game,global:game,self:game,globalThis:game,document:doc,
               require:load,define,requirePlugin:plugin,console:host.console,navigator:host.navigator,
               innerWidth:info.window.windowWidth,innerHeight:info.window.windowHeight,devicePixelRatio:info.window.pixelRatio,
+              isIOSHighPerformanceMode:isIOS,isIOSHighPerformanceModePlus:isIOS,isWKWebView:true,
+              TextDecoder:host.TextDecoder,TextEncoder:host.TextEncoder,URL:host.URL,Blob:host.Blob,
               performance:clock,Image:host.Image,Audio:host.Audio,WebGLRenderingContext:host.WebGLRenderingContext,
               WebGL2RenderingContext:host.WebGL2RenderingContext,CanvasRenderingContext2D:host.CanvasRenderingContext2D,
-              requestAnimationFrame:frame,cancelAnimationFrame:cancelFrame});
+              requestAnimationFrame:frame,cancelAnimationFrame:cancelFrame,
+              ...(wxWasm?{WXWebAssembly:wxWasm,WebAssembly:nativeWasm}:{})});
             for(const key of ["atob","btoa","decodeURIComponent",
                               "encodeURIComponent","addEventListener","removeEventListener","dispatchEvent"]){
               game[key]=host[key].bind(host)
             }
-            const pluginCodes=await dependencies.ready;
-            if(stopped)return [-1,...pluginCodes];
             host.GameGlobal=game;
             host.wx=wx;
+            host.isIOSHighPerformanceMode=isIOS;
+            host.isIOSHighPerformanceModePlus=isIOS;
+            if(wxWasm)host.WXWebAssembly=wxWasm;
+            const pluginCodes=await dependencies.boot(load);
+            if(stopped)return [-1,...pluginCodes];
             host.addEventListener("error",event=>{if(event.error){fail(event.error);report(event.error)}});
-            host.addEventListener("unhandledrejection",event=>{if(!painted&&!stopped)report(event.reason)});
+            host.addEventListener("unhandledrejection",event=>{
+              if(stopped)return;
+              if(!painted)report(event.reason);
+              else if(event.reason)pushDiag("async",event.reason)
+            });
             try{
               if(typeof scripts["game.js"]!=="string")unavailable(-2);
               const entry=compile(scripts["game.js"]);

@@ -26,6 +26,15 @@ pub(crate) fn valid_peer(peer: &str, own: &str) -> bool {
         })
 }
 
+pub(crate) fn valid_business_peer(peer: &str, own: &str) -> bool {
+    wechat_protocol::ordinary_identity(peer).is_ok()
+        && !peer.eq_ignore_ascii_case(own)
+        && !peer.contains('@')
+        && crate::friends::target_key(peer).is_some_and(|key| {
+            key.starts_with("gh_") && !wechat_ext_compat::peer_identity::is_builtin_peer(&key)
+        })
+}
+
 pub(crate) fn valid_remark(value: &str) -> bool {
     value.len() <= wechat_protocol::MAX_CONTACT_REMARK_BYTES
         && value == value.trim()

@@ -87,9 +87,10 @@ enum MiniGameModules {
             if(stopped)return;
             send(listeners,{progress:100,totalBytesWritten:bytes,totalBytesExpectedToWrite:bytes});
             success("loadSubpackage",o)
-          },()=>{if(!stopped)reject("loadSubpackage",o,"unavailable or invalid package")});
+          },()=>{if(!stopped){pushDiag("subpkg","loadSubpackage failed");reject("loadSubpackage",o,"unavailable or invalid package")}});
           return task
         };
+        if(packages.size)wx.loadSubPackage=wx.loadSubpackage;
         """#
 }
 #endif

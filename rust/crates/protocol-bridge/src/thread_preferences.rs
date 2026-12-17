@@ -32,6 +32,7 @@ pub(crate) struct Intent {
 pub(crate) fn valid_target(thread: &str, own: &str) -> bool {
     crate::group_management::valid_room(thread)
         || crate::contact_remark::valid_peer(thread, own)
+        || crate::contact_remark::valid_business_peer(thread, own)
         || (!own.is_empty()
             && !thread.eq_ignore_ascii_case(own)
             && crate::native_session::directory_actions::enterprise(thread))
@@ -93,15 +94,11 @@ pub(crate) fn observe(
     }
     let group = thread.ends_with("@chatroom");
     if group {
-        if !joined
-            || wechat_protocol::protobuf::scalar(
-                &wechat_protocol::protobuf::decode(&record.raw).ok()?,
-                8,
-            )
-            .ok()?
-                & 2
-                == 0
-        {
+        if !joined || wechat_protocol::protobuf::decode(&record.raw).is_err() {
+            return None;
+        }
+    } else if crate::contact_remark::valid_business_peer(thread, own) {
+        if wechat_ext_compat::contact_ops::primary_flags_covering(&record, 1)? & 1 == 0 {
             return None;
         }
     } else {

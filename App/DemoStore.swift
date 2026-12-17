@@ -120,7 +120,7 @@ struct EmbeddedQuoteExcerpt: Codable, Equatable {
         if let image, kind != .image || !image.isValid || image.protectedPacket == nil { return false }
         if let sticker, kind != .sticker || !sticker.isValid || !sticker.hasRenderableSource { return false }
         if let link {
-            guard kind == .link, link.kind != .channels, link.isValid, link.destination != nil,
+            guard kind == .link, link.kind != .channels, link.kind != .notice, link.isValid, link.destination != nil,
                   link.thumbnailURL == nil, link.channelsPacket == nil, link.channelsCoverPacket == nil,
                   link.hasChannelsCover == nil, link.durationSeconds == nil, link.music == nil,
                   (link.title?.utf8.count ?? 0) <= 1024, (link.summary?.utf8.count ?? 0) <= 1024,
@@ -327,7 +327,7 @@ struct RedPacketOpenJournal {
 }
 
 struct PaymentUpdate: Codable, Equatable, Sendable {
-    enum Kind: String, Codable, Sendable { case transfer, redPacket }
+    enum Kind: String, Codable, Sendable { case transfer, redPacket, groupAA }
     let thread: String
     let key: String
     let sourceID: String
@@ -340,8 +340,11 @@ struct PaymentUpdate: Codable, Equatable, Sendable {
     func isValid(for account: String) -> Bool {
         guard thread != account, DirectoryCache.validID(thread), Self.validKey(key),
               TextDelivery.validServerID(sourceID), stamp > 0, sequence != 0 else { return false }
-        return kind == .transfer ? (2...6).contains(status) && receive == nil
-                                 : (3...6).contains(status) && receive.map { $0 <= 2 } == true
+        switch kind {
+        case .transfer: return (2...6).contains(status) && receive == nil
+        case .redPacket: return (3...6).contains(status) && receive.map { $0 <= 2 } == true
+        case .groupAA: return (1...4).contains(status) && receive.map { (1...3).contains($0) } ?? true
+        }
     }
 
     static func validKey(_ value: String) -> Bool {
@@ -363,16 +366,19 @@ struct PaymentUpdate: Codable, Equatable, Sendable {
 
     func merging(_ later: Self) -> Self {
         guard key == later.key, thread == later.thread, kind == later.kind else { return self }
-        // A check and a claim use the same message ID, sometimes in the same second.
-        let localProgress = kind == .redPacket && sourceID == later.sourceID &&
-            sequence == nil && later.sequence == nil && later.stamp >= stamp &&
-            ((later.receive == 2 && receive != 2) || (status == 3 && later.status > 3))
+        // A check, sync notice, and claim can land in the same second from different sourceIDs.
+        let localProgress = (kind == .redPacket || kind == .groupAA) &&
+            later.sequence == nil && later.stamp >= stamp &&
+            ((later.receive == 2 && receive != 2) || (status <= 1 && later.status > 1) || (status == 3 && later.status > 3))
         guard localProgress || later.isLater(than: self) else { return self }
         var result = later
         if kind == .redPacket {
             if status == 4 { result.status = 4 }
             if status > 3 && later.status == 3 { result.status = status }
             if receive == 2 || later.receive == 0 { result.receive = receive }
+        } else if kind == .groupAA {
+            if (2...4).contains(status) && later.status == 1 { result.status = status }
+            if receive == 2 && later.receive != 3 { result.receive = 2 }
         } else if later.status == 2 && [3, 4, 5, 6].contains(status) {
             result.status = status
         }
@@ -391,14 +397,25 @@ struct PaymentUpdate: Codable, Equatable, Sendable {
             default: return nil
             }
         case .redPacket:
-            let received = !outgoing && receive == 2
             let group = ConversationCategory.peerFamily(thread) == 2
+            let received = receive == 2 && (!outgoing || group)
             switch status {
             case 6: return "已过期"
             case 5: return received ? "已领取" : "已过期"
             case 3: return received ? "已领取" : nil
             case 4: return received || (!group && !outgoing) ? "已领取" : "已领完"
             default: return nil
+            }
+        case .groupAA:
+            switch status {
+            case 2: return "已收齐"
+            case 3: return "已停止收款"
+            case 4: return "已过期"
+            default:
+                if receive == 2 { return "已付款" }
+                if receive == 3 { return "已退款" }
+                if receive == 1 { return "待付款" }
+                return nil
             }
         }
     }
@@ -416,6 +433,7 @@ struct PaymentCardProjection: Codable, Equatable, Sendable {
     let groupAARole: String?
     let payerCount: Int?
     let protectedPacket: Data?
+    var exclusiveReceiver: String? = nil
 
     var isValid: Bool {
         ["transfer", "redPacket", "groupAA"].contains(kind) &&
@@ -481,6 +499,42 @@ struct PendingTransfer: Identifiable, Sendable {
     }
 }
 
+struct WeRunRankCardProjection: Codable, Equatable {
+    let rankTitle: String
+    let rankDisplay: String
+    let scoreTitle: String
+    let scoreDisplay: String
+    var championTitle: String? = nil
+    var championUsername: String? = nil
+    var championNickname: String? = nil
+    var rankId: String? = nil
+    var thumbUrl: String? = nil
+}
+
+struct RichAppCardProjection: Codable, Equatable, Sendable {
+    let kind: String
+    var badge: String? = nil
+    var title: String? = nil
+    var subtitle: String? = nil
+    var source: String? = nil
+    var price: String? = nil
+    var statusText: String? = nil
+    var extra: String? = nil
+    var coverUrl: String? = nil
+    var avatarUrl: String? = nil
+    var url: String? = nil
+    var listenId: String? = nil
+    var categoryId: String? = nil
+    var weappAppID: String? = nil
+    var weappUsername: String? = nil
+    var weappPath: String? = nil
+
+    var isValid: Bool {
+        !kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (title != nil || subtitle != nil || source != nil || url != nil || listenId != nil || categoryId != nil || weappAppID != nil || weappUsername != nil)
+    }
+}
+
 struct ApplicationMessageProjection: Codable, Equatable {
     static let unsupportedBody = "暂不支持的消息"
 
@@ -493,15 +547,18 @@ struct ApplicationMessageProjection: Codable, Equatable {
     var paymentCard: PaymentCardProjection? = nil
     var miniProgram: MiniProgramLaunchInfo? = nil
     var miniProgramCoverPacket: Data? = nil
+    var weRunRankCard: WeRunRankCardProjection? = nil
+    var richCard: RichAppCardProjection? = nil
 
     func validates(body: String) -> Bool {
         guard (1...UInt32(Int32.max)).contains(subtype) else { return false }
         if let paymentCard, !paymentCard.isValid { return false }
+        if let richCard, !richCard.isValid { return false }
         if let expansionPacket {
             guard placeholder, subtype == 40, !expansionPacket.isEmpty, expansionPacket.count <= 32 * 1024 else { return false }
         }
         if let miniProgramCoverPacket {
-            guard !placeholder, [33, 36].contains(subtype),
+            guard !placeholder, [33, 36, 44, 46, 48].contains(subtype),
                   !miniProgramCoverPacket.isEmpty, miniProgramCoverPacket.count <= 32 * 1024 else { return false }
         }
         if let paymentKey {
@@ -509,15 +566,19 @@ struct ApplicationMessageProjection: Codable, Equatable {
                   paymentRole == nil else { return false }
         }
         if let paymentState {
+            let expectedKind: PaymentUpdate.Kind = subtype == 2000 ? .transfer :
+                (paymentCard?.kind == "groupAA" ? .groupAA : .redPacket)
             guard paymentState.key == paymentKey,
-                  paymentState.kind == (subtype == 2000 ? .transfer : .redPacket) else { return false }
+                  paymentState.kind == expectedKind else { return false }
         }
         if let paymentRole {
             guard !placeholder, subtype == 2001, paymentKey == nil,
                   ["creator", "payer", "notInvolved"].contains(paymentRole) else { return false }
         }
         if placeholder { return body == Self.unsupportedBody }
-        guard [1, 17, 24, 33, 36, 63, 74, 87, 2000, 2001].contains(subtype) || ForwardRichInfo.publicFallback(subtype),
+        guard [1, 17, 21, 24, 33, 36, 44, 46, 48, 63, 74, 87, 2000, 2001].contains(subtype) ||
+                ForwardRichInfo.publicFallback(subtype) ||
+                richCard != nil,
               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, body.utf8.count <= 16 * 1024 + 64
         else { return false }
         return !body.unicodeScalars.contains { scalar in
@@ -606,6 +667,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var attachedGroupNote: GroupNotePayload? = nil
     var systemNoticeType: Int? = nil
     var patNotice: PatNotice? = nil
+    var localGreeting: Bool? = nil
     var countsAsUnread: Bool? = nil
     var recallWindowSeconds: Int? = nil
     var overwriteNewMsgId: String? = nil
@@ -651,7 +713,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
             if (copy.accountDisplayName ?? "").isEmpty { copy.accountDisplayName = accountDisplayName }
             return copy
         }
-        guard let rich = forwardRich, [33, 36].contains(rich.kind) else { return nil }
+        guard let rich = forwardRich, [33, 36, 44, 46, 48].contains(rich.kind) else { return nil }
         let appId = rich.identity["appid"] ?? ""
         let username = rich.identity["username"]
         let pagePath = rich.identity["pagepath"]
@@ -704,9 +766,10 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var isSystemNotice: Bool { systemNoticeType != nil }
     var validSystemNotice: Bool {
         guard let type = systemNoticeType else { return true }
+        let validID = (localGreeting == true && type == 10_000 && id.hasPrefix("greeting-")) || TextDelivery.validServerID(id)
         guard [10_000, 11_000, 10_002, 62].contains(type),
               (!outgoing || patNotice != nil),
-              !isLocal, TextDelivery.validServerID(id),
+              !isLocal, validID,
               DirectoryCache.validID(threadID), delivery == nil, quoteServerID == nil, mentionIDs == nil,
               groupSenderID == nil, localMentionEveryone == nil, localPicture == nil, originalPhotoSource == nil,
               attachedImage == nil, attachedFile == nil, attachedVideo == nil, attachedVoice == nil,
@@ -942,6 +1005,55 @@ struct Chat: Identifiable, Hashable, Sendable {
     let group: Bool
 
     var isFileTransfer: Bool { id == Self.fileTransferID }
+    var isKefuContact: Bool { id.hasSuffix("@kefu.openim") }
+
+    static func isServerAvatarBuiltinPeer(_ id: String) -> Bool {
+        switch id {
+        case "filehelper", "weixin", "weibo", "fmessage", "floatbottle", "medianote",
+             "qmessage", "tmessage", "masssendapp", "newsapp", "blogapp", "qqmail",
+             "qqsync", "lbsapp", "shakeapp", "brandsessionholder",
+             "brandservicesessionholder", "appbrandcustomerservicemsg",
+             "service_officialaccounts", "notifymessage", "notification_messages",
+             "wa_app_kefu_message", "wxzhifu", "gh_22b87fa7cb3c", "gh_43f2581f6fd6",
+             "gh_3dfda90e39d6", "gh_25d9ac85a4bc", "gh_579db1f2cf89":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func builtinFallback(for id: String) -> (title: String, symbol: String, tint: Int)? {
+        switch id {
+        case "filehelper":
+            return ("文件传输助手", "arrow.left.arrow.right", 0)
+        case "weixin":
+            return ("微信团队", "bubble.left.and.bubble.right.fill", 0)
+        case "notifymessage", "notification_messages":
+            return ("服务通知", "bell.badge.fill", 2)
+        case "@opencustomerservicemsg":
+            return ("微信客服", "headphones", 0)
+        case "wa_app_kefu_message", "appbrandcustomerservicemsg":
+            return ("小程序客服消息", "headphones", 2)
+        case "fmessage":
+            return ("新的朋友", "person.badge.plus", 3)
+        case "newsapp":
+            return ("腾讯新闻", "newspaper.fill", 0)
+        case "qqmail":
+            return ("QQ邮箱提醒", "envelope.fill", 2)
+        case "wxzhifu", "gh_3dfda90e39d6":
+            return ("微信支付", "yensign.circle.fill", 0)
+        case "gh_22b87fa7cb3c":
+            return ("微信收款助手", "qrcode", 3)
+        case "gh_43f2581f6fd6":
+            return ("微信运动", "figure.walk", 0)
+        case "brandsessionholder":
+            return ("公众号", "text.below.photo.fill", 2)
+        case "brandservicesessionholder", "service_officialaccounts":
+            return ("服务号", "megaphone.fill", 2)
+        default:
+            return nil
+        }
+    }
 }
 
 enum ConversationCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
@@ -967,6 +1079,38 @@ enum ConversationCategory: String, CaseIterable, Identifiable, Hashable, Sendabl
         case .other: return nil
         case nil: return family == 4 ? .direct : nil
         }
+    }
+}
+
+enum ConversationBox: String, Identifiable, Hashable, Sendable {
+    case officialAccounts
+    case serviceNotices
+
+    var id: String { rawValue }
+
+    var holderPeerID: String {
+        switch self {
+        case .officialAccounts: "brandsessionholder"
+        case .serviceNotices: "notifymessage"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .officialAccounts: "公众号"
+        case .serviceNotices: "服务通知"
+        }
+    }
+
+    var fallbackSymbol: String {
+        switch self {
+        case .officialAccounts: "text.below.photo.fill"
+        case .serviceNotices: "bell.badge.fill"
+        }
+    }
+
+    var holderChat: Chat {
+        Chat(id: holderPeerID, title: title, symbol: fallbackSymbol, tint: 2, group: false)
     }
 }
 
@@ -1698,7 +1842,7 @@ struct CallDeclineJournal {
 /// One authenticated type-51 packet, before per-page cutoff coalescing.
 /// Sending a notification still requires ConversationReadBoundary.valid.
 struct RemoteReadControl: Decodable, Sendable {
-    enum Opcode: Int, Codable, Sendable { case read = 1, entry = 2, exit = 5, moments = 7 }
+    enum Opcode: Int, Codable, Sendable { case read = 1, entry = 2, exit = 5, moments = 7, markUnread = 13 }
     enum Peer: String, Codable, Sendable { case ordinary, group, excluded, aggregate, classified }
     let receipt: String
     let op: Opcode
@@ -1729,6 +1873,19 @@ struct RemoteReadReceipt: Codable, Equatable, Sendable {
     let outcome: Outcome
 }
 
+struct IncomingMobileMigrationEvent: Codable, Equatable, Sendable, Identifiable {
+    let op: UInt64
+    let phoneIp: String?
+    let contactName: String?
+    let scene: UInt32?
+    let serverId: String?
+    let createTime: UInt32
+
+    var id: String {
+        "\(op)-\(serverId ?? "")-\(phoneIp ?? "")-\(contactName ?? "")-\(createTime)"
+    }
+}
+
 struct SyncPage: Decodable {
     let cursor: [UInt8]
     let hasMore: Bool
@@ -1752,6 +1909,10 @@ struct SyncPage: Decodable {
     var openIMSyncPending: Bool? = nil
     var directoryDigest: String? = nil
     var directoryEvents: [SyncDirectoryEvent]? = nil
+    var pinUpdates: [String: Bool]? = nil
+    var muteUpdates: [String: Bool]? = nil
+    var groupSavedUpdates: [String: Bool]? = nil
+    var migrationEvents: [IncomingMobileMigrationEvent]? = nil
     /// Number of preceding projected messages for each recall, in wire order.
     var recallOffsets: [Int]? = nil
 
@@ -2165,6 +2326,8 @@ struct InboxSnapshot: Codable, Equatable {
     var projectionJournal: ProjectionJournal?
     var unread: [String: Int] = [:]
     var unreadMessageKeys: Set<MessageKey>?
+    var markedUnreadThreads: Set<String>?
+    var migratedSessionTitles: [String: String]?
     var readCutoffs: [String: UInt32]?
     var momentReadThrough: UInt32?
     var momentReadReset: UUID?
@@ -2214,6 +2377,8 @@ struct InboxSnapshot: Codable, Equatable {
     var friendRequests: [IncomingFriendEvent]?
     var friendAcceptances: [FriendAcceptanceRecord]?
     var deletedFriendRequestIdentities: Set<String>?
+    var friendRequestsReadThrough: UInt32?
+    var materializedFriendGreetings: Set<String>?
     var remarkAttempts: [ContactRemarkAttempt]?
     var privacyAttempts: [ContactPrivacyAttempt]?
     var contactRemovalAttempts: [ContactRemovalAttempt]?
@@ -2402,6 +2567,14 @@ struct InboxSnapshot: Codable, Equatable {
                   Dictionary(grouping: unreadMessageKeys, by: \.threadID).mapValues(\.count) == unread
             else { throw InboxError.invalidSnapshot }
         }
+        guard (markedUnreadThreads?.count ?? 0) <= 4096,
+              markedUnreadThreads?.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) ?? true,
+              (migratedSessionTitles?.count ?? 0) <= 4096,
+              migratedSessionTitles?.allSatisfy({
+                  !$0.key.isEmpty && $0.key.utf8.count <= 512 &&
+                      !$0.value.isEmpty && $0.value.utf8.count <= 512
+              }) ?? true
+        else { throw InboxError.invalidSnapshot }
         let events = friendRequests ?? []
         let acceptances = friendAcceptances ?? []
         if let deletedFriendRequestIdentities, !deletedFriendRequestIdentities.isEmpty {
@@ -2476,7 +2649,9 @@ struct InboxSnapshot: Codable, Equatable {
               events.lazy.compactMap(\.protectedPacket).reduce(0, { $0 + $1.count }) <= 512 * 1024,
               acceptances.count <= 512, acceptances.allSatisfy(\.isValid),
               peers.count == acceptances.count, Set(peers).count == peers.count,
-              !peers.contains(account.lowercased()), Set(acceptances.map(\.operation)).count == acceptances.count
+              !peers.contains(account.lowercased()), Set(acceptances.map(\.operation)).count == acceptances.count,
+              (materializedFriendGreetings?.count ?? 0) <= 1024,
+              materializedFriendGreetings?.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) ?? true
         else { throw InboxError.invalidSnapshot }
         guard version == 1, self.account == account, cursor.count <= 4096 else { throw InboxError.invalidSnapshot }
         guard sqlite || (messages.count <= Self.maxMessages &&
@@ -2944,6 +3119,7 @@ final class DemoStore {
     private var activeThreadPreference: ThreadPreferenceAttempt?
     private var activeConversationRead: ConversationReadAttempt?
     private(set) var directoryStatus: DirectoryStatus = .ready
+    @ObservationIgnored private var directoryPassSeenIDs: Set<String>? = nil
     private var notificationReaders: [UUID: String] = [:]
 
     convenience init() {
@@ -3162,10 +3338,16 @@ final class DemoStore {
                 id != boundAccount && !id.isEmpty && isPinned(id) &&
                     !deleted.contains(id) && !isContactRemoved(id) && !isGroupDeparted(id)
             })
+        let pinnedSnapshotIDs = snapshot.pinned.filter { id in
+            id != boundAccount && !id.isEmpty && isPinned(id) &&
+                !deleted.contains(id) && !isContactRemoved(id) && !isGroupDeparted(id)
+        }
         let discovered = knownConversationIDs()
             .union((snapshot.directory?.createdRooms ?? []).subtracting(deleted))
             .union(pinnedDirectoryIDs)
             .union(pinnedPreferenceIDs)
+            .union(pinnedSnapshotIDs)
+            .filter { !(ContactRemarkSnapshot.validBusinessPeer($0) && isContactRemoved($0)) }
             .subtracting(known)
         return seed + discovered.sorted().map(describe)
     }
@@ -3173,9 +3355,15 @@ final class DemoStore {
     private func describe(_ id: String) -> Chat {
         if id == Chat.fileTransferID { return .fileTransfer }
         let group = ConversationCategory.peerFamily(id) == 2
+        if let builtin = Chat.builtinFallback(for: id) {
+            return .init(id: id, title: snapshot.directory?.contacts[id]?.preferredName ?? builtin.title,
+                         symbol: builtin.symbol, tint: builtin.tint, group: false)
+        }
         let fallback = snapshot.directory?.createdRooms?.contains(id) == true ? "新建群聊" : id
-        return .init(id: id, title: snapshot.directory?.contacts[id]?.preferredName ?? fallback,
-                     symbol: group ? "person.2.fill" : "person.fill", tint: 0, group: group)
+        let symbol = group ? "person.2.fill" : (id.hasSuffix("@kefu.openim") ? "headphones" : "person.fill")
+        let tint = id.hasSuffix("@kefu.openim") ? 3 : 0
+        return .init(id: id, title: snapshot.directory?.contacts[id]?.preferredName ?? snapshot.migratedSessionTitles?[id] ?? fallback,
+                     symbol: symbol, tint: tint, group: group)
     }
 
     func chatSummary(for id: String) -> Chat? {
@@ -3254,7 +3442,7 @@ final class DemoStore {
 
     func wecomDirectory(_ query: String = "") -> [Chat] {
         directoryMatches(query).filter { row in
-            !row.isFileTransfer &&
+            !row.isFileTransfer && !row.isKefuContact &&
                 row.id.caseInsensitiveCompare(boundAccount) != .orderedSame &&
                 (row.id.hasSuffix("@openim") || snapshot.directory?.contacts[row.id]?.isWeComContact == true)
         }
@@ -3337,6 +3525,52 @@ final class DemoStore {
     func isGroupDeparted(_ id: String) -> Bool { snapshot.directory?.departedRooms?.contains(id) == true }
 
     func isGroupDeparturePending(_ id: String) -> Bool { pendingGroupEdit(id)?.change.kind == .leave }
+
+    func isGroupSavedToContacts(_ id: String) -> Bool? {
+        if id.hasSuffix("@im.chatroom") {
+            if let explicit = snapshot.directory?.contacts[id]?.openIMRoomSaved {
+                return explicit
+            }
+            if let dir = snapshot.directory, dir.cursor != nil || !dir.identities.isEmpty {
+                return dir.identities.contains(id)
+            }
+            return nil
+        }
+        if id.hasSuffix("@chatroom") {
+            if let explicit = snapshot.directory?.contacts[id]?.savedToContacts {
+                return explicit
+            }
+            if let dir = snapshot.directory, dir.cursor != nil || !dir.identities.isEmpty {
+                return dir.identities.contains(id)
+            }
+            return nil
+        }
+        return nil
+    }
+
+    @discardableResult
+    func recordGroupSavedToContacts(_ room: String, saved: Bool) -> Bool {
+        guard source == nil, isOpen,
+              (GroupCreationDraft.validRoom(room) || DirectoryCache.validOpenIMRoom(room))
+        else { return false }
+        let title = currentTitle(describe(room))
+        return edit { state in
+            var directory = state.directory ?? .init()
+            var profile = directory.contacts[room] ?? ContactProfile(id: room, displayName: title)
+            if DirectoryCache.validOpenIMRoom(room) {
+                profile.openIMRoomSaved = saved
+            } else {
+                profile.savedToContacts = saved
+            }
+            directory.contacts[room] = profile
+            if saved {
+                directory.identities.insert(room)
+            } else {
+                directory.identities.remove(room)
+            }
+            state.directory = directory
+        }
+    }
 
     func canMessageIdentity(_ id: String) -> Bool {
         isKnownIdentity(id) && !isContactRemoved(id) && contactRemovalAttempt(for: id) == nil &&
@@ -3518,6 +3752,8 @@ final class DemoStore {
                     preserved.fillMissingSearchAndMarks(from: row)
                     preserved.pinned = row.pinned ?? preserved.pinned
                     preserved.muted = row.muted ?? preserved.muted
+                    preserved.savedToContacts = row.savedToContacts ?? preserved.savedToContacts
+                    preserved.openIMRoomSaved = row.openIMRoomSaved ?? preserved.openIMRoomSaved
                     preserved.isOpenIM = row.isOpenIM ?? preserved.isOpenIM
                     preserved.corpName = row.corpName ?? preserved.corpName
                     preserved.openIMAppId = row.openIMAppId ?? preserved.openIMAppId
@@ -3563,8 +3799,27 @@ final class DemoStore {
                 directory.contacts[row.id] = updated
                 changed = true
             }
+            if GroupCreationDraft.validRoom(row.id), let saved = updated.savedToContacts {
+                if saved {
+                    if directory.identities.insert(row.id).inserted { changed = true }
+                } else {
+                    if directory.identities.remove(row.id) != nil { changed = true }
+                }
+            }
         }
-        return !changed || edit { $0.directory = directory }
+        return !changed || edit { state in
+            state.directory = directory
+            for row in rows where row.pinned != nil || row.muted != nil {
+                let effective = directory.contacts[row.id] ?? row
+                Self.syncObservedPinState(
+                    for: row.id,
+                    pinned: effective.pinned,
+                    muted: effective.muted,
+                    activeThread: activeThreadPreference?.thread,
+                    in: &state
+                )
+            }
+        }
     }
 
     func contactsReappearingInDirectory() -> [String] {
@@ -3575,7 +3830,11 @@ final class DemoStore {
     }
 
     func currentTitle(_ chat: Chat) -> String {
-        chat.isFileTransfer ? Chat.fileTransfer.title : snapshot.directory?.contacts[chat.id]?.preferredName ?? chat.title
+        if chat.isFileTransfer { return Chat.fileTransfer.title }
+        if let preferred = snapshot.directory?.contacts[chat.id]?.preferredName, preferred != chat.id {
+            return preferred
+        }
+        return Chat.builtinFallback(for: chat.id)?.title ?? chat.title
     }
 
     func pickerSecondaryNames(for chat: Chat) -> [String] {
@@ -3597,13 +3856,16 @@ final class DemoStore {
     }
 
     private func permitsDirectoryNameLookup(_ id: String, knownPeers: Set<String>) -> Bool {
+        let canReadUnfollowedThread = knownConversationIDs().contains(id) &&
+            snapshot.deletedConversations?.contains(id) != true
         guard knownPeers.contains(id), id.utf8.count <= 256,
               id.caseInsensitiveCompare(boundAccount) != .orderedSame,
-              !isContactRemoved(id), !isGroupDeparted(id), contactRemovalAttempt(for: id) == nil,
+              (!isContactRemoved(id) || canReadUnfollowedThread),
+              !isGroupDeparted(id), contactRemovalAttempt(for: id) == nil,
               !isGroupDeparturePending(id) else { return false }
         if let separator = id.firstIndex(of: "@") {
             let suffix = id[id.index(after: separator)...]
-            guard separator != id.startIndex, ["openim", "chatroom", "im.chatroom", "qy_g", "app"].contains(suffix) else { return false }
+            guard separator != id.startIndex, ["openim", "kefu.openim", "chatroom", "im.chatroom", "qy_g", "app"].contains(suffix) else { return false }
         }
         let family = ConversationCategory.peerFamily(id)
         return family != 0 && family != 1
@@ -3638,8 +3900,8 @@ final class DemoStore {
         if let peer = singleOnly.sorted().first(where: eligible) { return [peer] }
         let candidates = knownPeers.sorted().lazy.filter(eligible)
         guard let first = candidates.first else { return [] }
-        guard !first.hasSuffix("@openim"), !first.hasSuffix("@app") else { return [first] }
-        let second = candidates.dropFirst().first { !$0.hasSuffix("@openim") && !$0.hasSuffix("@app") }
+        guard !first.hasSuffix("@openim"), !first.hasSuffix("@kefu.openim"), !first.hasSuffix("@app") else { return [first] }
+        let second = candidates.dropFirst().first { !$0.hasSuffix("@openim") && !$0.hasSuffix("@kefu.openim") && !$0.hasSuffix("@app") }
         return [first] + (second.map { [$0] } ?? [])
     }
 
@@ -3670,6 +3932,8 @@ final class DemoStore {
                 previous.pinned = row.pinned ?? previous.pinned
                 previous.muted = row.muted ?? previous.muted
                 previous.folded = row.folded ?? previous.folded
+                previous.savedToContacts = row.savedToContacts ?? previous.savedToContacts
+                previous.openIMRoomSaved = row.openIMRoomSaved ?? previous.openIMRoomSaved
                 previous.starred = row.starred ?? previous.starred
                 previous.blocked = row.blocked ?? previous.blocked
                 previous.isOpenIM = row.isOpenIM ?? previous.isOpenIM
@@ -3744,8 +4008,66 @@ final class DemoStore {
                 directory.contacts[row.id] = updated
                 changed = true
             }
+            if GroupCreationDraft.validRoom(row.id), let saved = updated.savedToContacts {
+                if saved {
+                    if directory.identities.insert(row.id).inserted { changed = true }
+                } else {
+                    if directory.identities.remove(row.id) != nil { changed = true }
+                }
+            }
         }
-        return !changed || edit { $0.directory = directory }
+        return !changed || edit { state in
+            state.directory = directory
+            for row in rows where eligibleDirectoryName(row.id, in: directory, knownPeers: knownPeers) {
+                let effective = directory.contacts[row.id] ?? row
+                Self.syncObservedPinState(
+                    for: row.id,
+                    pinned: effective.pinned,
+                    muted: effective.muted,
+                    activeThread: activeThreadPreference?.thread,
+                    in: &state
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    func rememberRefreshedPinStates(_ rows: [ContactProfile], requested: [String]) -> Bool {
+        let peers = Set(requested)
+        guard source == nil, isOpen,
+              (1...2).contains(peers.count), requested.count == peers.count,
+              Set(rows.map(\.id)).count == rows.count,
+              rows.allSatisfy({ peers.contains($0.id) && $0.hasValidNames }) else { return false }
+        return edit { state in
+            var directory = state.directory ?? .init()
+            for row in rows {
+                if var existing = directory.contacts[row.id] {
+                    if let pinned = row.pinned { existing.pinned = pinned }
+                    if let muted = row.muted { existing.muted = muted }
+                    if let folded = row.folded { existing.folded = folded }
+                    if let saved = row.savedToContacts { existing.savedToContacts = saved }
+                    if let openSaved = row.openIMRoomSaved { existing.openIMRoomSaved = openSaved }
+                    existing.businessKind = row.businessKind ?? existing.businessKind
+                    existing.finderUsername = row.finderUsername ?? existing.finderUsername
+                    directory.contacts[row.id] = existing
+                } else if sqliteInbox != nil || directory.contacts.count < 10_000 {
+                    directory.contacts[row.id] = row
+                }
+                if GroupCreationDraft.validRoom(row.id),
+                   let saved = row.savedToContacts ?? directory.contacts[row.id]?.savedToContacts {
+                    if saved { directory.identities.insert(row.id) }
+                    else { directory.identities.remove(row.id) }
+                }
+                Self.syncObservedPinState(
+                    for: row.id,
+                    pinned: row.pinned,
+                    muted: row.muted,
+                    activeThread: activeThreadPreference?.thread,
+                    in: &state
+                )
+            }
+            state.directory = directory
+        }
     }
 
     private func storedRoster(_ room: String) -> GroupRoster? {
@@ -3788,6 +4110,8 @@ final class DemoStore {
                 if updated.labelIds == nil { updated.labelIds = previous.labelIds }
                 if updated.pinned == nil { updated.pinned = previous.pinned }
                 if updated.muted == nil { updated.muted = previous.muted }
+                if updated.savedToContacts == nil { updated.savedToContacts = previous.savedToContacts }
+                if updated.openIMRoomSaved == nil { updated.openIMRoomSaved = previous.openIMRoomSaved }
                 if updated.isOpenIM == nil { updated.isOpenIM = previous.isOpenIM }
                 if updated.corpName == nil { updated.corpName = previous.corpName }
                 if updated.openIMAppId == nil { updated.openIMAppId = previous.openIMAppId }
@@ -3804,6 +4128,129 @@ final class DemoStore {
             }
             directory.contacts[requested] = updated
             state.directory = directory
+            Self.syncObservedPinState(
+                for: requested,
+                pinned: updated.pinned,
+                muted: updated.muted,
+                activeThread: activeThreadPreference?.thread,
+                in: &state
+            )
+        }
+    }
+
+    func updateCachedFriendPrivacy(chatsOnly: Bool, hideMyPosts: Bool, hideTheirPosts: Bool, for peer: String) {
+        guard source == nil, var profile = snapshot.directory?.contacts[peer] else { return }
+        let next = FriendPrivacy(chatsOnly: chatsOnly, hideMyPosts: hideMyPosts, hideTheirPosts: hideTheirPosts)
+        guard profile.friendPrivacy != next else { return }
+        profile.friendPrivacy = next
+        _ = edit { state in
+            var directory = state.directory ?? .init()
+            directory.contacts[peer] = profile
+            state.directory = directory
+        }
+    }
+
+    func updateCachedBlocked(_ blocked: Bool, for peer: String) {
+        guard source == nil, var profile = snapshot.directory?.contacts[peer] else { return }
+        guard profile.blocked != blocked else { return }
+        profile.blocked = blocked
+        _ = edit { state in
+            var directory = state.directory ?? .init()
+            directory.contacts[peer] = profile
+            state.directory = directory
+        }
+    }
+
+    /// Mirror a verified server-side label membership change into the local cache.
+    func applyLabelMembership(label: UInt32, peers: [String], add: Bool) {
+        guard source == nil else { return }
+        _ = edit { state in
+            var directory = state.directory ?? .init()
+            for peer in peers {
+                guard var profile = directory.contacts[peer] else { continue }
+                var ids = profile.labelIds ?? []
+                if add { if !ids.contains(label) { ids.append(label) } }
+                else { ids.removeAll { $0 == label } }
+                profile.labelIds = ids
+                directory.contacts[peer] = profile
+            }
+            state.directory = directory
+        }
+    }
+
+    /// Drop deleted labels from every cached contact.
+    func removeLabelsFromAllContacts(_ labels: Set<UInt32>) {
+        guard source == nil, !labels.isEmpty else { return }
+        _ = edit { state in
+            var directory = state.directory ?? .init()
+            for (peer, var profile) in directory.contacts {
+                guard let ids = profile.labelIds, ids.contains(where: labels.contains) else { continue }
+                profile.labelIds = ids.filter { !labels.contains($0) }
+                directory.contacts[peer] = profile
+            }
+            state.directory = directory
+        }
+    }
+
+    func updateCachedStarred(_ starred: Bool, for peer: String) {
+        guard source == nil, var profile = snapshot.directory?.contacts[peer] else { return }
+        guard profile.starred != starred else { return }
+        profile.starred = starred
+        _ = edit { state in
+            var directory = state.directory ?? .init()
+            directory.contacts[peer] = profile
+            state.directory = directory
+        }
+    }
+
+    /// Ordinary friends (no enterprise, kefu, blocked or self) that carry no label yet.
+    func untaggedRegularFriends(excluding ownAccount: String = "") -> [Chat] {
+        directContactsForPicker().filter { chat in
+            let profile = snapshot.directory?.contacts[chat.id]
+            return !chat.id.contains("@") && !chat.isKefuContact && profile?.blocked != true
+                && (ownAccount.isEmpty || chat.id.caseInsensitiveCompare(ownAccount) != .orderedSame)
+                && (profile?.labelIds ?? []).isEmpty
+        }
+    }
+
+    func applyServerPrivacyBatch(_ batch: ContactPrivacyBatchPayload) {
+        guard source == nil else { return }
+        let outsiderSet = Set(batch.snsOutsiderUsers)
+        let blacklistSet = Set(batch.snsBlacklistUsers)
+        _ = edit { state in
+            var directory = state.directory ?? .init()
+            var changed = false
+            for item in batch.contacts {
+                guard var profile = directory.contacts[item.username] else { continue }
+                let nextPrivacy = FriendPrivacy(
+                    chatsOnly: item.chatsOnly,
+                    hideMyPosts: item.hideMyPosts || outsiderSet.contains(item.username),
+                    hideTheirPosts: item.hideTheirPosts || blacklistSet.contains(item.username)
+                )
+                if profile.friendPrivacy != nextPrivacy {
+                    profile.friendPrivacy = nextPrivacy
+                    changed = true
+                }
+                if let b = item.blocked, profile.blocked != b {
+                    profile.blocked = b
+                    changed = true
+                }
+                directory.contacts[item.username] = profile
+            }
+            for user in outsiderSet.union(blacklistSet) {
+                guard var profile = directory.contacts[user] else { continue }
+                var fp = profile.friendPrivacy ?? FriendPrivacy()
+                if outsiderSet.contains(user) { fp.hideMyPosts = true }
+                if blacklistSet.contains(user) { fp.hideTheirPosts = true }
+                if profile.friendPrivacy != fp {
+                    profile.friendPrivacy = fp
+                    directory.contacts[user] = profile
+                    changed = true
+                }
+            }
+            if changed {
+                state.directory = directory
+            }
         }
     }
 
@@ -3886,7 +4333,15 @@ final class DemoStore {
                 let rejoined = directory.removedContacts?.remove(row.id) != nil
                 if sqliteInbox != nil { state.noteMembershipProof(row.id) }
                 let previous = rejoined ? nil : directory.contacts[row.id]
-                directory.contacts[row.id] = row.mergingOpenIMDetails(from: previous)
+                let merged = row.mergingOpenIMDetails(from: previous)
+                directory.contacts[row.id] = merged
+                Self.syncObservedPinState(
+                    for: row.id,
+                    pinned: merged.pinned,
+                    muted: merged.muted,
+                    activeThread: activeThreadPreference?.thread,
+                    in: &state
+                )
                 if let version = row.preferenceVersion, let pinned = row.pinned, let muted = row.muted,
                    let folded = row.folded, activeThreadPreference?.thread != row.id {
                     let read = ThreadPreferences(thread: row.id, version: version, pinned: pinned, muted: muted,
@@ -3923,9 +4378,25 @@ final class DemoStore {
                 // saved name, nickname or alias with a sparse business card.
                 if var saved = directory.contacts[row.id] {
                     saved.businessKind = row.businessKind
+                    if let pinned = row.pinned { saved.pinned = pinned }
+                    if let muted = row.muted { saved.muted = muted }
                     directory.contacts[row.id] = saved
+                    Self.syncObservedPinState(
+                        for: row.id,
+                        pinned: row.pinned,
+                        muted: row.muted,
+                        activeThread: activeThreadPreference?.thread,
+                        in: &state
+                    )
                 } else if sqliteInbox != nil || directory.contacts.count < 10_000 {
                     directory.contacts[row.id] = row
+                    Self.syncObservedPinState(
+                        for: row.id,
+                        pinned: row.pinned,
+                        muted: row.muted,
+                        activeThread: activeThreadPreference?.thread,
+                        in: &state
+                    )
                 }
             }
             state.directory = directory
@@ -3949,6 +4420,8 @@ final class DemoStore {
                 if updated.labelIds == nil { updated.labelIds = previous.labelIds }
                 if updated.pinned == nil { updated.pinned = previous.pinned }
                 if updated.muted == nil { updated.muted = previous.muted }
+                if updated.savedToContacts == nil { updated.savedToContacts = previous.savedToContacts }
+                if updated.openIMRoomSaved == nil { updated.openIMRoomSaved = previous.openIMRoomSaved }
                 if updated.isOpenIM == nil { updated.isOpenIM = previous.isOpenIM }
                 if updated.corpName == nil { updated.corpName = previous.corpName }
                 if updated.openIMAppId == nil { updated.openIMAppId = previous.openIMAppId }
@@ -3965,6 +4438,13 @@ final class DemoStore {
             }
             directory.contacts[requested] = updated
             state.directory = directory
+            Self.syncObservedPinState(
+                for: requested,
+                pinned: updated.pinned,
+                muted: updated.muted,
+                activeThread: activeThreadPreference?.thread,
+                in: &state
+            )
             state.remarkAttempts?.removeAll {
                 $0.peer == requested && $0.desired == observation.remark && !activeRemarks.contains($0.operation)
             }
@@ -4074,12 +4554,130 @@ final class DemoStore {
         return snapshot.reviewedContactRemovals?.first { $0.operation == operation }
     }
 
+    private static func syncObservedPinState(
+        for id: String,
+        pinned: Bool?,
+        muted: Bool? = nil,
+        activeThread: String?,
+        in state: inout InboxSnapshot
+    ) {
+        if let pinned {
+            if pinned {
+                state.pinned.insert(id)
+            } else {
+                state.pinned.remove(id)
+            }
+        }
+        if activeThread != id, let cached = state.threadPreferences?[id] {
+            let pinMismatch = pinned != nil && cached.pinned != pinned
+            let muteMismatch = muted != nil && cached.muted != muted
+            if pinMismatch || muteMismatch {
+                state.threadPreferences?.removeValue(forKey: id)
+                state.unmutedObservedAt?.removeValue(forKey: id)
+            }
+        }
+    }
+
+    private static func applyObservedFlagUpdates(
+        pinUpdates: [String: Bool]?,
+        muteUpdates: [String: Bool]?,
+        groupSavedUpdates: [String: Bool]? = nil,
+        account: String,
+        activeThread: String?,
+        to state: inout InboxSnapshot
+    ) {
+        if let groupSavedUpdates, !groupSavedUpdates.isEmpty {
+            for (room, saved) in groupSavedUpdates where GroupCreationDraft.validRoom(room) {
+                if state.directory?.departedRooms?.contains(room) == true ||
+                    state.deletedConversations?.contains(room) == true {
+                    continue
+                }
+                var directory = state.directory ?? .init()
+                var profile = directory.contacts[room] ?? ContactProfile(id: room, displayName: room)
+                profile.savedToContacts = saved
+                directory.contacts[room] = profile
+                if saved {
+                    directory.identities.insert(room)
+                } else {
+                    directory.identities.remove(room)
+                }
+                state.directory = directory
+            }
+        }
+        let peers = Set((pinUpdates ?? [:]).keys).union((muteUpdates ?? [:]).keys)
+        guard !peers.isEmpty else { return }
+        for peer in peers where ContactChangeCheckpoint.validTarget(peer, own: account) {
+            if state.directory?.removedContacts?.contains(peer) == true ||
+                state.directory?.departedRooms?.contains(peer) == true ||
+                state.deletedConversations?.contains(peer) == true {
+                continue
+            }
+            let pinned = pinUpdates?[peer]
+            let muted = muteUpdates?[peer]
+            if var contact = state.directory?.contacts[peer] {
+                if let pinned { contact.pinned = pinned }
+                if let muted { contact.muted = muted }
+                state.directory?.contacts[peer] = contact
+                syncObservedPinState(
+                    for: peer,
+                    pinned: pinned,
+                    muted: muted,
+                    activeThread: activeThread,
+                    in: &state
+                )
+            } else {
+                if let pinned {
+                    if pinned { state.pinned.insert(peer) }
+                    else { state.pinned.remove(peer) }
+                }
+                if activeThread != peer, let cached = state.threadPreferences?[peer] {
+                    let nextPinned = pinned ?? cached.pinned
+                    let nextMuted = muted ?? cached.muted
+                    let isRoom = peer.hasSuffix("@chatroom")
+                    let nextGroupFolded = isRoom ? (nextMuted == false ? false : cached.groupFolded) : nil
+                    let nextDirectFolded = isRoom ? nil : (nextMuted == false ? false : cached.directFolded)
+                    let nextCanFold: Bool? = if let f = (nextGroupFolded ?? nextDirectFolded), (f || nextMuted == true) {
+                        cached.canFold
+                    } else {
+                        false
+                    }
+                    let updated = ThreadPreferences(
+                        thread: cached.thread,
+                        version: cached.version,
+                        pinned: nextPinned,
+                        muted: nextMuted,
+                        groupFolded: nextGroupFolded,
+                        canPin: cached.canPin,
+                        canMute: cached.canMute,
+                        directFolded: nextDirectFolded,
+                        canFold: nextCanFold
+                    )
+                    if updated.valid(for: peer, own: account) {
+                        state.threadPreferences?[peer] = updated
+                        state.recordNotificationPreference(updated)
+                    } else {
+                        state.threadPreferences?.removeValue(forKey: peer)
+                        state.unmutedObservedAt?.removeValue(forKey: peer)
+                    }
+                }
+                var cp = state.contactChanges ?? .init()
+                if cp.pending.insert(peer).inserted {
+                    state.contactChanges = cp
+                }
+            }
+        }
+    }
+
     private static func confirmContactRemoval(_ peer: String, in state: inout InboxSnapshot) {
         state.contactChanges?.pending.remove(peer)
         if state.directory == nil { state.directory = .init() }
         if state.directory?.removedContacts == nil { state.directory?.removedContacts = [] }
         let newlyRemoved = state.directory?.removedContacts?.insert(peer).inserted == true
         state.directory?.identities.remove(peer)
+        state.pinned.remove(peer)
+        if state.directory?.contacts[peer]?.pinned == true {
+            state.directory?.contacts[peer]?.pinned = false
+        }
         if let pending = state.contactRemovalAttempts?.first(where: { $0.peer == peer }),
            let i = state.reviewedContactRemovals?.firstIndex(where: { $0.operation == pending.operation && $0.peer == peer }) {
             state.reviewedContactRemovals?[i].status = .confirmed
@@ -4091,8 +4689,80 @@ final class DemoStore {
         state.threadPreferences?.removeValue(forKey: peer)
         state.unmutedObservedAt?.removeValue(forKey: peer)
         state.threadPreferenceAttempts?.removeAll { $0.thread == peer }
-        // Do not touch historical records, unread, pins or saved contact labels.
+        if ContactRemarkSnapshot.validBusinessPeer(peer) {
+            if state.unreadMessageKeys != nil {
+                Self.storeUnread(Self.exactUnread(in: state).filter { $0.threadID != peer }, in: &state)
+            } else {
+                state.unread.removeValue(forKey: peer)
+            }
+            state.markedUnreadThreads?.remove(peer)
+            if state.markedUnreadThreads?.isEmpty == true { state.markedUnreadThreads = nil }
+            state.composerDrafts?.removeValue(forKey: peer)
+        }
+        // Do not touch historical records, unread or saved contact labels for ordinary contacts.
         if newlyRemoved { state.recordSyncActivity([.init(kind: .contactRemoved)]) }
+    }
+
+    @discardableResult
+    func applyBusinessFollowStatus(_ peer: String, subscribed: Bool) -> Bool {
+        guard source == nil, isOpen, ContactRemarkSnapshot.validBusinessPeer(peer),
+              peer.caseInsensitiveCompare(boundAccount) != .orderedSame else { return false }
+        return edit { state in
+            if subscribed {
+                if state.directory == nil { state.directory = .init() }
+                state.directory?.removedContacts?.remove(peer)
+                state.directory?.identities.insert(peer)
+                state.deletedConversations?.remove(peer)
+                if sqliteInbox != nil { state.noteMembershipProof(peer) }
+            } else {
+                Self.confirmContactRemoval(peer, in: &state)
+                if sqliteInbox != nil { state.noteMembershipProof(peer) }
+            }
+        }
+    }
+
+    @discardableResult
+    func enqueueContactStatusChecks(_ peers: [String]) -> Int {
+        guard source == nil, isOpen, !peers.isEmpty else { return 0 }
+        let candidates = peers.filter {
+            ContactChangeCheckpoint.validTarget($0, own: boundAccount) &&
+                !isSelfAccount($0) &&
+                Chat.builtinFallback(for: $0) == nil &&
+                !Chat.isServerAvatarBuiltinPeer($0) &&
+                $0 != Chat.fileTransferID
+        }
+        guard !candidates.isEmpty else { return 0 }
+        var added = 0
+        let ok = edit { state in
+            var checkpoint = state.contactChanges ?? .init()
+            let capacity = max(0, 10_000 - checkpoint.pending.count)
+            guard capacity > 0 else { return }
+            for peer in candidates where !checkpoint.pending.contains(peer) {
+                if added >= capacity { break }
+                checkpoint.pending.insert(peer)
+                added += 1
+            }
+            if added > 0 {
+                state.contactChanges = checkpoint
+            }
+        }
+        return ok ? added : 0
+    }
+
+    func activeStatusAuditPeers(limit: Int = 48) -> [String] {
+        guard source == nil, isOpen, limit > 0 else { return [] }
+        let known = Set(chats.map(\.id)).union(snapshot.directory?.identities ?? [])
+        var seen: Set<String> = []
+        var result: [String] = []
+        for id in known.sorted() where ContactRemarkSnapshot.validBusinessPeer(id) && !isContactRemoved(id) {
+            if seen.insert(id).inserted { result.append(id) }
+            if result.count >= limit { return result }
+        }
+        for id in known.sorted() where GroupCreationDraft.validRoom(id) && !isGroupDeparted(id) {
+            if seen.insert(id).inserted { result.append(id) }
+            if result.count >= limit { return result }
+        }
+        return result
     }
 
     @discardableResult
@@ -4104,6 +4774,8 @@ final class DemoStore {
                 if !observation.member && !activeContactRemovals.contains(pending.operation) {
                     Self.confirmContactRemoval(requested, in: &state)
                 }
+            } else if !observation.member {
+                Self.confirmContactRemoval(requested, in: &state)
             } else if observation.member {
                 if sqliteInbox != nil { state.noteMembershipProof(requested) }
                 if state.directory?.removedContacts?.remove(requested) != nil {
@@ -4119,7 +4791,8 @@ final class DemoStore {
         guard source == nil, isOpen, !receiveCommitInProgress, snapshot == baseline else { return false }
         do {
             if let next = try Self.prepareContacts(page, baseline: baseline, database: sqliteInbox,
-                                                   generation: inboxGeneration) {
+                                                   generation: inboxGeneration,
+                                                   activeThread: activeThreadPreference?.thread) {
                 try commit(next)
             }
             return true
@@ -4140,13 +4813,15 @@ final class DemoStore {
         guard let database = sqliteInbox, let generation = inboxGeneration else {
             return page.map { applyContactChanges($0, since: baseline) } ?? true
         }
+        let activeThread = activeThreadPreference?.thread
         do {
             let prepared = try await receiveStorageWorker.run { () throws -> InboxSnapshot? in
                 try Task.checkCancellation()
                 let prior = baseline.contactChanges?.cursor ?? Data()
                 guard let input = try page ?? database.stagedContacts(prior: prior, account: baseline.account,
                                                                      generation: generation) else { return nil }
-                return try Self.prepareContacts(input, baseline: baseline, database: database, generation: generation)
+                return try Self.prepareContacts(input, baseline: baseline, database: database,
+                                                generation: generation, activeThread: activeThread)
             }
             guard !Task.isCancelled, authorized(), !receiveCommitInProgress,
                   inboxGeneration == generation, snapshot.sharesMessages(with: baseline), snapshot == baseline
@@ -4181,7 +4856,8 @@ final class DemoStore {
     }
 
     private static func prepareContacts(_ page: ContactChangePage, baseline: InboxSnapshot,
-                                        database: SQLiteInbox?, generation: Int64?) throws -> InboxSnapshot? {
+                                        database: SQLiteInbox?, generation: Int64?,
+                                        activeThread: String? = nil) throws -> InboxSnapshot? {
         let account = baseline.account
         var checkpoint = baseline.contactChanges ?? .init()
         let prior = checkpoint.cursor
@@ -4191,7 +4867,9 @@ final class DemoStore {
         if let database {
             if page.cursor == prior, page.more == checkpoint.more, page.events.isEmpty,
                page.deferred.isEmpty, page.rosterVersions?.isEmpty != false,
-               page.announcementVersions?.isEmpty != false { return nil }
+               page.announcementVersions?.isEmpty != false,
+               page.pinUpdates?.isEmpty != false, page.muteUpdates?.isEmpty != false,
+               page.groupSavedUpdates?.isEmpty != false { return nil }
             guard let generation, let ids = page.receipts(prior: prior) else { throw InboxError.invalidPayload }
             let cursorKey = DirectoryReceipt.cursor(page.cursor)
             let previousKey = DirectoryReceipt.cursor(prior)
@@ -4244,6 +4922,14 @@ final class DemoStore {
         try Self.applyGroupHints(page.rosterVersions?.filter { !superseded.contains($0.key) },
                                  page.announcementVersions?.filter { !superseded.contains($0.key) },
                                  to: &next, threads: Array(threads))
+        Self.applyObservedFlagUpdates(
+            pinUpdates: page.pinUpdates,
+            muteUpdates: page.muteUpdates,
+            groupSavedUpdates: page.groupSavedUpdates,
+            account: account,
+            activeThread: activeThread,
+            to: &next
+        )
         return next == baseline ? nil : next
     }
 
@@ -4281,12 +4967,14 @@ final class DemoStore {
     func receiveContactObservation(_ row: ContactChangeObservation, peer: String, since baseline: InboxSnapshot,
                                    authorized: () -> Bool) async -> Bool {
         guard authorized(), !Task.isCancelled, snapshot.sharesMessages(with: baseline) else { return false }
+        let targetBaseline = (snapshot == baseline || snapshot.contactChanges?.pending.contains(peer) != true)
+            ? baseline : snapshot
         guard let database = sqliteInbox, let generation = inboxGeneration else {
-            return applyContactChangeObservation(row, peer: peer, since: baseline)
+            return applyContactChangeObservation(row, peer: peer, since: targetBaseline)
         }
-        guard let next = contactObservation(row, peer: peer, since: baseline) else { return false }
+        guard let next = contactObservation(row, peer: peer, since: targetBaseline) else { return false }
         do {
-            return try await commitContactUpdate(next, replacing: baseline, database: database,
+            return try await commitContactUpdate(next, replacing: targetBaseline, database: database,
                                                  generation: generation, authorized: authorized)
         } catch InboxError.noSpace {
             storageSpaceShortage = true
@@ -4306,22 +4994,52 @@ final class DemoStore {
         let beforePreference = state.threadPreferences?[peer]
         if row.member == true && state.contactRemovalAttempts?.contains(where: { $0.peer == peer }) != true {
             if sqliteInbox != nil { state.noteMembershipProof(peer) }
-            directory.identities.insert(peer)
-            // A sparse ModContact can never undo a deletion. Only this
-            // exact, confirmed membership read can restore visibility.
-            directory.removedContacts?.remove(peer)
+            if GroupCreationDraft.validRoom(peer) {
+                if directory.departedRooms?.remove(peer) != nil {
+                    directory.identities.insert(peer)
+                }
+            } else {
+                directory.identities.insert(peer)
+                // A sparse ModContact can never undo a deletion. Only this
+                // exact, confirmed membership read can restore visibility.
+                directory.removedContacts?.remove(peer)
+            }
+        } else if row.member == false {
+            if GroupCreationDraft.validRoom(peer) {
+                state.directory = directory
+                Self.applyGroupDeparture(peer, to: &state)
+                directory = state.directory ?? directory
+            } else if state.contactRemovalAttempts?.contains(where: { $0.peer == peer && activeContactRemovals.contains($0.operation) }) != true {
+                state.directory = directory
+                Self.confirmContactRemoval(peer, in: &state)
+                directory = state.directory ?? directory
+            }
         }
-        if row.member == true || isKnownIdentity(peer) {
+        if row.member != false && (row.member == true || isKnownIdentity(peer)) {
             var mergedProfile = row.profile
+            if let existing = directory.contacts[peer] {
+                mergedProfile.fillMissingSearchAndMarks(from: existing)
+            }
             if let preferences = row.preferences {
                 if let p = preferences.pinned { mergedProfile.pinned = p }
                 if let m = preferences.muted { mergedProfile.muted = m }
                 if let f = preferences.folded { mergedProfile.folded = f }
             }
             directory.contacts[peer] = mergedProfile
+            if GroupCreationDraft.validRoom(peer), let saved = mergedProfile.savedToContacts {
+                if saved { directory.identities.insert(peer) }
+                else { directory.identities.remove(peer) }
+            }
             state.directory = directory
+            Self.syncObservedPinState(
+                for: peer,
+                pinned: mergedProfile.pinned,
+                muted: mergedProfile.muted,
+                activeThread: activeThreadPreference?.thread,
+                in: &state
+            )
         }
-        if let preferences = row.preferences, directory.removedContacts?.contains(peer) != true,
+        if row.member != false, let preferences = row.preferences, directory.removedContacts?.contains(peer) != true,
            directory.departedRooms?.contains(peer) != true,
            (!GroupCreationDraft.validRoom(peer) || canMessageIdentity(peer)),
            activeThreadPreference?.thread != peer {
@@ -4329,6 +5047,10 @@ final class DemoStore {
             saved[peer] = preferences
             state.threadPreferences = saved
             state.recordNotificationPreference(preferences)
+            if let pinned = preferences.pinned {
+                if pinned { state.pinned.insert(peer) }
+                else { state.pinned.remove(peer) }
+            }
             if activeThreadPreference?.thread != peer {
                 state.threadPreferenceAttempts?.removeAll { $0.thread == peer && preferences.matches($0) }
             }
@@ -4338,6 +5060,7 @@ final class DemoStore {
         if before.contacts[peer] != after?.contacts[peer] ||
             before.identities.contains(peer) != (after?.identities.contains(peer) ?? false) ||
             before.removedContacts?.contains(peer) != after?.removedContacts?.contains(peer) ||
+            before.departedRooms?.contains(peer) != after?.departedRooms?.contains(peer) ||
             beforePreference != state.threadPreferences?[peer] {
             let group = GroupCreationDraft.validRoom(peer)
             state.recordSyncActivity([.init(kind: group ? .groupUpdated : .contactUpdated,
@@ -4503,6 +5226,10 @@ final class DemoStore {
                 state.threadPreferences = preferences
                 state.recordNotificationPreference(read)
             }
+            if let pinned = read.pinned {
+                if pinned { state.pinned.insert(id) }
+                else { state.pinned.remove(id) }
+            }
             if var contact = state.directory?.contacts[id] {
                 if let pinned = read.pinned { contact.pinned = pinned }
                 if let muted = read.muted { contact.muted = muted }
@@ -4542,6 +5269,9 @@ final class DemoStore {
                 state.recordNotificationPreference(observed)
                 if observed.pinned == true {
                     state.deletedConversations?.remove(id)
+                    state.pinned.insert(id)
+                } else if observed.pinned == false {
+                    state.pinned.remove(id)
                 }
                 if var contact = state.directory?.contacts[id] {
                     if let pinned = observed.pinned { contact.pinned = pinned }
@@ -4571,6 +5301,10 @@ final class DemoStore {
         if state.directory?.departedRooms == nil { state.directory?.departedRooms = [] }
         let newlyDeparted = state.directory?.departedRooms?.insert(room).inserted == true
         state.directory?.identities.remove(room)
+        state.pinned.remove(room)
+        if state.directory?.contacts[room]?.pinned == true {
+            state.directory?.contacts[room]?.pinned = false
+        }
         state.directory?.createdRooms?.remove(room)
         state.directory?.rosters.removeValue(forKey: room)
         state.directory?.storedRosterVersions?.removeValue(forKey: room)
@@ -4736,6 +5470,8 @@ final class DemoStore {
         directoryStatus = .loading
         let baseline = snapshot.directory
         var staged = baseline ?? .init()
+        let startedFromZero = !staged.more || staged.cursor == .init()
+        if startedFromZero { directoryPassSeenIDs = [] }
         if !staged.more { staged.cursor = .init() }
         var visited: Set<DirectoryCursor> = [staged.cursor]
         do {
@@ -4750,18 +5486,85 @@ final class DemoStore {
                       !page.more || visited.insert(page.cursor).inserted else {
                     throw InboxError.invalidPayload
                 }
-                staged.identities.formUnion(page.identities.filter { $0 != boundAccount })
+                let batchIDs = page.identities.filter { $0 != boundAccount }
+                directoryPassSeenIDs?.formUnion(batchIDs)
+                staged.identities.formUnion(batchIDs)
                 staged.cursor = page.cursor
                 staged.more = page.more
                 try staged.validate(sqlite: sqliteInbox != nil)
                 if !page.more { break }
             }
             if !staged.more { staged.lastFullSync = .now }
-            guard snapshot.directory == baseline, edit({ $0.directory = staged }) else {
+            var vanishedToQueue: [String] = []
+            if !staged.more, let fullSeen = directoryPassSeenIDs {
+                directoryPassSeenIDs = nil
+                var seenQueued: Set<String> = []
+                func appendCandidates(_ ids: [String]) {
+                    for id in ids where vanishedToQueue.count < 256 {
+                        if seenQueued.insert(id).inserted { vanishedToQueue.append(id) }
+                    }
+                }
+                let bizCandidates = (baseline?.identities ?? [])
+                    .union(knownConversationIDs())
+                    .subtracting(fullSeen)
+                    .filter {
+                        ContactRemarkSnapshot.validBusinessPeer($0) &&
+                            baseline?.removedContacts?.contains($0) != true
+                    }
+                    .sorted()
+                appendCandidates(bizCandidates)
+
+                let roomFromIdentities = (baseline?.identities ?? [])
+                    .subtracting(fullSeen)
+                    .filter {
+                        GroupCreationDraft.validRoom($0) &&
+                            baseline?.departedRooms?.contains($0) != true
+                    }
+                    .sorted()
+                appendCandidates(roomFromIdentities)
+
+                let activeUnsavedRooms = Array(
+                    knownConversationIDs()
+                        .subtracting(fullSeen)
+                        .filter {
+                            GroupCreationDraft.validRoom($0) &&
+                                baseline?.departedRooms?.contains($0) != true
+                        }
+                        .sorted()
+                        .prefix(32)
+                )
+                appendCandidates(activeUnsavedRooms)
+
+                let friendCandidates = (baseline?.identities ?? [])
+                    .subtracting(fullSeen)
+                    .filter {
+                        ContactRemarkSnapshot.validPeer($0) &&
+                            Chat.builtinFallback(for: $0) == nil &&
+                            !Chat.isServerAvatarBuiltinPeer($0) &&
+                            $0 != Chat.fileTransferID &&
+                            baseline?.removedContacts?.contains($0) != true
+                    }
+                    .sorted()
+                appendCandidates(friendCandidates)
+            }
+            guard snapshot.directory == baseline, edit({ state in
+                state.directory = staged
+                if !vanishedToQueue.isEmpty {
+                    var checkpoint = state.contactChanges ?? .init()
+                    let capacity = max(0, 10_000 - checkpoint.pending.count)
+                    if capacity > 0 {
+                        for id in vanishedToQueue.prefix(capacity) {
+                            checkpoint.pending.insert(id)
+                        }
+                        state.contactChanges = checkpoint
+                    }
+                }
+            }) else {
                 throw InboxError.conflictingReplay
             }
             directoryStatus = staged.more ? .partial : .updated
         } catch {
+            if !staged.more { directoryPassSeenIDs = nil }
             directoryStatus = authorized() ? .failed : .ready
         }
     }
@@ -4773,7 +5576,62 @@ final class DemoStore {
         return snapshot.messages.lazy.filter { !$0.isLocal }.count
     }
     var unreadCount: Int {
-        snapshot.unread.reduce(0) { $0 + (isFolded($1.key) ? 0 : $1.value) }
+        let threads = Set(snapshot.unread.keys).union(snapshot.markedUnreadThreads ?? [])
+        return threads.reduce(0) { $0 + (isFolded($1) || isMuted($1) ? 0 : unread(in: $1)) }
+    }
+    var totalRawUnreadCount: Int {
+        let threads = Set(snapshot.unread.keys).union(snapshot.markedUnreadThreads ?? [])
+        return threads.reduce(0) { $0 + (isFolded($1) ? 0 : unread(in: $1)) }
+    }
+    var totalAnyUnreadCount: Int {
+        let threads = Set(snapshot.unread.keys).union(snapshot.markedUnreadThreads ?? [])
+        return threads.reduce(0) { $0 + unread(in: $1) }
+    }
+    func currentlyPinnedIDs() -> [String] {
+        var ids = snapshot.pinned
+        if let prefs = snapshot.threadPreferences {
+            for (id, pref) in prefs where pref.pinned == true {
+                ids.insert(id)
+            }
+        }
+        if let contacts = snapshot.directory?.contacts {
+            for (id, profile) in contacts where profile.pinned == true {
+                ids.insert(id)
+            }
+        }
+        return ids.filter {
+            !isContactRemoved($0) && !isGroupDeparted($0) && ThreadPreferences.validThread($0)
+        }.sorted()
+    }
+
+    func pinSyncCandidateIDs(limit: Int = 24) -> [String] {
+        var result = currentlyPinnedIDs()
+        var seen = Set(result)
+        guard limit > 0 else { return result }
+        if !usesIndexedHistory { prepareConversationIndex() }
+        let latest = usesIndexedHistory ? (overview()?.latest ?? [:]) : (conversationIndex?.latest ?? [:])
+        let recent = chats.map(\.id)
+            .filter {
+                !seen.contains($0) &&
+                    !isSelfAccount($0) &&
+                    !isContactRemoved($0) &&
+                    !isGroupDeparted($0) &&
+                    ThreadPreferences.validThread($0)
+            }
+            .sorted { first, second in
+                let a = latest[first]?.timelineTime ?? 0
+                let b = latest[second]?.timelineTime ?? 0
+                return a == b ? first < second : a > b
+            }
+        var added = 0
+        for id in recent {
+            if added >= limit { break }
+            if seen.insert(id).inserted {
+                result.append(id)
+                added += 1
+            }
+        }
+        return result
     }
     var hasOpenLiveInbox: Bool { source == nil && isOpen }
 
@@ -4800,8 +5658,9 @@ final class DemoStore {
     var homeUnreadBadgeCount: Int {
         guard homeUnreadBadgeEnabled else { return 0 }
         let accessible = Set(localArchiveThreads().map(\.id))
-        return snapshot.unread.reduce(into: 0) { total, item in
-            if accessible.contains(item.key) && !isMuted(item.key) { total += item.value }
+        let threads = Set(snapshot.unread.keys).union(snapshot.markedUnreadThreads ?? [])
+        return threads.reduce(into: 0) { total, id in
+            if accessible.contains(id) && !isMuted(id) { total += unread(in: id) }
         }
     }
 
@@ -5167,7 +6026,7 @@ final class DemoStore {
         // cancellation so a first page is never silently abandoned.
         for attempt in 0..<4 {
             try Task.checkCancellation()
-            guard isOpen, canReadLocalThread(thread), let generation = inboxGeneration else {
+            guard isOpen, canViewLocalThread(thread), let generation = inboxGeneration else {
                 throw InboxError.invalidSnapshot
             }
             let revision = timelineRevision(for: thread)
@@ -5178,7 +6037,7 @@ final class DemoStore {
             do {
                 let result = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 try Task.checkCancellation()
-                guard isOpen, canReadLocalThread(thread) else { throw InboxError.invalidSnapshot }
+                guard isOpen, canViewLocalThread(thread) else { throw InboxError.invalidSnapshot }
                 if revision == timelineRevision(for: thread) {
                     accepted = result
                     break
@@ -5241,7 +6100,7 @@ final class DemoStore {
     }
 
     func timelinePage(_ thread: String, before: ChatMessage? = nil) throws -> SQLiteInbox.Page {
-        guard isOpen, canReadLocalThread(thread), let sqliteInbox, let inboxGeneration else {
+        guard isOpen, canViewLocalThread(thread), let sqliteInbox, let inboxGeneration else {
             throw InboxError.invalidSnapshot
         }
         let page = try sqliteInbox.page(thread: thread, before: before, account: boundAccount, generation: inboxGeneration)
@@ -5258,13 +6117,13 @@ final class DemoStore {
     }
 
     func timelineNewer(_ thread: String, after: ChatMessage) throws -> SQLiteInbox.Page {
-        guard canReadLocalThread(thread), let sqliteInbox, let inboxGeneration else { throw InboxError.invalidSnapshot }
+        guard canViewLocalThread(thread), let sqliteInbox, let inboxGeneration else { throw InboxError.invalidSnapshot }
         let page = try sqliteInbox.page(thread: thread, after: after, account: boundAccount, generation: inboxGeneration)
         return .init(rows: repairDisplay(page.rows), hasOlder: page.hasOlder)
     }
 
     func revalidateTimeline(_ rows: [ChatMessage], in thread: String) throws -> [ChatMessage] {
-        guard canReadLocalThread(thread), rows.allSatisfy({ $0.threadID == thread }),
+        guard canViewLocalThread(thread), rows.allSatisfy({ $0.threadID == thread }),
               let sqliteInbox, let inboxGeneration else { throw InboxError.invalidSnapshot }
         return try sqliteInbox.visibleRows(rows.map(\.key), account: boundAccount, generation: inboxGeneration)
     }
@@ -5279,7 +6138,7 @@ final class DemoStore {
     }
 
     func timelineTarget(_ key: MessageKey, in thread: String) -> ChatMessage? {
-        guard key.threadID == thread, !isRecalled(key), canReadLocalThread(thread),
+        guard key.threadID == thread, !isRecalled(key), canViewLocalThread(thread),
               let sqliteInbox, let inboxGeneration else { return nil }
         return try? sqliteInbox.visibleRow(key, account: boundAccount, generation: inboxGeneration)
     }
@@ -5401,7 +6260,7 @@ final class DemoStore {
     }
 
     func savedReadingTarget(in thread: String) -> MessageKey? {
-        guard isOpen, canReadLocalThread(thread), let sqliteInbox, let disk = readingPositionsDisk,
+        guard isOpen, canViewLocalThread(thread), let sqliteInbox, let disk = readingPositionsDisk,
               let key = try? indexedReadingPosition(thread, database: sqliteInbox, legacy: disk),
               !isRecalled(key) else { return nil }
         return key
@@ -5455,7 +6314,7 @@ final class DemoStore {
         let revision = galleryRevision(in: thread), account = boundAccount
         for attempt in 0..<3 {
             try Task.checkCancellation()
-            guard canReadLocalThread(thread), revision == galleryRevision(in: thread),
+            guard canViewLocalThread(thread), revision == galleryRevision(in: thread),
                   let generation = inboxGeneration else { throw InboxError.conflictingReplay }
             let worker = Task.detached(priority: .userInitiated) {
                 try database.gallery(thread: thread, allowChannels: allowChannels, recalled: recalls,
@@ -5464,7 +6323,7 @@ final class DemoStore {
             do {
                 let items = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 try Task.checkCancellation()
-                guard canReadLocalThread(thread), revision == galleryRevision(in: thread) else { throw InboxError.conflictingReplay }
+                guard canViewLocalThread(thread), revision == galleryRevision(in: thread) else { throw InboxError.conflictingReplay }
                 return items
             } catch InboxError.conflictingReplay where attempt < 2 {
                 // A commit in a different thread can advance the DB generation.
@@ -5482,6 +6341,11 @@ final class DemoStore {
                                       allowChannels: allowChannels)
     }
 
+    func canViewLocalThread(_ thread: String) -> Bool {
+        isOpen && isKnownIdentity(thread) && thread != boundAccount &&
+            snapshot.deletedConversations?.contains(thread) != true
+    }
+
     func canReadLocalThread(_ thread: String) -> Bool {
         isOpen && canMessageIdentity(thread) && thread != boundAccount
     }
@@ -5493,7 +6357,7 @@ final class DemoStore {
     }
 
     func localConversationDisplayName(_ thread: String) -> String {
-        canReadLocalThread(thread) ? currentTitle(describe(thread)) : thread
+        canViewLocalThread(thread) ? currentTitle(describe(thread)) : thread
     }
 
     func isLocalReadRecord(_ row: ChatMessage) -> Bool {
@@ -5503,7 +6367,7 @@ final class DemoStore {
     }
 
     func localReadMessage(_ key: MessageKey, thread: String, cachedOnly: Bool = false) -> ChatMessage? {
-        guard key.threadID == thread, canReadLocalThread(thread) else { return nil }
+        guard key.threadID == thread, canViewLocalThread(thread) else { return nil }
         return storedRow(key, cachedOnly: cachedOnly).flatMap { isLocalReadRecord($0) ? $0 : nil }
     }
 
@@ -5627,7 +6491,7 @@ final class DemoStore {
         if let synced = localReadMessage(key, thread: thread, cachedOnly: cachedOnly) {
             return synced
         }
-        guard key.threadID == thread, canReadLocalThread(thread), !isRecalled(key) else { return nil }
+        guard key.threadID == thread, canViewLocalThread(thread), !isRecalled(key) else { return nil }
         return serviceRows(key, cachedOnly: cachedOnly).first { row in
             row.threadID == thread && row.isLocal && row.outgoing
                 && row.delivery?.phase == .accepted
@@ -5637,7 +6501,7 @@ final class DemoStore {
     }
 
     func quoteContext(for message: ChatMessage, cachedOnly: Bool = false) -> QuoteContext? {
-        guard let target = message.quoteKey, canReadLocalThread(message.threadID),
+        guard let target = message.quoteKey, canViewLocalThread(message.threadID),
               !isRecalled(message.serviceKey) else { return nil }
         if isRecalled(target) { return .init(state: .recalled) }
         if snapshot.quoteBlockedThreads?.contains(target.threadID) == true { return .init(state: .unverified) }
@@ -6363,7 +7227,24 @@ final class DemoStore {
 
     func isCurrentWebLink(_ link: ChatWebLink) -> Bool {
         let current = link.isQuoted ? quotedWebLink(for: link.id) : webLink(for: link.id)
-        return current == link
+        if current == link { return true }
+        guard !link.isQuoted, isOpen, !isRecalled(link.id),
+              let row = storedRow(link.id), !isRecalled(row.serviceKey) else {
+            return false
+        }
+        let target = link.address.absoluteString
+        let actionMatch = row.attachedLink?.templateCard?.actions.contains {
+            $0.url.flatMap(LinkCard.webAddress)?.absoluteString == target
+        } ?? false
+        if actionMatch { return true }
+        let articleMatch = row.attachedLink?.readerArticles?.contains {
+            $0.url.flatMap(LinkCard.webAddress)?.absoluteString == target
+        } ?? false
+        if articleMatch { return true }
+        if row.applicationMessage?.richCard?.url.flatMap(LinkCard.webAddress)?.absoluteString == target {
+            return true
+        }
+        return false
     }
 
     func channelsCard(for key: MessageKey, cachedOnly: Bool = false) -> LinkCard? {
@@ -6373,7 +7254,7 @@ final class DemoStore {
     }
 
     func channelsCoverEvidence(for key: MessageKey, cachedOnly: Bool = false) -> Data? {
-        guard TextDelivery.validServerID(key.serverOrLocalID), canReadLocalThread(key.threadID),
+        guard TextDelivery.validServerID(key.serverOrLocalID), canViewLocalThread(key.threadID),
               let card = link(for: key, cachedOnly: cachedOnly), card.isValid else { return nil }
         return card.coverEvidence
     }
@@ -6500,7 +7381,12 @@ final class DemoStore {
         return try RustSync.result(maximum: 1024 * 1024, copy: xm_demo_picture)
     }
 
-    func unread(in id: String) -> Int { snapshot.unread[id, default: 0] }
+    func unread(in id: String) -> Int {
+        max(snapshot.unread[id, default: 0], snapshot.markedUnreadThreads?.contains(id) == true ? 1 : 0)
+    }
+    func isMarkedUnread(_ id: String) -> Bool {
+        snapshot.markedUnreadThreads?.contains(id) == true
+    }
     func isPinned(_ id: String) -> Bool {
         threadPreferences(for: id)?.pinned ?? snapshot.directory?.contacts[id]?.pinned ?? snapshot.pinned.contains(id)
     }
@@ -6514,6 +7400,26 @@ final class DemoStore {
         threadPreferences(for: id)?.muted ?? (snapshot.directory?.contacts[id]?.muted == true)
     }
 
+    func conversationBox(for id: String) -> ConversationBox? {
+        guard !isPinned(id), !isFolded(id) else { return nil }
+        switch id {
+        case "brandsessionholder":
+            return .officialAccounts
+        case "notifymessage", "notification_messages", "brandservicesessionholder", "service_officialaccounts":
+            return .serviceNotices
+        default:
+            break
+        }
+        switch snapshot.directory?.contacts[id]?.businessKind {
+        case .official:
+            return .officialAccounts
+        case .service:
+            return .serviceNotices
+        case .other, nil:
+            return id == "weixinguanhaozhushou" ? .serviceNotices : nil
+        }
+    }
+
     func pendingConversationMetadata(excluding: Set<String> = []) -> [String] {
         chats.lazy.map(\.id).filter {
             !excluding.contains($0) && self.needsConversationMetadata($0)
@@ -6523,7 +7429,8 @@ final class DemoStore {
     func needsConversationMetadata(_ peer: String) -> Bool {
         snapshot.directory?.contacts[peer]?.businessKind == nil &&
             peer.caseInsensitiveCompare(boundAccount) != .orderedSame &&
-            !isContactRemoved(peer) && contactRemovalAttempt(for: peer) == nil &&
+            (!isContactRemoved(peer) || canViewLocalThread(peer)) &&
+            contactRemovalAttempt(for: peer) == nil &&
             ConversationCategory.peerFamily(peer) == 3
     }
 
@@ -6714,7 +7621,10 @@ final class DemoStore {
             for event in snapshot.friendRequests ?? [] {
                 if event.incoming, let key = event.peerKey, matched[key] == nil,
                    key != boundAccount.lowercased(),
-                   event.peer.localizedStandardContains(term) || event.greeting.localizedStandardContains(term) {
+                   event.peer.localizedStandardContains(term) ||
+                   event.greeting.localizedStandardContains(term) ||
+                   (event.nickname?.localizedStandardContains(term) == true) ||
+                   (event.alias?.localizedStandardContains(term) == true) {
                     matched[key] = event.greeting
                 }
             }
@@ -7037,6 +7947,10 @@ final class DemoStore {
         deleted.insert(thread)
         next.deletedConversations = deleted
         next.unreadMessageKeys = next.unreadMessageKeys.map { $0.filter { $0.threadID != thread } }
+        next.markedUnreadThreads?.remove(thread)
+        if next.markedUnreadThreads?.isEmpty == true { next.markedUnreadThreads = nil }
+        next.migratedSessionTitles?.removeValue(forKey: thread)
+        if next.migratedSessionTitles?.isEmpty == true { next.migratedSessionTitles = nil }
         next.recalled = next.recalled.map { $0.filter { $0.threadID != thread } }
         // Scope snapshots by their own thread, never by a caller-provided key set.
         if let history = next.localRecallHistory {
@@ -7471,7 +8385,7 @@ final class DemoStore {
         let retained = Set(page.deferred)
         guard page.cursor.isEmpty, !page.hasMore, retained.isSubset(of: Set(commands)),
               page.contactRemovals?.isEmpty ?? true, page.groupDepartures?.isEmpty ?? true,
-              page.callEvents?.isEmpty ?? true
+              page.callEvents?.isEmpty ?? true, page.migrationEvents?.isEmpty ?? true
         else { throw InboxError.invalidPayload }
         var staged = original
         var known = Self.index(staged)
@@ -7512,7 +8426,7 @@ final class DemoStore {
             guard let page = try? RustSync.reproject([command], account: baseline.account),
                   page.cursor.isEmpty, !page.hasMore,
                   page.contactRemovals?.isEmpty ?? true, page.groupDepartures?.isEmpty ?? true,
-                  page.callEvents?.isEmpty ?? true,
+                  page.callEvents?.isEmpty ?? true, page.migrationEvents?.isEmpty ?? true,
                   !page.messages.contains(where: { baseline.deletedConversations?.contains($0.threadID) == true })
             else { continue }
             if !page.deferred.isEmpty {
@@ -7738,7 +8652,21 @@ final class DemoStore {
                 else { continue }
                 let result: RemoteReadReceipt.Outcome
                 if let thread = control.thread {
-                    if control.op != .read && (control.peer == .excluded || control.peer == .aggregate) {
+                    if control.op == .markUnread {
+                        if control.peer == .excluded || control.peer == .aggregate {
+                            result = .excluded
+                        } else if !visible(thread) {
+                            result = .hidden
+                        } else if !sessions.contains(thread) {
+                            result = .missing
+                        } else if state.unread[thread, default: 0] == 0 {
+                            if state.markedUnreadThreads == nil { state.markedUnreadThreads = [] }
+                            let inserted = state.markedUnreadThreads?.insert(thread).inserted ?? false
+                            result = inserted ? .applied : .alreadyCovered
+                        } else {
+                            result = .alreadyCovered
+                        }
+                    } else if control.op != .read && (control.peer == .excluded || control.peer == .aggregate) {
                         result = .excluded
                     } else if control.op != .read && !visible(thread) {
                         result = .hidden
@@ -7792,6 +8720,8 @@ final class DemoStore {
                 state.queuedReads?.removeValue(forKey: thread)
                 state.noteReadChange(thread)
             }
+            state.markedUnreadThreads?.remove(thread)
+            if state.markedUnreadThreads?.isEmpty == true { state.markedUnreadThreads = nil }
         }
         unread = unread.filter { key in
             guard let time = cutoffs[key.threadID], let row = known[key] else { return true }
@@ -7804,12 +8734,17 @@ final class DemoStore {
         knownThreads: Set<String>, sqlite: Bool
     ) throws {
         let removed = page.contactRemovals ?? [], departed = page.groupDepartures ?? [], hints = page.contactHints ?? []
-        guard !removed.isEmpty || !departed.isEmpty || !hints.isEmpty || page.directoryEvents?.isEmpty == false
+        guard !removed.isEmpty || !departed.isEmpty || !hints.isEmpty || page.directoryEvents?.isEmpty == false ||
+                page.pinUpdates?.isEmpty == false || page.muteUpdates?.isEmpty == false ||
+                page.groupSavedUpdates?.isEmpty == false
         else { return }
         let account = state.account
         guard removed.count + departed.count + hints.count <= 1024,
               removed.allSatisfy({ ContactRemarkSnapshot.validPeer($0) && ContactChangeCheckpoint.validTarget($0, own: account) }),
-              departed.allSatisfy({ GroupCreationDraft.validRoom($0) && ContactChangeCheckpoint.validTarget($0, own: account) })
+              departed.allSatisfy({ GroupCreationDraft.validRoom($0) && ContactChangeCheckpoint.validTarget($0, own: account) }),
+              (page.pinUpdates?.count ?? 0) <= 1024,
+              (page.muteUpdates?.count ?? 0) <= 1024,
+              (page.groupSavedUpdates?.count ?? 0) <= 1024
         else { throw InboxError.invalidPayload }
         // SQLite has already validated the exact ordinals before checking receipts.
         if !sqlite { _ = try page.directoryReceipts() }
@@ -7822,7 +8757,10 @@ final class DemoStore {
                 (threads.contains(peer) || state.directory?.identities.contains(peer) == true ||
                  state.directory?.createdRooms?.contains(peer) == true ||
                  state.directory?.removedContacts?.contains(peer) == true ||
-                 state.directory?.departedRooms?.contains(peer) == true) &&
+                 state.directory?.departedRooms?.contains(peer) == true ||
+                 page.pinUpdates?[peer] != nil ||
+                 page.muteUpdates?[peer] != nil ||
+                 page.groupSavedUpdates?[peer] != nil) &&
                 state.deletedConversations?.contains(peer) != true
         })
         var checkpoint = state.contactChanges ?? .init()
@@ -7840,6 +8778,14 @@ final class DemoStore {
             for room in departed.sorted() { fold(.depart, room) }
         }
         if state.contactChanges != nil || !checkpoint.pending.isEmpty { state.contactChanges = checkpoint }
+        Self.applyObservedFlagUpdates(
+            pinUpdates: page.pinUpdates,
+            muteUpdates: page.muteUpdates,
+            groupSavedUpdates: page.groupSavedUpdates,
+            account: account,
+            activeThread: nil,
+            to: &state
+        )
     }
 
     private static func apply(
@@ -8090,6 +9036,7 @@ final class DemoStore {
                    confirmed.applicationMessage?.subtype == stub.subtype ||
                        (stub.subtype == 8 && confirmed.attachedSticker != nil) ||
                        ([3, 4, 5, 51, 76].contains(stub.subtype) && confirmed.attachedLink != nil) ||
+                       confirmed.attachedLink?.kind == .notice ||
                        ([19, 40].contains(stub.subtype) && confirmed.attachedForward != nil) ||
                        (stub.subtype == 6 && confirmed.attachedFile != nil) ||
                        (stub.subtype == 57 && confirmed.quoteServerID != nil) {
@@ -8140,6 +9087,10 @@ final class DemoStore {
         }
         try Self.applyPaymentUpdates(page.paymentUpdates ?? [], to: &staged, known: &known)
         Self.storeUnread(unreadKeys, in: &staged)
+        if let marked = staged.markedUnreadThreads {
+            let cleared = marked.filter { staged.unread[$0, default: 0] == 0 }
+            staged.markedUnreadThreads = cleared.isEmpty ? nil : cleared
+        }
         try staged.retainDeferred(page.deferred, sqlite: sqlite)
         guard !(page.hasMore && page.cursor == staged.cursor) else { throw InboxError.noCursorProgress }
         // Temporary preview budgets belonged to the legacy checkpoint.
@@ -8203,12 +9154,27 @@ final class DemoStore {
         return true
     }
 
+    func effectivePaymentState(for message: ChatMessage) -> PaymentUpdate? {
+        let embedded = message.applicationMessage?.paymentState
+        guard let key = message.applicationMessage?.paymentKey,
+              let observed = snapshot.paymentObservations?[PaymentUpdate.indexKey(thread: message.threadID, key: key)],
+              observed.thread == message.threadID else {
+            return embedded
+        }
+        guard let embedded else { return observed }
+        return embedded.merging(observed)
+    }
+
     func recordLocalPaymentObservation(_ update: PaymentUpdate) {
         guard isOpen, update.isValid(for: boundAccount) else { return }
         _ = edit { state in
             var observations = state.paymentObservations ?? [:]
             let key = update.indexKey
             observations[key] = observations[key].map { $0.merging(update) } ?? update
+            if observations.count > 512 {
+                let keep = observations.values.sorted { ($0.stamp, $0.indexKey) > ($1.stamp, $1.indexKey) }.prefix(512)
+                observations = Dictionary(uniqueKeysWithValues: keep.map { ($0.indexKey, $0) })
+            }
             state.paymentObservations = observations
             for index in state.messages.indices where state.messages[index].threadID == update.thread {
                 if state.messages[index].applicationMessage?.paymentKey == update.key {
@@ -8234,8 +9200,10 @@ final class DemoStore {
             guard let key = row.applicationMessage?.paymentKey,
                   let update = observations[PaymentUpdate.indexKey(thread: row.threadID, key: key)],
                   update.thread == row.threadID,
-                  TimeInterval(update.stamp) >= row.timestamp, state.recalled?.contains(row.serviceKey) != true,
-                  update.kind == (row.applicationMessage?.subtype == 2000 ? .transfer : .redPacket) else { continue }
+                  TimeInterval(update.stamp) >= row.timestamp, state.recalled?.contains(row.serviceKey) != true else { continue }
+            let expectedKind: PaymentUpdate.Kind = row.applicationMessage?.subtype == 2000 ? .transfer :
+                (row.applicationMessage?.paymentCard?.kind == "groupAA" ? .groupAA : .redPacket)
+            guard update.kind == expectedKind else { continue }
             let before = row.applicationMessage?.paymentState
             let after = before?.merging(update) ?? update
             if after != before {
@@ -8253,16 +9221,27 @@ final class DemoStore {
     private static func mergeFriendRequests(_ events: [IncomingFriendEvent], into state: inout InboxSnapshot) throws {
         guard events.count <= 256 else { throw InboxError.invalidPayload }
         var byID = Dictionary(uniqueKeysWithValues: (state.friendRequests ?? []).map { ($0.id, $0) })
+        var addedPeers: [(peer: String, timestamp: UInt32)] = []
         for event in events {
             guard event.isValid, event.peerKey != state.account.lowercased() else { throw InboxError.invalidPayload }
             if let deleted = state.deletedFriendRequestIdentities, !deleted.isEmpty,
                let identity = event.replayIdentity, deleted.contains(identity) { continue }
             if let previous = byID[event.id] {
                 guard previous.sameEvent(as: event) else { throw InboxError.conflictingReplay }
-            } else { byID[event.id] = event }
+                byID[event.id] = previous.mergingMetadata(from: event)
+            } else {
+                byID[event.id] = event
+                if event.opcode == 3 {
+                    addedPeers.append((event.peer, event.timestamp))
+                }
+            }
         }
         state.friendRequests = Array(byID.values.sorted(by: IncomingFriendEvent.ordered).prefix(512))
         pruneFriendPackets(&state, at: Date())
+        for item in addedPeers {
+            materializeFriendGreetingMessages(for: item.peer, acceptedByMe: false,
+                                                at: Date(timeIntervalSince1970: Double(item.timestamp)), into: &state)
+        }
     }
 
     private static func pruneFriendPackets(_ state: inout InboxSnapshot, at now: Date) {
@@ -8273,15 +9252,30 @@ final class DemoStore {
             else { return nil }
             return first.id
         })
-        let blocked = Set((state.friendAcceptances ?? []).filter {
-            $0.outcome == .accepted || $0.outcome == .needsReview
-        }.compactMap(\.peerKey))
+        let acceptanceByPeer = Dictionary(uniqueKeysWithValues: (state.friendAcceptances ?? []).compactMap { rec in
+            rec.peerKey.map { ($0, rec) }
+        })
+        let directory = state.directory
         var remaining = 512 * 1024
         for i in events.indices {
+            if events[i].encryptedUsername == nil, let enc = events[i].resolvedEncryptedUsername {
+                events[i].encryptedUsername = enc
+            }
+            if events[i].avatarURL == nil, let url = events[i].resolvedAvatarURL {
+                events[i].avatarURL = url
+            }
             guard let packet = events[i].protectedPacket else { continue }
             let item = events[i]
-            if latest.contains(item.id), item.fresh(at: now), !blocked.contains(item.peerKey ?? ""),
-               packet.count <= remaining {
+            let key = item.peerKey ?? ""
+            let rec = acceptanceByPeer[key]
+            let blockedByOutcome = rec.map {
+                $0.outcome == .accepted || $0.outcome == .added || $0.outcome == .needsReview ||
+                    ($0.outcome == .declined && $0.matches(item))
+            } ?? false
+            let isFriendNow = directory?.identities.contains(item.peer) == true &&
+                directory?.removedContacts?.contains(item.peer) != true
+            if latest.contains(item.id), item.effectiveIncoming, item.fresh(at: now), !blockedByOutcome, !isFriendNow,
+               item.opcode != 3, item.opcode != 4, item.opcode != 6, packet.count <= remaining {
                 remaining -= packet.count
             } else { events[i].protectedPacket = nil }
         }
@@ -8297,10 +9291,75 @@ final class DemoStore {
         let search = PeerSearchQuery(query)
         var seen = Set<String>()
         return (snapshot.friendRequests ?? []).filter { event in
-            guard direction.includes(event), let key = event.peerKey, !seen.contains(key),
-                  search.isEmpty || search.matches([event.peer, event.greeting])
-            else { return false }
+            guard direction.includes(event), let key = event.peerKey, !seen.contains(key) else { return false }
+            let fields = [event.peer, event.greeting, event.nickname ?? "", event.alias ?? ""]
+            guard search.isEmpty || search.matches(fields) else { return false }
             return seen.insert(key).inserted
+        }
+    }
+
+    func isExistingFriend(_ peer: String) -> Bool {
+        guard hasOpenLiveInbox, let directory = snapshot.directory else { return false }
+        if isCachedOrdinaryContact(peer) { return true }
+        return DirectoryCache.validOpenIM(peer) && directory.identities.contains(peer) && !isContactRemoved(peer)
+    }
+
+    func friendRequestStatus(for peer: String, latest: IncomingFriendEvent,
+                             outgoingJournal: FriendRequestJournal.Record? = nil,
+                             now: Date = Date()) -> FriendRequestDisplayStatus {
+        let acceptance = friendAcceptance(for: peer)
+        if let acceptance, acceptance.outcome == .submitting {
+            return .submitting
+        }
+        if let outgoingJournal, outgoingJournal.outcome == .submitting {
+            return .submitting
+        }
+        let history = friendHistory(for: peer, direction: .all)
+        let hasAcceptedClosure = history.first?.opcode == 3
+        if isExistingFriend(peer) || hasAcceptedClosure ||
+            latest.openIMVerifyStatus == 1 ||
+            acceptance?.outcome == .accepted || acceptance?.outcome == .added ||
+            outgoingJournal?.outcome == .added {
+            return .added
+        }
+        if let acceptance, acceptance.outcome == .declined, acceptance.matches(latest) {
+            return .declined
+        }
+        if latest.opcode == 4 {
+            return .declined
+        }
+        if acceptance?.outcome == .needsReview || outgoingJournal?.outcome == .needsReview {
+            return .needsReview
+        }
+        if canAcceptFriend(latest, now: now) {
+            return .pendingIncoming
+        }
+        if !latest.fresh(at: now) {
+            return .expired
+        }
+        if !latest.effectiveIncoming {
+            return .waitingOutgoing
+        }
+        return .unavailable
+    }
+
+    var unreadFriendRequestCount: Int {
+        guard hasOpenLiveInbox else { return 0 }
+        let readThrough = snapshot.friendRequestsReadThrough ?? 0
+        let now = Date()
+        return friendRequestRows(.incoming).filter { event in
+            event.timestamp > readThrough &&
+                friendRequestStatus(for: event.peer, latest: event, now: now) == .pendingIncoming
+        }.count
+    }
+
+    @MainActor
+    func markFriendRequestsRead() {
+        guard hasOpenLiveInbox else { return }
+        let maxStamp = (snapshot.friendRequests ?? []).lazy.filter(\.effectiveIncoming).map(\.timestamp).max() ?? 0
+        guard maxStamp > (snapshot.friendRequestsReadThrough ?? 0) else { return }
+        _ = edit { state in
+            state.friendRequestsReadThrough = max(state.friendRequestsReadThrough ?? 0, maxStamp)
         }
     }
 
@@ -8342,15 +9401,21 @@ final class DemoStore {
     }
 
     private func isCurrentFriendRequest(_ event: IncomingFriendEvent, now: Date) -> Bool {
-        guard let key = event.peerKey, event.eligible, event.incoming, event.isValid,
-              event.fresh(at: now), event.protectedPacket != nil else { return false }
+        guard let key = event.peerKey, event.eligible, event.effectiveIncoming, event.opcode != 6,
+              event.isValid, event.fresh(at: now), event.protectedPacket != nil else { return false }
         let matches = (snapshot.friendRequests ?? []).lazy.filter { $0.peerKey == key }.prefix(2)
         return matches.first == event && matches.dropFirst().first?.timestamp != event.timestamp
     }
 
     func canAcceptFriend(_ event: IncomingFriendEvent, now: Date = Date()) -> Bool {
-        source == nil && isOpen && isCurrentFriendRequest(event, now: now) &&
-            friendAcceptance(for: event.peer)?.outcome.blocksAnotherRequest != true
+        guard source == nil, isOpen, isCurrentFriendRequest(event, now: now), !isExistingFriend(event.peer) else {
+            return false
+        }
+        if let acceptance = friendAcceptance(for: event.peer) {
+            if acceptance.outcome.blocksAnotherRequest { return false }
+            if acceptance.outcome == .declined && acceptance.matches(event) { return false }
+        }
+        return true
     }
 
     func reviewedFriendRequest(_ selection: FriendAcceptanceSelection) -> IncomingFriendEvent? {
@@ -8388,8 +9453,157 @@ final class DemoStore {
                 state.friendAcceptances?[i].outcome = settled
                 Self.pruneFriendPackets(&state, at: now)
             }
+            if settled == .accepted || settled == .added {
+                Self.materializeFriendGreetingMessages(for: frozen.peer, acceptedByMe: true, at: now, into: &state)
+            }
         }
         return written ? settled : .needsReview
+    }
+
+    @MainActor
+    func rejectFriend(_ frozen: IncomingFriendEvent, using driver: any FriendAcceptanceDriver,
+                      now: Date = Date()) async -> FriendRequestOutcome {
+        guard !Task.isCancelled, driver.account == boundAccount,
+              activeAcceptances.isEmpty, let peer = frozen.peerKey, canAcceptFriend(frozen, now: now)
+        else { return .notSubmitted }
+        let record = FriendAcceptanceRecord(peer: frozen.peer, serverID: frozen.serverID,
+                                            sourceHash: frozen.sourceHash, operation: UUID().uuidString.lowercased(),
+                                            outcome: .submitting)
+        guard edit({ state in
+            state.friendAcceptances = [record] + (state.friendAcceptances ?? []).filter { $0.peerKey != peer }
+        }) else { return .notSubmitted }
+        activeAcceptances.insert(record.operation)
+        defer { activeAcceptances.remove(record.operation) }
+        let outcome = await driver.submitFriendRejection(record, request: frozen)
+        let settled: FriendRequestOutcome
+        switch outcome {
+        case .accepted, .added, .declined:
+            settled = .declined
+        case .notSubmitted:
+            settled = .notSubmitted
+        case .submitting, .needsReview:
+            settled = .needsReview
+        case .rejected:
+            settled = .declined
+        }
+        let written = edit { state in
+            if let i = state.friendAcceptances?.firstIndex(of: record) {
+                state.friendAcceptances?[i].outcome = settled
+                Self.pruneFriendPackets(&state, at: now)
+            }
+        }
+        return written ? settled : .needsReview
+    }
+
+    @MainActor
+    func materializeFriendGreetingConversation(for peer: String, acceptedByMe: Bool, at now: Date = Date()) {
+        guard isOpen else { return }
+        _ = edit { state in
+            Self.materializeFriendGreetingMessages(for: peer, acceptedByMe: acceptedByMe, at: now, into: &state)
+        }
+    }
+
+    private static func materializeFriendGreetingMessages(for peer: String, acceptedByMe: Bool,
+                                                          at now: Date, into state: inout InboxSnapshot) {
+        guard let peerKey = FriendDiscovery.targetKey(peer),
+              peerKey != state.account.lowercased(),
+              DirectoryCache.validID(peer) else { return }
+        if state.materializedFriendGreetings?.contains(peerKey) == true { return }
+
+        let history = (state.friendRequests ?? [])
+            .filter { $0.peerKey == peerKey }
+            .sorted { ($0.timestamp, $0.serverID) < ($1.timestamp, $1.serverID) }
+
+        var existingIDs = Set(state.messages.lazy.filter { $0.threadID == peer }.map(\.id))
+        var appendedAnyGreeting = false
+        var lastTimestamp = now.timeIntervalSince1970
+
+        for event in history {
+            let trimmed = event.greeting.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, event.opcode != 3, event.opcode != 4 else { continue }
+            let msgID = "greeting-\(event.serverID)"
+            let stamp = TimeInterval(event.timestamp)
+            lastTimestamp = max(lastTimestamp, stamp)
+            if !existingIDs.contains(msgID) {
+                state.messages.append(ChatMessage(
+                    id: msgID,
+                    threadID: peer,
+                    body: trimmed,
+                    outgoing: !event.incoming,
+                    timestamp: stamp,
+                    localGreeting: true,
+                    countsAsUnread: false
+                ))
+                existingIDs.insert(msgID)
+            }
+            appendedAnyGreeting = true
+        }
+
+        if appendedAnyGreeting {
+            let tipID = "greeting-tip-\(peerKey)"
+            if !existingIDs.contains(tipID) {
+                let tipStamp = (history.last.map { TimeInterval($0.timestamp) } ?? now.timeIntervalSince1970) + 0.001
+                lastTimestamp = max(lastTimestamp, tipStamp)
+                state.messages.append(ChatMessage(
+                    id: tipID,
+                    threadID: peer,
+                    body: AppLanguage.text("以上是打招呼的内容"),
+                    outgoing: false,
+                    timestamp: tipStamp,
+                    systemNoticeType: 10_000,
+                    localGreeting: true,
+                    countsAsUnread: false
+                ))
+                existingIDs.insert(tipID)
+            }
+        }
+
+        let hasServerNotice = state.messages.contains {
+            $0.threadID == peer && $0.systemNoticeType == 10_000 && $0.localGreeting != true
+        }
+        let addedID = "greeting-added-\(peerKey)"
+        if !hasServerNotice && !existingIDs.contains(addedID) {
+            let profileNick = state.directory?.contacts[peer]?.nickname?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = (profileNick?.isEmpty == false ? profileNick : nil)
+                ?? history.last?.effectiveNickname
+                ?? peer
+            let noticeBody = acceptedByMe
+                ? AppLanguage.text("我通过了你的朋友验证请求，现在我们可以开始聊天了")
+                : "你已添加了\(displayName)，现在可以开始聊天了。"
+            let noticeStamp = max(now.timeIntervalSince1970, lastTimestamp + 0.002)
+            state.messages.append(ChatMessage(
+                id: addedID,
+                threadID: peer,
+                body: noticeBody,
+                outgoing: false,
+                timestamp: noticeStamp,
+                systemNoticeType: 10_000,
+                localGreeting: true,
+                countsAsUnread: false
+            ))
+        }
+
+        state.deletedConversations?.remove(peer)
+        var materialized = state.materializedFriendGreetings ?? []
+        if materialized.count < 1024 {
+            materialized.insert(peerKey)
+            state.materializedFriendGreetings = materialized
+        }
+    }
+
+    func chatForFriend(_ peer: String, fallbackTitle: String? = nil) -> Chat {
+        if let existing = chats.first(where: { $0.id == peer }) {
+            return existing
+        }
+        let profile = snapshot.directory?.contacts[peer]
+        let remark = profile?.remark?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nick = profile?.nickname?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reqNick = friendHistory(for: peer, direction: .all).compactMap(\.effectiveNickname).first
+        let title = [remark, nick, fallbackTitle, reqNick]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? peer
+        return Chat(id: peer, title: title, symbol: "person.fill", tint: 0, group: false)
     }
 
     private static func markRecalled(_ keys: Set<MessageKey>, in state: inout InboxSnapshot) {
@@ -8418,7 +9632,7 @@ final class DemoStore {
     /// This lookup is for the read-only conversation presentation, not for
     /// creating another quote, a retry, or a download request.
     func retainedRecalledMessage(_ key: MessageKey) -> ChatMessage? {
-        guard canReadLocalThread(key.threadID), let row = storedRow(key),
+        guard canViewLocalThread(key.threadID), let row = storedRow(key),
               row.key == key, isRecalled(row.serviceKey), !unsavedRepairRecalls.contains(row.serviceKey)
         else { return nil }
         return row
@@ -8668,6 +9882,186 @@ final class DemoStore {
     }
 
     @discardableResult
+    func markUnread(_ id: String) -> Bool {
+        guard isOpen, !id.isEmpty, id.utf8.count <= 512, !receiveCommitInProgress else { return false }
+        return localReceiptTransaction { state in
+            guard state.unread[id, default: 0] == 0,
+                  state.markedUnreadThreads?.contains(id) != true else { return false }
+            if state.markedUnreadThreads == nil { state.markedUnreadThreads = [] }
+            state.markedUnreadThreads?.insert(id)
+            return true
+        }
+    }
+
+    @MainActor
+    func importMigratedBatch(_ messages: [ChatMessage], sessionTitles: [String: String] = [:]) async throws -> Int {
+        guard isOpen else { return 0 }
+        var seen = Set<MessageKey>()
+        var uniqueRows: [ChatMessage] = []
+        uniqueRows.reserveCapacity(messages.count)
+        for row in messages {
+            guard !row.isLocal, !row.id.isEmpty, !row.threadID.isEmpty,
+                  row.threadID.utf8.count <= 512, row.timestamp.isFinite else { continue }
+            if seen.insert(row.key).inserted { uniqueRows.append(row) }
+        }
+        var cleanTitles: [String: String] = [:]
+        for (k, v) in sessionTitles {
+            let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            let val = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, key.utf8.count <= 512, key != boundAccount,
+                  !val.isEmpty, val.utf8.count <= 512 else { continue }
+            cleanTitles[key] = val
+        }
+        guard !uniqueRows.isEmpty || !cleanTitles.isEmpty else { return 0 }
+
+        for pass in 0..<3 {
+            if receiveCommitInProgress { await awaitReceiveCommit() }
+            guard isOpen else { return 0 }
+            do {
+                if let sqliteInbox, let generation = inboxGeneration {
+                    try sqliteInbox.ensureTimeline(account: boundAccount, generation: generation)
+                    let existing = try sqliteInbox.existingKeys(Set(uniqueRows.map(\.key)), account: boundAccount, generation: generation)
+                    let newRows = uniqueRows.filter {
+                        !existing.contains($0.key) &&
+                            snapshot.recalled?.contains($0.serviceKey) != true &&
+                            !snapshot.erasedPrivateFile($0)
+                    }
+                    var next = snapshot
+                    let revivedThreads = Set(uniqueRows.map(\.threadID))
+                    if !revivedThreads.isEmpty, var deleted = next.deletedConversations {
+                        deleted.subtract(revivedThreads)
+                        next.deletedConversations = deleted.isEmpty ? nil : deleted
+                    }
+                    if !cleanTitles.isEmpty {
+                        var titles = next.migratedSessionTitles ?? [:]
+                        for (k, v) in cleanTitles where titles.count < 4096 || titles[k] != nil {
+                            titles[k] = v
+                        }
+                        next.migratedSessionTitles = titles.isEmpty ? nil : titles
+                    }
+                    let metadataChanged = next.deletedConversations != snapshot.deletedConversations ||
+                        next.migratedSessionTitles != snapshot.migratedSessionTitles
+                    guard !newRows.isEmpty || metadataChanged else { return 0 }
+                    try next.metadata().validate(for: boundAccount, sqlite: true, partialRows: true)
+                    let committed = try sqliteInbox.saveChanges(next, rows: newRows, generation: generation)
+                    inboxGeneration = committed.generation
+                    scopedChangedThreads = Set(newRows.map(\.threadID)).union(revivedThreads)
+                    scopedSummaryChanges = nil
+                    metadataOnlyChange = newRows.isEmpty
+                    snapshot = sqliteInbox.deferHistory(committed.published(next), generation: committed.generation)
+                    scopedChangedThreads = nil
+                    metadataOnlyChange = false
+                    return newRows.count
+                } else {
+                    var staged = snapshot
+                    var known = Self.index(staged)
+                    let beforeCount = known.count
+                    let revivedThreads = Set(uniqueRows.map(\.threadID))
+                    if !revivedThreads.isEmpty, var deleted = staged.deletedConversations {
+                        deleted.subtract(revivedThreads)
+                        staged.deletedConversations = deleted.isEmpty ? nil : deleted
+                    }
+                    if !cleanTitles.isEmpty {
+                        var titles = staged.migratedSessionTitles ?? [:]
+                        for (k, v) in cleanTitles where titles.count < 4096 || titles[k] != nil {
+                            titles[k] = v
+                        }
+                        staged.migratedSessionTitles = titles.isEmpty ? nil : titles
+                    }
+                    if !uniqueRows.isEmpty {
+                        let page = SyncPage(cursor: staged.cursor, hasMore: false, messages: uniqueRows, deferred: [])
+                        try Self.apply(page, to: &staged, known: &known, countUnread: false, sqlite: false)
+                    }
+                    try commit(staged)
+                    return max(0, known.count - beforeCount)
+                }
+            } catch InboxError.conflictingReplay where pass < 2 {
+                if let sqliteInbox,
+                   let fresh = try? sqliteInbox.loadForDisplay(account: boundAccount),
+                   let current = fresh.generation, let state = fresh.snapshot {
+                    inboxGeneration = current
+                    unsavedRepairRecalls = fresh.pendingRecalls
+                    snapshot = sqliteInbox.deferHistory(state, generation: current)
+                }
+                try? await Task.sleep(for: .milliseconds(80))
+            }
+        }
+        throw InboxError.conflictingReplay
+    }
+
+    enum UnreadMentionKind: Equatable { case atMe, atAll }
+
+    func unreadMentionKind(in threadID: String) -> UnreadMentionKind? {
+        let count = snapshot.unread[threadID, default: 0]
+        guard count > 0 else { return nil }
+        let limit = min(count, 50)
+        let rows: [ChatMessage]
+        if let sqliteInbox, let inboxGeneration,
+           let page = try? sqliteInbox.page(thread: threadID, before: nil, limit: limit, account: boundAccount, generation: inboxGeneration) {
+            rows = page.rows
+        } else {
+            rows = Array(snapshot.messages.filter { $0.threadID == threadID }.suffix(limit))
+        }
+        var hasAtAll = false
+        for msg in rows.reversed().prefix(limit) where !msg.outgoing && !isRecalled(msg.serviceKey) {
+            if mentionsThisAccount(msg) { return .atMe }
+            if msg.body.contains("@所有人") { hasAtAll = true }
+        }
+        return hasAtAll ? .atAll : nil
+    }
+
+    func firstUnreadMessageKey(in threadID: String, unreadCount: Int, history: [ChatMessage]) -> MessageKey? {
+        guard unreadCount > 0, !history.isEmpty else { return nil }
+        let incoming = history.filter { !$0.outgoing && $0.threadID == threadID }
+        guard !incoming.isEmpty else { return nil }
+        let idx = max(0, incoming.count - unreadCount)
+        return incoming[idx].key
+    }
+
+    func firstUnreadMentionKey(in threadID: String, unreadCount: Int, history: [ChatMessage]) -> MessageKey? {
+        guard unreadCount > 0, !history.isEmpty else { return nil }
+        let tail = history.filter { !$0.outgoing && $0.threadID == threadID && !isRecalled($0.serviceKey) }.suffix(min(unreadCount, 100))
+        if let atMe = tail.first(where: { mentionsThisAccount($0) }) { return atMe.key }
+        return tail.first(where: { $0.body.contains("@所有人") })?.key
+    }
+
+    func sessionPreviewText(for message: ChatMessage, in chat: Chat) -> String {
+        if isRecalled(message.serviceKey) {
+            return AppLanguage.text("消息已撤回")
+        }
+        let content: String
+        if message.attachedImage != nil || message.localPicture == true {
+            content = AppLanguage.text("[图片]")
+        } else if message.attachedVideo != nil {
+            content = AppLanguage.text("[视频]")
+        } else if message.attachedVoice != nil {
+            content = AppLanguage.text("[语音]")
+        } else if message.attachedSticker != nil {
+            content = AppLanguage.text("[动画表情]")
+        } else if let file = message.attachedFile {
+            content = AppLanguage.text("[文件] ") + file.name
+        } else if let app = message.applicationMessage, !app.placeholder {
+            if app.subtype == 33 || app.subtype == 36 {
+                let name = message.attachedLink?.headline ?? displayBody(message)
+                content = name.hasPrefix("[小程序]") ? name : AppLanguage.text("[小程序] ") + name
+            } else if let link = message.attachedLink {
+                content = AppLanguage.text("[链接] ") + link.headline
+            } else {
+                content = displayBody(message)
+            }
+        } else if let link = message.attachedLink {
+            content = AppLanguage.text("[链接] ") + link.headline
+        } else {
+            content = displayBody(message)
+        }
+        if chat.group, !message.outgoing, !message.isSystemNotice,
+           let sender = verifiedSender(message)?.displayName, !sender.isEmpty {
+            return "\(sender): \(content)"
+        }
+        return content
+    }
+
+    @discardableResult
     func markRead(_ id: String, queueSync: Bool = false) -> Bool {
         guard unread(in: id) > 0 else { return false }
         if receiveCommitInProgress {
@@ -8678,10 +10072,12 @@ final class DemoStore {
         // after rebasing. An open, foreground conversation observes new rows.
         let frozen = queueSync ? nil : Self.exactUnread(in: snapshot).filter { $0.threadID == id }
         return localReceiptTransaction { state in
-            guard state.unread[id, default: 0] > 0 else { return false }
+            let wasMarkedUnread = state.markedUnreadThreads?.remove(id) != nil
+            if state.markedUnreadThreads?.isEmpty == true { state.markedUnreadThreads = nil }
+            guard state.unread[id, default: 0] > 0 || wasMarkedUnread else { return false }
             let unread = Self.exactUnread(in: state)
             let remaining = frozen.map { unread.subtracting($0) } ?? unread.filter { $0.threadID != id }
-            guard remaining != unread else { return false }
+            guard remaining != unread || wasMarkedUnread else { return false }
             Self.storeUnread(remaining, in: &state)
             if queueSync, let boundary = try checkedReadBoundary(id),
                state.readAttempts?[id]?.covers(boundary) != true {
@@ -8694,6 +10090,42 @@ final class DemoStore {
             }
             return true
         }
+    }
+
+    @discardableResult
+    func markAllRead(queueSync: Bool = false) -> Int {
+        let initialThreads = Set(snapshot.unread.keys).union(snapshot.markedUnreadThreads ?? [])
+            .filter { unread(in: $0) > 0 }
+        guard !initialThreads.isEmpty else { return 0 }
+        if receiveCommitInProgress {
+            if !queueSync { deferredLocalRead.formUnion(initialThreads) }
+            return 0
+        }
+        var cleared = 0
+        let ok = localReceiptTransaction { state in
+            let targets = Set(state.unread.keys).union(state.markedUnreadThreads ?? [])
+                .filter { max(state.unread[$0, default: 0], state.markedUnreadThreads?.contains($0) == true ? 1 : 0) > 0 }
+            guard !targets.isEmpty else { return false }
+            let beforeUnread = Self.exactUnread(in: state)
+            let hadMarkedUnread = !(state.markedUnreadThreads?.isEmpty ?? true)
+            Self.storeUnread([], in: &state)
+            state.markedUnreadThreads = nil
+            if queueSync {
+                for id in targets {
+                    if let boundary = try? checkedReadBoundary(id),
+                       state.readAttempts?[id]?.covers(boundary) != true,
+                       state.queuedReads?[id]?.boundary != boundary {
+                        if state.queuedReads == nil { state.queuedReads = [:] }
+                        state.queuedReads?[id] = .init(operation: UUID().uuidString.lowercased(),
+                                                       boundary: boundary, status: .notSubmitted)
+                        state.noteReadChange(id)
+                    }
+                }
+            }
+            cleared = targets.count
+            return !beforeUnread.isEmpty || hadMarkedUnread || !state.unread.isEmpty
+        }
+        return ok ? cleared : 0
     }
 
     func conversationReadBoundary(_ id: String) -> ConversationReadBoundary? {
@@ -8755,7 +10187,8 @@ final class DemoStore {
             let queued = state.queuedReads?[id]
             if let queuedOperation {
                 guard queued?.operation == queuedOperation, queued?.boundary == boundary,
-                      state.unread[id, default: 0] == 0 else { return false }
+                      state.unread[id, default: 0] == 0,
+                      state.markedUnreadThreads?.contains(id) != true else { return false }
             }
             guard try checkedReadBoundary(id) == boundary else {
                 // Retire only the exact obsolete queued task, never advance

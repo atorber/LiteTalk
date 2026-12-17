@@ -28,9 +28,10 @@ pub use sync::{
 #[path = "moments_post.rs"]
 mod post;
 pub use post::{
-    decode_post_response, post_request, validate_share_card, MomentPostIntent, MomentPostLocation,
-    MomentPostPayload, MomentPostShareCard, MomentPostVisibility, MomentUploadedImage,
-    MomentUploadedVideo, MomentVideoMultiSpec, MAX_MOMENT_POST_IMAGES,
+    cover_post_request, decode_cover_post_response, decode_post_response, post_request,
+    validate_share_card, MomentPostIntent, MomentPostLocation, MomentPostPayload,
+    MomentPostShareCard, MomentPostVisibility, MomentUploadedImage, MomentUploadedVideo,
+    MomentVideoMultiSpec, MAX_MOMENT_POST_IMAGES,
 };
 
 #[path = "moments_report.rs"]
@@ -189,6 +190,10 @@ pub struct MomentsUserPage {
     pub prunes_older: bool,
     /// Lower bound of the ordinary response window, excluding pinned items.
     pub oldest_regular: Option<u64>,
+    /// Cover image URL parsed from `SnsUserPageResponse.snsUserInfo.snsBgimgId`.
+    pub cover_url: Option<String>,
+    /// Background post object ID (`SnsUserPageResponse.snsUserInfo.snsBgobjectId`) when non-zero.
+    pub cover_object_id: Option<String>,
 }
 /// Verified-return-code timeline response, before host cache policy.
 pub struct MomentsPage {
@@ -462,6 +467,31 @@ pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result
     } else if let Some(cid) = continue_id.filter(|&v| v != 0) {
         cursor.max_id = cid;
     }
+    let (cover_url, cover_object_id) = match p::optional_data(&fields, 6)? {
+        Some(raw_info) if !raw_info.is_empty() => {
+            if let Ok(info_fields) = p::decode(raw_info) {
+                let raw_bg = p::optional_data(&info_fields, 2)?
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                    .map(|s| {
+                        if let Some(rest) = s.strip_prefix("http://mmsns.qpic.cn/") {
+                            format!("https://mmsns.qpic.cn/{rest}")
+                        } else {
+                            s.to_owned()
+                        }
+                    });
+                let obj_id = match p::optional(&info_fields, 3)? {
+                    Some(p::Value::Varint(v)) if *v != 0 => Some(v.to_string()),
+                    _ => None,
+                };
+                (raw_bg, obj_id)
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
+    };
     Ok(MomentsUserPage {
         posts,
         cursor,
@@ -473,6 +503,8 @@ pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result
         visibility_restricted,
         prunes_older,
         oldest_regular,
+        cover_url,
+        cover_object_id,
     })
 }
 fn parse_location_element(doc: &roxmltree::Document<'_>) -> Option<MomentLocation> {

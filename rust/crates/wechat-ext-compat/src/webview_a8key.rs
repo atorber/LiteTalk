@@ -111,8 +111,7 @@ pub fn webview_user_agent(platform: &str, client_version: u32, language: &str) -
     match platform {
         "ios" => format!(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 \
-             (KHTML, like Gecko) Mobile/15E148 MicroMessenger/7.0.20.1781(0x6700143B) \
-             MacWechat/3.8.7(0x13080712) UnifiedPCMac Wechat(0x{client_version:08X}) \
+             (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005123) \
              NetType/WIFI Language/{lang}"
         ),
         "macos" => format!(
@@ -123,6 +122,13 @@ pub fn webview_user_agent(platform: &str, client_version: u32, language: &str) -
         ),
         _ => upstream::webview_user_agent(client_version),
     }
+}
+
+fn is_weixin110_block(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|host| host == "weixin110.qq.com" || host.ends_with(".weixin110.qq.com") || host == "weixin110.wechat.com")
 }
 
 /// Encode the request body after the base request has been built.
@@ -158,18 +164,24 @@ pub fn encode_fields(base_request: &[u8], req: &WebA8KeyRequest) -> Result<(A8Ke
         }
     }
     if let Some(referer) = &req.referer {
-        body.extend(p::bytes(26, referer.as_bytes()));
+        body.extend(p::bytes(24, referer.as_bytes()));
+        body.extend(p::bytes(36, referer.as_bytes()));
     }
     Ok((route, body))
 }
 
-/// Encode the request body for an account.
-pub fn encode_get_a8key_request(
+/// Encode the request body for an account using default or iOS BaseRequest.
+pub fn encode_get_a8key_request_with_base(
     state: &AccountState,
     req: &WebA8KeyRequest,
+    ios: bool,
 ) -> Result<(A8KeyRoute, Vec<u8>)> {
     state.validate()?;
-    let base = wire::base_request(&state.device, state.uin, 0)?;
+    let base = if ios {
+        crate::pb_helpers::base_req_ios(state)?
+    } else {
+        wire::base_request(&state.device, state.uin, 0)?
+    };
     let mut req = req.clone();
     // Field 20 is a 32-bit value; the client sends the account's numeric ID.
     req.request_id = if req.request_id == 0 {
@@ -178,6 +190,14 @@ pub fn encode_get_a8key_request(
         u64::from(req.request_id as u32)
     };
     encode_fields(&base, &req)
+}
+
+/// Encode the request body for an account.
+pub fn encode_get_a8key_request(
+    state: &AccountState,
+    req: &WebA8KeyRequest,
+) -> Result<(A8KeyRoute, Vec<u8>)> {
+    encode_get_a8key_request_with_base(state, req, false)
 }
 
 fn text(fields: &[p::Field], number: u32, max: usize) -> Result<Option<String>> {
@@ -251,7 +271,9 @@ pub fn decode_get_a8key_response(
     })
 }
 
-/// Ask WeChat to authorize an address for this account. Nothing is retried.
+/// Ask WeChat to authorize an address for this account.
+/// On iOS, try the iOS BaseRequest profile first and fall back to desktop (or vice versa)
+/// if rejected or redirected to a `weixin110.qq.com` version warning block.
 pub async fn resolve_web_a8key_guarded<F>(
     rpc: &ExtensionRpcSession,
     req: &WebA8KeyRequest,
@@ -261,30 +283,78 @@ pub async fn resolve_web_a8key_guarded<F>(
 where
     F: FnOnce() -> Result<()>,
 {
-    let platform = platform.to_owned();
-    let request = req.clone();
-    let fallback = req.url.clone();
-    let language = req.language.clone();
+    before_submit()?;
     let route = select_route(&req.url, req.reason)?;
-    rpc.call_cgi_guarded(
-        move |state| {
-            let (route, body) = encode_get_a8key_request(state, &request)?;
-            Ok((route.cgi_id(), Cow::Borrowed(route.path()), body))
-        },
-        move |state, reply| {
-            decode_get_a8key_response(
-                reply,
-                &fallback,
-                route,
-                &state.own_username,
-                state.device.client_version as u32,
-                &platform,
-                &language,
+    let input_is_block = is_weixin110_block(&req.url);
+
+    let attempt = |ios: bool| {
+        let req_c = req.clone();
+        let fallback_c = req.url.clone();
+        let platform_c = platform.to_owned();
+        let lang_c = req.language.clone();
+        async move {
+            let client_ver = if ios {
+                Some(crate::pb_helpers::IOS_CLIENT_VERSION)
+            } else {
+                None
+            };
+            rpc.call_cgi_guarded_with_client_version(
+                client_ver,
+                move |state| {
+                    let (r, body) = encode_get_a8key_request_with_base(state, &req_c, ios)?;
+                    Ok((r.cgi_id(), Cow::Borrowed(r.path()), body))
+                },
+                move |state, reply| {
+                    let eff_ver = if ios {
+                        crate::pb_helpers::IOS_CLIENT_VERSION
+                    } else {
+                        state.device.client_version as u32
+                    };
+                    decode_get_a8key_response(
+                        reply,
+                        &fallback_c,
+                        route,
+                        &state.own_username,
+                        eff_ver,
+                        &platform_c,
+                        &lang_c,
+                    )
+                },
+                || Ok(()),
             )
-        },
-        before_submit,
-    )
-    .await
+            .await
+        }
+    };
+
+    let primary_ios = platform.eq_ignore_ascii_case("ios");
+    let first = attempt(primary_ios).await;
+    let should_retry = match &first {
+        Ok(resp) => !input_is_block && is_weixin110_block(&resp.resolved_url),
+        Err(err) => !wechat_ext_rpc::is_session_rejected_any(err),
+    };
+
+    let mut chosen = if should_retry {
+        match attempt(!primary_ios).await {
+            Ok(second) => Ok(second),
+            Err(second_err) => {
+                if first.is_ok() {
+                    first
+                } else {
+                    Err(second_err)
+                }
+            }
+        }
+    } else {
+        first
+    };
+
+    if let Ok(ref mut resp) = chosen {
+        if !input_is_block && is_weixin110_block(&resp.resolved_url) {
+            resp.resolved_url = req.url.clone();
+            resp.authenticated = false;
+        }
+    }
+    chosen
 }
 
 #[cfg(test)]
@@ -370,7 +440,9 @@ mod tests {
             p::unbuffer(p::data(&f, 23).unwrap()).unwrap(),
             vec![1, 2, 3]
         );
-        assert_eq!(p::data(&f, 26).unwrap(), b"https://mp.weixin.qq.com/");
+        assert_eq!(p::data(&f, 24).unwrap(), b"https://mp.weixin.qq.com/");
+        assert_eq!(p::data(&f, 36).unwrap(), b"https://mp.weixin.qq.com/");
+        assert!(p::optional(&f, 26).unwrap().is_none());
         assert_eq!(p::data(&f, 39).unwrap(), b"zh_CN");
         assert!(p::optional(&f, 11).unwrap().is_none());
     }
@@ -512,9 +584,14 @@ mod tests {
 
     #[test]
     fn user_agents_name_the_platform() {
-        let ios = webview_user_agent("ios", (-227271398i32) as u32, "zh_CN");
-        assert!(ios.contains("iPhone") && ios.contains("UnifiedPCMac Wechat(0xF2741D1A)"));
-        assert_eq!(((-227271398i32) as u32), 0xF2741D1A);
+        let ios = webview_user_agent("ios", 0x18005123, "zh_CN");
+        assert!(ios.contains("iPhone"));
+        assert!(ios.contains("MicroMessenger/8.0.81(0x18005123)"));
+        assert!(!ios.contains("UnifiedPCMac"));
+        assert!(!ios.contains("MacWechat"));
+        assert!(!ios.contains("7.0.20"));
+        assert!(is_weixin110_block("https://weixin110.qq.com/cgi-bin/mmspamsupport-bin/newredirectconfirmcgi?main_type=1"));
+        assert!(!is_weixin110_block("https://mp.weixin.qq.com/s/abc"));
         let mac = webview_user_agent("macos", 0x2800_0000, "en_US");
         assert!(mac.contains("UnifiedPCMac Wechat(0x28000000)") && mac.ends_with("Language/en_US"));
         let linux = webview_user_agent("linux", 255, "bad lang!");
