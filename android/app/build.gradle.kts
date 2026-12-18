@@ -114,6 +114,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk { abiFilters += androidAbis }
 
@@ -151,6 +152,12 @@ android {
     }
 
     packaging { jniLibs { useLegacyPackaging = false } }
+
+    // The instrumented tests feed the real protocol fixtures to the JNI hooks,
+    // so they are read from the shared Fixtures/ directory instead of a copy.
+    sourceSets.getByName("androidTest") {
+        assets.srcDir(File(rustRepoRoot, "Fixtures"))
+    }
 }
 
 kotlin { jvmToolchain(17) }
@@ -164,6 +171,10 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // Instrumentation only: proves the host callbacks on hardware.
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }
 
 // Cargo must finish before CMake configures the JNI target.

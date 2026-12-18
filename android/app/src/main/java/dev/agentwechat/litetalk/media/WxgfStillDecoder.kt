@@ -2,7 +2,10 @@ package dev.agentwechat.litetalk.media
 
 import android.media.Image
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import java.nio.ByteBuffer
 import kotlin.math.floor
 import kotlin.math.min
@@ -23,6 +26,19 @@ object WxgfStillDecoder {
     private const val DEADLINE_MS = 8_000L
 
     /**
+     * Why the last decode returned null. The decode path is a hook the Rust
+     * core calls, so it must never throw across the C boundary; this keeps the
+     * cause visible for the instrumented test instead of losing it.
+     */
+    @Volatile
+    var lastFailure: String? = null
+        private set
+
+    /** Component that accepted the most recent stream, for the failure text. */
+    @Volatile
+    private var lastDecoderName: String = "?"
+
+    /**
      * Returns `8-byte big-endian (width, height) + RGB888`, already scaled to
      * fit `maxWidth`×`maxHeight` (the canvas bounds the Rust caller allows), or
      * null when the device decoder cannot handle the stream.
@@ -36,10 +52,19 @@ object WxgfStillDecoder {
         maxWidth: Int,
         maxHeight: Int,
     ): ByteArray? {
-        if (width <= 0 || height <= 0 || maxWidth <= 0 || maxHeight <= 0) return null
+        lastFailure = null
+        if (width <= 0 || height <= 0 || maxWidth <= 0 || maxHeight <= 0) {
+            lastFailure = "invalid bounds ${width}x${height} -> ${maxWidth}x${maxHeight}"
+            return null
+        }
         return try {
             decode(sets, sample, width, height, maxWidth, maxHeight)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            // Keep the decoder and the throwing frame, not the whole trace: the
+            // C hook boundary would otherwise lose why the platform refused it.
+            lastFailure = "${t::class.java.name}: '${t.message}' on $lastDecoderName @ " +
+                t.stackTrace.filter { it.className.startsWith("dev.agentwechat") }
+                    .firstOrNull()?.let { "${it.fileName}:${it.lineNumber}" }
             null
         }
     }
@@ -52,24 +77,33 @@ object WxgfStillDecoder {
         maxWidth: Int,
         maxHeight: Int,
     ): ByteArray? {
-        val csd = ByteArrayOutputStreamLike()
-        for (set in sets) {
-            if (set.isEmpty()) continue
-            csd.writeStartCode()
-            csd.write(set)
+        val csd = buildCsd(sets)
+        val annexB = toAnnexB(sample)
+        if (annexB == null) {
+            lastFailure = "sample is not u32 length-prefixed NAL units (${sample.size} bytes)"
+            return null
         }
-        val annexB = toAnnexB(sample) ?: return null
 
-        val codec = MediaCodec.createDecoderByType(MIME)
+        val format = MediaFormat.createVideoFormat(MIME, width, height)
+        format.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
+        val codec = openDecoder(format) ?: return null
         try {
-            val format = MediaFormat.createVideoFormat(MIME, width, height)
-            format.setByteBuffer("csd-0", ByteBuffer.wrap(csd.toByteArray()))
-            codec.configure(format, null, null, 0)
             codec.start()
 
             val inputIndex = codec.dequeueInputBuffer(TIMEOUT_US)
-            if (inputIndex < 0) return null
-            val input = codec.getInputBuffer(inputIndex) ?: return null
+            if (inputIndex < 0) {
+                lastFailure = "no input buffer within ${TIMEOUT_US}us"
+                return null
+            }
+            val input = codec.getInputBuffer(inputIndex)
+            if (input == null) {
+                lastFailure = "input buffer $inputIndex unavailable"
+                return null
+            }
+            if (annexB.size > input.capacity()) {
+                lastFailure = "input ${annexB.size}B exceeds buffer ${input.capacity()}B"
+                return null
+            }
             input.clear()
             input.put(annexB)
             codec.queueInputBuffer(
@@ -87,7 +121,19 @@ object WxgfStillDecoder {
                         var result: ByteArray? = null
                         try {
                             val image = codec.getOutputImage(outIndex)
-                            if (image != null) {
+                            if (image == null) {
+                                val out = codec.outputFormat
+                                val color = try {
+                                    "0x%08x".format(out.getInteger(MediaFormat.KEY_COLOR_FORMAT))
+                                } catch (_: Throwable) {
+                                    "unknown"
+                                }
+                                val name = runCatching {
+                                    codec.codecInfo?.name ?: codec.name
+                                }.getOrDefault("?")
+                                lastFailure =
+                                    "getOutputImage null; $name output $out colorFormat=$color"
+                            } else {
                                 result = rgbScaled(image, maxWidth, maxHeight)
                             }
                         } finally {
@@ -105,6 +151,65 @@ object WxgfStillDecoder {
             }
             codec.release()
         }
+        if (lastFailure == null) lastFailure = "no output buffer before the ${DEADLINE_MS}ms deadline"
+        return null
+    }
+
+    /** Parameter sets joined with 4-byte start codes, as MediaCodec expects csd-0. */
+    private fun buildCsd(sets: Array<ByteArray>): ByteArray {
+        val csd = ByteArrayOutputStreamLike()
+        for (set in sets) {
+            if (set.isEmpty()) continue
+            csd.writeStartCode()
+            csd.write(set)
+        }
+        return csd.toByteArray()
+    }
+
+    /**
+     * Picks a decoder that accepts this exact stream. Hardware HEVC components
+     * advertise minimum picture sizes and reject small stills at configure with
+     * BAD_VALUE, so a software decoder has to take those over. Candidates are
+     * ordered by format support (API 29+) and hardware acceleration; on API
+     * 26-28 support cannot be queried, so the first that configures wins.
+     */
+    private fun openDecoder(format: MediaFormat): MediaCodec? {
+        val candidates = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                .filter { !it.isEncoder && it.supportedTypes.contains(MIME) }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        fun software(info: MediaCodecInfo) =
+            info.name.startsWith("c2.android.") || info.name.startsWith("OMX.google.") ||
+                (Build.VERSION.SDK_INT >= 29 && info.isSoftwareOnly)
+        fun supports(info: MediaCodecInfo) = Build.VERSION.SDK_INT >= 29 && runCatching {
+            info.getCapabilitiesForType(MIME).isFormatSupported(format)
+        }.getOrDefault(false)
+        val order = candidates
+            .sortedByDescending { info ->
+                (if (supports(info)) 2 else 0) + (if (software(info)) 0 else 1)
+            }
+            .map { it.name }
+        val rejections = StringBuilder()
+        for (name in order) {
+            val candidate = try {
+                MediaCodec.createByCodecName(name)
+            } catch (t: Throwable) {
+                rejections.append("$name: ${t::class.java.simpleName}; ")
+                continue
+            }
+            try {
+                candidate.configure(format, null, null, 0)
+                lastDecoderName = name
+                return candidate
+            } catch (t: Throwable) {
+                rejections.append("$name: ${t::class.java.simpleName}; ")
+                runCatching { candidate.release() }
+            }
+        }
+        lastFailure = "no HEVC decoder accepted ${format.getInteger(MediaFormat.KEY_WIDTH)}x" +
+            "${format.getInteger(MediaFormat.KEY_HEIGHT)} [$rejections]"
         return null
     }
 
@@ -135,14 +240,23 @@ object WxgfStillDecoder {
     private fun rgbScaled(image: Image, maxWidth: Int, maxHeight: Int): ByteArray? {
         val sourceWidth = image.width
         val sourceHeight = image.height
-        if (sourceWidth <= 0 || sourceHeight <= 0) return null
+        if (sourceWidth <= 0 || sourceHeight <= 0) {
+            lastFailure = "decoded image has no extent"
+            return null
+        }
         val planes = image.planes
-        if (planes.size < 3) return null
+        if (planes.size < 3) {
+            lastFailure = "decoded image has ${planes.size} planes (format=${image.format})"
+            return null
+        }
 
         val scale = min(1.0, min(maxWidth.toDouble() / sourceWidth, maxHeight.toDouble() / sourceHeight))
         val outWidth = maxOf(1, floor(sourceWidth * scale).toInt())
         val outHeight = maxOf(1, floor(sourceHeight * scale).toInt())
-        if (outWidth > maxWidth || outHeight > maxHeight) return null
+        if (outWidth > maxWidth || outHeight > maxHeight) {
+            lastFailure = "scaled $outWidth x $outHeight exceeds $maxWidth x $maxHeight"
+            return null
+        }
 
         val yPlane = planes[0]
         val uPlane = planes[1]

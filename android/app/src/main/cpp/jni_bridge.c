@@ -444,3 +444,66 @@ XM_JNI(jstring, buildTarget)(JNIEnv *env, jclass clazz) {
 #endif
   return (*env)->NewStringUTF(env, abi);
 }
+// ------------------------------------------------- vault wrappers (testing)
+
+/// Thin Kotlin-facing views of the same `xm_vault_*` hooks the Rust core uses.
+/// They exist so an instrumented test can prove the Android hook round trip
+/// (status codes, ciphertext, per-slot isolation) without a logged-in session.
+static jbyteArray fixed_slot(JNIEnv *env, jbyteArray slot) {
+  if (slot == NULL || (*env)->GetArrayLength(env, slot) != 64) return NULL;
+  return slot;
+}
+
+XM_JNI(jint, vaultStatus)(JNIEnv *env, jclass clazz, jbyteArray slot) {
+  (void)clazz;
+  jbyteArray s = fixed_slot(env, slot);
+  if (s == NULL) return -1;
+  jbyte raw[64];
+  (*env)->GetByteArrayRegion(env, s, 0, 64, (jbyte *)raw);
+  return (jint)xm_vault_status((const uint8_t *)raw);
+}
+
+XM_JNI(jint, vaultSave)(JNIEnv *env, jclass clazz, jbyteArray slot, jbyteArray value) {
+  (void)clazz;
+  jbyteArray s = fixed_slot(env, slot);
+  if (s == NULL || value == NULL) return -1;
+  jsize len = (*env)->GetArrayLength(env, value);
+  jbyte *bytes = (jbyte *)malloc((size_t)(len > 0 ? len : 1));
+  if (bytes == NULL) return -1;
+  if (len > 0) (*env)->GetByteArrayRegion(env, value, 0, len, bytes);
+  jbyte raw[64];
+  (*env)->GetByteArrayRegion(env, s, 0, 64, (jbyte *)raw);
+  jint result = (jint)xm_vault_save((const uint8_t *)raw, (const uint8_t *)bytes, (size_t)len);
+  free(bytes);
+  return result;
+}
+
+XM_JNI(jbyteArray, vaultLoad)(JNIEnv *env, jclass clazz, jbyteArray slot) {
+  (void)clazz;
+  jbyteArray s = fixed_slot(env, slot);
+  if (s == NULL) return NULL;
+  jbyte raw[64];
+  (*env)->GetByteArrayRegion(env, s, 0, 64, (jbyte *)raw);
+  uint8_t *buffer = (uint8_t *)malloc(512 * 1024);
+  if (buffer == NULL) return NULL;
+  size_t written = 0;
+  jint status = (jint)xm_vault_load((const uint8_t *)raw, buffer, 512 * 1024, &written);
+  jbyteArray out = NULL;
+  if (status == 0 && written > 0) {
+    out = (*env)->NewByteArray(env, (jsize)written);
+    if (out != NULL) {
+      (*env)->SetByteArrayRegion(env, out, 0, (jsize)written, (const jbyte *)buffer);
+    }
+  }
+  free(buffer);
+  return out;
+}
+
+XM_JNI(jint, vaultDelete)(JNIEnv *env, jclass clazz, jbyteArray slot) {
+  (void)clazz;
+  jbyteArray s = fixed_slot(env, slot);
+  if (s == NULL) return -1;
+  jbyte raw[64];
+  (*env)->GetByteArrayRegion(env, s, 0, 64, (jbyte *)raw);
+  return (jint)xm_vault_delete((const uint8_t *)raw);
+}

@@ -26,13 +26,27 @@ What is verified today:
 - The two host callbacks the Rust core asks the app for also compile and link
   on Android: `xm_decode_wxgf_still` (MediaCodec) and the four `xm_vault_*`
   functions (Android Keystore), plus the new `xm_preview_picture` C ABI entry.
+- **On hardware** (Samsung SM-F9460, Android 16, arm64-v8a, Snapdragon
+  SM8550): after `adb install`, the Compose screen's native self-check reports
+  `xm_loopback_check = 1`, `xm_demo_picture = 9018 bytes`, `ABI = aarch64`.
+- **`./gradlew connectedDebugAndroidTest`** passes 8 instrumented tests
+  (`android/app/src/androidTest/.../HostCallbackTest.kt`, fixtures come from the
+  shared `Fixtures/` directory): loopback, demo picture, a real WXGF still
+  (`Fixtures/static.wxgf`, a 32×24 HEVC picture) decoded to a JPEG/PNG preview
+  through `xm_preview_picture`, unknown bytes producing no preview, and the
+  Keystore vault round trip, per-slot isolation, ciphertext at rest and
+  agreement between the Kotlin and JNI views.
+- The hardware HEVC decoders on that phone (`c2.qti.hevc.decoder`,
+  `OMX.qcom.video.decoder.hevc`) reject the 32×24 still at `configure` with
+  `BAD_VALUE` in every colour format, so `WxgfStillDecoder` orders candidates by
+  `CodecCapabilities.isFormatSupported` (API 29+) and hardware acceleration,
+  and falls back to the software `c2.android.hevc.decoder` for small pictures.
+  Larger stills take the hardware path.
 
-What is **not** verified yet: no Android device or emulator is attached to this
-machine, so the first real `xm_loopback_check` round trip has never run on
-hardware, and neither has a WXGF decode or a vault write/read. The Compose
-screen renders library/bridge state and calls the native self-checks, but
-nothing beyond the M0 surface is implemented — no login, no message list, no
-session.
+What is **not** verified yet: nothing beyond the M0 surface is implemented — no
+login, no message list, no session. The device run covers one arm64 phone; no
+emulator or x86 image has been exercised, and no large (≥ 1000 px) WXGF still
+has been decoded on hardware yet.
 
 ## Prerequisites
 
@@ -112,7 +126,11 @@ names, implemented in `jni_bridge.c` on top of Kotlin:
   the Rust caller allows. The iOS implementation lives in
   `rust/crates/protocol-bridge/src/wxgf_decode.c` and is only built for
   ios/macos; the Android half of that contract is the C hook plus the Kotlin
-  class. `rust/crates/protocol-bridge/src/build.rs` is unchanged.
+  class. `rust/crates/protocol-bridge/src/build.rs` is unchanged. Decoder
+  selection: hardware HEVC components refuse pictures below their minimum size
+  at `configure`, so candidates are ordered by `isFormatSupported` and a
+  software decoder takes small stills over (see Status). `lastFailure` records
+  why the most recent decode returned null; the hook itself never throws.
 - **Remembered session vault — `xm_vault_status|load|save|delete`.** The Rust
   side (`session_vault.rs`) now compiles its "platform store" backend on
   Android too. `AndroidKeystoreVault` generates a non-exportable AES-256-GCM
@@ -126,7 +144,7 @@ names, implemented in `jni_bridge.c` on top of Kotlin:
   JPEG of arbitrary still bytes, WXGF included; the Rust side calls the same
   `pictures::preview` the iOS app uses.
 
-Everything above is compile/link verified only — see "not verified" in Status.
+Everything above runs on hardware — see Status for what is and is not verified.
 
 ## Compose surface (M0)
 

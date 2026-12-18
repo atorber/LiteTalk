@@ -32,4 +32,21 @@ object XmNative {
      */
     @JvmStatic
     external fun previewPicture(input: ByteArray): ByteArray?
+
+    /**
+     * Vault bridge views used by the instrumented test: same hooks the Rust
+     * core calls (xm_vault_*), exposed so the Keystore path can be verified
+     * without a logged-in session. Slots are exactly 64 bytes.
+     */
+    @JvmStatic
+    external fun vaultStatus(slot: ByteArray): Int
+
+    @JvmStatic
+    external fun vaultSave(slot: ByteArray, value: ByteArray): Int
+
+    @JvmStatic
+    external fun vaultLoad(slot: ByteArray): ByteArray?
+
+    @JvmStatic
+    external fun vaultDelete(slot: ByteArray): Int
 }
