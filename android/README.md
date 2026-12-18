@@ -1,0 +1,122 @@
+# LiteTalk for Android
+
+The Android port shares LiteTalk's Rust protocol core with the iOS app and
+replaces only the presentation layer. The repository is now split so that one
+checkout builds both clients:
+
+```
+ios/          SwiftUI app, Xcode project, Swift tests
+android/      Gradle project, Kotlin/Compose app, JNI bridge   ← this directory
+rust/         shared protocol core (xiaomei-protocol-bridge + patched crates)
+Fixtures/     shared test fixtures the Rust core embeds
+docs/         architecture notes and the Android feasibility report
+```
+
+## Status: M0 — the bridge is wired end to end
+
+What is verified today:
+
+- `./gradlew clean assembleDebug` produces `app/build/outputs/apk/debug/app-debug.apk`
+  (arm64-v8a, ~41 MB) whose `lib/arm64-v8a/libxiaomei.so` carries the JNI
+  entry points `Java_dev_agentwechat_litetalk_native_XmNative_loopbackCheck`,
+  `…_demoPicture` and `…_buildTarget`, and resolves `xm_loopback_check` from
+  the shared Rust archive.
+- `python3 ios/Tests/BuildToolchainChecks.py` still passes, so the iOS side
+  kept its pinned toolchain after the restructure.
+
+What is **not** verified yet: no Android device or emulator is attached to this
+machine, so the first real `xm_loopback_check` round trip has never run on
+hardware. The Compose screen renders library/bridge state and calls the native
+self-checks, but nothing beyond the M0 surface is implemented — no login, no
+message list, no session.
+
+## Prerequisites
+
+| Tool | Version used here | Notes |
+| --- | --- | --- |
+| JDK | 17 | `kotlin.jvmToolchain(17)` |
+| Android SDK | compileSdk/targetSdk 36 | `local.properties` → `sdk.dir` |
+| Android NDK | 28.2.13676358 | pinned in `app/build.gradle.kts` |
+| Gradle | 8.13 | wrapper in `gradle/wrapper` |
+| Rust | 1.93.1 (repo `rust-toolchain.toml`) | `rustup target add aarch64-linux-android` |
+
+`local.properties` is machine-specific and ignored by Git; write
+`sdk.dir=/path/to/android-sdk` (this machine uses
+`/opt/homebrew/share/android-commandlinetools`).
+
+## Build
+
+```sh
+cd android
+./gradlew assembleDebug            # arm64-v8a
+./gradlew assembleDebug -Plitetalk.abis=arm64-v8a,x86_64   # add emulator ABI
+```
+
+Additional ABIs need their Rust targets first:
+
+```sh
+rustup target add x86_64-linux-android armeabi-v7a --toolchain 1.93.1
+```
+
+`-Plitetalk.abis` accepts `arm64-v8a`, `x86_64`, and `armeabi-v7a`; the mapping
+to Rust triples lives in `app/build.gradle.kts`.
+
+## How the shared core reaches Android
+
+```
+rust/  (xiaomei-protocol-bridge)
+  │  cargo build --release -p xiaomei-protocol-bridge
+  │      --target aarch64-linux-android        (Gradle task :app:cargoBuild)
+  ▼
+android/app/build/rust/<abi>/libxiaomei_protocol_bridge.a
+  ▼
+app/src/main/cpp/jni_bridge.c   thin hand-written JNI shim over the C ABI
+  ▼
+lib/arm64-v8a/libxiaomei.so
+  ▼
+Kotlin: dev.agentwechat.litetalk.native.XmNative
+```
+
+Deliberate choices, and why they differ from a "just port the Swift code"
+approach:
+
+- **No Rust `jni` crate.** The JNI layer is ~60 lines of C compiled by the NDK,
+  so the shared crate keeps one plain C ABI (`xm_*`) for both platforms and the
+  Android build adds no Rust dependency. The iOS app links the same archive
+  through its own C header.
+- **Per-ABI archives under `build/rust/<abi>/`**, selected in CMake with
+  `${ANDROID_ABI}`, because AGP passes a single configure pass for all ABIs.
+- **Static, `--release`, `-C link-arg`-free.** Symbols keep their `xm_` names;
+  the Kotlin shim calls them through `@JvmStatic external fun`.
+- **NDK linker is authoritative.** AGP links the JNI library with
+  `-Wl,--no-undefined`, which is what caught the one real portability bug: the
+  patched `wechat-platform` crate called `renameat2` through bionic, whose
+  wrapper only exists from API 30. That crate now issues the syscall directly
+  and falls back to `link(2)` on kernels older than 3.15, matching the musl
+  path it already had.
+
+## Compose surface (M0)
+
+`MainActivity` shows a single screen: ABI/library identification, a "run native
+self-check" action that calls `xm_loopback_check` plus the demo picture decoder
+on `Dispatchers.IO`, a result panel, and the compliance notice. It exists to
+prove the JNI path, not to be the product UI.
+
+## Roadmap
+
+1. **M1 — session**: port login/QR, lease, and inbox read paths onto a
+   Repository layer with `viewModelScope`, keeping all session state inside the
+   Rust core (`NativeWorkspace` equivalent, not re-implemented in Kotlin).
+2. **M2 — inbox + messaging**: message timeline over SQLite (the Rust core's
+   schema), text outbox, media fetch/cache, plus Android-side background
+   handling (foreground service + FCM as a *hint* channel, mirroring the iOS
+   limits described in `docs/DEVELOPMENT.md`).
+3. **M3 — features**: rich content, calls, stickers, contacts — the desktop-free
+   feature set the iOS app already proves the protocol for.
+
+## Feasibility background
+
+`docs/android/FEASIBILITY.md` holds the pre-change assessment: which parts are
+portable, which are iOS-only (Keychain, UNUserNotificationCenter, AVFoundation,
+App Intents, SwiftUI-specific presentation), and the risk table for the
+protocol core.

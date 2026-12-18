@@ -1,32 +1,30 @@
 """Focused build-script checks with a fake Rustup; no installs or network."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
 
 
 IOS = Path(__file__).resolve().parents[1]
-PIN = "1.94.2"
+REPO = IOS.parent
+# The pinned toolchain is shared by both platforms and lives at the
+# repository root, next to the shared Rust workspace.
+PIN = re.search(r'channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', (REPO / "rust-toolchain.toml").read_text()).group(1)
 
 RUSTUP = r"""#!/bin/bash
+# One shim plays rustup and, through the cargo/rustc symlinks, the pinned
+# compiler: Tools/rust-toolchain.sh resolves both with
+# `rustup which --toolchain <pin> <tool>` and then calls those absolute paths.
 set -euo pipefail
 printf '%s\n' "$*" >> "$MOCK_LOG"
 test "$CARGO_HOME" = "$XM_RUST_BUILD_ROOT/cargo"
 test "$RUSTUP_HOME" = "$XM_RUST_BUILD_ROOT/rustup"
-case "$1" in
-  which)
-    test "$2" = "--toolchain" && test "$3" = "$EXPECTED_PIN" && test "$4" = cargo
-    if [[ "${MOCK_NO_TOOLCHAIN:-}" = 1 ]]; then exit 1; fi
-    printf '/fake/cargo\n'
-    ;;
-  target)
-    test "$2" = list && test "$3" = --installed &&
-      test "$4" = --toolchain && test "$5" = "$EXPECTED_PIN"
-    printf 'aarch64-apple-ios\naarch64-apple-darwin\n'
-    ;;
-  run)
-    test "$2" = "$EXPECTED_PIN" && test "$3" = cargo && test "$4" = build
-    shift 4
+case "$(basename "$0")" in
+  cargo)
+    test "${RUSTC:-}" = "$MOCK_RUSTC"
+    test "$1" = build
+    shift
     profile=debug
     target=""
     destination=""
@@ -44,7 +42,26 @@ case "$1" in
     mkdir -p "$target_dir/$profile"
     printf 'mock %s\n' "${target:-host}" > "$target_dir/$profile/libxiaomei_protocol_bridge.a"
     ;;
-  *) exit 70 ;;
+  rustup)
+    case "$1" in
+      which)
+        test "$2" = "--toolchain" && test "$3" = "$EXPECTED_PIN"
+        if [[ "${MOCK_NO_TOOLCHAIN:-}" = 1 ]]; then exit 1; fi
+        case "$4" in
+          cargo) printf '%s\n' "$MOCK_CARGO" ;;
+          rustc) printf '%s\n' "$MOCK_RUSTC" ;;
+          *) exit 70 ;;
+        esac
+        ;;
+      target)
+        test "$2" = list && test "$3" = --installed &&
+          test "$4" = --toolchain && test "$5" = "$EXPECTED_PIN"
+        printf 'aarch64-apple-ios\naarch64-apple-darwin\n'
+        ;;
+      *) exit 70 ;;
+    esac
+    ;;
+  *) exit 71 ;;
 esac
 """
 
@@ -78,7 +95,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="xiaomei-toolchain-checks-") as path:
         temp = Path(path)
         root = temp / "checkout"
-        srcroot = root / "packages/ios"
+        # Mirrors the two-platform checkout: ios/ sits beside the shared
+        # Rust workspace and the pinned toolchain at the repository root.
+        srcroot = root / "ios"
+        (root / "rust").mkdir(parents=True)
         (srcroot / "ProtocolBridge").mkdir(parents=True)
         (srcroot / "Tools").symlink_to(IOS / "Tools", target_is_directory=True)
         (srcroot / "App").symlink_to(IOS / "App", target_is_directory=True)
@@ -93,6 +113,11 @@ def main():
             entry = bin_dir / name
             entry.write_text(stub)
             entry.chmod(0o755)
+        # rustup which resolves the pinned tools to these absolute paths.
+        for name in ("cargo", "rustc"):
+            link = bin_dir / name
+            link.symlink_to(bin_dir / "rustup")
+        mock_cargo, mock_rustc = str(bin_dir / "cargo"), str(bin_dir / "rustc")
         log = temp / "rustup.log"
         derived = temp / "derived"
         derived.mkdir()
@@ -104,6 +129,7 @@ def main():
         env = dict(os.environ, PATH="/usr/bin:/bin", SRCROOT=str(srcroot),
                    XM_RUST_BUILD_ROOT=str(toolchain), RUSTUP_TOOLCHAIN="ignored",
                    MOCK_LOG=str(log), EXPECTED_PIN=PIN, DERIVED_FILE_DIR=str(derived),
+                   MOCK_CARGO=mock_cargo, MOCK_RUSTC=mock_rustc,
                    TARGET_BUILD_DIR=str(temp), UNLOCALIZED_RESOURCES_FOLDER_PATH=app.name,
                    XM_AUTHORIZED_PROFILE="", PLATFORM_NAME="iphoneos")
 
@@ -114,12 +140,12 @@ def main():
 
         require(run("build-protocol.sh"), 0)
         assert (derived / "libxiaomei_protocol_bridge.a").read_text() == "mock aarch64-apple-ios\n"
-        assert f"run {PIN} cargo build --locked --release --target aarch64-apple-ios" in log.read_text()
+        assert "build --locked --release -p xiaomei-protocol-bridge --target aarch64-apple-ios" in log.read_text()
         require(run("build-protocol.sh", PLATFORM_NAME="iphonesimulator", CURRENT_ARCH="arm64"), 2,
                 f"rustup target add aarch64-apple-ios-sim --toolchain {PIN}")
-        assert "run " not in log.read_text(), "missing target must stop before Cargo"
+        assert "build " not in log.read_text(), "missing target must stop before Cargo"
         require(run("build-protocol.sh", MOCK_NO_TOOLCHAIN="1"), 2, f"rustup toolchain install {PIN}")
-        assert "run " not in log.read_text()
+        assert "build " not in log.read_text()
 
         config.write_text(f'[toolchain]\n{pin_line}\n{pin_line}\n')
         require(run("build-protocol.sh"), 2, "Expected one pinned Rust version")
@@ -136,7 +162,7 @@ def main():
 
         require(run("bundle-authorized-profile.sh", XM_AUTHORIZED_PROFILE=str(profile)), 0)
         assert dest.read_bytes() == profile.read_bytes()
-        assert f"run {PIN} cargo build --lib --locked" in log.read_text()
+        assert "build --lib --locked" in log.read_text()
 
     print("Toolchain checks passed: shared pin, device archive, missing-target/installation diagnostics, and fail-closed bundling.")
 

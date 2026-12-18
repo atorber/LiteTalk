@@ -1,4 +1,6 @@
 # Sourced by the Xcode device/simulator build and macOS profile validator.
+# The script lives in ios/Tools; the pinned toolchain and the Rust
+# workspace are shared by both platforms at the repository root.
 # Read the upstream pin once; don't accidentally execute a Homebrew cargo
 # or allow an ambient Rustup override to pick another compiler.
 
@@ -10,7 +12,7 @@ xm_rust_setup() {
   local bin="${CARGO_HOME:-$HOME/.cargo}/bin"
   export PATH="$bin:/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin}"
 
-  local pin_file="${SRCROOT:?}/rust-toolchain.toml"
+  local pin_file="${SRCROOT:?}/../rust-toolchain.toml"
   if [[ -r "$pin_file" ]]; then
     xm_rust_version="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*(#.*)?$/\1/p' "$pin_file")"
   else

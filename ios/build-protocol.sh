@@ -20,6 +20,6 @@ export IPHONEOS_DEPLOYMENT_TARGET
 export SDKROOT
 root="${XM_RUST_BUILD_ROOT:-$DERIVED_FILE_DIR}/target"
 xm_rust_require_target "$target"
-cd "$SRCROOT/rust"
+cd "$SRCROOT/../rust"
 xm_cargo build --locked --release -p xiaomei-protocol-bridge --target "$target" --target-dir "$root"
 cp "$root/$target/release/libxiaomei_protocol_bridge.a" "$DERIVED_FILE_DIR/"

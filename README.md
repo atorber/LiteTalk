@@ -51,7 +51,7 @@ English | [简体中文](README.zh-CN.md)
 - **Calls & Background:**
   - Added `processing` and `fetch` background modes with locked-screen background hint notices and low-power-aware keepalive handling.
 
-<img src="App/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="LiteTalk icon: an L in two overlapping chat bubbles">
+<img src="ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="LiteTalk icon: an L in two overlapping chat bubbles">
 
 **An independent SwiftUI chat client for iPhone that connects directly to WeChat.** It does not require a Mac, Hub, or desktop service to stay online. LiteTalk is not affiliated with or endorsed by WeChat or Tencent.
 
@@ -68,10 +68,10 @@ iOS can suspend the app when it is not in use. LiteTalk may receive messages in 
 ## Build on a Mac
 
 1. Install Xcode and Rustup; use the Rust version in [`rust-toolchain.toml`](rust-toolchain.toml) and add the `aarch64-apple-ios` target.
-2. Open [`XiaoeMei.xcodeproj`](XiaoeMei.xcodeproj), select the **XiaoeMei** scheme, and choose your development team and iPhone. The product and bundle identifier retain their internal names so that upgrades keep existing local data.
+2. Open [`ios/XiaoeMei.xcodeproj`](ios/XiaoeMei.xcodeproj), select the **XiaoeMei** scheme, and choose your development team and iPhone. The product and bundle identifier retain their internal names so that upgrades keep existing local data.
 3. Build and run on the device. A standard build needs no bundled account credentials. To try the app without signing into WeChat, use the **OfflineUI** test configuration.
 
-See [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for architecture notes, protocol extension crates, and offline tests.
+See [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for architecture notes, protocol extension crates, and offline tests. The Android port lives in [`android/`](android/README.md) and links the same Rust protocol core.
 
 ## Acknowledgments
 
