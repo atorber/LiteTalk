@@ -601,17 +601,20 @@ pub(crate) fn first_preview(input: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn preview(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn preview(input: &[u8]) -> Option<Vec<u8>> {
     if input.starts_with(b"wxgf") {
-        #[cfg(any(target_os = "ios", all(target_os = "macos", test)))]
+        #[cfg(any(target_os = "ios", target_os = "android", all(target_os = "macos", test)))]
         return encode_preview(&decode_wxgf(input)?);
-        #[cfg(not(any(target_os = "ios", all(target_os = "macos", test))))]
+        #[cfg(not(any(target_os = "ios", target_os = "android", all(target_os = "macos", test))))]
         return None;
     }
     encode_preview(&decode_still(input)?)
 }
 
-#[cfg(any(target_os = "ios", all(target_os = "macos", test)))]
+// Both mobile clients host the HEVC still decoder in their own graphics
+// stack: VideoToolbox on iOS, MediaCodec on Android. `xm_decode_wxgf_still`
+// is therefore provided by the app on either platform, never by this crate.
+#[cfg(any(target_os = "ios", target_os = "android", all(target_os = "macos", test)))]
 pub(crate) fn decode_wxgf(input: &[u8]) -> Option<DynamicImage> {
     unsafe extern "C" {
         fn xm_decode_wxgf_still(

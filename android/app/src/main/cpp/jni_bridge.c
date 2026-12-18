@@ -4,8 +4,16 @@
 // 106 `xm_*` functions). Rather than rewrap it in a Rust `jni` crate, this
 // translation unit uses the NDK's <jni.h> directly and keeps the FFI contract
 // in one place that both platforms can review side by side.
+//
+// Direction matters for the two halves:
+//   Kotlin → native : the XM_JNI wrappers below.
+//   native → Kotlin : `xm_decode_wxgf_still`, which the Rust core calls while
+//                     decoding a WXGF (HEVC) still, and the four `xm_vault_*`
+//                     functions behind the Android Keystore vault.
+// iOS answers the first from VideoToolbox and the second from the Keychain.
 
 #include <jni.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,9 +24,319 @@ extern size_t xm_demo_file(uint8_t *output, size_t capacity);
 extern size_t xm_demo_video(uint8_t *output, size_t capacity);
 extern size_t xm_demo_voice(uint8_t *output, size_t capacity);
 extern size_t xm_builtin_sticker(uint8_t index, uint8_t *output, size_t capacity);
+extern size_t xm_preview_picture(const uint8_t *input, size_t input_len,
+                                 uint8_t *output, size_t capacity);
 
 #define XM_JNI(ret, name) \
   JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_XmNative_##name
+
+// ---------------------------------------------------------------- platform hooks
+
+// Kept alive by the VM; NULL means the Kotlin class could not be bound and the
+// hook reports "unsupported" instead of crashing.
+static JavaVM *g_vm = NULL;
+static jclass g_still_class = NULL;
+static jmethodID g_still_decode = NULL;
+static jclass g_vault_class = NULL;
+static jmethodID g_vault_status = NULL;
+static jmethodID g_vault_load = NULL;
+static jmethodID g_vault_save = NULL;
+static jmethodID g_vault_delete = NULL;
+
+static int bind_hooks(JNIEnv *env) {
+  jclass still = (*env)->FindClass(
+      env, "dev/agentwechat/litetalk/media/WxgfStillDecoder");
+  if (still != NULL) {
+    g_still_class = (jclass)(*env)->NewGlobalRef(env, still);
+    (*env)->DeleteLocalRef(env, still);
+    if (g_still_class != NULL) {
+      g_still_decode = (*env)->GetStaticMethodID(
+          env, g_still_class, "decodeStill", "([[B[BIIII)[B");
+    }
+    if (g_still_decode == NULL && g_still_class != NULL) {
+      (*env)->DeleteGlobalRef(env, g_still_class);
+      g_still_class = NULL;
+    }
+  }
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+  }
+
+  jclass vault = (*env)->FindClass(
+      env, "dev/agentwechat/litetalk/security/AndroidKeystoreVault");
+  if (vault != NULL) {
+    g_vault_class = (jclass)(*env)->NewGlobalRef(env, vault);
+    (*env)->DeleteLocalRef(env, vault);
+    if (g_vault_class != NULL) {
+      g_vault_status = (*env)->GetStaticMethodID(env, g_vault_class, "status", "([B)I");
+      g_vault_load = (*env)->GetStaticMethodID(env, g_vault_class, "load", "([B)[B");
+      g_vault_save = (*env)->GetStaticMethodID(env, g_vault_class, "save", "([B[B)I");
+      g_vault_delete = (*env)->GetStaticMethodID(env, g_vault_class, "delete", "([B)I");
+      if (g_vault_status == NULL || g_vault_load == NULL || g_vault_save == NULL ||
+          g_vault_delete == NULL) {
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteGlobalRef(env, g_vault_class);
+        g_vault_class = NULL;
+      }
+    }
+  }
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+  }
+  return g_still_class != NULL || g_vault_class != NULL;
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+  (void)reserved;
+  g_vm = vm;
+  JNIEnv *env = NULL;
+  if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
+    g_vm = NULL;
+    return JNI_VERSION_1_6;
+  }
+  bind_hooks(env);
+  return JNI_VERSION_1_6;
+}
+
+/// Called from a Rust worker thread; attaches it as a daemon on first use.
+static JNIEnv *attach_env(void) {
+  if (g_vm == NULL) {
+    return NULL;
+  }
+  JNIEnv *env = NULL;
+  jint status = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
+  if (status == JNI_EDETACHED) {
+    if ((*g_vm)->AttachCurrentThreadAsDaemon(g_vm, &env, NULL) != JNI_OK) {
+      return NULL;
+    }
+  } else if (status != JNI_OK) {
+    return NULL;
+  }
+  return env;
+}
+
+/// Same canvas arithmetic as `decode_wxgf` in rust/crates/protocol-bridge/src/
+/// pictures.rs; the Rust side rejects output outside these bounds.
+static void possible_canvas(uint32_t w, uint32_t h, uint32_t *out_w, uint32_t *out_h) {
+  const double longest = w > h ? (double)w : (double)h;
+  const double shortest = (w < h ? (double)w : (double)h) < 1.0
+                              ? 1.0
+                              : (double)(w < h ? w : h);
+  double max_long = 1440.0, max_short = 1440.0;
+  if (longest > shortest * 2.0) {
+    max_long = 4096.0;
+  }
+  double scale = max_long / longest;
+  if (max_short / shortest < scale) scale = max_short / shortest;
+  if (scale > 1.0) scale = 1.0;
+  double est = ((double)w * scale) * ((double)h * scale);
+  if (est > 4500000.0) scale *= sqrt(4500000.0 / est);
+  double pw = ceil((double)w * scale);
+  double ph = ceil((double)h * scale);
+  if (pw < 1.0) pw = 1.0;
+  if (ph < 1.0) ph = 1.0;
+  if (pw > max_long) pw = max_long;
+  if (ph > max_long) ph = max_long;
+  *out_w = (uint32_t)pw;
+  *out_h = (uint32_t)ph;
+}
+
+/// Contract shared with iOS (see `decode_wxgf` in rust/crates/protocol-bridge):
+/// `sets`/`sizes` describe the VPS/SPS/PPS NAL units, `sample` carries the
+/// slice NAL units length-prefixed with a big-endian u32. Returns 1 and fills
+/// `rgb` as tightly packed RGB888 together with the decoded dimensions.
+int32_t xm_decode_wxgf_still(const uint8_t *const *sets, const size_t *sizes,
+                             size_t set_count, const uint8_t *sample,
+                             size_t sample_size, uint32_t width, uint32_t height,
+                             uint8_t *rgb, size_t capacity, uint32_t *out_width,
+                             uint32_t *out_height) {
+  if (out_width != NULL) *out_width = 0;
+  if (out_height != NULL) *out_height = 0;
+  if (g_still_class == NULL || g_still_decode == NULL || rgb == NULL ||
+      sets == NULL || sizes == NULL || sample == NULL || sample_size == 0 ||
+      width == 0 || height == 0) {
+    return 0;
+  }
+  JNIEnv *env = attach_env();
+  if (env == NULL) {
+    return 0;
+  }
+
+  jclass byte_array = (*env)->FindClass(env, "[B");
+  if (byte_array == NULL) {
+    (*env)->ExceptionClear(env);
+    return 0;
+  }
+  jobjectArray j_sets = (*env)->NewObjectArray(env, (jsize)set_count, byte_array, NULL);
+  if (j_sets == NULL) {
+    (*env)->DeleteLocalRef(env, byte_array);
+    (*env)->ExceptionClear(env);
+    return 0;
+  }
+  for (size_t i = 0; i < set_count; ++i) {
+    if (sets[i] == NULL || sizes[i] == 0) continue;
+    jbyteArray nal = (*env)->NewByteArray(env, (jsize)sizes[i]);
+    if (nal == NULL) continue;
+    (*env)->SetByteArrayRegion(env, nal, 0, (jsize)sizes[i], (const jbyte *)sets[i]);
+    (*env)->SetObjectArrayElement(env, j_sets, (jsize)i, nal);
+    (*env)->DeleteLocalRef(env, nal);
+  }
+  jbyteArray j_sample = (*env)->NewByteArray(env, (jsize)sample_size);
+  if (j_sample == NULL) {
+    (*env)->DeleteLocalRef(env, j_sets);
+    (*env)->DeleteLocalRef(env, byte_array);
+    (*env)->ExceptionClear(env);
+    return 0;
+  }
+  (*env)->SetByteArrayRegion(env, j_sample, 0, (jsize)sample_size, (const jbyte *)sample);
+
+  uint32_t max_w = 0, max_h = 0;
+  possible_canvas(width, height, &max_w, &max_h);
+
+  // Kotlin returns 8-byte big-endian (width, height) followed by RGB888.
+  jobject decoded = (*env)->CallStaticObjectMethod(
+      env, g_still_class, g_still_decode, j_sets, j_sample, (jint)width,
+      (jint)height, (jint)max_w, (jint)max_h);
+
+  int32_t ok = 0;
+  if (decoded != NULL && !(*env)->ExceptionCheck(env)) {
+    jsize len = (*env)->GetArrayLength(env, (jbyteArray)decoded);
+    if (len >= 8) {
+      uint8_t header[8];
+      (*env)->GetByteArrayRegion(env, (jbyteArray)decoded, 0, 8, (jbyte *)header);
+      uint32_t w = ((uint32_t)header[0] << 24) | ((uint32_t)header[1] << 16) |
+                   ((uint32_t)header[2] << 8) | (uint32_t)header[3];
+      uint32_t h = ((uint32_t)header[4] << 24) | ((uint32_t)header[5] << 16) |
+                   ((uint32_t)header[6] << 8) | (uint32_t)header[7];
+      size_t rgb_len = (size_t)len - 8;
+      if (w >= 1 && h >= 1 && w <= max_w && h <= max_h &&
+          (size_t)w * (size_t)h * 3 == rgb_len && rgb_len <= capacity) {
+        (*env)->GetByteArrayRegion(env, (jbyteArray)decoded, 8, (jsize)rgb_len,
+                                   (jbyte *)rgb);
+        if (out_width != NULL) *out_width = w;
+        if (out_height != NULL) *out_height = h;
+        ok = 1;
+      }
+    }
+    (*env)->DeleteLocalRef(env, decoded);
+  }
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    ok = 0;
+  }
+  (*env)->DeleteLocalRef(env, j_sample);
+  (*env)->DeleteLocalRef(env, j_sets);
+  (*env)->DeleteLocalRef(env, byte_array);
+  return ok;
+}
+
+// ------------------------------------------------------------- vault hook (JNI)
+
+static jbyteArray slot_bytes(JNIEnv *env, const uint8_t *slot) {
+  jbyteArray out = (*env)->NewByteArray(env, 64);
+  if (out != NULL) {
+    (*env)->SetByteArrayRegion(env, out, 0, 64, (const jbyte *)slot);
+  }
+  return out;
+}
+
+// The vault codes are the ones `session_vault.rs` maps: 0 ok, -25300 missing,
+// -26275 invalid/corrupt, anything else unavailable.
+int32_t xm_vault_status(const uint8_t *slot) {
+  if (g_vault_class == NULL || g_vault_status == NULL || slot == NULL) return -1;
+  JNIEnv *env = attach_env();
+  if (env == NULL) return -1;
+  jbyteArray s = slot_bytes(env, slot);
+  if (s == NULL) {
+    (*env)->ExceptionClear(env);
+    return -1;
+  }
+  jint result = (*env)->CallStaticIntMethod(env, g_vault_class, g_vault_status, s);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    result = -1;
+  }
+  (*env)->DeleteLocalRef(env, s);
+  return (int32_t)result;
+}
+
+int32_t xm_vault_load(const uint8_t *slot, uint8_t *output, size_t capacity,
+                      size_t *written) {
+  if (written != NULL) *written = 0;
+  if (g_vault_class == NULL || g_vault_load == NULL || slot == NULL ||
+      output == NULL || written == NULL) {
+    return -1;
+  }
+  JNIEnv *env = attach_env();
+  if (env == NULL) return -1;
+  jbyteArray s = slot_bytes(env, slot);
+  if (s == NULL) {
+    (*env)->ExceptionClear(env);
+    return -1;
+  }
+  jobject value = (*env)->CallStaticObjectMethod(env, g_vault_class, g_vault_load, s);
+  (*env)->DeleteLocalRef(env, s);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    return -1;
+  }
+  if (value == NULL) return -25300;  // Missing
+  jsize len = (*env)->GetArrayLength(env, (jbyteArray)value);
+  int32_t result = 0;
+  if (len <= 0 || (size_t)len > capacity) {
+    result = -26275;  // Invalid
+  } else {
+    (*env)->GetByteArrayRegion(env, (jbyteArray)value, 0, len, (jbyte *)output);
+    *written = (size_t)len;
+  }
+  (*env)->DeleteLocalRef(env, value);
+  return result;
+}
+
+int32_t xm_vault_save(const uint8_t *slot, const uint8_t *value, size_t size) {
+  if (g_vault_class == NULL || g_vault_save == NULL || slot == NULL || value == NULL) {
+    return -1;
+  }
+  JNIEnv *env = attach_env();
+  if (env == NULL) return -1;
+  jbyteArray s = slot_bytes(env, slot);
+  jbyteArray v = (*env)->NewByteArray(env, (jsize)size);
+  if (s == NULL || v == NULL) {
+    if (s != NULL) (*env)->DeleteLocalRef(env, s);
+    if (v != NULL) (*env)->DeleteLocalRef(env, v);
+    (*env)->ExceptionClear(env);
+    return -1;
+  }
+  (*env)->SetByteArrayRegion(env, v, 0, (jsize)size, (const jbyte *)value);
+  jint result = (*env)->CallStaticIntMethod(env, g_vault_class, g_vault_save, s, v);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    result = -1;
+  }
+  (*env)->DeleteLocalRef(env, v);
+  (*env)->DeleteLocalRef(env, s);
+  return (int32_t)result;
+}
+
+int32_t xm_vault_delete(const uint8_t *slot) {
+  if (g_vault_class == NULL || g_vault_delete == NULL || slot == NULL) return -1;
+  JNIEnv *env = attach_env();
+  if (env == NULL) return -1;
+  jbyteArray s = slot_bytes(env, slot);
+  if (s == NULL) {
+    (*env)->ExceptionClear(env);
+    return -1;
+  }
+  jint result = (*env)->CallStaticIntMethod(env, g_vault_class, g_vault_delete, s);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    result = -1;
+  }
+  (*env)->DeleteLocalRef(env, s);
+  return (int32_t)result;
+}
+
+// ------------------------------------------------------------------ Kotlin calls
 
 /// 0 failed, 1 loopback transport reachable. Safe off the UI thread.
 XM_JNI(jint, loopbackCheck)(JNIEnv *env, jclass clazz) {
@@ -27,8 +345,10 @@ XM_JNI(jint, loopbackCheck)(JNIEnv *env, jclass clazz) {
   return (jint)xm_loopback_check();
 }
 
-/// Synthetic still returned as raw bytes; no network or account access.
-static jbyteArray copy_out(JNIEnv *env, size_t (*fill)(uint8_t *, size_t)) {
+typedef size_t (*fill_fn)(uint8_t *, size_t);
+
+/// Grow-and-retry because the C ABI returns the required length on overflow.
+static jbyteArray copy_out(JNIEnv *env, fill_fn fill) {
   uint8_t *buffer = NULL;
   size_t capacity = 4096;
   for (int attempt = 0; attempt < 4; ++attempt) {
@@ -63,6 +383,51 @@ static size_t fill_picture(uint8_t *out, size_t capacity) { return xm_demo_pictu
 XM_JNI(jbyteArray, demoPicture)(JNIEnv *env, jclass clazz) {
   (void)clazz;
   return copy_out(env, fill_picture);
+}
+
+/// Preview JPEG for arbitrary still bytes, WXGF included.
+XM_JNI(jbyteArray, previewPicture)(JNIEnv *env, jclass clazz, jbyteArray input) {
+  (void)clazz;
+  if (input == NULL) {
+    return NULL;
+  }
+  jsize len = (*env)->GetArrayLength(env, input);
+  if (len <= 0) {
+    return (*env)->NewByteArray(env, 0);
+  }
+  uint8_t *bytes = (uint8_t *)malloc((size_t)len);
+  if (bytes == NULL) {
+    return NULL;
+  }
+  (*env)->GetByteArrayRegion(env, input, 0, len, (jbyte *)bytes);
+  uint8_t *buffer = NULL;
+  size_t capacity = 4096;
+  jbyteArray out = NULL;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    uint8_t *next = (uint8_t *)realloc(buffer, capacity);
+    if (next == NULL) {
+      free(buffer);
+      buffer = NULL;
+      break;
+    }
+    buffer = next;
+    size_t need = xm_preview_picture(bytes, (size_t)len, buffer, capacity);
+    if (need == 0) {
+      out = (*env)->NewByteArray(env, 0);
+      break;
+    }
+    if (need <= capacity) {
+      out = (*env)->NewByteArray(env, (jsize)need);
+      if (out != NULL) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)need, (const jbyte *)buffer);
+      }
+      break;
+    }
+    capacity = need;
+  }
+  free(buffer);
+  free(bytes);
+  return out;
 }
 
 /// Build tag so the UI can prove which native library it loaded.

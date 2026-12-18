@@ -23,12 +23,16 @@ What is verified today:
   the shared Rust archive.
 - `python3 ios/Tests/BuildToolchainChecks.py` still passes, so the iOS side
   kept its pinned toolchain after the restructure.
+- The two host callbacks the Rust core asks the app for also compile and link
+  on Android: `xm_decode_wxgf_still` (MediaCodec) and the four `xm_vault_*`
+  functions (Android Keystore), plus the new `xm_preview_picture` C ABI entry.
 
 What is **not** verified yet: no Android device or emulator is attached to this
 machine, so the first real `xm_loopback_check` round trip has never run on
-hardware. The Compose screen renders library/bridge state and calls the native
-self-checks, but nothing beyond the M0 surface is implemented — no login, no
-message list, no session.
+hardware, and neither has a WXGF decode or a vault write/read. The Compose
+screen renders library/bridge state and calls the native self-checks, but
+nothing beyond the M0 surface is implemented — no login, no message list, no
+session.
 
 ## Prerequisites
 
@@ -80,10 +84,10 @@ Kotlin: dev.agentwechat.litetalk.native.XmNative
 Deliberate choices, and why they differ from a "just port the Swift code"
 approach:
 
-- **No Rust `jni` crate.** The JNI layer is ~60 lines of C compiled by the NDK,
-  so the shared crate keeps one plain C ABI (`xm_*`) for both platforms and the
-  Android build adds no Rust dependency. The iOS app links the same archive
-  through its own C header.
+- **No Rust `jni` crate.** The JNI layer is hand-written C compiled by the NDK
+  (`app/src/main/cpp/jni_bridge.c`), so the shared crate keeps one plain C ABI
+  (`xm_*`) for both platforms and the Android build adds no Rust dependency.
+  The iOS app links the same archive through its own C header.
 - **Per-ABI archives under `build/rust/<abi>/`**, selected in CMake with
   `${ANDROID_ABI}`, because AGP passes a single configure pass for all ABIs.
 - **Static, `--release`, `-C link-arg`-free.** Symbols keep their `xm_` names;
@@ -94,6 +98,35 @@ approach:
   wrapper only exists from API 30. That crate now issues the syscall directly
   and falls back to `link(2)` on kernels older than 3.15, matching the musl
   path it already had.
+
+## Host callbacks the core needs (Android side)
+
+The Rust core is synchronous and platform-agnostic; where iOS calls
+VideoToolbox or the Keychain, Android answers through the same C function
+names, implemented in `jni_bridge.c` on top of Kotlin:
+
+- **WXGF (HEVC) still decode — `xm_decode_wxgf_still`.** Rust parses the WeChat
+  container, validates the VPS/SPS/PPS and hands over the slice NAL units.
+  `WxgfStillDecoder` feeds them to `MediaCodec` (`video/hevc`), converts the
+  decoder's `YUV_420_888` image to RGB888 and scales it into the canvas bound
+  the Rust caller allows. The iOS implementation lives in
+  `rust/crates/protocol-bridge/src/wxgf_decode.c` and is only built for
+  ios/macos; the Android half of that contract is the C hook plus the Kotlin
+  class. `rust/crates/protocol-bridge/src/build.rs` is unchanged.
+- **Remembered session vault — `xm_vault_status|load|save|delete`.** The Rust
+  side (`session_vault.rs`) now compiles its "platform store" backend on
+  Android too. `AndroidKeystoreVault` generates a non-exportable AES-256-GCM
+  key in Android Keystore and stores the ciphertext in app-private
+  SharedPreferences under a per-slot key (`litetalk.vault.v1`). Return codes
+  match what the Rust mapping already understands from iOS (`-25300` missing,
+  `-26275` invalid). `LiteTalkApplication` installs the Context at startup; if
+  it is missing the vault reports unavailable instead of throwing.
+- **`xm_preview_picture`.** New C ABI entry (mirrored by
+  `XmNative.previewPicture`) so the future UI can ask the core for a preview
+  JPEG of arbitrary still bytes, WXGF included; the Rust side calls the same
+  `pictures::preview` the iOS app uses.
+
+Everything above is compile/link verified only — see "not verified" in Status.
 
 ## Compose surface (M0)
 
@@ -119,4 +152,6 @@ prove the JNI path, not to be the product UI.
 `docs/android/FEASIBILITY.md` holds the pre-change assessment: which parts are
 portable, which are iOS-only (Keychain, UNUserNotificationCenter, AVFoundation,
 App Intents, SwiftUI-specific presentation), and the risk table for the
-protocol core.
+protocol core. Its "iOS-only" list is being worked down: the Keychain and the
+VideoToolbox WXGF decoder now each have an Android implementation of the same
+host callback, as described above.

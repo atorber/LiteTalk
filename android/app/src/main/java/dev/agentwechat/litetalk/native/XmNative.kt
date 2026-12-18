@@ -25,4 +25,11 @@ object XmNative {
     /** Native ABI the shared library was built for. */
     @JvmStatic
     external fun buildTarget(): String
+
+    /**
+     * Preview JPEG for arbitrary still bytes (WXGF included). Empty when the
+     * Rust core recognises no previewable format.
+     */
+    @JvmStatic
+    external fun previewPicture(input: ByteArray): ByteArray?
 }

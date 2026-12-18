@@ -872,6 +872,30 @@ pub unsafe extern "C" fn xm_demo_picture(output: *mut u8, capacity: usize) -> us
     unsafe { export(pictures::fixture_preview(), output, capacity) }
 }
 
+/// Decode an already downloaded still, including the WXGF/HEVC variant, into a
+/// small JPEG preview. Local only: the HEVC still is handed to the platform
+/// decoder through `xm_decode_wxgf_still`, which each app supplies.
+///
+/// Returns zero on error, otherwise the JPEG length. When the result exceeds
+/// `capacity` nothing is written and the required length is still returned.
+///
+/// # Safety
+/// Non-null input must be readable for input_len bytes and non-null output
+/// writable for capacity bytes.
+#[no_mangle]
+pub unsafe extern "C" fn xm_preview_picture(
+    input: *const u8,
+    input_len: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> usize {
+    if input.is_null() || input_len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(input, input_len) };
+    unsafe { export(pictures::preview(bytes), output, capacity) }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredCommand {

@@ -31,7 +31,10 @@ pub(crate) trait Backend: Send + Sync {
 
 struct Platform;
 
-#[cfg(target_os = "ios")]
+// iOS and Android both host the vault in the platform keystore: Security.framework
+// here, a Keystore-sealed preference store behind the JNI shim. The C ABI is the
+// same, so the codes below are the ones Android returns too.
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod apple {
     use super::*;
 
@@ -85,7 +88,7 @@ mod apple {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Backend for Platform {
     fn status(&self, _: &[u8; 64]) -> Result<(), VaultError> {
         Err(VaultError::Missing)
