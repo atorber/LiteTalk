@@ -72,6 +72,9 @@ private final class WorkspaceCallKitBridge {
         coordinator.onSetMuted = { [weak self] uuid, muted in
             self?.handleMuteFromCallKit(uuid: uuid, muted: muted)
         }
+        coordinator.onAudioSessionActivated = { [weak self] _ in
+            self?.workspace?.handleCallKitAudioActivated()
+        }
         syncIncomingCallState()
         armObservation()
         _ = workspace
@@ -196,6 +199,11 @@ extension NativeWorkspace {
     #if os(iOS)
     func ensureCallKitObserver() {
         WorkspaceCallKitBridge.forWorkspace(self).bindAndObserve()
+    }
+
+    func handleCallKitAudioActivated() {
+        guard let call = voiceDisplay, call.phase == .ready else { return }
+        voiceAudio.handleCallKitAudioActivated(playbackMuted: call.playbackMuted)
     }
 
     private func callKitUUID(for callID: String) -> UUID {
@@ -499,6 +507,8 @@ extension NativeWorkspace {
                 displayName: name,
                 hasVideo: video
             )
+        } else if conferenceGroup == nil {
+            LocalCallKitCoordinator.shared.requestAnswerCall(uuid: cxUUID)
         }
         voiceDisplay = .init(id: id, name: name, outgoing: outgoing, video: video, directPeer: directPeer,
                              conferenceGroup: conferenceGroup, speakerEnabled: video, invitedMembers: initialInvitees)
@@ -627,13 +637,19 @@ extension NativeWorkspace {
                     backgroundAudioKeepAlive.stop()
                     voiceAudio.setSpeakerEnabled(voiceDisplay?.speakerEnabled ?? false)
                     try voiceAudio.startDuplex(using: port)
+                    let unmuted = voiceAudio.mute(false)
+                    voiceDisplay?.muted = !unmuted
                     voiceDisplay?.phase = .ready
                     LocalCallKitCoordinator.shared.reportConnected(uuid: callKitUUID(for: id))
+                    LocalCallKitCoordinator.shared.reportMuted(!unmuted, uuid: callKitUUID(for: id))
                     if voiceDisplay?.video == true {
                         if let group = voiceDisplay?.conferenceGroup {
                             await startConferenceVideo(id: id, group: group, owner: owner, request: request, generation: generation)
                         } else {
                             await startCallVideo(id: id, owner: owner, request: request, generation: generation)
+                            if unmuted {
+                                cameraPort?.updateMic(true)
+                            }
                         }
                     }
                 } catch {
@@ -680,9 +696,14 @@ extension NativeWorkspace {
         voiceDisplay?.endRequested = true
         observeTerminalReceipt(.endRequested, id: id)
         let reply = try? await owner.call(["action":"end_voice_call", "generation":generation, "id":id])
-        guard link === owner, receptionGeneration == generation, voiceDisplay?.id == id,
-              reply?.kind == "voice_call", let receipt = reply?.voiceCall, receipt.id == id else { return }
-        observeTerminalReceipt(receipt.terminalReceipt, id: id)
+        guard reply?.kind == "voice_call", let receipt = reply?.voiceCall, receipt.id == id else { return }
+        if let terminal = receipt.terminalReceipt, terminal.valid {
+            if link === owner, receptionGeneration == generation, voiceDisplay?.id == id {
+                observeTerminalReceipt(terminal, id: id)
+            } else {
+                recordTerminalReceipt(terminal, id: id)
+            }
+        }
         if receipt.phase.terminal { recordCallPhase(receipt.phase, id: id) }
     }
 
@@ -1091,10 +1112,9 @@ extension NativeWorkspace {
         #endif
         guard !reportedCallRecovery, voiceDisplay == nil,
               let now = UInt64(exactly: Date().timeIntervalSince1970.rounded(.down)),
-              (try? callActionJournal().hasUnconfirmed(now: now)) == true else { return }
+              let notice = try? callActionJournal().acknowledgeInterrupted(now: now) else { return }
         reportedCallRecovery = true
-        let step = try? callActionJournal().interruptedTerminal(now: now)
-        callActionNotice = step?.title ?? AppLanguage.text("有一通本机通话的结果未确认，不会自动重试。")
+        callActionNotice = notice.terminal?.title ?? AppLanguage.text("有一通本机通话的结果未确认，不会自动重试。")
     }
 
     private func recordTerminalReceipt(_ receipt: CallTerminalReceipt, id: String) {

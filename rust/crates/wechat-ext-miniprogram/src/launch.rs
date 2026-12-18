@@ -112,6 +112,20 @@ impl MiniProgramLaunchContext {
         (final_route, query)
     }
 
+    /// Resolve route & query against `config`, falling back to `config.normalized_entry_page()`
+    /// while preserving query parameters if the requested route does not exist in `config`.
+    pub fn resolved_route_and_query_for_config(
+        &self,
+        config: &crate::wxapkg::AppConfig,
+    ) -> (String, BTreeMap<String, String>) {
+        let fallback = config.normalized_entry_page();
+        let (route, query) = self.resolved_route_and_query(&fallback);
+        if !config.contains_route(&route) && !fallback.is_empty() {
+            return (fallback, query);
+        }
+        (route, query)
+    }
+
     /// Extract launch context from a WeChat chat `<appmsg>` node (subtype 33 or 36).
     pub fn from_chat_appmsg(
         app: Node<'_, '_>,

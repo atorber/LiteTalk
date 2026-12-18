@@ -742,7 +742,9 @@ struct FinderCreatorProfilePayload: Codable, Sendable, Equatable {
 }
 
 struct FinderPreparedVideoPayload: Codable, Sendable {
-    let localPath: String
+    var localPath: String? = nil
+    var normalizedUrl: String? = nil
+    var keystreamBase64: String? = nil
 }
 
 struct FinderCommentPayload: Codable, Sendable, Identifiable, Equatable {

@@ -17,7 +17,7 @@ final class LocalCallKitCoordinator: NSObject, CXProviderDelegate {
 
     private static let enabledDefaultsKey = "xm.callkit.enabled"
 
-    var enabled: Bool = UserDefaults.standard.object(forKey: enabledDefaultsKey) as? Bool ?? true {
+    var enabled: Bool = UserDefaults.standard.object(forKey: enabledDefaultsKey) as? Bool ?? false {
         didSet {
             UserDefaults.standard.set(enabled, forKey: Self.enabledDefaultsKey)
             if !enabled, let active = activeCallUUID {
@@ -29,11 +29,13 @@ final class LocalCallKitCoordinator: NSObject, CXProviderDelegate {
     @ObservationIgnored var onAnswerCall: ((UUID) -> Void)?
     @ObservationIgnored var onEndCall: ((UUID) -> Void)?
     @ObservationIgnored var onSetMuted: ((UUID, Bool) -> Void)?
+    @ObservationIgnored var onAudioSessionActivated: ((AVAudioSession) -> Void)?
 
     @ObservationIgnored private let provider: CXProvider
     @ObservationIgnored private let callController = CXCallController()
     @ObservationIgnored private(set) var activeCallUUID: UUID?
     @ObservationIgnored private var outgoingCallUUIDs: Set<UUID> = []
+    @ObservationIgnored private var pendingAppAnswerUUIDs: Set<UUID> = []
     @ObservationIgnored private var pendingAppEndUUIDs: Set<UUID> = []
     @ObservationIgnored private var pendingAppMuteUUIDs: Set<UUID> = []
 
@@ -125,11 +127,25 @@ final class LocalCallKitCoordinator: NSObject, CXProviderDelegate {
 
     func reportEnded(uuid: UUID) {
         outgoingCallUUIDs.remove(uuid)
+        pendingAppAnswerUUIDs.remove(uuid)
         pendingAppEndUUIDs.remove(uuid)
         pendingAppMuteUUIDs.remove(uuid)
         guard activeCallUUID == uuid else { return }
         activeCallUUID = nil
         provider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+    }
+
+    func requestAnswerCall(uuid: UUID) {
+        guard enabled, activeCallUUID == uuid, !outgoingCallUUIDs.contains(uuid) else { return }
+        pendingAppAnswerUUIDs.insert(uuid)
+        let answerAction = CXAnswerCallAction(call: uuid)
+        callController.request(CXTransaction(action: answerAction)) { [weak self] error in
+            if error != nil {
+                Task { @MainActor in
+                    self?.pendingAppAnswerUUIDs.remove(uuid)
+                }
+            }
+        }
     }
 
     func requestEndCall(uuid: UUID) {
@@ -162,23 +178,34 @@ final class LocalCallKitCoordinator: NSObject, CXProviderDelegate {
 
     // MARK: - CXProviderDelegate
 
+    nonisolated private static func configureCallKitAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+    }
+
     nonisolated func providerDidReset(_ provider: CXProvider) {
         Task { @MainActor in
             self.activeCallUUID = nil
             self.outgoingCallUUIDs.removeAll()
+            self.pendingAppAnswerUUIDs.removeAll()
             self.pendingAppEndUUIDs.removeAll()
             self.pendingAppMuteUUIDs.removeAll()
         }
     }
 
     nonisolated func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        Self.configureCallKitAudioSession()
         action.fulfill()
     }
 
     nonisolated func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        Self.configureCallKitAudioSession()
         let uuid = action.callUUID
         Task { @MainActor in
-            self.onAnswerCall?(uuid)
+            let fromApp = self.pendingAppAnswerUUIDs.remove(uuid) != nil
+            if !fromApp {
+                self.onAnswerCall?(uuid)
+            }
         }
         action.fulfill()
     }
@@ -188,6 +215,7 @@ final class LocalCallKitCoordinator: NSObject, CXProviderDelegate {
         Task { @MainActor in
             let fromApp = self.pendingAppEndUUIDs.remove(uuid) != nil
             self.outgoingCallUUIDs.remove(uuid)
+            self.pendingAppAnswerUUIDs.remove(uuid)
             self.pendingAppMuteUUIDs.remove(uuid)
             if self.activeCallUUID == uuid {
                 self.activeCallUUID = nil
@@ -212,7 +240,9 @@ final class LocalCallKitCoordinator: NSObject, CXProviderDelegate {
     }
 
     nonisolated func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
-        // Audio routing and duplex unit lifecycle remain managed by CallDeviceAudio.
+        Task { @MainActor in
+            self.onAudioSessionActivated?(audioSession)
+        }
     }
 
     nonisolated func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {

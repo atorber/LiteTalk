@@ -10,6 +10,300 @@ import UniformTypeIdentifiers
 
 // MARK: - 1. 视频号浏览与搜索
 
+struct FinderStreamError: Error {
+    let message: String
+}
+
+final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate, @unchecked Sendable {
+    private struct ActiveRequest {
+        let loadingRequest: AVAssetResourceLoadingRequest
+        var offset: Int64
+    }
+
+    let workQueue = DispatchQueue(label: "dev.agentwechat.xiaomei.finder-stream")
+    private lazy var opQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        q.underlyingQueue = workQueue
+        return q
+    }()
+    private lazy var session: URLSession = {
+        URLSession(configuration: .ephemeral, delegate: self, delegateQueue: opQueue)
+    }()
+
+    private let remoteURL: URL
+    private let totalLength: Int64
+    private let supportsRanges: Bool
+    private let initialChunk: Data
+    private let keystream: Data?
+    private var activeRequests: [Int: ActiveRequest] = [:]
+    private var tasksById: [Int: URLSessionDataTask] = [:]
+    private var invalidated = false
+
+    private init(
+        remoteURL: URL,
+        totalLength: Int64,
+        supportsRanges: Bool,
+        initialChunk: Data,
+        keystream: Data?
+    ) {
+        self.remoteURL = remoteURL
+        self.totalLength = totalLength
+        self.supportsRanges = supportsRanges
+        self.initialChunk = initialChunk
+        self.keystream = keystream
+        super.init()
+        _ = session
+    }
+
+    static func prepare(
+        workspace: NativeWorkspace,
+        mediaUrl: String,
+        decodeKey: String
+    ) async -> Result<(AVPlayer, FinderVideoStreamLoader), FinderStreamError> {
+        let keyReply = await workspace.callMobileFeature("finder_prefix_keystream", params: [
+            "media_url": mediaUrl,
+            "decode_key": decodeKey,
+        ])
+        let remoteURL: URL
+        let keystream: Data?
+        switch keyReply {
+        case .success(let reply):
+            guard let raw = reply.finderVideo?.normalizedUrl, let url = URL(string: raw) else {
+                return .failure(FinderStreamError(message: AppLanguage.text("视频地址无效")))
+            }
+            remoteURL = url
+            if let b64 = reply.finderVideo?.keystreamBase64, !b64.isEmpty {
+                keystream = Data(base64Encoded: b64)
+            } else {
+                keystream = nil
+            }
+        case .failure(let err):
+            return .failure(FinderStreamError(message: MobileFeatureError.friendly(err.message) ?? err.message))
+        }
+
+        var probeReq = URLRequest(url: remoteURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        probeReq.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+        probeReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        probeReq.setValue("MicroMessenger/8.0.81 CFNetwork Darwin", forHTTPHeaderField: "User-Agent")
+        probeReq.setValue("https://channels.weixin.qq.com/", forHTTPHeaderField: "Referer")
+
+        let probeData: Data
+        let httpResp: HTTPURLResponse
+        do {
+            let (data, response) = try await URLSession.shared.data(for: probeReq)
+            guard let resp = response as? HTTPURLResponse else {
+                return .failure(FinderStreamError(message: AppLanguage.text("视频下载失败")))
+            }
+            probeData = data
+            httpResp = resp
+        } catch is CancellationError {
+            return .failure(FinderStreamError(message: AppLanguage.text("视频加载已取消")))
+        } catch {
+            return .failure(FinderStreamError(message: "\(AppLanguage.text("视频下载失败")): \(error.localizedDescription)"))
+        }
+
+        guard (200...299).contains(httpResp.statusCode) else {
+            return .failure(FinderStreamError(message: "\(AppLanguage.text("视频下载失败")) (\(httpResp.statusCode))"))
+        }
+        if let xErrno = httpResp.value(forHTTPHeaderField: "x-errno")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !xErrno.isEmpty, xErrno != "0" {
+            return .failure(FinderStreamError(message: "视频下载受限 (x-errno=\(xErrno))"))
+        }
+
+        let supportsRanges = httpResp.statusCode == 206
+        let totalLength = parseTotalLength(httpResp, fallbackCount: Int64(probeData.count))
+        var decryptedProbe = probeData
+        var activeKeystream: Data? = nil
+        if let ks = keystream, !ks.isEmpty, !looksLikeMp4Header(probeData) {
+            let n = min(decryptedProbe.count, ks.count)
+            for i in 0..<n {
+                decryptedProbe[i] ^= ks[i]
+            }
+            activeKeystream = ks
+        }
+        guard decryptedProbe.count >= 16,
+              !looksLikeHtmlOrTextError(decryptedProbe),
+              looksLikePlayableVideoContainer(decryptedProbe) else {
+            return .failure(FinderStreamError(message: AppLanguage.text("视频解密校验失败（链接可能已过期）")))
+        }
+
+        let loader = FinderVideoStreamLoader(
+            remoteURL: remoteURL,
+            totalLength: totalLength,
+            supportsRanges: supportsRanges,
+            initialChunk: decryptedProbe,
+            keystream: activeKeystream
+        )
+        let customURL = URL(string: "xm-finder-stream://video/\(UUID().uuidString).mp4")!
+        let asset = AVURLAsset(url: customURL)
+        asset.resourceLoader.setDelegate(loader, queue: loader.workQueue)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 6
+        let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = true
+        return .success((player, loader))
+    }
+
+    func invalidate() {
+        workQueue.async { [weak self] in
+            guard let self, !self.invalidated else { return }
+            self.invalidated = true
+            for task in self.tasksById.values {
+                task.cancel()
+            }
+            self.tasksById.removeAll()
+            for req in self.activeRequests.values where !req.loadingRequest.isFinished {
+                req.loadingRequest.finishLoading(with: URLError(.cancelled))
+            }
+            self.activeRequests.removeAll()
+            self.session.invalidateAndCancel()
+        }
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        if invalidated { return false }
+        if let info = loadingRequest.contentInformationRequest {
+            info.contentType = UTType.mpeg4Movie.identifier
+            info.contentLength = totalLength
+            info.isByteRangeAccessSupported = supportsRanges
+        }
+        guard let dataRequest = loadingRequest.dataRequest else {
+            loadingRequest.finishLoading()
+            return true
+        }
+
+        let reqOffset = dataRequest.currentOffset
+        if !dataRequest.requestsAllDataToEndOfResource,
+           reqOffset >= 0,
+           reqOffset + Int64(dataRequest.requestedLength) <= Int64(initialChunk.count) {
+            let start = Int(reqOffset)
+            let end = start + dataRequest.requestedLength
+            dataRequest.respond(with: initialChunk.subdata(in: start..<end))
+            loadingRequest.finishLoading()
+            return true
+        }
+
+        var req = URLRequest(url: remoteURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.setValue("MicroMessenger/8.0.81 CFNetwork Darwin", forHTTPHeaderField: "User-Agent")
+        req.setValue("https://channels.weixin.qq.com/", forHTTPHeaderField: "Referer")
+        if supportsRanges {
+            if dataRequest.requestsAllDataToEndOfResource {
+                req.setValue("bytes=\(reqOffset)-", forHTTPHeaderField: "Range")
+            } else {
+                let endOffset = reqOffset + Int64(dataRequest.requestedLength) - 1
+                req.setValue("bytes=\(reqOffset)-\(endOffset)", forHTTPHeaderField: "Range")
+            }
+        }
+
+        let task = session.dataTask(with: req)
+        let startOffset = supportsRanges ? reqOffset : 0
+        activeRequests[task.taskIdentifier] = ActiveRequest(loadingRequest: loadingRequest, offset: startOffset)
+        tasksById[task.taskIdentifier] = task
+        task.resume()
+        return true
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest: AVAssetResourceLoadingRequest
+    ) {
+        if let match = activeRequests.first(where: { $0.value.loadingRequest === loadingRequest }) {
+            let taskId = match.key
+            activeRequests.removeValue(forKey: taskId)
+            tasksById.removeValue(forKey: taskId)?.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard !invalidated, let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            if let req = activeRequests.removeValue(forKey: dataTask.taskIdentifier), !req.loadingRequest.isFinished {
+                req.loadingRequest.finishLoading(with: URLError(.badServerResponse))
+            }
+            tasksById.removeValue(forKey: dataTask.taskIdentifier)
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !invalidated, var req = activeRequests[dataTask.taskIdentifier] else { return }
+        var out = data
+        if let ks = keystream, req.offset < Int64(ks.count) {
+            let count = out.count
+            for i in 0..<count {
+                let globalIdx = req.offset + Int64(i)
+                if globalIdx >= 0 && globalIdx < Int64(ks.count) {
+                    out[i] ^= ks[Int(globalIdx)]
+                } else {
+                    break
+                }
+            }
+        }
+        req.offset += Int64(out.count)
+        activeRequests[dataTask.taskIdentifier] = req
+        req.loadingRequest.dataRequest?.respond(with: out)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        tasksById.removeValue(forKey: task.taskIdentifier)
+        guard let req = activeRequests.removeValue(forKey: task.taskIdentifier),
+              !req.loadingRequest.isFinished else { return }
+        if let error {
+            req.loadingRequest.finishLoading(with: error)
+        } else {
+            req.loadingRequest.finishLoading()
+        }
+    }
+
+    private static func parseTotalLength(_ response: HTTPURLResponse, fallbackCount: Int64) -> Int64 {
+        if let range = response.value(forHTTPHeaderField: "Content-Range"),
+           let slash = range.lastIndex(of: "/") {
+            let totalStr = range[range.index(after: slash)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if let total = Int64(totalStr), total > 0 {
+                return total
+            }
+        }
+        if response.expectedContentLength > 0 {
+            return response.expectedContentLength
+        }
+        return fallbackCount
+    }
+
+    private static func looksLikeMp4Header(_ data: Data) -> Bool {
+        guard data.count >= 12 else { return false }
+        let box = String(bytes: data[4..<8], encoding: .ascii) ?? ""
+        return ["ftyp", "moov", "mdat", "wide", "free", "skip", "styp", "pdin", "uuid"].contains(box)
+    }
+
+    private static func looksLikePlayableVideoContainer(_ data: Data) -> Bool {
+        if looksLikeMp4Header(data) { return true }
+        guard data.count >= 16 else { return false }
+        if data.starts(with: [0x46, 0x4c, 0x56, 0x01]) { return true }
+        if data.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) { return true }
+        if data.count > 188 && data[0] == 0x47 && data[188] == 0x47 { return true }
+        return false
+    }
+
+    private static func looksLikeHtmlOrTextError(_ data: Data) -> Bool {
+        let sample = data.prefix(96)
+        guard let raw = String(data: sample, encoding: .utf8) else { return false }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return s.hasPrefix("<html") || s.hasPrefix("<!doc") || s.hasPrefix("<?xml")
+            || s.hasPrefix("{\"err") || s.hasPrefix("error")
+    }
+}
+
 private let finderGreen = Color(red: 0.03, green: 0.76, blue: 0.38)
 
 private func finderDurationText(_ secs: UInt32) -> String {
@@ -777,6 +1071,7 @@ struct FinderVideoDetailSheet: View {
     @State private var favDelta = 0
     @State private var loading = true
     @State private var player: AVPlayer?
+    @State private var streamLoader: FinderVideoStreamLoader?
     @State private var errorMessage: String?
     @State private var statusMessage: String?
     @State private var showComments = false
@@ -869,7 +1164,12 @@ struct FinderVideoDetailSheet: View {
                 }
             }
             .task { await prepare() }
-            .onDisappear { player?.pause() }
+            .onDisappear {
+                player?.pause()
+                player = nil
+                streamLoader?.invalidate()
+                streamLoader = nil
+            }
             .sheet(isPresented: $showComments) {
                 FinderCommentsSheet(feed: feed, workspace: workspace)
             }
@@ -879,6 +1179,10 @@ struct FinderVideoDetailSheet: View {
     private func prepare() async {
         loading = true
         errorMessage = nil
+        player?.pause()
+        player = nil
+        streamLoader?.invalidate()
+        streamLoader = nil
         defer { loading = false }
         guard let workspace, workspace.phase == .connected else {
             errorMessage = AppLanguage.text("连接微信账号后可播放视频号视频。")
@@ -886,20 +1190,18 @@ struct FinderVideoDetailSheet: View {
         }
         var firstErr: String?
         if let mediaUrl = feed.mediaUrl, !mediaUrl.isEmpty {
-            switch await workspace.callMobileFeature("finder_prepare_video", params: [
-                "media_url": mediaUrl,
-                "decode_key": feed.decodeKey ?? "",
-            ]) {
-            case .success(let reply):
-                if let path = reply.finderVideo?.localPath, !path.isEmpty {
-                    let p = AVPlayer(url: URL(fileURLWithPath: path))
-                    player = p
-                    p.play()
-                    return
-                }
-                firstErr = AppLanguage.text("视频准备失败，请重试")
+            switch await FinderVideoStreamLoader.prepare(
+                workspace: workspace,
+                mediaUrl: mediaUrl,
+                decodeKey: feed.decodeKey ?? ""
+            ) {
+            case .success(let (p, loader)):
+                streamLoader = loader
+                player = p
+                p.play()
+                return
             case .failure(let err):
-                firstErr = MobileFeatureError.friendly(err.message) ?? err.message
+                firstErr = err.message
             }
         }
         if let oid = UInt64(feed.objectId), oid != 0 {
@@ -914,19 +1216,18 @@ struct FinderVideoDetailSheet: View {
             if case .success(let detailReply) = await workspace.callMobileFeature("finder_action", params: detailParams),
                let refreshed = detailReply.finder?.feeds.first,
                let freshUrl = refreshed.mediaUrl, !freshUrl.isEmpty {
-                switch await workspace.callMobileFeature("finder_prepare_video", params: [
-                    "media_url": freshUrl,
-                    "decode_key": refreshed.decodeKey ?? "",
-                ]) {
-                case .success(let reply):
-                    if let path = reply.finderVideo?.localPath, !path.isEmpty {
-                        let p = AVPlayer(url: URL(fileURLWithPath: path))
-                        player = p
-                        p.play()
-                        return
-                    }
+                switch await FinderVideoStreamLoader.prepare(
+                    workspace: workspace,
+                    mediaUrl: freshUrl,
+                    decodeKey: refreshed.decodeKey ?? ""
+                ) {
+                case .success(let (p, loader)):
+                    streamLoader = loader
+                    player = p
+                    p.play()
+                    return
                 case .failure(let err):
-                    errorMessage = MobileFeatureError.friendly(err.message) ?? err.message
+                    errorMessage = err.message
                     return
                 }
             }

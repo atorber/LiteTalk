@@ -662,6 +662,7 @@ private struct TopStoryImmersiveVideoPage: View {
     let onOpenDetail: () -> Void
 
     @State private var player: AVPlayer?
+    @State private var streamLoader: FinderVideoStreamLoader?
     @State private var isPlaying = false
     @State private var loading = false
     @State private var errorText: String?
@@ -830,6 +831,9 @@ private struct TopStoryImmersiveVideoPage: View {
         }
         .onDisappear {
             player?.pause()
+            player = nil
+            streamLoader?.invalidate()
+            streamLoader = nil
             isPlaying = false
         }
     }
@@ -842,6 +846,8 @@ private struct TopStoryImmersiveVideoPage: View {
         }
         loading = true
         errorText = nil
+        streamLoader?.invalidate()
+        streamLoader = nil
         defer { loading = false }
 
         if let feed = item.finderFeed {
@@ -851,12 +857,16 @@ private struct TopStoryImmersiveVideoPage: View {
             }
             var firstErr: String?
             if let mediaUrl = feed.mediaUrl, !mediaUrl.isEmpty {
-                switch await tryPrepare(workspace: workspace, mediaUrl: mediaUrl, decodeKey: feed.decodeKey ?? "") {
-                case .success(let path):
-                    startPlayer(with: URL(fileURLWithPath: path))
+                switch await FinderVideoStreamLoader.prepare(
+                    workspace: workspace,
+                    mediaUrl: mediaUrl,
+                    decodeKey: feed.decodeKey ?? ""
+                ) {
+                case .success(let (p, loader)):
+                    startPlayer(p, loader: loader)
                     return
-                case .failure(let msg):
-                    firstErr = msg.message
+                case .failure(let err):
+                    firstErr = err.message
                 }
             }
             if let oid = UInt64(feed.objectId), oid != 0 {
@@ -871,12 +881,16 @@ private struct TopStoryImmersiveVideoPage: View {
                 if case .success(let detailReply) = await workspace.callMobileFeature("finder_action", params: detailParams),
                    let refreshed = detailReply.finder?.feeds.first,
                    let freshUrl = refreshed.mediaUrl, !freshUrl.isEmpty {
-                    switch await tryPrepare(workspace: workspace, mediaUrl: freshUrl, decodeKey: refreshed.decodeKey ?? "") {
-                    case .success(let path):
-                        startPlayer(with: URL(fileURLWithPath: path))
+                    switch await FinderVideoStreamLoader.prepare(
+                        workspace: workspace,
+                        mediaUrl: freshUrl,
+                        decodeKey: refreshed.decodeKey ?? ""
+                    ) {
+                    case .success(let (p, loader)):
+                        startPlayer(p, loader: loader)
                         return
-                    case .failure(let msg):
-                        errorText = msg.message
+                    case .failure(let err):
+                        errorText = err.message
                         return
                     }
                 }
@@ -902,8 +916,8 @@ private struct TopStoryImmersiveVideoPage: View {
         errorText = String(localized: "点击打开原视频页面")
     }
 
-    private func startPlayer(with url: URL) {
-        let p = AVPlayer(url: url)
+    private func startPlayer(_ p: AVPlayer, loader: FinderVideoStreamLoader?) {
+        streamLoader = loader
         player = p
         if isActive {
             p.play()
@@ -911,24 +925,9 @@ private struct TopStoryImmersiveVideoPage: View {
         }
     }
 
-    private func tryPrepare(workspace: NativeWorkspace, mediaUrl: String, decodeKey: String) async -> Result<String, TopStoryPrepareError> {
-        switch await workspace.callMobileFeature("finder_prepare_video", params: [
-            "media_url": mediaUrl,
-            "decode_key": decodeKey,
-        ]) {
-        case .success(let reply):
-            if let path = reply.finderVideo?.localPath, !path.isEmpty {
-                return .success(path)
-            }
-            return .failure(TopStoryPrepareError(message: String(localized: "视频解密或下载失败")))
-        case .failure(let err):
-            return .failure(TopStoryPrepareError(message: MobileFeatureError.friendly(err.message) ?? err.message))
-        }
+    private func startPlayer(with url: URL) {
+        startPlayer(AVPlayer(url: url), loader: nil)
     }
-}
-
-private struct TopStoryPrepareError: Error {
-    let message: String
 }
 
 

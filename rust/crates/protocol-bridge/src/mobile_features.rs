@@ -74,7 +74,9 @@ fn classify_mobile_error(error: anyhow::Error) -> MobileFeatureError {
     MobileFeatureError::Detail(msg)
 }
 
-const FINDER_VIDEO_MAX_BYTES: usize = 160 * 1024 * 1024;
+const FINDER_VIDEO_MAX_BYTES: usize = 1024 * 1024 * 1024;
+const FINDER_VIDEO_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const FINDER_VIDEO_PREFIX_LEN: usize = 131_072;
 
 fn normalize_finder_video_url(media_url: &str) -> Result<reqwest::Url, MobileFeatureError> {
     let mut url = reqwest::Url::parse(media_url.trim())
@@ -135,9 +137,61 @@ fn looks_like_html_or_text_error(bytes: &[u8]) -> bool {
     })
 }
 
+fn decrypt_and_validate_finder_prefix(prefix: &mut [u8], key: Option<u64>) -> Result<(), MobileFeatureError> {
+    if prefix.len() < 256 {
+        return Err(MobileFeatureError::Detail("视频内容为空".into()));
+    }
+    if let Some(seed) = key {
+        if !looks_like_mp4_header(prefix) {
+            let stream = wechat_media::channels::channels_prefix_keystream(seed);
+            wechat_media::channels::apply_channels_prefix(prefix, 0, &stream);
+        }
+    }
+    if looks_like_html_or_text_error(prefix) || !looks_like_playable_video_container(prefix) {
+        return Err(MobileFeatureError::Detail("视频解密校验失败（链接可能已过期）".into()));
+    }
+    Ok(())
+}
+
+fn prune_finder_video_cache(dir: &std::path::Path, max_total_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("part") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if path.extension().and_then(|s| s.to_str()) != Some("mp4") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total = total.saturating_add(len);
+            files.push((path, len, modified));
+        }
+    }
+    if total <= max_total_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, t)| *t);
+    for (path, len, _) in files {
+        if total <= max_total_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 /// Download a Finder (视频号) MP4, decrypt its ISAAC64-XOR prefix when a `decode_key` is given,
 /// and return a local temporary file path playable by AVPlayer.
 async fn prepare_finder_video(media_url: &str, decode_key: Option<&str>) -> Result<String, MobileFeatureError> {
+    use std::io::Write;
+
     let url = normalize_finder_video_url(media_url)?;
     let normalized_str = url.as_str().to_owned();
     let key = decode_key
@@ -168,12 +222,13 @@ async fn prepare_finder_video(media_url: &str, decode_key: Option<&str>) -> Resu
         }
         let _ = std::fs::remove_file(&path);
     }
+    prune_finder_video_cache(&dir, FINDER_VIDEO_CACHE_MAX_BYTES);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(std::time::Duration::from_secs(45))
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|e| MobileFeatureError::Detail(e.to_string()))?;
-    let resp = client
+    let mut resp = client
         .get(url)
         .header("Accept-Encoding", "identity")
         .header("User-Agent", "MicroMessenger/8.0.81 CFNetwork Darwin")
@@ -196,30 +251,102 @@ async fn prepare_finder_video(media_url: &str, decode_key: Option<&str>) -> Resu
     if resp.content_length().is_some_and(|l| l as usize > FINDER_VIDEO_MAX_BYTES) {
         return Err(MobileFeatureError::Detail("视频文件过大".into()));
     }
-    let mut bytes = resp
-        .bytes()
+    let tmp = path.with_extension("part");
+    let _ = std::fs::remove_file(&tmp);
+    let mut prefix: Vec<u8> = Vec::with_capacity(FINDER_VIDEO_PREFIX_LEN.min(131_072));
+    let mut writer: Option<std::io::BufWriter<std::fs::File>> = None;
+    let mut total_bytes: usize = 0;
+
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| MobileFeatureError::Detail(format!("视频下载失败: {e}")))?
-        .to_vec();
-    if bytes.len() < 256 {
-        return Err(MobileFeatureError::Detail("视频内容为空".into()));
-    }
-    if bytes.len() > FINDER_VIDEO_MAX_BYTES {
-        return Err(MobileFeatureError::Detail("视频文件过大".into()));
-    }
-    if let Some(seed) = key {
-        if !looks_like_mp4_header(&bytes) {
-            let stream = wechat_media::channels::channels_prefix_keystream(seed);
-            wechat_media::channels::apply_channels_prefix(&mut bytes, 0, &stream);
+        .map_err(|e| {
+            drop(writer.take());
+            let _ = std::fs::remove_file(&tmp);
+            MobileFeatureError::Detail(format!("视频下载失败: {e}"))
+        })?
+    {
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > FINDER_VIDEO_MAX_BYTES {
+            drop(writer.take());
+            let _ = std::fs::remove_file(&tmp);
+            return Err(MobileFeatureError::Detail("视频文件过大".into()));
+        }
+        if let Some(w) = writer.as_mut() {
+            if let Err(e) = w.write_all(&chunk) {
+                drop(writer.take());
+                let _ = std::fs::remove_file(&tmp);
+                return Err(MobileFeatureError::Detail(format!("写入失败: {e}")));
+            }
+            continue;
+        }
+        let need = FINDER_VIDEO_PREFIX_LEN.saturating_sub(prefix.len());
+        let take = need.min(chunk.len());
+        prefix.extend_from_slice(&chunk[..take]);
+        if prefix.len() >= FINDER_VIDEO_PREFIX_LEN {
+            decrypt_and_validate_finder_prefix(&mut prefix, key)?;
+            let file = std::fs::File::create(&tmp).map_err(|e| MobileFeatureError::Detail(format!("写入失败: {e}")))?;
+            let mut w = std::io::BufWriter::with_capacity(256 * 1024, file);
+            if let Err(e) = w.write_all(&prefix).and_then(|_| w.write_all(&chunk[take..])) {
+                drop(w);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(MobileFeatureError::Detail(format!("写入失败: {e}")));
+            }
+            prefix.clear();
+            writer = Some(w);
         }
     }
-    if looks_like_html_or_text_error(&bytes) || !looks_like_playable_video_container(&bytes) {
-        return Err(MobileFeatureError::Detail("视频解密校验失败（链接可能已过期）".into()));
+
+    if writer.is_none() {
+        decrypt_and_validate_finder_prefix(&mut prefix, key)?;
+        let file = std::fs::File::create(&tmp).map_err(|e| MobileFeatureError::Detail(format!("写入失败: {e}")))?;
+        let mut w = std::io::BufWriter::with_capacity(256 * 1024, file);
+        if let Err(e) = w.write_all(&prefix) {
+            drop(w);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(MobileFeatureError::Detail(format!("写入失败: {e}")));
+        }
+        writer = Some(w);
     }
-    let tmp = path.with_extension("part");
-    std::fs::write(&tmp, &bytes).map_err(|e| MobileFeatureError::Detail(format!("写入失败: {e}")))?;
-    std::fs::rename(&tmp, &path).map_err(|e| MobileFeatureError::Detail(format!("写入失败: {e}")))?;
+
+    if let Some(mut w) = writer {
+        if let Err(e) = w.flush() {
+            drop(w);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(MobileFeatureError::Detail(format!("写入失败: {e}")));
+        }
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        MobileFeatureError::Detail(format!("写入失败: {e}"))
+    })?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+pub(crate) fn finder_prefix_keystream_info(
+    media_url: &str,
+    decode_key: Option<&str>,
+) -> Result<Value, MobileFeatureError> {
+    use base64::Engine as _;
+
+    let url = normalize_finder_video_url(media_url)?;
+    let key = decode_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|k| *k != 0);
+    let keystream_b64 = key.map(|seed| {
+        let stream = wechat_media::channels::channels_prefix_keystream(seed);
+        let mut zeros = vec![0u8; 131_072];
+        wechat_media::channels::apply_channels_prefix(&mut zeros, 0, &stream);
+        base64::engine::general_purpose::STANDARD.encode(&zeros)
+    });
+    Ok(json!({
+        "finderVideo": {
+            "normalizedUrl": url.as_str(),
+            "keystreamBase64": keystream_b64,
+        }
+    }))
 }
 
 const EMOJI_SEARCH_MAX_BYTES: usize = 4 * 1024 * 1024 + 16;
@@ -899,6 +1026,11 @@ pub(crate) enum MobileFeatureCommand {
         text: Option<String>,
     },
     FinderPrepareVideo {
+        media_url: String,
+        #[serde(default)]
+        decode_key: Option<String>,
+    },
+    FinderPrefixKeystream {
         media_url: String,
         #[serde(default)]
         decode_key: Option<String>,
@@ -2355,6 +2487,9 @@ impl NativeSession {
                 let path = prepare_finder_video(&media_url, decode_key.as_deref()).await?;
                 Ok(json!({ "finderVideo": { "localPath": path } }))
             }
+            MobileFeatureCommand::FinderPrefixKeystream { media_url, decode_key } => {
+                finder_prefix_keystream_info(&media_url, decode_key.as_deref())
+            }
             MobileFeatureCommand::PrepareEmojiSticker {
                 md5,
                 url,
@@ -3158,5 +3293,52 @@ mod tests {
         assert!(looks_like_mp4_header(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"));
         assert!(!looks_like_mp4_header(b"<html><body>403</body></html>"));
         assert!(looks_like_html_or_text_error(b"  <html>Forbidden</html>"));
+
+        assert_eq!(FINDER_VIDEO_MAX_BYTES, 1024 * 1024 * 1024);
+        let mut plain_prefix = vec![0u8; 512];
+        plain_prefix[..12].copy_from_slice(b"\x00\x00\x00\x18ftypisom");
+        assert!(decrypt_and_validate_finder_prefix(&mut plain_prefix, Some(123456)).is_ok());
+
+        let mut encrypted = vec![0u8; 512];
+        encrypted[..12].copy_from_slice(b"\x00\x00\x00\x18ftypisom");
+        let stream = wechat_media::channels::channels_prefix_keystream(987654);
+        wechat_media::channels::apply_channels_prefix(&mut encrypted, 0, &stream);
+        assert!(decrypt_and_validate_finder_prefix(&mut encrypted, Some(987654)).is_ok());
+        assert!(looks_like_mp4_header(&encrypted));
+
+        let mut html_err = b"<html><body>expired</body></html>".to_vec();
+        html_err.resize(512, b' ');
+        assert!(decrypt_and_validate_finder_prefix(&mut html_err, None).is_err());
+    }
+
+    #[test]
+    fn finder_prefix_keystream_info_normalizes_and_derives_keystream_without_network() {
+        use base64::Engine as _;
+
+        let with_key = finder_prefix_keystream_info(
+            "http://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=abc",
+            Some("987654"),
+        )
+        .expect("trusted host with key");
+        assert_eq!(
+            with_key["finderVideo"]["normalizedUrl"],
+            "https://finder.video.qq.com/251/20302/stodownload?encfilekey=abc"
+        );
+        let b64 = with_key["finderVideo"]["keystreamBase64"]
+            .as_str()
+            .expect("base64 keystream");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        assert_eq!(raw.len(), 131_072);
+
+        let no_key = finder_prefix_keystream_info(
+            "https://finder.video.qq.com/video.mp4",
+            Some("0"),
+        )
+        .expect("zero key ok");
+        assert!(no_key["finderVideo"]["keystreamBase64"].is_null());
+
+        assert!(finder_prefix_keystream_info("https://evil.example.com/a.mp4", None).is_err());
     }
 }

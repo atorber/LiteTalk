@@ -3044,6 +3044,30 @@ impl XMNativeSession {
             feature, params, ..
         } = &request
         {
+            if feature.as_str() == "finder_prefix_keystream" {
+                let cmd = match crate::mobile_features::decode_mobile_command(feature, params.clone()) {
+                    Ok(cmd) => cmd,
+                    Err(err) => return session_problem(err),
+                };
+                if let crate::mobile_features::MobileFeatureCommand::FinderPrefixKeystream {
+                    media_url,
+                    decode_key,
+                } = cmd
+                {
+                    return match crate::mobile_features::finder_prefix_keystream_info(
+                        &media_url,
+                        decode_key.as_deref(),
+                    ) {
+                        Ok(val) => json!({"kind": "mobileFeature", "mobileFeature": val}),
+                        Err(crate::mobile_features::MobileFeatureError::Session(err)) => {
+                            session_problem(err)
+                        }
+                        Err(crate::mobile_features::MobileFeatureError::Detail(msg)) => {
+                            problem(&msg)
+                        }
+                    };
+                }
+            }
             if matches!(
                 feature.as_str(),
                 "migration_start" | "migration_poll" | "migration_cancel"
@@ -7927,6 +7951,7 @@ mod tests {
             (r#"{"action":"mobile_feature","generation":1,"feature":"text_status_icons","params":{}}"#, "text_status_icons"),
             (r#"{"action":"mobile_feature","generation":1,"feature":"ting_action","params":{"op":"discover"}}"#, "ting_action"),
             (r#"{"action":"mobile_feature","generation":1,"feature":"finder_action","params":{"op":"search","query":"test"}}"#, "finder_action"),
+            (r#"{"action":"mobile_feature","generation":1,"feature":"finder_prefix_keystream","params":{"media_url":"https://finder.video.qq.com/a.mp4","decode_key":"123"}}"#, "finder_prefix_keystream"),
             (r#"{"action":"mobile_feature","generation":1,"feature":"migration_inspect_qr","params":{"raw_uri":"weixin://dl/chatmigrate?ip=192.168.1.2&port=9900"}}"#, "migration_inspect_qr"),
             (r#"{"action":"mobile_feature","generation":1,"feature":"get_own_profile","params":{}}"#, "get_own_profile"),
             (r#"{"action":"mobile_feature","generation":1,"feature":"ext_device_action","params":{"op":"lock","device_type":14,"uuid":"u1"}}"#, "ext_device_action"),

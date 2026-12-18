@@ -228,11 +228,79 @@ impl AppConfig {
                 return trimmed;
             }
         }
-        self.pages
-            .first()
+        if let Some(first) = self
+            .pages
+            .iter()
             .map(|p| normalize_route(p))
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "pages/index/index".to_string())
+            .find(|p| !p.is_empty())
+        {
+            return first;
+        }
+        if let Some(first) = self
+            .page
+            .keys()
+            .map(|p| normalize_route(p))
+            .find(|p| !p.is_empty())
+        {
+            return first;
+        }
+        for sp in &self.sub_packages {
+            let root = sp.root.trim().trim_matches('/');
+            for p in &sp.pages {
+                let candidate = if root.is_empty() {
+                    normalize_route(p)
+                } else {
+                    normalize_route(&format!("{root}/{}", p.trim().trim_start_matches('/')))
+                };
+                if !candidate.is_empty() {
+                    return candidate;
+                }
+            }
+        }
+        "pages/index/index".to_string()
+    }
+
+    pub fn contains_route(&self, raw_route: &str) -> bool {
+        let norm = normalize_route(raw_route);
+        if norm.is_empty() {
+            return false;
+        }
+        if self.entry_page_path.is_none()
+            && self.pages.is_empty()
+            && self.page.is_empty()
+            && self.sub_packages.is_empty()
+        {
+            return true;
+        }
+        if self
+            .entry_page_path
+            .as_deref()
+            .map(normalize_route)
+            .as_deref()
+            == Some(norm.as_str())
+        {
+            return true;
+        }
+        if self.pages.iter().any(|p| normalize_route(p) == norm) {
+            return true;
+        }
+        if self.page.keys().any(|p| normalize_route(p) == norm) {
+            return true;
+        }
+        for sp in &self.sub_packages {
+            let root = sp.root.trim().trim_matches('/');
+            for p in &sp.pages {
+                let candidate = if root.is_empty() {
+                    normalize_route(p)
+                } else {
+                    normalize_route(&format!("{root}/{}", p.trim().trim_start_matches('/')))
+                };
+                if candidate == norm {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 

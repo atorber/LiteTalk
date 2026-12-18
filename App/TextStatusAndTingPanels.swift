@@ -2,10 +2,16 @@ import AVFoundation
 import CryptoKit
 import SwiftUI
 
+extension Notification.Name {
+    static let xmOwnTextStatusDidChange = Notification.Name("xm.ownTextStatusDidChange")
+}
+
 @MainActor
 struct TextStatusPanel: View {
     let workspace: NativeWorkspace?
     var store: DemoStore? = nil
+
+    private static var cachedIcons: [TextStatusIconPayload] = []
 
     @State private var currentOwnStatus: TextStatusSnapshotPayload?
     @State private var friendStatuses: [FriendTextStatusPayload] = []
@@ -24,9 +30,14 @@ struct TextStatusPanel: View {
     @State private var statusMessage: String?
     @State private var likedUsers: [TextStatusLikedUserPayload] = []
     @State private var loadingLikes = false
+    @State private var showLikesDetail = false
     @State private var filterSameStatusOnly = false
     @State private var selectedBackgroundId = "text_state_default_image_2"
     @State private var draftPoiName = ""
+    @State private var activePoiName = ""
+    @State private var composerSelection: TextStatusIconPayload?
+    @State private var showTopicPickerSheet = false
+    @State private var pickerComposerSelection: TextStatusIconPayload?
 
     private static let backgroundPresets: [(id: String, name: String, color: Color)] = [
         ("text_state_default_image_1", "静谧蓝", Color(red: 0.24, green: 0.49, blue: 0.78)),
@@ -68,9 +79,15 @@ struct TextStatusPanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                currentStatusCard
+                if ownStatusToShow != nil {
+                    currentStatusCard
+                } else {
+                    topicGridCard(onSelect: { icon in
+                        selectedIconId = icon.iconId
+                        composerSelection = icon
+                    })
+                }
                 friendsStatusSection
-                publishCard
 
                 if let statusMessage {
                     Text(statusMessage)
@@ -128,6 +145,56 @@ struct TextStatusPanel: View {
         .task { await load() }
         .sheet(item: $selectedFriendStatus) { item in
             friendStatusDetail(item)
+        }
+        .sheet(item: $composerSelection) { icon in
+            TextStatePublishComposerSheet(
+                icon: icon,
+                initialText: draftText,
+                initialBackgroundId: selectedBackgroundId,
+                initialPoiName: draftPoiName,
+                busy: $busy,
+                backgroundPresets: Self.backgroundPresets,
+                symbolAndColor: symbolAndColor(for:iconId:)
+            ) { text, bgId, poi in
+                await publish(iconId: icon.iconId, label: icon.label, description: text, backgroundId: bgId, poiName: poi)
+            }
+        }
+        .sheet(isPresented: $showTopicPickerSheet) {
+            NavigationStack {
+                ScrollView {
+                    topicGridCard(onSelect: { icon in
+                        selectedIconId = icon.iconId
+                        pickerComposerSelection = icon
+                    })
+                    .padding()
+                }
+                .background(Color(.systemGroupedBackground))
+                .navigationTitle(AppLanguage.text("设个状态"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(AppLanguage.text("取消")) { showTopicPickerSheet = false }
+                    }
+                }
+                .navigationDestination(isPresented: Binding(
+                    get: { pickerComposerSelection != nil },
+                    set: { if !$0 { pickerComposerSelection = nil } }
+                )) {
+                    if let icon = pickerComposerSelection {
+                        TextStatePublishComposerView(
+                            icon: icon,
+                            initialText: draftText,
+                            initialBackgroundId: selectedBackgroundId,
+                            initialPoiName: draftPoiName,
+                            busy: $busy,
+                            backgroundPresets: Self.backgroundPresets,
+                            symbolAndColor: symbolAndColor(for:iconId:)
+                        ) { text, bgId, poi in
+                            await publish(iconId: icon.iconId, label: icon.label, description: text, backgroundId: bgId, poiName: poi)
+                        }
+                    }
+                }
+            }
         }
         .sheet(item: $selectedHistoryItem) { item in
             NavigationStack {
@@ -237,36 +304,56 @@ struct TextStatusPanel: View {
         return nil
     }
 
+    private var selectedBackgroundColor: Color {
+        Self.backgroundPresets.first(where: { $0.id == selectedBackgroundId })?.color ?? Color(red: 0.12, green: 0.67, blue: 0.56)
+    }
+
     @ViewBuilder
     private var currentStatusCard: some View {
         if let status = ownStatusToShow {
             let label = status.topicTitle?.isEmpty == false ? (status.topicTitle ?? "") : resolvedIconLabel(forIconId: status.iconId)
             let style = symbolAndColor(for: label, iconId: status.iconId)
-            VStack(alignment: .leading, spacing: 12) {
-                Text(AppLanguage.text("当前状态"))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 14) {
+            let cardTint = Self.backgroundPresets.first(where: { $0.id == selectedBackgroundId })?.color ?? style.1
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .center, spacing: 14) {
                     Image(systemName: style.0)
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(.system(size: 28, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 52, height: 52)
-                        .background(style.1, in: Circle())
+                        .frame(width: 58, height: 58)
+                        .background(.white.opacity(0.22), in: Circle())
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(label).font(.headline)
+                        Text(label)
+                            .font(.title3.bold())
+                            .foregroundStyle(.white)
                         if !status.description.isEmpty && status.description != label {
-                            Text(status.description).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+                            Text(status.description)
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(3)
                         }
-                        if status.createTime > 0 {
-                            Text(Date(timeIntervalSince1970: TimeInterval(status.createTime)), format: .dateTime.month().day().hour().minute())
-                                .font(.caption).foregroundStyle(.tertiary)
+                        HStack(spacing: 8) {
+                            if !activePoiName.isEmpty {
+                                Label(activePoiName, systemImage: "mappin.and.ellipse")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.white.opacity(0.16), in: Capsule())
+                            }
+                            if status.createTime > 0 {
+                                Text(Date(timeIntervalSince1970: TimeInterval(status.createTime)), format: .dateTime.month().day().hour().minute())
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
                         }
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
-                HStack(spacing: 12) {
-                    if let workspace, workspace.phase == .connected, !status.statusId.isEmpty {
-                        Button {
+
+                if let workspace, workspace.phase == .connected, !status.statusId.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { showLikesDetail.toggle() }
+                        if showLikesDetail && likedUsers.isEmpty {
                             Task {
                                 loadingLikes = true
                                 defer { loadingLikes = false }
@@ -274,34 +361,85 @@ struct TextStatusPanel: View {
                                     "op": "likeds", "status_id": status.statusId,
                                 ]) {
                                     likedUsers = reply.textStatusSocial?.likeds ?? []
-                                    if likedUsers.isEmpty { statusMessage = AppLanguage.text("还没有人赞过这个状态") }
                                 }
                             }
-                        } label: {
-                            Label(AppLanguage.text("谁赞了我"), systemImage: "heart")
                         }
-                        .buttonStyle(.bordered)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "heart.fill")
+                                .font(.caption)
+                            Text(likedUsers.isEmpty ? AppLanguage.text("谁赞了我") : AppLanguage.text("\(likedUsers.count) 人赞过"))
+                                .font(.caption.weight(.medium))
+                            Image(systemName: showLikesDetail ? "chevron.up" : "chevron.down")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.white.opacity(0.16), in: Capsule())
                     }
-                    Button(AppLanguage.text("结束状态"), role: .destructive) {
+                    .buttonStyle(.plain)
+
+                    if showLikesDetail {
+                        if loadingLikes {
+                            ProgressView().tint(.white)
+                        } else if likedUsers.isEmpty {
+                            Text(AppLanguage.text("还没有人赞过这个状态"))
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.8))
+                        } else {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(likedUsers.enumerated()), id: \.offset) { _, u in
+                                    Text("♥ \(u.nickname)")
+                                        .font(.caption)
+                                        .foregroundStyle(.white.opacity(0.92))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        showTopicPickerSheet = true
+                    } label: {
+                        Text(AppLanguage.text("换个状态"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(.white.opacity(0.24), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+
+                    Button {
                         Task { await clearStatus() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if busy { ProgressView().tint(.white).scaleEffect(0.8) }
+                            Text(AppLanguage.text("结束状态"))
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.24), in: Capsule())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                     .disabled(busy)
                 }
-                .font(.subheadline.weight(.medium))
-                if loadingLikes {
-                    ProgressView()
-                } else if !likedUsers.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(likedUsers.enumerated()), id: \.offset) { _, u in
-                            Text("♥ \(u.nickname)").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
             }
-            .padding(14)
+            .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(
+                LinearGradient(
+                    colors: [cardTint, cardTint.opacity(0.76)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+            )
         }
     }
 
@@ -484,98 +622,76 @@ struct TextStatusPanel: View {
         }
     }
 
-    private var publishCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(AppLanguage.text("发布新状态"))
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(icons.isEmpty ? Self.fallbackIcons : icons) { icon in
-                        let selected = selectedIconId == icon.iconId
-                        Button {
-                            selectedIconId = icon.iconId
-                        } label: {
-                            Text(icon.label)
-                                .font(.subheadline)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(
-                                    selected ? Color.teal.opacity(0.2) : Color(.tertiarySystemFill),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(selected ? Color.teal : Color.primary)
-                        }
-                        .buttonStyle(.plain)
-                    }
+    private var groupedTopicSections: [(group: String, items: [TextStatusIconPayload])] {
+        let source = icons.isEmpty ? Self.fallbackIcons : icons
+        let order = ["心情想法", "心情", "工作学习", "工作", "学习", "活动", "休闲", "休息", "日常", "其他"]
+        var dict: [String: [TextStatusIconPayload]] = [:]
+        for item in source {
+            let g = item.groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized: String = {
+                switch g {
+                case "心情": return "心情想法"
+                case "工作", "学习": return "工作学习"
+                case "日常", "休闲": return "休息"
+                case "": return "其他"
+                default: return g
                 }
-            }
+            }()
+            dict[normalized, default: []].append(item)
+        }
+        return dict.keys.sorted { a, b in
+            let ia = order.firstIndex(of: a) ?? 999
+            let ib = order.firstIndex(of: b) ?? 999
+            if ia != ib { return ia < ib }
+            return a < b
+        }.map { ($0, dict[$0] ?? []) }
+    }
 
-            TextField(AppLanguage.text("此刻的想法（可选，最多 140 字）"), text: $draftText)
-                .textFieldStyle(.roundedBorder)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(AppLanguage.text("状态背景"))
+    private func topicGridCard(onSelect: @escaping (TextStatusIconPayload) -> Void) -> some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
+        return VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(AppLanguage.text("设个状态"))
+                    .font(.title3.bold())
+                Text(AppLanguage.text("选一个此刻的状态，24 小时内对朋友可见"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(Self.backgroundPresets, id: \.id) { preset in
-                            let isSelected = selectedBackgroundId == preset.id
+            }
+
+            ForEach(groupedTopicSections, id: \.group) { section in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(section.group)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: columns, spacing: 14) {
+                        ForEach(section.items) { icon in
+                            let style = symbolAndColor(for: icon.label, iconId: icon.iconId)
                             Button {
-                                selectedBackgroundId = preset.id
+                                onSelect(icon)
                             } label: {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(preset.color)
-                                        .frame(width: 14, height: 14)
-                                    Text(preset.name)
+                                VStack(spacing: 7) {
+                                    Image(systemName: style.0)
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 46, height: 46)
+                                        .background(style.1, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    Text(icon.label)
                                         .font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(
-                                    isSelected ? preset.color.opacity(0.18) : Color(.tertiarySystemFill),
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().stroke(isSelected ? preset.color : .clear, lineWidth: 1.2)
-                                )
-                                .foregroundStyle(isSelected ? preset.color : .primary)
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                     }
                 }
             }
-
-            HStack(spacing: 8) {
-                Image(systemName: "mappin.and.ellipse")
-                    .foregroundStyle(.secondary)
-                TextField(AppLanguage.text("所在位置（可选，如：咖啡馆 / 外滩）"), text: $draftPoiName)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            HStack {
-                Button(AppLanguage.text("设个状态")) {
-                    Task { await publish() }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.teal)
-                .disabled(busy)
-
-                Spacer()
-
-                Button(AppLanguage.text("结束当前状态"), role: .destructive) {
-                    Task { await clearStatus() }
-                }
-                .disabled(busy)
-            }
-            .font(.subheadline.weight(.medium))
         }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private func monthCard(_ bucket: MonthBucket) -> some View {
@@ -719,64 +835,102 @@ struct TextStatusPanel: View {
 
     private func load() async {
         guard let workspace, workspace.phase == .connected else {
-            icons = Self.fallbackIcons
+            icons = Self.cachedIcons.isEmpty ? Self.fallbackIcons : Self.cachedIcons
             return
+        }
+        if !Self.cachedIcons.isEmpty && icons.isEmpty {
+            icons = Self.cachedIcons
         }
         loading = true
         statusMessage = nil
         defer { loading = false }
-        switch await workspace.callMobileFeature("text_status_icons") {
-        case .success(let iconReply):
-            let loaded = iconReply.textStatus?.icons ?? []
-            icons = loaded.isEmpty ? Self.fallbackIcons : loaded
-        case .failure(let err):
-            icons = Self.fallbackIcons
-            statusMessage = err.message
+
+        async let iconsTask: Result<MobileFeatureReply, MobileFeatureError>? = Self.cachedIcons.isEmpty
+            ? workspace.callMobileFeature("text_status_icons")
+            : nil
+        async let historiesTask = workspace.callMobileFeature("text_status_histories")
+        async let profileTask = workspace.callMobileFeature("get_own_profile")
+
+        let (iconRes, histRes, profRes) = await (iconsTask, historiesTask, profileTask)
+        if let iconRes {
+            switch iconRes {
+            case .success(let iconReply):
+                let loaded = iconReply.textStatus?.icons ?? []
+                let resolved = loaded.isEmpty ? Self.fallbackIcons : loaded
+                if !loaded.isEmpty { Self.cachedIcons = loaded }
+                icons = resolved
+            case .failure(let err):
+                icons = Self.fallbackIcons
+                statusMessage = err.message
+            }
         }
-        switch await workspace.callMobileFeature("text_status_histories") {
+        switch histRes {
         case .success(let histReply):
             histories = histReply.textStatus?.histories ?? []
         case .failure(let err):
             if statusMessage == nil { statusMessage = err.message }
         }
-        if case .success(let profReply) = await workspace.callMobileFeature("get_own_profile") {
+        if case .success(let profReply) = profRes {
             currentOwnStatus = profReply.ownProfile?.textStatus
             if let sid = profReply.ownProfile?.textStatusId, !sid.isEmpty { activeStatusId = sid }
         }
-        await loadFriendStatuses()
         if activeStatusId == nil, let latest = histories.first,
            Date().timeIntervalSince1970 - Double(latest.createTime) < 86_400 {
             activeStatusId = latest.statusId
         }
+        Task { await loadFriendStatuses() }
     }
 
-    private func publish() async {
-        let desc = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let poi = draftPoiName.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func publish(
+        iconId: String,
+        label: String,
+        description: String,
+        backgroundId: String,
+        poiName: String
+    ) async {
+        let desc = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let poi = poiName.trimmingCharacters(in: .whitespacesAndNewlines)
+        selectedIconId = iconId
+        selectedBackgroundId = backgroundId
         guard let workspace, workspace.phase == .connected else {
+            let now = UInt32(Date().timeIntervalSince1970)
+            let localId = UUID().uuidString
             histories.insert(
                 TextStatusRecordPayload(
-                    statusId: UUID().uuidString,
-                    iconId: selectedIconId,
-                    topicTitle: resolvedIconLabel(forIconId: selectedIconId),
+                    statusId: localId,
+                    iconId: iconId,
+                    topicTitle: label,
                     description: desc,
-                    createTime: UInt32(Date().timeIntervalSince1970),
+                    createTime: now,
                     likedCount: 0
                 ),
                 at: 0
             )
+            currentOwnStatus = TextStatusSnapshotPayload(
+                statusId: localId,
+                iconId: iconId,
+                topicTitle: label,
+                description: desc,
+                createTime: now,
+                expireTime: now + 86_400
+            )
+            activeStatusId = localId
+            activePoiName = poi
             draftText = ""
             draftPoiName = ""
+            composerSelection = nil
+            pickerComposerSelection = nil
+            showTopicPickerSheet = false
             statusMessage = AppLanguage.text("离线演示：已添加到本地状态预览")
             return
         }
         busy = true
         defer { busy = false }
         var params: [String: Any] = [
-            "icon_id": selectedIconId,
-            "icon_label": resolvedIconLabel(forIconId: selectedIconId),
+            "icon_id": iconId,
+            "icon_label": label,
             "description": desc,
-            "background_id": selectedBackgroundId,
+            "background_id": backgroundId,
         ]
         if !poi.isEmpty {
             params["poi_name"] = poi
@@ -784,13 +938,51 @@ struct TextStatusPanel: View {
         let res = await workspace.callMobileFeature("text_status_publish", params: params)
         switch res {
         case .success(let reply):
-            if let sid = reply.textStatus?.publishedStatusId, !sid.isEmpty {
-                activeStatusId = sid
-            }
+            let now = UInt32(Date().timeIntervalSince1970)
+            let sid = reply.textStatus?.publishedStatusId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedSid = (sid?.isEmpty == false ? sid! : UUID().uuidString)
+            let optimistic = TextStatusSnapshotPayload(
+                statusId: resolvedSid,
+                iconId: iconId,
+                topicTitle: label,
+                description: desc,
+                createTime: now,
+                expireTime: now + 86_400
+            )
+            activeStatusId = resolvedSid
+            currentOwnStatus = optimistic
+            activePoiName = poi
+            likedUsers = []
+            showLikesDetail = false
+            histories.insert(
+                TextStatusRecordPayload(
+                    statusId: resolvedSid,
+                    iconId: iconId,
+                    topicTitle: label,
+                    description: desc,
+                    createTime: now,
+                    likedCount: 0
+                ),
+                at: 0
+            )
             draftText = ""
             draftPoiName = ""
+            composerSelection = nil
+            pickerComposerSelection = nil
+            showTopicPickerSheet = false
             statusMessage = AppLanguage.text("微信状态已更新")
-            await load()
+            NotificationCenter.default.post(
+                name: .xmOwnTextStatusDidChange,
+                object: workspace.account,
+                userInfo: ["status": optimistic]
+            )
+            NotificationCenter.default.post(name: .xmOwnProfileDidSync, object: workspace.account)
+            Task {
+                if case .success(let histReply) = await workspace.callMobileFeature("text_status_histories") {
+                    let fetched = histReply.textStatus?.histories ?? []
+                    if !fetched.isEmpty { histories = fetched }
+                }
+            }
         case .failure(let err):
             statusMessage = err.message
         }
@@ -803,18 +995,199 @@ struct TextStatusPanel: View {
         }
         busy = true
         defer { busy = false }
-        let params: [String: Any] = activeStatusId.map { ["existing_id": $0] } ?? [:]
+        let existing = (activeStatusId?.isEmpty == false ? activeStatusId : ownStatusToShow?.statusId)
+        let params: [String: Any] = existing.map { ["existing_id": $0] } ?? [:]
         let res = await workspace.callMobileFeature("text_status_clear", params: params)
         switch res {
         case .success:
             activeStatusId = nil
             currentOwnStatus = nil
+            activePoiName = ""
             likedUsers = []
+            showLikesDetail = false
             statusMessage = AppLanguage.text("已结束当前状态")
-            await load()
+            NotificationCenter.default.post(
+                name: .xmOwnTextStatusDidChange,
+                object: workspace.account,
+                userInfo: [:]
+            )
+            NotificationCenter.default.post(name: .xmOwnProfileDidSync, object: workspace.account)
         case .failure(let err):
             statusMessage = err.message
         }
+    }
+}
+
+@MainActor
+private struct TextStatePublishComposerSheet: View {
+    let icon: TextStatusIconPayload
+    let initialText: String
+    let initialBackgroundId: String
+    let initialPoiName: String
+    @Binding var busy: Bool
+    let backgroundPresets: [(id: String, name: String, color: Color)]
+    let symbolAndColor: (String, String) -> (String, Color)
+    let onPublish: (String, String, String) async -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            TextStatePublishComposerView(
+                icon: icon,
+                initialText: initialText,
+                initialBackgroundId: initialBackgroundId,
+                initialPoiName: initialPoiName,
+                busy: $busy,
+                backgroundPresets: backgroundPresets,
+                symbolAndColor: symbolAndColor,
+                onPublish: onPublish
+            )
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct TextStatePublishComposerView: View {
+    let icon: TextStatusIconPayload
+    @Binding var busy: Bool
+    let backgroundPresets: [(id: String, name: String, color: Color)]
+    let symbolAndColor: (String, String) -> (String, Color)
+    let onPublish: (String, String, String) async -> Void
+
+    @State private var text: String
+    @State private var backgroundId: String
+    @State private var poiName: String
+
+    init(
+        icon: TextStatusIconPayload,
+        initialText: String,
+        initialBackgroundId: String,
+        initialPoiName: String,
+        busy: Binding<Bool>,
+        backgroundPresets: [(id: String, name: String, color: Color)],
+        symbolAndColor: @escaping (String, String) -> (String, Color),
+        onPublish: @escaping (String, String, String) async -> Void
+    ) {
+        self.icon = icon
+        _busy = busy
+        self.backgroundPresets = backgroundPresets
+        self.symbolAndColor = symbolAndColor
+        self.onPublish = onPublish
+        _text = State(initialValue: initialText)
+        _backgroundId = State(initialValue: initialBackgroundId)
+        _poiName = State(initialValue: initialPoiName)
+    }
+
+    private var activeBgColor: Color {
+        backgroundPresets.first(where: { $0.id == backgroundId })?.color ?? Color(red: 0.12, green: 0.67, blue: 0.56)
+    }
+
+    var body: some View {
+        let style = symbolAndColor(icon.label, icon.iconId)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        Image(systemName: style.0)
+                            .font(.system(size: 26, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 54, height: 54)
+                            .background(.white.opacity(0.22), in: Circle())
+                        Text(icon.label)
+                            .font(.title3.bold())
+                            .foregroundStyle(.white)
+                        Spacer()
+                    }
+
+                    TextField(AppLanguage.text("写下此刻的想法…（可选，最多 140 字）"), text: $text, axis: .vertical)
+                        .lineLimit(3...6)
+                        .foregroundStyle(.white)
+                        .tint(.white)
+                        .padding(12)
+                        .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .onChange(of: text) { _, next in
+                            if next.count > 140 { text = String(next.prefix(140)) }
+                        }
+
+                    if !poiName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Label(poiName, systemImage: "mappin.and.ellipse")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(.white.opacity(0.16), in: Capsule())
+                    }
+                }
+                .padding(18)
+                .background(
+                    LinearGradient(
+                        colors: [activeBgColor, activeBgColor.opacity(0.75)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                )
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(AppLanguage.text("背景颜色"))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(backgroundPresets, id: \.id) { preset in
+                                let selected = backgroundId == preset.id
+                                Button {
+                                    backgroundId = preset.id
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Circle().fill(preset.color).frame(width: 14, height: 14)
+                                        Text(preset.name).font(.caption)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? preset.color.opacity(0.18) : Color(.secondarySystemGroupedBackground), in: Capsule())
+                                    .overlay(Capsule().stroke(selected ? preset.color : .clear, lineWidth: 1.2))
+                                    .foregroundStyle(selected ? preset.color : .primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: "mappin.and.ellipse")
+                        .foregroundStyle(.secondary)
+                    TextField(AppLanguage.text("所在位置（可选，如：咖啡馆 / 外滩）"), text: $poiName)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                Button {
+                    Task { await onPublish(icon.label.isEmpty ? text : text, backgroundId, poiName) }
+                } label: {
+                    HStack(spacing: 8) {
+                        if busy { ProgressView().tint(.white) }
+                        Text(AppLanguage.text("就这样"))
+                            .font(.body.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(Color(red: 0.03, green: 0.76, blue: 0.38), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+            }
+            .padding()
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle(icon.label)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -1150,6 +1523,19 @@ final class TingAudioPlayerController: ObservableObject {
     @Published var syncBufferBase64: String?
     @Published var isMiniOverlayHidden: Bool = false
     @Published var lastResolvedAudioURL: String?
+    @Published private(set) var activeFixedMiniBarTokens: Set<UUID> = []
+
+    var hasVisibleFixedMiniBar: Bool {
+        !activeFixedMiniBarTokens.isEmpty
+    }
+
+    func registerFixedMiniBar(_ token: UUID) {
+        activeFixedMiniBarTokens.insert(token)
+    }
+
+    func unregisterFixedMiniBar(_ token: UUID) {
+        activeFixedMiniBarTokens.remove(token)
+    }
 
     private static let starredDefaultsKey = "litetalk.ting.starredListenIds"
     private var player: AVPlayer?
@@ -3889,6 +4275,7 @@ struct TingMiniPlayerBar: View {
     @ObservedObject var player: TingAudioPlayerController
     let track: TingTrackPayload
     let workspace: NativeWorkspace?
+    @State private var fixedBarToken = UUID()
 
     private var progressRatio: Double {
         guard player.duration > 0 else { return 0 }
@@ -3992,6 +4379,8 @@ struct TingMiniPlayerBar: View {
         .shadow(color: Color.black.opacity(0.1), radius: 8, y: 2)
         .padding(.horizontal, 10)
         .padding(.bottom, 6)
+        .onAppear { player.registerFixedMiniBar(fixedBarToken) }
+        .onDisappear { player.unregisterFixedMiniBar(fixedBarToken) }
     }
 }
 
@@ -6550,7 +6939,7 @@ struct GlobalTingMiniPlayerOverlay: View {
     @State private var dragDelta = CGSize.zero
 
     var body: some View {
-        if let track = player.currentTrack, !player.isMiniOverlayHidden, !player.showFullPlayer {
+        if let track = player.currentTrack, !player.isMiniOverlayHidden, !player.showFullPlayer, !player.hasVisibleFixedMiniBar {
             VStack {
                 Spacer()
                 if collapsed {

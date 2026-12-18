@@ -768,6 +768,8 @@ struct LinkCardView: View {
         } else if card.kind == .notice, let template = card.templateCard, template.isMeaningful {
             TemplateMessageCardView(
                 template: template,
+                cardTitle: card.title,
+                cardSummary: card.summary,
                 fallbackURL: card.url,
                 interactive: showAction,
                 onOpenURL: onOpenURL,
@@ -1005,6 +1007,8 @@ struct ReaderArticlesCardView: View {
 
 struct TemplateMessageCardView: View {
     let template: TemplateCardPayload
+    var cardTitle: String? = nil
+    var cardSummary: String? = nil
     var fallbackURL: String? = nil
     var interactive = false
     var onOpenURL: ((String, Bool) -> Void)? = nil
@@ -1014,11 +1018,27 @@ struct TemplateMessageCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             headerSection
+            let trimmedTitle = cardTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmedTitle.isEmpty && trimmedTitle != template.displayName && trimmedTitle != template.firstData {
+                Text(verbatim: WeChatEmojiDisplay.bundled.render(trimmedTitle))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+            }
             if let firstData = template.firstData, !firstData.isEmpty {
                 Text(verbatim: WeChatEmojiDisplay.bundled.render(firstData))
                     .font(.subheadline)
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(.leading)
+            }
+            if template.firstData == nil && template.toplineValue == nil && template.lines.isEmpty {
+                let trimmedSummary = cardSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !trimmedSummary.isEmpty && trimmedSummary != template.displayName && trimmedSummary != trimmedTitle {
+                    Text(verbatim: WeChatEmojiDisplay.bundled.render(trimmedSummary))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
             }
             if let toplineValue = template.toplineValue, !toplineValue.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
@@ -1142,11 +1162,12 @@ struct TemplateMessageCardView: View {
             if action.weappUsername != nil || action.weappAppID != nil { return "app.badge" }
             return "chevron.right"
         }()
+        let effectiveURL = action.url ?? fallbackURL
         let canTap = interactive && (
             action.tingCategoryId != nil ||
             action.weappUsername != nil ||
             action.weappAppID != nil ||
-            action.url != nil
+            effectiveURL != nil
         )
         let label = HStack(spacing: 6) {
             Text(verbatim: WeChatEmojiDisplay.bundled.render(action.word))
@@ -1171,7 +1192,7 @@ struct TemplateMessageCardView: View {
                     onOpenTingPlaylist?(tingCat, action.tingTitle ?? template.displayName)
                 } else if action.weappUsername != nil || action.weappAppID != nil {
                     onOpenMiniProgram?(action.weappAppID, action.weappUsername, action.weappPath)
-                } else if let url = action.url {
+                } else if let url = effectiveURL {
                     onOpenURL?(url, false)
                 }
             } label: {

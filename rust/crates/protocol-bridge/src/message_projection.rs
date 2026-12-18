@@ -2671,13 +2671,26 @@ fn push_field(node: Node<'_, '_>, name: &str, max: usize) -> Option<String> {
     field(node, name).and_then(|v| clean_push_text(&v, max))
 }
 
+fn extract_words(node: Node<'_, '_>, max: usize) -> Option<String> {
+    let words: Vec<String> = node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "word")
+        .filter_map(|w| leaf(w).and_then(|s| clean_push_text(&s, max)))
+        .collect();
+    if !words.is_empty() {
+        return clean_push_text(&words.join(" "), max);
+    }
+    push_field(node, "word", max).or_else(|| leaf(node).and_then(|s| clean_push_text(&s, max)))
+}
+
 fn push_line_pair(line: Node<'_, '_>) -> Option<String> {
-    let key = child(line, "key").and_then(|k| {
-        push_field(k, "word", 256).or_else(|| leaf(k).and_then(|v| clean_push_text(&v, 256)))
-    });
-    let value = child(line, "value").and_then(|v| {
-        push_field(v, "word", 1024).or_else(|| leaf(v).and_then(|s| clean_push_text(&s, 1024)))
-    });
+    let key = child(line, "key")
+        .and_then(|k| extract_words(k, 256))
+        .or_else(|| push_field(line, "title", 256));
+    let value = child(line, "value")
+        .and_then(|v| extract_words(v, 1024))
+        .or_else(|| push_field(line, "desc", 1024))
+        .or_else(|| push_field(line, "content", 1024));
     match (key, value) {
         (Some(k), Some(v)) => {
             let trimmed_k = k.trim_end_matches(|c| c == ':' || c == '：');
@@ -2705,13 +2718,14 @@ fn push_summary_line(lines: &mut Vec<String>, bytes: &mut usize, line: String) {
 }
 
 fn push_line_pair_rich(line: Node<'_, '_>) -> Option<(Option<String>, Option<String>, Option<String>)> {
-    let key = child(line, "key").and_then(|k| {
-        push_field(k, "word", 256).or_else(|| leaf(k).and_then(|v| clean_push_text(&v, 256)))
-    });
+    let key = child(line, "key")
+        .and_then(|k| extract_words(k, 256))
+        .or_else(|| push_field(line, "title", 256));
     let val_node = child(line, "value");
-    let value = val_node.and_then(|v| {
-        push_field(v, "word", 1024).or_else(|| leaf(v).and_then(|s| clean_push_text(&s, 1024)))
-    });
+    let value = val_node
+        .and_then(|v| extract_words(v, 1024))
+        .or_else(|| push_field(line, "desc", 1024))
+        .or_else(|| push_field(line, "content", 1024));
     let color = val_node
         .and_then(|v| push_field(v, "color", 32))
         .or_else(|| push_field(line, "color", 32));
@@ -2874,7 +2888,7 @@ pub(crate) fn service_push_card(
                         push_summary_line(&mut summary_lines, &mut summary_bytes, topline);
                     }
                 }
-                if let Some(lines) = child(lc, "lines") {
+                if let Some(lines) = child(lc, "lines").or_else(|| child(lc, "new_lines")) {
                     for line in lines
                         .children()
                         .filter(|n| n.is_element() && n.tag_name().name() == "line")
@@ -2926,22 +2940,36 @@ pub(crate) fn service_push_card(
                     .filter(|n| n.is_element() && n.tag_name().name() == "opitem")
                     .take(8)
                 {
+                    let jump_mp = child(op, "jump_miniprogram");
                     let ow = push_field(op, "word", 512);
                     let ou = card_text(op, "url", 8192).and_then(|v| canonical_web(&v));
                     let oh = push_field(op, "hint_word", 256);
-                    let owu = push_field(op, "weapp_username", 256);
-                    let owp = push_field(op, "weapp_path", 1024);
-                    let owa = push_field(op, "weapp_appid", 64).or_else(|| push_field(op, "appid", 64));
+                    let owu = push_field(op, "weapp_username", 256)
+                        .or_else(|| jump_mp.and_then(|m| push_field(m, "username", 256)));
+                    let owp = push_field(op, "weapp_path", 1024)
+                        .or_else(|| jump_mp.and_then(|m| push_field(m, "pagepath", 1024)));
+                    let owa = push_field(op, "weapp_appid", 64)
+                        .or_else(|| push_field(op, "appid", 64))
+                        .or_else(|| jump_mp.and_then(|m| push_field(m, "appid", 64)));
                     let otc = push_field(op, "ting_category_id", 256).or_else(|| push_field(op, "category_id", 256));
                     let ott = push_field(op, "ting_title", 512);
                     if op_url.is_none() {
                         op_url = ou.clone();
                     }
-                    push_action(&mut tpl_actions, ow.clone(), ou, oh, owu, owp, owa, otc, ott);
-                    if summary_lines.is_empty() {
-                        if let Some(word) = ow {
-                            push_summary_line(&mut summary_lines, &mut summary_bytes, word);
-                        }
+                    push_action(&mut tpl_actions, ow, ou, oh, owu, owp, owa, otc, ott);
+                }
+            }
+            if tpl_lines.is_empty() && summary_lines.is_empty() {
+                let extra_desc = push_field(detail, "content", 4096)
+                    .or_else(|| push_field(detail, "desc", 4096))
+                    .or_else(|| template_header.and_then(|h| push_field(h, "desc", 4096)))
+                    .or_else(|| template_header.and_then(|h| push_field(h, "content", 4096)));
+                if let Some(extra) = extra_desc {
+                    if tpl_first_data.is_none() {
+                        tpl_first_data = Some(extra.clone());
+                    }
+                    if title.as_deref() != Some(extra.as_str()) {
+                        push_summary_line(&mut summary_lines, &mut summary_bytes, extra);
                     }
                 }
             }
@@ -2957,6 +2985,14 @@ pub(crate) fn service_push_card(
                 }
             }
         }
+        if summary_lines.is_empty() {
+            for act in &tpl_actions {
+                if let Some(word) = act.get("word").and_then(|v| v.as_str()).map(str::to_owned) {
+                    push_summary_line(&mut summary_lines, &mut summary_bytes, word);
+                    break;
+                }
+            }
+        }
         let url = card_text(app, "url", 8192)
             .and_then(|v| canonical_web(&v))
             .or(op_url)
@@ -2966,6 +3002,28 @@ pub(crate) fn service_push_card(
                     .and_then(|item| card_text(*item, "url", 8192))
                     .and_then(|v| canonical_web(&v))
             });
+        if tpl_actions.is_empty() && url.is_none() {
+            let mp_node = child(app, "weappinfo")
+                .or_else(|| template_detail.and_then(|d| child(d, "miniprogram")));
+            if let Some(mp) = mp_node {
+                let mu = push_field(mp, "username", 256);
+                let ma = push_field(mp, "appid", 64);
+                let mp_path = push_field(mp, "pagepath", 1024);
+                if mu.is_some() || ma.is_some() {
+                    push_action(
+                        &mut tpl_actions,
+                        Some("查看详情".to_owned()),
+                        None,
+                        None,
+                        mu,
+                        mp_path,
+                        ma,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
         (title, url)
     } else if let Some(first) = items.first().copied() {
         let title = push_field(first, "title", 16_384)
@@ -4038,6 +4096,25 @@ mod tests {
         assert!(service_push_card(&link_msg, "self").is_none());
         let normal_card = link_card(&link_msg, "self").expect("ordinary type 5 link");
         assert_eq!(normal_card["kind"], "link");
+    }
+
+    #[test]
+    fn service_push_bank_header_and_appmsg_des_url_projects_template_summary_and_url() {
+        let xml = r#"<msg><appmsg><title>动账通知</title><des>您的尾号3098账户支出21.25元</des><type>0</type><url>https://wap.psbc.com/detail?id=1</url><mmreader><template_header><display_name>中国邮政储蓄银行</display_name><title>交易提醒</title></template_header><template_detail><opitems><opitem><word>查看详情</word></opitem></opitems></template_detail></mmreader></appmsg></msg>"#;
+        let pkt = crate::fixture_message_kind("gh_psbc", "self", xml, 96, 6, 49);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        let card = service_push_card(&msg, "self").expect("bank push card");
+        assert_eq!(card["title"], "交易提醒");
+        assert_eq!(card["url"], "https://wap.psbc.com/detail?id=1");
+        assert!(card["summary"].as_str().unwrap_or("").contains("支出21.25元"));
+        assert_eq!(card["templateCard"]["displayName"], "中国邮政储蓄银行");
+
+        let mp_xml = r#"<msg><appmsg><title>服务提醒</title><type>0</type><weappinfo><username>gh_bank@app</username><appid>wx1234567890abcdef</appid><pagepath>pages/bill/index</pagepath></weappinfo><mmreader><template_header><display_name>中国邮政储蓄银行</display_name><title>电子回单</title></template_header><template_detail><content>点击查看电子回单明细</content></template_detail></mmreader></appmsg></msg>"#;
+        let mp_pkt = crate::fixture_message_kind("gh_psbc", "self", mp_xml, 97, 7, 49);
+        let mp_msg = wechat_protocol::wire::decode_add_message(&mp_pkt, "self").unwrap();
+        let mp_card = service_push_card(&mp_msg, "self").expect("weapp fallback card");
+        assert_eq!(mp_card["templateCard"]["actions"][0]["word"], "查看详情");
+        assert_eq!(mp_card["templateCard"]["actions"][0]["weappUsername"], "gh_bank@app");
     }
 
     #[test]

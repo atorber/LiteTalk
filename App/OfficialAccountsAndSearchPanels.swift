@@ -2486,11 +2486,18 @@ struct GlobalWebSearchPanel: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    if let url = URL(string: "https://search.weixin.qq.com/cgi-bin/wxaweb/wxindex") {
-                        activeSheet = .web(url)
+                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        submitQuery("微信指数")
+                    } else {
+                        let q = "\(trimmed) 微信指数"
+                        let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+                        if let url = URL(string: "https://weixin.sogou.com/weixin?type=2&query=\(encoded)") {
+                            activeSheet = .web(url)
+                        }
                     }
                 } label: {
-                    Label(AppLanguage.text("内置网页查看"), systemImage: "safari")
+                    Label(AppLanguage.text("搜指数解读"), systemImage: "safari")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
@@ -2505,17 +2512,16 @@ struct GlobalWebSearchPanel: View {
 
     private func openOfficialWxIndexMiniProgram() {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let pagePath = trimmed.isEmpty ? nil : "pages/index/index?word=\(encoded)"
         let launch = MiniProgramLaunchInfo(
-            appId: "wx28b1c7b952527e54",
+            appId: "wxc026e7662ec26a3a",
             username: nil,
-            pagePath: pagePath,
+            pagePath: nil,
+            query: trimmed.isEmpty ? [:] : ["word": trimmed],
             scene: 1005,
             title: AppLanguage.text("微信指数"),
             sourceDisplayName: AppLanguage.text("微信指数"),
             description: AppLanguage.text("微信官方热词趋势与传播热度分析"),
-            webUrl: "https://search.weixin.qq.com/cgi-bin/wxaweb/wxindex"
+            webUrl: nil
         )
         activeSheet = .miniProgram(launch)
     }

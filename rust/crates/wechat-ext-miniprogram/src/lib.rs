@@ -426,7 +426,7 @@ impl MiniProgramSession {
                         apply_meta_to_launch(&mut launch, &meta);
                         launch.version = Some(cached_ver);
                         let (target, _) = launch
-                            .resolved_route_and_query(&package.config.normalized_entry_page());
+                            .resolved_route_and_query_for_config(&package.config);
                         let sub_roots = matching_subpackage_roots(&package, &target);
                         for root in sub_roots {
                             if !package.contains_module_code(&root) {
@@ -656,7 +656,7 @@ impl MiniProgramSession {
             "unpack",
             format!("unpacked files={}", package.files.len()),
         );
-        let (target, _) = launch.resolved_route_and_query(&package.config.normalized_entry_page());
+        let (target, _) = launch.resolved_route_and_query_for_config(&package.config);
         let sub_roots = matching_subpackage_roots(&package, &target);
         for root in sub_roots {
             if !package.contains_module_code(&root) {

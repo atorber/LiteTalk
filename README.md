@@ -6,6 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 | iOS build | Changes | What it means for you |
 | --- | --- | --- |
+| **143 (2026-12-18)** | **Call audio & CallKit fixes** (default unmute on connect, CallKit audio/answer lifecycle + opt-in default, `AVAudioEngine` configuration-change recovery, persistent acknowledgement of interrupted call notices), **Channels/Top Story streaming video playback** (on-the-fly prefix decryption + cache pruning), **Text Status composer/history & profile sync**, **service-push/invoice parsing**, and **Mini Program route fallback**. | Calls transmit your voice immediately upon connecting without CallKit audio conflicts; interrupted-call prompts no longer repeat on every launch; Channels and Top Story videos stream directly without waiting for full download. |
 | **142 (2026-12-18)** | Upstream 4.10.1; **HD image auto-download & background media recovery**, **Mark-as-Unread**, **New Friends + OpenIM (WeCom)**, **Red Packets / Transfers / Group Split Bill (AA)**, **LAN Chat History Import (macOS receiver protocol)**, **Moments/Ting/TopStory/Card IPA parity**, **Mini Program/Mini Game & built-in Mini Programs**, **full PiliPlus iOS port with Quick Share**, plus **Share & Widget Extensions** and crash fixes. | Photos load HD originals automatically and recover cleanly after returning from background; chats open directly at the latest message; mobile chat history can be imported over LAN; Bilibili browsing and one-tap video card sharing are available in the PiliPlus tab. |
 | **141 (2026-12-14)** | Upstream 4.7.2; more reliable message storage and read sync, login recovery, call audio handling and Mini Program rendering. | Existing photos and stickers no longer reload when you send a message. Background voice calls are opt-in. |
 | **112 (2026-12-08)** | Standalone decoupled iOS repository & modular Rust extension crates, **built-in authenticated WeChat WebViewer** (`GetA8Key`), **chat timeline scrolling & memory optimization** (`UITableView` cell recycling + O(1) media caches), **music & Ting cards**, **Moments rich-type parsing & publishing**, plus **sticker & concurrent media download fixes**. | Clicking links or Official Account articles anywhere in Chat, Moments, Favorites, or Forwarded records now opens inside LiteTalk's authenticated WebViewer instead of an external browser, enabling in-page reading, liking, and commenting. |
@@ -13,6 +14,20 @@ English | [简体中文](README.zh-CN.md)
 | **111** | New icon, English and Simplified Chinese language options, and system-controlled message and incoming-call sounds. | Choose a language in **Settings → Language**. The Home Screen name follows the language assigned by iOS. Silent Mode controls sound, not banners or badges. |
 | **110** | Restored the server-scheduled heartbeat on an existing connection while iOS still allows background execution. | The connection can keep receiving message hints without short-link polling. The app does not reconnect in the background, and delivery is not guaranteed after iOS suspends it. |
 | **109** | Added a chat settings shortcut for switching modes and Face ID–authorized removal of local private chat data. | Removal deletes this device's private chat data and pairing credentials, then returns the chat to Standard mode. It does not remove the other person's copy. |
+
+### Build 143 (2026-12-18) Detailed Changelog
+
+- **Calls, Audio & CallKit:**
+  - Automatically unmute the microphone when a call enters `.ready` (including video-call `cameraPort.updateMic(true)`), matching upstream behavior.
+  - Increased Rust `CAPTURE_CAPACITY` (`4 → 12`) and iOS `CallCaptureConverter.inputCapacity` (`4096 → 8192`), enabled `.allowBluetoothA2DP`, explicitly cleared `isVoiceProcessingInputMuted`, and added `AVAudioEngineConfigurationChange` auto-recovery.
+  - Fixed CallKit `CXStartCallAction`/`CXAnswerCallAction` audio configuration, `provider(_:didActivate:)` engine resume, and in-app `requestAnswerCall`, while changing `LocalCallKitCoordinator.enabled` default to `false` (opt-in in Settings).
+- **Call Recovery Persistence:**
+  - Added `CallDeclineJournal.acknowledgeInterrupted(now:)` so historical unconfirmed/interrupted call notices display at most once (while keeping the replay fence), and ensured `requestCallEnd` persists terminal receipts even if the call UI has already dismissed.
+- **Channels & Top Story Streaming Playback:**
+  - Added encrypted prefix keystream derivation (`finder_prefix_keystream_info`) and cache pruning (`prune_finder_video_cache`) in `protocol-bridge`, paired with `FinderVideoStreamLoader` (`AVAssetResourceLoaderDelegate`) in Channels and Top Story for direct streaming video playback.
+- **Text Status, Service Push, Invoice & Mini Programs:**
+  - Upgraded Text Status topic grid, composer sheet, and history loading (`TextStatusAndTingPanels.swift`) plus own-profile refresh (`DiscoverAndMeTabs.swift`).
+  - Improved bank/service-push template summary & URL projection (`message_projection.rs`), invoice title KV parsing (`cat1_ext.rs`), link/Official Account panels, and Mini Program missing-route entry-page fallback while preserving query parameters (`wxapkg.rs`, `launch.rs`).
 
 ### Build 142 (2026-12-18) Detailed Changelog
 

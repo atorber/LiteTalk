@@ -3470,7 +3470,7 @@ pub async fn text_status_icons_guarded<F: Fn() -> Result<()>>(
     rpc: &ExtensionRpcSession,
     before_submit: F,
 ) -> Result<TextStatusReply> {
-    call_cgi_with_ios_fallback(
+    call_cgi_ios_first(
         rpc,
         |state, ios| {
             let req = p::message(&[p::bytes(1, &base_req_for(state, ios)?), p::uint(5, 1)])?;
@@ -3536,7 +3536,7 @@ pub async fn text_status_histories_guarded<F: Fn() -> Result<()>>(
     rpc: &ExtensionRpcSession,
     before_submit: F,
 ) -> Result<TextStatusReply> {
-    call_cgi_with_ios_fallback(
+    call_cgi_ios_first(
         rpc,
         |state, ios| {
             let req = p::message(&[p::bytes(1, &base_req_for(state, ios)?), p::uint(3, 0), p::uint(5, 50)])?;
@@ -3623,7 +3623,7 @@ pub async fn mod_text_status_ext_guarded<F: Fn() -> Result<()>>(
     let existing = existing_id.map(str::to_owned);
     let bg = background_id.map(str::to_owned);
     let poi = poi_name.map(str::to_owned);
-    call_cgi_with_ios_fallback(
+    call_cgi_ios_first(
         rpc,
         |state, ios| {
             Ok((
@@ -3687,7 +3687,7 @@ pub async fn delete_text_status_guarded<F: Fn() -> Result<()>>(
         });
     }
     let tid = target_id.clone();
-    call_cgi_with_ios_fallback(
+    call_cgi_ios_first(
         rpc,
         |state, ios| {
             // TextStatusDeleteSelfHistoryReq: 1=baseRequest, 2=textStatusId, 3=scene (1)

@@ -169,6 +169,9 @@ struct MeTabView<Settings: View>: View {
     let liveInbox: DemoStore?
     let settings: Settings
     @State private var profile: OwnProfilePayload?
+    @State private var optimisticTextStatus: TextStatusSnapshotPayload? = nil
+    @State private var hasOptimisticStatus = false
+    @State private var optimisticStatusSetAt: Date? = nil
     @State private var showQR = false
     @State private var showProfile = false
     @State private var showStatus = false
@@ -244,13 +247,30 @@ struct MeTabView<Settings: View>: View {
                       syncedAccount == native?.account else { return }
                 Task { await refreshProfile() }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .xmOwnTextStatusDidChange)) { note in
+                guard let changedAccount = note.object as? String,
+                      changedAccount == native?.account else { return }
+                let updated = note.userInfo?["status"] as? TextStatusSnapshotPayload
+                optimisticTextStatus = updated
+                hasOptimisticStatus = true
+                optimisticStatusSetAt = Date()
+                profile?.textStatus = updated
+            }
         }
     }
 
     private func refreshProfile() async {
         guard let native, native.phase == .connected else { return }
-        if case .success(let reply) = await native.callMobileFeature("get_own_profile") {
-            profile = reply.ownProfile
+        if case .success(let reply) = await native.callMobileFeature("get_own_profile"),
+           var fetched = reply.ownProfile {
+            if hasOptimisticStatus,
+               Date().timeIntervalSince(optimisticStatusSetAt ?? .distantPast) < 8,
+               fetched.textStatus?.statusId != optimisticTextStatus?.statusId {
+                fetched.textStatus = optimisticTextStatus
+            } else {
+                hasOptimisticStatus = false
+            }
+            profile = fetched
         }
     }
 
@@ -306,10 +326,11 @@ struct MeTabView<Settings: View>: View {
             }
 
             if native != nil {
+                let activeStatus = hasOptimisticStatus ? optimisticTextStatus : profile?.textStatus
                 HStack(spacing: 10) {
                     Spacer().frame(width: 68)
                     Button { showStatus = true } label: {
-                        if let active = profile?.textStatus, active.isActive {
+                        if let active = activeStatus, active.isActive {
                             HStack(spacing: 5) {
                                 Label(active.label, systemImage: "face.smiling")
                                     .font(.caption.weight(.medium))

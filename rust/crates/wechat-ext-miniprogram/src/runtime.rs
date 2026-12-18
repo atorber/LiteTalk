@@ -199,7 +199,7 @@ pub fn build_wx_config_json(
     launch: &MiniProgramLaunchContext,
 ) -> serde_json::Value {
     let entry = pkg.config.normalized_entry_page();
-    let (resolved_route, merged_query) = launch.resolved_route_and_query(&entry);
+    let (resolved_route, merged_query) = launch.resolved_route_and_query_for_config(&pkg.config);
     let mut val = serde_json::to_value(&pkg.config).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("appId".to_string(), json!(pkg.app_id));
@@ -383,7 +383,7 @@ pub fn build_official_wx_config_json(
         .unwrap_or_else(|| serde_json::to_value(&pkg.config).unwrap_or_else(|_| json!({})));
 
     let entry = pkg.config.normalized_entry_page();
-    let (resolved_route, merged_query) = launch.resolved_route_and_query(&entry);
+    let (resolved_route, merged_query) = launch.resolved_route_and_query_for_config(&pkg.config);
     // A mixed archive can use a classic app-service and split view scripts.
     // Select the service entry by what is actually present, not a view filename.
     let nonempty = |path| pkg.get_file(path).is_some_and(|v| !v.is_empty());

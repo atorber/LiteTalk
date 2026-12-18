@@ -2299,6 +2299,33 @@ struct CallDeclineJournal {
         try load(now: now).state.outcomes?.values.contains { $0 == .unconfirmed || $0 == .pending } ?? false
     }
 
+    struct InterruptedNotice {
+        let terminal: CallTerminalReceipt?
+    }
+
+    /// Marks expired/interrupted unconfirmed call records from prior sessions as acknowledged
+    /// so the recovery notice is shown at most once, while keeping the replay fence intact.
+    func acknowledgeInterrupted(now: UInt64) throws -> InterruptedNotice? {
+        let (current, rows) = try load(now: now)
+        guard let outcomes = current.outcomes else { return nil }
+        let unconfirmedKeys = outcomes.compactMap { key, value in
+            (value == .pending || value == .unconfirmed) ? key : nil
+        }
+        guard !unconfirmedKeys.isEmpty else { return nil }
+        let keySet = Set(unconfirmedKeys)
+        let terminal = current.terminal?.filter { keySet.contains($0.key) }
+            .max(by: { (current.consumed[$0.key] ?? 0) < (current.consumed[$1.key] ?? 0) })?.value
+        var stored = current
+        for key in unconfirmedKeys {
+            stored.outcomes?[key] = .settled
+            if let existing = stored.consumed[key] {
+                stored.consumed[key] = min(existing, now + 300)
+            }
+        }
+        try save(stored, from: rows)
+        return InterruptedNotice(terminal: terminal)
+    }
+
     static func valid(_ id: String) -> Bool {
         id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
@@ -7925,6 +7952,7 @@ final class DemoStore {
             return false
         }
         let target = link.address.absoluteString
+        if row.attachedLink?.destination?.absoluteString == target { return true }
         let actionMatch = row.attachedLink?.templateCard?.actions.contains {
             $0.url.flatMap(LinkCard.webAddress)?.absoluteString == target
         } ?? false

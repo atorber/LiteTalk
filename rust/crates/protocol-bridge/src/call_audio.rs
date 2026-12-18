@@ -20,7 +20,7 @@ use wechat_calls::{
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320;
-const CAPTURE_CAPACITY: usize = 4;
+const CAPTURE_CAPACITY: usize = 12;
 const PLAYBACK_CAPACITY: usize = 6;
 const PREVIEW_FRAMES: usize = 34;
 type Frame = [i16; FRAME_SAMPLES];

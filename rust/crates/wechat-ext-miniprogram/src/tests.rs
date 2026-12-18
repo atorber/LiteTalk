@@ -100,6 +100,35 @@ fn launch_context_parses_chat_and_moments_xml() {
     let (route, _) = ctx.resolved_route_and_query("pages/index/index");
     assert_eq!(route, "pages/menu/index");
 
+    // Stale/missing route falls back to AppConfig.normalized_entry_page() while keeping query params.
+    let cfg = crate::wxapkg::AppConfig {
+        entry_page_path: Some("pages/home/index.html".into()),
+        pages: vec!["pages/home/index".into()],
+        ..Default::default()
+    };
+    let stale_ctx = MiniProgramLaunchContext {
+        app_id: "wxc026e7662ec26a3a".into(),
+        page_path: Some("pages/index/index?word=AI".into()),
+        ..Default::default()
+    };
+    let (resolved, q) = stale_ctx.resolved_route_and_query_for_config(&cfg);
+    assert_eq!(resolved, "pages/home/index");
+    assert_eq!(q.get("word").map(String::as_str), Some("AI"));
+
+    let valid_ctx = MiniProgramLaunchContext {
+        app_id: "wxc026e7662ec26a3a".into(),
+        page_path: Some("pages/home/index?word=AI".into()),
+        ..Default::default()
+    };
+    let (valid_resolved, valid_q) = valid_ctx.resolved_route_and_query_for_config(&cfg);
+    assert_eq!(valid_resolved, "pages/home/index");
+    assert_eq!(valid_q.get("word").map(String::as_str), Some("AI"));
+
+    // Stub empty AppConfig preserves any requested route.
+    let stub_cfg = crate::wxapkg::AppConfig::default();
+    let (stub_resolved, _) = stale_ctx.resolved_route_and_query_for_config(&stub_cfg);
+    assert_eq!(stub_resolved, "pages/index/index");
+
     // Formal share cards carry `<weappinfo><type>2</type>` without `<pkginfo>` -> must resolve to release (0)
     let formal_card_xml = r#"<msg><appmsg><type>33</type><title>瑞幸咖啡</title><weappinfo><appid>wx21c7506e98a2fe75</appid><username>gh_fa66ea1664f1@app</username><pagepath>pages/index/home.html</pagepath><version>967</version><type>2</type></weappinfo></appmsg></msg>"#;
     let fdoc = roxmltree::Document::parse(formal_card_xml).unwrap();

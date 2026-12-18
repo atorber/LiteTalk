@@ -5609,6 +5609,29 @@ pub struct InvoiceTitleReply {
     pub detail: Option<String>,
 }
 
+fn parse_kv_invoice_group(
+    group_obj: &serde_json::Value,
+    list: &[serde_json::Value],
+) -> Option<InvoiceTitleItem> {
+    let mut flat = serde_json::Map::new();
+    if let Some(gid) = group_obj.get("group_id").or_else(|| group_obj.get("id")) {
+        flat.insert("group_id".into(), gid.clone());
+    }
+    for entry in list {
+        let Some(raw_key) = entry.get("key").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let key = raw_key.strip_prefix("invoice_info.").unwrap_or(raw_key);
+        let Some(val) = entry.get("value").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if !key.is_empty() {
+            flat.insert(key.to_owned(), serde_json::Value::String(val.to_owned()));
+        }
+    }
+    parse_one_invoice_obj(&serde_json::Value::Object(flat)).ok()
+}
+
 fn parse_invoice_items_from_json(raw: &str) -> Vec<InvoiceTitleItem> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Vec::new();
@@ -5624,8 +5647,16 @@ fn parse_invoice_items_from_json(raw: &str) -> Vec<InvoiceTitleItem> {
     if out.is_empty() {
         if let Some(groups) = val.get("user_info_list").and_then(|v| v.as_array()) {
             for g in groups {
-                if g.get("group_key").and_then(|v| v.as_str()) == Some("invoice_info") {
-                    if let Some(list) = g.get("group_info_list").and_then(|v| v.as_array()) {
+                let gkey = g.get("group_key").and_then(|v| v.as_str()).unwrap_or("");
+                if !gkey.is_empty() && gkey != "invoice_info" {
+                    continue;
+                }
+                if let Some(list) = g.get("group_info_list").and_then(|v| v.as_array()) {
+                    if list.iter().any(|x| x.get("key").is_some() && x.get("value").is_some()) {
+                        if let Some(item) = parse_kv_invoice_group(g, list) {
+                            out.push(item);
+                        }
+                    } else {
                         for item_obj in list {
                             if let Ok(item) = parse_one_invoice_obj(item_obj) {
                                 out.push(item);
@@ -5678,25 +5709,59 @@ pub async fn invoice_title_action_ext_guarded<F: Fn() -> Result<()>>(
     group_id: Option<u32>,
     before_submit: F,
 ) -> Result<InvoiceTitleReply> {
+    const INVOICE_KEYS: [&str; 9] = [
+        "invoice_info.title",
+        "invoice_info.tax_number",
+        "invoice_info.company_address",
+        "invoice_info.telephone",
+        "invoice_info.bank_name",
+        "invoice_info.bank_account",
+        "invoice_info.phone",
+        "invoice_info.email",
+        "invoice_info.type",
+    ];
     match action.trim() {
         "list" => {
-            let f = call_cat1_cgi(
+            let primary = call_cat1_cgi(
                 rpc,
                 AUTOFILL_GET_CGI,
                 AUTOFILL_GET_PATH,
                 true,
                 Some(1),
                 |_, _| {
-                    Ok(vec![
-                        p::bytes(2, b""),
-                        boolean(3, true),
-                        p::bytes(4, b"invoice_info"),
-                        p::uint(5, 2),
-                    ])
+                    let mut fields = vec![p::bytes(2, b""), boolean(3, false)];
+                    for key in INVOICE_KEYS {
+                        fields.push(p::bytes(4, key.as_bytes()));
+                    }
+                    fields.push(p::uint(5, 2));
+                    fields.push(p::uint(6, 1));
+                    Ok(fields)
                 },
-                before_submit,
+                &before_submit,
             )
-            .await?;
+            .await;
+            let f = match primary {
+                Ok(ok) => ok,
+                Err(_) => {
+                    call_cat1_cgi(
+                        rpc,
+                        AUTOFILL_GET_CGI,
+                        AUTOFILL_GET_PATH,
+                        true,
+                        Some(1),
+                        |_, _| {
+                            Ok(vec![
+                                p::bytes(2, b""),
+                                boolean(3, true),
+                                p::uint(5, 2),
+                                p::uint(6, 1),
+                            ])
+                        },
+                        &before_submit,
+                    )
+                    .await?
+                }
+            };
             let raw_json = opt_str(&f, 2)?;
             let items = raw_json.as_deref().map(parse_invoice_items_from_json).unwrap_or_default();
             Ok(InvoiceTitleReply { ok: true, items, raw_json, detail: None })
@@ -5704,20 +5769,24 @@ pub async fn invoice_title_action_ext_guarded<F: Fn() -> Result<()>>(
         "save" => {
             let it = item.ok_or_else(|| anyhow::anyhow!("missing_invoice_item"))?;
             ensure!(!it.title.trim().is_empty() && it.title.len() <= 200, "invalid_invoice_title");
-            let payload = serde_json::json!({
-                "group_key": "invoice_info",
-                "group_id": it.id,
-                "type": it.title_type,
-                "title": it.title.trim(),
-                "taxNumber": it.tax_number.trim(),
-                "companyAddress": it.company_address.trim(),
-                "telephone": it.telephone.trim(),
-                "bankName": it.bank_name.trim(),
-                "bankAccount": it.bank_account.trim(),
-                "email": it.email.trim(),
+            let structured_payload = serde_json::json!({
+                "user_info_list": [{
+                    "group_key": "invoice_info",
+                    "group_id": it.id,
+                    "group_info_list": [
+                        { "key": "type", "value": it.title_type },
+                        { "key": "title", "value": it.title.trim() },
+                        { "key": "tax_number", "value": it.tax_number.trim() },
+                        { "key": "company_address", "value": it.company_address.trim() },
+                        { "key": "telephone", "value": it.telephone.trim() },
+                        { "key": "bank_name", "value": it.bank_name.trim() },
+                        { "key": "bank_account", "value": it.bank_account.trim() },
+                        { "key": "email", "value": it.email.trim() },
+                    ],
+                }]
             })
             .to_string();
-            let _ = call_cat1_cgi(
+            let primary = call_cat1_cgi(
                 rpc,
                 AUTOFILL_SAVE_CGI,
                 AUTOFILL_SAVE_PATH,
@@ -5726,13 +5795,46 @@ pub async fn invoice_title_action_ext_guarded<F: Fn() -> Result<()>>(
                 move |_, _| {
                     Ok(vec![
                         p::bytes(2, b""),
-                        p::bytes(3, payload.as_bytes()),
+                        p::bytes(3, structured_payload.as_bytes()),
                         p::uint(4, 2),
+                        p::uint(5, 1),
                     ])
                 },
-                before_submit,
+                &before_submit,
             )
-            .await?;
+            .await;
+            if primary.is_err() {
+                let flat_payload = serde_json::json!({
+                    "group_key": "invoice_info",
+                    "group_id": it.id,
+                    "type": it.title_type,
+                    "title": it.title.trim(),
+                    "taxNumber": it.tax_number.trim(),
+                    "companyAddress": it.company_address.trim(),
+                    "telephone": it.telephone.trim(),
+                    "bankName": it.bank_name.trim(),
+                    "bankAccount": it.bank_account.trim(),
+                    "email": it.email.trim(),
+                })
+                .to_string();
+                let _ = call_cat1_cgi(
+                    rpc,
+                    AUTOFILL_SAVE_CGI,
+                    AUTOFILL_SAVE_PATH,
+                    true,
+                    Some(1),
+                    move |_, _| {
+                        Ok(vec![
+                            p::bytes(2, b""),
+                            p::bytes(3, flat_payload.as_bytes()),
+                            p::uint(4, 2),
+                            p::uint(5, 1),
+                        ])
+                    },
+                    &before_submit,
+                )
+                .await?;
+            }
             Ok(InvoiceTitleReply { ok: true, items: vec![it.clone()], raw_json: None, detail: Some("saved".into()) })
         }
         "delete" => {
@@ -5749,6 +5851,7 @@ pub async fn invoice_title_action_ext_guarded<F: Fn() -> Result<()>>(
                         p::bytes(3, b"invoice_info"),
                         p::uint(4, u64::from(gid)),
                         p::uint(5, 2),
+                        p::uint(7, 1),
                     ])
                 },
                 before_submit,
@@ -6258,6 +6361,23 @@ mod tests {
 
         let inv_json = r#"{"invoice_info":[{"group_id":7,"type":"0","title":"某某科技有限公司","taxNumber":"91440300MA5D"}]}"#;
         let inv_items = parse_invoice_items_from_json(inv_json);
+        assert_eq!(inv_items.len(), 1);
+        assert_eq!(inv_items[0].id, 7);
+
+        let kv_bare = r#"{"user_info_list":[{"group_key":"invoice_info","group_id":12,"group_info_list":[{"key":"type","value":"0"},{"key":"title","value":"示例集团"},{"key":"tax_number","value":"91310000123456"},{"key":"bank_account","value":"622200001111"}]}]}"#;
+        let kv_bare_items = parse_invoice_items_from_json(kv_bare);
+        assert_eq!(kv_bare_items.len(), 1);
+        assert_eq!(kv_bare_items[0].id, 12);
+        assert_eq!(kv_bare_items[0].title, "示例集团");
+        assert_eq!(kv_bare_items[0].tax_number, "91310000123456");
+        assert_eq!(kv_bare_items[0].bank_account, "622200001111");
+
+        let kv_prefixed = r#"{"user_info_list":[{"group_key":"invoice_info","group_id":19,"group_info_list":[{"key":"invoice_info.title","value":"前缀公司"},{"key":"invoice_info.tax_number","value":"911100009999"}]}]}"#;
+        let kv_prefixed_items = parse_invoice_items_from_json(kv_prefixed);
+        assert_eq!(kv_prefixed_items.len(), 1);
+        assert_eq!(kv_prefixed_items[0].id, 19);
+        assert_eq!(kv_prefixed_items[0].title, "前缀公司");
+        assert_eq!(kv_prefixed_items[0].tax_number, "911100009999");
         assert_eq!(inv_items.len(), 1);
         assert_eq!(inv_items[0].id, 7);
         assert_eq!(inv_items[0].tax_number, "91440300MA5D");
