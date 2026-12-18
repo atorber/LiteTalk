@@ -87,13 +87,15 @@ final class PiliDashLocalProxy: @unchecked Sendable {
         }
     }
 
-    func register(bundle: PiliDashBundle, audioOnly: Bool = false) async throws -> URL {
+    func register(bundle: PiliDashBundle, audioOnly: Bool = false, preferredCDN: String = "默认", audioIgnoreCDN: Bool = false) async throws -> URL {
         let listenPort = try await ensureStarted()
         let sid = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        let vURLs = ([bundle.selectedVideo.baseURL] + bundle.selectedVideo.backupURLs).compactMap(URL.init(string:))
+        let vRaw = [bundle.selectedVideo.baseURL] + bundle.selectedVideo.backupURLs
+        let vURLs = vRaw.map { PiliCDNHelper.rewrite(urlString: $0, preferredCDNName: preferredCDN, isAudio: false, audioIgnoreCDN: audioIgnoreCDN) }.compactMap(URL.init(string:))
         var aURLs: [URL] = []
         if let a = bundle.selectedAudio {
-            aURLs = ([a.baseURL] + a.backupURLs).compactMap(URL.init(string:))
+            let aRaw = [a.baseURL] + a.backupURLs
+            aURLs = aRaw.map { PiliCDNHelper.rewrite(urlString: $0, preferredCDNName: preferredCDN, isAudio: true, audioIgnoreCDN: audioIgnoreCDN) }.compactMap(URL.init(string:))
         }
         let session = RegisteredSession(
             id: sid,
@@ -809,7 +811,7 @@ final class PiliDownloadManager {
             return
         }
 
-        var taskItem = PiliDownloadTask(
+        let taskItem = PiliDownloadTask(
             bvid: video.bvid,
             aid: video.aid,
             cid: targetCid,
@@ -824,6 +826,36 @@ final class PiliDownloadManager {
             createdAt: Date()
         )
         upsert(taskItem)
+        enforceMaxCacheSize()
+        scheduleNextQueuedDownload()
+    }
+
+    func enforceMaxCacheSize() {
+        let limitBytes = Int64(max(64, PiliRuntimeConfigCache.shared.maxCacheSizeMB)) * 1024 * 1024
+        var total = tasks.reduce(Int64(0)) { $0 + $1.downloadedBytes }
+        guard total > limitBytes else { return }
+        let completedOldest = tasks.filter { $0.status == .completed }.sorted { $0.createdAt < $1.createdAt }
+        for item in completedOldest where total > limitBytes {
+            total -= item.downloadedBytes
+            deleteTask(id: item.id)
+        }
+    }
+
+    private func scheduleNextQueuedDownload() {
+        let limit = max(1, min(5, PiliPlusSettingsStore.shared.snapshot.maxConcurrentDownloads))
+        while activeJobs.count < limit,
+              let next = tasks.first(where: { $0.status == .queued && activeJobs[$0.id] == nil }) {
+            startDownloadJob(for: next)
+        }
+    }
+
+    private func startDownloadJob(for initialItem: PiliDownloadTask) {
+        var taskItem = initialItem
+        let id = taskItem.id
+        let quality = Int(taskItem.qualityLabel.replacingOccurrences(of: "P", with: "").replacingOccurrences(of: " DASH", with: "")) ?? 80
+        let targetCid = taskItem.cid
+        let preferredCDN = PiliPlusSettingsStore.shared.snapshot.preferredCDN
+        let audioIgnoreCDN = PiliPlusSettingsStore.shared.snapshot.audioIgnoreCDN
 
         activeJobs[id] = Task { [weak self] in
             guard let self else { return }
@@ -839,30 +871,32 @@ final class PiliDownloadManager {
                 try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
 
                 if let dash = try? await PiliPlusAPIClient.shared.fetchDashPlayStream(
-                    bvid: video.bvid,
-                    aid: video.aid,
+                    bvid: taskItem.bvid,
+                    aid: taskItem.aid,
                     cid: targetCid,
                     qn: quality
                 ) {
                     taskItem.qualityLabel = dash.qualityLabel
                     self.upsert(taskItem)
                     let vPath = itemDir.appendingPathComponent("video.m4s")
-                    try await self.downloadFile(from: dash.selectedVideo.baseURL, to: vPath, taskItem: &taskItem, weight: 0.75, baseProgress: 0)
+                    let vURL = PiliCDNHelper.rewrite(urlString: dash.selectedVideo.baseURL, preferredCDNName: preferredCDN, isAudio: false, audioIgnoreCDN: audioIgnoreCDN)
+                    try await self.downloadFile(from: vURL, to: vPath, taskItem: &taskItem, weight: 0.75, baseProgress: 0)
                     taskItem.localVideoRelativePath = "\(dirName)/video.m4s"
                     if let audio = dash.selectedAudio {
                         let aPath = itemDir.appendingPathComponent("audio.m4s")
-                        try await self.downloadFile(from: audio.baseURL, to: aPath, taskItem: &taskItem, weight: 0.25, baseProgress: 0.75)
+                        let aURL = PiliCDNHelper.rewrite(urlString: audio.baseURL, preferredCDNName: preferredCDN, isAudio: true, audioIgnoreCDN: audioIgnoreCDN)
+                        try await self.downloadFile(from: aURL, to: aPath, taskItem: &taskItem, weight: 0.25, baseProgress: 0.75)
                         taskItem.localAudioRelativePath = "\(dirName)/audio.m4s"
                     }
                 } else {
-                    let single = try await PiliPlusAPIClient.shared.fetchVideoPlayStream(bvid: video.bvid, aid: video.aid, cid: targetCid, qn: quality)
+                    let single = try await PiliPlusAPIClient.shared.fetchVideoPlayStream(bvid: taskItem.bvid, aid: taskItem.aid, cid: targetCid, qn: quality)
                     taskItem.qualityLabel = single.qualityLabel
                     let vPath = itemDir.appendingPathComponent("video.mp4")
                     try await self.downloadFile(from: single.url.absoluteString, to: vPath, taskItem: &taskItem, weight: 1.0, baseProgress: 0)
                     taskItem.localVideoRelativePath = "\(dirName)/video.mp4"
                 }
 
-                let dm = await PiliPlusAPIClient.shared.fetchDanmaku(cid: targetCid)
+                let dm = await PiliPlusAPIClient.shared.fetchDanmakuSegments(aid: taskItem.aid, cid: targetCid, durationSeconds: 3600)
                 if !dm.isEmpty,
                    let json = try? JSONSerialization.data(withJSONObject: dm.map { ["t": $0.timeSeconds, "m": $0.mode.rawValue, "c": $0.colorRGB, "s": $0.text] }) {
                     try? json.write(to: itemDir.appendingPathComponent("danmaku.json"))
@@ -872,7 +906,7 @@ final class PiliDownloadManager {
                 taskItem.status = .completed
                 taskItem.progress = 1.0
                 self.upsert(taskItem)
-                PiliLogStore.shared.log(.info, category: "Download", "缓存完成: \(video.title)")
+                PiliLogStore.shared.log(.info, category: "Download", "缓存完成: \(taskItem.title)")
             } catch {
                 if Task.isCancelled {
                     taskItem.status = .paused
@@ -884,6 +918,7 @@ final class PiliDownloadManager {
                 self.upsert(taskItem)
             }
             self.activeJobs.removeValue(forKey: id)
+            self.scheduleNextQueuedDownload()
         }
     }
 
@@ -893,6 +928,56 @@ final class PiliDownloadManager {
         if var item = tasks.first(where: { $0.id == id }) {
             item.status = .paused
             upsert(item)
+        }
+    }
+
+    func resumeOrRetry(task: PiliDownloadTask) {
+        guard task.status != .completed && task.status != .downloading else { return }
+        let limit = max(1, min(5, PiliPlusSettingsStore.shared.snapshot.maxConcurrentDownloads))
+        if activeJobs.count >= limit {
+            var queued = task
+            queued.status = .queued
+            upsert(queued)
+            return
+        }
+        let video = PiliVideoItem(
+            aid: task.aid,
+            bvid: task.bvid,
+            cid: task.cid,
+            title: task.title,
+            coverURL: task.coverURL,
+            authorName: task.authorName
+        )
+        let qn = Int(task.qualityLabel.replacingOccurrences(of: "P", with: "").replacingOccurrences(of: " DASH", with: "")) ?? 80
+        var updated = task
+        updated.status = .queued
+        updated.errorMessage = nil
+        upsert(updated)
+        let _ = (video, qn)
+        scheduleNextQueuedDownload()
+    }
+
+    func loadLocalDanmaku(for bvid: String, cid: Int) -> [PiliDanmakuItem]? {
+        guard let item = task(for: bvid, cid: cid),
+              let rel = item.localDanmakuRelativePath else { return nil }
+        let url = baseDir.appendingPathComponent(rel)
+        guard let data = try? Data(contentsOf: url),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return nil
+        }
+        return arr.enumerated().compactMap { idx, obj in
+            guard let text = obj["s"] as? String else { return nil }
+            let t = obj["t"] as? Double ?? 0
+            let m = obj["m"] as? Int ?? 1
+            let c = UInt32(obj["c"] as? Int ?? 0xFFFFFF)
+            return PiliDanmakuItem(
+                id: "offline_\(cid)_\(idx)",
+                timeSeconds: t,
+                mode: PiliDanmakuItem.Mode(rawValue: m) ?? .scroll,
+                fontSize: 18,
+                colorRGB: c,
+                text: text
+            )
         }
     }
 
@@ -1296,7 +1381,55 @@ final class PiliVideoNoteStore {
     }
 }
 
-// MARK: - Super-Resolution Sharpening & Loudness Normalization
+// MARK: - Super-Resolution Sharpening, Loudness Normalization, Network Monitor & CDN
+
+@MainActor
+@Observable
+final class PiliNetworkMonitor {
+    static let shared = PiliNetworkMonitor()
+    private(set) var isCellular: Bool = false
+    private let monitor = NWPathMonitor()
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
+            Task { @MainActor in
+                self?.isCellular = cellular
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "dev.xiaomei.piliplus.netmonitor"))
+    }
+}
+
+enum PiliCDNHelper {
+    static let knownCDNs: [(name: String, host: String)] = [
+        ("默认", ""),
+        ("ali 阿里云", "upos-sz-mirrorali.bilivideo.com"),
+        ("cos 腾讯云", "upos-sz-mirrorcos.bilivideo.com"),
+        ("hw 华为云", "upos-sz-mirrorhw.bilivideo.com"),
+        ("bda2 百度云", "upos-sz-mirrorbda2.bilivideo.com"),
+        ("ks3 金山云", "upos-sz-mirrorks3.bilivideo.com"),
+        ("mcdn 节点", "upos-sz-mirroralib.bilivideo.com"),
+    ]
+
+    static func rewrite(urlString: String, preferredCDNName: String, isAudio: Bool = false, audioIgnoreCDN: Bool = false) -> String {
+        if isAudio && audioIgnoreCDN {
+            return urlString
+        }
+        let targetHost = knownCDNs.first(where: { $0.name == preferredCDNName || $0.host == preferredCDNName })?.host
+            ?? (preferredCDNName.contains(".") ? preferredCDNName : "")
+        guard preferredCDNName != "默认",
+              !targetHost.isEmpty,
+              var comps = URLComponents(string: PiliFormat.httpsURL(urlString)),
+              let host = comps.host,
+              !(PiliRuntimeConfigCache.shared.freeFlowSupport && (host.contains("mcdn") || host.contains("szbdyd"))),
+              host.contains("bilivideo.") || host.contains("akamaized.") else {
+            return urlString
+        }
+        comps.host = targetHost
+        return comps.string ?? urlString
+    }
+}
 
 enum PiliVideoEnhancementProcessor {
     @MainActor
@@ -1306,6 +1439,7 @@ enum PiliVideoEnhancementProcessor {
         enableLoudnorm: Bool
     ) {
         let asset = item.asset
+        let strength = PiliPlusSettingsStore.shared.snapshot.superResolutionStrength
         if enableSuperRes {
             Task { @MainActor in
                 if let tracks = try? await asset.loadTracks(withMediaType: .video), !tracks.isEmpty,
@@ -1314,7 +1448,7 @@ enum PiliVideoEnhancementProcessor {
                        if let filter = CIFilter(name: "CIUnsharpMask") {
                            filter.setValue(output, forKey: kCIInputImageKey)
                            filter.setValue(1.4, forKey: kCIInputRadiusKey)
-                           filter.setValue(0.65, forKey: kCIInputIntensityKey)
+                           filter.setValue(max(0.2, min(1.5, strength)), forKey: kCIInputIntensityKey)
                            if let filtered = filter.outputImage {
                                output = filtered.cropped(to: request.sourceImage.extent)
                            }
@@ -1338,5 +1472,95 @@ enum PiliVideoEnhancementProcessor {
                 }
             }
         }
+    }
+}
+
+// MARK: - MediaList Queue & Offline MP4 Muxer
+
+@MainActor
+@Observable
+final class PiliMediaListQueue {
+    static let shared = PiliMediaListQueue()
+
+    var queueTitle: String = ""
+    var items: [PiliVideoItem] = []
+    var currentIndex: Int = 0
+
+    private init() {}
+
+    var hasQueue: Bool { items.count > 1 }
+
+    func setQueue(title: String, videos: [PiliVideoItem], currentBVID: String) {
+        queueTitle = title
+        items = videos
+        currentIndex = videos.firstIndex(where: { $0.bvid == currentBVID }) ?? 0
+    }
+
+    func nextVideo(currentBVID: String, repeatMode: PiliPlayRepeatMode) -> PiliVideoItem? {
+        guard items.count > 1 else { return nil }
+        let idx = items.firstIndex(where: { $0.bvid == currentBVID }) ?? currentIndex
+        let nextIdx: Int?
+        switch repeatMode {
+        case .reverseSequential:
+            nextIdx = idx - 1 >= 0 ? idx - 1 : nil
+        case .listLoop:
+            nextIdx = (idx + 1) % items.count
+        case .sequential:
+            nextIdx = idx + 1 < items.count ? idx + 1 : nil
+        case .pauseAtEnd, .singleLoop:
+            nextIdx = nil
+        }
+        guard let nextIdx, nextIdx < items.count else { return nil }
+        currentIndex = nextIdx
+        return items[nextIdx]
+    }
+
+    func clear() {
+        queueTitle = ""
+        items = []
+        currentIndex = 0
+    }
+}
+
+enum PiliOfflineMP4Exporter {
+    static func exportMP4(videoFile: URL, audioFile: URL?, title: String) async throws -> URL {
+        let comp = AVMutableComposition()
+        let vAsset = AVURLAsset(url: videoFile)
+        if let vTrack = try? await vAsset.loadTracks(withMediaType: .video).first,
+           let compV = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            let vDur = (try? await vAsset.load(.duration)) ?? .zero
+            try? compV.insertTimeRange(CMTimeRange(start: .zero, duration: vDur), of: vTrack, at: .zero)
+        }
+        if let audioFile {
+            let aAsset = AVURLAsset(url: audioFile)
+            if let aTrack = try? await aAsset.loadTracks(withMediaType: .audio).first,
+               let compA = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                let aDur = (try? await aAsset.load(.duration)) ?? .zero
+                try? compA.insertTimeRange(CMTimeRange(start: .zero, duration: aDur), of: aTrack, at: .zero)
+            }
+        } else if let aTrack = try? await vAsset.loadTracks(withMediaType: .audio).first,
+                  let compA = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            let vDur = (try? await vAsset.load(.duration)) ?? .zero
+            try? compA.insertTimeRange(CMTimeRange(start: .zero, duration: vDur), of: aTrack, at: .zero)
+        }
+
+        let safeTitle = title.replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .prefix(40)
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PiliPlus_\(safeTitle)_\(Int(Date().timeIntervalSince1970)).mp4")
+        try? FileManager.default.removeItem(at: outURL)
+
+        guard let session = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough)
+            ?? AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHighestQuality) else {
+            throw NSError(domain: "PiliMP4Export", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法创建 MP4 导出器"])
+        }
+        session.outputURL = outURL
+        session.outputFileType = .mp4
+        await session.export()
+        if session.status == .completed {
+            return outURL
+        }
+        throw session.error ?? NSError(domain: "PiliMP4Export", code: -2, userInfo: [NSLocalizedDescriptionKey: "MP4 合并导出失败"])
     }
 }

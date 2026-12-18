@@ -11,17 +11,21 @@ use wechat_protocol::transport::{Clock, HttpMethod, HttpRequest, HttpTransport};
 use wechat_protocol::MAX_MESSAGE_BYTES;
 
 const MAX_RECORD_PLAINTEXT: usize = u16::MAX as usize - 16;
-const ALLOWED_PREFIXES: [&str; 4] = [
+const ALLOWED_PREFIXES: [&str; 6] = [
     "/cgi-bin/mmbiz-bin/",
     "/cgi-bin/mmsearch-bin/",
     "/cgi-bin/mmlistenappsvr/",
     "/cgi-bin/spr-bin/",
+    "/cgi-bin/mmoc-bin/hardware/",
+    "/cgi-bin/mmbizlistenappsvr/",
 ];
 
 pub(crate) fn is_extended_route(path: &str) -> bool {
     path == "/cgi-bin/micromsg-bin/getconnectinfo"
         || path == "/cgi-bin/micromsg-bin/bakchatcreateqrcode"
         || path == "/cgi-bin/micromsg-bin/statusnotify"
+        || path == "/cgi-bin/micromsg-bin/mmsnssearchobject"
+        || path == "/cgi-bin/micromsg-bin/findertopstoryflow"
         || path == "/cgi-bin/mmpay-bin/newaaquerydetail"
         || ALLOWED_PREFIXES.iter().any(|p| path.starts_with(p))
 }
@@ -278,6 +282,23 @@ mod tests {
             "/cgi-bin/mmsearch-bin/searchsuggestion",
             "/cgi-bin/mmlistenappsvr/discover",
             "/cgi-bin/spr-bin/webtranslationh5",
+            "/cgi-bin/mmoc-bin/hardware/getsteplist",
+            "/cgi-bin/mmoc-bin/hardware/uploaddevicestep",
+            "/cgi-bin/mmoc-bin/hardware/getwerunfollowerlist",
+            "/cgi-bin/mmbizlistenappsvr/bizlistenaudioinit",
+            "/cgi-bin/mmbizlistenappsvr/bizlistengetasrparagraph",
+            "/cgi-bin/micromsg-bin/mmsnssearchobject",
+            "/cgi-bin/micromsg-bin/findertopstoryflow",
+            "/cgi-bin/mmsearch-bin/mmwebrecommend",
+            "/cgi-bin/mmsearch-bin/searchrecommendflow",
+            "/cgi-bin/mmbiz-bin/timeline/getrecommendfeedsv2",
+            "/cgi-bin/mmsearch-bin/usercloserecommend",
+            "/cgi-bin/mmsearch-bin/colikepost",
+            "/cgi-bin/mmsearch-bin/topstorypluginpostcomment",
+            "/cgi-bin/mmsearch-bin/topstorypluginsetcomment",
+            "/cgi-bin/mmlistenappsvr/listensearchsug",
+            "/cgi-bin/mmlistenappsvr/listencommentinfo",
+            "/cgi-bin/mmlistenappsvr/listenaudiomodifyfeedlist",
         ] {
             assert!(validate_extended_route(ok).is_ok(), "{ok}");
         }

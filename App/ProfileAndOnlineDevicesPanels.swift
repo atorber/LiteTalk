@@ -1,3 +1,5 @@
+import CryptoKit
+import Photos
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -20,6 +22,7 @@ struct OwnProfileSettingsPanel: View {
     @State private var selectedAvatar: PhotosPickerItem?
     @State private var avatarImage: UIImage?
     @State private var showPersonalQR = false
+    @State private var showAvatarHistory = false
     @State private var loading = false
     @State private var busy = false
     @State private var statusMessage: String?
@@ -34,6 +37,17 @@ struct OwnProfileSettingsPanel: View {
                         avatarThumbnail
                     }
                     .buttonStyle(.plain)
+                }
+                Button {
+                    showAvatarHistory = true
+                } label: {
+                    HStack {
+                        Text(AppLanguage.text("查看历史头像"))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "clock.arrow.circlepath")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 LabeledContent(AppLanguage.text("名字")) {
                     TextField(AppLanguage.text("名字"), text: $nickname)
@@ -89,8 +103,17 @@ struct OwnProfileSettingsPanel: View {
                         .multilineTextAlignment(.trailing)
                 }
             } footer: {
-                if !patSuffix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(AppLanguage.text("拍一拍预览：朋友拍了拍我\(patSuffix)"))
+                VStack(alignment: .leading, spacing: 4) {
+                    let sigUnits = Self.signatureDisplayUnits(signature.trimmingCharacters(in: .whitespacesAndNewlines))
+                    Text("签名显示长度：\(sigUnits)/60 字符（汉字计 2 字符）")
+                        .foregroundStyle(sigUnits > 60 ? .red : .secondary)
+                    let trimmedPat = patSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let patBytes = trimmedPat.utf8.count
+                    Text("拍一拍长度：\(patBytes)/16 字节（约 5 个汉字）")
+                        .foregroundStyle(patBytes > 16 ? .red : .secondary)
+                    if !trimmedPat.isEmpty {
+                        Text(AppLanguage.text("拍一拍预览：朋友拍了拍我\(trimmedPat)"))
+                    }
                 }
             }
 
@@ -133,12 +156,29 @@ struct OwnProfileSettingsPanel: View {
         .sheet(isPresented: $showPersonalQR) {
             PersonalQRCodeSheet(workspace: workspace)
         }
+        .sheet(isPresented: $showAvatarHistory) {
+            AvatarHistorySheet(
+                account: workspace?.account ?? "offline",
+                workspace: workspace
+            ) { restoredImage, newURL in
+                avatarImage = restoredImage
+                if let newURL { avatarUrl = newURL }
+                statusMessage = AppLanguage.text("已将历史头像重新设为当前头像。")
+            }
+        }
         .onChange(of: selectedAvatar) { _, item in
             guard let item else { return }
             Task { await uploadAvatar(item) }
         }
         .refreshable { await loadProfile() }
         .task { await loadProfile() }
+        .onReceive(NotificationCenter.default.publisher(for: .xmOwnProfileDidSync)) { _ in
+            Task { await loadProfile() }
+        }
+    }
+
+    private static func signatureDisplayUnits(_ text: String) -> Int {
+        text.unicodeScalars.reduce(0) { $0 + ($1.isASCII ? 1 : 2) }
     }
 
     @ViewBuilder
@@ -226,11 +266,15 @@ struct OwnProfileSettingsPanel: View {
             statusMessage = AppLanguage.text("连接微信账号后可提交资料修改。")
             return
         }
+        let n = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = signature.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.signatureDisplayUnits(s) <= 60 else {
+            statusMessage = AppLanguage.text("个性签名不能超过 60 个字符（30 个汉字）。")
+            return
+        }
         busy = true
         defer { busy = false }
         var params: [String: Any] = [:]
-        let n = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
-        let s = signature.trimmingCharacters(in: .whitespacesAndNewlines)
         let co = country.trimmingCharacters(in: .whitespacesAndNewlines)
         let p = province.trimmingCharacters(in: .whitespacesAndNewlines)
         let c = city.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -243,7 +287,9 @@ struct OwnProfileSettingsPanel: View {
         let res = await workspace.callMobileFeature("mod_own_profile", params: params)
         switch res {
         case .success:
+            if !n.isEmpty { workspace.ownNickname = n }
             statusMessage = AppLanguage.text("已提交个人资料修改。")
+            NotificationCenter.default.post(name: .xmOwnProfileDidSync, object: workspace.account)
             await loadProfile()
         case .failure(let err):
             statusMessage = err.message
@@ -252,8 +298,8 @@ struct OwnProfileSettingsPanel: View {
 
     private func savePatSuffix() async {
         let trimmed = patSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count <= 20 else {
-            statusMessage = AppLanguage.text("拍一拍后缀不能超过 20 个字。")
+        guard trimmed.utf8.count <= 16 else {
+            statusMessage = AppLanguage.text("拍一拍后缀不能超过 16 字节（约 5 个汉字或 16 个英文字符）。")
             return
         }
         guard let workspace, workspace.phase == .connected else {
@@ -273,10 +319,21 @@ struct OwnProfileSettingsPanel: View {
     }
 
     private func uploadAvatar(_ item: PhotosPickerItem) async {
-        guard let data = try? await item.loadTransferable(type: Data.self),
-              let uiImage = UIImage(data: data),
-              let jpeg = uiImage.jpegData(compressionQuality: 0.85) else {
+        guard let rawData = try? await item.loadTransferable(type: Data.self),
+              let uiImage = UIImage(data: rawData) else {
             statusMessage = AppLanguage.text("未能读取选中的图片。")
+            return
+        }
+        // Preserve lossless PNG or JPEG bytes so Rust `prepare_avatar_image` keeps crisp PNG up to 2560px / 10 MiB.
+        let isPNGOrJPEG = rawData.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+            || rawData.starts(with: [0xFF, 0xD8, 0xFF])
+        let uploadBytes: Data
+        if isPNGOrJPEG && rawData.count <= 10 * 1024 * 1024 {
+            uploadBytes = rawData
+        } else if let converted = uiImage.jpegData(compressionQuality: 0.88) {
+            uploadBytes = converted
+        } else {
+            statusMessage = AppLanguage.text("未能编码选中的图片。")
             return
         }
         avatarImage = uiImage
@@ -287,14 +344,395 @@ struct OwnProfileSettingsPanel: View {
         busy = true
         defer { busy = false }
         let res = await workspace.callMobileFeature("upload_hd_head_img", params: [
-            "jpeg_base64": jpeg.base64EncodedString(),
+            "jpeg_base64": uploadBytes.base64EncodedString(),
         ])
         switch res {
         case .success(let reply):
             avatarUrl = reply.smallHeadImgUrl ?? reply.bigHeadImgUrl ?? avatarUrl
+            workspace.avatarCache.invalidate { $0.peer == workspace.account }
+            if let jpegToArchive = uiImage.jpegData(compressionQuality: 0.9)
+                ?? (uploadBytes.starts(with: [0xFF, 0xD8, 0xFF]) ? uploadBytes : nil) {
+                AvatarHistoryStore.save(jpegData: jpegToArchive, account: workspace.account)
+            }
             statusMessage = AppLanguage.text("新头像已上传到微信。")
+            NotificationCenter.default.post(name: .xmOwnProfileDidSync, object: workspace.account)
         case .failure(let err):
             statusMessage = err.message
+        }
+    }
+}
+
+// MARK: - 历史头像归档与查看
+
+struct AvatarHistoryEntry: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    let filename: String
+    let createdAt: Date
+    let byteCount: Int
+}
+
+enum AvatarHistoryStore {
+    private static func sanitizedAccountFolderName(_ account: String) -> String {
+        let trimmed = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           trimmed.range(of: "^[a-zA-Z0-9._-]{1,128}$", options: .regularExpression) != nil,
+           !trimmed.contains("..") {
+            return trimmed
+        }
+        let seed = trimmed.isEmpty ? "offline" : trimmed
+        let digest = SHA256.hash(data: Data(seed.utf8))
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func directory(for account: String) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("AvatarHistory", isDirectory: true)
+            .appendingPathComponent(sanitizedAccountFolderName(account), isDirectory: true)
+    }
+
+    private static func metadataURL(for account: String) -> URL {
+        directory(for: account).appendingPathComponent("metadata.json")
+    }
+
+    static func loadEntries(account: String) -> [AvatarHistoryEntry] {
+        let url = metadataURL(for: account)
+        guard let data = try? Data(contentsOf: url),
+              let entries = try? JSONDecoder().decode([AvatarHistoryEntry].self, from: data) else {
+            return []
+        }
+        let dir = directory(for: account)
+        return entries
+            .filter { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0.filename).path) }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
+
+    @discardableResult
+    static func save(jpegData: Data, account: String) -> AvatarHistoryEntry? {
+        guard !jpegData.isEmpty else { return nil }
+        let dir = directory(for: account)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let id = UUID().uuidString.lowercased()
+        let filename = "\(id).jpg"
+        let fileURL = dir.appendingPathComponent(filename)
+        do {
+            try jpegData.write(to: fileURL, options: .atomic)
+            var entries = loadEntries(account: account)
+            let entry = AvatarHistoryEntry(id: id, filename: filename, createdAt: Date(), byteCount: jpegData.count)
+            entries.insert(entry, at: 0)
+            let encoded = try JSONEncoder().encode(entries)
+            try encoded.write(to: metadataURL(for: account), options: .atomic)
+            return entry
+        } catch {
+            try? FileManager.default.removeItem(at: fileURL)
+            return nil
+        }
+    }
+
+    static func imageData(for entry: AvatarHistoryEntry, account: String) -> Data? {
+        let fileURL = directory(for: account).appendingPathComponent(entry.filename)
+        return try? Data(contentsOf: fileURL)
+    }
+
+    static func delete(entry: AvatarHistoryEntry, account: String) {
+        let dir = directory(for: account)
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent(entry.filename))
+        let remaining = loadEntries(account: account).filter { $0.id != entry.id }
+        if let encoded = try? JSONEncoder().encode(remaining) {
+            try? encoded.write(to: metadataURL(for: account), options: .atomic)
+        }
+    }
+}
+
+@MainActor
+struct AvatarHistorySheet: View {
+    let account: String
+    let workspace: NativeWorkspace?
+    var onAvatarRestored: ((UIImage, String?) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var entries: [AvatarHistoryEntry] = []
+    @State private var selectedEntry: AvatarHistoryEntry?
+    @State private var busy = false
+    @State private var notice: String?
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if entries.isEmpty {
+                    ContentUnavailableView(
+                        AppLanguage.text("暂无历史头像记录"),
+                        systemImage: "photo.stack",
+                        description: Text(AppLanguage.text("每次在个人资料页成功更换头像后，系统会自动将历史头像归档保存于本机。"))
+                    )
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            ForEach(entries) { entry in
+                                historyTile(entry)
+                            }
+                        }
+                        .padding()
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text("历史头像"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+            }
+            .onAppear { reload() }
+            .sheet(item: $selectedEntry) { entry in
+                AvatarHistoryDetailSheet(
+                    entry: entry,
+                    account: account,
+                    workspace: workspace,
+                    busy: $busy,
+                    onRestore: { image, url in
+                        onAvatarRestored?(image, url)
+                        reload()
+                        notice = AppLanguage.text("已将该历史头像重新设为当前头像。")
+                    },
+                    onSaveAlbum: { ok in
+                        notice = ok ? AppLanguage.text("已保存到系统相册。") : AppLanguage.text("无法保存到相册，请在系统设置中检查“照片”添加权限。")
+                    },
+                    onDelete: {
+                        AvatarHistoryStore.delete(entry: entry, account: account)
+                        selectedEntry = nil
+                        reload()
+                    }
+                )
+            }
+            .alert(AppLanguage.text("提示"), isPresented: Binding(
+                get: { notice != nil },
+                set: { if !$0 { notice = nil } }
+            )) {
+                Button(AppLanguage.text("好"), role: .cancel) { notice = nil }
+            } message: {
+                Text(notice ?? "")
+            }
+        }
+    }
+
+    private func reload() {
+        entries = AvatarHistoryStore.loadEntries(account: account)
+    }
+
+    @ViewBuilder
+    private func historyTile(_ entry: AvatarHistoryEntry) -> some View {
+        let data = AvatarHistoryStore.imageData(for: entry, account: account)
+        let image = data.flatMap(UIImage.init(data:))
+        Button {
+            selectedEntry = entry
+        } label: {
+            VStack(spacing: 6) {
+                Group {
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color(.secondarySystemFill)
+                            .overlay { Image(systemName: "photo").foregroundStyle(.secondary) }
+                    }
+                }
+                .aspectRatio(1, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                Text(entry.createdAt, format: .dateTime.month().day().hour().minute())
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if let image, let data {
+                Button {
+                    Task { await restore(image: image, data: data) }
+                } label: {
+                    Label(AppLanguage.text("重新设为当前头像"), systemImage: "person.crop.circle.badge.checkmark")
+                }
+                Button {
+                    Task {
+                        let ok = await saveToPhotoLibrary(image: image)
+                        notice = ok ? AppLanguage.text("已保存到系统相册。") : AppLanguage.text("无法保存到相册，请在系统设置中检查“照片”添加权限。")
+                    }
+                } label: {
+                    Label(AppLanguage.text("保存到相册"), systemImage: "square.and.arrow.down")
+                }
+            }
+            Button(role: .destructive) {
+                AvatarHistoryStore.delete(entry: entry, account: account)
+                reload()
+            } label: {
+                Label(AppLanguage.text("删除记录"), systemImage: "trash")
+            }
+        }
+    }
+
+    private func restore(image: UIImage, data: Data) async {
+        guard let workspace, workspace.phase == .connected else {
+            notice = AppLanguage.text("连接微信账号后才可重新设为当前头像。")
+            return
+        }
+        busy = true
+        defer { busy = false }
+        let res = await workspace.callMobileFeature("upload_hd_head_img", params: [
+            "jpeg_base64": data.base64EncodedString()
+        ])
+        switch res {
+        case .success(let reply):
+            workspace.avatarCache.invalidate { $0.peer == workspace.account }
+            NotificationCenter.default.post(name: .xmOwnProfileDidSync, object: workspace.account)
+            onAvatarRestored?(image, reply.smallHeadImgUrl ?? reply.bigHeadImgUrl)
+            notice = AppLanguage.text("已将该历史头像重新设为当前头像。")
+        case .failure(let err):
+            notice = err.message
+        }
+    }
+
+    fileprivate static func saveToAlbum(_ image: UIImage) async -> Bool {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else { return false }
+        return await withCheckedContinuation { continuation in
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            }) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+    }
+
+    private func saveToPhotoLibrary(image: UIImage) async -> Bool {
+        await Self.saveToAlbum(image)
+    }
+}
+
+@MainActor
+private struct AvatarHistoryDetailSheet: View {
+    let entry: AvatarHistoryEntry
+    let account: String
+    let workspace: NativeWorkspace?
+    @Binding var busy: Bool
+    let onRestore: (UIImage, String?) -> Void
+    let onSaveAlbum: (Bool) -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var localError: String?
+
+    var body: some View {
+        let data = AvatarHistoryStore.imageData(for: entry, account: account)
+        let image = data.flatMap(UIImage.init(data:))
+
+        NavigationStack {
+            VStack(spacing: 18) {
+                Spacer(minLength: 0)
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(.horizontal)
+                } else {
+                    ContentUnavailableView(AppLanguage.text("图片文件已丢失"), systemImage: "photo.badge.exclamationmark")
+                }
+
+                VStack(spacing: 4) {
+                    Text(entry.createdAt, format: .dateTime.year().month().day().hour().minute())
+                        .font(.subheadline)
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(entry.byteCount), countStyle: .file))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let localError {
+                    Text(localError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                }
+
+                Spacer(minLength: 0)
+
+                VStack(spacing: 10) {
+                    if let image, let data {
+                        Button {
+                            Task { await restoreCurrent(image: image, data: data) }
+                        } label: {
+                            HStack {
+                                if busy { ProgressView().padding(.trailing, 4) }
+                                Label(AppLanguage.text("重新设为当前头像"), systemImage: "person.crop.circle.badge.checkmark")
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy)
+
+                        Button {
+                            Task {
+                                let ok = await AvatarHistorySheet.saveToAlbum(image)
+                                onSaveAlbum(ok)
+                            }
+                        } label: {
+                            Label(AppLanguage.text("保存到相册"), systemImage: "square.and.arrow.down")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(busy)
+                    }
+
+                    Button(role: .destructive) {
+                        onDelete()
+                    } label: {
+                        Label(AppLanguage.text("删除此条记录"), systemImage: "trash")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(busy)
+                }
+                .padding(.horizontal)
+                .padding(.bottom)
+            }
+            .navigationTitle(AppLanguage.text("头像详情"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func restoreCurrent(image: UIImage, data: Data) async {
+        guard let workspace, workspace.phase == .connected else {
+            localError = AppLanguage.text("连接微信账号后才可重新设为当前头像。")
+            return
+        }
+        busy = true
+        defer { busy = false }
+        let res = await workspace.callMobileFeature("upload_hd_head_img", params: [
+            "jpeg_base64": data.base64EncodedString()
+        ])
+        switch res {
+        case .success(let reply):
+            workspace.avatarCache.invalidate { $0.peer == workspace.account }
+            NotificationCenter.default.post(name: .xmOwnProfileDidSync, object: workspace.account)
+            onRestore(image, reply.smallHeadImgUrl ?? reply.bigHeadImgUrl)
+            dismiss()
+        case .failure(let err):
+            localError = err.message
         }
     }
 }
@@ -745,6 +1183,7 @@ struct PrivacyAndDisplaySettingsPanel: View {
 
     @State private var flags = ServerPrivacyFlags()
     @State private var ownProfile: OwnProfilePayload?
+    @State private var snsRecentHours: UInt32 = 0
     @State private var loadingProfile = false
     @State private var savingOp: String?
     @State private var disturbEnabled = false
@@ -755,6 +1194,7 @@ struct PrivacyAndDisplaySettingsPanel: View {
     @State private var showScan = true
     @State private var showSearch = true
     @State private var showTing = true
+    @State private var showWeSee = true
     @State private var showMiniPrograms = true
     @State private var notice: String?
     @State private var errorNotice: String?
@@ -800,8 +1240,7 @@ struct PrivacyAndDisplaySettingsPanel: View {
 
                 NavigationLink {
                     AddMeWaysSettingsPanel(workspace: workspace, initialProfile: ownProfile) { updated in
-                        ownProfile = updated
-                        flags = ServerPrivacyFlags(profile: updated)
+                        applyOwnProfile(updated)
                     }
                 } label: {
                     LabeledContent(AppLanguage.text("添加我的方式")) {
@@ -864,6 +1303,26 @@ struct PrivacyAndDisplaySettingsPanel: View {
             }
 
             Section {
+                Picker(AppLanguage.text("允许朋友查看朋友圈的范围"), selection: Binding(
+                    get: { snsRecentHours },
+                    set: { next in
+                        guard next != snsRecentHours else { return }
+                        Task { await saveSnsRecentScope(next) }
+                    }
+                )) {
+                    Text(AppLanguage.text("全部")).tag(UInt32(0))
+                    Text(AppLanguage.text("最近三天")).tag(UInt32(72))
+                    Text(AppLanguage.text("最近一个月")).tag(UInt32(720))
+                    Text(AppLanguage.text("最近半年")).tag(UInt32(4320))
+                }
+                .disabled(workspace?.phase != .connected || savingOp != nil || (loadingProfile && ownProfile == nil))
+            } header: {
+                Text(AppLanguage.text("朋友圈"))
+            } footer: {
+                Text(AppLanguage.text("设置后，朋友查看你的朋友圈时仅能看到选定时间范围内的动态。"))
+            }
+
+            Section {
                 discoverToggle(AppLanguage.text("朋友圈"), isOn: $showMoments, op: "discover_moments") {
                     DiscoverVisibilityStore.shared.showMoments = $0
                 }
@@ -875,6 +1334,9 @@ struct PrivacyAndDisplaySettingsPanel: View {
                 }
                 discoverToggle(AppLanguage.text("听一听"), isOn: $showTing, op: "discover_ting") {
                     DiscoverVisibilityStore.shared.showTing = $0
+                }
+                discoverToggle(AppLanguage.text("看一看"), isOn: $showWeSee, op: "discover_wesee") {
+                    DiscoverVisibilityStore.shared.showWeSee = $0
                 }
                 discoverToggle(AppLanguage.text("搜一搜"), isOn: $showSearch, op: "discover_search") {
                     DiscoverVisibilityStore.shared.showSearch = $0
@@ -942,12 +1404,43 @@ struct PrivacyAndDisplaySettingsPanel: View {
         case .success:
             if case .success(let reply) = await workspace.callMobileFeature("get_own_profile"),
                let p = reply.ownProfile {
-                ownProfile = p
-                flags = ServerPrivacyFlags(profile: p)
+                applyOwnProfile(p)
             }
             notice = AppLanguage.text("已保存到微信服务器")
         case .failure(let err):
             flags = previous
+            errorNotice = AppLanguage.text("保存失败：") + err.message
+        }
+    }
+
+    private func saveSnsRecentScope(_ nextHours: UInt32) async {
+        guard let workspace, workspace.phase == .connected else {
+            errorNotice = AppLanguage.text("请先连接微信账号")
+            return
+        }
+        let previous = snsRecentHours
+        snsRecentHours = nextHours
+        savingOp = "sns_recent_scope"
+        errorNotice = nil
+        notice = nil
+        defer { savingOp = nil }
+        let params: [String: Any] = [
+            "op": "sns_recent_scope",
+            "begin_min": nextHours,
+            "sns_flag": ownProfile?.snsFlag ?? 0,
+            "sns_bgimg_id": ownProfile?.snsBgimgId ?? "",
+            "sns_bgobject_id": ownProfile?.snsBgobjectId ?? 0,
+            "sns_flag_ex": ownProfile?.snsFlagEx ?? 0,
+        ]
+        switch await workspace.callMobileFeature("privacy_switch_action", params: params) {
+        case .success:
+            if case .success(let reply) = await workspace.callMobileFeature("get_own_profile"),
+               let p = reply.ownProfile {
+                applyOwnProfile(p)
+            }
+            notice = AppLanguage.text("已更新朋友圈可见范围")
+        case .failure(let err):
+            snsRecentHours = previous
             errorNotice = AppLanguage.text("保存失败：") + err.message
         }
     }
@@ -1016,8 +1509,7 @@ struct PrivacyAndDisplaySettingsPanel: View {
         case .success:
             if case .success(let reply) = await workspace.callMobileFeature("get_own_profile"),
                let p = reply.ownProfile {
-                ownProfile = p
-                flags = ServerPrivacyFlags(profile: p)
+                applyOwnProfile(p)
                 DiscoverVisibilityStore.shared.apply(profile: p)
                 syncDiscoverLocalsFromStore()
             }
@@ -1029,6 +1521,13 @@ struct PrivacyAndDisplaySettingsPanel: View {
         }
     }
 
+    private func applyOwnProfile(_ p: OwnProfilePayload) {
+        ownProfile = p
+        flags = ServerPrivacyFlags(profile: p)
+        let recent = p.snsPrivacyRecent ?? 0
+        snsRecentHours = [0, 72, 720, 4320].contains(recent) ? recent : 0
+    }
+
     private func syncDiscoverLocalsFromStore() {
         let dStore = DiscoverVisibilityStore.shared
         showMoments = dStore.showMoments
@@ -1036,6 +1535,7 @@ struct PrivacyAndDisplaySettingsPanel: View {
         showScan = dStore.showScan
         showSearch = dStore.showSearch
         showTing = dStore.showTing
+        showWeSee = dStore.showWeSee
         showMiniPrograms = dStore.showMiniPrograms
     }
 
@@ -1048,8 +1548,7 @@ struct PrivacyAndDisplaySettingsPanel: View {
         switch await workspace.callMobileFeature("get_own_profile") {
         case .success(let reply):
             guard let p = reply.ownProfile else { return }
-            ownProfile = p
-            flags = ServerPrivacyFlags(profile: p)
+            applyOwnProfile(p)
             DiscoverVisibilityStore.shared.apply(profile: p)
             syncDiscoverLocalsFromStore()
         case .failure(let err):

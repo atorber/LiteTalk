@@ -1,8 +1,10 @@
 import AVFoundation
 import CryptoKit
 import ImageIO
+import Photos
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct CloudNoteTarget: Identifiable {
@@ -19,6 +21,14 @@ struct CloudNoteTarget: Identifiable {
         lease = workspace.lease
         version = nil
         initial = [.init()]
+    }
+
+    @MainActor init(workspace: NativeWorkspace, initialBlocks: [CloudNoteBlock]) {
+        account = workspace.account
+        generation = workspace.receptionGeneration
+        lease = workspace.lease
+        version = nil
+        initial = initialBlocks.isEmpty ? [.init()] : initialBlocks
     }
 
     @MainActor init?(workspace: NativeWorkspace, record: CloudFavoriteRecord, document: CloudNoteDocument) {
@@ -49,12 +59,13 @@ struct CloudNoteTarget: Identifiable {
 
 private struct CloudNoteUpload: Sendable {
     enum Kind: String, Sendable {
-        case image, video, file
+        case image, video, file, audio
         var types: [UTType] {
             switch self {
             case .image: [.jpeg, .png, .gif, .webP]
             case .video: [.mpeg4Movie, .quickTimeMovie]
             case .file: [.data]
+            case .audio: [.audio, .mpeg4Audio]
             }
         }
     }
@@ -70,9 +81,12 @@ private struct CloudNoteUpload: Sendable {
             sources.append(try file.staging.openVerifiedReadHandle())
             return ["size": file.staging.expectedBytes, "sha256": file.sha256]
         }
+        // Protocol bridge accepts "image" | "video" | "file" and enforces duration == 0 for non-video uploads.
+        let wireMedia = kind == .audio ? "file" : kind.rawValue
+        let wireDuration: UInt32 = kind == .video ? duration : 0
         var result: [String: Any] = [
-            "kind": "upload", "media": kind.rawValue, "title": original.staging.name,
-            "format": format, "duration": duration, "file": try freeze(original),
+            "kind": "upload", "media": wireMedia, "title": original.staging.name,
+            "format": format, "duration": wireDuration, "file": try freeze(original),
         ]
         if let thumb { result["thumb"] = try freeze(thumb) }
         return result
@@ -94,7 +108,7 @@ private struct CloudNoteUpload: Sendable {
             kind = .video; bytes = clip.payload.movie; ext = "mp4"
         } else {
             guard let photo = try await item.loadTransferable(type: PickedPhoto.self) else { throw FileChoiceError.changed }
-            kind = .image; bytes = photo.picture.jpeg; ext = "jpg"
+            kind = .image; bytes = photo.picture.jpeg; ext = photo.picture.isPNG ? "png" : "jpg"
         }
         try Task.checkCancellation()
         guard bytes.count <= remaining else { throw FileChoiceError.tooLarge }
@@ -112,6 +126,12 @@ private struct CloudNoteUpload: Sendable {
         switch kind {
         case .file:
             return .init(kind: kind, original: original, format: format, duration: 0, thumb: nil, preview: nil)
+        case .audio:
+            let asset = PrivateClip.localAsset(original.staging.url)
+            let seconds = (try? await asset.load(.duration).seconds) ?? 0
+            let secs = seconds.isFinite && seconds > 0 ? UInt32(min(86400, seconds.rounded(.up))) : 0
+            return .init(kind: .audio, original: original, format: format.isEmpty ? "m4a" : format,
+                         duration: secs, thumb: nil, preview: nil)
         case .image:
             guard !format.isEmpty, let still = FavoriteImage.frame(at: original.staging.url, edge: 400) else {
                 throw FileChoiceError.changed
@@ -148,6 +168,18 @@ struct CloudNoteBlock: Identifiable, Sendable {
     fileprivate var upload: CloudNoteUpload?
     var hasAttachment: Bool { existing != nil || upload != nil }
     var bytes: UInt64 { upload?.original.staging.expectedBytes ?? 0 }
+
+    init(text: String = "") {
+        self.text = text
+    }
+
+    init(existing: CloudFavoriteAsset) {
+        self.existing = existing
+    }
+
+    fileprivate init(upload: CloudNoteUpload) {
+        self.upload = upload
+    }
 }
 
 struct CloudNoteSubmission: Identifiable {
@@ -323,6 +355,9 @@ struct CloudNoteEditor: View {
     @State private var locked = false
     @State private var discard = false
     @State private var saved = false
+    @State private var audioController = CloudNoteAudioController()
+    @State private var longImageContent: NoteLongImageContent?
+    @State private var preparingLongImage = false
 
     init(workspace: NativeWorkspace, inbox: DemoStore, target: CloudNoteTarget,
          submit: @escaping (CloudNoteSubmission) async throws -> CloudNoteCommit) {
@@ -334,12 +369,15 @@ struct CloudNoteEditor: View {
     }
 
     private var current: Bool { scene == .active && target.current(workspace, in: inbox) }
-    private var busy: Bool { exporting || preparing }
+    private var busy: Bool { exporting || preparing || audioController.isRecording || preparingLongImage }
     private var draft: CloudNoteSubmission { .init(target: target, blocks: blocks, conflict: conflict) }
     private var count: Int { blocks.filter(\.hasAttachment).count }
     private var changed: Bool {
         blocks.map(\.id) != target.initial.map(\.id) ||
             blocks.map(\.text) != target.initial.map(\.text)
+    }
+    private var canPreview: Bool {
+        target.version == nil ? draft.valid : (draft.valid && changed)
     }
 
     var body: some View {
@@ -358,11 +396,15 @@ struct CloudNoteEditor: View {
                 ToolbarItemGroup(placement: .confirmationAction) {
                     if conflict == nil && !locked { EditButton().disabled(busy || blocks.isEmpty) }
                     Button(conflict == nil ? "预览" : "另存副本") { review = draft }
-                        .disabled(!current || locked || busy || !draft.valid || !changed)
+                        .disabled(!current || locked || busy || !canPreview)
                 }
             }
         }
         .interactiveDismissDisabled(busy || (changed && !locked))
+        .onDisappear { audioController.stopAll() }
+        .onChange(of: current) { _, allowed in
+            if !allowed { audioController.stopAll() }
+        }
         .confirmationDialog("放弃尚未保存的笔记更改？", isPresented: $discard, titleVisibility: .visible) {
             Button("放弃更改", role: .destructive) { dismiss() }
             Button("继续编辑", role: .cancel) {}
@@ -376,6 +418,9 @@ struct CloudNoteEditor: View {
             guard !items.isEmpty else { return }
             picked = []
             importItems(items) { item, available in try await CloudNoteUpload.stage(item, remaining: available) }
+        }
+        .sheet(item: $longImageContent) { content in
+            NoteLongImageSheet(content: content)
         }
         .sheet(item: $review, onDismiss: { if saved { dismiss() } }) { selected in
             NavigationStack {
@@ -439,21 +484,62 @@ struct CloudNoteEditor: View {
             if !locked && conflict == nil {
                 Section {
                     Button { blocks.append(.init()) } label: { Label("添加文字段落", systemImage: "text.alignleft") }
-                        .disabled(blocks.count >= 61)
+                        .disabled(blocks.count >= 61 || busy)
                     PhotosPicker(selection: $picked, maxSelectionCount: max(1, 30 - count),
                                  selectionBehavior: .ordered, matching: .any(of: [.images, .videos])) {
                         Label("从相册添加照片或视频", systemImage: "photo.on.rectangle")
-                    }.disabled(count >= 30 || blocks.count >= 61)
+                    }.disabled(count >= 30 || blocks.count >= 61 || busy)
+                    if audioController.isRecording {
+                        HStack(spacing: 12) {
+                            Image(systemName: "waveform")
+                                .foregroundStyle(.red)
+                                .symbolEffect(.pulse)
+                            Text("正在录音 \(CloudNoteAudioController.formatDuration(audioController.recordingSeconds))")
+                                .font(.subheadline.monospacedDigit())
+                            Spacer()
+                            Button("取消", role: .cancel) {
+                                audioController.cancelRecording()
+                            }
+                            .buttonStyle(.bordered)
+                            Button("完成插入") {
+                                finishVoiceRecording()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.teal)
+                        }
+                    } else {
+                        Button {
+                            startVoiceRecording()
+                        } label: {
+                            Label("录制语音插入", systemImage: "mic.fill")
+                        }
+                        .disabled(count >= 30 || blocks.count >= 61 || busy)
+                    }
                     Menu {
                         Button("图片") { choose(.image) }
                         Button("视频") { choose(.video) }
+                        Button("音频") { choose(.audio) }
                         Button("文件") { choose(.file) }
                     } label: { Label("从文件添加附件", systemImage: "paperclip") }
-                        .disabled(count >= 30)
+                        .disabled(count >= 30 || busy)
                     if preparing { ProgressView("准备附件…") }
                 } footer: {
                     Text("点“编辑”可排序或移除内容。相册素材使用适配副本；保留原件请从文件选择。单个附件最多 200 MB，新增附件共最多 512 MB。")
-                }.disabled(busy)
+                }
+            }
+            if draft.valid {
+                Section {
+                    Button {
+                        exportLongImage()
+                    } label: {
+                        if preparingLongImage {
+                            ProgressView("正在生成长图…")
+                        } else {
+                            Label("导出为长图", systemImage: "photo.stack")
+                        }
+                    }
+                    .disabled(busy)
+                }
             }
         }
     }
@@ -485,21 +571,146 @@ struct CloudNoteEditor: View {
     private func choose(_ value: CloudNoteUpload.Kind) { kind = value; importer = true }
 
     private func attachment(_ block: CloudNoteBlock) -> some View {
-        HStack {
+        HStack(spacing: 10) {
             if let jpeg = block.upload?.preview, let image = UIImage(data: jpeg) {
                 Image(uiImage: image).resizable().scaledToFill().frame(width: 56, height: 56).clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 8))
-            } else { Image(systemName: "paperclip") }
+            } else if block.upload?.kind == .audio {
+                Image(systemName: "waveform")
+                    .font(.title3)
+                    .foregroundStyle(.teal)
+                    .frame(width: 44, height: 44)
+                    .background(.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            } else {
+                Image(systemName: "paperclip")
+            }
             VStack(alignment: .leading, spacing: 4) {
                 if let upload = block.upload {
                     Text(verbatim: upload.original.staging.name).lineLimit(2)
-                    Text(ByteCountFormatter.string(fromByteCount: Int64(block.bytes), countStyle: .file))
-                        .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        if upload.kind == .audio && upload.duration > 0 {
+                            Text(CloudNoteAudioController.formatDuration(TimeInterval(upload.duration)))
+                                .monospacedDigit()
+                        }
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(block.bytes), countStyle: .file))
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
                 } else if let existing = block.existing {
                     Text(verbatim: existing.title.isEmpty ? AppLanguage.text("原附件 \(existing.index + 1)") : existing.title)
                     Text("保留云端原件").font(.caption).foregroundStyle(.secondary)
                 }
             }
+            Spacer()
+            if let upload = block.upload, upload.kind == .audio {
+                let isPlaying = audioController.playingBlockID == block.id
+                Button {
+                    audioController.togglePlay(blockID: block.id, url: upload.original.staging.url)
+                } label: {
+                    Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.teal)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(isPlaying ? "停止播放语音" : "试听语音")
+            }
+            if !locked && conflict == nil && review == nil {
+                Button(role: .destructive) {
+                    if audioController.playingBlockID == block.id {
+                        audioController.stopPlayback()
+                    }
+                    blocks.removeAll { $0.id == block.id }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("移除附件")
+            }
+        }
+    }
+
+    private func startVoiceRecording() {
+        guard !busy, !locked, conflict == nil else { return }
+        guard count < 30, blocks.count < 61 else {
+            message = "每篇笔记最多 30 个附件、61 个内容块。"
+            return
+        }
+        Task { @MainActor in
+            do {
+                let granted = await AVAudioApplication.requestRecordPermission()
+                guard granted else {
+                    message = "请在系统设置中允许小而美访问麦克风后再录制语音。"
+                    return
+                }
+                try audioController.startRecording()
+                message = nil
+            } catch {
+                message = "无法启动语音录制，请检查设备麦克风权限或状态。"
+            }
+        }
+    }
+
+    private func finishVoiceRecording() {
+        guard let url = audioController.finishRecording() else { return }
+        importItems([url]) { recordedURL, available in
+            defer { try? FileManager.default.removeItem(at: recordedURL) }
+            return try await CloudNoteUpload.stage(recordedURL, kind: .audio, remaining: available)
+        }
+    }
+
+    private func exportLongImage() {
+        guard !preparingLongImage else { return }
+        preparingLongImage = true
+        let snapshotBlocks = blocks
+        let accountName = workspace.accountDisplayName
+        let version = target.version
+        Task { @MainActor in
+            defer { preparingLongImage = false }
+            var items: [NoteLongImageContent.Item] = []
+            for block in snapshotBlocks {
+                if let upload = block.upload {
+                    switch upload.kind {
+                    case .image:
+                        if let ui = UIImage(contentsOfFile: upload.original.staging.url.path)
+                            ?? upload.preview.flatMap(UIImage.init(data:)) {
+                            items.append(.image(ui, caption: upload.original.staging.name))
+                        } else {
+                            items.append(.attachment(icon: "photo", name: upload.original.staging.name, detail: ""))
+                        }
+                    case .video:
+                        if let preview = upload.preview, let ui = UIImage(data: preview) {
+                            items.append(.image(ui, caption: "\(upload.original.staging.name)（视频）"))
+                        } else {
+                            items.append(.attachment(icon: "film", name: upload.original.staging.name, detail: ""))
+                        }
+                    case .audio:
+                        let dur = upload.duration > 0 ? CloudNoteAudioController.formatDuration(TimeInterval(upload.duration)) : ""
+                        items.append(.attachment(icon: "waveform", name: upload.original.staging.name, detail: dur))
+                    case .file:
+                        items.append(.attachment(icon: "doc", name: upload.original.staging.name, detail: ""))
+                    }
+                } else if let existing = block.existing {
+                    if existing.kind == .image, let version, current,
+                       let copy = try? await workspace.downloadFavorite(existing, version: version, thumbnail: false, in: inbox),
+                       let ui = UIImage(contentsOfFile: copy.url.path) {
+                        items.append(.image(ui, caption: existing.title))
+                    } else {
+                        let icon = existing.kind == .image ? "photo" : (existing.kind == .video ? "film" : "doc")
+                        let name = existing.title.isEmpty ? AppLanguage.text("附件 \(existing.index + 1)") : existing.title
+                        items.append(.attachment(icon: icon, name: name, detail: ""))
+                    }
+                } else if !block.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    items.append(contentsOf: NoteLongImageContent.parseText(block.text))
+                }
+            }
+            let title = target.version == nil ? AppLanguage.text("收藏笔记") : AppLanguage.text("微信收藏笔记")
+            longImageContent = NoteLongImageContent(
+                title: title,
+                subtitle: accountName,
+                dateText: DateFormatter.localizedString(from: Date(), dateStyle: .medium, timeStyle: .short),
+                items: items
+            )
         }
     }
 
@@ -526,6 +737,436 @@ struct CloudNoteEditor: View {
             case .rejected: message = "微信拒绝了本次保存。"
             case .notSubmitted:
                 message = conflict == nil ? "未提交，请检查文件并刷新笔记后再试。" : "冲突副本已失效，请重新读取笔记。"
+            }
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class CloudNoteAudioController: NSObject, AVAudioPlayerDelegate {
+    private(set) var isRecording = false
+    private(set) var recordingSeconds: TimeInterval = 0
+    private(set) var playingBlockID: UUID?
+
+    private var recorder: AVAudioRecorder?
+    private var recordingURL: URL?
+    private var recordTimer: Timer?
+    private var player: AVAudioPlayer?
+
+    static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    func startRecording() throws {
+        stopPlayback()
+        cancelRecording()
+
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        try session.setActive(true)
+
+        let stamp = Int(Date().timeIntervalSince1970)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("note-voice-\(stamp)-\(UUID().uuidString.prefix(6)).m4a")
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 44_100,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+        ]
+        let rec = try AVAudioRecorder(url: url, settings: settings)
+        guard rec.record() else {
+            try? FileManager.default.removeItem(at: url)
+            throw NativeIssue.unavailable
+        }
+        recorder = rec
+        recordingURL = url
+        recordingSeconds = 0
+        isRecording = true
+        recordTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let recorder = self.recorder, recorder.isRecording else { return }
+                self.recordingSeconds = recorder.currentTime
+            }
+        }
+    }
+
+    func finishRecording() -> URL? {
+        recordTimer?.invalidate()
+        recordTimer = nil
+        recorder?.stop()
+        recorder = nil
+        isRecording = false
+        recordingSeconds = 0
+        let url = recordingURL
+        recordingURL = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        guard let url,
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0 else {
+            if let url { try? FileManager.default.removeItem(at: url) }
+            return nil
+        }
+        return url
+    }
+
+    func cancelRecording() {
+        recordTimer?.invalidate()
+        recordTimer = nil
+        recorder?.stop()
+        recorder = nil
+        isRecording = false
+        recordingSeconds = 0
+        if let url = recordingURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        recordingURL = nil
+    }
+
+    func togglePlay(blockID: UUID, url: URL) {
+        if playingBlockID == blockID {
+            stopPlayback()
+            return
+        }
+        stopPlayback()
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+            let audioPlayer = try AVAudioPlayer(contentsOf: url)
+            audioPlayer.delegate = self
+            guard audioPlayer.play() else { return }
+            player = audioPlayer
+            playingBlockID = blockID
+        } catch {
+            stopPlayback()
+        }
+    }
+
+    func stopPlayback() {
+        player?.stop()
+        player = nil
+        playingBlockID = nil
+    }
+
+    func stopAll() {
+        cancelRecording()
+        stopPlayback()
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            self?.stopPlayback()
+        }
+    }
+}
+
+struct NoteLongImageContent: Identifiable {
+    enum Item: Identifiable {
+        case heading(String)
+        case paragraph(String)
+        case bullet(String)
+        case todo(checked: Bool, text: String)
+        case image(UIImage, caption: String)
+        case attachment(icon: String, name: String, detail: String)
+
+        var id: String {
+            switch self {
+            case .heading(let t): return "h:\(t)"
+            case .paragraph(let t): return "p:\(t)"
+            case .bullet(let t): return "b:\(t)"
+            case .todo(let c, let t): return "t:\(c):\(t)"
+            case .image(let img, let cap): return "i:\(ObjectIdentifier(img).hashValue):\(cap)"
+            case .attachment(let icon, let name, let detail): return "a:\(icon):\(name):\(detail)"
+            }
+        }
+    }
+
+    let id = UUID()
+    let title: String
+    let subtitle: String
+    let dateText: String
+    let items: [Item]
+
+    static func parseText(_ text: String) -> [Item] {
+        var result: [Item] = []
+        var buffer: [String] = []
+
+        func flushBuffer() {
+            let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                result.append(.paragraph(joined))
+            }
+            buffer.removeAll()
+        }
+
+        for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("* [ ] ") {
+                flushBuffer()
+                result.append(.todo(checked: false, text: String(trimmed.dropFirst(6))))
+            } else if trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ")
+                        || trimmed.hasPrefix("* [x] ") || trimmed.hasPrefix("* [X] ") {
+                flushBuffer()
+                result.append(.todo(checked: true, text: String(trimmed.dropFirst(6))))
+            } else if trimmed.hasPrefix("[ ] ") {
+                flushBuffer()
+                result.append(.todo(checked: false, text: String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("[x] ") || trimmed.hasPrefix("[X] ") {
+                flushBuffer()
+                result.append(.todo(checked: true, text: String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("☐ ") {
+                flushBuffer()
+                result.append(.todo(checked: false, text: String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("☑ ") || trimmed.hasPrefix("✓ ") {
+                flushBuffer()
+                result.append(.todo(checked: true, text: String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("• ") {
+                flushBuffer()
+                result.append(.bullet(String(trimmed.dropFirst(2))))
+            } else {
+                buffer.append(line)
+            }
+        }
+        flushBuffer()
+        return result
+    }
+}
+
+@MainActor
+struct NoteLongImageSheet: View {
+    let content: NoteLongImageContent
+    @Environment(\.dismiss) private var dismiss
+    @State private var renderedImage: UIImage?
+    @State private var pngURL: URL?
+    @State private var savingToPhotos = false
+    @State private var notice: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    if let renderedImage {
+                        Image(uiImage: renderedImage)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .shadow(color: .black.opacity(0.1), radius: 10, y: 4)
+                            .padding(.horizontal)
+                    } else {
+                        ProgressView(AppLanguage.text("正在生成长图…"))
+                            .padding(.vertical, 60)
+                    }
+
+                    if let notice {
+                        Text(verbatim: notice)
+                            .font(.footnote)
+                            .foregroundStyle(.teal)
+                            .padding(.horizontal)
+                    }
+
+                    if renderedImage != nil {
+                        HStack(spacing: 12) {
+                            Button {
+                                saveToPhotos()
+                            } label: {
+                                if savingToPhotos {
+                                    ProgressView()
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                } else {
+                                    Label(AppLanguage.text("保存到相册"), systemImage: "square.and.arrow.down")
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(savingToPhotos)
+
+                            if let pngURL, let renderedImage {
+                                ShareLink(
+                                    item: pngURL,
+                                    preview: SharePreview(
+                                        content.title.isEmpty ? AppLanguage.text("收藏长图") : content.title,
+                                        image: Image(uiImage: renderedImage)
+                                    )
+                                ) {
+                                    Label(AppLanguage.text("分享长图"), systemImage: "square.and.arrow.up")
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.teal)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+                }
+                .padding(.vertical)
+            }
+            .navigationTitle(AppLanguage.text("导出为长图"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+            }
+            .task { renderPNG() }
+            .onDisappear {
+                if let pngURL { try? FileManager.default.removeItem(at: pngURL) }
+            }
+        }
+    }
+
+    private var posterView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                if !content.title.isEmpty {
+                    Text(verbatim: content.title)
+                        .font(.title2.bold())
+                        .foregroundStyle(Color(white: 0.1))
+                }
+                HStack(spacing: 8) {
+                    if !content.subtitle.isEmpty {
+                        Text(verbatim: content.subtitle)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.teal)
+                    }
+                    if !content.dateText.isEmpty {
+                        Text(verbatim: content.dateText)
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(content.items.enumerated()), id: \.offset) { _, item in
+                    switch item {
+                    case .heading(let text):
+                        Text(verbatim: text)
+                            .font(.headline)
+                            .foregroundStyle(Color(white: 0.12))
+                    case .paragraph(let text):
+                        Text(verbatim: text)
+                            .font(.body)
+                            .foregroundStyle(Color(white: 0.18))
+                            .fixedSize(horizontal: false, vertical: true)
+                    case .bullet(let text):
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("•")
+                                .font(.body.bold())
+                                .foregroundStyle(Color.teal)
+                            Text(verbatim: text)
+                                .font(.body)
+                                .foregroundStyle(Color(white: 0.18))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    case .todo(let checked, let text):
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                .font(.body)
+                                .foregroundStyle(checked ? Color.teal : Color.secondary)
+                            Text(verbatim: text)
+                                .font(.body)
+                                .strikethrough(checked)
+                                .foregroundStyle(checked ? Color.secondary : Color(white: 0.18))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    case .image(let uiImage, let caption):
+                        VStack(alignment: .leading, spacing: 4) {
+                            Image(uiImage: uiImage)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity, maxHeight: 420)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            if !caption.isEmpty {
+                                Text(verbatim: caption)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                        }
+                    case .attachment(let icon, let name, let detail):
+                        HStack(spacing: 10) {
+                            Image(systemName: icon)
+                                .foregroundStyle(Color.teal)
+                            Text(verbatim: name)
+                                .font(.subheadline)
+                                .foregroundStyle(Color(white: 0.2))
+                                .lineLimit(2)
+                            Spacer()
+                            if !detail.isEmpty {
+                                Text(verbatim: detail)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                        }
+                        .padding(10)
+                        .background(Color(white: 0.96), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Text("小而美 · 收藏笔记")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Text(DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .short))
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            }
+        }
+        .padding(24)
+        .frame(width: 390, alignment: .leading)
+        .background(Color.white)
+        .environment(\.colorScheme, .light)
+    }
+
+    private func renderPNG() {
+        let renderer = ImageRenderer(content: posterView)
+        renderer.scale = 2.5
+        guard let image = renderer.uiImage,
+              let png = image.pngData() else {
+            notice = AppLanguage.text("生成长图失败，请重试。")
+            return
+        }
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("XiaoeMei-Note-\(UUID().uuidString.prefix(8)).png")
+        do {
+            try png.write(to: tempURL, options: .atomic)
+            pngURL = tempURL
+            renderedImage = image
+        } catch {
+            renderedImage = image
+            notice = AppLanguage.text("长图已生成，临时分享文件写入失败。")
+        }
+    }
+
+    private func saveToPhotos() {
+        guard let pngURL, !savingToPhotos else { return }
+        savingToPhotos = true
+        notice = nil
+        Task { @MainActor in
+            defer { savingToPhotos = false }
+            guard await BatchPhotosExporter.ensureAddPermission() else {
+                notice = AppLanguage.text("请在系统设置中允许小而美添加照片到相册。")
+                return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    let req = PHAssetCreationRequest.forAsset()
+                    let opts = PHAssetResourceCreationOptions()
+                    opts.shouldMoveFile = false
+                    req.addResource(with: .photo, fileURL: pngURL, options: opts)
+                }
+                notice = AppLanguage.text("已保存到系统相册")
+            } catch {
+                notice = AppLanguage.text("保存相册失败，请尝试使用分享功能。")
             }
         }
     }

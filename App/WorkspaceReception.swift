@@ -627,6 +627,7 @@ extension NativeWorkspace {
         let admitMigrationEvents = !passive && !inbox.snapshot.cursor.isEmpty
         var callEvents: [ForegroundCallEvent] = []
         var migrationEvents: [IncomingMobileMigrationEvent] = []
+        var ownProfileUpdates: [OwnProfileSyncUpdate] = []
         await inbox.refreshLive(authorized: allowed, queueReceivedMedia: queueNewMedia, mediaArrivalWindow: mediaArrivalWindow, didCommit: {
             #if os(iOS)
             if allowed() { self.applyMomentNoticeReads(in: inbox) }
@@ -660,6 +661,10 @@ extension NativeWorkspace {
             if admitMigrationEvents, !migrationEvents.isEmpty {
                 self.applyIncomingMobileMigrationEvents(migrationEvents)
                 migrationEvents.removeAll(keepingCapacity: true)
+            }
+            if !ownProfileUpdates.isEmpty {
+                self.applyIncomingOwnProfileUpdates(ownProfileUpdates)
+                ownProfileUpdates.removeAll(keepingCapacity: true)
             }
             // A later burst can recall a message admitted in this burst.
             guard !inbox.moreMessagesPending else { return }
@@ -717,6 +722,9 @@ extension NativeWorkspace {
             }
             if admitMigrationEvents, let migrations = page.migrationEvents, migrations.count <= 16 {
                 migrationEvents.append(contentsOf: migrations)
+            }
+            if let profileUpdates = page.ownProfileUpdates, !profileUpdates.isEmpty {
+                ownProfileUpdates.append(contentsOf: profileUpdates)
             }
             for message in page.messages where !message.outgoing {
                 self.clearRemoteTyping(for: message.threadID)

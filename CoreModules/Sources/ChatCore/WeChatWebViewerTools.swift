@@ -24,6 +24,12 @@ public struct WeChatWebBridgeActions: Sendable {
     public var onTranslateTexts: (@MainActor @Sendable (_ texts: [String]) async -> [String]?)?
     public var onSaveFavorite: (@MainActor @Sendable (_ title: String, _ url: URL) async -> String?)?
     public var onHandleQRCodeValue: (@MainActor @Sendable (_ value: String) -> Void)?
+    public var onWebTranslateH5: (@MainActor @Sendable (_ texts: [String], _ url: String, _ targetLang: String) async -> [String]?)?
+    public var onBizListenArticle: (@MainActor @Sendable (_ url: URL) async -> (audioURL: URL?, title: String?)?)?
+    public var onShareToChat: (@MainActor @Sendable (_ title: String, _ desc: String, _ url: URL, _ thumbURL: String?) -> Void)?
+    public var onShareToMoments: (@MainActor @Sendable (_ title: String, _ desc: String, _ url: URL, _ thumbURL: String?) -> Void)?
+    public var onForwardWebImage: (@MainActor @Sendable (_ url: URL) -> Void)?
+    public var onSaveWebImageFavorite: (@MainActor @Sendable (_ url: URL) -> Void)?
 
     public init(
         onMinimize: (@MainActor @Sendable (_ url: URL, _ title: String) -> Void)? = nil,
@@ -32,7 +38,13 @@ public struct WeChatWebBridgeActions: Sendable {
         onScanQRCode: (@MainActor @Sendable () async -> String?)? = nil,
         onTranslateTexts: (@MainActor @Sendable (_ texts: [String]) async -> [String]?)? = nil,
         onSaveFavorite: (@MainActor @Sendable (_ title: String, _ url: URL) async -> String?)? = nil,
-        onHandleQRCodeValue: (@MainActor @Sendable (_ value: String) -> Void)? = nil
+        onHandleQRCodeValue: (@MainActor @Sendable (_ value: String) -> Void)? = nil,
+        onWebTranslateH5: (@MainActor @Sendable (_ texts: [String], _ url: String, _ targetLang: String) async -> [String]?)? = nil,
+        onBizListenArticle: (@MainActor @Sendable (_ url: URL) async -> (audioURL: URL?, title: String?)?)? = nil,
+        onShareToChat: (@MainActor @Sendable (_ title: String, _ desc: String, _ url: URL, _ thumbURL: String?) -> Void)? = nil,
+        onShareToMoments: (@MainActor @Sendable (_ title: String, _ desc: String, _ url: URL, _ thumbURL: String?) -> Void)? = nil,
+        onForwardWebImage: (@MainActor @Sendable (_ url: URL) -> Void)? = nil,
+        onSaveWebImageFavorite: (@MainActor @Sendable (_ url: URL) -> Void)? = nil
     ) {
         self.onMinimize = onMinimize
         self.onLaunchMiniProgram = onLaunchMiniProgram
@@ -41,7 +53,20 @@ public struct WeChatWebBridgeActions: Sendable {
         self.onTranslateTexts = onTranslateTexts
         self.onSaveFavorite = onSaveFavorite
         self.onHandleQRCodeValue = onHandleQRCodeValue
+        self.onWebTranslateH5 = onWebTranslateH5
+        self.onBizListenArticle = onBizListenArticle
+        self.onShareToChat = onShareToChat
+        self.onShareToMoments = onShareToMoments
+        self.onForwardWebImage = onForwardWebImage
+        self.onSaveWebImageFavorite = onSaveWebImageFavorite
     }
+}
+
+/// 3-state translation display mode for in-app web pages.
+public enum WeChatWebTranslationMode: Int, Sendable, Equatable {
+    case original = 0
+    case bilingual = 1
+    case translatedOnly = 2
 }
 
 /// Persistent 5-step webpage font preference matching WeChat's `menu:setfont` (1...5, default 2).
@@ -265,9 +290,17 @@ public enum WeChatWebPageScripts {
           var el = document.querySelector('meta[property="' + name + '"]') || document.querySelector('meta[name="' + name + '"]');
           return el ? (el.getAttribute("content") || "").trim() : "";
         };
+        var canonical = document.querySelector('link[rel="canonical"]');
+        var rawImg = meta("og:image") || meta("twitter:image") || "";
+        var absImg = "";
+        if (rawImg) {
+          try { absImg = new URL(rawImg, location.href).href; } catch (e) { absImg = rawImg; }
+        }
         return JSON.stringify({
-          title: meta("og:title") || document.title || "",
-          desc: meta("og:description") || meta("description") || ""
+          title: meta("og:title") || meta("twitter:title") || document.title || "",
+          desc: meta("og:description") || meta("description") || "",
+          image: absImg,
+          url: meta("og:url") || (canonical ? (canonical.getAttribute("href") || "").trim() : "")
         });
       } catch (e) { return "{}"; }
     })();
@@ -396,11 +429,47 @@ public enum WeChatWebPageScripts {
     })();
     """#
 
+    public static func applyBilingualTranslationsScript(_ translations: [String]) -> String {
+        let lit = jsonLiteral(translations)
+        return """
+        (function () {
+          try {
+            var oldBlocks = document.querySelectorAll("[data-xm-tr-block]");
+            for (var j = 0; j < oldBlocks.length; j++) {
+              if (oldBlocks[j].parentNode) { oldBlocks[j].parentNode.removeChild(oldBlocks[j]); }
+            }
+            var map = window.__xmOrigTexts || {};
+            var arr = \(lit);
+            for (var i = 0; i < arr.length; i++) {
+              var el = document.querySelector('[data-xm-tr-id="' + i + '"]');
+              if (!el) { continue; }
+              var key = String(i);
+              if (key in map && el.innerText !== map[key]) {
+                el.innerText = map[key];
+              }
+              var tr = typeof arr[i] === "string" ? arr[i].trim() : "";
+              if (!tr || tr === (el.innerText || "").trim()) { continue; }
+              var box = document.createElement("div");
+              box.setAttribute("data-xm-tr-block", "1");
+              box.className = "xm-tr-bilingual";
+              box.style.cssText = "margin:4px 0 8px 0;padding:4px 8px;border-left:2px solid #07C160;color:#576B95;font-size:0.92em;line-height:1.45;background:rgba(7,193,96,0.06);border-radius:4px;";
+              box.textContent = tr;
+              el.insertAdjacentElement("afterend", box);
+            }
+          } catch (e) {}
+        })();
+        """
+    }
+
     public static func applyTranslationsScript(_ translations: [String]) -> String {
         let lit = jsonLiteral(translations)
         return """
         (function () {
           try {
+            var oldBlocks = document.querySelectorAll("[data-xm-tr-block]");
+            for (var j = 0; j < oldBlocks.length; j++) {
+              if (oldBlocks[j].parentNode) { oldBlocks[j].parentNode.removeChild(oldBlocks[j]); }
+            }
             var arr = \(lit);
             for (var i = 0; i < arr.length; i++) {
               var el = document.querySelector('[data-xm-tr-id="' + i + '"]');
@@ -416,6 +485,10 @@ public enum WeChatWebPageScripts {
     public static let restoreOriginalScript = #"""
     (function () {
       try {
+        var oldBlocks = document.querySelectorAll("[data-xm-tr-block]");
+        for (var j = 0; j < oldBlocks.length; j++) {
+          if (oldBlocks[j].parentNode) { oldBlocks[j].parentNode.removeChild(oldBlocks[j]); }
+        }
         var map = window.__xmOrigTexts || {};
         var els = document.querySelectorAll("[data-xm-tr-id]");
         for (var i = 0; i < els.length; i++) {
@@ -430,13 +503,18 @@ public enum WeChatWebPageScripts {
 }
 
 #if canImport(SwiftUI) && canImport(WebKit) && canImport(AVFoundation)
-/// Extracts real page text blocks and reads them sequentially with proper end-of-playback state sync.
+/// Extracts real page text blocks (or streams Official Account audio) and reads them sequentially with proper end-of-playback state sync.
 @Observable
 @MainActor
 public final class WeChatWebSpeechReader: NSObject, AVSpeechSynthesizerDelegate {
     public private(set) var isSpeaking = false
+    public private(set) var currentAudioTitle: String?
     @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
     @ObservationIgnored private var remainingUtterances = 0
+    @ObservationIgnored private var audioPlayer: AVPlayer?
+    @ObservationIgnored private var playerEndObserver: NSObjectProtocol?
+    @ObservationIgnored private var playerFailObserver: NSObjectProtocol?
+    @ObservationIgnored private var activeToggleID = UUID()
 
     public override init() {
         super.init()
@@ -451,9 +529,65 @@ public final class WeChatWebSpeechReader: NSObject, AVSpeechSynthesizerDelegate 
         }
     }
 
+    public func toggle(
+        webView: WKWebView,
+        currentURL: URL,
+        fallbackTitle: String,
+        onBizListenArticle: (@MainActor @Sendable (_ url: URL) async -> (audioURL: URL?, title: String?)?)?
+    ) {
+        if isSpeaking {
+            stop()
+            return
+        }
+        let isMPArticle = currentURL.host?.lowercased().contains("mp.weixin.qq.com") == true
+        guard isMPArticle, let onBizListenArticle else {
+            speak(from: webView, fallbackTitle: fallbackTitle)
+            return
+        }
+        stop()
+        isSpeaking = true
+        let token = UUID()
+        activeToggleID = token
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let resolved = await onBizListenArticle(currentURL)
+            guard self.isSpeaking, self.activeToggleID == token else { return }
+            if let audioURL = resolved?.audioURL {
+                self.playStream(url: audioURL, title: resolved?.title ?? fallbackTitle)
+            } else {
+                self.speak(from: webView, fallbackTitle: fallbackTitle)
+            }
+        }
+    }
+
+    private func playStream(url: URL, title: String) {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
+        audioPlayer = player
+        currentAudioTitle = title
+        let nc = NotificationCenter.default
+        playerEndObserver = nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stop()
+            }
+        }
+        playerFailObserver = nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stop()
+            }
+        }
+        player.play()
+    }
+
     public func speak(from webView: WKWebView, fallbackTitle: String) {
         stop()
         isSpeaking = true
+        let token = UUID()
+        activeToggleID = token
         Task { @MainActor [weak self] in
             guard let self else { return }
             let raw: String? = await withCheckedContinuation { cont in
@@ -461,7 +595,7 @@ public final class WeChatWebSpeechReader: NSObject, AVSpeechSynthesizerDelegate 
                     cont.resume(returning: (try? res.get()) as? String)
                 }
             }
-            guard isSpeaking else { return }
+            guard isSpeaking, activeToggleID == token else { return }
             let blocks: [String]
             if let data = raw?.data(using: .utf8),
                let parsed = try? JSONDecoder().decode([String].self, from: data),
@@ -490,7 +624,21 @@ public final class WeChatWebSpeechReader: NSObject, AVSpeechSynthesizerDelegate 
     }
 
     public func stop() {
+        activeToggleID = UUID()
         remainingUtterances = 0
+        if let player = audioPlayer {
+            player.pause()
+            audioPlayer = nil
+        }
+        if let obs = playerEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+            playerEndObserver = nil
+        }
+        if let obs = playerFailObserver {
+            NotificationCenter.default.removeObserver(obs)
+            playerFailObserver = nil
+        }
+        currentAudioTitle = nil
         if synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }

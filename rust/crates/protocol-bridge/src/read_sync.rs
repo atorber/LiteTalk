@@ -197,13 +197,18 @@ pub(crate) fn remote(msg: &AddMessage, own: &str) -> Option<Remote> {
     let (read, kind) = wechat_ext_compat::status_notify_ext::remote_read(msg, own)?;
     // Receive-only identity checks. The outbound allowlist above is never
     // broadened by a read marker for a service account or OpenIM peer.
-    if read.thread.chars().any(char::is_whitespace) || read.thread.eq_ignore_ascii_case(own) {
+    if read.thread.is_empty()
+        || read.thread.len() > 512
+        || read.thread.chars().any(|c| c.is_whitespace() || c.is_control())
+        || read.thread.eq_ignore_ascii_case(own)
+    {
         return None;
     }
+    let time = u32::try_from(read.through_time).ok().filter(|t| *t > 0)?;
     Some(Remote {
         peer: classify(&read.thread),
         thread: read.thread,
-        time: u32::try_from(read.through_time).ok()?,
+        time,
         kind,
     })
 }

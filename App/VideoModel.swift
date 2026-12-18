@@ -199,6 +199,8 @@ struct VideoSubmission {
     let confirmedRecipient: String
     var imageGroupID: String? = nil
     var imageGroupCount: Int? = nil
+    var quoteServerID: String? = nil
+    var quoteCreatedAt: UInt32? = nil
 }
 
 @MainActor

@@ -39,6 +39,303 @@ final class TimelineScrollState {
     }
 }
 
+// MARK: - 快捷回复模板
+
+@MainActor
+@Observable
+final class QuickReplyStore {
+    static let shared = QuickReplyStore()
+
+    static let defaultReplies: [String] = [
+        "收到，谢谢",
+        "好的，马上处理",
+        "稍后回复你",
+        "在忙，晚点联系",
+        "辛苦了",
+        "没问题",
+    ]
+
+    var items: [String] = []
+
+    @ObservationIgnored private let defaultsKey = "xiaomei.quickReplies.v1"
+
+    private init() {
+        if UserDefaults.standard.object(forKey: defaultsKey) == nil {
+            items = Self.defaultReplies
+        } else {
+            let saved = UserDefaults.standard.stringArray(forKey: defaultsKey) ?? []
+            items = saved.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+    }
+
+    func add(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !items.contains(trimmed) {
+            items.append(trimmed)
+            persist()
+        }
+    }
+
+    func update(at index: Int, to text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard items.indices.contains(index), !trimmed.isEmpty else { return }
+        items[index] = trimmed
+        persist()
+    }
+
+    func remove(atOffsets offsets: IndexSet) {
+        items.remove(atOffsets: offsets)
+        persist()
+    }
+
+    func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        items.move(fromOffsets: source, toOffset: destination)
+        persist()
+    }
+
+    func resetDefaults() {
+        items = Self.defaultReplies
+        persist()
+    }
+
+    private func persist() {
+        UserDefaults.standard.set(items, forKey: defaultsKey)
+    }
+}
+
+@MainActor
+struct QuickReplyPickerSheet: View {
+    var onInsert: (String) -> Void
+    var onSendNow: ((String) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var store = QuickReplyStore.shared
+    @State private var newPhrase = ""
+    @State private var showManager = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(AppLanguage.text("快速新增")) {
+                    HStack(spacing: 8) {
+                        TextField(AppLanguage.text("输入常用短语…"), text: $newPhrase)
+                        Button(AppLanguage.text("添加")) {
+                            store.add(newPhrase)
+                            newPhrase = ""
+                        }
+                        .disabled(newPhrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Section {
+                    if store.items.isEmpty {
+                        ContentUnavailableView(
+                            AppLanguage.text("暂无快捷回复"),
+                            systemImage: "text.bubble",
+                            description: Text(AppLanguage.text("可在上方新增常用短语，或点击右上角「管理」恢复默认模板。"))
+                        )
+                    } else {
+                        ForEach(Array(store.items.enumerated()), id: \.offset) { _, phrase in
+                            HStack(spacing: 10) {
+                                Button {
+                                    onInsert(phrase)
+                                    dismiss()
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(phrase)
+                                            .font(.body)
+                                            .foregroundStyle(.primary)
+                                            .multilineTextAlignment(.leading)
+                                        Text(AppLanguage.text("轻点填入输入框"))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if let onSendNow {
+                                    Button(AppLanguage.text("发送")) {
+                                        onSendNow(phrase)
+                                        dismiss()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .onDelete { store.remove(atOffsets: $0) }
+                        .onMove { store.move(fromOffsets: $0, toOffset: $1) }
+                    }
+                } header: {
+                    Text(AppLanguage.text("常用回复模板"))
+                }
+            }
+            .navigationTitle(AppLanguage.text("快捷回复"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button(AppLanguage.text("管理")) { showManager = true }
+                }
+            }
+            .sheet(isPresented: $showManager) {
+                QuickReplyManagerSheet()
+            }
+        }
+    }
+}
+
+@MainActor
+struct QuickReplyManagerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var store = QuickReplyStore.shared
+    @State private var newPhrase = ""
+    @State private var editingIndex: Int?
+    @State private var editingText = ""
+    @State private var confirmReset = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(AppLanguage.text("添加短语")) {
+                    HStack(spacing: 8) {
+                        TextField(AppLanguage.text("输入新的快捷回复…"), text: $newPhrase)
+                        Button(AppLanguage.text("添加")) {
+                            store.add(newPhrase)
+                            newPhrase = ""
+                        }
+                        .disabled(newPhrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Section {
+                    if store.items.isEmpty {
+                        Text(AppLanguage.text("暂无短语，可添加或恢复默认模板。"))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(store.items.enumerated()), id: \.offset) { index, phrase in
+                            HStack {
+                                Text(phrase)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button {
+                                    editingIndex = index
+                                    editingText = phrase
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .onDelete { store.remove(atOffsets: $0) }
+                        .onMove { store.move(fromOffsets: $0, toOffset: $1) }
+                    }
+                } header: {
+                    Text(AppLanguage.text("短语列表（支持拖动排序与左滑删除）"))
+                }
+
+                Section {
+                    Button(role: .destructive) {
+                        confirmReset = true
+                    } label: {
+                        Label(AppLanguage.text("恢复默认短语"), systemImage: "arrow.counterclockwise")
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text("快捷回复短语库"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("完成")) { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    EditButton()
+                }
+            }
+            .alert(AppLanguage.text("编辑快捷回复"), isPresented: Binding(
+                get: { editingIndex != nil },
+                set: { if !$0 { editingIndex = nil } }
+            )) {
+                TextField(AppLanguage.text("短语内容"), text: $editingText)
+                Button(AppLanguage.text("保存")) {
+                    if let idx = editingIndex {
+                        store.update(at: idx, to: editingText)
+                    }
+                    editingIndex = nil
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) { editingIndex = nil }
+            }
+            .alert(AppLanguage.text("恢复默认短语？"), isPresented: $confirmReset) {
+                Button(AppLanguage.text("恢复默认"), role: .destructive) {
+                    store.resetDefaults()
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) {}
+            } message: {
+                Text(AppLanguage.text("将重置为内置常用短语列表，当前自定义修改会被覆盖。"))
+            }
+        }
+    }
+}
+
+// MARK: - 关怀模式点击消息朗读
+
+@MainActor
+@Observable
+final class CareModeSpeechController: NSObject, AVSpeechSynthesizerDelegate {
+    var speakingKey: MessageKey?
+
+    @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    func toggleSpeak(_ text: String, key: MessageKey) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if speakingKey == key && synthesizer.isSpeaking {
+            stop()
+            return
+        }
+        stop()
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+
+        let utterance = AVSpeechUtterance(string: trimmed)
+        let hasCJK = trimmed.range(of: "\\p{Han}", options: .regularExpression) != nil
+        utterance.voice = AVSpeechSynthesisVoice(language: hasCJK ? "zh-CN" : Locale.current.identifier)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        speakingKey = key
+        synthesizer.speak(utterance)
+    }
+
+    func stop() {
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        speakingKey = nil
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.speakingKey = nil
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.speakingKey = nil
+        }
+    }
+}
+
 private struct ReturnToLatestOverlay: View {
     let scrollState: TimelineScrollState
     let initialized: Bool
@@ -578,7 +875,8 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                 )
             case .imageGroup(_, let groupID, let groupMessages, _):
                 let first = groupMessages[0]
-                let highlighted = parent.searchAnchor.map { anchor in groupMessages.contains(where: { $0.key == anchor }) } ?? false
+                let highlighted = (parent.searchAnchor.map { anchor in groupMessages.contains(where: { $0.key == anchor }) } ?? false) ||
+                    (parent.highlightedOrigin.map { origin in groupMessages.contains(where: { $0.id == origin }) } ?? false)
                 return .imageGroup(
                     item: item,
                     canView: parent.canView,
@@ -1113,12 +1411,16 @@ private struct ConversationComposerInputSection: View {
     @Binding var chooseSticker: Bool
     @Binding var recordingVoice: Bool
     @Binding var confirmReloadComposer: Bool
+    @Binding var showQuickReplies: Bool
     var composerFocused: FocusState<Bool>.Binding
     let permitsCombinedText: (ConversationComposerDraft) -> Bool
     let importProviders: ([NSItemProvider]) -> Bool
     let sendAttachmentsFromComposer: (ConversationAttachmentDraft, ConversationComposerDraft?) -> Void
     let prepareTextSend: (ConversationComposerDraft) -> Void
     let saveComposerDraft: () -> Void
+
+    @State private var dictation = VoiceDictationController()
+    @State private var dictationPrefix = ""
 
     private var currentInput: ConversationComposerDraft {
         .init(text: composerDraft.text, quote: quoting, mentions: mentioning, mentionEveryone: mentioningEveryone)
@@ -1138,15 +1440,71 @@ private struct ConversationComposerInputSection: View {
                 Label(AppLanguage.text("草稿未能保存；关闭前可复制当前文字。"), systemImage: "exclamationmark.circle")
                     .font(.footnote).foregroundStyle(.orange)
             }
+            if dictation.isRecording || dictation.errorMessage != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    if dictation.isRecording {
+                        HStack(spacing: 8) {
+                            Image(systemName: "waveform.circle.fill")
+                                .foregroundStyle(.red)
+                            Text(AppLanguage.text("正在语音转文字"))
+                                .font(.caption.weight(.semibold))
+                            Button {
+                                let nextLocale = dictation.selectedLocaleIdentifier == "zh-CN" ? "en-US" : "zh-CN"
+                                startOrSwitchDictation(locale: nextLocale)
+                            } label: {
+                                Text(dictation.selectedLocaleIdentifier == "zh-CN" ? "中文" : "EN")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            Spacer()
+                            Button(AppLanguage.text("停止")) {
+                                dictation.stopDictation()
+                            }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            if !composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                               canSend, permitsCombinedText(currentInput) {
+                                Button(AppLanguage.text("发送")) {
+                                    dictation.stopDictation()
+                                    prepareTextSend(currentInput)
+                                }
+                                .font(.caption)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                    if let err = dictation.errorMessage {
+                        HStack(spacing: 6) {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                            Spacer()
+                            Button {
+                                dictation.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            }
             MessageComposerLayout(prefersStacked: typeSize.isAccessibilitySize) {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     PhotosPicker(selection: $selectedPhotos, maxSelectionCount: ReviewedPictureBatch.limit,
                                  selectionBehavior: .ordered, matching: .images, preferredItemEncoding: .current) {
                         Group {
                             if importing { ProgressView() }
                             else { Image(systemName: "photo").font(.title3.weight(.semibold)) }
                         }
-                        .frame(minWidth: 44, minHeight: 44)
+                        .frame(minWidth: 38, minHeight: 44)
                     }
                     .disabled(openingPhoto || !canSend || store.attachmentBatchProgress != nil || hasAttachmentSendTask)
                     .accessibilityLabel(AppLanguage.text("chat.composer.photos", defaultValue: "从相册选图，最多 \(ReviewedPictureBatch.limit) 张"))
@@ -1155,10 +1513,20 @@ private struct ConversationComposerInputSection: View {
                     }.labelStyle(.iconOnly).buttonBorderShape(.capsule)
                         .accessibilityLabel("粘贴图片、视频或文件到草稿")
                         .disabled(!canSend || importing || hasAttachmentSendTask)
+                    Button {
+                        composerFocused.wrappedValue = false
+                        showQuickReplies = true
+                    } label: {
+                        Image(systemName: "text.bubble")
+                            .font(.title3.weight(.semibold))
+                            .frame(minWidth: 32, minHeight: 44)
+                    }
+                    .accessibilityLabel(AppLanguage.text("快捷回复"))
+                    .disabled(!canSend)
                     if chat.id.hasSuffix("@chatroom") {
                         Button { chooseMembers = true } label: {
                             Image(systemName: "at").font(.title3.weight(.semibold))
-                                .frame(minWidth: 44, minHeight: 44)
+                                .frame(minWidth: 34, minHeight: 44)
                         }
                         .accessibilityLabel(AppLanguage.text("提及群成员"))
                         .disabled(!canSend)
@@ -1173,12 +1541,22 @@ private struct ConversationComposerInputSection: View {
                     .disabled(!restoredComposerDraft)
                 HStack(spacing: 4) {
                     Button {
+                        toggleDictation()
+                    } label: {
+                        Image(systemName: dictation.isRecording ? "stop.circle.fill" : "mic")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(dictation.isRecording ? Color.red : Color.accentColor)
+                            .frame(minWidth: 32, minHeight: 44)
+                    }
+                    .accessibilityLabel(dictation.isRecording ? AppLanguage.text("停止语音听写") : AppLanguage.text("语音实时输入"))
+                    .disabled(!canSend || !restoredComposerDraft)
+                    Button {
                         composerFocused.wrappedValue = false
                         chooseSticker = true
                     } label: {
                         Image(systemName: "face.smiling")
                             .font(.title3.weight(.semibold))
-                            .frame(minWidth: 36, minHeight: 44)
+                            .frame(minWidth: 32, minHeight: 44)
                     }
                     .accessibilityLabel(AppLanguage.text("表情"))
                     .disabled(!canSend)
@@ -1190,6 +1568,31 @@ private struct ConversationComposerInputSection: View {
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
             guard !Task.isCancelled, scenePhase == .active, canSend, isReadingForNotification else { return }
             saveComposerDraft()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { dictation.stopDictation() }
+        }
+        .onDisappear { dictation.stopDictation() }
+    }
+
+    private func toggleDictation() {
+        if dictation.isRecording {
+            dictation.stopDictation()
+        } else {
+            startOrSwitchDictation(locale: dictation.selectedLocaleIdentifier)
+        }
+    }
+
+    private func startOrSwitchDictation(locale: String) {
+        composerFocused.wrappedValue = false
+        let current = composerDraft.text
+        let separator = (current.isEmpty || current.hasSuffix("\n") || current.hasSuffix(" ")) ? "" : " "
+        dictationPrefix = current + separator
+        let prefix = dictationPrefix
+        Task {
+            await dictation.startDictation(localeIdentifier: locale) { partial in
+                composerDraft.text = prefix + partial
+            }
         }
     }
 
@@ -1431,6 +1834,7 @@ private struct ConversationScreen: View {
     @State private var paymentSelection: PaymentSelection?
     @State private var groupNoteEditorTarget: GroupNoteEditorTarget?
     @State private var batchExportTarget: BatchExportTarget?
+    @State private var noteExportTarget: CloudNoteTarget?
     @State private var multiSelecting = false
     @State private var multiSelectedKeys: Set<MessageKey> = []
     @State private var entryUnreadCount = 0
@@ -1445,6 +1849,10 @@ private struct ConversationScreen: View {
     @State private var showMultiSearch = false
     @State private var remindTargetMessage: ChatMessage?
     @State private var remindNotice: String?
+    @State private var showQuickReplies = false
+    @State private var scheduleTargetMessage: ChatMessage?
+    @AppStorage("xiaomei.caremode.taptospeak.v1") private var careModeTapToSpeak = false
+    @State private var careModeSpeech = CareModeSpeechController()
 
     private struct OCRImageTarget: Identifiable {
         let id = UUID()
@@ -1515,6 +1923,7 @@ private struct ConversationScreen: View {
     private struct BatchExportTarget: Identifiable {
         let id = UUID()
         let initialSelected: MessageKey?
+        var preselectedKeys: Set<MessageKey> = []
     }
 
     private struct BatchExportSheetModifier: ViewModifier {
@@ -1526,10 +1935,16 @@ private struct ConversationScreen: View {
 
         func body(content: Content) -> some View {
             content.sheet(item: $target) { item in
+                let scopedMessages = item.preselectedKeys.count > 1
+                    ? messages.filter { item.preselectedKeys.contains($0.key) }
+                    : messages
+                let initialKey = item.preselectedKeys.count > 1
+                    ? nil
+                    : (item.initialSelected ?? item.preselectedKeys.first)
                 BatchExportPanel(
                     chatTitle: chatTitle,
-                    messages: messages,
-                    initialSelected: item.initialSelected,
+                    messages: scopedMessages,
+                    initialSelected: initialKey,
                     store: store,
                     workspace: workspace
                 )
@@ -2287,6 +2702,7 @@ private struct ConversationScreen: View {
             cloudFavoriteSelection = nil
             unavailableCloudFavorite = false
             store.removeNotificationReader(notificationReader)
+            careModeSpeech.stop()
         }
         .onChange(of: cloudFavoriteSelection.map(canShowCloudFavorite) ?? false) { _, visible in
             if !visible { cloudFavoriteSelection = nil }
@@ -2313,6 +2729,7 @@ private struct ConversationScreen: View {
                 queuedCancellationError = nil
                 cloudFavoriteSelection = nil
                 unavailableCloudFavorite = false
+                careModeSpeech.stop()
             }
         }
         .navigationTitle(remoteTypingTitle ?? resolvedConversationTitle)
@@ -2463,6 +2880,10 @@ private struct ConversationScreen: View {
                         composerFocused = false
                         chooseSticker = true
                     } label: { Label(AppLanguage.text("表情"), systemImage: "face.smiling") }
+                    Button {
+                        composerFocused = false
+                        showQuickReplies = true
+                    } label: { Label(AppLanguage.text("快捷回复"), systemImage: "text.bubble") }
                     Button {
                         composerFocused = false
                         recordingVoice = true
@@ -2704,6 +3125,7 @@ private struct ConversationScreen: View {
                             chooseSticker: $chooseSticker,
                             recordingVoice: $recordingVoice,
                             confirmReloadComposer: $confirmReloadComposer,
+                            showQuickReplies: $showQuickReplies,
                             composerFocused: $composerFocused,
                             permitsCombinedText: permitsCombinedText,
                             importProviders: importProviders,
@@ -3027,13 +3449,23 @@ private struct ConversationScreen: View {
             }
         }
         .sheet(isPresented: $chooseSticker) {
-            StickerComposePanel(recipient: store.currentTitle(chat), chatID: chat.id, simulated: native == nil, workspace: native) { sticker in
+            StickerComposePanel(
+                recipient: store.currentTitle(chat),
+                chatID: chat.id,
+                simulated: native == nil,
+                workspace: native,
+                quotePreview: quoting.flatMap { store.quoteOriginal($0)?.body }
+            ) { sticker in
                 guard chooseSticker, canSend else { return }
+                let activeQuote = quoting
                 chooseSticker = false
                 Task {
                     let driver: any StickerSubmissionDriver
                     if let native { driver = native } else { driver = FixtureTextDriver() }
-                    if !(await store.sendSticker(sticker, to: chat.id, confirmedRecipient: chat.id, using: driver)) {
+                    if await store.sendSticker(sticker, to: chat.id, confirmedRecipient: chat.id,
+                                               quoting: activeQuote, using: driver) {
+                        if let activeQuote, quoting == activeQuote { quoting = nil }
+                    } else {
                         stickerError = true
                     }
                     if canView { returnToLatest(messages, endingSearch: readingSearchTarget) }
@@ -3062,6 +3494,7 @@ private struct ConversationScreen: View {
             VoiceComposePanel(
                 recipient: store.currentTitle(chat),
                 simulated: native == nil,
+                quotePreview: quoting.flatMap { store.quoteOriginal($0)?.body },
                 onRecordingChanged: { typingController?.onRecordingChanged($0) }
             ) { recording in
                 performSendVoiceRecording(recording)
@@ -3077,7 +3510,7 @@ private struct ConversationScreen: View {
         }
         .sheet(item: $attachmentReview, onDismiss: { reviewedComposerText = nil }) { media in
             let text = reviewedComposerText
-            let quotePreview = text?.quote.flatMap { store.quoteOriginal($0)?.body }
+            let quotePreview = (text?.quote ?? quoting).flatMap { store.quoteOriginal($0)?.body }
             ConversationAttachmentReview(draft: media, recipient: store.currentTitle(chat), simulated: native == nil,
                                          text: text, quotePreview: quotePreview,
                                          textPermitted: text.map(permitsCombinedText) ?? false) { order in
@@ -3110,12 +3543,53 @@ private struct ConversationScreen: View {
             MemberPicker(chat: chat, store: store, workspace: native, chosen: $mentioning, everyone: $mentioningEveryone)
         }
         .sheet(isPresented: $showMultiSearch) {
-            ConversationMultiSearchSheet(chat: chat, messages: messages, store: store)
+            ConversationMultiSearchSheet(chat: chat, messages: messages, store: store) { key in
+                showMultiSearch = false
+                highlightedOrigin = key.serverOrLocalID
+                positionTimeline(at: key, in: messages, placement: .center, animated: true)
+            }
+        }
+        .sheet(item: $noteExportTarget) { target in
+            if let native {
+                CloudNoteEditor(workspace: native, inbox: store, target: target) { draft in
+                    try await native.submitFavoriteNote(draft, in: store)
+                }
+            }
         }
         .sheet(item: $remindTargetMessage) { msg in
             MessageRemindPickerSheet(message: msg, chatID: chat.id, workspace: native, store: store) { notice in
                 remindNotice = notice
             }
+        }
+        .sheet(isPresented: $showQuickReplies) {
+            QuickReplyPickerSheet(
+                onInsert: { phrase in
+                    if composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        composerDraft.text = phrase
+                    } else {
+                        composerDraft.text += "\n" + phrase
+                    }
+                    composerFocused = true
+                },
+                onSendNow: canSend ? { phrase in
+                    if let saved = store.enqueueText(phrase, to: chat.id, consuming: .unchanged) {
+                        typingController?.onMessageSent(sentText: true)
+                        returnToLatest(messages, endingSearch: readingSearchTarget)
+                        if let native {
+                            Task { await store.submitText(saved, confirmedRecipient: chat.id, using: native) }
+                        } else {
+                            Task { await store.submitText(saved, confirmedRecipient: chat.id, using: FixtureTextDriver()) }
+                        }
+                    }
+                } : nil
+            )
+        }
+        .sheet(item: $scheduleTargetMessage) { msg in
+            ScheduleRemindersCenterSheet(
+                workspace: native,
+                peer: chat.id,
+                initialTitle: String(store.displayBody(msg).prefix(60))
+            )
         }
         .alert(AppLanguage.text("提示"), isPresented: Binding(get: { remindNotice != nil }, set: { if !$0 { remindNotice = nil } })) {
             Button(AppLanguage.text("好"), role: .cancel) { remindNotice = nil }
@@ -3371,6 +3845,12 @@ private struct ConversationScreen: View {
             } label: {
                 Label(AppLanguage.text("稍后提醒"), systemImage: "bell.badge")
             }
+            Button {
+                composerFocused = false
+                scheduleTargetMessage = message
+            } label: {
+                Label(AppLanguage.text("提醒/日程"), systemImage: "calendar.badge.plus")
+            }
             if let native, native.phase == .connected,
                !store.displayBody(message).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button {
@@ -3556,72 +4036,88 @@ private struct ConversationScreen: View {
 
     private var multiSelectToolBar: some View {
         let count = multiSelectedKeys.count
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             Text(AppLanguage.text("已选 \(count) 项"))
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
-            Spacer()
-            if let native, let scope = native.interactiveSendScope(store: store) {
-                Button {
-                    let candidates = messages.filter {
-                        $0.threadID == chat.id && multiSelectedKeys.contains($0.key) && store.forwardCandidateLabel($0) != nil
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    if let native, let scope = native.interactiveSendScope(store: store) {
+                        Button {
+                            let candidates = messages.filter {
+                                $0.threadID == chat.id && multiSelectedKeys.contains($0.key) && store.forwardCandidateLabel($0) != nil
+                            }
+                            guard let first = candidates.first else { return }
+                            multiSelecting = false
+                            multiSelectedKeys.removeAll()
+                            plainForwardSelection = .init(id: first.key, scope: scope, candidates: candidates.map(\.key))
+                        } label: {
+                            Label(AppLanguage.text("转发"), systemImage: "arrowshape.turn.up.right")
+                                .font(.subheadline)
+                        }
+                        .disabled(count == 0 || !messages.contains { multiSelectedKeys.contains($0.key) && store.forwardCandidateLabel($0) != nil })
                     }
-                    guard let first = candidates.first else { return }
-                    multiSelecting = false
-                    multiSelectedKeys.removeAll()
-                    plainForwardSelection = .init(id: first.key, scope: scope, candidates: candidates.map(\.key))
-                } label: {
-                    Label(AppLanguage.text("转发"), systemImage: "arrowshape.turn.up.right")
-                        .font(.subheadline)
-                }
-                .disabled(count == 0 || !messages.contains { multiSelectedKeys.contains($0.key) && store.forwardCandidateLabel($0) != nil })
-            }
-            Button {
-                copyMultiSelectedText()
-            } label: {
-                Label(AppLanguage.text("复制"), systemImage: "doc.on.doc")
-                    .font(.subheadline)
-            }
-            .disabled(count == 0)
-            Button {
-                let first = messages.first(where: { multiSelectedKeys.contains($0.key) })?.key
-                multiSelecting = false
-                multiSelectedKeys.removeAll()
-                batchExportTarget = BatchExportTarget(initialSelected: first)
-            } label: {
-                Label(AppLanguage.text("导出"), systemImage: "square.and.arrow.up")
-                    .font(.subheadline)
-            }
-            .disabled(count == 0)
-            if let native, native.phase == .connected {
-                let outgoingServerIds = messages.compactMap { msg -> UInt64? in
-                    let sidStr = msg.overwriteNewMsgId ?? msg.id
-                    guard msg.threadID == chat.id, multiSelectedKeys.contains(msg.key),
-                          msg.outgoing, TextDelivery.validServerID(sidStr),
-                          let sid = UInt64(sidStr) else { return nil }
-                    return sid
-                }
-                if !outgoingServerIds.isEmpty {
                     Button {
+                        copyMultiSelectedText()
+                    } label: {
+                        Label(AppLanguage.text("复制"), systemImage: "doc.on.doc")
+                            .font(.subheadline)
+                    }
+                    .disabled(count == 0)
+                    Button {
+                        let selected = multiSelectedKeys
+                        let first = messages.first(where: { selected.contains($0.key) })?.key
                         multiSelecting = false
                         multiSelectedKeys.removeAll()
-                        Task {
-                            switch await native.callMobileFeature("msg_remind_action", params: [
-                                "op": "batch_revoke",
-                                "chat_name": chat.id,
-                                "msg_ids": outgoingServerIds,
-                            ]) {
-                            case .success(let reply):
-                                let n = reply.msgRemind?.revokedCount ?? UInt32(outgoingServerIds.count)
-                                remindNotice = AppLanguage.text("已提交批量撤回（\(n) 条）")
-                            case .failure(let err):
-                                remindNotice = err.message
+                        batchExportTarget = BatchExportTarget(
+                            initialSelected: selected.count <= 1 ? first : nil,
+                            preselectedKeys: selected
+                        )
+                    } label: {
+                        Label(AppLanguage.text("导出"), systemImage: "square.and.arrow.up")
+                            .font(.subheadline)
+                    }
+                    .disabled(count == 0)
+                    if let native, native.phase == .connected, native.displayedFavoritesInbox === store {
+                        Button {
+                            saveMultiSelectedAsCloudNote(workspace: native)
+                        } label: {
+                            Label(AppLanguage.text("存为笔记"), systemImage: "note.text.badge.plus")
+                                .font(.subheadline)
+                        }
+                        .disabled(count == 0)
+                    }
+                    if let native, native.phase == .connected {
+                        let outgoingServerIds = messages.compactMap { msg -> UInt64? in
+                            let sidStr = msg.overwriteNewMsgId ?? msg.id
+                            guard msg.threadID == chat.id, multiSelectedKeys.contains(msg.key),
+                                  msg.outgoing, TextDelivery.validServerID(sidStr),
+                                  let sid = UInt64(sidStr) else { return nil }
+                            return sid
+                        }
+                        if !outgoingServerIds.isEmpty {
+                            Button {
+                                multiSelecting = false
+                                multiSelectedKeys.removeAll()
+                                Task {
+                                    switch await native.callMobileFeature("msg_remind_action", params: [
+                                        "op": "batch_revoke",
+                                        "chat_name": chat.id,
+                                        "msg_ids": outgoingServerIds,
+                                    ]) {
+                                    case .success(let reply):
+                                        let n = reply.msgRemind?.revokedCount ?? UInt32(outgoingServerIds.count)
+                                        remindNotice = AppLanguage.text("已提交批量撤回（\(n) 条）")
+                                    case .failure(let err):
+                                        remindNotice = err.message
+                                    }
+                                }
+                            } label: {
+                                Label(AppLanguage.text("撤回"), systemImage: "arrow.uturn.backward")
+                                    .font(.subheadline)
                             }
                         }
-                    } label: {
-                        Label(AppLanguage.text("撤回"), systemImage: "arrow.uturn.backward")
-                            .font(.subheadline)
                     }
                 }
             }
@@ -3640,6 +4136,71 @@ private struct ConversationScreen: View {
         } else if multiSelectedKeys.count < 100 {
             multiSelectedKeys.insert(key)
         }
+    }
+
+    private func resolvedMultiSelectSender(for message: ChatMessage) -> String {
+        if message.outgoing { return AppLanguage.text("我") }
+        if let verified = store.verifiedSender(message)?.displayName, !verified.isEmpty {
+            return verified
+        }
+        if let senderID = message.groupSenderID, !senderID.isEmpty {
+            if let contact = store.snapshot.directory?.contacts[senderID] {
+                if let remark = contact.remark?.trimmingCharacters(in: .whitespacesAndNewlines), !remark.isEmpty {
+                    return remark
+                }
+                if !contact.displayName.isEmpty && contact.displayName != senderID {
+                    return contact.displayName
+                }
+                if let nick = contact.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+                    return nick
+                }
+            }
+            if let member = store.roster(for: chat.id)?.members.first(where: { $0.id == senderID }),
+               !member.displayName.isEmpty {
+                return member.displayName
+            }
+            return senderID
+        }
+        return store.currentTitle(chat)
+    }
+
+    private func saveMultiSelectedAsCloudNote(workspace: NativeWorkspace) {
+        let selected = messages.filter {
+            $0.threadID == chat.id && multiSelectedKeys.contains($0.key) && !store.isRecalled($0.serviceKey)
+        }
+        guard !selected.isEmpty else { return }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+
+        var entries: [String] = []
+        entries.reserveCapacity(selected.count)
+        for msg in selected {
+            let sender = resolvedMultiSelectSender(for: msg)
+            let timeText = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(msg.timestamp)))
+            let rawBody = store.currentCopyableChatText(for: msg.key) ?? store.displayBody(msg)
+            let body = rawBody.replacingOccurrences(of: "\0", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeBody = body.isEmpty ? AppLanguage.text("[消息]") : body
+            entries.append("[\(timeText)] \(sender):\n\(safeBody)")
+        }
+
+        let header = AppLanguage.text("来自「\(store.currentTitle(chat))」的聊天记录（\(selected.count) 条）")
+        var blocks: [CloudNoteBlock] = [CloudNoteBlock(text: header)]
+        if entries.count <= 60 {
+            blocks.append(contentsOf: entries.map { CloudNoteBlock(text: $0) })
+        } else {
+            let chunkSize = max(1, (entries.count + 59) / 60)
+            var index = 0
+            while index < entries.count {
+                let end = min(entries.count, index + chunkSize)
+                blocks.append(CloudNoteBlock(text: entries[index..<end].joined(separator: "\n\n")))
+                index = end
+            }
+        }
+
+        multiSelecting = false
+        multiSelectedKeys.removeAll()
+        noteExportTarget = CloudNoteTarget(workspace: workspace, initialBlocks: blocks)
     }
 
     private func copyMultiSelectedText() {
@@ -4144,8 +4705,27 @@ private struct ConversationScreen: View {
             .accessibilityHint("先查看实际地址，再选择是否打开")
         } else {
             let source = store.displayBody(message)
-            RichMessageContentView(source: source, outgoing: message.outgoing) { url in
-                showWebLink(ChatWebLink(id: message.key, source: .plain(url.absoluteString), address: url))
+            if careModeTapToSpeak {
+                let isSpeaking = careModeSpeech.speakingKey == message.key
+                VStack(alignment: .leading, spacing: 4) {
+                    RichMessageContentView(source: source, outgoing: message.outgoing) { url in
+                        showWebLink(ChatWebLink(id: message.key, source: .plain(url.absoluteString), address: url))
+                    }
+                    HStack(spacing: 4) {
+                        Image(systemName: isSpeaking ? "speaker.wave.2.fill" : "speaker.wave.2")
+                        Text(isSpeaking ? AppLanguage.text("正在朗读，轻点停止") : AppLanguage.text("轻点朗读"))
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(isSpeaking ? Color.orange : Color.secondary)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    careModeSpeech.toggleSpeak(source, key: message.key)
+                }
+            } else {
+                RichMessageContentView(source: source, outgoing: message.outgoing) { url in
+                    showWebLink(ChatWebLink(id: message.key, source: .plain(url.absoluteString), address: url))
+                }
             }
         }
     }
@@ -4265,11 +4845,12 @@ private struct ConversationScreen: View {
         let anchorIndex = searchAnchor.flatMap { anchor in messages.firstIndex(where: { $0.key == anchor }) }
         let avatarChat = bubbleAvatarChat(for: first)
         let patTarget = patTargetID(for: first)
+        let highlighted = anchorIndex != nil || (highlightedOrigin.map { origin in messages.contains(where: { $0.id == origin }) } ?? false)
         ImageGroupBubble(
             groupID: groupID,
             messages: messages,
             initialIndex: anchorIndex ?? 0,
-            highlighted: anchorIndex != nil,
+            highlighted: highlighted,
             saving: savingImageGroupID == groupID,
             senderName: store.verifiedSender(first)?.displayName,
             avatarChat: avatarChat,
@@ -4658,6 +5239,7 @@ private struct ConversationScreen: View {
 
     private func performSendVoiceRecording(_ recording: VoiceRecording) {
         guard recordingVoice, canSend, scenePhase == .active, voiceSendTask == nil else { return }
+        let activeQuote = quoting
         typingController?.onMessageSent(sentText: false)
         recordingVoice = false
         voiceSendTask = Task {
@@ -4665,10 +5247,12 @@ private struct ConversationScreen: View {
             let driver: any VoiceSubmissionDriver
             if let native { driver = native } else { driver = FixtureTextDriver() }
             let result = await store.sendVoiceRecording(recording, to: chat.id,
-                                                        confirmedRecipient: chat.id, using: driver)
+                                                        confirmedRecipient: chat.id,
+                                                        quoting: activeQuote, using: driver)
             if canView { returnToLatest(messages, endingSearch: readingSearchTarget) }
             switch result {
-            case .complete: break
+            case .complete:
+                if let activeQuote, quoting == activeQuote { quoting = nil }
             case .notStarted:
                 voiceStatus = "这次录音没有开始发送，请检查会话或连接状态。"
             case .stopped(let confirmed, let total, let uncertain):
@@ -4702,6 +5286,7 @@ private struct ConversationScreen: View {
         let groupID = (mergeAsImageGroup && mediaGroupCount >= 2) ? UUID().uuidString.lowercased() : nil
         let groupCount: Int? = groupID != nil ? mediaGroupCount : nil
         let reviewed = text.map { AttachmentBatchText(input: $0, composerRevision: composerDraft.revision) }
+        let mediaQuote = reviewed == nil ? quoting : nil
         attachmentReview = nil
         typingController?.onMessageSent(sentText: text != nil)
         attachmentSendTask = Task {
@@ -4715,9 +5300,11 @@ private struct ConversationScreen: View {
             let result = await store.sendAttachmentDraft(in: chat.id, revision: media.id, order: order,
                                                          confirmedRecipient: chat.id, using: driver, diskDriver: native,
                                                          text: reviewed, textDriver: driver, imageGroupID: groupID,
-                                                         imageGroupCount: groupCount,
+                                                         imageGroupCount: groupCount, mediaQuote: mediaQuote,
                                                          didQueueText: {
                 clearSubmittedComposer()
+            }, didQueueMediaQuote: {
+                if let mediaQuote, quoting == mediaQuote { quoting = nil }
             }) {
                 guard canSend, scenePhase == .active else { return false }
                 if let native { return native.attachmentBatchScope(in: store, recipient: chat.id) == scope }
@@ -6577,6 +7164,25 @@ private struct ConversationAttachmentReview: View {
                                 Text("文字、引用或提及已变化；返回可重新核对。")
                                     .font(.footnote).foregroundStyle(.orange)
                             }
+                        }
+                    }
+                }
+                if let quotePreview, text == nil || !includeText {
+                    let firstSupportsQuote: Bool = {
+                        switch items.first {
+                        case .picture, .video: return true
+                        case .file, nil: return false
+                        }
+                    }()
+                    Section("引用回复") {
+                        Label(quotePreview, systemImage: "quote.bubble")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        if firstSupportsQuote {
+                            Text("将附带引用发送到首项图片或视频。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -8774,6 +9380,7 @@ private struct ConversationMultiSearchSheet: View {
     let chat: Chat
     let messages: [ChatMessage]
     let store: DemoStore
+    let onJumpToMessage: (MessageKey) -> Void
     @Environment(\.dismiss) private var dismiss
 
     @State private var keyword = ""
@@ -8781,61 +9388,161 @@ private struct ConversationMultiSearchSheet: View {
     @State private var filterByDate = false
     @State private var selectedDate = Date()
     @State private var selectedSender = ""
+    @State private var showDateControls = false
+    @State private var results: [ChatMessage] = []
+    @State private var totalMatchCount = 0
+    @State private var availableDays: [Date] = []
+    @State private var senderIDs: [String] = []
+    @State private var searching = false
+    @State private var dictation = VoiceDictationController()
 
-    private var senders: [String] {
-        var seen = Set<String>()
-        var out: [String] = []
-        for m in messages where m.threadID == chat.id {
-            let s = (m.groupSenderID ?? (m.outgoing ? "我" : chat.title)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !s.isEmpty && seen.insert(s).inserted {
-                out.append(s)
-            }
-        }
-        return out
+    private struct SearchCriteria: Equatable {
+        let keyword: String
+        let category: ConversationSearchCategory
+        let filterByDate: Bool
+        let selectedDay: Date?
+        let selectedSender: String
+        let revision: UUID
     }
 
-    private var filtered: [ChatMessage] {
-        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cal = Calendar.current
-        return messages.filter { m in
-            guard m.threadID == chat.id else { return false }
-            let senderLabel = (m.groupSenderID ?? (m.outgoing ? "我" : chat.title)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !selectedSender.isEmpty && senderLabel != selectedSender {
-                return false
-            }
-            if filterByDate, !cal.isDate(Date(timeIntervalSince1970: TimeInterval(m.timestamp)), inSameDayAs: selectedDate) {
-                return false
-            }
-            switch category {
-            case .all: break
-            case .media:
-                if m.attachedImage == nil && m.attachedVideo == nil { return false }
-            case .file:
-                if m.attachedFile == nil { return false }
-            case .link:
-                if m.attachedLink == nil { return false }
-            case .voice:
-                if m.attachedVoice == nil { return false }
-            case .payment:
-                if m.applicationMessage?.paymentCard == nil { return false }
-            }
-            if !q.isEmpty {
-                let text = store.displayBody(m).lowercased()
-                let fname = m.attachedFile?.name.lowercased() ?? ""
-                let ltitle = m.attachedLink?.title?.lowercased() ?? ""
-                if !text.contains(q) && !fname.contains(q) && !ltitle.contains(q) {
-                    return false
+    private var criteria: SearchCriteria {
+        SearchCriteria(
+            keyword: keyword.trimmingCharacters(in: .whitespacesAndNewlines),
+            category: category,
+            filterByDate: filterByDate,
+            selectedDay: filterByDate ? Calendar.current.startOfDay(for: selectedDate) : nil,
+            selectedSender: selectedSender,
+            revision: store.inboxSearchRevision
+        )
+    }
+
+    private var senderNamesByID: [String: String] {
+        var map: [String: String] = [:]
+        if let contacts = store.snapshot.directory?.contacts {
+            for (id, profile) in contacts {
+                if let remark = profile.remark?.trimmingCharacters(in: .whitespacesAndNewlines), !remark.isEmpty {
+                    map[id] = remark
+                } else if !profile.displayName.isEmpty && profile.displayName != id {
+                    map[id] = profile.displayName
+                } else if let nick = profile.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+                    map[id] = nick
                 }
             }
-            return true
+        }
+        if let roster = store.roster(for: chat.id) {
+            for member in roster.members {
+                let hasRemark = store.snapshot.directory?.contacts[member.id]?.remark?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                if hasRemark { continue }
+                if !member.displayName.isEmpty && member.displayName != member.id {
+                    map[member.id] = member.displayName
+                } else if let nick = member.nickname?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !nick.isEmpty, map[member.id] == nil {
+                    map[member.id] = nick
+                }
+            }
+        }
+        for known in store.chats where !known.title.isEmpty && known.title != known.id {
+            if map[known.id] == nil {
+                map[known.id] = known.title
+            }
+        }
+        return map
+    }
+
+    private func senderKey(for message: ChatMessage, ownAccount: String) -> String {
+        if message.outgoing { return "__self__" }
+        if let id = message.groupSenderID?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            return id == ownAccount ? "__self__" : id
+        }
+        return "__peer__"
+    }
+
+    private func displaySenderName(forKey key: String, lookup: [String: String]) -> String {
+        if key == "__self__" { return AppLanguage.text("我") }
+        if key == "__peer__" { return store.currentTitle(chat) }
+        if let resolved = lookup[key], !resolved.isEmpty { return resolved }
+        return key.hasPrefix("wxid_") ? AppLanguage.text("群成员") : key
+    }
+
+    private func displaySenderName(for message: ChatMessage, lookup: [String: String]) -> String {
+        if message.outgoing { return AppLanguage.text("我") }
+        if let verified = store.verifiedSender(message)?.displayName, !verified.isEmpty {
+            return verified
+        }
+        let key = senderKey(for: message, ownAccount: store.snapshot.account)
+        return displaySenderName(forKey: key, lookup: lookup)
+    }
+
+    private var senderOptions: [(id: String, name: String)] {
+        let lookup = senderNamesByID
+        return senderIDs.map { id in
+            (id: id, name: displaySenderName(forKey: id, lookup: lookup))
         }
     }
 
     var body: some View {
+        let lookup = senderNamesByID
         NavigationStack {
             List {
                 Section(AppLanguage.text("筛选条件")) {
-                    TextField(AppLanguage.text("输入关键词"), text: $keyword)
+                    HStack(spacing: 8) {
+                        TextField(AppLanguage.text("输入关键词"), text: $keyword)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if !keyword.isEmpty {
+                            Button {
+                                keyword = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Button {
+                            if dictation.isRecording {
+                                dictation.stopDictation()
+                            } else {
+                                Task {
+                                    await dictation.startDictation(localeIdentifier: dictation.selectedLocaleIdentifier) { text in
+                                        keyword = text
+                                    }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: dictation.isRecording ? "stop.circle.fill" : "mic.fill")
+                                .font(.title3)
+                                .foregroundStyle(dictation.isRecording ? .red : .teal)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(AppLanguage.text("语音听写搜索关键词"))
+                    }
+                    if dictation.isRecording {
+                        HStack(spacing: 8) {
+                            Image(systemName: "waveform")
+                                .foregroundStyle(.red)
+                            Text(AppLanguage.text("正在听写关键词…"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(dictation.selectedLocaleIdentifier == "zh-CN" ? "中文" : "EN") {
+                                let next = dictation.selectedLocaleIdentifier == "zh-CN" ? "en-US" : "zh-CN"
+                                Task {
+                                    await dictation.startDictation(localeIdentifier: next) { text in
+                                        keyword = text
+                                    }
+                                }
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    if let dictationError = dictation.errorMessage {
+                        Text(dictationError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(ConversationSearchCategory.allCases) { cat in
@@ -8851,40 +9558,104 @@ private struct ConversationMultiSearchSheet: View {
                             }
                         }
                     }
-                    Toggle(AppLanguage.text("按日期筛选"), isOn: $filterByDate)
-                    if filterByDate {
-                        DatePicker(AppLanguage.text("选择日期"), selection: $selectedDate, displayedComponents: .date)
+                    DisclosureGroup(isExpanded: $showDateControls) {
+                        Toggle(AppLanguage.text("按日期筛选"), isOn: $filterByDate)
+                        if !availableDays.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        filterByDate = false
+                                    } label: {
+                                        Text(AppLanguage.text("全部日期"))
+                                            .font(.caption)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(!filterByDate ? .teal : .gray.opacity(0.35))
+
+                                    ForEach(availableDays.prefix(60), id: \.self) { day in
+                                        let isDaySelected = filterByDate && Calendar.current.isDate(day, inSameDayAs: selectedDate)
+                                        Button {
+                                            selectedDate = day
+                                            filterByDate = true
+                                        } label: {
+                                            Text(dayPillLabel(day))
+                                                .font(.caption)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(isDaySelected ? .teal : .gray.opacity(0.35))
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        if filterByDate {
+                            DatePicker(AppLanguage.text("选择日期"), selection: $selectedDate, displayedComponents: .date)
+                        }
+                    } label: {
+                        HStack {
+                            Text(AppLanguage.text("按日期"))
+                            Spacer()
+                            if filterByDate {
+                                Text(dayPillLabel(selectedDate))
+                                    .font(.caption)
+                                    .foregroundStyle(.teal)
+                            } else {
+                                Text(AppLanguage.text("全部"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
-                    if chat.group && !senders.isEmpty {
+                    if chat.group && !senderOptions.isEmpty {
                         Picker(AppLanguage.text("按群成员"), selection: $selectedSender) {
                             Text(AppLanguage.text("全部成员")).tag("")
-                            ForEach(senders, id: \.self) { s in
-                                Text(s).tag(s)
+                            ForEach(senderOptions, id: \.id) { option in
+                                Text(option.name).tag(option.id)
                             }
                         }
                     }
                 }
 
-                Section("\(AppLanguage.text("匹配记录")) (\(filtered.count))") {
-                    if filtered.isEmpty {
+                Section {
+                    if searching && results.isEmpty {
+                        ProgressView(AppLanguage.text("正在搜索全部本地记录…"))
+                    } else if results.isEmpty {
                         ContentUnavailableView(AppLanguage.text("无匹配记录"), systemImage: "magnifyingglass")
                     } else {
-                        ForEach(Array(filtered.suffix(100).reversed().enumerated()), id: \.offset) { _, m in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(m.groupSenderID ?? (m.outgoing ? AppLanguage.text("我") : chat.title))
-                                        .font(.caption.bold())
-                                        .foregroundStyle(.teal)
-                                    Spacer()
-                                    Text(Date(timeIntervalSince1970: TimeInterval(m.timestamp)), style: .date)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                        ForEach(results, id: \.key) { m in
+                            Button {
+                                onJumpToMessage(m.key)
+                                dismiss()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(displaySenderName(for: m, lookup: lookup))
+                                            .font(.caption.bold())
+                                            .foregroundStyle(.teal)
+                                        Spacer()
+                                        Text(Date(timeIntervalSince1970: TimeInterval(m.timestamp)),
+                                             format: .dateTime.year().month().day().hour().minute())
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(store.displayBody(m))
+                                        .font(.subheadline)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(3)
+                                        .multilineTextAlignment(.leading)
                                 }
-                                Text(store.displayBody(m))
-                                    .font(.subheadline)
-                                    .lineLimit(3)
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.vertical, 2)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("\(AppLanguage.text("匹配记录")) (\(totalMatchCount))")
+                        if searching && !results.isEmpty {
+                            Spacer()
+                            ProgressView().controlSize(.small)
                         }
                     }
                 }
@@ -8896,6 +9667,197 @@ private struct ConversationMultiSearchSheet: View {
                     Button(AppLanguage.text("关闭")) { dismiss() }
                 }
             }
+            .task(id: criteria) {
+                await runSearch(for: criteria)
+            }
+            .onDisappear {
+                dictation.stopDictation()
+            }
+        }
+    }
+
+    private func dayPillLabel(_ day: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(day) { return AppLanguage.text("今天") }
+        if cal.isDateInYesterday(day) { return AppLanguage.text("昨天") }
+        if cal.isDate(day, equalTo: Date(), toGranularity: .year) {
+            return day.formatted(.dateTime.month().day())
+        }
+        return day.formatted(.dateTime.year().month().day())
+    }
+
+    private struct SearchOutput: Sendable {
+        let matches: [ChatMessage]
+        let totalCount: Int
+        let days: [Date]
+        let senders: [String]
+    }
+
+    private func runSearch(for current: SearchCriteria) async {
+        searching = true
+        defer { searching = false }
+
+        let threadID = chat.id
+        let isGroup = chat.group
+        let account = store.snapshot.account
+        let generation = store.historyStorageRevision
+        let usesSQLite = store.usesIndexedHistory
+        let fallbackMessages = messages
+        let qLower = current.keyword.lowercased()
+        let selectedCategory = current.category
+        let filterByDate = current.filterByDate
+        let selectedDay = current.selectedDay
+        let selectedSender = current.selectedSender
+        let needMetadata = availableDays.isEmpty || (isGroup && senderIDs.isEmpty)
+
+        let output = await store.readInboxInBackground(revision: current.revision, permitted: { true }) { reader -> SearchOutput in
+            let cal = Calendar.current
+            var seenKeys = Set<MessageKey>()
+            var matched: [ChatMessage] = []
+            var totalCount = 0
+            var daySet = Set<Date>()
+            var senderList: [String] = []
+            var seenSenders = Set<String>()
+
+            func matches(_ m: ChatMessage) -> Bool {
+                guard m.threadID == threadID, !reader.isRecalled(m.serviceKey) else { return false }
+                let day = cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(m.timestamp)))
+                daySet.insert(day)
+                if isGroup {
+                    let sKey: String
+                    if m.outgoing {
+                        sKey = "__self__"
+                    } else if let gid = m.groupSenderID?.trimmingCharacters(in: .whitespacesAndNewlines), !gid.isEmpty {
+                        sKey = gid == account ? "__self__" : gid
+                    } else {
+                        sKey = "__peer__"
+                    }
+                    if seenSenders.insert(sKey).inserted {
+                        senderList.append(sKey)
+                    }
+                    if !selectedSender.isEmpty && sKey != selectedSender {
+                        return false
+                    }
+                }
+                if filterByDate, let selectedDay, !cal.isDate(day, inSameDayAs: selectedDay) {
+                    return false
+                }
+                switch selectedCategory {
+                case .all: break
+                case .media:
+                    if m.attachedImage == nil && m.attachedVideo == nil { return false }
+                case .file:
+                    if m.attachedFile == nil { return false }
+                case .link:
+                    if m.attachedLink == nil { return false }
+                case .voice:
+                    if m.attachedVoice == nil { return false }
+                case .payment:
+                    if m.applicationMessage?.paymentCard == nil { return false }
+                }
+                if !qLower.isEmpty {
+                    let bodyText = reader.displayBody(m).lowercased()
+                    let fname = m.attachedFile?.name.lowercased() ?? ""
+                    let ltitle = m.attachedLink?.title?.lowercased() ?? ""
+                    let lsummary = m.attachedLink?.summary?.lowercased() ?? ""
+                    let locName = m.attachedLocation?.name?.lowercased() ?? ""
+                    let locAddr = m.attachedLocation?.address?.lowercased() ?? ""
+                    if !bodyText.contains(qLower)
+                        && !fname.contains(qLower)
+                        && !ltitle.contains(qLower)
+                        && !lsummary.contains(qLower)
+                        && !locName.contains(qLower)
+                        && !locAddr.contains(qLower) {
+                        return false
+                    }
+                }
+                return true
+            }
+
+            func consider(_ m: ChatMessage) {
+                guard seenKeys.insert(m.key).inserted else { return }
+                if matches(m) {
+                    totalCount += 1
+                    if matched.count < 200 {
+                        matched.append(m)
+                    } else if DemoStore.messageBefore(matched[matched.count - 1], m) {
+                        matched.append(m)
+                        matched.sort { !DemoStore.messageBefore($0, $1) }
+                        if matched.count > 200 { matched.removeLast() }
+                    }
+                }
+            }
+
+            var loadedFromSQLite = false
+            if usesSQLite, let generation, let database = try? SQLiteInbox.appSupport(for: account) {
+                if !current.keyword.isEmpty {
+                    do {
+                        try database.scanSearchMatches(current.keyword, account: account, generation: generation,
+                                                       includes: { $0 == threadID }) { msg in
+                            consider(msg)
+                        }
+                        loadedFromSQLite = true
+                    } catch {
+                        loadedFromSQLite = false
+                    }
+                }
+                if !loadedFromSQLite {
+                    do {
+                        try database.scanVisible(account: account, generation: generation,
+                                                 includes: { $0 == threadID }) { msg in
+                            consider(msg)
+                        }
+                        loadedFromSQLite = true
+                    } catch {
+                        loadedFromSQLite = false
+                    }
+                } else if needMetadata {
+                    // Populate full day pills & member filter from visible history once
+                    try? database.scanVisible(account: account, generation: generation,
+                                              includes: { $0 == threadID }) { msg in
+                        guard !reader.isRecalled(msg.serviceKey) else { return }
+                        daySet.insert(cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(msg.timestamp))))
+                        if isGroup {
+                            let sKey: String
+                            if msg.outgoing {
+                                sKey = "__self__"
+                            } else if let gid = msg.groupSenderID?.trimmingCharacters(in: .whitespacesAndNewlines), !gid.isEmpty {
+                                sKey = gid == account ? "__self__" : gid
+                            } else {
+                                sKey = "__peer__"
+                            }
+                            if seenSenders.insert(sKey).inserted {
+                                senderList.append(sKey)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !loadedFromSQLite {
+                for msg in reader.snapshot.messages {
+                    if Task.isCancelled { break }
+                    consider(msg)
+                }
+            }
+            for msg in fallbackMessages {
+                if Task.isCancelled { break }
+                consider(msg)
+            }
+
+            matched.sort { !DemoStore.messageBefore($0, $1) }
+            let sortedDays = daySet.sorted(by: >)
+            return SearchOutput(matches: matched, totalCount: totalCount, days: sortedDays, senders: senderList)
+        }
+
+        guard !Task.isCancelled, let output else { return }
+        results = output.matches
+        totalMatchCount = output.totalCount
+        if !output.days.isEmpty {
+            availableDays = output.days
+        }
+        if !output.senders.isEmpty {
+            senderIDs = output.senders
         }
     }
 }
@@ -8911,6 +9873,7 @@ private struct MessageRemindPickerSheet: View {
 
     @State private var customDate = Date().addingTimeInterval(3600)
     @State private var saving = false
+    @State private var showScheduleCenter = false
 
     var body: some View {
         NavigationStack {
@@ -8946,6 +9909,14 @@ private struct MessageRemindPickerSheet: View {
                     }
                     .disabled(saving)
                 }
+
+                Section(AppLanguage.text("系统日历与日程中心")) {
+                    Button {
+                        showScheduleCenter = true
+                    } label: {
+                        Label(AppLanguage.text("打开日程中心 / 添加到系统日历"), systemImage: "calendar.badge.plus")
+                    }
+                }
             }
             .navigationTitle(AppLanguage.text("稍后提醒"))
             .navigationBarTitleDisplayMode(.inline)
@@ -8953,6 +9924,13 @@ private struct MessageRemindPickerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(AppLanguage.text("取消")) { dismiss() }
                 }
+            }
+            .sheet(isPresented: $showScheduleCenter) {
+                ScheduleRemindersCenterSheet(
+                    workspace: workspace,
+                    peer: chatID,
+                    initialTitle: String(store.displayBody(message).prefix(60))
+                )
             }
         }
     }

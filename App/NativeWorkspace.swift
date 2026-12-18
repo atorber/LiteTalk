@@ -798,6 +798,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var callMicAllowed = false
     var callCameraAllowed = false
     var callCameraStatus: CallCameraStatus = .unavailable
+    var callCameraPosition: AVCaptureDevice.Position = .front
     var callCameraPreview: AVCaptureVideoPreviewLayer?
     @ObservationIgnored var cameraPort: CallVideoPort?
     @ObservationIgnored var callCamera: CallCameraCapture?
@@ -943,7 +944,13 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var lastSyncTransport: String?
     var receiveDiagnostic: String? {
         guard let code = inbox?.lastReceiveCode else { return nil }
-        return lastSyncTransport.map { "\(code.rawValue) / \($0)" } ?? code.rawValue
+        let base: String
+        if code == .localData, let detail = inbox?.lastReceiveDetail, !detail.isEmpty {
+            base = "\(code.rawValue)(\(detail))"
+        } else {
+            base = code.rawValue
+        }
+        return lastSyncTransport.map { "\(base) / \($0)" } ?? base
     }
     var updatingContactChanges = false
     var updatingDirectoryNames = false

@@ -241,8 +241,11 @@ final class CallDeviceAudio {
     private var port: CallAudioPort?
     private var hasTap = false
     private var sessionActive = false
+    private var capturingVoice = false
+    private var routeObserver: NSObjectProtocol?
     private(set) var interrupted = false
     private(set) var paused = false
+    private(set) var speakerEnabled = false
 
     // Keep the room and its audio port; drop the old format, tap and converter.
     func pauseForRecovery(interruption: Bool) -> Bool {
@@ -259,8 +262,19 @@ final class CallDeviceAudio {
         guard paused, !interrupted, let port, port.active else { throw CallAudioIssue.unavailable }
         try startDuplex(using: port, playbackMuted: playbackMuted)
         paused = false
+        reapplySpeakerRouteIfActive()
     }
     private var playback: CallPlaybackOutput?
+
+    func setSpeakerEnabled(_ enabled: Bool) {
+        speakerEnabled = enabled
+        reapplySpeakerRouteIfActive()
+    }
+
+    private func reapplySpeakerRouteIfActive() {
+        guard sessionActive, capturingVoice, !paused, !interrupted else { return }
+        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(speakerEnabled ? .speaker : .none)
+    }
 
     func startPreview() throws {
         let port = try CallAudioPort.preview()
@@ -291,6 +305,24 @@ final class CallDeviceAudio {
                                     mode: capture ? .voiceChat : .default, options: capture ? [.allowBluetooth] : [])
             try session.setActive(true)
             sessionActive = true
+            capturingVoice = capture
+            if capture {
+                try? session.overrideOutputAudioPort(speakerEnabled ? .speaker : .none)
+                if routeObserver == nil {
+                    routeObserver = NotificationCenter.default.addObserver(
+                        forName: AVAudioSession.routeChangeNotification,
+                        object: session,
+                        queue: .main
+                    ) { [weak self] notification in
+                        let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                        let reason = raw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+                        Task { @MainActor [weak self] in
+                            guard let self, reason != .override else { return }
+                            self.reapplySpeakerRouteIfActive()
+                        }
+                    }
+                }
+            }
             if capture {
                 let node = engine.inputNode
                 try node.setVoiceProcessingEnabled(true)
@@ -303,6 +335,9 @@ final class CallDeviceAudio {
             playback?.setMuted(playbackMuted)
             engine.prepare()
             try engine.start()
+            if capture {
+                try? session.overrideOutputAudioPort(speakerEnabled ? .speaker : .none)
+            }
         } catch {
             stop()
             throw error
@@ -310,11 +345,16 @@ final class CallDeviceAudio {
     }
 
     func stop() {
+        if let routeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
+            self.routeObserver = nil
+        }
         port?.stop()
         detachGraph()
         port = nil
         interrupted = false
         paused = false
+        speakerEnabled = false
         if sessionActive { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
         sessionActive = false
     }
@@ -325,6 +365,7 @@ final class CallDeviceAudio {
         engine = nil
         playback = nil
         hasTap = false
+        capturingVoice = false
     }
 }
 #endif

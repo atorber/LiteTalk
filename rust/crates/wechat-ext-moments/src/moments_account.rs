@@ -199,6 +199,56 @@ impl<'a> MomentsRpcClient<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub async fn moments_emoji_comment_guarded<F>(
+        &self,
+        id: u64,
+        publisher: String,
+        display: String,
+        content: String,
+        emoji_md5: String,
+        emoji_desc: String,
+        created_at: u32,
+        sequence: u64,
+        before_submit: F,
+    ) -> Result<Option<MomentPost>>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        self.rpc
+            .call_cgi_guarded(
+                move |state| {
+                    Ok((
+                        upstream::COMMENT_CGI,
+                        Cow::Borrowed(upstream::COMMENT_PATH),
+                        moments::emoji_comment_request(
+                            state,
+                            &MomentAction {
+                                object_id: id,
+                                publisher: &publisher,
+                                own_display_name: &display,
+                                content: &content,
+                                action_type: 2,
+                                created_at,
+                                sequence,
+                                reply_to: None,
+                            },
+                            &moments::MomentCommentEmojiInput {
+                                md5: &emoji_md5,
+                                desc: &emoji_desc,
+                                width: 120,
+                                height: 120,
+                                size: 0,
+                            },
+                        )?,
+                    ))
+                },
+                move |state, reply| moments::decode_comment_reply(reply, id, &state.own_username),
+                before_submit,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn moments_reply_comment_guarded<F>(
         &self,
         id: u64,

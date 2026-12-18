@@ -13,8 +13,8 @@ use wechat_protocol::{protobuf as p, AccountState, MAX_MESSAGE_BYTES};
 
 use crate::pb_helpers::{
     base_req_for, boolean, build_oplog_request, call_cgi_ios_first, call_cgi_with_ios_fallback,
-    check_base_response, decode_oplog_response_checked, decode_sk_or_utf8, opt_bytes, opt_i32,
-    opt_str, opt_u32, opt_u64, repeated_bytes, sk_string,
+    check_base_response, decode_oplog_response_checked, decode_sk_or_utf8, float, opt_bytes,
+    opt_i32, opt_str, opt_u32, opt_u64, repeated_bytes, sk_string,
 };
 
 // ============================================================================
@@ -139,7 +139,37 @@ pub const SNS_WITH_TA_PAGE_CGI: u16 = 6843;
 pub const SNS_WITH_TA_PAGE_PATH: &str = "/cgi-bin/micromsg-bin/mmsnswithtapage";
 pub const SNS_BGM_SEARCH_CGI: u16 = 11030;
 pub const SNS_BGM_SEARCH_PATH: &str = "/cgi-bin/micromsg-bin/mmsnsbgmsearch";
+pub const SNS_STICKY_ON_TOP_CGI: u16 = 11969;
+pub const SNS_STICKY_ON_TOP_PATH: &str = "/cgi-bin/micromsg-bin/mmsnsstickyontop";
 pub const MOD_USER_IMG_CMD_ID: u32 = 35;
+
+// 16. MassSend, ForcePush, FacingChatRoom, Radar, MobileContacts, FavInfo, SubscribeMsg, InvoiceTitle
+pub const MASS_SEND_CGI: u16 = 193;
+pub const MASS_SEND_PATH: &str = "/cgi-bin/micromsg-bin/masssend";
+pub const GET_FORCE_PUSH_CGI: u16 = 691;
+pub const GET_FORCE_PUSH_PATH: &str = "/cgi-bin/micromsg-bin/getforcepush";
+pub const ADD_FORCE_PUSH_CMD_ID: u32 = 213;
+pub const DEL_FORCE_PUSH_CMD_ID: u32 = 214;
+pub const FACING_CREATE_CHATROOM_CGI: u16 = 653;
+pub const FACING_CREATE_CHATROOM_PATH: &str = "/cgi-bin/micromsg-bin/mmfacingcreatechatroom";
+pub const RADAR_SEARCH_CGI: u16 = 425;
+pub const RADAR_SEARCH_PATH: &str = "/cgi-bin/micromsg-bin/mmradarsearch";
+pub const UPLOAD_MCONTACT_CGI: u16 = 133;
+pub const UPLOAD_MCONTACT_PATH: &str = "/cgi-bin/micromsg-bin/uploadmcontact";
+pub const GET_MFRIEND_CGI: u16 = 142;
+pub const GET_MFRIEND_PATH: &str = "/cgi-bin/micromsg-bin/getmfriend";
+pub const LIST_MFRIEND_CGI: u16 = 431;
+pub const LIST_MFRIEND_PATH: &str = "/cgi-bin/micromsg-bin/listmfriend";
+pub const GET_FAV_INFO_CGI: u16 = 438;
+pub const GET_FAV_INFO_PATH: &str = "/cgi-bin/micromsg-bin/getfavinfo";
+pub const SUBSCRIBE_MSG_CGI: u16 = 2920;
+pub const SUBSCRIBE_MSG_PATH: &str = "/cgi-bin/mmbiz-bin/bizattr/subscribemsg";
+pub const AUTOFILL_GET_CGI: u16 = 1191;
+pub const AUTOFILL_GET_PATH: &str = "/cgi-bin/mmbiz-bin/wxaapp/autofill/getinfo";
+pub const AUTOFILL_SAVE_CGI: u16 = 1180;
+pub const AUTOFILL_SAVE_PATH: &str = "/cgi-bin/mmbiz-bin/wxaapp/autofill/saveinfo";
+pub const AUTOFILL_DELETE_CGI: u16 = 1194;
+pub const AUTOFILL_DELETE_PATH: &str = "/cgi-bin/mmbiz-bin/wxaapp/autofill/deleteinfo";
 
 // 10. Fav Star
 pub const ENABLE_FAV_STAR_CGI: u16 = 9565;
@@ -162,6 +192,8 @@ pub const WERUN_DEL_FOLLOW_CGI: u16 = 1792;
 pub const WERUN_DEL_FOLLOW_PATH: &str = "/cgi-bin/mmoc-bin/hardware/delfollow";
 pub const WERUN_STEP_LIST_CGI: u16 = 1734;
 pub const WERUN_STEP_LIST_PATH: &str = "/cgi-bin/mmoc-bin/hardware/getsteplist";
+pub const WERUN_UPLOAD_STEP_CGI: u16 = 1261;
+pub const WERUN_UPLOAD_STEP_PATH: &str = "/cgi-bin/mmoc-bin/hardware/uploaddevicestep";
 
 // 12. Receipt Address
 pub const RCPT_QUERY_CGI: u16 = 417;
@@ -178,6 +210,7 @@ pub const RCPT_ANALYSE_PATH: &str = "/cgi-bin/micromsg-bin/analysercptinfo";
 // 13. Privacy & Display Switches
 pub const MOD_DISTURB_SETTING_CMD_ID: u32 = 31;
 pub const MOD_PLUGIN_INSTALL_CMD_ID: u32 = 39;
+pub const MOD_SNS_USER_INFO_CMD_ID: u32 = 51;
 pub const MOD_DISCOVERY_CTRL_CMD_ID: u32 = 75;
 pub const MOD_FUNCTION_SWITCH_CMD_ID: u32 = 23;
 pub const MOD_SNS_BLACKLIST_CMD_ID: u32 = 52;
@@ -186,9 +219,15 @@ pub const MOD_SOCIAL_BLACKLIST_CMD_ID: u32 = 72;
 pub const GENERAL_SET_CGI: u16 = 177;
 pub const GENERAL_SET_PATH: &str = "/cgi-bin/micromsg-bin/generalset";
 
-// 14. Light Tools
+// 14. Light Tools & Web/Article Helpers
 pub const TEXT_LANG_DETECT_CGI: u16 = 15957;
 pub const TEXT_LANG_DETECT_PATH: &str = "/cgi-bin/spr-bin/textlangdetect";
+pub const WEB_TRANSLATION_H5_CGI: u16 = 4653;
+pub const WEB_TRANSLATION_H5_PATH: &str = "/cgi-bin/spr-bin/webtranslationh5";
+pub const BIZ_LISTEN_AUDIO_INIT_CGI: u16 = 23050;
+pub const BIZ_LISTEN_AUDIO_INIT_PATH: &str = "/cgi-bin/mmbizlistenappsvr/bizlistenaudioinit";
+pub const BIZ_LISTEN_ASR_CGI: u16 = 27343;
+pub const BIZ_LISTEN_ASR_PATH: &str = "/cgi-bin/mmbizlistenappsvr/bizlistengetasrparagraph";
 pub const KEYBOARD_SUG_CGI: u16 = 4591;
 pub const KEYBOARD_SUG_PATH: &str = "/cgi-bin/mmsearch-bin/keyboardsug";
 pub const MY_REDPACKET_COVER_CGI: u16 = 8946;
@@ -1391,6 +1430,14 @@ pub struct TingCommentEntry {
     pub content: String,
     pub like_num: u32,
     pub create_time: u32,
+    #[serde(default)]
+    pub is_liked: bool,
+    #[serde(default)]
+    pub is_mine: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1412,10 +1459,39 @@ pub async fn ting_advanced_action_guarded<F: Fn() -> Result<()>>(
     cancel: bool,
     before_submit: F,
 ) -> Result<TingAdvancedReply> {
+    ting_advanced_action_ext_guarded(
+        rpc,
+        op,
+        listen_id,
+        category_id,
+        name,
+        content,
+        None,
+        None,
+        cancel,
+        before_submit,
+    )
+    .await
+}
+
+pub async fn ting_advanced_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    op: &str,
+    listen_id: Option<&str>,
+    category_id: Option<&str>,
+    name: Option<&str>,
+    content: Option<&str>,
+    comment_id: Option<&str>,
+    reply_to: Option<&str>,
+    cancel: bool,
+    before_submit: F,
+) -> Result<TingAdvancedReply> {
     let lid = listen_id.unwrap_or("").trim().to_owned();
     let cid = category_id.unwrap_or("").trim().to_owned();
     let album_name = name.unwrap_or("").trim().to_owned();
     let text = content.unwrap_or("").trim().to_owned();
+    let cmt_id = comment_id.unwrap_or("").trim().to_owned();
+    let reply_nick = reply_to.unwrap_or("").trim().to_owned();
 
     match op {
         "create_album" => {
@@ -1470,8 +1546,74 @@ pub async fn ting_advanced_action_guarded<F: Fn() -> Result<()>>(
                 comment_num: 0,
             })
         }
-        "comment_post" => {
+        "comment_post" | "comment_reply" => {
             ensure!(!lid.is_empty() && !text.is_empty(), "missing_comment_params");
+            let formatted = if op == "comment_reply" && !reply_nick.is_empty() {
+                format!("回复 @{reply_nick}：{text}")
+            } else {
+                text.clone()
+            };
+            let target_cmt = cmt_id.clone();
+            let _ = call_cat1_cgi(
+                rpc,
+                TING_COMMENT_POST_CGI,
+                TING_COMMENT_POST_PATH,
+                true,
+                Some(1),
+                move |_, _| {
+                    let mut fields = vec![
+                        p::bytes(2, lid.as_bytes()),
+                        p::uint(3, 1),
+                        p::bytes(4, formatted.as_bytes()),
+                    ];
+                    if !target_cmt.is_empty() {
+                        fields.push(p::bytes(6, target_cmt.as_bytes()));
+                    }
+                    Ok(fields)
+                },
+                before_submit,
+            )
+            .await?;
+            Ok(TingAdvancedReply {
+                category_id: None,
+                starred: None,
+                comments: Vec::new(),
+                comment_num: 0,
+            })
+        }
+        "comment_like" => {
+            ensure!(!lid.is_empty() && !cmt_id.is_empty(), "missing_comment_params");
+            let lid_req = lid.clone();
+            let cid_req = cmt_id.clone();
+            let _ = call_cat1_cgi(
+                rpc,
+                7310,
+                "/cgi-bin/mmlistenappsvr/like",
+                true,
+                Some(1),
+                move |_, _| {
+                    Ok(vec![
+                        p::bytes(2, lid_req.as_bytes()),
+                        boolean(3, cancel),
+                        p::bytes(4, cid_req.as_bytes()),
+                        p::uint(6, 3),
+                        p::uint(11, 1),
+                    ])
+                },
+                before_submit,
+            )
+            .await?;
+            Ok(TingAdvancedReply {
+                category_id: None,
+                starred: None,
+                comments: Vec::new(),
+                comment_num: 0,
+            })
+        }
+        "comment_delete" => {
+            ensure!(!lid.is_empty() && !cmt_id.is_empty(), "missing_comment_params");
+            let lid_req = lid.clone();
+            let cid_req = cmt_id.clone();
             let _ = call_cat1_cgi(
                 rpc,
                 TING_COMMENT_POST_CGI,
@@ -1480,9 +1622,9 @@ pub async fn ting_advanced_action_guarded<F: Fn() -> Result<()>>(
                 Some(1),
                 move |_, _| {
                     Ok(vec![
-                        p::bytes(2, lid.as_bytes()),
-                        p::uint(3, 1),
-                        p::bytes(4, text.as_bytes()),
+                        p::bytes(2, lid_req.as_bytes()),
+                        p::uint(3, 2),
+                        p::bytes(6, cid_req.as_bytes()),
                     ])
                 },
                 before_submit,
@@ -1514,22 +1656,32 @@ pub async fn ting_advanced_action_guarded<F: Fn() -> Result<()>>(
                     comment_num = opt_u32(&rf, 7)?.unwrap_or(comment_num);
                     for cb in repeated_bytes(&rf, 11) {
                         if let Ok(cf) = p::decode(cb) {
-                            let (nick, head) = p::optional_data(&cf, 2)?
+                            let (nick, head, c_user) = p::optional_data(&cf, 2)?
                                 .and_then(|ub| p::decode(ub).ok())
                                 .map(|uf| {
                                     (
                                         opt_str(&uf, 3).ok().flatten().unwrap_or_default(),
                                         opt_str(&uf, 4).ok().flatten().filter(|s| !s.is_empty()),
+                                        opt_str(&uf, 2).ok().flatten().unwrap_or_default(),
                                     )
                                 })
                                 .unwrap_or_default();
+                            let raw_content = opt_str(&cf, 7)?.unwrap_or_default();
+                            let is_liked = opt_u32(&cf, 3)?.unwrap_or(0) != 0;
+                            let reply_to = raw_content.strip_prefix("回复 @").and_then(|rest| {
+                                rest.split_once('：').or_else(|| rest.split_once(':')).map(|(n, _)| n.trim().to_owned())
+                            });
                             comments.push(TingCommentEntry {
                                 comment_id: opt_str(&cf, 1)?.unwrap_or_default(),
                                 nickname: if nick.is_empty() { "听友".into() } else { nick },
                                 head_img: head,
-                                content: opt_str(&cf, 7)?.unwrap_or_default(),
+                                content: raw_content,
                                 like_num: opt_u32(&cf, 5)?.unwrap_or(0),
                                 create_time: opt_u32(&cf, 10)?.unwrap_or(0),
+                                is_liked,
+                                is_mine: false,
+                                reply_to,
+                                username: (!c_user.is_empty()).then_some(c_user),
                             });
                         }
                     }
@@ -2238,7 +2390,7 @@ pub async fn ringback_action_guarded<F: Fn() -> Result<()>>(
 // 6. ChatRoom Extra (群详情/待办/特别关注/撤销二维码/仅管理员改群名/入群审批)
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatRoomExtraReply {
     pub announcement: Option<String>,
@@ -2246,6 +2398,14 @@ pub struct ChatRoomExtraReply {
     pub announcement_publish_time: u32,
     pub chatroom_status: u32,
     pub ok: bool,
+    #[serde(default)]
+    pub only_admin_topic: bool,
+    #[serde(default)]
+    pub require_verify: bool,
+    #[serde(default)]
+    pub room_tools: Vec<String>,
+    #[serde(default)]
+    pub top_msg_count: u32,
 }
 
 pub async fn chatroom_extra_action_guarded<F: Fn() -> Result<()>>(
@@ -2270,22 +2430,73 @@ pub async fn chatroom_extra_action_guarded<F: Fn() -> Result<()>>(
 
     match op {
         "detail" => {
+            let room_for_detail = room_s.clone();
             let f = call_cat1_cgi(
                 rpc,
                 GET_CHATROOM_DETAIL_CGI,
                 GET_CHATROOM_DETAIL_PATH,
                 true,
                 Some(1),
-                move |_, _| Ok(vec![p::bytes(2, room_s.as_bytes())]),
-                before_submit,
+                move |_, _| Ok(vec![p::bytes(2, room_for_detail.as_bytes())]),
+                &before_submit,
             )
             .await?;
+            let mut chatroom_status = opt_u32(&f, 6)?.unwrap_or(0);
+            let mut room_tools = Vec::new();
+            if let Ok(Some(rt_bytes)) = p::optional_data(&f, 8) {
+                if let Ok(rtf) = p::decode(rt_bytes) {
+                    for app_b in repeated_bytes(&rtf, 2) {
+                        if let Ok(af) = p::decode(app_b) {
+                            let uname = opt_str(&af, 1)?.unwrap_or_default();
+                            let path = opt_str(&af, 2)?.unwrap_or_default();
+                            if !uname.is_empty() {
+                                if path.is_empty() {
+                                    room_tools.push(uname);
+                                } else {
+                                    room_tools.push(format!("{uname}:{path}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let top_msg_count = repeated_bytes(&f, 14).len() as u32;
+
+            // Fetch GetContact (182) best-effort to read ModContact.chatroomAccessType (tag 56 == 2 -> verify required)
+            let room_for_contact = room_s.clone();
+            let mut require_verify = false;
+            if let Ok(cf_resp) = call_cat1_cgi(
+                rpc,
+                CONTACT_GET_CGI,
+                CONTACT_GET_PATH,
+                true,
+                Some(1),
+                move |_, _| Ok(vec![p::uint(2, 1), p::bytes(3, &sk_string(&room_for_contact)?)]),
+                &before_submit,
+            )
+            .await
+            {
+                if let Some(first_c) = repeated_bytes(&cf_resp, 3).into_iter().next() {
+                    if let Ok(mc) = p::decode(first_c) {
+                        let access_type = opt_u32(&mc, 56)?.unwrap_or(0);
+                        require_verify = access_type == 2;
+                        if chatroom_status == 0 {
+                            chatroom_status = opt_u32(&mc, 66)?.unwrap_or(0);
+                        }
+                    }
+                }
+            }
+
             Ok(ChatRoomExtraReply {
                 announcement: opt_str(&f, 2)?.filter(|s| !s.is_empty()),
                 announcement_editor: opt_str(&f, 4)?.filter(|s| !s.is_empty()),
                 announcement_publish_time: opt_u32(&f, 5)?.unwrap_or(0),
-                chatroom_status: opt_u32(&f, 6)?.unwrap_or(0),
+                chatroom_status,
                 ok: true,
+                only_admin_topic: (chatroom_status & 0x8000_0000) != 0,
+                require_verify,
+                room_tools,
+                top_msg_count,
             })
         }
         "only_admin_topic" => {
@@ -2294,13 +2505,7 @@ pub async fn chatroom_extra_action_guarded<F: Fn() -> Result<()>>(
                 p::uint(2, if enabled { 1 } else { 0 }),
             ])?;
             send_oplog_raw(rpc, MOD_ONLY_ADMIN_TOPIC_CMD_ID, buf, before_submit).await?;
-            Ok(ChatRoomExtraReply {
-                announcement: None,
-                announcement_editor: None,
-                announcement_publish_time: 0,
-                chatroom_status: 0,
-                ok: true,
-            })
+            Ok(ChatRoomExtraReply { ok: true, ..Default::default() })
         }
         "todo_alter" => {
             ensure!(!t.is_empty() || !tid.is_empty(), "missing_todo_title_or_id");
@@ -2333,13 +2538,7 @@ pub async fn chatroom_extra_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
-            Ok(ChatRoomExtraReply {
-                announcement: None,
-                announcement_editor: None,
-                announcement_publish_time: 0,
-                chatroom_status: 0,
-                ok: true,
-            })
+            Ok(ChatRoomExtraReply { ok: true, ..Default::default() })
         }
         "todo_reply" => {
             ensure!(!tid.is_empty(), "missing_todo_id");
@@ -2361,13 +2560,7 @@ pub async fn chatroom_extra_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
-            Ok(ChatRoomExtraReply {
-                announcement: None,
-                announcement_editor: None,
-                announcement_publish_time: 0,
-                chatroom_status: 0,
-                ok: true,
-            })
+            Ok(ChatRoomExtraReply { ok: true, ..Default::default() })
         }
         "watch_members" => {
             let _ = call_cat1_cgi(
@@ -2390,13 +2583,7 @@ pub async fn chatroom_extra_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
-            Ok(ChatRoomExtraReply {
-                announcement: None,
-                announcement_editor: None,
-                announcement_publish_time: 0,
-                chatroom_status: 0,
-                ok: true,
-            })
+            Ok(ChatRoomExtraReply { ok: true, ..Default::default() })
         }
         "approve_invite" => {
             let target = users.first().cloned().unwrap_or_default();
@@ -2418,13 +2605,7 @@ pub async fn chatroom_extra_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
-            Ok(ChatRoomExtraReply {
-                announcement: None,
-                announcement_editor: None,
-                announcement_publish_time: 0,
-                chatroom_status: 0,
-                ok: true,
-            })
+            Ok(ChatRoomExtraReply { ok: true, ..Default::default() })
         }
         "revoke_qrcode" => {
             ensure!(!qr.is_empty(), "missing_qrcode");
@@ -2444,13 +2625,7 @@ pub async fn chatroom_extra_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
-            Ok(ChatRoomExtraReply {
-                announcement: None,
-                announcement_editor: None,
-                announcement_publish_time: 0,
-                chatroom_status: 0,
-                ok: true,
-            })
+            Ok(ChatRoomExtraReply { ok: true, ..Default::default() })
         }
         _ => anyhow::bail!("unsupported_chatroom_extra_op"),
     }
@@ -2708,6 +2883,31 @@ pub struct SnsTagEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct SnsWithTaItem {
+    pub feed_id: String,
+    pub username: String,
+    pub nickname: String,
+    pub create_time: u32,
+    pub content_desc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SnsBgmItem {
+    pub music_id: String,
+    pub song_name: String,
+    pub singer_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_url: Option<String>,
+    pub begin_time: u32,
+    #[serde(default)]
+    pub lyrics: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SnsExtraReply {
     pub tags: Vec<SnsTagEntry>,
     pub bgm_titles: Vec<String>,
@@ -2717,6 +2917,35 @@ pub struct SnsExtraReply {
     pub cover_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_object_id: Option<String>,
+    #[serde(default)]
+    pub with_ta_items: Vec<SnsWithTaItem>,
+    #[serde(default)]
+    pub with_ta_has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_ta_min_feed_id: Option<String>,
+    #[serde(default)]
+    pub bgm_items: Vec<SnsBgmItem>,
+}
+
+fn decode_sns_with_ta_xml(xml: &str) -> (String, Option<String>) {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return (String::new(), None);
+    };
+    let desc = doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "contentDesc")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let thumb = doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "thumb")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(str::to_owned);
+    (desc, thumb)
 }
 
 pub async fn sns_extra_action_guarded<F: Fn() -> Result<()>>(
@@ -2730,6 +2959,37 @@ pub async fn sns_extra_action_guarded<F: Fn() -> Result<()>>(
     username: Option<&str>,
     query: Option<&str>,
     cover_bytes: Option<&[u8]>,
+    before_submit: F,
+) -> Result<SnsExtraReply> {
+    sns_extra_action_ext_guarded(
+        rpc,
+        op,
+        tag_id,
+        tag_name,
+        members,
+        feed_id,
+        op_type,
+        username,
+        query,
+        cover_bytes,
+        None,
+        before_submit,
+    )
+    .await
+}
+
+pub async fn sns_extra_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    op: &str,
+    tag_id: Option<u64>,
+    tag_name: Option<&str>,
+    members: &[String],
+    feed_id: Option<u64>,
+    op_type: u32,
+    username: Option<&str>,
+    query: Option<&str>,
+    cover_bytes: Option<&[u8]>,
+    max_feed_id: Option<u64>,
     before_submit: F,
 ) -> Result<SnsExtraReply> {
     let tname = tag_name.unwrap_or("").trim().to_owned();
@@ -2771,7 +3031,7 @@ pub async fn sns_extra_action_guarded<F: Fn() -> Result<()>>(
                     });
                 }
             }
-            Ok(SnsExtraReply { tags, bgm_titles: Vec::new(), with_ta_count: 0, ok: true, cover_url: None, cover_object_id: None })
+            Ok(SnsExtraReply { tags, ok: true, ..Default::default() })
         }
         "tag_option" => {
             let opcode = if op_type == 0 { 1 } else { op_type };
@@ -2805,7 +3065,7 @@ pub async fn sns_extra_action_guarded<F: Fn() -> Result<()>>(
                     });
                 }
             }
-            Ok(SnsExtraReply { tags, bgm_titles: Vec::new(), with_ta_count: 0, ok: true, cover_url: None, cover_object_id: None })
+            Ok(SnsExtraReply { tags, ok: true, ..Default::default() })
         }
         "tag_members" => {
             let tid = tag_id.ok_or_else(|| anyhow::anyhow!("missing_tag_id"))?;
@@ -2832,7 +3092,7 @@ pub async fn sns_extra_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
-            Ok(SnsExtraReply { tags: Vec::new(), bgm_titles: Vec::new(), with_ta_count: 0, ok: true, cover_url: None, cover_object_id: None })
+            Ok(SnsExtraReply { ok: true, ..Default::default() })
         }
         "object_op" => {
             let fid = feed_id.ok_or_else(|| anyhow::anyhow!("missing_feed_id"))?;
@@ -2850,22 +3110,66 @@ pub async fn sns_extra_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
-            Ok(SnsExtraReply { tags: Vec::new(), bgm_titles: Vec::new(), with_ta_count: 0, ok: true, cover_url: None, cover_object_id: None })
+            Ok(SnsExtraReply { ok: true, ..Default::default() })
         }
         "with_ta" => {
             ensure!(!uname.is_empty(), "missing_username");
+            let cursor_fid = max_feed_id.unwrap_or(0);
             let f = call_cat1_cgi(
                 rpc,
                 SNS_WITH_TA_PAGE_CGI,
                 SNS_WITH_TA_PAGE_PATH,
                 true,
                 Some(1),
-                move |_, _| Ok(vec![p::bytes(2, uname.as_bytes()), p::uint(4, 20)]),
+                move |_, _| {
+                    let mut out = vec![p::bytes(2, uname.as_bytes()), p::uint(4, 20)];
+                    if cursor_fid > 0 {
+                        out.push(p::uint(3, cursor_fid));
+                        out.push(p::uint(5, 1));
+                    }
+                    Ok(out)
+                },
                 before_submit,
             )
             .await?;
-            let cnt = repeated_bytes(&f, 2).len() as u32;
-            Ok(SnsExtraReply { tags: Vec::new(), bgm_titles: Vec::new(), with_ta_count: cnt, ok: true, cover_url: None, cover_object_id: None })
+            let mut items = Vec::new();
+            for ob in repeated_bytes(&f, 2) {
+                if let Ok(of) = p::decode(ob) {
+                    let fid = opt_u64(&of, 1)?.unwrap_or(0);
+                    let u = opt_str(&of, 2)?.unwrap_or_default();
+                    let nick = opt_str(&of, 3)?.unwrap_or_default();
+                    let ct = opt_u32(&of, 4)?.unwrap_or(0);
+                    let xml = p::optional_data(&of, 5)?
+                        .and_then(|b| p::unbuffer(b).ok())
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_default();
+                    let (desc, thumb) = decode_sns_with_ta_xml(&xml);
+                    if fid != 0 || !desc.is_empty() || thumb.is_some() {
+                        items.push(SnsWithTaItem {
+                            feed_id: fid.to_string(),
+                            username: u,
+                            nickname: nick,
+                            create_time: ct,
+                            content_desc: desc,
+                            thumb_url: thumb,
+                        });
+                    }
+                }
+            }
+            let min_fid = opt_u64(&f, 4)?
+                .filter(|&v| v > 0)
+                .map(|v| v.to_string())
+                .or_else(|| items.last().map(|i| i.feed_id.clone()));
+            let has_more = opt_u32(&f, 5)?.unwrap_or(0) != 0;
+            let cnt = items.len() as u32;
+            Ok(SnsExtraReply {
+                with_ta_count: cnt,
+                ok: true,
+                with_ta_items: items,
+                with_ta_has_more: has_more,
+                with_ta_min_feed_id: min_fid,
+                ..Default::default()
+            })
         }
         "bgm_search" => {
             ensure!(!q.is_empty(), "missing_query");
@@ -2875,19 +3179,49 @@ pub async fn sns_extra_action_guarded<F: Fn() -> Result<()>>(
                 SNS_BGM_SEARCH_PATH,
                 true,
                 Some(1),
-                move |_, _| Ok(vec![p::bytes(2, q.as_bytes())]),
+                move |_, _| Ok(vec![p::uint(2, 1), p::bytes(3, q.as_bytes())]),
                 before_submit,
             )
             .await?;
             let mut titles = Vec::new();
+            let mut items = Vec::new();
             for mb in repeated_bytes(&f, 2).into_iter().chain(repeated_bytes(&f, 3)) {
                 if let Ok(mf) = p::decode(mb) {
-                    if let Some(t) = opt_str(&mf, 1)?.or(opt_str(&mf, 2)?).filter(|s| !s.is_empty()) {
-                        titles.push(t);
+                    let music_id = opt_str(&mf, 1)?.unwrap_or_default();
+                    let music_url = opt_str(&mf, 2)?.filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                    let begin_time = opt_u32(&mf, 3)?.unwrap_or(0);
+                    let song_name = opt_str(&mf, 4)?.or(opt_str(&mf, 1)?).unwrap_or_default();
+                    let singer_name = opt_str(&mf, 5)?.unwrap_or_default();
+                    let lyrics = repeated_bytes(&mf, 6)
+                        .into_iter()
+                        .filter_map(|b| std::str::from_utf8(b).ok().map(|s| s.trim().to_owned()))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>();
+                    if !song_name.is_empty() || music_url.is_some() {
+                        if !song_name.is_empty() {
+                            titles.push(if singer_name.is_empty() {
+                                song_name.clone()
+                            } else {
+                                format!("{song_name} - {singer_name}")
+                            });
+                        }
+                        items.push(SnsBgmItem {
+                            music_id,
+                            song_name,
+                            singer_name,
+                            music_url,
+                            begin_time,
+                            lyrics,
+                        });
                     }
                 }
             }
-            Ok(SnsExtraReply { tags: Vec::new(), bgm_titles: titles, with_ta_count: 0, ok: true, cover_url: None, cover_object_id: None })
+            Ok(SnsExtraReply {
+                bgm_titles: titles,
+                bgm_items: items,
+                ok: true,
+                ..Default::default()
+            })
         }
         "update_cover" => {
             let data = cover_bytes.ok_or_else(|| anyhow::anyhow!("missing_cover_bytes"))?;
@@ -2899,7 +3233,22 @@ pub async fn sns_extra_action_guarded<F: Fn() -> Result<()>>(
                 p::bytes(3, data),
             ])?;
             send_oplog_raw(rpc, MOD_USER_IMG_CMD_ID, buf, before_submit).await?;
-            Ok(SnsExtraReply { tags: Vec::new(), bgm_titles: Vec::new(), with_ta_count: 0, ok: true, cover_url: None, cover_object_id: None })
+            Ok(SnsExtraReply { ok: true, ..Default::default() })
+        }
+        "sticky" | "unsticky" => {
+            let fid = feed_id.ok_or_else(|| anyhow::anyhow!("missing_feed_id"))?;
+            let sticky_action = if op == "sticky" { 1u64 } else { 2u64 };
+            let _ = call_cat1_cgi(
+                rpc,
+                SNS_STICKY_ON_TOP_CGI,
+                SNS_STICKY_ON_TOP_PATH,
+                true,
+                Some(1),
+                move |_, _| Ok(vec![p::uint(2, fid), p::uint(3, sticky_action)]),
+                before_submit,
+            )
+            .await?;
+            Ok(SnsExtraReply { ok: true, ..Default::default() })
         }
         _ => anyhow::bail!("unsupported_sns_extra_op"),
     }
@@ -3050,10 +3399,19 @@ pub fn decode_werun_history_resp(raw: &[u8]) -> Result<Vec<WeRunHistoryDay>> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct WeRunStepItem {
+    pub timestamp: u32,
+    pub step: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct WeRunExtReply {
     pub history: Vec<WeRunHistoryDay>,
     pub followers: Vec<String>,
     pub ok: bool,
+    #[serde(default)]
+    pub step_items: Vec<WeRunStepItem>,
 }
 
 pub async fn werun_ext_action_guarded<F: Fn() -> Result<()>>(
@@ -3064,6 +3422,35 @@ pub async fn werun_ext_action_guarded<F: Fn() -> Result<()>>(
     motto: Option<&str>,
     flag: u32,
     follow: bool,
+    before_submit: F,
+) -> Result<WeRunExtReply> {
+    werun_ext_action_ext_guarded(
+        rpc,
+        op,
+        username,
+        cover_url,
+        motto,
+        flag,
+        follow,
+        None,
+        None,
+        None,
+        before_submit,
+    )
+    .await
+}
+
+pub async fn werun_ext_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    op: &str,
+    username: Option<&str>,
+    cover_url: Option<&str>,
+    motto: Option<&str>,
+    flag: u32,
+    follow: bool,
+    begin_time: Option<u32>,
+    end_time: Option<u32>,
+    step_count: Option<u32>,
     before_submit: F,
 ) -> Result<WeRunExtReply> {
     let uname = username.unwrap_or("").trim().to_owned();
@@ -3095,7 +3482,65 @@ pub async fn werun_ext_action_guarded<F: Fn() -> Result<()>>(
                     .collect::<Vec<_>>(),
             )?;
             let history = decode_werun_history_resp(&raw)?;
-            Ok(WeRunExtReply { history, followers: Vec::new(), ok: true })
+            Ok(WeRunExtReply { history, ok: true, ..Default::default() })
+        }
+        "step_list" => {
+            let now = wechat_protocol::wire::unix_time().unwrap_or(0);
+            let et = end_time.unwrap_or(now);
+            let bt = begin_time.unwrap_or_else(|| et.saturating_sub(30 * 86_400));
+            let f = call_cat1_cgi(
+                rpc,
+                WERUN_STEP_LIST_CGI,
+                WERUN_STEP_LIST_PATH,
+                true,
+                Some(1),
+                move |_, _| Ok(vec![p::uint(2, u64::from(bt)), p::uint(3, u64::from(et))]),
+                before_submit,
+            )
+            .await?;
+            let mut step_items = Vec::new();
+            for sb in repeated_bytes(&f, 2) {
+                if let Ok(sf) = p::decode(sb) {
+                    let ts = opt_u32(&sf, 1)?.unwrap_or(0);
+                    let step = opt_u32(&sf, 2)?.unwrap_or(0);
+                    if ts > 0 {
+                        step_items.push(WeRunStepItem { timestamp: ts, step });
+                    }
+                }
+            }
+            Ok(WeRunExtReply { step_items, ok: true, ..Default::default() })
+        }
+        "upload_step" => {
+            let steps = step_count.ok_or_else(|| anyhow::anyhow!("missing_step_count"))?;
+            let now = wechat_protocol::wire::unix_time().unwrap_or(0);
+            let to_t = end_time.unwrap_or(now);
+            let from_t = begin_time.unwrap_or_else(|| to_t.saturating_sub(3600));
+            let _ = call_cat1_cgi(
+                rpc,
+                WERUN_UPLOAD_STEP_CGI,
+                WERUN_UPLOAD_STEP_PATH,
+                true,
+                Some(1),
+                move |state, _| {
+                    let dev_id = hex::encode(&state.device.device_id);
+                    Ok(vec![
+                        p::bytes(2, dev_id.as_bytes()),
+                        p::bytes(3, b"iPhone"),
+                        p::uint(4, u64::from(from_t)),
+                        p::uint(5, u64::from(to_t)),
+                        p::uint(6, u64::from(steps)),
+                        p::bytes(7, b"Asia/Shanghai"),
+                        p::bytes(8, b"com.tencent.xin"),
+                        p::bytes(9, b"WeChat"),
+                        p::uint(10, u64::from(steps)),
+                        p::bytes(11, b"iPhone"),
+                        p::uint(13, u64::from(steps)),
+                    ])
+                },
+                before_submit,
+            )
+            .await?;
+            Ok(WeRunExtReply { ok: true, ..Default::default() })
         }
         "update_cover" => {
             let _ = call_cat1_cgi(
@@ -3117,7 +3562,7 @@ pub async fn werun_ext_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
-            Ok(WeRunExtReply { history: Vec::new(), followers: Vec::new(), ok: true })
+            Ok(WeRunExtReply { ok: true, ..Default::default() })
         }
         "rank_setting" => {
             let _ = call_cat1_cgi(
@@ -3130,7 +3575,7 @@ pub async fn werun_ext_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
-            Ok(WeRunExtReply { history: Vec::new(), followers: Vec::new(), ok: true })
+            Ok(WeRunExtReply { ok: true, ..Default::default() })
         }
         "followers" => {
             let f = call_cat1_cgi(rpc, WERUN_FOLLOWERS_CGI, WERUN_FOLLOWERS_PATH, true, Some(1), |_, _| Ok(vec![]), before_submit).await?;
@@ -3142,7 +3587,7 @@ pub async fn werun_ext_action_guarded<F: Fn() -> Result<()>>(
                     }
                 }
             }
-            Ok(WeRunExtReply { history: Vec::new(), followers, ok: true })
+            Ok(WeRunExtReply { followers, ok: true, ..Default::default() })
         }
         "follow" => {
             ensure!(!uname.is_empty(), "missing_username");
@@ -3169,7 +3614,7 @@ pub async fn werun_ext_action_guarded<F: Fn() -> Result<()>>(
                 )
                 .await?;
             }
-            Ok(WeRunExtReply { history: Vec::new(), followers: Vec::new(), ok: true })
+            Ok(WeRunExtReply { ok: true, ..Default::default() })
         }
         _ => anyhow::bail!("unsupported_werun_ext_op"),
     }
@@ -3394,6 +3839,41 @@ pub async fn privacy_switch_action_guarded<F: Fn() -> Result<()>>(
     username: Option<&str>,
     before_submit: F,
 ) -> Result<bool> {
+    privacy_switch_action_ext_guarded(
+        rpc,
+        op,
+        enabled,
+        function_id,
+        bit_mask,
+        bit_val,
+        begin_min,
+        end_min,
+        username,
+        0,
+        "",
+        0,
+        0,
+        before_submit,
+    )
+    .await
+}
+
+pub async fn privacy_switch_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    op: &str,
+    enabled: bool,
+    function_id: u32,
+    bit_mask: u64,
+    bit_val: u64,
+    begin_min: u32,
+    end_min: u32,
+    username: Option<&str>,
+    sns_flag: u32,
+    sns_bgimg_id: &str,
+    sns_bgobject_id: u64,
+    sns_flag_ex: u32,
+    before_submit: F,
+) -> Result<bool> {
     if let Some(switches) = resolve_privacy_function_switches(op, enabled, function_id) {
         for (fid, val) in switches {
             ensure!(fid > 0, "invalid_function_switch_id");
@@ -3457,6 +3937,26 @@ pub async fn privacy_switch_action_guarded<F: Fn() -> Result<()>>(
                 before_submit,
             )
             .await?;
+            Ok(true)
+        }
+        "sns_recent_scope" => {
+            ensure!(matches!(begin_min, 0 | 72 | 720 | 4320), "invalid_sns_recent_hours");
+            let new_flag_ex = if begin_min > 0 {
+                sns_flag_ex | 0x200
+            } else {
+                sns_flag_ex & !0x200
+            };
+            let mut fields = vec![p::uint(1, u64::from(sns_flag))];
+            if !sns_bgimg_id.trim().is_empty() {
+                fields.push(p::bytes(2, sns_bgimg_id.trim().as_bytes()));
+            }
+            if sns_bgobject_id != 0 {
+                fields.push(p::uint(3, sns_bgobject_id));
+            }
+            fields.push(p::uint(4, u64::from(new_flag_ex)));
+            fields.push(p::uint(5, u64::from(begin_min)));
+            let buf = p::message(&fields)?;
+            send_oplog_raw(rpc, MOD_SNS_USER_INFO_CMD_ID, buf, before_submit).await?;
             Ok(true)
         }
         _ => anyhow::bail!("unsupported_privacy_switch_op"),
@@ -3749,6 +4249,259 @@ pub async fn light_tool_action_guarded<F: Fn() -> Result<()>>(
         }
         _ => anyhow::bail!("unsupported_light_tool_op"),
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTranslateH5Reply {
+    pub targets: Vec<String>,
+    pub status: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand_wording: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_lang: Option<String>,
+}
+
+pub fn decode_web_translate_h5_resp(raw: &[u8]) -> Result<WebTranslateH5Reply> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "web_translate_h5_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::VoiceTranslate, &f)?;
+    let targets = repeated_bytes(&f, 3)
+        .into_iter()
+        .filter_map(|b| std::str::from_utf8(b).ok().map(str::to_owned))
+        .collect();
+    Ok(WebTranslateH5Reply {
+        targets,
+        status: opt_i32(&f, 4)?.unwrap_or(0),
+        brand_wording: opt_str(&f, 5)?,
+        to_lang: opt_str(&f, 6)?,
+    })
+}
+
+pub async fn web_translate_h5_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    url: &str,
+    sources: &[String],
+    from_lang: &str,
+    to_lang: &str,
+    before_submit: F,
+) -> Result<WebTranslateH5Reply> {
+    ensure!(!sources.is_empty() && sources.len() <= 200, "invalid_translate_sources");
+    let url_s = url.trim().to_owned();
+    let fl = if from_lang.trim().is_empty() { "auto" } else { from_lang.trim() }.to_owned();
+    let tl = if to_lang.trim().is_empty() { "zh_CN" } else { to_lang.trim() }.to_owned();
+    let src_list: Vec<String> = sources
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    ensure!(!src_list.is_empty(), "empty_translate_sources");
+
+    let f = call_cat1_cgi(
+        rpc,
+        WEB_TRANSLATION_H5_CGI,
+        WEB_TRANSLATION_H5_PATH,
+        true,
+        Some(1),
+        move |_, _| {
+            let mut fields = vec![
+                p::uint(2, src_list.len() as u64),
+            ];
+            for s in &src_list {
+                fields.push(p::bytes(3, s.as_bytes()));
+            }
+            fields.push(p::bytes(4, fl.as_bytes()));
+            fields.push(p::bytes(5, tl.as_bytes()));
+            fields.push(p::uint(6, 1));
+            if !url_s.is_empty() {
+                fields.push(p::bytes(7, url_s.as_bytes()));
+            }
+            Ok(fields)
+        },
+        before_submit,
+    )
+    .await?;
+    let raw = p::message(
+        &f.iter()
+            .filter_map(|field| match &field.value {
+                p::Value::Bytes(b) => Some(p::bytes(field.number, b)),
+                p::Value::Varint(v) => Some(p::uint(field.number, *v)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+    )?;
+    decode_web_translate_h5_resp(&raw)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BizListenArticleReply {
+    pub ok: bool,
+    pub fallback_tts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+fn find_first_audio_or_listen_id(fields: &[p::Field]) -> (Option<String>, Option<String>) {
+    let mut audio_url = None;
+    let mut listen_id = None;
+    for f in fields {
+        if let p::Value::Bytes(b) = &f.value {
+            if let Ok(s) = std::str::from_utf8(b) {
+                let t = s.trim();
+                if audio_url.is_none()
+                    && (t.starts_with("http://") || t.starts_with("https://"))
+                    && !t.contains("mp.weixin.qq.com/s")
+                {
+                    audio_url = Some(t.to_owned());
+                } else if listen_id.is_none()
+                    && f.number == 1
+                    && !t.is_empty()
+                    && t.len() <= 128
+                    && !t.contains(' ')
+                    && t.is_ascii()
+                {
+                    listen_id = Some(t.to_owned());
+                }
+            }
+            if audio_url.is_none() {
+                if let Ok(sub) = p::decode(b) {
+                    let (a, l) = find_first_audio_or_listen_id(&sub);
+                    if audio_url.is_none() { audio_url = a; }
+                    if listen_id.is_none() { listen_id = l; }
+                }
+            }
+        }
+    }
+    (audio_url, listen_id)
+}
+
+pub async fn biz_listen_article_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    url: &str,
+    before_submit: F,
+) -> Result<BizListenArticleReply> {
+    let url_s = url.trim().to_owned();
+    ensure!(
+        url_s.starts_with("http://") || url_s.starts_with("https://"),
+        "invalid_article_url"
+    );
+    let mut reply = BizListenArticleReply {
+        ok: true,
+        fallback_tts: true,
+        ..Default::default()
+    };
+
+    let url_init = url_s.clone();
+    if let Ok(f) = call_cat1_cgi(
+        rpc,
+        BIZ_LISTEN_AUDIO_INIT_CGI,
+        BIZ_LISTEN_AUDIO_INIT_PATH,
+        true,
+        Some(1),
+        move |_, _| Ok(vec![p::bytes(2, url_init.as_bytes())]),
+        &before_submit,
+    )
+    .await
+    {
+        let (audio, lid) = find_first_audio_or_listen_id(&f);
+        reply.audio_url = audio;
+        reply.listen_id = lid;
+    }
+
+    if reply.audio_url.is_none() {
+        let url_ctx = url_s.clone();
+        if let Ok(itf) = call_cat1_cgi(
+            rpc,
+            crate::ecosystem_ext::TING_LISTEN_ITEM_CGI,
+            crate::ecosystem_ext::TING_LISTEN_ITEM_PATH,
+            true,
+            Some(1),
+            move |_, _| {
+                let art = p::message(&[p::bytes(1, url_ctx.as_bytes())])?;
+                let ctx = p::message(&[
+                    p::uint(2, 3),
+                    p::bytes(24, url_ctx.as_bytes()),
+                    p::bytes(102, &art),
+                ])?;
+                Ok(vec![p::uint(3, 1), p::uint(5, 1), p::bytes(8, &ctx)])
+            },
+            &before_submit,
+        )
+        .await
+        {
+            for rb in repeated_bytes(&itf, 2) {
+                if let Ok(rf) = p::decode(rb) {
+                    if reply.listen_id.is_none() {
+                        reply.listen_id = opt_str(&rf, 1)?;
+                    }
+                    if reply.title.is_none() {
+                        reply.title = opt_str(&rf, 13)?;
+                    }
+                    if let Ok(Some(ab)) = p::optional_data(&rf, 102) {
+                        if let Ok(af) = p::decode(ab) {
+                            if reply.audio_url.is_none() {
+                                reply.audio_url = opt_str(&af, 2)?
+                                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                            }
+                            if reply.title.is_none() {
+                                reply.title = opt_str(&af, 3)?;
+                            }
+                        }
+                    }
+                    if reply.audio_url.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if reply.audio_url.is_none() {
+        if let Some(ref lid) = reply.listen_id {
+            let lid_play = lid.clone();
+            if let Ok(pf) = call_cat1_cgi(
+                rpc,
+                crate::ecosystem_ext::TING_PLAY_CGI,
+                crate::ecosystem_ext::TING_PLAY_PATH,
+                true,
+                Some(1),
+                move |_, _| Ok(vec![p::bytes(2, lid_play.as_bytes()), p::uint(5, 1)]),
+                &before_submit,
+            )
+            .await
+            {
+                reply.audio_url = opt_str(&pf, 2)?
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+            }
+        }
+    }
+
+    if let Some(ref lid) = reply.listen_id {
+        let lid_asr = lid.clone();
+        if let Ok(af) = call_cat1_cgi(
+            rpc,
+            BIZ_LISTEN_ASR_CGI,
+            BIZ_LISTEN_ASR_PATH,
+            true,
+            Some(1),
+            move |_, _| Ok(vec![p::bytes(2, lid_asr.as_bytes())]),
+            &before_submit,
+        )
+        .await
+        {
+            reply.summary = opt_str(&af, 6)?.or(opt_str(&af, 5)?);
+        }
+    }
+
+    reply.fallback_tts = reply.audio_url.is_none();
+    Ok(reply)
 }
 
 // ============================================================================
@@ -4118,6 +4871,892 @@ pub async fn contact_privacy_set_guarded<F: Fn() -> Result<()>>(
             }
             Ok(ContactPrivacyState::from_bits(&user, bit_val, current.map(|c| c.bit_mask).unwrap_or(0)))
         }
+    }
+}
+
+// ============================================================================
+// 16. MassSend, ForcePush, FacingChatRoom, RadarSearch, MobileContacts, FavInfo, SubscribeMsg, InvoiceTitle
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MassSendReply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_msg_id: Option<String>,
+    pub sent_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+pub async fn mass_send_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    to_usernames: &[String],
+    text: &str,
+    image_bytes: Option<&[u8]>,
+    before_submit: F,
+) -> Result<MassSendReply> {
+    let users: Vec<String> = to_usernames
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_whitespace))
+        .collect();
+    ensure!(!users.is_empty() && users.len() <= 500, "invalid_mass_send_recipients");
+
+    let (msg_type, payload): (u32, Vec<u8>) = if let Some(img) = image_bytes.filter(|b| !b.is_empty()) {
+        ensure!(img.len() <= 5 * 1024 * 1024, "mass_send_image_too_large");
+        (3, img.to_vec())
+    } else {
+        let clean = text.trim();
+        ensure!(!clean.is_empty() && clean.len() <= 8192, "empty_mass_send_text");
+        (1, clean.as_bytes().to_vec())
+    };
+
+    let to_list = users.join(";");
+    let to_list_md5 = hex::encode(wechat_protocol::crypto::md5(to_list.as_bytes()));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let client_id = format!("mass_{now_ms}_{}", users.len());
+    let total_len = payload.len();
+    let chunk_size = 32 * 1024usize;
+    let mut start_pos = 0usize;
+    let mut new_msg_id = None;
+
+    while start_pos < total_len {
+        let end_pos = (start_pos + chunk_size).min(total_len);
+        let chunk = payload[start_pos..end_pos].to_vec();
+        let tl = to_list.clone();
+        let md5_c = to_list_md5.clone();
+        let cid = client_id.clone();
+        let count = users.len() as u64;
+        let f = call_cat1_cgi(
+            rpc,
+            MASS_SEND_CGI,
+            MASS_SEND_PATH,
+            true,
+            Some(1),
+            move |_, _| {
+                Ok(vec![
+                    p::bytes(2, tl.as_bytes()),
+                    p::bytes(3, md5_c.as_bytes()),
+                    p::bytes(4, cid.as_bytes()),
+                    p::uint(5, u64::from(msg_type)),
+                    p::uint(6, 0),
+                    p::bytes(7, &p::buffer(&chunk)),
+                    p::uint(8, start_pos as u64),
+                    p::uint(9, total_len as u64),
+                    p::uint(15, count),
+                    p::uint(17, 0),
+                ])
+            },
+            &before_submit,
+        )
+        .await?;
+        if let Some(id) = opt_u64(&f, 5)?.filter(|&v| v > 0) {
+            new_msg_id = Some(id.to_string());
+        }
+        start_pos = end_pos;
+    }
+
+    Ok(MassSendReply {
+        ok: true,
+        new_msg_id,
+        sent_count: users.len(),
+        detail: None,
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForcePushItemSummary {
+    pub force_push_id: String,
+    pub create_time: u32,
+    pub expired_time: u32,
+    pub desc: String,
+    pub user_icon: String,
+    pub username: String,
+    pub extinfo: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForcePushReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub items: Vec<ForcePushItemSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+pub fn decode_force_push_list_resp(fields: &[p::Field]) -> Result<Vec<ForcePushItemSummary>> {
+    check_base_response(ExtensionService::Ecosystem, fields)?;
+    let mut items = Vec::new();
+    for raw_item in repeated_bytes(fields, 2) {
+        if let Ok(fi) = p::decode(raw_item) {
+            let force_push_id = opt_str(&fi, 1)?.unwrap_or_default();
+            let username = opt_str(&fi, 6)?.unwrap_or_default();
+            if !force_push_id.is_empty() || !username.is_empty() {
+                items.push(ForcePushItemSummary {
+                    force_push_id,
+                    create_time: opt_u32(&fi, 2)?.unwrap_or(0),
+                    expired_time: opt_u32(&fi, 3)?.unwrap_or(0),
+                    desc: opt_str(&fi, 4)?.unwrap_or_default(),
+                    user_icon: opt_str(&fi, 5)?.unwrap_or_default(),
+                    username,
+                    extinfo: opt_str(&fi, 7)?.unwrap_or_default(),
+                });
+            }
+        }
+    }
+    Ok(items)
+}
+
+pub async fn force_push_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    action: &str,
+    username: Option<&str>,
+    force_push_id: Option<&str>,
+    duration_secs: Option<i32>,
+    desc: Option<&str>,
+    before_submit: F,
+) -> Result<ForcePushReply> {
+    let op = action.trim();
+    match op {
+        "list" => {
+            let f = call_cat1_cgi(
+                rpc,
+                GET_FORCE_PUSH_CGI,
+                GET_FORCE_PUSH_PATH,
+                true,
+                Some(1),
+                |_, _| Ok(vec![]),
+                before_submit,
+            )
+            .await?;
+            let items = decode_force_push_list_resp(&f)?;
+            Ok(ForcePushReply { ok: true, items, detail: None })
+        }
+        "add" => {
+            let uname = username.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let fpid = force_push_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{uname}@wxid_forcepush"));
+            ensure!(!fpid.is_empty() && fpid != "@wxid_forcepush", "missing_force_push_target");
+            let end_diff = duration_secs.unwrap_or(10_800).clamp(60, 86_400);
+            let mut fields = vec![p::bytes(1, fpid.as_bytes()), p::int32(2, end_diff)];
+            if let Some(d) = desc.map(str::trim).filter(|s| !s.is_empty()) {
+                fields.push(p::bytes(3, d.as_bytes()));
+            }
+            let buf = p::message(&fields)?;
+            send_oplog_raw(rpc, ADD_FORCE_PUSH_CMD_ID, buf, before_submit).await?;
+            Ok(ForcePushReply { ok: true, items: Vec::new(), detail: Some(fpid) })
+        }
+        "remove" => {
+            let uname = username.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let fpid = force_push_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{uname}@wxid_forcepush"));
+            ensure!(!fpid.is_empty() && fpid != "@wxid_forcepush", "missing_force_push_id");
+            let buf = p::message(&[p::bytes(1, fpid.as_bytes())])?;
+            send_oplog_raw(rpc, DEL_FORCE_PUSH_CMD_ID, buf, before_submit).await?;
+            Ok(ForcePushReply { ok: true, items: Vec::new(), detail: Some(fpid) })
+        }
+        _ => anyhow::bail!("unsupported_force_push_op"),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FacingMemberSummary {
+    pub username: String,
+    pub nickname: String,
+    pub small_img_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FacingChatRoomReply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatroom_name: Option<String>,
+    #[serde(default)]
+    pub members: Vec<FacingMemberSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+pub fn decode_facing_chatroom_resp(fields: &[p::Field]) -> Result<FacingChatRoomReply> {
+    check_base_response(ExtensionService::GroupAdvanced, fields)?;
+    let ticket = opt_str(fields, 2)?;
+    let chatroom_name = opt_str(fields, 5)?;
+    let mut members = Vec::new();
+    for mb in repeated_bytes(fields, 4) {
+        if let Ok(mf) = p::decode(mb) {
+            let username = opt_str(&mf, 1)?.unwrap_or_default();
+            let nickname = opt_str(&mf, 2)?.unwrap_or_default();
+            let small_img_url = opt_str(&mf, 3)?.unwrap_or_default();
+            if !username.is_empty() || !nickname.is_empty() {
+                members.push(FacingMemberSummary { username, nickname, small_img_url });
+            }
+        }
+    }
+    Ok(FacingChatRoomReply { ok: true, ticket, chatroom_name, members, detail: None })
+}
+
+pub async fn facing_chatroom_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    op_code: u32,
+    password: &str,
+    longitude: f32,
+    latitude: f32,
+    precision: Option<i32>,
+    ticket: Option<&str>,
+    before_submit: F,
+) -> Result<FacingChatRoomReply> {
+    let pw = password.trim().to_owned();
+    if op_code != 2 {
+        ensure!(pw.len() == 4 && pw.bytes().all(|b| b.is_ascii_digit()), "invalid_facing_pin");
+    }
+    let prec = precision.unwrap_or(50);
+    let tkt = ticket.map(str::trim).unwrap_or("").to_owned();
+    let f = call_cat1_cgi(
+        rpc,
+        FACING_CREATE_CHATROOM_CGI,
+        FACING_CREATE_CHATROOM_PATH,
+        true,
+        Some(1),
+        move |_, _| {
+            let mut out = vec![
+                p::uint(2, u64::from(op_code)),
+                p::bytes(3, pw.as_bytes()),
+                float(4, longitude),
+                float(5, latitude),
+                p::int32(6, prec),
+                p::int32(9, 1),
+            ];
+            if !tkt.is_empty() {
+                out.push(p::bytes(10, tkt.as_bytes()));
+            }
+            Ok(out)
+        },
+        before_submit,
+    )
+    .await?;
+    decode_facing_chatroom_resp(&f)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarMemberSummary {
+    pub username: String,
+    pub distance: u32,
+    pub nickname: String,
+    pub small_img_url: String,
+    pub encode_username: String,
+    pub antispam_ticket: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarSearchReply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    pub op_code: u32,
+    #[serde(default)]
+    pub members: Vec<RadarMemberSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+pub fn decode_radar_search_resp(fields: &[p::Field]) -> Result<RadarSearchReply> {
+    check_base_response(ExtensionService::Ecosystem, fields)?;
+    let ticket = opt_str(fields, 2)?;
+    let op_code = opt_u32(fields, 3)?.unwrap_or(0);
+    let mut members = Vec::new();
+    for mb in repeated_bytes(fields, 5) {
+        if let Ok(mf) = p::decode(mb) {
+            let username = opt_str(&mf, 1)?.unwrap_or_default();
+            let encode_username = opt_str(&mf, 5)?.unwrap_or_default();
+            if !username.is_empty() || !encode_username.is_empty() {
+                members.push(RadarMemberSummary {
+                    username,
+                    distance: opt_u32(&mf, 2)?.unwrap_or(0),
+                    nickname: opt_str(&mf, 3)?.unwrap_or_default(),
+                    small_img_url: opt_str(&mf, 4)?.unwrap_or_default(),
+                    encode_username,
+                    antispam_ticket: opt_str(&mf, 6)?.unwrap_or_default(),
+                });
+            }
+        }
+    }
+    Ok(RadarSearchReply { ok: true, ticket, op_code, members, detail: None })
+}
+
+pub async fn radar_search_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    op_code: u32,
+    longitude: f32,
+    latitude: f32,
+    precision: Option<i32>,
+    before_submit: F,
+) -> Result<RadarSearchReply> {
+    let prec = precision.unwrap_or(50);
+    let f = call_cat1_cgi(
+        rpc,
+        RADAR_SEARCH_CGI,
+        RADAR_SEARCH_PATH,
+        true,
+        Some(1),
+        move |_, _| {
+            Ok(vec![
+                p::uint(2, u64::from(op_code)),
+                float(3, longitude),
+                float(4, latitude),
+                p::int32(5, prec),
+                p::int32(8, 1),
+            ])
+        },
+        before_submit,
+    )
+    .await?;
+    decode_radar_search_resp(&f)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileFriendSummary {
+    pub username: String,
+    pub nickname: String,
+    pub mobile_md5: String,
+    pub alias: String,
+    pub signature: String,
+    pub big_head_img_url: String,
+    pub small_head_img_url: String,
+    pub antispam_ticket: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileContactsReply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    #[serde(default)]
+    pub friends: Vec<MobileFriendSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn normalize_mobile_entries(inputs: &[String]) -> Vec<String> {
+    inputs
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+            let stripped = digits.strip_prefix("86").filter(|s| s.len() == 11).unwrap_or(&digits);
+            if stripped.len() < 7 {
+                return None;
+            }
+            Some(hex::encode(wechat_protocol::crypto::md5(stripped.as_bytes())))
+        })
+        .take(500)
+        .collect()
+}
+
+pub fn decode_get_mfriend_resp(fields: &[p::Field]) -> Result<MobileContactsReply> {
+    check_base_response(ExtensionService::Ecosystem, fields)?;
+    let md5 = opt_str(fields, 4)?;
+    let mut friends = Vec::new();
+    for mb in repeated_bytes(fields, 3) {
+        if let Ok(mf) = p::decode(mb) {
+            let username = opt_str(&mf, 1)?.unwrap_or_default();
+            if username.is_empty() {
+                continue;
+            }
+            friends.push(MobileFriendSummary {
+                username,
+                nickname: opt_str(&mf, 2)?.unwrap_or_default(),
+                mobile_md5: opt_str(&mf, 3)?.unwrap_or_default(),
+                signature: opt_str(&mf, 7)?.unwrap_or_default(),
+                alias: opt_str(&mf, 9)?.unwrap_or_default(),
+                big_head_img_url: opt_str(&mf, 18)?.unwrap_or_default(),
+                small_head_img_url: opt_str(&mf, 19)?.unwrap_or_default(),
+                antispam_ticket: opt_str(&mf, 20)?.unwrap_or_default(),
+            });
+        }
+    }
+    Ok(MobileContactsReply { ok: true, md5, friends, detail: None })
+}
+
+pub async fn mobile_contacts_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    action: &str,
+    mobiles: &[String],
+    md5: Option<&str>,
+    before_submit: F,
+) -> Result<MobileContactsReply> {
+    let normalized = normalize_mobile_entries(mobiles);
+    match action.trim() {
+        "upload" => {
+            ensure!(!normalized.is_empty(), "empty_mobile_contacts");
+            let items = normalized.clone();
+            let _ = call_cat1_cgi(
+                rpc,
+                UPLOAD_MCONTACT_CGI,
+                UPLOAD_MCONTACT_PATH,
+                true,
+                Some(1),
+                move |state, _| {
+                    let mut out = vec![
+                        p::bytes(2, state.own_username.as_bytes()),
+                        p::int32(3, 1),
+                        p::bytes(4, b""),
+                        p::int32(5, items.len() as i32),
+                    ];
+                    for m in &items {
+                        let mm = p::message(&[p::bytes(1, m.as_bytes())])?;
+                        out.push(p::bytes(6, &mm));
+                    }
+                    Ok(out)
+                },
+                before_submit,
+            )
+            .await?;
+            Ok(MobileContactsReply {
+                ok: true,
+                md5: None,
+                friends: Vec::new(),
+                detail: Some(format!("uploaded_{}", normalized.len())),
+            })
+        }
+        "match" => {
+            if !normalized.is_empty() {
+                let upload_items = normalized.clone();
+                let _ = call_cat1_cgi(
+                    rpc,
+                    UPLOAD_MCONTACT_CGI,
+                    UPLOAD_MCONTACT_PATH,
+                    true,
+                    Some(1),
+                    move |state, _| {
+                        let mut out = vec![
+                            p::bytes(2, state.own_username.as_bytes()),
+                            p::int32(3, 1),
+                            p::bytes(4, b""),
+                            p::int32(5, upload_items.len() as i32),
+                        ];
+                        for m in &upload_items {
+                            let mm = p::message(&[p::bytes(1, m.as_bytes())])?;
+                            out.push(p::bytes(6, &mm));
+                        }
+                        Ok(out)
+                    },
+                    &before_submit,
+                )
+                .await;
+            }
+            let md5_s = md5.map(str::trim).unwrap_or("").to_owned();
+            let match_items = normalized.clone();
+            let f = call_cat1_cgi(
+                rpc,
+                GET_MFRIEND_CGI,
+                GET_MFRIEND_PATH,
+                true,
+                Some(1),
+                move |_, _| {
+                    let mut out = vec![p::uint(2, 0)];
+                    if !md5_s.is_empty() {
+                        out.push(p::bytes(3, md5_s.as_bytes()));
+                    }
+                    out.push(p::int32(4, match_items.len() as i32));
+                    for m in &match_items {
+                        let mm = p::message(&[p::bytes(1, m.as_bytes())])?;
+                        out.push(p::bytes(5, &mm));
+                    }
+                    out.push(p::uint(8, 1));
+                    Ok(out)
+                },
+                &before_submit,
+            )
+            .await?;
+            let mut reply = decode_get_mfriend_resp(&f)?;
+            if reply.friends.is_empty() && !normalized.is_empty() {
+                let list_items = normalized.clone();
+                if let Ok(lf) = call_cat1_cgi(
+                    rpc,
+                    LIST_MFRIEND_CGI,
+                    LIST_MFRIEND_PATH,
+                    true,
+                    Some(1),
+                    move |_, _| {
+                        let mut out = vec![p::uint(3, list_items.len() as u64)];
+                        for m in &list_items {
+                            let mm = p::message(&[p::bytes(1, m.as_bytes())])?;
+                            out.push(p::bytes(4, &mm));
+                        }
+                        Ok(out)
+                    },
+                    &before_submit,
+                )
+                .await
+                {
+                    for mb in repeated_bytes(&lf, 4) {
+                        if let Ok(mf) = p::decode(mb) {
+                            let username = opt_str(&mf, 1)?.unwrap_or_default();
+                            if !username.is_empty() {
+                                reply.friends.push(MobileFriendSummary {
+                                    username,
+                                    nickname: opt_str(&mf, 2)?.unwrap_or_default(),
+                                    mobile_md5: opt_str(&mf, 3)?.unwrap_or_default(),
+                                    small_head_img_url: opt_str(&mf, 4)?.unwrap_or_default(),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(reply)
+        }
+        _ => anyhow::bail!("unsupported_mobile_contacts_op"),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FavSpaceInfoReply {
+    pub ok: bool,
+    pub used_size: u64,
+    pub total_size: u64,
+    pub max_file_size: u32,
+    pub max_auto_upload_size: u32,
+    pub max_auto_download_size: u32,
+}
+
+pub fn decode_fav_space_info_resp(fields: &[p::Field]) -> Result<FavSpaceInfoReply> {
+    check_base_response(ExtensionService::Ecosystem, fields)?;
+    Ok(FavSpaceInfoReply {
+        ok: true,
+        used_size: opt_u64(fields, 2)?.unwrap_or(0),
+        total_size: opt_u64(fields, 3)?.unwrap_or(0),
+        max_file_size: opt_u32(fields, 4)?.unwrap_or(0),
+        max_auto_upload_size: opt_u32(fields, 5)?.unwrap_or(0),
+        max_auto_download_size: opt_u32(fields, 6)?.unwrap_or(0),
+    })
+}
+
+pub async fn fav_space_info_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    before_submit: F,
+) -> Result<FavSpaceInfoReply> {
+    let f = call_cat1_cgi(
+        rpc,
+        GET_FAV_INFO_CGI,
+        GET_FAV_INFO_PATH,
+        true,
+        Some(1),
+        |_, _| Ok(vec![]),
+        before_submit,
+    )
+    .await?;
+    decode_fav_space_info_resp(&f)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeMsgItemSummary {
+    pub template_id: String,
+    pub title: String,
+    pub setting_status: u32,
+    pub is_open: bool,
+    pub is_ban: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeMsgReply {
+    pub ok: bool,
+    pub is_open: bool,
+    pub notify_switch_status: u32,
+    #[serde(default)]
+    pub items: Vec<SubscribeMsgItemSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+pub fn decode_subscribe_msg_resp(fields: &[p::Field]) -> Result<SubscribeMsgReply> {
+    check_base_response(ExtensionService::Ecosystem, fields)?;
+    let is_open = opt_u32(fields, 9)?.unwrap_or(1) != 0;
+    let notify_switch_status = opt_u32(fields, 22)?.unwrap_or(if is_open { 1 } else { 0 });
+    let mut items = Vec::new();
+    for ib in repeated_bytes(fields, 2) {
+        if let Ok(it) = p::decode(ib) {
+            let template_id = opt_str(&it, 1)?.unwrap_or_default();
+            let title = opt_str(&it, 4)?.unwrap_or_default();
+            if !template_id.is_empty() || !title.is_empty() {
+                items.push(SubscribeMsgItemSummary {
+                    template_id,
+                    title,
+                    setting_status: opt_u32(&it, 6)?.unwrap_or(0),
+                    is_open: opt_u32(&it, 8)?.unwrap_or(0) != 0,
+                    is_ban: opt_u32(&it, 9)?.unwrap_or(0) != 0,
+                });
+            }
+        }
+    }
+    Ok(SubscribeMsgReply { ok: true, is_open, notify_switch_status, items, detail: None })
+}
+
+pub async fn subscribe_msg_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    action: &str,
+    biz_username: &str,
+    is_open: Option<bool>,
+    before_submit: F,
+) -> Result<SubscribeMsgReply> {
+    let uname = biz_username.trim().to_owned();
+    ensure!(!uname.is_empty() && uname.len() <= 128, "invalid_biz_username");
+    match action.trim() {
+        "get" => {
+            let u = uname.clone();
+            let f = call_cat1_cgi(
+                rpc,
+                SUBSCRIBE_MSG_CGI,
+                SUBSCRIBE_MSG_PATH,
+                true,
+                Some(1),
+                move |_, _| Ok(vec![p::bytes(2, u.as_bytes()), p::uint(3, 1)]),
+                before_submit,
+            )
+            .await?;
+            decode_subscribe_msg_resp(&f)
+        }
+        "set" => {
+            let open = is_open.unwrap_or(true);
+            let u = uname.clone();
+            let f = call_cat1_cgi(
+                rpc,
+                SUBSCRIBE_MSG_CGI,
+                SUBSCRIBE_MSG_PATH,
+                true,
+                Some(1),
+                move |_, _| {
+                    Ok(vec![
+                        p::bytes(2, u.as_bytes()),
+                        p::uint(3, 2),
+                        p::uint(7, if open { 1 } else { 0 }),
+                        p::uint(16, if open { 1 } else { 2 }),
+                    ])
+                },
+                before_submit,
+            )
+            .await?;
+            let mut reply = decode_subscribe_msg_resp(&f)?;
+            reply.is_open = open;
+            Ok(reply)
+        }
+        _ => anyhow::bail!("unsupported_subscribe_msg_op"),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InvoiceTitleItem {
+    #[serde(default)]
+    pub id: u32,
+    #[serde(default)]
+    pub title_type: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub tax_number: String,
+    #[serde(default)]
+    pub company_address: String,
+    #[serde(default)]
+    pub telephone: String,
+    #[serde(default)]
+    pub bank_name: String,
+    #[serde(default)]
+    pub bank_account: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InvoiceTitleReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub items: Vec<InvoiceTitleItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn parse_invoice_items_from_json(raw: &str) -> Vec<InvoiceTitleItem> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("invoice_info").and_then(|v| v.as_array()) {
+        for obj in arr {
+            if let Ok(item) = parse_one_invoice_obj(obj) {
+                out.push(item);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(groups) = val.get("user_info_list").and_then(|v| v.as_array()) {
+            for g in groups {
+                if g.get("group_key").and_then(|v| v.as_str()) == Some("invoice_info") {
+                    if let Some(list) = g.get("group_info_list").and_then(|v| v.as_array()) {
+                        for item_obj in list {
+                            if let Ok(item) = parse_one_invoice_obj(item_obj) {
+                                out.push(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_one_invoice_obj(v: &serde_json::Value) -> Result<InvoiceTitleItem> {
+    let str_key = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_owned();
+    let title = str_key("title");
+    ensure!(!title.is_empty(), "empty_invoice_title");
+    let id = v.get("group_id").or_else(|| v.get("id")).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    let ttype = v
+        .get("type")
+        .or_else(|| v.get("title_type"))
+        .and_then(|x| x.as_str().map(str::to_owned).or_else(|| x.as_u64().map(|n| n.to_string())))
+        .unwrap_or_else(|| "0".to_owned());
+    Ok(InvoiceTitleItem {
+        id,
+        title_type: ttype,
+        title,
+        tax_number: str_key("taxNumber").if_empty_then(|| str_key("tax_number")),
+        company_address: str_key("companyAddress").if_empty_then(|| str_key("company_address")),
+        telephone: str_key("telephone"),
+        bank_name: str_key("bankName").if_empty_then(|| str_key("bank_name")),
+        bank_account: str_key("bankAccount").if_empty_then(|| str_key("bank_account")),
+        email: str_key("email"),
+    })
+}
+
+trait StrIfEmpty {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String;
+}
+impl StrIfEmpty for String {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String {
+        if self.is_empty() { f() } else { self }
+    }
+}
+
+pub async fn invoice_title_action_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    action: &str,
+    item: Option<&InvoiceTitleItem>,
+    group_id: Option<u32>,
+    before_submit: F,
+) -> Result<InvoiceTitleReply> {
+    match action.trim() {
+        "list" => {
+            let f = call_cat1_cgi(
+                rpc,
+                AUTOFILL_GET_CGI,
+                AUTOFILL_GET_PATH,
+                true,
+                Some(1),
+                |_, _| {
+                    Ok(vec![
+                        p::bytes(2, b""),
+                        boolean(3, true),
+                        p::bytes(4, b"invoice_info"),
+                        p::uint(5, 2),
+                    ])
+                },
+                before_submit,
+            )
+            .await?;
+            let raw_json = opt_str(&f, 2)?;
+            let items = raw_json.as_deref().map(parse_invoice_items_from_json).unwrap_or_default();
+            Ok(InvoiceTitleReply { ok: true, items, raw_json, detail: None })
+        }
+        "save" => {
+            let it = item.ok_or_else(|| anyhow::anyhow!("missing_invoice_item"))?;
+            ensure!(!it.title.trim().is_empty() && it.title.len() <= 200, "invalid_invoice_title");
+            let payload = serde_json::json!({
+                "group_key": "invoice_info",
+                "group_id": it.id,
+                "type": it.title_type,
+                "title": it.title.trim(),
+                "taxNumber": it.tax_number.trim(),
+                "companyAddress": it.company_address.trim(),
+                "telephone": it.telephone.trim(),
+                "bankName": it.bank_name.trim(),
+                "bankAccount": it.bank_account.trim(),
+                "email": it.email.trim(),
+            })
+            .to_string();
+            let _ = call_cat1_cgi(
+                rpc,
+                AUTOFILL_SAVE_CGI,
+                AUTOFILL_SAVE_PATH,
+                true,
+                Some(1),
+                move |_, _| {
+                    Ok(vec![
+                        p::bytes(2, b""),
+                        p::bytes(3, payload.as_bytes()),
+                        p::uint(4, 2),
+                    ])
+                },
+                before_submit,
+            )
+            .await?;
+            Ok(InvoiceTitleReply { ok: true, items: vec![it.clone()], raw_json: None, detail: Some("saved".into()) })
+        }
+        "delete" => {
+            let gid = group_id.or(item.map(|i| i.id)).ok_or_else(|| anyhow::anyhow!("missing_invoice_id"))?;
+            let _ = call_cat1_cgi(
+                rpc,
+                AUTOFILL_DELETE_CGI,
+                AUTOFILL_DELETE_PATH,
+                true,
+                Some(1),
+                move |_, _| {
+                    Ok(vec![
+                        p::bytes(2, b""),
+                        p::bytes(3, b"invoice_info"),
+                        p::uint(4, u64::from(gid)),
+                        p::uint(5, 2),
+                    ])
+                },
+                before_submit,
+            )
+            .await?;
+            Ok(InvoiceTitleReply { ok: true, items: Vec::new(), raw_json: None, detail: Some("deleted".into()) })
+        }
+        _ => anyhow::bail!("unsupported_invoice_action"),
     }
 }
 
@@ -4506,5 +6145,121 @@ mod tests {
             validate_batch_mod_contact_type_response(&p::decode(&resp_empty).unwrap(), &[0x800000]).unwrap(),
             vec![0x800000]
         );
+
+        // 5. WebTranslateH5 & SnsWithTa XML helpers
+        let trans_resp = p::message(&[
+            p::bytes(1, &base_ok),
+            p::uint(2, 1),
+            p::bytes(3, "你好世界".as_bytes()),
+            p::int32(4, 0),
+            p::bytes(5, "微信翻译".as_bytes()),
+            p::bytes(6, b"zh_CN"),
+        ])
+        .unwrap();
+        let tr = decode_web_translate_h5_resp(&trans_resp).unwrap();
+        assert_eq!(tr.targets, vec!["你好世界"]);
+        assert_eq!(tr.brand_wording.as_deref(), Some("微信翻译"));
+
+        let (desc, thumb) = decode_sns_with_ta_xml(
+            "<TimelineObject><contentDesc>和TA的回忆</contentDesc><ContentObject><mediaList><media><thumb>https://cdn.example/a.jpg</thumb></media></mediaList></ContentObject></TimelineObject>",
+        );
+        assert_eq!(desc, "和TA的回忆");
+        assert_eq!(thumb.as_deref(), Some("https://cdn.example/a.jpg"));
+
+        // 6. ForcePush, FacingChatRoom, RadarSearch, MobileContacts, FavSpaceInfo, SubscribeMsg, InvoiceTitle
+        let fp_item = p::message(&[
+            p::bytes(1, b"wxid_a@wxid_forcepush"),
+            p::uint(2, 1734400000),
+            p::uint(3, 1734410800),
+            p::bytes(4, "紧急会议".as_bytes()),
+            p::bytes(5, b"https://cdn.example/a.png"),
+            p::bytes(6, b"wxid_a"),
+        ])
+        .unwrap();
+        let fp_resp = p::decode(&p::message(&[p::bytes(1, &base_ok), p::bytes(2, &fp_item)]).unwrap()).unwrap();
+        let fp_list = decode_force_push_list_resp(&fp_resp).unwrap();
+        assert_eq!(fp_list.len(), 1);
+        assert_eq!(fp_list[0].username, "wxid_a");
+        assert_eq!(fp_list[0].desc, "紧急会议");
+
+        let fc_member = p::message(&[p::bytes(1, b"wxid_u1"), p::bytes(2, "小王".as_bytes())]).unwrap();
+        let fc_resp = p::decode(
+            &p::message(&[
+                p::bytes(1, &base_ok),
+                p::bytes(2, b"tkt_face"),
+                p::bytes(4, &fc_member),
+                p::bytes(5, b"9988@chatroom"),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let fc = decode_facing_chatroom_resp(&fc_resp).unwrap();
+        assert_eq!(fc.chatroom_name.as_deref(), Some("9988@chatroom"));
+        assert_eq!(fc.members.len(), 1);
+
+        let rd_member = p::message(&[
+            p::bytes(1, b"wxid_r1"),
+            p::uint(2, 12),
+            p::bytes(3, "附近同学".as_bytes()),
+        ])
+        .unwrap();
+        let rd_resp = p::decode(
+            &p::message(&[
+                p::bytes(1, &base_ok),
+                p::bytes(2, b"tkt_radar"),
+                p::uint(3, 1),
+                p::bytes(5, &rd_member),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let rd = decode_radar_search_resp(&rd_resp).unwrap();
+        assert_eq!(rd.members.len(), 1);
+        assert_eq!(rd.members[0].distance, 12);
+
+        let mf_entry = p::message(&[
+            p::bytes(1, b"wxid_m1"),
+            p::bytes(2, "通信录好友".as_bytes()),
+            p::bytes(3, b"e10adc3949ba59abbe56e057f20f883e"),
+        ])
+        .unwrap();
+        let mf_resp = p::decode(&p::message(&[p::bytes(1, &base_ok), p::bytes(3, &mf_entry)]).unwrap()).unwrap();
+        let mf = decode_get_mfriend_resp(&mf_resp).unwrap();
+        assert_eq!(mf.friends.len(), 1);
+        assert_eq!(mf.friends[0].username, "wxid_m1");
+
+        let fav_resp = p::decode(
+            &p::message(&[
+                p::bytes(1, &base_ok),
+                p::uint(2, 1024 * 1024 * 50),
+                p::uint(3, 1024 * 1024 * 2048),
+                p::uint(4, 25 * 1024 * 1024),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let fav = decode_fav_space_info_resp(&fav_resp).unwrap();
+        assert_eq!(fav.used_size, 1024 * 1024 * 50);
+        assert_eq!(fav.total_size, 1024 * 1024 * 2048);
+
+        let sub_item = p::message(&[
+            p::bytes(1, b"tpl_1"),
+            p::bytes(4, "快递通知".as_bytes()),
+            p::uint(8, 1),
+        ])
+        .unwrap();
+        let sub_resp = p::decode(
+            &p::message(&[p::bytes(1, &base_ok), p::bytes(2, &sub_item), p::uint(9, 1)]).unwrap(),
+        )
+        .unwrap();
+        let sub = decode_subscribe_msg_resp(&sub_resp).unwrap();
+        assert!(sub.is_open);
+        assert_eq!(sub.items.len(), 1);
+
+        let inv_json = r#"{"invoice_info":[{"group_id":7,"type":"0","title":"某某科技有限公司","taxNumber":"91440300MA5D"}]}"#;
+        let inv_items = parse_invoice_items_from_json(inv_json);
+        assert_eq!(inv_items.len(), 1);
+        assert_eq!(inv_items[0].id, 7);
+        assert_eq!(inv_items[0].tax_number, "91440300MA5D");
     }
 }

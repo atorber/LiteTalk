@@ -126,7 +126,7 @@ struct TextDelivery: Codable, Equatable {
             } ?? true) &&
             (manualVoicePart.map { part in
                 part.isValid && isManualSend && manualFileSHA256 == nil &&
-                    phase != .queued && phase != .cancelled && message.quoteServerID == nil &&
+                    phase != .queued && phase != .cancelled &&
                     message.mentionIDs == nil && message.localMentionEveryone == nil &&
                     (message.attachedVoice.map { voice in
                         message.body == "语音" && voice.localPart == part.displayedPart &&
@@ -269,7 +269,7 @@ struct TextDelivery: Codable, Equatable {
             (row.originalPhotoSource?.isValid ?? true) && row.attachedImage == nil && row.attachedFile == nil &&
             row.attachedVideo == nil && row.attachedVoice == nil && row.attachedSticker == nil &&
             row.attachedLink == nil && row.attachedForward == nil && !row.hasStaticCard &&
-            row.quoteServerID == nil && row.mentionIDs == nil && row.localMentionEveryone == nil
+            row.mentionIDs == nil && row.localMentionEveryone == nil
     }
 
     func failedManualPictureFingerprint(_ row: ChatMessage) -> String? {
@@ -284,7 +284,7 @@ struct TextDelivery: Codable, Equatable {
         return row.body == "视频" && row.localPicture == nil && row.originalPhotoSource == nil &&
             !row.isSystemNotice && row.callHistory == nil && row.attachedImage == nil && row.attachedFile == nil &&
             row.attachedVoice == nil && row.attachedSticker == nil && row.attachedLink == nil &&
-            row.attachedForward == nil && !row.hasStaticCard && row.quoteServerID == nil &&
+            row.attachedForward == nil && !row.hasStaticCard &&
             row.mentionIDs == nil && row.localMentionEveryone == nil
     }
 
@@ -590,6 +590,7 @@ struct QuoteOriginal: Equatable {
     let sentAt: UInt32
     let outgoing: Bool
     var groupSenderID: String? = nil
+    var messageType: UInt32 = 1
 }
 
 /// A phone review binds the original, exact roster identities and names.
@@ -1118,7 +1119,7 @@ struct LinkCard: Codable, Equatable, Sendable {
     static func safeText(_ value: String, max: Int) -> Bool {
         !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         value.utf8.count <= max && !value.unicodeScalars.contains { scalar in
-            (scalar.properties.generalCategory == .control && scalar != "\n" && scalar != "\t") ||
+            (scalar.properties.generalCategory == .control && scalar != "\n" && scalar != "\t" && scalar != "\r") ||
                 [0x061c, 0x200e, 0x200f].contains(scalar.value) ||
                 (0x202a...0x202e).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
         }
@@ -1132,9 +1133,36 @@ struct LinkCard: Codable, Equatable, Sendable {
               let split = value.range(of: "://"),
               let authority = value[split.upperBound...].split(maxSplits: 1,
                     omittingEmptySubsequences: false, whereSeparator: { "/?#".contains($0) }).first,
-              !authority.isEmpty, !authority.contains("@"), !authority.contains("%"),
-              var components = URLComponents(string: value),
-              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              !authority.isEmpty, !authority.contains("@"), !authority.contains("%") else { return nil }
+        let componentsStorage: URLComponents
+        if let direct = URLComponents(string: value) {
+            componentsStorage = direct
+        } else {
+            let authEnd = authority.endIndex
+            let prefix = value[..<authEnd]
+            let tail = value[authEnd...]
+            var escapedTail = ""
+            escapedTail.reserveCapacity(tail.count + 16)
+            for scalar in tail.unicodeScalars {
+                switch scalar {
+                case "|": escapedTail += "%7C"
+                case "^": escapedTail += "%5E"
+                case "[": escapedTail += "%5B"
+                case "]": escapedTail += "%5D"
+                case "{": escapedTail += "%7B"
+                case "}": escapedTail += "%7D"
+                case "`": escapedTail += "%60"
+                case "\"": escapedTail += "%22"
+                case "<": escapedTail += "%3C"
+                case ">": escapedTail += "%3E"
+                default: escapedTail.unicodeScalars.append(scalar)
+                }
+            }
+            guard let retried = URLComponents(string: String(prefix) + escapedTail) else { return nil }
+            componentsStorage = retried
+        }
+        var components = componentsStorage
+        guard let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = components.host, !host.isEmpty,
               components.user == nil, components.password == nil,
               components.port.map({ (1...65535).contains($0) }) ?? true else { return nil }

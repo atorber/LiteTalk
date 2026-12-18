@@ -1,7 +1,9 @@
 import AVKit
 import ChatCore
 import CoreImage
+import CoreMotion
 import CryptoKit
+import HealthKit
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -164,6 +166,7 @@ struct FinderHubPanel: View {
     @State private var playingFeed: FinderFeedPayload?
     @State private var creatorTarget: FinderCreatorTarget?
     @State private var statusMessage: String?
+    @State private var showTopicExplorer = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -217,6 +220,20 @@ struct FinderHubPanel: View {
                                     Task { await toggleFollow(username: author.username, objectId: nil, nonceId: nil, currentlyFollowed: isFollowed) }
                                 }
                                 .buttonStyle(.bordered)
+                            }
+                        }
+                        if extHasMore {
+                            HStack {
+                                Spacer()
+                                if loadingMore {
+                                    ProgressView()
+                                } else {
+                                    Button(AppLanguage.text("加载更多")) {
+                                        Task { await loadMore() }
+                                    }
+                                    .foregroundStyle(finderGreen)
+                                }
+                                Spacer()
                             }
                         }
                     }
@@ -285,6 +302,15 @@ struct FinderHubPanel: View {
         }
         .navigationTitle(AppLanguage.text("视频号"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showTopicExplorer = true
+                } label: {
+                    Label(AppLanguage.text("话题"), systemImage: "number")
+                }
+            }
+        }
         .onChange(of: tab) { _, _ in Task { await loadCurrentTab() } }
         .onChange(of: mySubTab) { _, _ in if tab == 3 { Task { await loadCurrentTab() } } }
         .task { await loadCurrentTab() }
@@ -308,6 +334,9 @@ struct FinderHubPanel: View {
         }
         .sheet(item: $creatorTarget) { target in
             FinderCreatorProfileSheet(username: target.username, workspace: workspace)
+        }
+        .sheet(isPresented: $showTopicExplorer) {
+            FinderTopicFeedSheet(workspace: workspace)
         }
     }
 
@@ -410,8 +439,8 @@ struct FinderHubPanel: View {
         case .success(let reply):
             if tab == 3 && mySubTab == 0 {
                 myAuthors = reply.finderExt?.authors ?? []
-                extHasMore = false
-                extBuffer = nil
+                extHasMore = reply.finderExt?.hasMore ?? false
+                extBuffer = reply.finderExt?.lastBufferBase64
             } else {
                 extFeeds = reply.finderExt?.feeds ?? []
                 extHasMore = reply.finderExt?.hasMore ?? false
@@ -430,11 +459,20 @@ struct FinderHubPanel: View {
         defer { loadingMore = false }
         switch await workspace.callMobileFeature("finder_ext_action", params: params) {
         case .success(let reply):
-            let incoming = reply.finderExt?.feeds ?? []
-            var seen = Set(extFeeds.map { $0.id })
-            for f in incoming where !seen.contains(f.id) {
-                extFeeds.append(f)
-                seen.insert(f.id)
+            if tab == 3 && mySubTab == 0 {
+                let incoming = reply.finderExt?.authors ?? []
+                var seen = Set(myAuthors.map(\.id))
+                for author in incoming where !seen.contains(author.id) {
+                    myAuthors.append(author)
+                    seen.insert(author.id)
+                }
+            } else {
+                let incoming = reply.finderExt?.feeds ?? []
+                var seen = Set(extFeeds.map { $0.id })
+                for f in incoming where !seen.contains(f.id) {
+                    extFeeds.append(f)
+                    seen.insert(f.id)
+                }
             }
             extHasMore = reply.finderExt?.hasMore ?? false
             extBuffer = reply.finderExt?.lastBufferBase64
@@ -842,29 +880,58 @@ struct FinderVideoDetailSheet: View {
         loading = true
         errorMessage = nil
         defer { loading = false }
-        guard let mediaUrl = feed.mediaUrl, !mediaUrl.isEmpty else {
-            errorMessage = AppLanguage.text("该视频暂无可播放地址")
-            return
-        }
         guard let workspace, workspace.phase == .connected else {
             errorMessage = AppLanguage.text("连接微信账号后可播放视频号视频。")
             return
         }
-        switch await workspace.callMobileFeature("finder_prepare_video", params: [
-            "media_url": mediaUrl,
-            "decode_key": feed.decodeKey ?? "",
-        ]) {
-        case .success(let reply):
-            guard let path = reply.finderVideo?.localPath, !path.isEmpty else {
-                errorMessage = AppLanguage.text("视频准备失败，请重试")
-                return
+        var firstErr: String?
+        if let mediaUrl = feed.mediaUrl, !mediaUrl.isEmpty {
+            switch await workspace.callMobileFeature("finder_prepare_video", params: [
+                "media_url": mediaUrl,
+                "decode_key": feed.decodeKey ?? "",
+            ]) {
+            case .success(let reply):
+                if let path = reply.finderVideo?.localPath, !path.isEmpty {
+                    let p = AVPlayer(url: URL(fileURLWithPath: path))
+                    player = p
+                    p.play()
+                    return
+                }
+                firstErr = AppLanguage.text("视频准备失败，请重试")
+            case .failure(let err):
+                firstErr = MobileFeatureError.friendly(err.message) ?? err.message
             }
-            let p = AVPlayer(url: URL(fileURLWithPath: path))
-            player = p
-            p.play()
-        case .failure(let err):
-            errorMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
+        if let oid = UInt64(feed.objectId), oid != 0 {
+            var detailParams: [String: Any] = [
+                "op": "detail",
+                "object_id": oid,
+                "nonce_id": feed.nonceId,
+            ]
+            if !feed.username.isEmpty {
+                detailParams["username"] = feed.username
+            }
+            if case .success(let detailReply) = await workspace.callMobileFeature("finder_action", params: detailParams),
+               let refreshed = detailReply.finder?.feeds.first,
+               let freshUrl = refreshed.mediaUrl, !freshUrl.isEmpty {
+                switch await workspace.callMobileFeature("finder_prepare_video", params: [
+                    "media_url": freshUrl,
+                    "decode_key": refreshed.decodeKey ?? "",
+                ]) {
+                case .success(let reply):
+                    if let path = reply.finderVideo?.localPath, !path.isEmpty {
+                        let p = AVPlayer(url: URL(fileURLWithPath: path))
+                        player = p
+                        p.play()
+                        return
+                    }
+                case .failure(let err):
+                    errorMessage = MobileFeatureError.friendly(err.message) ?? err.message
+                    return
+                }
+            }
+        }
+        errorMessage = firstErr ?? (feed.mediaUrl?.isEmpty != false ? AppLanguage.text("该视频暂无可播放地址") : AppLanguage.text("视频准备失败，请重试"))
     }
 
     private func toggleLike() async {
@@ -902,6 +969,9 @@ private struct FinderCommentsSheet: View {
     @State private var draftComment = ""
     @State private var posting = false
     @State private var loading = true
+    @State private var loadingMore = false
+    @State private var hasMore = false
+    @State private var lastBuffer: String?
     @State private var errorMessage: String?
 
     var body: some View {
@@ -926,6 +996,20 @@ private struct FinderCommentsSheet: View {
                                 Text(c.content).font(.subheadline)
                             }
                             .padding(.vertical, 3)
+                        }
+                        if hasMore {
+                            HStack {
+                                Spacer()
+                                if loadingMore {
+                                    ProgressView()
+                                } else {
+                                    Button(AppLanguage.text("加载更多评论")) {
+                                        Task { await loadMore() }
+                                    }
+                                    .foregroundStyle(finderGreen)
+                                }
+                                Spacer()
+                            }
                         }
                     }
                 }
@@ -959,6 +1043,8 @@ private struct FinderCommentsSheet: View {
             errorMessage = AppLanguage.text("连接微信账号后可读取评论区")
             return
         }
+        loading = true
+        errorMessage = nil
         let res = await workspace.callMobileFeature("finder_action", params: [
             "op": "comments",
             "object_id": oid,
@@ -969,6 +1055,37 @@ private struct FinderCommentsSheet: View {
         switch res {
         case .success(let reply):
             comments = reply.finder?.comments ?? []
+            hasMore = reply.finder?.hasMore ?? false
+            lastBuffer = reply.finder?.lastBufferBase64
+        case .failure(let err):
+            errorMessage = err.message
+        }
+    }
+
+    private func loadMore() async {
+        guard let workspace, workspace.phase == .connected,
+              let oid = UInt64(feed.objectId),
+              hasMore, !loadingMore,
+              let buffer = lastBuffer, !buffer.isEmpty else { return }
+        loadingMore = true
+        defer { loadingMore = false }
+        let res = await workspace.callMobileFeature("finder_action", params: [
+            "op": "comments",
+            "object_id": oid,
+            "username": feed.username,
+            "nonce_id": feed.nonceId,
+            "last_buffer_base64": buffer,
+        ])
+        switch res {
+        case .success(let reply):
+            let incoming = reply.finder?.comments ?? []
+            var seen = Set(comments.map(\.id))
+            for item in incoming where !seen.contains(item.id) {
+                comments.append(item)
+                seen.insert(item.id)
+            }
+            hasMore = reply.finder?.hasMore ?? false
+            lastBuffer = reply.finder?.lastBufferBase64
         case .failure(let err):
             errorMessage = err.message
         }
@@ -990,6 +1107,246 @@ private struct FinderCommentsSheet: View {
             await load()
         case .failure(let err):
             errorMessage = err.message
+        }
+    }
+}
+
+@MainActor
+private struct FinderTopicFeedSheet: View {
+    let workspace: NativeWorkspace?
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var topicInput = ""
+    @State private var activeTopic = ""
+    @State private var feeds: [FinderExtFeedPayload] = []
+    @State private var loading = false
+    @State private var loadingMore = false
+    @State private var hasMore = false
+    @State private var lastBuffer: String?
+    @State private var errorMessage: String?
+    @State private var playingFeed: FinderFeedPayload?
+    @State private var commentsFeed: FinderFeedPayload?
+    @State private var creatorTarget: FinderCreatorTarget?
+    @State private var likeOverride: [String: Bool] = [:]
+    @State private var favOverride: [String: Bool] = [:]
+
+    private static let suggestedTopics = ["日常", "旅行", "美食", "音乐", "运动", "科技", "摄影"]
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField(AppLanguage.text("输入话题关键词，例如：旅行"), text: $topicInput)
+                            .textFieldStyle(.roundedBorder)
+                            .submitLabel(.search)
+                            .onSubmit {
+                                Task { await loadTopic(topicInput) }
+                            }
+                        Button(AppLanguage.text("浏览")) {
+                            Task { await loadTopic(topicInput) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(finderGreen)
+                        .disabled(topicInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || loading)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Self.suggestedTopics, id: \.self) { tag in
+                                let selected = activeTopic == tag
+                                Button("# \(tag)") {
+                                    topicInput = tag
+                                    Task { await loadTopic(tag) }
+                                }
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(selected ? finderGreen.opacity(0.18) : Color(.tertiarySystemFill), in: Capsule())
+                                .foregroundStyle(selected ? finderGreen : .primary)
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding()
+                .background(Color(.secondarySystemGroupedBackground))
+
+                List {
+                    if loading && feeds.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(AppLanguage.text("正在加载话题内容…")).foregroundStyle(.secondary)
+                        }
+                    } else if feeds.isEmpty {
+                        ContentUnavailableView(
+                            AppLanguage.text("视频号话题广场"),
+                            systemImage: "number.square",
+                            description: Text(errorMessage ?? AppLanguage.text("选择或输入话题名称，浏览该话题下的热门视频。"))
+                        )
+                    } else {
+                        if let errorMessage {
+                            Text(errorMessage).font(.footnote).foregroundStyle(.orange)
+                        }
+                        ForEach(feeds) { extFeed in
+                            let feed = extFeed.asFeedPayload
+                            let liked = likeOverride[feed.objectId] ?? (feed.likedByMe ?? false)
+                            let faved = favOverride[feed.objectId] ?? (feed.favByMe ?? false)
+                            VStack(alignment: .leading, spacing: 8) {
+                                Button {
+                                    if !feed.username.isEmpty { creatorTarget = FinderCreatorTarget(username: feed.username) }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        FinderAvatar(urlString: feed.avatarUrl, size: 28)
+                                        Text(feed.nickname.isEmpty ? feed.username : feed.nickname).font(.headline)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                Button {
+                                    playingFeed = feed
+                                } label: {
+                                    FinderCoverThumb(coverUrl: feed.coverUrl, durationSecs: feed.durationSecs)
+                                }
+                                .buttonStyle(.plain)
+                                if !feed.description.isEmpty {
+                                    Text(feed.description).font(.subheadline).lineLimit(2)
+                                }
+                                HStack(spacing: 18) {
+                                    Button {
+                                        Task {
+                                            if let err = await FinderActions.like(workspace: workspace, objectId: feed.objectId, nonceId: feed.nonceId, cancel: liked) {
+                                                errorMessage = err
+                                            } else {
+                                                likeOverride[feed.objectId] = !liked
+                                            }
+                                        }
+                                    } label: {
+                                        Label("\(feed.likeCount)", systemImage: liked ? "heart.fill" : "heart")
+                                            .foregroundStyle(liked ? .pink : .secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    Button {
+                                        commentsFeed = feed
+                                    } label: {
+                                        Label("\(feed.commentCount)", systemImage: "bubble.right")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    Button {
+                                        Task {
+                                            if let err = await FinderActions.fav(workspace: workspace, objectId: feed.objectId, nonceId: feed.nonceId, cancel: faved) {
+                                                errorMessage = err
+                                            } else {
+                                                favOverride[feed.objectId] = !faved
+                                            }
+                                        }
+                                    } label: {
+                                        Label("\(feed.favCount ?? 0)", systemImage: faved ? "star.fill" : "star")
+                                            .foregroundStyle(faved ? .yellow : .secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    Spacer()
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        if hasMore {
+                            HStack {
+                                Spacer()
+                                if loadingMore {
+                                    ProgressView()
+                                } else {
+                                    Button(AppLanguage.text("加载更多")) {
+                                        Task { await loadMore() }
+                                    }
+                                    .foregroundStyle(finderGreen)
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+            }
+            .navigationTitle(activeTopic.isEmpty ? AppLanguage.text("话题探索") : "# \(activeTopic)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+            }
+            .sheet(item: $playingFeed) { feed in
+                FinderVideoDetailSheet(
+                    feed: feed,
+                    workspace: workspace,
+                    initialLiked: likeOverride[feed.objectId] ?? (feed.likedByMe ?? false),
+                    initialFaved: favOverride[feed.objectId] ?? (feed.favByMe ?? false),
+                    onLikeChanged: { likeOverride[feed.objectId] = $0 },
+                    onFavChanged: { favOverride[feed.objectId] = $0 }
+                )
+            }
+            .sheet(item: $commentsFeed) { feed in
+                FinderCommentsSheet(feed: feed, workspace: workspace)
+            }
+            .sheet(item: $creatorTarget) { target in
+                FinderCreatorProfileSheet(username: target.username, workspace: workspace)
+            }
+        }
+    }
+
+    private func loadTopic(_ raw: String) async {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard let workspace, workspace.phase == .connected else {
+            errorMessage = AppLanguage.text("连接微信账号后可浏览视频号话题。")
+            return
+        }
+        activeTopic = trimmed
+        loading = true
+        errorMessage = nil
+        hasMore = false
+        lastBuffer = nil
+        defer { loading = false }
+        switch await workspace.callMobileFeature("finder_ext_action", params: [
+            "op": "topic",
+            "topic": trimmed,
+        ]) {
+        case .success(let reply):
+            feeds = reply.finderExt?.feeds ?? []
+            hasMore = reply.finderExt?.hasMore ?? false
+            lastBuffer = reply.finderExt?.lastBufferBase64
+            if feeds.isEmpty {
+                errorMessage = AppLanguage.text("该话题下暂无视频内容")
+            }
+        case .failure(let err):
+            feeds = []
+            errorMessage = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func loadMore() async {
+        guard let workspace, workspace.phase == .connected,
+              !activeTopic.isEmpty, hasMore, !loadingMore,
+              let buffer = lastBuffer, !buffer.isEmpty else { return }
+        loadingMore = true
+        defer { loadingMore = false }
+        switch await workspace.callMobileFeature("finder_ext_action", params: [
+            "op": "topic",
+            "topic": activeTopic,
+            "last_buffer_base64": buffer,
+        ]) {
+        case .success(let reply):
+            let incoming = reply.finderExt?.feeds ?? []
+            var seen = Set(feeds.map(\.id))
+            for f in incoming where !seen.contains(f.id) {
+                feeds.append(f)
+                seen.insert(f.id)
+            }
+            hasMore = reply.finderExt?.hasMore ?? false
+            lastBuffer = reply.finderExt?.lastBufferBase64
+        case .failure(let err):
+            errorMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 }
@@ -1078,6 +1435,9 @@ struct CardAndWeRunPanel: View {
                             }
                         }
                     }
+                    WeRunHealthKitSyncSection(workspace: workspace) {
+                        await load()
+                    }
                 } else {
                     if cards.isEmpty {
                         ContentUnavailableView(
@@ -1131,7 +1491,12 @@ struct CardAndWeRunPanel: View {
             }
         }
         .sheet(isPresented: $showWeRunTools) {
-            WeRunHistoryAndSettingsSheet(workspace: workspace)
+            WeRunHistoryAndSettingsSheet(
+                store: store,
+                workspace: workspace,
+                initialCoverUrl: rankMeta?.myCoverUrl,
+                championCoverUrl: rankMeta?.championCoverUrl
+            )
         }
         .navigationDestination(item: $selectedHomeTarget) { target in
             WeRunUserHomeView(
@@ -1424,6 +1789,7 @@ struct CardAndWeRunPanel: View {
         loading = true
         errorMessage = nil
         if section == 0 {
+            await WeRunHealthKitManager.shared.autoSyncIfNeeded(workspace: workspace)
             let res = await workspace.callMobileFeature("werun_rank")
             loading = false
             switch res {
@@ -1477,6 +1843,14 @@ struct ChatMigrationPanel: View {
     @State private var exportURL: URL?
     @State private var showImporter = false
     @State private var archiveStatusMessage: String?
+    @State private var exportAllChats = true
+    @State private var selectedBackupChatIDs: Set<String> = []
+    @State private var showBackupChatPicker = false
+    @State private var isExportingBackup = false
+    @State private var showFileExporter = false
+    @State private var backupDocument: LocalBackupJSONDocument?
+    @State private var restorePreview: LocalBackupRestorePreview?
+    @State private var isRestoringBackup = false
 
     var body: some View {
         Form {
@@ -1514,6 +1888,33 @@ struct ChatMigrationPanel: View {
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
             verifyImportedArchive(result)
+        }
+        .fileExporter(
+            isPresented: $showFileExporter,
+            document: backupDocument,
+            contentType: .json,
+            defaultFilename: exportURL?.lastPathComponent ?? "litetalk-full-backup-v2.json"
+        ) { result in
+            if case .failure(let err) = result {
+                archiveStatusMessage = err.localizedDescription
+            } else if case .success(let savedURL) = result {
+                archiveStatusMessage = AppLanguage.text("已保存备份文件：\(savedURL.lastPathComponent)")
+            }
+        }
+        .sheet(isPresented: $showBackupChatPicker) {
+            BackupConversationPickerSheet(
+                store: store,
+                selectedChatIDs: $selectedBackupChatIDs
+            )
+        }
+        .sheet(item: $restorePreview) { preview in
+            LocalBackupRestoreSheet(
+                preview: preview,
+                isRestoring: isRestoringBackup,
+                onConfirm: {
+                    Task { await restoreFromBackupPreview(preview) }
+                }
+            )
         }
         .task {
             if let workspace, workspace.phase == .connected,
@@ -1802,23 +2203,54 @@ struct ChatMigrationPanel: View {
     }
 
     private var localArchiveSection: some View {
-        Section(AppLanguage.text("本机会话摘要归档导出 / 校验")) {
+        Section(AppLanguage.text("本机完整聊天备份与还原")) {
+            Picker(AppLanguage.text("备份范围"), selection: $exportAllChats) {
+                Text(AppLanguage.text("全部会话")).tag(true)
+                Text(AppLanguage.text("选择特定会话")).tag(false)
+            }
+
+            if !exportAllChats {
+                Button {
+                    showBackupChatPicker = true
+                } label: {
+                    HStack {
+                        Label(AppLanguage.text("选择导出会话"), systemImage: "checklist")
+                        Spacer()
+                        Text("\(selectedBackupChatIDs.count) \(AppLanguage.text("个"))")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
             Button {
                 exportLocalArchive()
             } label: {
-                Label(AppLanguage.text("导出本机会话摘要归档 (.json)"), systemImage: "square.and.arrow.up")
+                HStack {
+                    if isExportingBackup {
+                        ProgressView().padding(.trailing, 4)
+                    }
+                    Label(AppLanguage.text("生成完整本地备份 (v2 JSON)"), systemImage: "square.and.arrow.up")
+                }
             }
+            .disabled(isExportingBackup || (!exportAllChats && selectedBackupChatIDs.isEmpty))
 
-            if let exportURL {
-                ShareLink(item: exportURL) {
-                    Label(AppLanguage.text("分享/保存归档文件"), systemImage: "doc.badge.arrow.up")
+            if let backupDocument {
+                Button {
+                    showFileExporter = true
+                } label: {
+                    Label(AppLanguage.text("导出保存到「文件」"), systemImage: "folder.badge.plus")
+                }
+                if let exportURL {
+                    ShareLink(item: exportURL) {
+                        Label(AppLanguage.text("分享备份文件"), systemImage: "doc.badge.arrow.up")
+                    }
                 }
             }
 
             Button {
                 showImporter = true
             } label: {
-                Label(AppLanguage.text("校验归档文件完整性"), systemImage: "checkmark.shield")
+                Label(AppLanguage.text("从本地备份还原 / 校验 (.json)"), systemImage: "arrow.down.doc")
             }
 
             if let archiveStatusMessage {
@@ -1989,33 +2421,99 @@ struct ChatMigrationPanel: View {
     }
 
     private func exportLocalArchive() {
-        let chats = store?.chats ?? []
-        let listing = store?.conversationListing("", categories: [])
-        let records = chats.map { chat -> [String: Any] in
-            let latest = listing?.latest[chat.id]
-            return [
-                "id": chat.id,
-                "title": store?.currentTitle(chat) ?? chat.title,
-                "lastMessage": latest?.body ?? "",
-                "timestamp": Int(latest?.timestamp ?? 0),
-            ]
-        }
-        let envelope: [String: Any] = [
-            "format": "litetalk-archive-v1",
-            "exportedAt": Int(Date().timeIntervalSince1970),
-            "chatCount": records.count,
-            "chats": records,
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: envelope, options: [.prettyPrinted, .sortedKeys]) else {
-            archiveStatusMessage = AppLanguage.text("生成归档失败")
+        guard let store else {
+            archiveStatusMessage = AppLanguage.text("当前未打开本地消息库")
             return
         }
-        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("litetalk-archive-\(hash.prefix(8)).json")
+        isExportingBackup = true
+        defer { isExportingBackup = false }
+
+        let targetChats: [Chat]
+        if exportAllChats {
+            targetChats = store.chats
+        } else {
+            targetChats = store.chats.filter { selectedBackupChatIDs.contains($0.id) }
+        }
+        guard !targetChats.isEmpty else {
+            archiveStatusMessage = AppLanguage.text("请至少选择一个会话进行备份")
+            return
+        }
+
+        let listing = store.conversationListing("", categories: [])
+        var chatRecords: [LocalBackupChatRecord] = []
+        var allMessages: [ChatMessage] = []
+        var globalSeen = Set<MessageKey>()
+
+        for chat in targetChats {
+            var threadMessages: [ChatMessage] = []
+            if store.usesIndexedHistory {
+                var oldest: ChatMessage? = nil
+                var threadSeen = Set<MessageKey>()
+                while true {
+                    guard let page = try? store.timelinePage(chat.id, before: oldest), !page.rows.isEmpty else {
+                        break
+                    }
+                    var addedInPage = 0
+                    for row in page.rows where threadSeen.insert(row.key).inserted {
+                        threadMessages.append(row)
+                        addedInPage += 1
+                    }
+                    guard page.hasOlder, addedInPage > 0, let first = page.rows.first else {
+                        break
+                    }
+                    oldest = first
+                }
+            } else {
+                threadMessages = store.snapshot.messages.filter { $0.threadID == chat.id }
+            }
+
+            let exportable = threadMessages
+                .filter { !$0.isLocal }
+                .sorted { $0.timestamp < $1.timestamp }
+            for msg in exportable where globalSeen.insert(msg.key).inserted {
+                allMessages.append(msg)
+            }
+            let latest = exportable.last ?? listing.latest[chat.id]
+            chatRecords.append(LocalBackupChatRecord(
+                id: chat.id,
+                title: store.currentTitle(chat),
+                messageCount: exportable.count,
+                lastMessage: latest?.body,
+                timestamp: Int(latest?.timestamp ?? 0)
+            ))
+        }
+
+        let payload = LocalChatBackupPayloadV2(chats: chatRecords, messages: allMessages)
+        let canonicalEncoder = JSONEncoder()
+        canonicalEncoder.outputFormatting = [.sortedKeys]
+        guard let payloadData = try? canonicalEncoder.encode(payload) else {
+            archiveStatusMessage = AppLanguage.text("生成备份校验摘要失败")
+            return
+        }
+        let payloadSha256 = SHA256.hash(data: payloadData).map { String(format: "%02x", $0) }.joined()
+        let archive = LocalChatBackupArchiveV2(
+            format: "litetalk-full-backup-v2",
+            exportedAt: Int(Date().timeIntervalSince1970),
+            account: workspace?.account ?? store.snapshot.account,
+            chatCount: chatRecords.count,
+            messageCount: allMessages.count,
+            payloadSha256: payloadSha256,
+            chats: chatRecords,
+            messages: allMessages
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(archive) else {
+            archiveStatusMessage = AppLanguage.text("编码备份文件失败")
+            return
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("litetalk-full-backup-\(payloadSha256.prefix(8)).json")
         do {
             try data.write(to: url, options: .atomic)
             exportURL = url
-            archiveStatusMessage = AppLanguage.text("已生成归档（\(records.count) 个会话，SHA-256 前缀 \(hash.prefix(12))）")
+            backupDocument = LocalBackupJSONDocument(data: data)
+            archiveStatusMessage = AppLanguage.text("已生成完整备份：\(chatRecords.count) 个会话，\(allMessages.count) 条消息（SHA-256 \(payloadSha256.prefix(12))…）")
         } catch {
             archiveStatusMessage = error.localizedDescription
         }
@@ -2028,15 +2526,300 @@ struct ChatMigrationPanel: View {
         }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let format = obj["format"] as? String, format == "litetalk-archive-v1",
-              let count = obj["chatCount"] as? Int else {
-            archiveStatusMessage = AppLanguage.text("归档格式无效或已损坏")
+        guard let data = try? Data(contentsOf: url) else {
+            archiveStatusMessage = AppLanguage.text("无法读取所选备份文件")
             return
         }
-        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        archiveStatusMessage = AppLanguage.text("归档校验通过：\(count) 个会话，SHA-256 \(hash.prefix(16))…")
+
+        let decoder = JSONDecoder()
+        if let v2 = try? decoder.decode(LocalChatBackupArchiveV2.self, from: data),
+           v2.format == "litetalk-full-backup-v2" {
+            let payload = LocalChatBackupPayloadV2(chats: v2.chats, messages: v2.messages)
+            let canonicalEncoder = JSONEncoder()
+            canonicalEncoder.outputFormatting = [.sortedKeys]
+            let computed = (try? canonicalEncoder.encode(payload))
+                .map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? ""
+            let verified = !computed.isEmpty && computed == v2.payloadSha256
+            restorePreview = LocalBackupRestorePreview(
+                fileName: url.lastPathComponent,
+                format: v2.format,
+                exportedAt: v2.exportedAt,
+                account: v2.account,
+                sha256: computed.isEmpty ? v2.payloadSha256 : computed,
+                shaVerified: verified,
+                chats: v2.chats,
+                messages: v2.messages,
+                isV1SummaryOnly: false
+            )
+            archiveStatusMessage = verified
+                ? AppLanguage.text("备份校验通过：\(v2.chats.count) 个会话，\(v2.messages.count) 条消息")
+                : AppLanguage.text("备份 SHA-256 校验未通过，请确认文件未被修改")
+            return
+        }
+
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let format = obj["format"] as? String, format == "litetalk-archive-v1",
+           let count = obj["chatCount"] as? Int {
+            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let rawChats = (obj["chats"] as? [[String: Any]]) ?? []
+            let chats = rawChats.compactMap { item -> LocalBackupChatRecord? in
+                guard let id = item["id"] as? String else { return nil }
+                return LocalBackupChatRecord(
+                    id: id,
+                    title: (item["title"] as? String) ?? id,
+                    messageCount: 0,
+                    lastMessage: item["lastMessage"] as? String,
+                    timestamp: (item["timestamp"] as? Int) ?? 0
+                )
+            }
+            restorePreview = LocalBackupRestorePreview(
+                fileName: url.lastPathComponent,
+                format: format,
+                exportedAt: (obj["exportedAt"] as? Int) ?? 0,
+                account: nil,
+                sha256: hash,
+                shaVerified: true,
+                chats: chats.isEmpty ? [LocalBackupChatRecord](repeating: .init(id: "", title: "", messageCount: 0, lastMessage: nil, timestamp: 0), count: 0) : chats,
+                messages: [],
+                isV1SummaryOnly: true
+            )
+            archiveStatusMessage = AppLanguage.text("v1 摘要归档校验通过：\(count) 个会话（仅含摘要，无完整消息记录）")
+            return
+        }
+
+        archiveStatusMessage = AppLanguage.text("归档格式无效或已损坏")
+    }
+
+    private func restoreFromBackupPreview(_ preview: LocalBackupRestorePreview) async {
+        guard let store else {
+            archiveStatusMessage = AppLanguage.text("当前未打开本地消息库")
+            return
+        }
+        guard preview.shaVerified, !preview.isV1SummaryOnly else { return }
+        isRestoringBackup = true
+        defer { isRestoringBackup = false }
+
+        var seen = Set<MessageKey>()
+        var deduplicated: [ChatMessage] = []
+        deduplicated.reserveCapacity(preview.messages.count)
+        for msg in preview.messages where !msg.isLocal && !msg.id.isEmpty && !msg.threadID.isEmpty {
+            if seen.insert(msg.key).inserted {
+                deduplicated.append(msg)
+            }
+        }
+        var titles: [String: String] = [:]
+        for chat in preview.chats where !chat.id.isEmpty && !chat.title.isEmpty {
+            titles[chat.id] = chat.title
+        }
+
+        do {
+            var totalInserted = 0
+            let batchSize = 500
+            if deduplicated.isEmpty && !titles.isEmpty {
+                totalInserted += try await store.importMigratedBatch([], sessionTitles: titles)
+            } else {
+                var offset = 0
+                while offset < deduplicated.count {
+                    let end = min(offset + batchSize, deduplicated.count)
+                    let chunk = Array(deduplicated[offset..<end])
+                    let chunkTitles = offset == 0 ? titles : [:]
+                    totalInserted += try await store.importMigratedBatch(chunk, sessionTitles: chunkTitles)
+                    offset = end
+                }
+            }
+            let skipped = max(0, deduplicated.count - totalInserted)
+            restorePreview = nil
+            archiveStatusMessage = AppLanguage.text("还原完成：新增写入 \(totalInserted) 条消息，自动跳过重复 \(skipped) 条。")
+        } catch {
+            archiveStatusMessage = AppLanguage.text("还原失败：\(error.localizedDescription)")
+        }
+    }
+}
+
+private struct LocalBackupChatRecord: Codable, Hashable {
+    let id: String
+    let title: String
+    let messageCount: Int
+    let lastMessage: String?
+    let timestamp: Int
+}
+
+private struct LocalChatBackupPayloadV2: Codable {
+    let chats: [LocalBackupChatRecord]
+    let messages: [ChatMessage]
+}
+
+private struct LocalChatBackupArchiveV2: Codable {
+    let format: String
+    let exportedAt: Int
+    let account: String?
+    let chatCount: Int
+    let messageCount: Int
+    let payloadSha256: String
+    let chats: [LocalBackupChatRecord]
+    let messages: [ChatMessage]
+}
+
+private struct LocalBackupRestorePreview: Identifiable {
+    let id = UUID()
+    let fileName: String
+    let format: String
+    let exportedAt: Int
+    let account: String?
+    let sha256: String
+    let shaVerified: Bool
+    let chats: [LocalBackupChatRecord]
+    let messages: [ChatMessage]
+    let isV1SummaryOnly: Bool
+}
+
+private struct LocalBackupJSONDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    let data: Data
+
+    init(data: Data) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+@MainActor
+private struct BackupConversationPickerSheet: View {
+    let store: DemoStore?
+    @Binding var selectedChatIDs: Set<String>
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let chats = store?.chats ?? []
+                if chats.isEmpty {
+                    Text(AppLanguage.text("暂无本地会话")).foregroundStyle(.secondary)
+                } else {
+                    ForEach(chats, id: \.id) { chat in
+                        let selected = selectedChatIDs.contains(chat.id)
+                        Button {
+                            if selected {
+                                selectedChatIDs.remove(chat.id)
+                            } else {
+                                selectedChatIDs.insert(chat.id)
+                            }
+                        } label: {
+                            HStack {
+                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selected ? .green : .secondary)
+                                Text(store?.currentTitle(chat) ?? chat.title)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text("选择导出会话"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("完成")) { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    let allIDs = Set((store?.chats ?? []).map(\.id))
+                    Button(selectedChatIDs.count == allIDs.count ? AppLanguage.text("全不选") : AppLanguage.text("全选")) {
+                        if selectedChatIDs.count == allIDs.count {
+                            selectedChatIDs.removeAll()
+                        } else {
+                            selectedChatIDs = allIDs
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct LocalBackupRestoreSheet: View {
+    let preview: LocalBackupRestorePreview
+    let isRestoring: Bool
+    let onConfirm: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(AppLanguage.text("备份文件校验结果")) {
+                    LabeledContent(AppLanguage.text("文件名"), value: preview.fileName)
+                    LabeledContent(AppLanguage.text("格式版本"), value: preview.format)
+                    if let account = preview.account, !account.isEmpty {
+                        LabeledContent(AppLanguage.text("来源账号"), value: account)
+                    }
+                    if preview.exportedAt > 0 {
+                        LabeledContent(AppLanguage.text("导出时间")) {
+                            Text(Date(timeIntervalSince1970: TimeInterval(preview.exportedAt)), format: .dateTime.year().month().day().hour().minute())
+                        }
+                    }
+                    LabeledContent(AppLanguage.text("SHA-256")) {
+                        HStack(spacing: 4) {
+                            Image(systemName: preview.shaVerified ? "checkmark.seal.fill" : "xmark.octagon.fill")
+                                .foregroundStyle(preview.shaVerified ? .green : .red)
+                            Text(String(preview.sha256.prefix(16)) + "…")
+                                .font(.caption.monospaced())
+                        }
+                    }
+                }
+
+                Section(AppLanguage.text("备份内容统计")) {
+                    LabeledContent(AppLanguage.text("包含会话数"), value: "\(preview.chats.count)")
+                    LabeledContent(AppLanguage.text("包含消息数"), value: "\(preview.messages.count)")
+                    if preview.isV1SummaryOnly {
+                        Text(AppLanguage.text("v1 归档仅包含会话摘要，不包含完整消息记录，无法导入消息。"))
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    } else if !preview.shaVerified {
+                        Text(AppLanguage.text("SHA-256 摘要不匹配，文件可能已损坏或被篡改，已禁止还原。"))
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                if !preview.isV1SummaryOnly {
+                    Section {
+                        Button {
+                            onConfirm()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if isRestoring {
+                                    ProgressView().padding(.trailing, 6)
+                                    Text(AppLanguage.text("正在还原并去重…"))
+                                } else {
+                                    Label(AppLanguage.text("确认还原并合并到本地"), systemImage: "arrow.down.circle.fill")
+                                        .fontWeight(.semibold)
+                                }
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .disabled(isRestoring || !preview.shaVerified || preview.messages.isEmpty)
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text("还原本地备份"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+            }
+        }
     }
 }
 
@@ -2328,7 +3111,11 @@ struct WeRunUserHomeView: View {
             )
         }
         .sheet(isPresented: $showToolsSheet, onDismiss: { Task { await loadProfile() } }) {
-            WeRunHistoryAndSettingsSheet(workspace: workspace)
+            WeRunHistoryAndSettingsSheet(
+                store: store,
+                workspace: workspace,
+                initialCoverUrl: profile?.coverUrl
+            )
         }
         .sheet(isPresented: $showFollowersSheet) {
             WeRunFollowersListSheet(
@@ -2985,18 +3772,276 @@ private struct WeRunFollowersListSheet: View {
 }
 
 @MainActor
-private struct WeRunHistoryAndSettingsSheet: View {
+@Observable
+final class WeRunHealthKitManager {
+    static let shared = WeRunHealthKitManager()
+
+    private static let autoSyncDefaultsKey = "xm.werun.healthkit.autosync"
+    private static let throttleInterval: TimeInterval = 5 * 60
+
+    var autoSyncEnabled: Bool = UserDefaults.standard.bool(forKey: autoSyncDefaultsKey) {
+        didSet {
+            UserDefaults.standard.set(autoSyncEnabled, forKey: Self.autoSyncDefaultsKey)
+        }
+    }
+    var todaySteps: UInt32 = 0
+    var statusText: String = ""
+    var healthKitAvailable: Bool = HKHealthStore.isHealthDataAvailable()
+    var isSyncing: Bool = false
+
+    @ObservationIgnored private let healthStore = HKHealthStore()
+    @ObservationIgnored private var lastAutoSyncByAccount: [String: Date] = [:]
+
+    private init() {}
+
+    func requestAuthorizationAndReadTodaySteps() async -> UInt32? {
+        healthKitAvailable = HKHealthStore.isHealthDataAvailable()
+        let fallbackHint = AppLanguage.text("当前证书未开启 HealthKit 权限，已自动切换为本机运动传感器")
+        let hasUsageDescription = (Bundle.main.object(forInfoDictionaryKey: "NSHealthShareUsageDescription") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+
+        guard healthKitAvailable,
+              hasUsageDescription,
+              let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
+            return await readTodayStepsFromCoreMotionFallback(reasonPrefix: fallbackHint)
+        }
+
+        do {
+            try await healthStore.requestAuthorization(toShare: [], read: [stepType])
+            let now = Date()
+            let startOfDay = Calendar.current.startOfDay(for: now)
+            let predicate = HKQuery.predicateForSamples(withStart: startOfDay, end: now, options: .strictStartDate)
+            let steps: UInt32 = try await withCheckedThrowingContinuation { continuation in
+                let query = HKStatisticsQuery(
+                    quantityType: stepType,
+                    quantitySamplePredicate: predicate,
+                    options: .cumulativeSum
+                ) { _, statistics, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    let count = statistics?.sumQuantity()?.doubleValue(for: .count()) ?? 0
+                    let clamped = UInt32(max(0, min(Double(UInt32.max), count.rounded(.down))))
+                    continuation.resume(returning: clamped)
+                }
+                self.healthStore.execute(query)
+            }
+            todaySteps = steps
+            statusText = AppLanguage.text("HealthKit 今日步数：\(steps) 步")
+            return steps
+        } catch {
+            return await readTodayStepsFromCoreMotionFallback(reasonPrefix: fallbackHint)
+        }
+    }
+
+    func autoSyncIfNeeded(workspace: NativeWorkspace) async {
+        guard autoSyncEnabled, workspace.phase == .connected, !isSyncing else { return }
+        let account = workspace.account
+        if let last = lastAutoSyncByAccount[account],
+           Date().timeIntervalSince(last) < Self.throttleInterval {
+            return
+        }
+        _ = await performSync(workspace: workspace, recordAutoSyncTimestamp: true)
+    }
+
+    @discardableResult
+    func syncTodayStepsNow(workspace: NativeWorkspace) async -> Result<UInt32, MobileFeatureError> {
+        guard workspace.phase == .connected else {
+            let msg = AppLanguage.text("请先连接微信账号后再同步步数。")
+            statusText = msg
+            return .failure(.init(message: msg))
+        }
+        guard !isSyncing else {
+            return .failure(.init(message: AppLanguage.text("正在同步步数，请稍候…")))
+        }
+        return await performSync(workspace: workspace, recordAutoSyncTimestamp: true)
+    }
+
+    private func performSync(workspace: NativeWorkspace, recordAutoSyncTimestamp: Bool) async -> Result<UInt32, MobileFeatureError> {
+        isSyncing = true
+        defer { isSyncing = false }
+
+        guard let steps = await requestAuthorizationAndReadTodaySteps() else {
+            let msg = statusText.isEmpty ? AppLanguage.text("未能读取到今日手机步数。") : statusText
+            return .failure(.init(message: msg))
+        }
+
+        let now = Date()
+        let startOfDay = Calendar.current.startOfDay(for: now)
+        let beginTs = UInt32(startOfDay.timeIntervalSince1970)
+        let endTs = UInt32(now.timeIntervalSince1970)
+        switch await workspace.callMobileFeature("werun_ext_action", params: [
+            "op": "upload_step",
+            "step_count": steps,
+            "begin_time": beginTs,
+            "end_time": endTs,
+        ]) {
+        case .success:
+            todaySteps = steps
+            if recordAutoSyncTimestamp {
+                lastAutoSyncByAccount[workspace.account] = Date()
+            }
+            if statusText.contains("本机运动传感器") {
+                statusText = AppLanguage.text("当前证书未开启 HealthKit 权限，已自动切换为本机运动传感器 · 已同步 \(steps) 步")
+            } else {
+                statusText = AppLanguage.text("已同步今日 HealthKit 步数：\(steps) 步")
+            }
+            return .success(steps)
+        case .failure(let err):
+            let msg = MobileFeatureError.friendly(err.message) ?? err.message
+            statusText = msg
+            return .failure(.init(message: msg))
+        }
+    }
+
+    private func readTodayStepsFromCoreMotionFallback(reasonPrefix: String) async -> UInt32? {
+        guard CMPedometer.isStepCountingAvailable() else {
+            statusText = "\(reasonPrefix)；\(AppLanguage.text("当前设备或模拟器不支持计步器（CoreMotion）"))"
+            return nil
+        }
+        let authStatus = CMPedometer.authorizationStatus()
+        if authStatus == .denied || authStatus == .restricted {
+            statusText = "\(reasonPrefix)；\(AppLanguage.text("未获得「运动与健身」权限"))"
+            return nil
+        }
+        let now = Date()
+        let startOfDay = Calendar.current.startOfDay(for: now)
+        let result: Result<UInt32, Error> = await withCheckedContinuation { continuation in
+            let pedometer = CMPedometer()
+            pedometer.queryPedometerData(from: startOfDay, to: now) { data, error in
+                if let error {
+                    continuation.resume(returning: .failure(error))
+                } else {
+                    continuation.resume(returning: .success(data?.numberOfSteps.uint32Value ?? 0))
+                }
+            }
+        }
+        switch result {
+        case .success(let steps):
+            todaySteps = steps
+            statusText = "\(reasonPrefix)（\(AppLanguage.text("今日")) \(steps) \(AppLanguage.text("步"))）"
+            return steps
+        case .failure(let err):
+            statusText = "\(reasonPrefix)；\(err.localizedDescription)"
+            return nil
+        }
+    }
+}
+
+@MainActor
+private struct WeRunHealthKitSyncSection: View {
     let workspace: NativeWorkspace?
+    var onSynced: (() async -> Void)? = nil
+
+    @State private var manager = WeRunHealthKitManager.shared
+
+    var body: some View {
+        Section {
+            HStack {
+                Label(AppLanguage.text("HealthKit 今日步数"), systemImage: "heart.text.square")
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("\(manager.todaySteps) \(AppLanguage.text("步"))")
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+            }
+
+            if !manager.statusText.isEmpty {
+                Text(manager.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Toggle(AppLanguage.text("开启 HealthKit 自动同步"), isOn: $manager.autoSyncEnabled)
+                .onChange(of: manager.autoSyncEnabled) { _, enabled in
+                    guard enabled, let workspace, workspace.phase == .connected else { return }
+                    Task {
+                        await manager.autoSyncIfNeeded(workspace: workspace)
+                        await onSynced?()
+                    }
+                }
+
+            Button {
+                guard let workspace else { return }
+                Task {
+                    if case .success = await manager.syncTodayStepsNow(workspace: workspace) {
+                        await onSynced?()
+                    }
+                }
+            } label: {
+                HStack {
+                    if manager.isSyncing {
+                        ProgressView().padding(.trailing, 4)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+                    }
+                    Text(AppLanguage.text("立即同步今日步数"))
+                        .fontWeight(.medium)
+                    Spacer()
+                }
+            }
+            .disabled(manager.isSyncing || workspace?.phase != .connected)
+        } header: {
+            Text(AppLanguage.text("HealthKit 步数同步"))
+        }
+    }
+}
+
+@MainActor
+private struct WeRunHistoryAndSettingsSheet: View {
+    var store: DemoStore? = nil
+    let workspace: NativeWorkspace?
+    var initialCoverUrl: String? = nil
+    var championCoverUrl: String? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var history: [WeRunHistoryDayPayload] = []
+    @State private var stepItems: [WeRunStepItemPayload] = []
     @State private var followers: [String] = []
     @State private var coverURL = ""
     @State private var motto = ""
     @State private var followInput = ""
+    @State private var selectedFriendUsername = ""
+    @State private var selectedCoverPhoto: PhotosPickerItem?
+    @State private var localCoverPreviewImage: UIImage?
+    @State private var showManualCoverURL = false
+    @State private var showManualFollowInput = false
     @State private var rankPublic = true
     @State private var loading = false
     @State private var notice: String?
+
+    private var availableFriends: [(id: String, name: String)] {
+        guard let contacts = store?.snapshot.directory?.contacts else { return [] }
+        let own = workspace?.account
+        let followedSet = Set(followers)
+        return contacts.values
+            .filter { c in
+                !c.id.isEmpty
+                    && c.id != own
+                    && !c.id.hasSuffix("@chatroom")
+                    && !c.id.hasSuffix("@openim")
+                    && !c.id.hasPrefix("gh_")
+                    && c.businessKind == nil
+                    && c.isOpenIM != true
+                    && !followedSet.contains(c.id)
+            }
+            .map { (id: $0.id, name: resolvedFriendName($0.id)) }
+            .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+    }
+
+    private var coverPresetURLs: [(label: String, url: String)] {
+        var presets: [(String, String)] = []
+        if let mine = initialCoverUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !mine.isEmpty {
+            presets.append((AppLanguage.text("当前个人封面"), mine))
+        }
+        if let champ = championCoverUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !champ.isEmpty, champ != initialCoverUrl {
+            presets.append((AppLanguage.text("今日冠军封面"), champ))
+        }
+        return presets
+    }
 
     var body: some View {
         NavigationStack {
@@ -3005,8 +4050,47 @@ private struct WeRunHistoryAndSettingsSheet: View {
                     Section { Text(notice).font(.footnote).foregroundStyle(.secondary) }
                 }
 
+                WeRunHealthKitSyncSection(workspace: workspace) {
+                    await loadAll()
+                }
+
+                Section(AppLanguage.text("近期每日步数趋势")) {
+                    if loading && stepItems.isEmpty {
+                        ProgressView(AppLanguage.text("正在加载步数趋势…"))
+                    } else if stepItems.isEmpty {
+                        Text(AppLanguage.text("暂无步数趋势数据")).foregroundStyle(.secondary)
+                    } else {
+                        let recent = Array(stepItems.sorted { $0.timestamp > $1.timestamp }.prefix(14))
+                        let maxStep = max(recent.map(\.step).max() ?? 1, 1)
+                        ForEach(recent) { item in
+                            let ratio = min(1.0, Double(item.step) / Double(maxStep))
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(Date(timeIntervalSince1970: TimeInterval(item.timestamp)), format: .dateTime.month().day())
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(item.step) \(AppLanguage.text("步"))")
+                                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(weRunGreen)
+                                }
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color(.tertiarySystemFill))
+                                        Capsule()
+                                            .fill(weRunGreen.opacity(0.85))
+                                            .frame(width: max(6, geo.size.width * ratio))
+                                    }
+                                }
+                                .frame(height: 6)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
                 Section(AppLanguage.text("历史步数记录")) {
-                    if loading {
+                    if loading && history.isEmpty {
                         ProgressView(AppLanguage.text("正在加载…"))
                     } else if history.isEmpty {
                         Text(AppLanguage.text("暂无历史记录")).foregroundStyle(.secondary)
@@ -3030,7 +4114,35 @@ private struct WeRunHistoryAndSettingsSheet: View {
                 }
 
                 Section(AppLanguage.text("封面与签名")) {
-                    TextField(AppLanguage.text("封面图片 URL"), text: $coverURL)
+                    PhotosPicker(selection: $selectedCoverPhoto, matching: .images) {
+                        Label(AppLanguage.text("从相册选择封面预览"), systemImage: "photo.on.rectangle")
+                    }
+                    if let localCoverPreviewImage {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(uiImage: localCoverPreviewImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(maxWidth: .infinity, maxHeight: 130)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            Text(AppLanguage.text("已选择本地照片预览；微信运动服务端封面更新需提供可访问的图片 URL。"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if !coverPresetURLs.isEmpty {
+                        Picker(AppLanguage.text("使用已有封面"), selection: $coverURL) {
+                            Text(AppLanguage.text("不修改 / 手动指定")).tag("")
+                            ForEach(coverPresetURLs, id: \.url) { preset in
+                                Text(preset.label).tag(preset.url)
+                            }
+                        }
+                    }
+                    DisclosureGroup(AppLanguage.text("粘贴封面图片 URL"), isExpanded: $showManualCoverURL) {
+                        TextField(AppLanguage.text("封面图片 URL (https://...)"), text: $coverURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                    }
                     TextField(AppLanguage.text("运动签名 / 座右铭"), text: $motto)
                     Button(AppLanguage.text("更新封面与签名")) {
                         Task { await updateCover() }
@@ -3042,17 +4154,47 @@ private struct WeRunHistoryAndSettingsSheet: View {
                 }
 
                 Section(AppLanguage.text("运动关注好友")) {
-                    HStack {
-                        TextField(AppLanguage.text("好友微信号"), text: $followInput)
-                        Button(AppLanguage.text("关注")) {
-                            Task { await setFollow(follow: true) }
+                    if availableFriends.isEmpty {
+                        Text(AppLanguage.text("暂无可添加的好友联系人，可通过下方手动输入添加。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        HStack {
+                            Picker(AppLanguage.text("选择好友"), selection: $selectedFriendUsername) {
+                                Text(AppLanguage.text("请选择好友")).tag("")
+                                ForEach(availableFriends, id: \.id) { friend in
+                                    Text(friend.name).tag(friend.id)
+                                }
+                            }
+                            Button(AppLanguage.text("关注")) {
+                                Task { await setFollow(username: selectedFriendUsername, follow: true) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(selectedFriendUsername.isEmpty)
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(followInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+
+                    DisclosureGroup(AppLanguage.text("手动输入微信号"), isExpanded: $showManualFollowInput) {
+                        HStack {
+                            TextField(AppLanguage.text("好友微信号"), text: $followInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button(AppLanguage.text("关注")) {
+                                Task { await setFollow(username: followInput, follow: true) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(followInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+
                     ForEach(Array(followers.enumerated()), id: \.offset) { _, u in
                         HStack {
-                            Text(u)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(resolvedFriendName(u))
+                                if resolvedFriendName(u) != u {
+                                    Text(u).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
                             Spacer()
                             Button(AppLanguage.text("取消关注"), role: .destructive) {
                                 Task { await unfollow(u) }
@@ -3069,8 +4211,34 @@ private struct WeRunHistoryAndSettingsSheet: View {
                     Button(AppLanguage.text("关闭")) { dismiss() }
                 }
             }
-            .task { await loadAll() }
+            .onChange(of: selectedCoverPhoto) { _, item in
+                guard let item else { return }
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self),
+                       let image = UIImage(data: data) {
+                        localCoverPreviewImage = image
+                    }
+                }
+            }
+            .task {
+                if coverURL.isEmpty, let initialCoverUrl, !initialCoverUrl.isEmpty {
+                    coverURL = initialCoverUrl
+                }
+                if let workspace {
+                    await WeRunHealthKitManager.shared.autoSyncIfNeeded(workspace: workspace)
+                }
+                await loadAll()
+            }
         }
+    }
+
+    private func resolvedFriendName(_ uname: String) -> String {
+        if let c = store?.snapshot.directory?.contacts[uname] {
+            if let r = c.remark?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty { return r }
+            if let n = c.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty { return n }
+            if !c.displayName.isEmpty { return c.displayName }
+        }
+        return uname
     }
 
     private func loadAll() async {
@@ -3082,6 +4250,9 @@ private struct WeRunHistoryAndSettingsSheet: View {
         }
         if case .success(let r2) = await workspace.callMobileFeature("werun_ext_action", params: ["op": "followers"]) {
             followers = r2.werunExt?.followers ?? []
+        }
+        if case .success(let r3) = await workspace.callMobileFeature("werun_ext_action", params: ["op": "step_list"]) {
+            stepItems = r3.werunExt?.stepItems ?? []
         }
     }
 
@@ -3105,8 +4276,8 @@ private struct WeRunHistoryAndSettingsSheet: View {
         ])
     }
 
-    private func setFollow(follow: Bool) async {
-        let u = followInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func setFollow(username raw: String, follow: Bool) async {
+        let u = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !u.isEmpty, let workspace, workspace.phase == .connected else { return }
         switch await workspace.callMobileFeature("werun_ext_action", params: [
             "op": "follow",
@@ -3115,6 +4286,7 @@ private struct WeRunHistoryAndSettingsSheet: View {
         ]) {
         case .success:
             followInput = ""
+            selectedFriendUsername = ""
             await loadAll()
         case .failure(let err):
             notice = err.message
@@ -3400,6 +4572,7 @@ struct MyRedPacketCoversPanel: View {
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var queryId = ""
+    @State private var showManualLookup = false
     @State private var storyTarget: RedPacketStoryTarget?
 
     private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
@@ -3407,8 +4580,30 @@ struct MyRedPacketCoversPanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(AppLanguage.text("查询封面故事")).font(.headline)
+                if loading {
+                    ProgressView(AppLanguage.text("正在加载红包封面…")).frame(maxWidth: .infinity)
+                } else if covers.isEmpty {
+                    ContentUnavailableView(
+                        AppLanguage.text("暂无红包封面"),
+                        systemImage: "giftcard",
+                        description: Text(errorMessage ?? AppLanguage.text("当前账号暂无可用红包封面。"))
+                    )
+                } else {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(covers) { cover in
+                            Button {
+                                let resolvedId = (cover.packetId?.isEmpty == false) ? (cover.packetId ?? "") : cover.coverId
+                                storyTarget = RedPacketStoryTarget(packetId: resolvedId, cover: cover)
+                            } label: {
+                                coverCard(cover)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+
+                DisclosureGroup(AppLanguage.text("按红包/封面 ID 查询"), isExpanded: $showManualLookup) {
                     HStack(spacing: 8) {
                         TextField(AppLanguage.text("输入封面/红包 ID"), text: $queryId)
                             .textFieldStyle(.roundedBorder)
@@ -3423,30 +4618,9 @@ struct MyRedPacketCoversPanel: View {
                         .tint(Color(red: 0.8, green: 0.1, blue: 0.1))
                         .disabled(queryId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                    .padding(.top, 6)
                 }
                 .padding(.horizontal)
-
-                if loading {
-                    ProgressView(AppLanguage.text("正在加载红包封面…")).frame(maxWidth: .infinity)
-                } else if covers.isEmpty {
-                    ContentUnavailableView(
-                        AppLanguage.text("暂无红包封面"),
-                        systemImage: "giftcard",
-                        description: Text(errorMessage ?? AppLanguage.text("当前账号暂无可用红包封面。"))
-                    )
-                } else {
-                    LazyVGrid(columns: columns, spacing: 12) {
-                        ForEach(covers) { cover in
-                            Button {
-                                storyTarget = RedPacketStoryTarget(packetId: cover.packetId ?? "", cover: cover)
-                            } label: {
-                                coverCard(cover)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal)
-                }
             }
             .padding(.vertical)
         }
@@ -3553,8 +4727,23 @@ private struct RedPacketCoverDetailSheet: View {
     @State private var loading = false
     @State private var story: RedPacketStoryPayload?
     @State private var errorMessage: String?
-    @State private var manualPacketId: String = ""
+    @State private var manualPacketId: String
+    @State private var showManualLookup = false
     @State private var webURL: URL?
+
+    init(target: RedPacketStoryTarget, workspace: NativeWorkspace?) {
+        self.target = target
+        self.workspace = workspace
+        let prefill = (target.cover?.packetId?.isEmpty == false)
+            ? (target.cover?.packetId ?? "")
+            : (target.packetId.isEmpty ? (target.cover?.coverId ?? "") : target.packetId)
+        _manualPacketId = State(initialValue: prefill)
+    }
+
+    private var hasAutoStoryPacketId: Bool {
+        if let pid = target.cover?.packetId, !pid.isEmpty { return true }
+        return target.cover == nil && !target.packetId.isEmpty
+    }
 
     var body: some View {
         NavigationStack {
@@ -3590,30 +4779,30 @@ private struct RedPacketCoverDetailSheet: View {
                         }
                     }
 
-                    if !target.packetId.isEmpty {
-                        Text(target.packetId)
+                    if hasAutoStoryPacketId {
+                        Text(target.cover?.packetId ?? target.packetId)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     } else {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(AppLanguage.text("输入红包编号查询封面故事"))
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                TextField(AppLanguage.text("输入封面/红包 ID"), text: $manualPacketId)
-                                    .textFieldStyle(.roundedBorder)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                Button(AppLanguage.text("查询")) {
-                                    let pid = manualPacketId.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard !pid.isEmpty else { return }
-                                    Task { await loadStory(packetId: pid) }
+                        DisclosureGroup(AppLanguage.text("按红包/封面 ID 查询"), isExpanded: $showManualLookup) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    TextField(AppLanguage.text("输入封面/红包 ID"), text: $manualPacketId)
+                                        .textFieldStyle(.roundedBorder)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                    Button(AppLanguage.text("查询")) {
+                                        let pid = manualPacketId.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        guard !pid.isEmpty else { return }
+                                        Task { await loadStory(packetId: pid) }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(Color(red: 0.82, green: 0.12, blue: 0.12))
+                                    .disabled(manualPacketId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || loading)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(Color(red: 0.82, green: 0.12, blue: 0.12))
-                                .disabled(manualPacketId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || loading)
                             }
+                            .padding(.top, 6)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -3623,7 +4812,7 @@ private struct RedPacketCoverDetailSheet: View {
                     } else if let errorMessage {
                         VStack(spacing: 8) {
                             Text(errorMessage).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
-                            let retryId = target.packetId.isEmpty ? manualPacketId.trimmingCharacters(in: .whitespacesAndNewlines) : target.packetId
+                            let retryId = hasAutoStoryPacketId ? (target.cover?.packetId ?? target.packetId) : manualPacketId.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !retryId.isEmpty {
                                 Button(AppLanguage.text("重试")) { Task { await loadStory(packetId: retryId) } }
                                     .buttonStyle(.bordered)
@@ -3631,7 +4820,7 @@ private struct RedPacketCoverDetailSheet: View {
                         }
                     } else if let story {
                         storyView(story)
-                    } else if !target.packetId.isEmpty {
+                    } else if hasAutoStoryPacketId {
                         Text(AppLanguage.text("该封面暂无故事")).foregroundStyle(.secondary)
                     }
                 }
@@ -3648,7 +4837,9 @@ private struct RedPacketCoverDetailSheet: View {
                 WeChatWebViewerSheet(initialURL: url, workspace: workspace)
             }
             .task {
-                if !target.packetId.isEmpty {
+                if let pid = target.cover?.packetId, !pid.isEmpty {
+                    await loadStory(packetId: pid)
+                } else if target.cover == nil && !target.packetId.isEmpty {
                     await loadStory(packetId: target.packetId)
                 }
             }

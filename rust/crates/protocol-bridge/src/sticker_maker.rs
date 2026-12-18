@@ -3,7 +3,10 @@
 //! can be passed separately to send or Saved.
 use anyhow::{ensure, Result};
 use serde::Deserialize;
-use wechat_media::{prepare_sticker_image, StickerImageOptions, StickerTrim};
+use std::io::Write;
+use wechat_media::{
+    prepare_sticker_file_keeping_png, prepare_sticker_image, StickerImageOptions, StickerTrim,
+};
 
 pub(crate) const MAX_SOURCE: usize = 12 * 1024 * 1024;
 
@@ -30,15 +33,23 @@ pub(crate) fn prepare(data: &[u8], mut options: MakerOptions) -> Result<Vec<u8>>
             <= 80_000_000,
         "Source exceeds mobile image budget"
     );
-    let prepared = prepare_sticker_image(
-        data,
-        &StickerImageOptions {
-            fit: true,
-            max_edge: Some(options.edge),
-            trim: options.trim.take(),
-            fps: None,
-        },
-    )?;
+    let sticker_opts = StickerImageOptions {
+        fit: true,
+        max_edge: Some(options.edge),
+        trim: options.trim.take(),
+        fps: None,
+    };
+    let prepared = if inspected.content_type == "image/png" && inspected.frames == 1 {
+        let mut temp = tempfile::Builder::new()
+            .prefix("xm_sticker_")
+            .suffix(".png")
+            .tempfile()?;
+        temp.write_all(data)?;
+        temp.as_file().sync_data()?;
+        prepare_sticker_file_keeping_png(temp.path(), &sticker_opts, || Ok(()))?
+    } else {
+        prepare_sticker_image(data, &sticker_opts)?
+    };
     ensure!(
         crate::stickers::valid_prepared(&prepared),
         "Output exceeds mobile sticker budget"
@@ -75,7 +86,7 @@ mod tests {
                 meta.height,
                 meta.frames
             ),
-            ("image/gif", 240, 120, 1)
+            ("image/png", 240, 120, 1)
         );
         let one = crate::stickers::builtin(0).unwrap();
         assert_eq!(

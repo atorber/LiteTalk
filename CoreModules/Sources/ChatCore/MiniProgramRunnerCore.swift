@@ -83,7 +83,7 @@ public struct MiniProgramReferrerInfo: Codable, Equatable, Sendable {
 /// Complete launch context carried from WeChat chat/moments cards or manual launcher into the Mini Program runner.
 public struct MiniProgramLaunchInfo: Codable, Equatable, Identifiable, Sendable {
     public var id: String {
-        let base = appId.isEmpty ? (username ?? "unknown") : appId
+        let base = appId.isEmpty ? (username ?? shortLink ?? "unknown") : appId
         return "\(base)::\(pagePath ?? "")::\(scene)"
     }
 
@@ -107,6 +107,7 @@ public struct MiniProgramLaunchInfo: Codable, Equatable, Identifiable, Sendable 
     public var accountDisplayName: String?
     public var localWxapkgBase64: String?
     public var isBuiltInDemo: Bool
+    public var shortLink: String?
 
     public init(
         appId: String = "",
@@ -128,7 +129,8 @@ public struct MiniProgramLaunchInfo: Codable, Equatable, Identifiable, Sendable 
         accountUsername: String? = nil,
         accountDisplayName: String? = nil,
         localWxapkgBase64: String? = nil,
-        isBuiltInDemo: Bool = false
+        isBuiltInDemo: Bool = false,
+        shortLink: String? = nil
     ) {
         self.appId = appId
         self.username = username
@@ -150,6 +152,7 @@ public struct MiniProgramLaunchInfo: Codable, Equatable, Identifiable, Sendable 
         self.accountDisplayName = accountDisplayName
         self.localWxapkgBase64 = localWxapkgBase64
         self.isBuiltInDemo = isBuiltInDemo
+        self.shortLink = shortLink
     }
 
     public var displayTitle: String {
@@ -2883,6 +2886,7 @@ public struct MiniProgramRunnerView: View {
     public var onOpenWebURL: ((URL) -> Void)?
     public var onOpenOfficialAccount: ((String) -> Void)?
     public var onReturnExtraData: (@MainActor ([String: Any]) -> Void)?
+    public var onMinimize: (() -> Void)?
     public var onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -2914,6 +2918,7 @@ public struct MiniProgramRunnerView: View {
         onOpenWebURL: ((URL) -> Void)? = nil,
         onOpenOfficialAccount: ((String) -> Void)? = nil,
         onReturnExtraData: (@MainActor ([String: Any]) -> Void)? = nil,
+        onMinimize: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.launch = launch
@@ -2931,6 +2936,7 @@ public struct MiniProgramRunnerView: View {
         self.onOpenWebURL = onOpenWebURL
         self.onOpenOfficialAccount = onOpenOfficialAccount
         self.onReturnExtraData = onReturnExtraData
+        self.onMinimize = onMinimize
         self.onDismiss = onDismiss
         self._state = State(initialValue: MiniProgramRuntimeState(launch: launch))
     }
@@ -4126,6 +4132,13 @@ public struct MiniProgramRunnerView: View {
                         } label: {
                             Label("分享到朋友圈", systemImage: "circle.hexagongrid")
                         }
+                    }
+                }
+                if let onMinimize {
+                    Button {
+                        onMinimize()
+                    } label: {
+                        Label("浮窗", systemImage: "rectangle.stack.badge.plus")
                     }
                 }
                 Button {
@@ -5610,10 +5623,15 @@ private final class MiniProgramObserverCoordinator {
         })
         tokens.append(nc.addObserver(forName: UIApplication.userDidTakeScreenshotNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.dualCoordinator?.notifyServiceEvent(event: "onUserCaptureScreen", paramsJSON: "{}")
-                _ = try? await self?.webView?.evaluateJavaScript(
-                    "window.__wxNativeUserCaptureScreen && window.__wxNativeUserCaptureScreen({});"
-                )
+                guard let self else { return }
+                if self.dualCoordinator?.userCaptureScreenExplicitSetting == nil {
+                    self.dualCoordinator?.notifyServiceEvent(event: "onUserCaptureScreen", paramsJSON: "{}")
+                }
+                if self.dualCoordinator?.userCaptureScreenExplicitSetting != false {
+                    _ = try? await self.webView?.evaluateJavaScript(
+                        "window.__wxNativeUserCaptureScreen && window.__wxNativeUserCaptureScreen({});"
+                    )
+                }
             }
         })
         #endif

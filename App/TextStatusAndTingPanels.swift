@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import SwiftUI
 
 @MainActor
@@ -23,6 +24,17 @@ struct TextStatusPanel: View {
     @State private var statusMessage: String?
     @State private var likedUsers: [TextStatusLikedUserPayload] = []
     @State private var loadingLikes = false
+    @State private var filterSameStatusOnly = false
+    @State private var selectedBackgroundId = "text_state_default_image_2"
+    @State private var draftPoiName = ""
+
+    private static let backgroundPresets: [(id: String, name: String, color: Color)] = [
+        ("text_state_default_image_1", "静谧蓝", Color(red: 0.24, green: 0.49, blue: 0.78)),
+        ("text_state_default_image_2", "薄荷绿", Color(red: 0.12, green: 0.67, blue: 0.56)),
+        ("text_state_default_image_3", "暖暮橙", Color(red: 0.90, green: 0.52, blue: 0.24)),
+        ("text_state_default_image_4", "烟霞紫", Color(red: 0.56, green: 0.39, blue: 0.76)),
+        ("text_state_default_image_5", "极简灰", Color(red: 0.36, green: 0.40, blue: 0.46)),
+    ]
 
     private static let fallbackIcons: [TextStatusIconPayload] = [
         .init(iconId: "1010", label: "美滋滋", groupName: "心情"),
@@ -305,17 +317,47 @@ struct TextStatusPanel: View {
         let items = friendStatuses.filter(\.isActive)
         if !items.isEmpty {
             let chats = directChatsById
+            let ownIconId = ownStatusToShow?.iconId
+            let sameStatusItems = ownIconId.map { oid in items.filter { $0.iconId == oid } } ?? []
+            let displayedItems = (filterSameStatusOnly && !sameStatusItems.isEmpty) ? sameStatusItems : items
             VStack(alignment: .leading, spacing: 10) {
-                Text(AppLanguage.text("朋友的状态"))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
+                HStack(spacing: 8) {
+                    Text(AppLanguage.text("朋友的状态"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if !sameStatusItems.isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                filterSameStatusOnly.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: filterSameStatusOnly ? "sparkles" : "person.2.fill")
+                                    .font(.caption2)
+                                Text(AppLanguage.text("\(sameStatusItems.count) 位好友与你同状态"))
+                                    .font(.caption.weight(.medium))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                filterSameStatusOnly ? Color.teal : Color.teal.opacity(0.14),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(filterSameStatusOnly ? .white : .teal)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 4)
+
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
-                        ForEach(items) { item in
+                        ForEach(displayedItems) { item in
                             let profile = store?.snapshot.directory?.contacts[item.username]
                             let name = profile?.displayName ?? item.username
                             let style = symbolAndColor(for: item.label, iconId: item.iconId)
+                            let isSame = ownIconId != nil && item.iconId == ownIconId
                             Button {
                                 selectedFriendStatus = item
                             } label: {
@@ -333,8 +375,18 @@ struct TextStatusPanel: View {
                                             .background(style.1, in: Circle())
                                             .overlay(Circle().stroke(Color(.systemGroupedBackground), lineWidth: 2))
                                     }
+                                    .overlay {
+                                        if isSame {
+                                            Circle()
+                                                .stroke(Color.teal, lineWidth: 2)
+                                                .frame(width: 52, height: 52)
+                                        }
+                                    }
                                     Text(name).font(.caption).lineLimit(1).foregroundStyle(.primary)
-                                    Text(item.label).font(.caption2).lineLimit(1).foregroundStyle(.secondary)
+                                    Text(item.label)
+                                        .font(.caption2)
+                                        .lineLimit(1)
+                                        .foregroundStyle(isSame ? Color.teal : .secondary)
                                 }
                                 .frame(width: 76)
                             }
@@ -462,6 +514,48 @@ struct TextStatusPanel: View {
 
             TextField(AppLanguage.text("此刻的想法（可选，最多 140 字）"), text: $draftText)
                 .textFieldStyle(.roundedBorder)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(AppLanguage.text("状态背景"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(Self.backgroundPresets, id: \.id) { preset in
+                            let isSelected = selectedBackgroundId == preset.id
+                            Button {
+                                selectedBackgroundId = preset.id
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(preset.color)
+                                        .frame(width: 14, height: 14)
+                                    Text(preset.name)
+                                        .font(.caption)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    isSelected ? preset.color.opacity(0.18) : Color(.tertiarySystemFill),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().stroke(isSelected ? preset.color : .clear, lineWidth: 1.2)
+                                )
+                                .foregroundStyle(isSelected ? preset.color : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "mappin.and.ellipse")
+                    .foregroundStyle(.secondary)
+                TextField(AppLanguage.text("所在位置（可选，如：咖啡馆 / 外滩）"), text: $draftPoiName)
+                    .textFieldStyle(.roundedBorder)
+            }
 
             HStack {
                 Button(AppLanguage.text("设个状态")) {
@@ -658,6 +752,7 @@ struct TextStatusPanel: View {
 
     private func publish() async {
         let desc = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let poi = draftPoiName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let workspace, workspace.phase == .connected else {
             histories.insert(
                 TextStatusRecordPayload(
@@ -671,22 +766,29 @@ struct TextStatusPanel: View {
                 at: 0
             )
             draftText = ""
+            draftPoiName = ""
             statusMessage = AppLanguage.text("离线演示：已添加到本地状态预览")
             return
         }
         busy = true
         defer { busy = false }
-        let res = await workspace.callMobileFeature("text_status_publish", params: [
+        var params: [String: Any] = [
             "icon_id": selectedIconId,
             "icon_label": resolvedIconLabel(forIconId: selectedIconId),
             "description": desc,
-        ])
+            "background_id": selectedBackgroundId,
+        ]
+        if !poi.isEmpty {
+            params["poi_name"] = poi
+        }
+        let res = await workspace.callMobileFeature("text_status_publish", params: params)
         switch res {
         case .success(let reply):
             if let sid = reply.textStatus?.publishedStatusId, !sid.isEmpty {
                 activeStatusId = sid
             }
             draftText = ""
+            draftPoiName = ""
             statusMessage = AppLanguage.text("微信状态已更新")
             await load()
         case .failure(let err):
@@ -803,8 +905,224 @@ enum TingPlayMode: CaseIterable {
     }
 }
 
+enum TingSleepTimerOption: Equatable, Hashable, Identifiable {
+    case off
+    case minutes(Int)
+    case endOfTrack
+
+    static let allOptions: [TingSleepTimerOption] = [
+        .off,
+        .minutes(10),
+        .minutes(15),
+        .minutes(30),
+        .minutes(60),
+        .endOfTrack,
+    ]
+
+    var id: String {
+        switch self {
+        case .off: return "off"
+        case .minutes(let m): return "m_\(m)"
+        case .endOfTrack: return "end_of_track"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .off: return AppLanguage.text("关闭")
+        case .minutes(let m): return AppLanguage.text("\(m) 分钟")
+        case .endOfTrack: return AppLanguage.text("播完当前")
+        }
+    }
+}
+
+@MainActor
+final class TingOfflineCacheManager: ObservableObject {
+    static let shared = TingOfflineCacheManager()
+
+    struct CachedTrackEntry: Codable, Identifiable, Equatable {
+        var id: String { listenId }
+        let listenId: String
+        let title: String
+        let author: String
+        let coverUrl: String?
+        let durationMs: UInt32
+        let fileName: String
+        let fileSizeBytes: Int64
+        let cachedAt: TimeInterval
+
+        var asTrackPayload: TingTrackPayload {
+            TingTrackPayload(
+                listenId: listenId,
+                title: title,
+                author: author,
+                coverUrl: coverUrl,
+                audioUrl: nil,
+                durationMs: durationMs,
+                categoryId: nil
+            )
+        }
+    }
+
+    @Published private(set) var entries: [CachedTrackEntry] = []
+    @Published private(set) var downloadingIds: Set<String> = []
+    @Published var statusNotice: String?
+
+    private let cacheDirectory: URL
+    private let indexURL: URL
+
+    private init() {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("TingOffline", isDirectory: true)
+        self.cacheDirectory = dir
+        self.indexURL = dir.appendingPathComponent("index.json")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        loadIndex()
+    }
+
+    func isCached(_ listenId: String) -> Bool {
+        localFileURL(for: listenId) != nil
+    }
+
+    func localFileURL(for listenId: String) -> URL? {
+        guard !listenId.isEmpty,
+              let entry = entries.first(where: { $0.listenId == listenId }) else { return nil }
+        let url = cacheDirectory.appendingPathComponent(entry.fileName)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    var totalCachedBytes: Int64 {
+        entries.reduce(0) { $0 + $1.fileSizeBytes }
+    }
+
+    func download(track: TingTrackPayload, workspace: NativeWorkspace?) async {
+        guard !track.listenId.isEmpty, !downloadingIds.contains(track.listenId) else { return }
+        if isCached(track.listenId) {
+            statusNotice = AppLanguage.text("该曲目已离线缓存")
+            return
+        }
+        downloadingIds.insert(track.listenId)
+        defer { downloadingIds.remove(track.listenId) }
+
+        var remoteURLString = track.audioUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (remoteURLString == nil || remoteURLString?.isEmpty == true),
+           let workspace, workspace.phase == .connected {
+            if case .success(let reply) = await workspace.callMobileFeature("ting_action", params: [
+                "op": "play",
+                "listen_id": track.listenId,
+                "item_type": track.itemType ?? 0,
+                "title": track.title,
+                "author": track.author,
+                "web_url": track.webUrl ?? "",
+            ]) {
+                remoteURLString = reply.ting?.playInfo?.playUrl
+            }
+        }
+
+        guard let urlStr = remoteURLString, !urlStr.isEmpty, let remoteURL = URL(string: urlStr) else {
+            statusNotice = AppLanguage.text("未获取到可下载的音频地址")
+            return
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            let (tmpURL, response) = try await URLSession.shared.download(from: remoteURL)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                statusNotice = AppLanguage.text("离线缓存失败（HTTP \(http.statusCode)）")
+                return
+            }
+            let ext = Self.resolvedExtension(from: remoteURL, mimeType: response.mimeType)
+            let fileName = "\(Self.safeId(track.listenId)).\(ext)"
+            let destURL = cacheDirectory.appendingPathComponent(fileName)
+            if FileManager.default.fileExists(atPath: destURL.path) {
+                try? FileManager.default.removeItem(at: destURL)
+            }
+            try FileManager.default.moveItem(at: tmpURL, to: destURL)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+            entries.removeAll { $0.listenId == track.listenId }
+            entries.insert(
+                CachedTrackEntry(
+                    listenId: track.listenId,
+                    title: track.title,
+                    author: track.author,
+                    coverUrl: track.coverUrl,
+                    durationMs: track.durationMs,
+                    fileName: fileName,
+                    fileSizeBytes: size,
+                    cachedAt: Date().timeIntervalSince1970
+                ),
+                at: 0
+            )
+            saveIndex()
+            statusNotice = AppLanguage.text("已离线缓存：\(track.title)")
+        } catch {
+            statusNotice = AppLanguage.text("离线缓存失败：\(error.localizedDescription)")
+        }
+    }
+
+    func remove(listenId: String) {
+        if let entry = entries.first(where: { $0.listenId == listenId }) {
+            let fileURL = cacheDirectory.appendingPathComponent(entry.fileName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        entries.removeAll { $0.listenId == listenId }
+        saveIndex()
+    }
+
+    func clearAll() {
+        for entry in entries {
+            let fileURL = cacheDirectory.appendingPathComponent(entry.fileName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        entries.removeAll()
+        saveIndex()
+    }
+
+    private func loadIndex() {
+        guard let data = try? Data(contentsOf: indexURL),
+              let decoded = try? JSONDecoder().decode([CachedTrackEntry].self, from: data) else {
+            return
+        }
+        entries = decoded.filter {
+            FileManager.default.fileExists(atPath: cacheDirectory.appendingPathComponent($0.fileName).path)
+        }
+    }
+
+    private func saveIndex() {
+        if let data = try? JSONEncoder().encode(entries) {
+            try? data.write(to: indexURL, options: .atomic)
+        }
+    }
+
+    private static func safeId(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let prefix = String(cleaned.prefix(32))
+        let digest = SHA256.hash(data: Data(raw.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        return prefix.isEmpty ? digest : "\(prefix)_\(digest)"
+    }
+
+    private static func resolvedExtension(from url: URL, mimeType: String?) -> String {
+        let pathExt = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["m4a", "mp3", "aac", "wav", "flac", "ogg", "mp4"].contains(pathExt) {
+            return pathExt
+        }
+        if let mime = mimeType?.lowercased() {
+            if mime.contains("mpeg") { return "mp3" }
+            if mime.contains("aac") { return "aac" }
+            if mime.contains("wav") { return "wav" }
+            if mime.contains("flac") { return "flac" }
+        }
+        return "m4a"
+    }
+}
+
 @MainActor
 final class TingAudioPlayerController: ObservableObject {
+    static let shared = TingAudioPlayerController()
     @Published var currentTrack: TingTrackPayload?
     @Published var queue: [TingTrackPayload] = []
     @Published var currentIndex: Int = 0
@@ -814,17 +1132,110 @@ final class TingAudioPlayerController: ObservableObject {
     @Published var duration: Double = 0
     @Published var lyricText: String?
     @Published var lyricLines: [TingLyricLine] = []
+    @Published var translateLyricText: String?
+    @Published var translateLyricLines: [TingLyricLine] = []
     @Published var statusNotice: String?
     @Published var tryWording: String?
     @Published var likedListenIds: Set<String> = []
     @Published var playlistListenIds: Set<String> = []
+    @Published var starredListenIds: Set<String>
     @Published var showFullPlayer: Bool = false
     @Published var playMode: TingPlayMode = .sequence
+    @Published var sleepTimerOption: TingSleepTimerOption = .off
+    @Published var sleepRemainingSeconds: Int = 0
+    @Published var playbackRate: Float = 1.0
+    @Published var autoPlayRecommend: Bool = true
+    @Published var userConfig: TingUserConfigPayload?
+    @Published var syncItems: [TingSyncItemPayload] = []
+    @Published var syncBufferBase64: String?
+    @Published var isMiniOverlayHidden: Bool = false
+    @Published var lastResolvedAudioURL: String?
 
+    private static let starredDefaultsKey = "litetalk.ting.starredListenIds"
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var sleepTimerTask: Task<Void, Never>?
     private var playRequestToken = UUID()
+
+    init() {
+        let saved = UserDefaults.standard.stringArray(forKey: Self.starredDefaultsKey) ?? []
+        self.starredListenIds = Set(saved)
+    }
+
+    var sleepTimerStatusText: String? {
+        switch sleepTimerOption {
+        case .off:
+            return nil
+        case .endOfTrack:
+            return AppLanguage.text("播完本首")
+        case .minutes:
+            let mins = sleepRemainingSeconds / 60
+            let secs = sleepRemainingSeconds % 60
+            return String(format: "%02d:%02d", mins, secs)
+        }
+    }
+
+    func setSleepTimer(_ option: TingSleepTimerOption) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimerOption = option
+        switch option {
+        case .off, .endOfTrack:
+            sleepRemainingSeconds = 0
+        case .minutes(let minutes):
+            sleepRemainingSeconds = max(1, minutes * 60)
+            sleepTimerTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled, let self else { return }
+                    if self.sleepRemainingSeconds > 1 {
+                        self.sleepRemainingSeconds -= 1
+                    } else {
+                        self.sleepRemainingSeconds = 0
+                        self.sleepTimerOption = .off
+                        self.player?.pause()
+                        self.isPlaying = false
+                        self.statusNotice = AppLanguage.text("睡眠定时已到，已暂停播放")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    func isStarred(_ track: TingTrackPayload) -> Bool {
+        !track.listenId.isEmpty && starredListenIds.contains(track.listenId)
+    }
+
+    func toggleStar(track: TingTrackPayload, workspace: NativeWorkspace?) async {
+        guard !track.listenId.isEmpty else { return }
+        let nextStar = !starredListenIds.contains(track.listenId)
+        if let workspace, workspace.phase == .connected {
+            switch await workspace.callMobileFeature("ting_advanced_action", params: [
+                "op": "star",
+                "listen_id": track.listenId,
+                "cancel": !nextStar,
+            ]) {
+            case .success:
+                updateStarredState(listenId: track.listenId, starred: nextStar)
+            case .failure(let err):
+                statusNotice = err.message
+            }
+        } else {
+            updateStarredState(listenId: track.listenId, starred: nextStar)
+        }
+    }
+
+    func updateStarredState(listenId: String, starred: Bool) {
+        guard !listenId.isEmpty else { return }
+        if starred {
+            starredListenIds.insert(listenId)
+        } else {
+            starredListenIds.remove(listenId)
+        }
+        UserDefaults.standard.set(Array(starredListenIds), forKey: Self.starredDefaultsKey)
+    }
 
     var activeLyricIndex: Int? {
         guard !lyricLines.isEmpty else { return nil }
@@ -864,19 +1275,22 @@ final class TingAudioPlayerController: ObservableObject {
         duration = Double(track.durationMs) / 1000.0
         lyricText = nil
         lyricLines = []
+        translateLyricText = nil
+        translateLyricLines = []
         statusNotice = nil
         tryWording = nil
         isResolvingUrl = true
 
         Task { [weak self] in
             guard let self else { return }
-            var resolvedUrlStr: String?
+            let cachedURL = TingOfflineCacheManager.shared.localFileURL(for: track.listenId)
+            var resolvedUrlStr: String? = cachedURL?.absoluteString
             var resolvedTryWording: String?
             var resolvedUnplayable: String?
             var resolvedDurationMs = track.durationMs
             var resolvedTtsText: String?
 
-            if let workspace, workspace.phase == .connected, !track.listenId.isEmpty {
+            if cachedURL == nil, let workspace, workspace.phase == .connected, !track.listenId.isEmpty {
                 let res = await workspace.callMobileFeature("ting_action", params: [
                     "op": "play",
                     "listen_id": track.listenId,
@@ -919,13 +1333,16 @@ final class TingAudioPlayerController: ObservableObject {
                 Task { await loadLyrics(for: track, token: token, workspace: workspace) }
             }
 
-            guard let urlStr = resolvedUrlStr, let url = URL(string: urlStr) else {
+            let playbackURL = cachedURL ?? resolvedUrlStr.flatMap(URL.init(string:))
+            guard let url = playbackURL else {
                 isPlaying = false
                 statusNotice = resolvedUnplayable ?? AppLanguage.text("未能获取到可播放音频地址")
                 return
             }
 
-            statusNotice = resolvedUnplayable
+            statusNotice = cachedURL != nil ? AppLanguage.text("离线缓存播放中") : resolvedUnplayable
+            lastResolvedAudioURL = url.absoluteString
+            isMiniOverlayHidden = false
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try? AVAudioSession.sharedInstance().setActive(true)
 
@@ -954,8 +1371,18 @@ final class TingAudioPlayerController: ObservableObject {
             ) { [weak self] _ in
                 guard let self else { return }
                 Task { @MainActor in
-                    if self.playMode == .singleLoop, let current = self.currentTrack {
+                    if self.sleepTimerOption == .endOfTrack {
+                        self.sleepTimerOption = .off
+                        self.sleepRemainingSeconds = 0
+                        self.player?.pause()
+                        self.isPlaying = false
+                        self.statusNotice = AppLanguage.text("播完当前曲目，已自动暂停")
+                    } else if self.playMode == .singleLoop, let current = self.currentTrack {
                         self.startPlayback(for: current, workspace: workspace)
+                    } else if self.playMode == .sequence,
+                              self.autoPlayRecommend,
+                              self.currentIndex + 1 >= self.queue.count {
+                        await self.fetchRecommendedNextAndPlay(workspace: workspace)
                     } else {
                         self.playNext(workspace: workspace)
                     }
@@ -963,6 +1390,9 @@ final class TingAudioPlayerController: ObservableObject {
             }
 
             avPlayer.play()
+            if abs(playbackRate - 1.0) > 0.01 {
+                avPlayer.rate = playbackRate
+            }
             isPlaying = true
         }
     }
@@ -978,11 +1408,16 @@ final class TingAudioPlayerController: ObservableObject {
                 lyricText = text
                 lyricLines = parseTingLyrics(text)
             }
+            if let trans = reply.ting?.translateLyric, !trans.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                translateLyricText = trans
+                translateLyricLines = parseTingLyrics(trans)
+            }
         }
     }
 
     func togglePlayPause(workspace: NativeWorkspace?) {
         guard let track = currentTrack else { return }
+        isMiniOverlayHidden = false
         if player == nil {
             startPlayback(for: track, workspace: workspace)
         } else if isPlaying {
@@ -990,15 +1425,117 @@ final class TingAudioPlayerController: ObservableObject {
             isPlaying = false
         } else {
             player?.play()
+            if abs(playbackRate - 1.0) > 0.01 {
+                player?.rate = playbackRate
+            }
             isPlaying = true
         }
     }
 
     func seek(to seconds: Double) {
         guard let player else { return }
-        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        let clamped = duration > 0 ? min(max(0, seconds), duration) : max(0, seconds)
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: target)
-        currentTime = max(0, seconds)
+        currentTime = clamped
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        let clamped = min(max(rate, 0.5), 2.0)
+        playbackRate = clamped
+        if isPlaying {
+            player?.rate = clamped
+        }
+    }
+
+    func skip(by seconds: Double) {
+        seek(to: currentTime + seconds)
+    }
+
+    func seekToLyric(_ line: TingLyricLine) {
+        guard let t = line.time else { return }
+        seek(to: max(0, t))
+        if !isPlaying {
+            player?.play()
+            if abs(playbackRate - 1.0) > 0.01 {
+                player?.rate = playbackRate
+            }
+            isPlaying = true
+        }
+    }
+
+    func fetchRecommendedNextAndPlay(workspace: NativeWorkspace?) async {
+        guard let workspace, workspace.phase == .connected, let cur = currentTrack else {
+            playNext(workspace: workspace)
+            return
+        }
+        var params: [String: Any] = [
+            "op": "recommend_next",
+            "listen_id": cur.listenId,
+        ]
+        if let cid = cur.categoryId, !cid.isEmpty {
+            params["category_id"] = cid
+        }
+        if case .success(let reply) = await workspace.callMobileFeature("ting_action", params: params),
+           let more = reply.ting?.tracks,
+           !more.isEmpty {
+            let existing = Set(queue.map(\.listenId))
+            let fresh = more.filter { !$0.listenId.isEmpty && !existing.contains($0.listenId) }
+            if let nextTrack = fresh.first ?? more.first {
+                queue.append(contentsOf: fresh.isEmpty ? [nextTrack] : fresh)
+                if let idx = queue.firstIndex(where: { $0.id == nextTrack.id }) {
+                    currentIndex = idx
+                    startPlayback(for: queue[idx], workspace: workspace)
+                    return
+                }
+            }
+        }
+        playNext(workspace: workspace)
+    }
+
+    func syncFromServer(workspace: NativeWorkspace?) async {
+        guard let workspace, workspace.phase == .connected else { return }
+        var params: [String: Any] = ["op": "sync"]
+        if let syncBufferBase64, !syncBufferBase64.isEmpty {
+            params["session_buffer_base64"] = syncBufferBase64
+        }
+        if case .success(let reply) = await workspace.callMobileFeature("ting_action", params: params),
+           let ting = reply.ting {
+            if let items = ting.syncItems, !items.isEmpty {
+                syncItems = items
+            }
+            if let buf = ting.syncBufferBase64, !buf.isEmpty {
+                syncBufferBase64 = buf
+            }
+        }
+    }
+
+    func loadUserConfig(workspace: NativeWorkspace?) async {
+        guard let workspace, workspace.phase == .connected else { return }
+        if case .success(let reply) = await workspace.callMobileFeature("ting_action", params: ["op": "get_user_config"]),
+           let cfg = reply.ting?.userConfig {
+            userConfig = cfg
+        }
+    }
+
+    func saveUserConfig(_ cfg: TingUserConfigPayload, workspace: NativeWorkspace?) async {
+        userConfig = cfg
+        guard let workspace, workspace.phase == .connected else { return }
+        let dict: [String: Any] = [
+            "isPersonalizedRecommend": cfg.isPersonalizedRecommend,
+            "isAutoPlayRelateVideo": cfg.isAutoPlayRelateVideo,
+            "isShowInDropdown": cfg.isShowInDropdown,
+            "useSqUrlInMobileNetwork": cfg.useSqUrlInMobileNetwork,
+            "isSharedListenRadioVisibleToFriend": cfg.isSharedListenRadioVisibleToFriend,
+        ]
+        if case .success(let reply) = await workspace.callMobileFeature("ting_action", params: [
+            "op": "set_user_config",
+            "user_config": dict,
+        ]) {
+            if let msg = reply.ting?.toastMessage {
+                statusNotice = msg
+            }
+        }
     }
 
     func playNext(workspace: NativeWorkspace?) {
@@ -1054,11 +1591,18 @@ final class TingAudioPlayerController: ObservableObject {
     func addToLaterPlaylist(track: TingTrackPayload, workspace: NativeWorkspace?) async {
         guard let workspace, workspace.phase == .connected, !track.listenId.isEmpty else { return }
         let added = playlistListenIds.contains(track.listenId)
-        switch await workspace.callMobileFeature("ting_action", params: [
-            "op": "add_to_playlist",
+        var params: [String: Any] = [
+            "op": "modify_listen_later",
             "listen_id": track.listenId,
             "cancel_like": added,
-        ]) {
+            "item_type": track.itemType ?? 0,
+            "title": track.title,
+            "author": track.author,
+        ]
+        if let web = track.webUrl, !web.isEmpty {
+            params["web_url"] = web
+        }
+        switch await workspace.callMobileFeature("ting_action", params: params) {
         case .success:
             if added {
                 playlistListenIds.remove(track.listenId)
@@ -1078,6 +1622,10 @@ final class TingAudioPlayerController: ObservableObject {
 
     func stopAndCleanup() {
         playRequestToken = UUID()
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimerOption = .off
+        sleepRemainingSeconds = 0
         cleanupPlayerOnly()
         isPlaying = false
     }
@@ -1338,11 +1886,31 @@ private struct TingSquareCardView: View {
 }
 
 @MainActor
+private enum TingChannelTab: Int, CaseIterable, Identifiable {
+    case music = 0
+    case audio = 1
+    case mine = 2
+    case search = 3
+    var id: Int { rawValue }
+}
+
+private struct TingIndexedRow<Value>: Identifiable {
+    let id: String
+    let index: Int
+    let value: Value
+}
+
 struct TingAudioHubPanel: View {
     let workspace: NativeWorkspace?
+    var store: DemoStore? = nil
 
-    @StateObject private var player = TingAudioPlayerController()
-    @State private var tab = 0 // 0=音乐, 1=音频, 2=我的, 3=搜索
+    @ObservedObject private var player = TingAudioPlayerController.shared
+    @State private var tab: TingChannelTab = .music
+    @State private var prevNonSearchTab: TingChannelTab = .music
+    @State private var showSettingsSheet = false
+    @State private var suggestions: [String] = []
+    @State private var suggestTask: Task<Void, Never>? = nil
+    @State private var tingSearchHistory: [String] = UserDefaults.standard.stringArray(forKey: "xm.ting.searchHistory") ?? []
     @State private var musicSections: [TingSectionPayload] = []
     @State private var musicTracks: [TingTrackPayload] = []
     @State private var audioSections: [TingSectionPayload] = []
@@ -1352,9 +1920,8 @@ struct TingAudioHubPanel: View {
     @State private var searchType = 1
     @State private var searchSections: [TingSectionPayload] = []
     @State private var searchTracks: [TingTrackPayload] = []
-    @State private var loadingTabs: Set<Int> = []
-    @State private var errorByTab: [Int: String] = [:]
-    @State private var tabLoadTask: Task<Void, Never>? = nil
+    @State private var loadingTabs: Set<TingChannelTab> = []
+    @State private var errorByTab: [TingChannelTab: String] = [:]
     @State private var activeCard: TingCardPayload?
     @State private var showCreateAlbum = false
     @State private var newAlbumName = ""
@@ -1365,68 +1932,13 @@ struct TingAudioHubPanel: View {
     @State private var searchHasMore = false
     @State private var searchBuf: String?
     @State private var loadingMore = false
+    @State private var showOfflineCacheSheet = false
+    @ObservedObject private var offlineCache = TingOfflineCacheManager.shared
 
     var body: some View {
         let isCurrentLoading = loadingTabs.contains(tab)
         let currentError = errorByTab[tab]
         VStack(spacing: 0) {
-            tingChannelTabBar
-            Divider().opacity(0.6)
-
-            if tab == 3 {
-                HStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.secondary)
-                        TextField(AppLanguage.text("搜索歌曲、歌手、歌单、播客"), text: $searchQuery)
-                            .submitLabel(.search)
-                            .onSubmit {
-                                Task { await runSearch() }
-                            }
-                        if !searchQuery.isEmpty {
-                            Button {
-                                searchQuery = ""
-                                searchSections = []
-                                searchTracks = []
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(Capsule())
-
-                    Button(AppLanguage.text("搜索")) {
-                        Task { await runSearch() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(tingWeChatGreen)
-                    .clipShape(Capsule())
-                    .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCurrentLoading)
-                }
-                .padding(.horizontal)
-                .padding(.top, 10)
-                .padding(.bottom, 8)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        searchTypePill(1, "综合")
-                        searchTypePill(2, "单曲")
-                        searchTypePill(3, "歌手")
-                        searchTypePill(4, "专辑")
-                        searchTypePill(7, "歌单")
-                        searchTypePill(5, "音频")
-                        searchTypePill(6, "公众号")
-                    }
-                    .padding(.horizontal)
-                    .padding(.bottom, 8)
-                }
-            }
-
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
                     if isCurrentLoading && currentTabIsEmpty {
@@ -1447,23 +1959,23 @@ struct TingAudioHubPanel: View {
                         .padding(.top, 24)
                     } else {
                         switch tab {
-                        case 0:
+                        case .music:
                             discoverContent(
                                 sections: musicSections,
                                 tracks: musicTracks,
                                 emptyTitle: "暂无音乐推荐",
                                 emptyDesc: "连接微信账号后可收听推荐歌单与音乐。"
                             )
-                        case 1:
+                        case .audio:
                             discoverContent(
                                 sections: audioSections,
                                 tracks: audioTracks,
                                 emptyTitle: "暂无音频推荐",
                                 emptyDesc: "连接微信账号后可收听播客、有声书与文章朗读。"
                             )
-                        case 2:
+                        case .mine:
                             userPageContent
-                        default:
+                        case .search:
                             searchContent
                         }
                         if currentHasMore {
@@ -1483,7 +1995,20 @@ struct TingAudioHubPanel: View {
                 }
                 .padding(.vertical, 12)
             }
+            .id(tab)
+            .clipped()
             .background(Color(.systemGroupedBackground))
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    tingChannelTabBar
+                    if tab == .search {
+                        tingSearchHeader(isCurrentLoading: isCurrentLoading)
+                    }
+                    Divider().opacity(0.6)
+                }
+                .background(Color(.systemBackground))
+                .zIndex(10)
+            }
             .refreshable {
                 let task = Task { @MainActor in
                     await reloadCurrentTab(force: true)
@@ -1500,7 +2025,19 @@ struct TingAudioHubPanel: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                if tab == 2 {
+                Button {
+                    showOfflineCacheSheet = true
+                } label: {
+                    Image(systemName: offlineCache.entries.isEmpty ? "arrow.down.circle" : "arrow.down.circle.fill")
+                }
+                .accessibilityLabel(AppLanguage.text("已缓存曲目"))
+                Button {
+                    showSettingsSheet = true
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityLabel(AppLanguage.text("听一听设置与同步"))
+                if tab == .mine {
                     Button {
                         showCreateAlbum = true
                     } label: {
@@ -1514,6 +2051,12 @@ struct TingAudioHubPanel: View {
                 }
                 .disabled(isCurrentLoading)
             }
+        }
+        .sheet(isPresented: $showOfflineCacheSheet) {
+            TingOfflineCacheSheet(player: player, workspace: workspace)
+        }
+        .sheet(isPresented: $showSettingsSheet) {
+            TingSettingsAndSyncSheet(player: player, workspace: workspace)
         }
         .alert(AppLanguage.text("新建歌单"), isPresented: $showCreateAlbum) {
             TextField(AppLanguage.text("输入歌单名称"), text: $newAlbumName)
@@ -1532,71 +2075,160 @@ struct TingAudioHubPanel: View {
             Button(AppLanguage.text("取消"), role: .cancel) { newAlbumName = "" }
         }
         .navigationDestination(item: $activeCard) { card in
-            TingCategoryDetailView(card: card, workspace: workspace, player: player)
+            TingCategoryDetailView(card: card, workspace: workspace, store: store, player: player)
         }
         .sheet(isPresented: $player.showFullPlayer) {
-            TingFullPlayerSheet(player: player, workspace: workspace)
+            TingFullPlayerSheet(player: player, workspace: workspace, store: store)
         }
         .task {
             if musicSections.isEmpty && musicTracks.isEmpty {
                 await loadDiscover(audio: false)
             }
+            if player.userConfig == nil {
+                await player.loadUserConfig(workspace: workspace)
+            }
         }
         .onChange(of: tab) { _, next in
-            tabLoadTask?.cancel()
-            tabLoadTask = Task {
-                if next == 0 && musicSections.isEmpty && musicTracks.isEmpty {
+            Task {
+                switch next {
+                case .music where musicSections.isEmpty && musicTracks.isEmpty:
                     await loadDiscover(audio: false)
-                } else if next == 1 && audioSections.isEmpty && audioTracks.isEmpty {
+                case .audio where audioSections.isEmpty && audioTracks.isEmpty:
                     await loadDiscover(audio: true)
-                } else if next == 2 && userSections.isEmpty {
+                case .mine where userSections.isEmpty:
                     await loadUserPage()
+                default:
+                    break
                 }
             }
         }
         .onDisappear {
-            tabLoadTask?.cancel()
-            player.stopAndCleanup()
+            suggestTask?.cancel()
         }
     }
 
-    private var tingChannelTabBar: some View {
-        let items: [(Int, String.LocalizationValue)] = [
-            (0, "音乐"),
-            (1, "音频"),
-            (2, "我的"),
-            (3, "搜索"),
-        ]
-        return HStack(spacing: 0) {
-            ForEach(items, id: \.0) { idx, label in
-                let selected = tab == idx
-                Button {
-                    tab = idx
-                } label: {
-                    VStack(spacing: 5) {
-                        Text(AppLanguage.text(label))
-                            .font(selected ? .body.weight(.semibold) : .subheadline)
-                            .foregroundStyle(selected ? tingWeChatGreen : .secondary)
-                        Capsule()
-                            .fill(selected ? tingWeChatGreen : .clear)
-                            .frame(width: 22, height: 3)
+    @ViewBuilder
+    private func tingSearchHeader(isCurrentLoading: Bool) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField(AppLanguage.text("搜索歌曲、歌手、歌单、播客"), text: $searchQuery)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        suggestions = []
+                        Task { await runSearch() }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 42)
-                    .contentShape(Rectangle())
+                    .onChange(of: searchQuery) { _, next in
+                        scheduleSuggestions(for: next)
+                    }
+                if !searchQuery.isEmpty {
+                    Button {
+                        searchQuery = ""
+                        suggestions = []
+                        searchSections = []
+                        searchTracks = []
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemGroupedBackground))
+            .clipShape(Capsule())
+
+            Button(AppLanguage.text("搜索")) {
+                Task { await runSearch() }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(tingWeChatGreen)
+            .clipShape(Capsule())
+            .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCurrentLoading)
+        }
+        .padding(.horizontal)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                searchTypePill(1, "综合")
+                searchTypePill(2, "单曲")
+                searchTypePill(3, "歌手")
+                searchTypePill(4, "专辑")
+                searchTypePill(7, "歌单")
+                searchTypePill(5, "音频")
+                searchTypePill(6, "公众号")
+            }
+            .padding(.horizontal)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func channelTabButton(_ target: TingChannelTab, _ label: String.LocalizationValue) -> some View {
+        let selected = tab == target
+        return Button {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            prevNonSearchTab = target
+            tab = target
+        } label: {
+            VStack(spacing: 5) {
+                Text(AppLanguage.text(label))
+                    .font(selected ? .body.weight(.semibold) : .subheadline)
+                    .foregroundStyle(selected ? tingWeChatGreen : .secondary)
+                Capsule()
+                    .fill(selected ? tingWeChatGreen : .clear)
+                    .frame(width: 22, height: 3)
+            }
+            .frame(minWidth: 56, minHeight: 42)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var tingChannelTabBar: some View {
+        HStack(spacing: 4) {
+            Color.clear
+                .frame(width: 36, height: 36)
+                .allowsHitTesting(false)
+            Spacer(minLength: 0)
+            HStack(spacing: 4) {
+                channelTabButton(.music, "音乐")
+                channelTabButton(.audio, "音频")
+                channelTabButton(.mine, "我的")
+            }
+            Spacer(minLength: 0)
+            Button {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                if tab == .search {
+                    tab = prevNonSearchTab
+                } else {
+                    if tab != .search { prevNonSearchTab = tab }
+                    tab = .search
+                }
+            } label: {
+                Image(systemName: tab == .search ? "xmark.circle.fill" : "magnifyingglass")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(tab == .search ? tingWeChatGreen : .primary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(AppLanguage.text(tab == .search ? "退出搜索" : "搜索听一听"))
         }
         .padding(.horizontal, 12)
+        .padding(.vertical, 2)
         .background(Color(.systemBackground))
     }
 
     private var currentHasMore: Bool {
         switch tab {
-        case 0: return musicHasMore && musicBuf != nil
-        case 1: return audioHasMore && audioBuf != nil
-        case 3: return searchHasMore && searchBuf != nil
-        default: return false
+        case .music: return musicHasMore && musicBuf != nil
+        case .audio: return audioHasMore && audioBuf != nil
+        case .search: return searchHasMore && searchBuf != nil
+        case .mine: return false
         }
     }
 
@@ -1605,10 +2237,10 @@ struct TingAudioHubPanel: View {
         loadingMore = true
         defer { loadingMore = false }
         switch tab {
-        case 0: await loadDiscover(audio: false, more: true)
-        case 1: await loadDiscover(audio: true, more: true)
-        case 3: await runSearch(more: true)
-        default: break
+        case .music: await loadDiscover(audio: false, more: true)
+        case .audio: await loadDiscover(audio: true, more: true)
+        case .search: await runSearch(more: true)
+        case .mine: break
         }
     }
 
@@ -1633,10 +2265,10 @@ struct TingAudioHubPanel: View {
 
     private var currentTabIsEmpty: Bool {
         switch tab {
-        case 0: return musicSections.isEmpty && musicTracks.isEmpty
-        case 1: return audioSections.isEmpty && audioTracks.isEmpty
-        case 2: return userSections.isEmpty
-        default: return searchSections.isEmpty && searchTracks.isEmpty
+        case .music: return musicSections.isEmpty && musicTracks.isEmpty
+        case .audio: return audioSections.isEmpty && audioTracks.isEmpty
+        case .mine: return userSections.isEmpty
+        case .search: return searchSections.isEmpty && searchTracks.isEmpty
         }
     }
 
@@ -1655,20 +2287,29 @@ struct TingAudioHubPanel: View {
             )
             .padding(.top, 28)
         } else {
-            ForEach(Array(sections.enumerated()), id: \.offset) { sIdx, section in
+            let indexedSections = sections.enumerated().map { idx, sec in
+                TingIndexedRow(id: "\(tab.rawValue)_sec_\(idx)_\(sec.sectionId)", index: idx, value: sec)
+            }
+            ForEach(indexedSections) { secRow in
+                let sIdx = secRow.index
+                let section = secRow.value
                 VStack(alignment: .leading, spacing: 12) {
                     sectionHeader(title: section.title, subTitle: section.subTitle)
 
                     if !section.cards.isEmpty {
+                        let indexedCards = section.cards.enumerated().map { cIdx, card in
+                            TingIndexedRow(id: "\(secRow.id)_card_\(cIdx)_\(card.cardId)", index: cIdx, value: card)
+                        }
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 12) {
-                                ForEach(Array(section.cards.enumerated()), id: \.offset) { _, card in
+                                ForEach(indexedCards) { cardRow in
+                                    let card = cardRow.value
                                     if sIdx == 0 {
-                                        TingHeroCardView(card: card, isAudioTab: tab == 1) {
+                                        TingHeroCardView(card: card, isAudioTab: tab == .audio) {
                                             activeCard = card
                                         }
                                     } else {
-                                        TingSquareCardView(card: card, isAudioTab: tab == 1) {
+                                        TingSquareCardView(card: card, isAudioTab: tab == .audio) {
                                             activeCard = card
                                         }
                                     }
@@ -1679,8 +2320,13 @@ struct TingAudioHubPanel: View {
                     }
 
                     if !section.tracks.isEmpty {
+                        let indexedTracks = section.tracks.enumerated().map { tIdx, trk in
+                            TingIndexedRow(id: "\(secRow.id)_trk_\(tIdx)_\(trk.listenId)", index: tIdx, value: trk)
+                        }
                         VStack(spacing: 0) {
-                            ForEach(Array(section.tracks.enumerated()), id: \.offset) { idx, track in
+                            ForEach(indexedTracks) { trkRow in
+                                let idx = trkRow.index
+                                let track = trkRow.value
                                 TingTrackRowView(
                                     track: track,
                                     queue: section.tracks,
@@ -1700,8 +2346,13 @@ struct TingAudioHubPanel: View {
             }
 
             if sections.isEmpty && !tracks.isEmpty {
+                let indexedStandalone = tracks.enumerated().map { tIdx, trk in
+                    TingIndexedRow(id: "\(tab.rawValue)_solo_\(tIdx)_\(trk.listenId)", index: tIdx, value: trk)
+                }
                 VStack(spacing: 0) {
-                    ForEach(Array(tracks.enumerated()), id: \.offset) { idx, track in
+                    ForEach(indexedStandalone) { trkRow in
+                        let idx = trkRow.index
+                        let track = trkRow.value
                         TingTrackRowView(
                             track: track,
                             queue: tracks,
@@ -1730,15 +2381,28 @@ struct TingAudioHubPanel: View {
             )
             .padding(.top, 28)
         } else {
-            ForEach(Array(userSections.enumerated()), id: \.offset) { sIdx, section in
+            let indexedUserSections = userSections.enumerated().map { idx, sec in
+                TingIndexedRow(id: "mine_sec_\(idx)_\(sec.sectionId)", index: idx, value: sec)
+            }
+            ForEach(indexedUserSections) { secRow in
+                let sIdx = secRow.index
+                let section = secRow.value
                 VStack(alignment: .leading, spacing: 10) {
                     sectionHeader(title: section.title, subTitle: section.subTitle)
-                    if sIdx == 0 && !section.cards.isEmpty && section.cards.count <= 4 {
+                    if sIdx == 0 && !section.cards.isEmpty {
+                        let gridCards = Array(section.cards.prefix(4)).enumerated().map { cIdx, card in
+                            TingIndexedRow(id: "\(secRow.id)_grid_\(cIdx)_\(card.cardId)", index: cIdx, value: card)
+                        }
+                        let extraCardsRaw = Array(section.cards.dropFirst(4))
+                        let extraCards = extraCardsRaw.enumerated().map { cIdx, card in
+                            TingIndexedRow(id: "\(secRow.id)_extra_\(cIdx)_\(card.cardId)", index: cIdx, value: card)
+                        }
                         LazyVGrid(
                             columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                             spacing: 10
                         ) {
-                            ForEach(Array(section.cards.enumerated()), id: \.offset) { _, card in
+                            ForEach(gridCards) { cardRow in
+                                let card = cardRow.value
                                 Button {
                                     activeCard = card
                                 } label: {
@@ -1774,9 +2438,67 @@ struct TingAudioHubPanel: View {
                             }
                         }
                         .padding(.horizontal)
+                        if !extraCards.isEmpty {
+                            VStack(spacing: 0) {
+                                ForEach(extraCards) { cardRow in
+                                    let idx = cardRow.index
+                                    let card = cardRow.value
+                                    Button {
+                                        activeCard = card
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            TingArtworkView(
+                                                urlString: card.coverUrl,
+                                                size: 52,
+                                                cornerRadius: 10,
+                                                fallbackIcon: card.title.contains("喜欢") ? "heart.fill" : "music.note.list"
+                                            )
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(card.title)
+                                                    .font(.body.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                let meta = !card.subTitle.isEmpty
+                                                    ? card.subTitle
+                                                    : (card.itemCount > 0 ? "\(card.itemCount) \(AppLanguage.text("个内容"))" : "")
+                                                if !meta.isEmpty {
+                                                    Text(meta)
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            Spacer()
+                                            if card.itemCount > 0 {
+                                                Text("\(card.itemCount)")
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                    }
+                                    .buttonStyle(.plain)
+                                    if idx < extraCardsRaw.count - 1 {
+                                        Divider().padding(.leading, 78)
+                                    }
+                                }
+                            }
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.horizontal)
+                        }
                     } else {
+                        let indexedListCards = section.cards.enumerated().map { cIdx, card in
+                            TingIndexedRow(id: "\(secRow.id)_list_\(cIdx)_\(card.cardId)", index: cIdx, value: card)
+                        }
                         VStack(spacing: 0) {
-                            ForEach(Array(section.cards.enumerated()), id: \.offset) { idx, card in
+                            ForEach(indexedListCards) { cardRow in
+                                let idx = cardRow.index
+                                let card = cardRow.value
                                 Button {
                                     activeCard = card
                                 } label: {
@@ -1832,13 +2554,88 @@ struct TingAudioHubPanel: View {
 
     @ViewBuilder
     private var searchContent: some View {
-        if searchSections.isEmpty && searchTracks.isEmpty {
-            ContentUnavailableView(
-                AppLanguage.text("搜索听一听"),
-                systemImage: "magnifyingglass",
-                description: Text(AppLanguage.text("输入歌曲名、歌手、歌单或播客关键词开始搜索。"))
-            )
-            .padding(.top, 28)
+        if !suggestions.isEmpty && searchTracks.isEmpty && searchSections.isEmpty {
+            let indexedSuggestions = suggestions.enumerated().map { idx, sug in
+                TingIndexedRow(id: "sug_\(idx)_\(sug)", index: idx, value: sug)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(indexedSuggestions) { sugRow in
+                    let idx = sugRow.index
+                    let sug = sugRow.value
+                    Button {
+                        searchQuery = sug
+                        suggestions = []
+                        Task { await runSearch() }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(sug)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "arrow.up.left")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                    }
+                    .buttonStyle(.plain)
+                    if idx < suggestions.count - 1 {
+                        Divider().padding(.leading, 38)
+                    }
+                }
+            }
+            .background(Color(.secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal)
+        } else if searchSections.isEmpty && searchTracks.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                if !tingSearchHistory.isEmpty && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(AppLanguage.text("最近搜索"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(AppLanguage.text("清空")) {
+                                tingSearchHistory = []
+                                UserDefaults.standard.removeObject(forKey: "xm.ting.searchHistory")
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(tingSearchHistory, id: \.self) { term in
+                                    Button {
+                                        searchQuery = term
+                                        suggestions = []
+                                        Task { await runSearch() }
+                                    } label: {
+                                        Text(term)
+                                            .font(.caption)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color(.secondarySystemGroupedBackground))
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+                ContentUnavailableView(
+                    AppLanguage.text("搜索听一听"),
+                    systemImage: "magnifyingglass",
+                    description: Text(AppLanguage.text("输入歌曲名、歌手、歌单或播客关键词开始搜索。"))
+                )
+                .padding(.top, 18)
+            }
         } else {
             discoverContent(
                 sections: searchSections,
@@ -1846,6 +2643,26 @@ struct TingAudioHubPanel: View {
                 emptyTitle: "未找到相关结果",
                 emptyDesc: "换个关键词试试看。"
             )
+        }
+    }
+
+    private func scheduleSuggestions(for raw: String) {
+        suggestTask?.cancel()
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, let workspace, workspace.phase == .connected else {
+            suggestions = []
+            return
+        }
+        suggestTask = Task {
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled else { return }
+            if case .success(let reply) = await workspace.callMobileFeature("ting_action", params: [
+                "op": "search_sug",
+                "query": q,
+                "search_type": searchType,
+            ]), !Task.isCancelled {
+                suggestions = reply.ting?.suggestions ?? []
+            }
         }
     }
 
@@ -1883,10 +2700,10 @@ struct TingAudioHubPanel: View {
 
     private func reloadCurrentTab(force: Bool) async {
         switch tab {
-        case 0: await loadDiscover(audio: false)
-        case 1: await loadDiscover(audio: true)
-        case 2: await loadUserPage()
-        default:
+        case .music: await loadDiscover(audio: false)
+        case .audio: await loadDiscover(audio: true)
+        case .mine: await loadUserPage()
+        case .search:
             if force && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 await runSearch()
             }
@@ -1894,12 +2711,15 @@ struct TingAudioHubPanel: View {
     }
 
     private func loadDiscover(audio: Bool, more: Bool = false) async {
-        let targetTab = audio ? 1 : 0
+        let targetTab: TingChannelTab = audio ? .audio : .music
         guard let workspace, workspace.phase == .connected else {
             errorByTab[targetTab] = AppLanguage.text("连接微信账号后可收听推荐歌单与音频。")
             return
         }
-        if !more { loadingTabs.insert(targetTab) }
+        if !more {
+            guard !loadingTabs.contains(targetTab) else { return }
+            loadingTabs.insert(targetTab)
+        }
         errorByTab.removeValue(forKey: targetTab)
         defer { if !more { loadingTabs.remove(targetTab) } }
         let op = audio ? "audio_discover" : "discover"
@@ -1927,30 +2747,42 @@ struct TingAudioHubPanel: View {
 
     private func loadUserPage() async {
         guard let workspace, workspace.phase == .connected else {
-            errorByTab[2] = AppLanguage.text("连接微信账号后可查看我的音乐与歌单。")
+            errorByTab[.mine] = AppLanguage.text("连接微信账号后可查看我的音乐与歌单。")
             return
         }
-        loadingTabs.insert(2)
-        errorByTab.removeValue(forKey: 2)
-        defer { loadingTabs.remove(2) }
+        guard !loadingTabs.contains(.mine) else { return }
+        loadingTabs.insert(.mine)
+        errorByTab.removeValue(forKey: .mine)
+        defer { loadingTabs.remove(.mine) }
         switch await workspace.callMobileFeature("ting_action", params: ["op": "user_page"]) {
         case .success(let reply):
             userSections = reply.ting?.sections ?? []
         case .failure(let err):
-            errorByTab[2] = err.message
+            errorByTab[.mine] = err.message
         }
     }
 
     private func runSearch(more: Bool = false) async {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        suggestions = []
+        if !more {
+            var nextHistory = tingSearchHistory.filter { $0 != q }
+            nextHistory.insert(q, at: 0)
+            if nextHistory.count > 12 { nextHistory = Array(nextHistory.prefix(12)) }
+            tingSearchHistory = nextHistory
+            UserDefaults.standard.set(nextHistory, forKey: "xm.ting.searchHistory")
+        }
         guard let workspace, workspace.phase == .connected else {
-            errorByTab[3] = AppLanguage.text("连接微信账号后可使用听一听搜索。")
+            errorByTab[.search] = AppLanguage.text("连接微信账号后可使用听一听搜索。")
             return
         }
-        if !more { loadingTabs.insert(3) }
-        errorByTab.removeValue(forKey: 3)
-        defer { if !more { loadingTabs.remove(3) } }
+        if !more {
+            guard !loadingTabs.contains(.search) else { return }
+            loadingTabs.insert(.search)
+        }
+        errorByTab.removeValue(forKey: .search)
+        defer { if !more { loadingTabs.remove(.search) } }
         var params: [String: Any] = ["op": "search", "query": q, "search_type": searchType]
         if more, let buf = searchBuf { params["session_buffer_base64"] = buf }
         switch await workspace.callMobileFeature("ting_action", params: params) {
@@ -1962,7 +2794,7 @@ struct TingAudioHubPanel: View {
             searchHasMore = reply.ting?.hasMore ?? false
             searchBuf = reply.ting?.sessionBufferBase64
         case .failure(let err):
-            errorByTab[3] = err.message
+            errorByTab[.search] = err.message
         }
     }
 }
@@ -2038,6 +2870,11 @@ struct TingAlbumPickerSheet: View {
     }
 }
 
+private struct TingSingerWikiSelection: Identifiable {
+    let id = UUID()
+    let name: String
+}
+
 @MainActor
 private struct TingTrackRowView: View {
     let track: TingTrackPayload
@@ -2045,6 +2882,7 @@ private struct TingTrackRowView: View {
     @ObservedObject var player: TingAudioPlayerController
     let workspace: NativeWorkspace?
     @State private var albumPickerTrack: TingTrackPayload?
+    @State private var singerWikiSelection: TingSingerWikiSelection?
 
     private var friendTagText: String? {
         if let desc = track.sourceDesc, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2143,6 +2981,13 @@ private struct TingTrackRowView: View {
                         Label(AppLanguage.text("添加到自建歌单"), systemImage: "music.note.list")
                     }
                 }
+                if !track.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        singerWikiSelection = TingSingerWikiSelection(name: track.author)
+                    } label: {
+                        Label(AppLanguage.text("歌手百科"), systemImage: "person.text.rectangle")
+                    }
+                }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.subheadline)
@@ -2163,6 +3008,11 @@ private struct TingTrackRowView: View {
         .sheet(item: $albumPickerTrack) { t in
             TingAlbumPickerSheet(track: t, workspace: workspace)
         }
+        .sheet(item: $singerWikiSelection) { selection in
+            TingSingerWikiSheet(singerName: selection.name, workspace: workspace) { selectedTrack in
+                player.play(track: selectedTrack, in: queue.contains(where: { $0.listenId == selectedTrack.listenId }) ? queue : [selectedTrack], workspace: workspace)
+            }
+        }
     }
 }
 
@@ -2170,6 +3020,7 @@ private struct TingTrackRowView: View {
 struct TingCategoryDetailView: View {
     let card: TingCardPayload
     let workspace: NativeWorkspace?
+    var store: DemoStore? = nil
     @ObservedObject var player: TingAudioPlayerController
 
     @State private var tracks: [TingTrackPayload] = []
@@ -2184,6 +3035,7 @@ struct TingCategoryDetailView: View {
     @State private var nestedCard: TingCardPayload?
     @State private var expandedFriendGroups: Set<String> = []
     @State private var friendAlbumPickerTrack: TingTrackPayload?
+    @State private var singerWikiSelection: TingSingerWikiSelection?
     @State private var activeRecommendInfoBase64: String?
     @State private var activeCategoryId: String?
     @Environment(\.openURL) private var openURL
@@ -2215,17 +3067,41 @@ struct TingCategoryDetailView: View {
             }
     }
 
+    private func resolvedFriendName(for track: TingTrackPayload) -> String? {
+        if let uname = track.friendUsername?.trimmingCharacters(in: .whitespacesAndNewlines), !uname.isEmpty,
+           let contact = store?.snapshot.directory?.contacts[uname] {
+            if let r = contact.remark?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
+                return r
+            }
+            if let n = contact.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+                return n
+            }
+            let p = contact.preferredName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !p.isEmpty, p != uname {
+                return p
+            }
+        }
+        if let nick = track.friendNickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+            return nick
+        }
+        if let uname = track.friendUsername?.trimmingCharacters(in: .whitespacesAndNewlines), !uname.isEmpty {
+            return uname
+        }
+        return nil
+    }
+
     private var friendRecommendGroups: [FriendRecommendGroup] {
         var groups: [FriendRecommendGroup] = []
         var keyToIndex: [String: Int] = [:]
         for (idx, track) in tracks.enumerated() {
-            let key = (track.friendUsername ?? track.friendNickname ?? "")
+            let resolvedName = resolvedFriendName(for: track)
+            let key = (track.friendUsername ?? resolvedName ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if key.isEmpty {
                 groups.append(FriendRecommendGroup(
                     id: "solo_\(idx)_\(track.listenId)",
                     groupKey: nil,
-                    friendName: track.friendNickname,
+                    friendName: resolvedName,
                     friendAvatarUrl: track.friendAvatarUrl,
                     primary: track,
                     extras: []
@@ -2237,7 +3113,7 @@ struct TingCategoryDetailView: View {
                 groups[existingIdx] = FriendRecommendGroup(
                     id: cur.id,
                     groupKey: cur.groupKey,
-                    friendName: cur.friendName ?? track.friendNickname,
+                    friendName: cur.friendName ?? resolvedName,
                     friendAvatarUrl: cur.friendAvatarUrl ?? track.friendAvatarUrl,
                     primary: cur.primary,
                     extras: extras
@@ -2247,7 +3123,7 @@ struct TingCategoryDetailView: View {
                 groups.append(FriendRecommendGroup(
                     id: "friend_\(key)",
                     groupKey: key,
-                    friendName: track.friendNickname ?? key,
+                    friendName: resolvedName ?? key,
                     friendAvatarUrl: track.friendAvatarUrl,
                     primary: track,
                     extras: []
@@ -2263,10 +3139,11 @@ struct TingCategoryDetailView: View {
         return s
     }
 
-    init(card: TingCardPayload, workspace: NativeWorkspace?, player: TingAudioPlayerController, ancestorCategoryIds: Set<String> = []) {
+    init(card: TingCardPayload, workspace: NativeWorkspace?, store: DemoStore? = nil, player: TingAudioPlayerController, ancestorCategoryIds: Set<String> = []) {
         self.ancestorCategoryIds = ancestorCategoryIds
         self.card = card
         self.workspace = workspace
+        self.store = store
         self.player = player
         _isSubscribed = State(initialValue: card.isLiked)
         _tracks = State(initialValue: card.previewTracks)
@@ -2464,11 +3341,16 @@ struct TingCategoryDetailView: View {
         .sheet(item: $friendAlbumPickerTrack) { t in
             TingAlbumPickerSheet(track: t, workspace: workspace)
         }
+        .sheet(item: $singerWikiSelection) { selection in
+            TingSingerWikiSheet(singerName: selection.name, workspace: workspace) { selectedTrack in
+                player.play(track: selectedTrack, in: [selectedTrack], workspace: workspace)
+            }
+        }
         .navigationTitle(card.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .navigationDestination(item: $nestedCard) { sub in
-            TingCategoryDetailView(card: sub, workspace: workspace, player: player, ancestorCategoryIds: nextAncestors)
+            TingCategoryDetailView(card: sub, workspace: workspace, store: store, player: player, ancestorCategoryIds: nextAncestors)
         }
         .task {
             if subCards.isEmpty && (tracks.isEmpty || tracks == card.previewTracks) {
@@ -2542,8 +3424,8 @@ struct TingCategoryDetailView: View {
         let isCurrent = player.currentTrack?.listenId == track.listenId && !track.listenId.isEmpty
         let storyText = track.musicStoryAbstract?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let friendLabel: String? = {
-            if let nick = track.friendNickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
-                return nick
+            if let resolved = resolvedFriendName(for: track), !resolved.isEmpty {
+                return resolved
             }
             if let desc = track.sourceDesc?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
                 return desc
@@ -2662,6 +3544,13 @@ struct TingCategoryDetailView: View {
                                 openURL(url)
                             } label: {
                                 Label(AppLanguage.text("查看音乐故事"), systemImage: "doc.text")
+                            }
+                        }
+                        if !track.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button {
+                                singerWikiSelection = TingSingerWikiSelection(name: track.author)
+                            } label: {
+                                Label(AppLanguage.text("歌手百科"), systemImage: "person.text.rectangle")
                             }
                         }
                     } label: {
@@ -2853,7 +3742,46 @@ struct TingCategoryDetailView: View {
 
         switch await workspace.callMobileFeature("ting_action", params: params) {
         case .success(let reply):
-            let fetchedTracks = reply.ting?.tracks ?? []
+            var fetchedTracks = reply.ting?.tracks ?? []
+            if !fetchedTracks.isEmpty && !card.previewTracks.isEmpty {
+                let previewById = Dictionary(
+                    card.previewTracks.map { ($0.listenId, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                for idx in fetchedTracks.indices {
+                    guard let preview = previewById[fetchedTracks[idx].listenId] else { continue }
+                    if (fetchedTracks[idx].friendNickname ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fetchedTracks[idx].friendNickname = preview.friendNickname
+                    }
+                    if (fetchedTracks[idx].friendAvatarUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fetchedTracks[idx].friendAvatarUrl = preview.friendAvatarUrl
+                    }
+                    if (fetchedTracks[idx].friendUsername ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fetchedTracks[idx].friendUsername = preview.friendUsername
+                    }
+                    if fetchedTracks[idx].friendIsLike == nil {
+                        fetchedTracks[idx].friendIsLike = preview.friendIsLike
+                    }
+                    if (fetchedTracks[idx].musicStoryAbstract ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fetchedTracks[idx].musicStoryAbstract = preview.musicStoryAbstract
+                    }
+                    if (fetchedTracks[idx].musicStoryUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fetchedTracks[idx].musicStoryUrl = preview.musicStoryUrl
+                    }
+                    if (fetchedTracks[idx].friendComment ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fetchedTracks[idx].friendComment = preview.friendComment
+                    }
+                    if (fetchedTracks[idx].publicTimeWording ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fetchedTracks[idx].publicTimeWording = preview.publicTimeWording
+                    }
+                    if (fetchedTracks[idx].sourceDesc ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fetchedTracks[idx].sourceDesc = preview.sourceDesc
+                    }
+                    if fetchedTracks[idx].recommendUsersCount == nil {
+                        fetchedTracks[idx].recommendUsersCount = preview.recommendUsersCount
+                    }
+                }
+            }
             tracks = fetchedTracks.isEmpty ? card.previewTracks : fetchedTracks
             serverToast = reply.ting?.toastMessage
             if let repRec = reply.ting?.replaceRecommendInfoBase64, !repRec.isEmpty {
@@ -2998,6 +3926,15 @@ struct TingMiniPlayerBar: View {
                                         .foregroundStyle(.orange)
                                         .clipShape(Capsule())
                                 }
+                                if let sleepText = player.sleepTimerStatusText {
+                                    Label(sleepText, systemImage: "moon.zzz.fill")
+                                        .font(.caption2.monospacedDigit())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(tingWeChatGreen.opacity(0.16))
+                                        .foregroundStyle(tingWeChatGreen)
+                                        .clipShape(Capsule())
+                                }
                             }
                             if player.isResolvingUrl {
                                 Text(AppLanguage.text("正在获取播放地址…"))
@@ -3062,16 +3999,31 @@ struct TingMiniPlayerBar: View {
 struct TingFullPlayerSheet: View {
     @ObservedObject var player: TingAudioPlayerController
     let workspace: NativeWorkspace?
+    var store: DemoStore? = nil
 
     @State private var showLyricsView = false
     @State private var albumPickerTrack: TingTrackPayload?
+    @State private var singerWikiSelection: TingSingerWikiSelection?
     @State private var showQueueSheet = false
     @State private var showCommentsSheet = false
+    @State private var showSleepTimerSheet = false
+    @State private var showOfflineCacheSheet = false
+    @State private var showShareActions = false
+    @State private var showShareToChat = false
+    @State private var showShareToMoments = false
+    @State private var replyTargetComment: TingCommentEntryPayload?
     @State private var comments: [TingCommentEntryPayload] = []
     @State private var commentDraft = ""
-    @State private var isStarred = false
+    @State private var likeCount: UInt32 = 0
+    @State private var friendLikeCount: UInt32 = 0
+    @State private var commentCount: UInt32 = 0
+    @State private var shareCount: UInt32 = 0
+    @State private var friendLikeAvatars: [String] = []
+    @State private var featuredComments: [String] = []
+    @State private var showTranslateLyric = true
     @State private var isDraggingSlider = false
     @State private var dragTime: Double = 0
+    @ObservedObject private var offlineCache = TingOfflineCacheManager.shared
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -3098,9 +4050,18 @@ struct TingFullPlayerSheet: View {
                                 .multilineTextAlignment(.center)
                                 .lineLimit(2)
                             if !track.author.isEmpty && track.author != track.title {
-                                Text(track.author)
+                                Button {
+                                    singerWikiSelection = TingSingerWikiSelection(name: track.author)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(track.author)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                    }
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
                             }
                             if let desc = track.sourceDesc, !desc.isEmpty {
                                 Text(desc)
@@ -3191,8 +4152,8 @@ struct TingFullPlayerSheet: View {
                         }
                         .padding(.horizontal, 24)
 
-                        // Centered 5-button transport row
-                        HStack(spacing: 30) {
+                        // Centered transport row with ±15s & playback rate strip
+                        HStack(spacing: 24) {
                             Button {
                                 player.playMode = player.playMode.next
                             } label: {
@@ -3210,6 +4171,15 @@ struct TingFullPlayerSheet: View {
                             }
 
                             Button {
+                                player.skip(by: -15)
+                            } label: {
+                                Image(systemName: "gobackward.15")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .accessibilityLabel(AppLanguage.text("快退15秒"))
+
+                            Button {
                                 player.togglePlayPause(workspace: workspace)
                             } label: {
                                 if player.isResolvingUrl {
@@ -3221,6 +4191,15 @@ struct TingFullPlayerSheet: View {
                                         .foregroundStyle(tingWeChatGreen)
                                 }
                             }
+
+                            Button {
+                                player.skip(by: 15)
+                            } label: {
+                                Image(systemName: "goforward.15")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .accessibilityLabel(AppLanguage.text("快进15秒"))
 
                             Button {
                                 player.playNext(workspace: workspace)
@@ -3239,8 +4218,78 @@ struct TingFullPlayerSheet: View {
                         }
                         .foregroundStyle(.primary)
 
+                        HStack(spacing: 12) {
+                            Menu {
+                                ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                                    Button {
+                                        player.setPlaybackRate(rate)
+                                    } label: {
+                                        HStack {
+                                            Text(String(format: "%.2gx", rate))
+                                            if abs(player.playbackRate - rate) < 0.01 {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "gauge.with.dots.needle.33percent")
+                                    Text(String(format: "%.2gx", player.playbackRate))
+                                        .monospacedDigit()
+                                }
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    abs(player.playbackRate - 1.0) > 0.01
+                                        ? tingWeChatGreen.opacity(0.18)
+                                        : Color(.secondarySystemGroupedBackground),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(abs(player.playbackRate - 1.0) > 0.01 ? tingWeChatGreen : .secondary)
+                            }
+
+                            Button {
+                                player.autoPlayRecommend.toggle()
+                                player.statusNotice = AppLanguage.text(player.autoPlayRecommend ? "已开启自动连播推荐" : "已关闭自动连播")
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "infinity")
+                                    Text(AppLanguage.text("自动连播"))
+                                }
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    player.autoPlayRecommend
+                                        ? tingWeChatGreen.opacity(0.16)
+                                        : Color(.secondarySystemGroupedBackground),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(player.autoPlayRecommend ? tingWeChatGreen : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        // 朋友点赞 / 精选评论条
+                        if friendLikeCount > 0 || !friendLikeAvatars.isEmpty || !featuredComments.isEmpty || likeCount > 0 || commentCount > 0 {
+                            TingFriendsLikeBar(
+                                likeCount: likeCount,
+                                friendLikeCount: friendLikeCount,
+                                commentCount: commentCount,
+                                shareCount: shareCount,
+                                friendLikeAvatars: friendLikeAvatars,
+                                featuredComments: featuredComments,
+                                accentColor: tingWeChatGreen
+                            ) {
+                                showCommentsSheet = true
+                            }
+                            .padding(.horizontal)
+                        }
+
                         // Clean bottom action bar
-                        HStack(spacing: 36) {
+                        HStack(spacing: 24) {
                             Button {
                                 Task { await player.toggleLike(track: track, workspace: workspace) }
                             } label: {
@@ -3259,6 +4308,9 @@ struct TingFullPlayerSheet: View {
                                                "listen_id": track.listenId,
                                            ]) {
                                             comments = reply.tingAdvanced?.comments ?? []
+                                            if let starred = reply.tingAdvanced?.starred {
+                                                player.updateStarredState(listenId: track.listenId, starred: starred)
+                                            }
                                         }
                                     }
                                 } label: {
@@ -3267,24 +4319,49 @@ struct TingFullPlayerSheet: View {
                                         .foregroundStyle(.secondary)
                                 }
 
+                                let starred = player.isStarred(track)
                                 Button {
-                                    let nextStar = !isStarred
-                                    Task {
-                                        if let workspace, workspace.phase == .connected {
-                                            _ = await workspace.callMobileFeature("ting_advanced_action", params: [
-                                                "op": "star",
-                                                "listen_id": track.listenId,
-                                                "cancel": !nextStar,
-                                            ])
-                                            isStarred = nextStar
-                                        }
+                                    Task { await player.toggleStar(track: track, workspace: workspace) }
+                                } label: {
+                                    Image(systemName: starred ? "star.fill" : "star")
+                                        .font(.title3)
+                                        .foregroundStyle(starred ? .orange : .secondary)
+                                }
+
+                                let isCached = offlineCache.isCached(track.listenId)
+                                let isDownloading = offlineCache.downloadingIds.contains(track.listenId)
+                                Button {
+                                    if isCached {
+                                        showOfflineCacheSheet = true
+                                    } else {
+                                        Task { await offlineCache.download(track: track, workspace: workspace) }
                                     }
                                 } label: {
-                                    Image(systemName: isStarred ? "star.fill" : "star")
-                                        .font(.title3)
-                                        .foregroundStyle(isStarred ? .orange : .secondary)
+                                    if isDownloading {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: isCached ? "checkmark.circle.fill" : "arrow.down.circle")
+                                            .font(.title3)
+                                            .foregroundStyle(isCached ? tingWeChatGreen : .secondary)
+                                    }
                                 }
+                                .accessibilityLabel(AppLanguage.text(isCached ? "已缓存" : "离线缓存"))
                             }
+
+                            Button {
+                                showSleepTimerSheet = true
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: player.sleepTimerOption == .off ? "moon.zzz" : "moon.zzz.fill")
+                                        .font(.title3)
+                                    if let sleepText = player.sleepTimerStatusText {
+                                        Text(sleepText)
+                                            .font(.caption2.monospacedDigit())
+                                    }
+                                }
+                                .foregroundStyle(player.sleepTimerOption == .off ? Color.secondary : tingWeChatGreen)
+                            }
+                            .accessibilityLabel(AppLanguage.text("定时关闭"))
 
                             Button {
                                 Task { await player.addToLaterPlaylist(track: track, workspace: workspace) }
@@ -3322,7 +4399,15 @@ struct TingFullPlayerSheet: View {
                         Image(systemName: "chevron.down")
                     }
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if player.currentTrack != nil {
+                        Button {
+                            showShareActions = true
+                        } label: {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        .accessibilityLabel(AppLanguage.text("分享或设为状态"))
+                    }
                     Button {
                         withAnimation { showLyricsView.toggle() }
                     } label: {
@@ -3330,8 +4415,70 @@ struct TingFullPlayerSheet: View {
                     }
                 }
             }
+            .confirmationDialog(
+                AppLanguage.text("分享这首歌"),
+                isPresented: $showShareActions,
+                titleVisibility: .visible
+            ) {
+                if store != nil {
+                    Button(AppLanguage.text("转发给朋友")) {
+                        showShareToChat = true
+                    }
+                }
+                Button(AppLanguage.text("分享到朋友圈")) {
+                    showShareToMoments = true
+                }
+                if let track = player.currentTrack {
+                    Button(AppLanguage.text("设为微信状态（听歌）")) {
+                        Task {
+                            await publishMusicTextStatus(track: track, workspace: workspace)
+                        }
+                    }
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) {}
+            }
+            .sheet(isPresented: $showShareToChat) {
+                if let track = player.currentTrack, let store {
+                    TingShareToChatSheet(
+                        track: track,
+                        resolvedAudioURL: player.lastResolvedAudioURL,
+                        workspace: workspace,
+                        store: store
+                    )
+                }
+            }
+            .sheet(isPresented: $showShareToMoments) {
+                if let track = player.currentTrack {
+                    TingShareToMomentsSheet(
+                        track: track,
+                        resolvedAudioURL: player.lastResolvedAudioURL,
+                        workspace: workspace
+                    )
+                }
+            }
             .sheet(item: $albumPickerTrack) { t in
                 TingAlbumPickerSheet(track: t, workspace: workspace)
+            }
+            .task(id: player.currentTrack?.listenId) {
+                likeCount = 0
+                friendLikeCount = 0
+                commentCount = 0
+                shareCount = 0
+                friendLikeAvatars = []
+                featuredComments = []
+                guard let lid = player.currentTrack?.listenId, !lid.isEmpty,
+                      let workspace, workspace.phase == .connected else { return }
+                if case .success(let reply) = await workspace.callMobileFeature("ting_action", params: [
+                    "op": "comment_info",
+                    "listen_id": lid,
+                ]), let ting = reply.ting {
+                    likeCount = ting.likeCount ?? 0
+                    friendLikeCount = ting.friendLikeCount ?? 0
+                    commentCount = ting.commentCount ?? 0
+                    shareCount = ting.shareCount ?? 0
+                    friendLikeAvatars = ting.friendLikeAvatars ?? []
+                    featuredComments = ting.featuredComments ?? []
+                }
             }
             .sheet(isPresented: $showCommentsSheet) {
                 NavigationStack {
@@ -3341,28 +4488,139 @@ struct TingFullPlayerSheet: View {
                                 Text(AppLanguage.text("暂无评论"))
                                     .foregroundStyle(.secondary)
                             } else {
-                                ForEach(Array(comments.enumerated()), id: \.offset) { _, c in
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(c.nickname).font(.caption.bold()).foregroundStyle(.secondary)
+                                ForEach(Array(comments.enumerated()), id: \.offset) { idx, c in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack(spacing: 8) {
+                                            if let avatar = c.headImg, let u = URL(string: avatar) {
+                                                AsyncImage(url: u) { phase in
+                                                    if let img = phase.image {
+                                                        img.resizable().scaledToFill()
+                                                    } else {
+                                                        Circle().fill(Color(.tertiarySystemFill))
+                                                    }
+                                                }
+                                                .frame(width: 24, height: 24)
+                                                .clipShape(Circle())
+                                            }
+                                            Text(c.nickname).font(.caption.bold()).foregroundStyle(.secondary)
+                                            if let replyTo = c.replyTo, !replyTo.isEmpty {
+                                                Text("回复 @\(replyTo)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(tingWeChatGreen)
+                                            }
+                                            Spacer()
+                                        }
+
                                         Text(c.content).font(.subheadline)
+
+                                        HStack(spacing: 14) {
+                                            Button {
+                                                guard let track = player.currentTrack, !c.commentId.isEmpty,
+                                                      let workspace, workspace.phase == .connected else { return }
+                                                let nextLiked = !(c.isLiked ?? false)
+                                                comments[idx].isLiked = nextLiked
+                                                if nextLiked {
+                                                    comments[idx].likeNum += 1
+                                                } else if comments[idx].likeNum > 0 {
+                                                    comments[idx].likeNum -= 1
+                                                }
+                                                Task {
+                                                    _ = await workspace.callMobileFeature("ting_advanced_action", params: [
+                                                        "op": "comment_like",
+                                                        "listen_id": track.listenId,
+                                                        "comment_id": c.commentId,
+                                                        "cancel": !nextLiked,
+                                                    ])
+                                                }
+                                            } label: {
+                                                HStack(spacing: 3) {
+                                                    Image(systemName: (c.isLiked ?? false) ? "heart.fill" : "heart")
+                                                        .foregroundStyle((c.isLiked ?? false) ? .pink : .secondary)
+                                                    if c.likeNum > 0 {
+                                                        Text("\(c.likeNum)").foregroundStyle(.secondary)
+                                                    }
+                                                }
+                                                .font(.caption)
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            Button {
+                                                replyTargetComment = c
+                                            } label: {
+                                                Label(AppLanguage.text("回复"), systemImage: "arrowshape.turn.up.left")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            if c.isMine == true || (!c.commentId.isEmpty && c.username == workspace?.account) {
+                                                Button(role: .destructive) {
+                                                    guard let track = player.currentTrack,
+                                                          let workspace, workspace.phase == .connected else { return }
+                                                    let cid = c.commentId
+                                                    comments.removeAll { $0.commentId == cid }
+                                                    Task {
+                                                        _ = await workspace.callMobileFeature("ting_advanced_action", params: [
+                                                            "op": "comment_delete",
+                                                            "listen_id": track.listenId,
+                                                            "comment_id": cid,
+                                                        ])
+                                                    }
+                                                } label: {
+                                                    Text(AppLanguage.text("删除"))
+                                                        .font(.caption)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
                                     }
-                                    .padding(.vertical, 2)
+                                    .padding(.vertical, 4)
                                 }
                             }
                         }
+
+                        if let replyTargetComment {
+                            HStack {
+                                Text("回复 @\(replyTargetComment.nickname)")
+                                    .font(.caption)
+                                    .foregroundStyle(tingWeChatGreen)
+                                Spacer()
+                                Button {
+                                    self.replyTargetComment = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.horizontal)
+                            .padding(.top, 6)
+                            .background(.bar)
+                        }
+
                         HStack(spacing: 8) {
-                            TextField(AppLanguage.text("写下听歌感受…"), text: $commentDraft)
-                                .textFieldStyle(.roundedBorder)
+                            TextField(
+                                replyTargetComment != nil ? AppLanguage.text("写下回复…") : AppLanguage.text("写下听歌感受…"),
+                                text: $commentDraft
+                            )
+                            .textFieldStyle(.roundedBorder)
                             Button(AppLanguage.text("发送")) {
                                 let txt = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                                 guard !txt.isEmpty, let track = player.currentTrack, let workspace, workspace.phase == .connected else { return }
+                                let target = replyTargetComment
                                 Task {
-                                    _ = await workspace.callMobileFeature("ting_advanced_action", params: [
-                                        "op": "comment_post",
+                                    var params: [String: Any] = [
+                                        "op": target != nil ? "comment_reply" : "comment_post",
                                         "listen_id": track.listenId,
                                         "content": txt,
-                                    ])
+                                    ]
+                                    if let target {
+                                        params["comment_id"] = target.commentId
+                                        params["reply_to"] = target.nickname
+                                    }
+                                    _ = await workspace.callMobileFeature("ting_advanced_action", params: params)
                                     commentDraft = ""
+                                    replyTargetComment = nil
                                     if case .success(let r) = await workspace.callMobileFeature("ting_advanced_action", params: [
                                         "op": "comment_list",
                                         "listen_id": track.listenId,
@@ -3372,6 +4630,7 @@ struct TingFullPlayerSheet: View {
                                 }
                             }
                             .buttonStyle(.borderedProminent)
+                            .tint(tingWeChatGreen)
                         }
                         .padding()
                         .background(.bar)
@@ -3422,6 +4681,50 @@ struct TingFullPlayerSheet: View {
                     }
                 }
             }
+            .sheet(isPresented: $showSleepTimerSheet) {
+                NavigationStack {
+                    List {
+                        if let sleepText = player.sleepTimerStatusText {
+                            Section {
+                                LabeledContent(AppLanguage.text("当前定时"), value: sleepText)
+                            }
+                        }
+                        Section(AppLanguage.text("选择睡眠定时")) {
+                            ForEach(TingSleepTimerOption.allOptions) { option in
+                                Button {
+                                    player.setSleepTimer(option)
+                                    showSleepTimerSheet = false
+                                } label: {
+                                    HStack {
+                                        Text(option.title).foregroundStyle(.primary)
+                                        Spacer()
+                                        if player.sleepTimerOption == option {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(tingWeChatGreen)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .navigationTitle(AppLanguage.text("定时关闭"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(AppLanguage.text("关闭")) { showSleepTimerSheet = false }
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
+            }
+            .sheet(isPresented: $showOfflineCacheSheet) {
+                TingOfflineCacheSheet(player: player, workspace: workspace)
+            }
+            .sheet(item: $singerWikiSelection) { selection in
+                TingSingerWikiSheet(singerName: selection.name, workspace: workspace) { selectedTrack in
+                    player.play(track: selectedTrack, in: [selectedTrack], workspace: workspace)
+                }
+            }
         }
     }
 
@@ -3429,32 +4732,247 @@ struct TingFullPlayerSheet: View {
     private var lyricScrollArea: some View {
         if player.lyricLines.isEmpty {
             ScrollView {
-                Text(player.lyricText ?? AppLanguage.text("暂无歌词"))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding()
-                    .frame(maxWidth: .infinity)
+                VStack(spacing: 12) {
+                    Text(player.lyricText ?? AppLanguage.text("暂无歌词"))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if showTranslateLyric, let trans = player.translateLyricText, !trans.isEmpty {
+                        Divider().padding(.horizontal, 40)
+                        Text(trans)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding()
+                .frame(maxWidth: .infinity)
             }
         } else {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 14) {
-                        ForEach(Array(player.lyricLines.enumerated()), id: \.offset) { idx, line in
-                            let isActive = player.activeLyricIndex == idx
-                            Text(line.text)
-                                .font(isActive ? .body.bold() : .subheadline)
-                                .foregroundStyle(isActive ? tingWeChatGreen : .secondary)
-                                .multilineTextAlignment(.center)
+            ZStack(alignment: .topTrailing) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 14) {
+                            ForEach(Array(player.lyricLines.enumerated()), id: \.offset) { idx, line in
+                                let isActive = player.activeLyricIndex == idx
+                                let transLine = translatedLineText(for: line, index: idx)
+                                Button {
+                                    player.seekToLyric(line)
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        Text(line.text)
+                                            .font(isActive ? .body.bold() : .subheadline)
+                                            .foregroundStyle(isActive ? tingWeChatGreen : .secondary)
+                                            .multilineTextAlignment(.center)
+                                        if showTranslateLyric, let transLine, !transLine.isEmpty {
+                                            Text(transLine)
+                                                .font(isActive ? .footnote.weight(.medium) : .caption)
+                                                .foregroundStyle(isActive ? tingWeChatGreen.opacity(0.85) : Color.secondary.opacity(0.75))
+                                                .multilineTextAlignment(.center)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
                                 .padding(.horizontal, 24)
                                 .id(idx)
+                            }
+                        }
+                        .padding(.vertical, 28)
+                    }
+                    .onChange(of: player.activeLyricIndex) { _, activeIdx in
+                        if let activeIdx {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(activeIdx, anchor: .center)
+                            }
                         }
                     }
-                    .padding(.vertical, 28)
                 }
-                .onChange(of: player.activeLyricIndex) { _, activeIdx in
-                    if let activeIdx {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            proxy.scrollTo(activeIdx, anchor: .center)
+
+                if !player.translateLyricLines.isEmpty || (player.translateLyricText?.isEmpty == false) {
+                    Button {
+                        showTranslateLyric.toggle()
+                    } label: {
+                        Text(AppLanguage.text("译"))
+                            .font(.caption.bold())
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(showTranslateLyric ? tingWeChatGreen : Color(.secondarySystemFill))
+                            .foregroundStyle(showTranslateLyric ? .white : .secondary)
+                            .clipShape(Capsule())
+                    }
+                    .padding(.trailing, 14)
+                    .padding(.top, 6)
+                }
+            }
+        }
+    }
+
+    private func translatedLineText(for line: TingLyricLine, index: Int) -> String? {
+        let transLines = player.translateLyricLines
+        guard !transLines.isEmpty else { return nil }
+        if let t = line.time {
+            if let match = transLines.first(where: { mt in
+                if let mtTime = mt.time { return abs(mtTime - t) < 0.35 }
+                return false
+            }) {
+                return match.text
+            }
+        }
+        if index < transLines.count {
+            return transLines[index].text
+        }
+        return nil
+    }
+}
+
+private struct TingFriendsLikeBar: View {
+    let likeCount: UInt32
+    let friendLikeCount: UInt32
+    let commentCount: UInt32
+    let shareCount: UInt32
+    let friendLikeAvatars: [String]
+    let featuredComments: [String]
+    let accentColor: Color
+    let onTapComments: () -> Void
+
+    var body: some View {
+        Button(action: onTapComments) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if !friendLikeAvatars.isEmpty {
+                        HStack(spacing: -6) {
+                            ForEach(Array(friendLikeAvatars.prefix(5).enumerated()), id: \.offset) { _, urlStr in
+                                AsyncImage(url: URL(string: urlStr)) { phase in
+                                    if let img = phase.image {
+                                        img.resizable().scaledToFill()
+                                    } else {
+                                        Circle().fill(accentColor.opacity(0.2))
+                                    }
+                                }
+                                .frame(width: 22, height: 22)
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+                            }
+                        }
+                    }
+                    if friendLikeCount > 0 {
+                        Text("\(friendLikeCount) \(AppLanguage.text("位朋友赞过"))")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                    } else if likeCount > 0 {
+                        Text("\(likeCount) \(AppLanguage.text("人赞过"))")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    HStack(spacing: 10) {
+                        if commentCount > 0 {
+                            Label("\(commentCount)", systemImage: "bubble.right")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        if shareCount > 0 {
+                            Label("\(shareCount)", systemImage: "arrowshape.turn.up.right")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if let quote = featuredComments.first, !quote.isEmpty {
+                    Text("“\(quote)”")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemGroupedBackground).opacity(0.85))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+@MainActor
+private struct TingOfflineCacheSheet: View {
+    @ObservedObject var player: TingAudioPlayerController
+    let workspace: NativeWorkspace?
+    @ObservedObject private var offlineCache = TingOfflineCacheManager.shared
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let notice = offlineCache.statusNotice, !notice.isEmpty {
+                    Section {
+                        Text(notice).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if offlineCache.entries.isEmpty {
+                    ContentUnavailableView(
+                        AppLanguage.text("暂无已缓存曲目"),
+                        systemImage: "arrow.down.circle",
+                        description: Text(AppLanguage.text("在播放器中点击下载图标，即可离线收听缓存音频。"))
+                    )
+                } else {
+                    Section {
+                        LabeledContent(
+                            AppLanguage.text("缓存占用"),
+                            value: ByteCountFormatter.string(fromByteCount: offlineCache.totalCachedBytes, countStyle: .file)
+                        )
+                    }
+                    Section(AppLanguage.text("已缓存曲目")) {
+                        let cachedQueue = offlineCache.entries.map(\.asTrackPayload)
+                        ForEach(offlineCache.entries) { entry in
+                            Button {
+                                player.play(track: entry.asTrackPayload, in: cachedQueue, workspace: workspace)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    TingArtworkView(urlString: entry.coverUrl, size: 42, cornerRadius: 8)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(entry.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            if !entry.author.isEmpty {
+                                                Text(entry.author)
+                                            }
+                                            Text(ByteCountFormatter.string(fromByteCount: entry.fileSizeBytes, countStyle: .file))
+                                        }
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if player.currentTrack?.listenId == entry.listenId && player.isPlaying {
+                                        Image(systemName: "waveform")
+                                            .foregroundStyle(tingWeChatGreen)
+                                    }
+                                }
+                            }
+                            .swipeActions {
+                                Button(AppLanguage.text("删除"), role: .destructive) {
+                                    offlineCache.remove(listenId: entry.listenId)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text("已缓存曲目"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+                if !offlineCache.entries.isEmpty {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(AppLanguage.text("清空"), role: .destructive) {
+                            offlineCache.clearAll()
                         }
                     }
                 }
@@ -4627,5 +6145,807 @@ private struct RingBackFriendPickerSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - 听一听歌手百科
+
+@MainActor
+struct TingSingerWikiSheet: View {
+    let singerName: String
+    let workspace: NativeWorkspace?
+    var onPlayTrack: ((TingTrackPayload) -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var player = TingAudioPlayerController.shared
+    @State private var tracks: [TingTrackPayload] = []
+    @State private var albums: [TingCardPayload] = []
+    @State private var sections: [TingSectionPayload] = []
+    @State private var loading = true
+    @State private var loadingMore = false
+    @State private var hasMore = false
+    @State private var sessionBufferBase64: String?
+    @State private var errorMessage: String?
+
+    init(singerName: String, workspace: NativeWorkspace?, onPlayTrack: ((TingTrackPayload) -> Void)? = nil) {
+        self.singerName = singerName
+        self.workspace = workspace
+        self.onPlayTrack = onPlayTrack
+    }
+
+    private var heroCoverUrl: String? {
+        tracks.first(where: { ($0.coverUrl ?? "").isEmpty == false })?.coverUrl
+            ?? albums.first(where: { ($0.coverUrl ?? "").isEmpty == false })?.coverUrl
+    }
+
+    private var styleTags: [String] {
+        var tags: [String] = []
+        if !tracks.isEmpty {
+            tags.append(AppLanguage.text("收录 \(tracks.count) 首曲目"))
+        }
+        if !albums.isEmpty {
+            tags.append(AppLanguage.text("\(albums.count) 张专辑/歌单"))
+        }
+        for sec in sections {
+            let t = sec.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty && !tags.contains(t) && tags.count < 5 {
+                tags.append(t)
+            }
+        }
+        if tags.isEmpty {
+            tags.append(AppLanguage.text("华语流行"))
+        }
+        return tags
+    }
+
+    private var styleSummaryText: String {
+        if !tracks.isEmpty || !albums.isEmpty {
+            let sampleTitles = tracks.prefix(3).map(\.title).filter { !$0.isEmpty }.joined(separator: "、")
+            if !sampleTitles.isEmpty {
+                return AppLanguage.text("基于听一听曲库聚合「\(singerName)」的热门单曲与精选歌单，代表作包括《\(sampleTitles)》等。")
+            }
+            return AppLanguage.text("基于听一听曲库聚合「\(singerName)」的公开曲目、精选歌单与音频专辑。")
+        }
+        if let errorMessage {
+            return errorMessage
+        }
+        return AppLanguage.text("正在检索「\(singerName)」的曲目与专辑资料…")
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    singerHeaderCard
+                        .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
+                }
+
+                if loading && tracks.isEmpty && albums.isEmpty {
+                    Section {
+                        HStack {
+                            Spacer()
+                            ProgressView(AppLanguage.text("正在检索歌手作品…"))
+                            Spacer()
+                        }
+                        .padding(.vertical, 20)
+                    }
+                } else {
+                    if !albums.isEmpty {
+                        Section(AppLanguage.text("专辑与相关歌单")) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(albums) { album in
+                                        NavigationLink {
+                                            TingCategoryDetailView(card: album, workspace: workspace, player: player)
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                TingCardCoverView(card: album, size: 108, cornerRadius: 10)
+                                                Text(album.title)
+                                                    .font(.caption.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                    .frame(width: 108, alignment: .leading)
+                                                if !album.subTitle.isEmpty {
+                                                    Text(album.subTitle)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                        .frame(width: 108, alignment: .leading)
+                                                }
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                        }
+                    }
+
+                    if !tracks.isEmpty {
+                        Section("\(AppLanguage.text("全部曲目")) (\(tracks.count))") {
+                            ForEach(tracks) { track in
+                                singerTrackRow(track)
+                            }
+                            if hasMore, sessionBufferBase64 != nil {
+                                Button {
+                                    Task { await fetchSingerWorks(more: true) }
+                                } label: {
+                                    HStack {
+                                        Spacer()
+                                        if loadingMore {
+                                            ProgressView()
+                                        } else {
+                                            Text(AppLanguage.text("加载更多曲目"))
+                                                .font(.subheadline.weight(.medium))
+                                        }
+                                        Spacer()
+                                    }
+                                }
+                                .disabled(loadingMore)
+                            }
+                        }
+                    } else if !loading {
+                        Section {
+                            ContentUnavailableView(
+                                AppLanguage.text("暂未找到「\(singerName)」的曲目"),
+                                systemImage: "music.mic",
+                                description: Text(errorMessage ?? AppLanguage.text("请确认已连接微信账号或稍后重试。"))
+                            )
+                            .padding(.vertical, 16)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(AppLanguage.text("歌手百科"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+                if workspace?.phase == .connected {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            Task { await fetchSingerWorks(more: false) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .disabled(loading)
+                    }
+                }
+            }
+            .task {
+                await fetchSingerWorks(more: false)
+            }
+        }
+    }
+
+    private var singerHeaderCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                if let heroCoverUrl {
+                    TingArtworkView(urlString: heroCoverUrl, size: 78, cornerRadius: 39)
+                } else {
+                    ZStack {
+                        Circle()
+                            .fill(tingWeChatGreen.opacity(0.14))
+                        Image(systemName: "music.mic")
+                            .font(.title)
+                            .foregroundStyle(tingWeChatGreen)
+                    }
+                    .frame(width: 78, height: 78)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(singerName)
+                        .font(.title2.bold())
+                        .lineLimit(2)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(styleTags, id: \.self) { tag in
+                                Text(tag)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(tingWeChatGreen)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(tingWeChatGreen.opacity(0.12), in: Capsule())
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(styleSummaryText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !tracks.isEmpty {
+                HStack(spacing: 10) {
+                    Button {
+                        if let first = tracks.first {
+                            player.playMode = .sequence
+                            triggerPlay(first, queue: tracks)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                            Text(AppLanguage.text("播放全部"))
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(tingWeChatGreen, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        if let onPlayTrack, let randomTrack = tracks.randomElement() {
+                            player.playMode = .shuffle
+                            onPlayTrack(randomTrack)
+                        } else {
+                            player.playShuffled(tracks, workspace: workspace)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "shuffle")
+                            Text(AppLanguage.text("随机播放"))
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color(.tertiarySystemFill), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func singerTrackRow(_ track: TingTrackPayload) -> some View {
+        let isCurrent = player.currentTrack?.listenId == track.listenId && !track.listenId.isEmpty
+        return HStack(spacing: 12) {
+            Button {
+                triggerPlay(track, queue: tracks)
+            } label: {
+                HStack(spacing: 12) {
+                    TingArtworkView(urlString: track.coverUrl, size: 46, cornerRadius: 8)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(track.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(isCurrent ? tingWeChatGreen : .primary)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            if !track.author.isEmpty {
+                                Text(track.author)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            if track.durationMs > 0 {
+                                Text(formatTingTime(Double(track.durationMs) / 1000.0))
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Task { await player.toggleLike(track: track, workspace: workspace) }
+            } label: {
+                Image(systemName: player.isLiked(track) ? "heart.fill" : "heart")
+                    .foregroundStyle(player.isLiked(track) ? .pink : .secondary)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func triggerPlay(_ track: TingTrackPayload, queue: [TingTrackPayload]) {
+        if let onPlayTrack {
+            onPlayTrack(track)
+        } else {
+            player.play(track: track, in: queue, workspace: workspace)
+        }
+    }
+
+    private func fetchSingerWorks(more: Bool) async {
+        let query = singerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            loading = false
+            return
+        }
+        guard let workspace, workspace.phase == .connected else {
+            loading = false
+            errorMessage = AppLanguage.text("连接微信账号后可加载歌手完整曲库与专辑。")
+            return
+        }
+        if more {
+            loadingMore = true
+        } else {
+            loading = true
+            errorMessage = nil
+        }
+        defer {
+            if more { loadingMore = false } else { loading = false }
+        }
+
+        var params: [String: Any] = ["op": "search", "query": query, "search_type": 0]
+        if more, let buf = sessionBufferBase64 {
+            params["session_buffer_base64"] = buf
+        }
+
+        switch await workspace.callMobileFeature("ting_action", params: params) {
+        case .success(let reply):
+            let newSections = reply.ting?.sections ?? []
+            let directTracks = reply.ting?.tracks ?? []
+            let sectionTracks = newSections.flatMap(\.tracks)
+            let incomingTracks = directTracks + sectionTracks
+            let incomingCards = newSections.flatMap(\.cards)
+
+            if more {
+                sections.append(contentsOf: newSections)
+                var seenTrackIDs = Set(tracks.map(\.id))
+                for t in incomingTracks where seenTrackIDs.insert(t.id).inserted {
+                    tracks.append(t)
+                }
+                var seenCardIDs = Set(albums.map(\.id))
+                for c in incomingCards where seenCardIDs.insert(c.id).inserted {
+                    albums.append(c)
+                }
+            } else {
+                sections = newSections
+                var seenTrackIDs = Set<String>()
+                tracks = incomingTracks.filter { seenTrackIDs.insert($0.id).inserted }
+                var seenCardIDs = Set<String>()
+                albums = incomingCards.filter { seenCardIDs.insert($0.id).inserted }
+            }
+
+            hasMore = reply.ting?.hasMore ?? false
+            sessionBufferBase64 = reply.ting?.sessionBufferBase64
+        case .failure(let err):
+            errorMessage = err.message
+        }
+    }
+}
+
+extension TingFullPlayerSheet {
+    fileprivate func publishMusicTextStatus(track: TingTrackPayload, workspace: NativeWorkspace?) async {
+        guard let workspace, workspace.phase == .connected else {
+            player.statusNotice = AppLanguage.text("请先连接微信账号")
+            return
+        }
+        let desc = track.author.isEmpty ? track.title : "\(track.title) - \(track.author)"
+        switch await workspace.callMobileFeature("text_status_publish", params: [
+            "icon_id": "1050",
+            "icon_label": "听歌",
+            "description": String(desc.prefix(120)),
+        ]) {
+        case .success:
+            player.statusNotice = AppLanguage.text("已设为「听歌」微信状态")
+        case .failure(let err):
+            player.statusNotice = err.message
+        }
+    }
+}
+
+@MainActor
+struct GlobalTingMiniPlayerOverlay: View {
+    var workspace: NativeWorkspace?
+    var store: DemoStore? = nil
+
+    @ObservedObject private var player = TingAudioPlayerController.shared
+    @State private var collapsed = false
+    @State private var offset = CGSize(width: 0, height: -58)
+    @State private var dragDelta = CGSize.zero
+
+    var body: some View {
+        if let track = player.currentTrack, !player.isMiniOverlayHidden, !player.showFullPlayer {
+            VStack {
+                Spacer()
+                if collapsed {
+                    HStack {
+                        Spacer()
+                        Button {
+                            withAnimation(.spring(response: 0.28)) { collapsed = false }
+                        } label: {
+                            HStack(spacing: 6) {
+                                TingArtworkView(urlString: track.coverUrl, size: 28, cornerRadius: 14)
+                                Image(systemName: player.isPlaying ? "waveform" : "play.fill")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(tingWeChatGreen)
+                            }
+                            .padding(7)
+                            .background(.ultraThickMaterial, in: Capsule())
+                            .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 14)
+                    }
+                    .offset(y: offset.height + dragDelta.height)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { dragDelta = $0.translation }
+                            .onEnded {
+                                offset.height = min(max(offset.height + $0.translation.height, -460), -10)
+                                dragDelta = .zero
+                            }
+                    )
+                } else {
+                    HStack(spacing: 10) {
+                        Button {
+                            player.showFullPlayer = true
+                        } label: {
+                            HStack(spacing: 9) {
+                                TingArtworkView(urlString: track.coverUrl, size: 36, cornerRadius: 8)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(track.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(track.author.isEmpty ? AppLanguage.text("微信听一听") : track.author)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            player.togglePlayPause(workspace: workspace)
+                        } label: {
+                            Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(tingWeChatGreen)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            player.playNext(workspace: workspace)
+                        } label: {
+                            Image(systemName: "forward.end.fill")
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            withAnimation(.spring(response: 0.28)) { collapsed = true }
+                        } label: {
+                            Image(systemName: "chevron.right.2")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            player.isMiniOverlayHidden = true
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.ultraThickMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+                    .padding(.horizontal, 16)
+                    .offset(y: offset.height + dragDelta.height)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { dragDelta = $0.translation }
+                            .onEnded {
+                                offset.height = min(max(offset.height + $0.translation.height, -460), -10)
+                                dragDelta = .zero
+                            }
+                    )
+                }
+            }
+            .sheet(isPresented: $player.showFullPlayer) {
+                TingFullPlayerSheet(player: player, workspace: workspace, store: store)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct TingSettingsAndSyncSheet: View {
+    @ObservedObject var player: TingAudioPlayerController
+    let workspace: NativeWorkspace?
+    @Environment(\.dismiss) private var dismiss
+    @State private var config = TingUserConfigPayload()
+    @State private var syncing = false
+    @State private var loadingConfig = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(AppLanguage.text("听一听偏好设置")) {
+                    Toggle(AppLanguage.text("个性化推荐"), isOn: $config.isPersonalizedRecommend)
+                        .tint(tingWeChatGreen)
+                    Toggle(AppLanguage.text("自动连播下一首推荐"), isOn: Binding(
+                        get: { player.autoPlayRecommend },
+                        set: { player.autoPlayRecommend = $0 }
+                    ))
+                    .tint(tingWeChatGreen)
+                    Toggle(AppLanguage.text("播放相关视频自动续播"), isOn: $config.isAutoPlayRelateVideo)
+                        .tint(tingWeChatGreen)
+                    Toggle(AppLanguage.text("移动网络使用高音质"), isOn: $config.useSqUrlInMobileNetwork)
+                        .tint(tingWeChatGreen)
+                    Toggle(AppLanguage.text("下拉任务栏展示听一听"), isOn: $config.isShowInDropdown)
+                        .tint(tingWeChatGreen)
+                    Toggle(AppLanguage.text("共享歌单对朋友可见"), isOn: $config.isSharedListenRadioVisibleToFriend)
+                        .tint(tingWeChatGreen)
+                }
+
+                Section {
+                    Button {
+                        Task { await player.saveUserConfig(config, workspace: workspace) }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text(AppLanguage.text("保存设置到微信"))
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                    }
+                    .foregroundStyle(tingWeChatGreen)
+                    .disabled(workspace?.phase != .connected)
+                }
+
+                Section(AppLanguage.text("跨端同步")) {
+                    Button {
+                        Task {
+                            syncing = true
+                            await player.syncFromServer(workspace: workspace)
+                            syncing = false
+                        }
+                    } label: {
+                        HStack {
+                            Label(AppLanguage.text("立即从微信同步最近听歌与推荐"), systemImage: "arrow.triangle.2.circlepath")
+                            Spacer()
+                            if syncing { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .disabled(syncing || workspace?.phase != .connected)
+
+                    ForEach(player.syncItems) { item in
+                        Button {
+                            if let lid = item.listenId, !lid.isEmpty {
+                                let t = TingTrackPayload(
+                                    listenId: lid,
+                                    title: item.title,
+                                    author: item.subTitle,
+                                    coverUrl: nil,
+                                    audioUrl: nil,
+                                    durationMs: 0,
+                                    categoryId: item.categoryId
+                                )
+                                player.play(track: t, in: [t], workspace: workspace)
+                                dismiss()
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title).font(.subheadline).foregroundStyle(.primary)
+                                if !item.desc.isEmpty || !item.subTitle.isEmpty {
+                                    Text(item.desc.isEmpty ? item.subTitle : item.desc)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text("听一听设置与同步"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(AppLanguage.text("完成")) { dismiss() }
+                }
+            }
+            .task {
+                if let existing = player.userConfig {
+                    config = existing
+                } else {
+                    loadingConfig = true
+                    await player.loadUserConfig(workspace: workspace)
+                    if let loaded = player.userConfig {
+                        config = loaded
+                    }
+                    loadingConfig = false
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct TingShareToChatSheet: View {
+    let track: TingTrackPayload
+    let resolvedAudioURL: String?
+    let workspace: NativeWorkspace?
+    let store: DemoStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var sending = false
+    @State private var statusMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let workspace, workspace.phase == .connected {
+                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let chats = store.directoryMatches(trimmed).filter { store.canMessageIdentity($0.id) }
+                    List {
+                        if let statusMessage {
+                            Text(statusMessage).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        ForEach(chats) { target in
+                            Button {
+                                Task { await send(to: target, workspace: workspace) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Avatar(chat: target, size: 36, store: store, workspace: workspace)
+                                    Text(store.currentTitle(target)).foregroundStyle(.primary)
+                                }
+                            }
+                            .disabled(sending)
+                        }
+                    }
+                    .searchable(text: $query, prompt: AppLanguage.text("搜索朋友或群聊"))
+                } else {
+                    ContentUnavailableView(
+                        AppLanguage.text("未连接微信账号"),
+                        systemImage: "music.note"
+                    )
+                }
+            }
+            .navigationTitle(AppLanguage.text("转发歌曲给好友"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func send(to target: Chat, workspace: NativeWorkspace) async {
+        guard !sending else { return }
+        sending = true
+        defer { sending = false }
+        let safeWeb = [track.webUrl, track.audioUrl, resolvedAudioURL]
+            .compactMap { $0 }
+            .first(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") }) ?? "https://ting.weixin.qq.com"
+        let card = LinkCard(
+            kind: .music,
+            title: track.title,
+            summary: track.author,
+            url: safeWeb,
+            source: "微信听一听",
+            durationSeconds: track.durationMs > 0 ? track.durationMs / 1000 : nil,
+            thumbnailURL: track.coverUrl,
+            music: MusicCardPayload(
+                subtype: 3,
+                singer: track.author.isEmpty ? nil : track.author,
+                coverURL: track.coverUrl,
+                dataURL: resolvedAudioURL ?? track.audioUrl,
+                appID: "wx5aa333606550dfd5",
+                appName: "微信听一听",
+                durationMS: track.durationMs > 0 ? track.durationMs : nil
+            )
+        )
+        let ok = await store.sendLink(card, to: target.id, confirmedRecipient: target.id, using: workspace)
+        if ok {
+            dismiss()
+        } else {
+            statusMessage = AppLanguage.text("发送失败，请稍后重试")
+        }
+    }
+}
+
+@MainActor
+private struct TingShareToMomentsSheet: View {
+    let track: TingTrackPayload
+    let resolvedAudioURL: String?
+    let workspace: NativeWorkspace?
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = MomentDraft(visibility: .friends)
+    @State private var pending: [MomentsPending]?
+    private let ledger = MomentsSubmissionLedger.device
+
+    var body: some View {
+        Group {
+            if let workspace, workspace.phase == .connected {
+                MomentComposer(
+                    workspace: workspace,
+                    draft: $draft,
+                    ledger: ledger,
+                    ledgerAvailable: pending != nil,
+                    hasPendingPublish: pending?.isEmpty != true,
+                    onPublished: { feed, post in
+                        let target = workspace.momentsFeed
+                        if target.account == workspace.account {
+                            if let feed, feed.account == workspace.account, feed.valid {
+                                target.snapshot = target.retainingHistory(feed)
+                            }
+                            if let post, post.valid, post.publisher == workspace.account {
+                                let one = MomentsSnapshot(
+                                    account: workspace.account,
+                                    posts: [post],
+                                    canLoadMore: target.snapshot?.canLoadMore ?? false,
+                                    limited: target.snapshot?.limited ?? false
+                                )
+                                target.snapshot = target.retainingHistory(one)
+                            }
+                        }
+                        return false
+                    },
+                    onPendingChanged: { refreshLedger() },
+                    onReconcilePending: {
+                        if let record = pending?.first {
+                            _ = await workspace.reconcilePendingMoment(record, ledger: ledger)
+                        }
+                        refreshLedger()
+                    },
+                    onNotice: { _ in }
+                )
+                .onAppear {
+                    if draft.shareCard == nil {
+                        let safeWeb = [track.webUrl, resolvedAudioURL, track.audioUrl]
+                            .compactMap { $0 }
+                            .first(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") }) ?? "https://ting.weixin.qq.com"
+                        draft.shareCard = .music(
+                            title: track.title,
+                            singer: track.author,
+                            webURL: safeWeb,
+                            dataURL: resolvedAudioURL ?? track.audioUrl ?? "",
+                            lowBandURL: "",
+                            coverURL: track.coverUrl ?? "",
+                            appID: "wx5aa333606550dfd5"
+                        )
+                    }
+                    refreshLedger()
+                }
+            } else {
+                NavigationStack {
+                    ContentUnavailableView(
+                        AppLanguage.text("未连接微信账号"),
+                        systemImage: "music.note"
+                    )
+                    .navigationTitle(AppLanguage.text("分享到朋友圈"))
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(AppLanguage.text("关闭")) { dismiss() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func refreshLedger() {
+        guard let account = workspace?.account, !account.isEmpty else {
+            pending = nil
+            return
+        }
+        pending = try? ledger.read().filter { $0.account == account && $0.kind == "publish" }
     }
 }

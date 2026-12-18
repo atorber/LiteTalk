@@ -357,6 +357,7 @@ fn project_batch_with_calls(
         read_controls,
         recall_offsets,
         migration_events,
+        own_profile_updates,
     ) = project_commands(batch.commands, account)?;
     serde_json::to_vec(&json!({
         "cursor": batch.cursor, "hasMore": batch.continuation,
@@ -367,6 +368,7 @@ fn project_batch_with_calls(
         "groupDepartures":group_departures,"momentNoticesRead": moment_read,
         "directoryDigest":directory_digest, "directoryEvents":contact_hints.directory_events,
         "callEvents":call_events, "migrationEvents":migration_events,
+        "ownProfileUpdates":own_profile_updates,
         "rosterVersions":contact_hints.rosters,
         "announcementVersions":contact_hints.announcements, "contactHints":contact_hints.peers,
         "pinUpdates":contact_hints.pin_updates, "muteUpdates":contact_hints.mute_updates,
@@ -425,6 +427,7 @@ type ProjectedCommands = (
     Vec<Value>,
     Vec<Value>,
     Vec<usize>,
+    Vec<Value>,
     Vec<Value>,
 );
 
@@ -490,8 +493,52 @@ pub(crate) fn project_commands(
     let mut sticker_library_changed = false;
     let mut payment_updates = Vec::new();
     let mut migration_events = Vec::new();
+    let mut own_profile_updates = Vec::new();
     for (position, command) in commands.into_iter().enumerate() {
         let family = sync_kind(command.id);
+        match family {
+            SyncKind::Account => {
+                if let Ok(sync) = wechat_protocol::own_profile::decode_mod_user_info_sync(&command.payload) {
+                    if sync.username.is_empty() || sync.username == account {
+                        let card = sync.person_card.as_ref();
+                        own_profile_updates.push(json!({
+                            "kind": "modUserInfo",
+                            "nickname": sync.nickname,
+                            "alias": sync.alias,
+                            "sex": card.map(|c| c.gender.as_wire()),
+                            "signature": card.map(|c| c.signature.clone()),
+                            "country": card.map(|c| c.country.clone()),
+                            "province": card.map(|c| c.province.clone()),
+                            "city": card.map(|c| c.city.clone()),
+                        }));
+                    }
+                }
+            }
+            SyncKind::AccountImage => {
+                if let Ok(sync) = wechat_protocol::own_profile::decode_mod_user_img_sync(&command.payload) {
+                    if !sync.big_head_img_url.is_empty() || !sync.small_head_img_url.is_empty() {
+                        own_profile_updates.push(json!({
+                            "kind": "modUserImg",
+                            "bigHeadImgUrl": (!sync.big_head_img_url.is_empty()).then_some(sync.big_head_img_url),
+                            "smallHeadImgUrl": (!sync.small_head_img_url.is_empty()).then_some(sync.small_head_img_url),
+                        }));
+                    }
+                }
+            }
+            SyncKind::AccountExtra => {
+                if let Ok(sync) = wechat_protocol::own_profile::decode_user_info_ext_sync(&command.payload) {
+                    own_profile_updates.push(json!({
+                        "kind": "userInfoExt",
+                        "bigHeadImgUrl": sync.big_head_img_url,
+                        "smallHeadImgUrl": sync.small_head_img_url,
+                        "patSuffix": sync.pat_suffix,
+                        "momentsCoverUrl": sync.moments.as_ref().and_then(|m| m.sns_bg_img_id.clone()),
+                        "momentsCoverId": sync.moments.as_ref().and_then(|m| m.sns_bg_object_id.map(|id| id.to_string())),
+                    }));
+                }
+            }
+            _ => {}
+        }
         if family == SyncKind::Contact {
             // Only queue an exact lookup. A sparse contact is never proof of
             // membership, permission or a rename. Preserve its original bytes.
@@ -830,20 +877,32 @@ pub(crate) fn project_commands(
                 }
                 if msg.message_type == 47 {
                     let (sticker, supported) = stickers::project(&msg, account);
-                    emit(json!({
+                    let mut row = json!({
                         "id":id, "threadID":msg.peer, "body":"表情", "outgoing":msg.outgoing,
                         "timestamp":msg.created_at, "groupSenderID":group_sender, "attachedSticker":sticker
-                    }));
+                    });
+                    if let Some(target_id) =
+                        message_projection::media_quote_server_id(&msg, account)
+                    {
+                        row["quoteServerID"] = json!(target_id);
+                    }
+                    emit(row);
                     if supported {
                         continue;
                     }
                 }
                 if msg.message_type == 34 {
                     if let Some((voice, supported)) = voices::project(&msg, account) {
-                        emit(json!({
+                        let mut row = json!({
                             "id":id, "threadID":msg.peer, "body":"语音", "outgoing":msg.outgoing,
                             "timestamp":msg.created_at, "groupSenderID":group_sender, "attachedVoice":voice
-                        }));
+                        });
+                        if let Some(target_id) =
+                            message_projection::media_quote_server_id(&msg, account)
+                        {
+                            row["quoteServerID"] = json!(target_id);
+                        }
+                        emit(row);
                         if supported {
                             continue;
                         }
@@ -861,6 +920,11 @@ pub(crate) fn project_commands(
                         if let Some(count) = group.count {
                             row["imageGroupCount"] = json!(count);
                         }
+                    }
+                    if let Some(target_id) =
+                        message_projection::media_quote_server_id(&msg, account)
+                    {
+                        row["quoteServerID"] = json!(target_id);
                     }
                     emit(row);
                     if supported {
@@ -880,6 +944,11 @@ pub(crate) fn project_commands(
                         if let Some(count) = group.count {
                             row["imageGroupCount"] = json!(count);
                         }
+                    }
+                    if let Some(target_id) =
+                        message_projection::media_quote_server_id(&msg, account)
+                    {
+                        row["quoteServerID"] = json!(target_id);
                     }
                     emit(row);
                     if offered.is_some() {
@@ -943,7 +1012,7 @@ pub(crate) fn project_commands(
                         }
                     }
                     if !placeholder
-                        && !matches!(subtype, 21 | 33 | 36 | 44 | 46 | 48 | 2000 | 2001)
+                        && !matches!(subtype, 1 | 21 | 33 | 36 | 44 | 46 | 48 | 2000 | 2001)
                     {
                         if let Some(card) = message_projection::rich_app_card(&msg, account) {
                             row["applicationMessage"]["richCard"] = card;
@@ -984,6 +1053,7 @@ pub(crate) fn project_commands(
         read_controls,
         recall_offsets,
         migration_events,
+        own_profile_updates,
     ))
 }
 
@@ -1508,7 +1578,13 @@ mod tests {
             (1, 17, "实时位置共享\nMeet here"),
             (3, 87, "群公告\nReady & posted"),
         ] {
-            assert_eq!(rows[index]["applicationMessage"], summary(subtype));
+            assert_eq!(rows[index]["applicationMessage"]["subtype"], json!(subtype));
+            assert_eq!(rows[index]["applicationMessage"]["placeholder"], json!(false));
+            if subtype == 1 {
+                assert_eq!(rows[index]["applicationMessage"], summary(subtype));
+            } else {
+                assert!(rows[index]["applicationMessage"]["richCard"].is_object());
+            }
             assert_eq!(rows[index]["body"], body);
         }
         assert_eq!(rows[2]["attachedFile"]["uploading"], json!(true));
@@ -1711,10 +1787,16 @@ mod tests {
             (1, 33, "小程序\nMorning menu\nSample Cafe"),
             (3, 63, "视频号直播\nBird feeder\nPark team"),
         ] {
-            assert_eq!(
-                rows[index]["applicationMessage"],
-                json!({"subtype":subtype,"placeholder":false})
-            );
+            assert_eq!(rows[index]["applicationMessage"]["subtype"], json!(subtype));
+            assert_eq!(rows[index]["applicationMessage"]["placeholder"], json!(false));
+            if subtype == 33 {
+                assert_eq!(
+                    rows[index]["applicationMessage"],
+                    json!({"subtype":subtype,"placeholder":false})
+                );
+            } else {
+                assert!(rows[index]["applicationMessage"]["richCard"].is_object());
+            }
             assert_eq!(rows[index]["body"], body);
         }
         for index in [2, 4] {

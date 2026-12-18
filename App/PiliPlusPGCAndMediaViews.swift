@@ -17,6 +17,7 @@ struct PiliPGCDetailView: View {
     @State private var settings = PiliPlusSettingsStore.shared
     @State private var reviews: [PiliPGCReviewItem] = []
     @State private var showReviewComposer = false
+    @State private var editingReview: PiliPGCReviewItem?
     @State private var reviewScore = 10
     @State private var reviewText = ""
     @State private var sharePayload: PiliSharePayload?
@@ -25,7 +26,7 @@ struct PiliPGCDetailView: View {
     @State private var error: String?
     @State private var toast: String?
 
-    private let biliPink = Color(red: 0.984, green: 0.447, blue: 0.6)
+    private var biliPink: Color { settings.accentColor }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -49,13 +50,15 @@ struct PiliPGCDetailView: View {
                 }
             )
 
-            Picker("栏目", selection: $activeSection) {
-                Text("剧集与信息").tag(0)
-                Text("点评 (\(reviews.count))").tag(1)
+            if settings.snapshot.showBangumiReplies {
+                Picker("栏目", selection: $activeSection) {
+                    Text("剧集与信息").tag(0)
+                    Text("点评 (\(reviews.count))").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
 
             if loading && detail == nil {
                 Spacer()
@@ -101,19 +104,30 @@ struct PiliPGCDetailView: View {
                     Stepper("评分：\(reviewScore) 分", value: $reviewScore, in: 2...10, step: 2)
                     TextField("写下你的短评...", text: $reviewText, axis: .vertical).lineLimit(3...6)
                 }
-                .navigationTitle("发表点评")
+                .navigationTitle(editingReview == nil ? "发表点评" : "修改点评")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { showReviewComposer = false } }
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") {
+                            editingReview = nil
+                            showReviewComposer = false
+                        }
+                    }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("发布") {
+                        Button(editingReview == nil ? "发布" : "保存") {
                             Task {
                                 guard let mid = detail?.mediaID else { return }
                                 do {
-                                    try await PiliPlusAPIClient.shared.postPGCShortReview(mediaID: mid, score: reviewScore, content: reviewText)
+                                    if let editing = editingReview {
+                                        try await PiliPlusAPIClient.shared.modifyPGCReview(mediaID: mid, reviewID: editing.reviewID, score: reviewScore, content: reviewText)
+                                        toast = "点评已更新"
+                                    } else {
+                                        try await PiliPlusAPIClient.shared.postPGCShortReview(mediaID: mid, score: reviewScore, content: reviewText)
+                                        toast = "点评已发布"
+                                    }
+                                    editingReview = nil
                                     showReviewComposer = false
                                     reviewText = ""
-                                    toast = "点评已发布"
                                     reviews = (try? await PiliPlusAPIClient.shared.fetchPGCReviews(mediaID: mid)) ?? reviews
                                 } catch { toast = error.localizedDescription }
                             }
@@ -292,6 +306,37 @@ struct PiliPGCDetailView: View {
                             Label("\(r.likes)", systemImage: r.liked ? "hand.thumbsup.fill" : "hand.thumbsup")
                                 .font(.caption2)
                         }
+                        Button {
+                            Task {
+                                try? await PiliPlusAPIClient.shared.dislikePGCReview(mediaID: detail.mediaID, reviewID: r.reviewID)
+                                toast = "已点踩该点评"
+                            }
+                        } label: {
+                            Image(systemName: "hand.thumbsdown")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Menu {
+                            Button("修改点评") {
+                                editingReview = r
+                                reviewScore = max(2, min(10, r.score))
+                                reviewText = r.content
+                                showReviewComposer = true
+                            }
+                            Button("删除点评", role: .destructive) {
+                                Task {
+                                    do {
+                                        try await PiliPlusAPIClient.shared.deletePGCReview(mediaID: detail.mediaID, reviewID: r.reviewID)
+                                        reviews.removeAll { $0.id == r.id }
+                                        toast = "点评已删除"
+                                    } catch { toast = error.localizedDescription }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Text(r.content).font(.subheadline)
                 }
@@ -431,6 +476,15 @@ struct PiliPGCIndexView: View {
         }
         .navigationTitle("影视番剧索引")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if PiliPlusSettingsStore.shared.snapshot.showBangumiTimeline {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink("追番时间表") {
+                        PiliBangumiTimelineView(store: store, workspace: workspace)
+                    }
+                }
+            }
+        }
         .navigationDestination(item: $selectedSeason) { item in
             PiliPGCDetailView(seasonID: item.seasonId, store: store, workspace: workspace)
         }
@@ -459,6 +513,9 @@ struct PiliLiveDiscoveryView: View {
 
     @State private var tab = 0 // 0: 分区, 1: 关注主播, 2: 搜索直播
     @State private var areas: [PiliLiveArea] = []
+    @State private var favTags: [PiliLiveSubArea] = []
+    @State private var showFavTagEditor = false
+    @State private var selectedFavIDs: Set<Int> = []
     @State private var selectedSubArea: PiliLiveSubArea?
     @State private var areaRooms: [PiliLiveRoomItem] = []
     @State private var followRooms: [PiliLiveRoomItem] = []
@@ -502,7 +559,49 @@ struct PiliLiveDiscoveryView: View {
         }
         .task {
             areas = (try? await PiliPlusAPIClient.shared.fetchLiveAreas()) ?? []
+            favTags = (try? await PiliPlusAPIClient.shared.fetchLiveFavTags()) ?? []
+            selectedFavIDs = Set(favTags.map(\.areaID))
             followRooms = (try? await PiliPlusAPIClient.shared.fetchLiveFollow(page: 1)) ?? []
+        }
+        .sheet(isPresented: $showFavTagEditor) {
+            NavigationStack {
+                List(areas) { parent in
+                    Section(parent.name) {
+                        ForEach(parent.list) { sub in
+                            Button {
+                                if selectedFavIDs.contains(sub.areaID) {
+                                    selectedFavIDs.remove(sub.areaID)
+                                } else {
+                                    selectedFavIDs.insert(sub.areaID)
+                                }
+                            } label: {
+                                HStack {
+                                    Text(sub.name).foregroundStyle(.primary)
+                                    Spacer()
+                                    if selectedFavIDs.contains(sub.areaID) {
+                                        Image(systemName: "checkmark").foregroundStyle(.pink)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("编辑收藏直播分区")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { showFavTagEditor = false } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("保存") {
+                            let ids = Array(selectedFavIDs)
+                            Task {
+                                try? await PiliPlusAPIClient.shared.setLiveFavTags(ids: ids)
+                                favTags = (try? await PiliPlusAPIClient.shared.fetchLiveFavTags()) ?? []
+                                showFavTagEditor = false
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -525,24 +624,55 @@ struct PiliLiveDiscoveryView: View {
                 roomsGrid(areaRooms, emptyText: "加载分区直播间中...")
             }
         } else {
-            List(areas) { parent in
-                Section(parent.name) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(parent.list.prefix(20)) { sub in
-                                Button {
-                                    selectedSubArea = sub
-                                    Task {
-                                        areaRooms = (try? await PiliPlusAPIClient.shared.fetchLiveAreaRooms(parentAreaID: sub.parentID, areaID: sub.areaID)) ?? []
+            List {
+                Section {
+                    if !favTags.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(favTags) { tag in
+                                    Button(tag.name) {
+                                        selectedSubArea = tag
+                                        Task {
+                                            areaRooms = (try? await PiliPlusAPIClient.shared.fetchLiveAreaRooms(parentAreaID: tag.parentID, areaID: tag.areaID)) ?? []
+                                        }
                                     }
-                                } label: {
-                                    VStack(spacing: 4) {
-                                        PiliRemoteImage(url: sub.pic, cornerRadius: 8).frame(width: 44, height: 44)
-                                        Text(sub.name).font(.caption2).foregroundStyle(.primary).lineLimit(1)
-                                    }
-                                    .frame(width: 66)
+                                    .font(.caption)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.pink.opacity(0.14), in: Capsule())
                                 }
-                                .buttonStyle(.plain)
+                            }
+                        }
+                    } else {
+                        Text("暂未设置常用直播分区").font(.caption).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    HStack {
+                        Text("我的常用分区")
+                        Spacer()
+                        Button("编辑收藏") { showFavTagEditor = true }
+                            .font(.caption)
+                    }
+                }
+                ForEach(areas) { parent in
+                    Section(parent.name) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(parent.list.prefix(20)) { sub in
+                                    Button {
+                                        selectedSubArea = sub
+                                        Task {
+                                            areaRooms = (try? await PiliPlusAPIClient.shared.fetchLiveAreaRooms(parentAreaID: sub.parentID, areaID: sub.areaID)) ?? []
+                                        }
+                                    } label: {
+                                        VStack(spacing: 4) {
+                                            PiliRemoteImage(url: sub.pic, cornerRadius: 8).frame(width: 44, height: 44)
+                                            Text(sub.name).font(.caption2).foregroundStyle(.primary).lineLimit(1)
+                                        }
+                                        .frame(width: 66)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                         }
                     }
@@ -587,6 +717,7 @@ struct PiliArticleReaderView: View {
     let workspace: NativeWorkspace?
 
     @State private var detail: PiliArticleDetail?
+    @State private var isFavored = false
     @State private var sharePayload: PiliSharePayload?
     @State private var loading = true
     @State private var toast: String?
@@ -633,10 +764,25 @@ struct PiliArticleReaderView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if let detail {
-                    Button {
-                        sharePayload = .article(cvID: detail.cvID, title: detail.title, author: detail.authorName, coverURL: detail.bannerURL)
-                    } label: {
-                        Image(systemName: "paperplane.fill").foregroundStyle(Color.green)
+                    HStack(spacing: 12) {
+                        Button {
+                            let next = !isFavored
+                            Task {
+                                do {
+                                    try await PiliPlusAPIClient.shared.toggleFavArticle(id: detail.cvID, add: next)
+                                    isFavored = next
+                                    toast = next ? "已收藏专栏" : "已取消专栏收藏"
+                                } catch { toast = error.localizedDescription }
+                            }
+                        } label: {
+                            Image(systemName: isFavored ? "star.fill" : "star")
+                                .foregroundStyle(isFavored ? Color.orange : Color.primary)
+                        }
+                        Button {
+                            sharePayload = .article(cvID: detail.cvID, title: detail.title, author: detail.authorName, coverURL: detail.bannerURL)
+                        } label: {
+                            Image(systemName: "paperplane.fill").foregroundStyle(Color.green)
+                        }
                     }
                 }
             }

@@ -148,6 +148,8 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private let ready: @Sendable (Bool, AVCaptureVideoPreviewLayer) -> Void
     private var encoder: CallVideoEncoder?
     private var output: AVCaptureVideoDataOutput?
+    private var currentInput: AVCaptureDeviceInput?
+    private(set) var position: AVCaptureDevice.Position = .front
     private var captureStart: CMTime?
     private var lastFrameMS: UInt32?
     private let metrics = Metrics()
@@ -193,10 +195,12 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private let capacity = DispatchSemaphore(value: 2)
 
     init(port: CallVideoPort, generation: UInt32, codec: CallVideoFrame.Codec,
+         position: AVCaptureDevice.Position = .front,
          ready: @escaping @Sendable (Bool, AVCaptureVideoPreviewLayer) -> Void, failure: @escaping @Sendable () -> Void) {
         self.port = port
         self.generation = generation
         self.codec = codec
+        self.position = position
         self.packetBaseline = port.sentCameraPackets
         self.failure = failure
         self.ready = ready
@@ -208,8 +212,10 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             do {
                 guard port.cameraGeneration == generation,
                       AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
-                      let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+                      let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
+                        ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position == .front ? .back : .front)
                 else { throw CallVideoError.invalidFormat }
+                position = device.position
                 try configure(device)
                 guard port.cameraGeneration == generation else { return }
                 // Make the capture connection once, on the session queue. Layout changes
@@ -220,6 +226,43 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 if session.isRunning, port.cameraGeneration == generation { ready(session.isMultitaskingCameraAccessEnabled, preview) }
                 else if !session.isRunning { signalFailure() }
             } catch { signalFailure() }
+        }
+    }
+
+    @discardableResult
+    func switchCamera() -> AVCaptureDevice.Position {
+        queue.sync {
+            guard !failed, port.cameraGeneration == generation, session.isRunning else { return position }
+            let newPos: AVCaptureDevice.Position = (position == .front) ? .back : .front
+            guard let newDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: newPos),
+                  let newInput = try? AVCaptureDeviceInput(device: newDevice) else {
+                return position
+            }
+            session.beginConfiguration()
+            if let currentInput {
+                session.removeInput(currentInput)
+            }
+            if session.canAddInput(newInput) {
+                session.addInput(newInput)
+                currentInput = newInput
+                position = newPos
+                if let videoConnection = output?.connection(with: .video) {
+                    let orientation = AVCaptureDevice.RotationCoordinator(device: newDevice, previewLayer: nil)
+                    let angle = orientation.videoRotationAngleForHorizonLevelCapture
+                    if videoConnection.isVideoRotationAngleSupported(angle) {
+                        videoConnection.videoRotationAngle = angle
+                    }
+                    if videoConnection.isVideoMirroringSupported {
+                        videoConnection.automaticallyAdjustsVideoMirroring = false
+                        videoConnection.isVideoMirrored = (newPos == .front)
+                    }
+                }
+                firstFrame = true
+            } else if let currentInput, session.canAddInput(currentInput) {
+                session.addInput(currentInput)
+            }
+            session.commitConfiguration()
+            return position
         }
     }
 
@@ -235,6 +278,7 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         session.sessionPreset = .vga640x480
         session.addInput(input)
         session.addOutput(data)
+        currentInput = input
         if session.isMultitaskingCameraAccessSupported { session.isMultitaskingCameraAccessEnabled = true }
         guard let connection = data.connection(with: .video) else { throw CallVideoError.invalidFormat }
         // Encode upright pixels. Remote clients need not apply a rotation to
@@ -245,7 +289,7 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         connection.videoRotationAngle = angle
         if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = false
+            connection.isVideoMirrored = (device.position == .front)
         }
         data.setSampleBufferDelegate(self, queue: queue)
         output = data

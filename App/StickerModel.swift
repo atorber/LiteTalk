@@ -428,6 +428,8 @@ struct StickerSubmission {
     let delivery: TextDelivery
     let sticker: OutgoingSticker
     let confirmedRecipient: String
+    var quoteServerID: String? = nil
+    var quoteCreatedAt: UInt32? = nil
 }
 
 @MainActor

@@ -46,8 +46,8 @@ struct MessageNotificationAccess {
         }
     }
 
-    func foregroundOptions(isTest: Bool, requestedSound: Bool) -> UNNotificationPresentationOptions {
-        guard isTest, canTest else { return [] }
+    func foregroundOptions(requestedSound: Bool) -> UNNotificationPresentationOptions {
+        guard canTest else { return [] }
         var options: UNNotificationPresentationOptions = []
         if banner { options.insert(.banner) }
         if notificationCenter { options.insert(.list) }
@@ -80,15 +80,22 @@ final class MessageNotificationDelegate: NSObject, UIApplicationDelegate, UNUser
         return true
     }
 
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        PiliOrientationManager.supportedMask
+    }
+
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         // Real chats keep their existing in-app foreground banner. Do not present a duplicate.
         let request = notification.request
-        let isTest = request.identifier == MessageNotificationAccess.testID
-        let isMoments = request.identifier.hasPrefix("xiaomei.moments.")
-        guard isTest || isMoments else { return [] }
+        let id = request.identifier
+        let isTest = id == MessageNotificationAccess.testID
+        let isMoments = id.hasPrefix("xiaomei.moments.")
+        let isRemind = id.hasPrefix("xiaomei.remind.") || id.hasPrefix("xm_remind_")
+        guard isTest || isMoments || isRemind else { return [] }
         let access = MessageNotificationAccess(await center.notificationSettings())
-        return access.foregroundOptions(isTest: isTest, requestedSound: request.content.sound != nil)
+        return access.foregroundOptions(requestedSound: request.content.sound != nil)
     }
 }
 
@@ -113,11 +120,20 @@ struct MessageNotificationSettingsPanel: View {
                         Button("申请通知权限", systemImage: "bell.badge") { perform(test: false) }
                             .disabled(working)
                     }
+                    Button(AppLanguage.text("发送测试通知"), systemImage: "bell.and.waves.left.and.right") {
+                        perform(test: true)
+                    }
+                    .disabled(working)
                 } else {
                     ProgressView("正在读取通知权限…")
                 }
                 Button("打开系统通知设置", systemImage: "gearshape") {
                     if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                }
+                if let feedback, !feedback.isEmpty {
+                    Text(verbatim: feedback)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
         }

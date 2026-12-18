@@ -115,13 +115,16 @@ extension PiliPlusAPIClient {
         preferredAudioQn: PiliAudioQualityOption = .k192
     ) async throws -> PiliDashBundle {
         let includeAuth = !PiliPlusCredentialStore.shared.incognitoPlay
+        let noLogin1080 = !credentials.isLoggedIn && PiliRuntimeConfigCache.shared.noLogin1080P
+        let effectiveQn = noLogin1080 ? max(qn, 80) : qn
         var query: [String: String] = [
             "cid": "\(cid)",
-            "qn": "\(qn)",
+            "qn": "\(effectiveQn)",
             "fnval": "4048",
             "fnver": "0",
             "fourk": "1",
         ]
+        if noLogin1080 { query["try_look"] = "1" }
         if !bvid.isEmpty {
             query["bvid"] = bvid
         } else if aid > 0 {
@@ -137,7 +140,7 @@ extension PiliPlusAPIClient {
               let dash = dict["dash"] as? [String: Any] else {
             throw PiliAPIError.noPlayableStream
         }
-        return try parseDashBundle(dict: dict, dash: dash, qn: qn, preferredCodec: preferredCodec, preferredAudioQn: preferredAudioQn)
+        return try parseDashBundle(dict: dict, dash: dash, qn: effectiveQn, preferredCodec: preferredCodec, preferredAudioQn: preferredAudioQn)
     }
 
     func fetchPGCDashPlayStream(
@@ -751,34 +754,6 @@ extension PiliPlusAPIClient {
             form["msg"] = emoticonUnique
         }
         _ = try await postForm("https://api.live.bilibili.com/msg/send", form: form, requireLogin: true)
-    }
-
-    func fetchLiveEmoticons(roomID: Int) async -> [PiliLiveEmoticon] {
-        guard let raw = try? await getData(
-            "https://api.live.bilibili.com/xlive/web-ucenter/v2/emoticon/GetEmoticons",
-            query: ["platform": "pc", "room_id": "\(roomID)"],
-            includeAuth: true
-        ),
-        let d = raw as? [String: Any],
-        let dataList = d["data"] as? [[String: Any]] else {
-            return []
-        }
-        var results: [PiliLiveEmoticon] = []
-        for pkg in dataList {
-            let emos = pkg["emoticons"] as? [[String: Any]] ?? []
-            for emo in emos {
-                let unique = (emo["emoticon_unique"] as? String) ?? ""
-                let url = PiliFormat.httpsURL((emo["url"] as? String) ?? "")
-                guard !unique.isEmpty, !url.isEmpty else { continue }
-                results.append(PiliLiveEmoticon(
-                    emoticonUnique: unique,
-                    emoji: (emo["emoji"] as? String) ?? "",
-                    url: url,
-                    isDynamic: (emo["is_dynamic"] as? Int ?? 0) == 1
-                ))
-            }
-        }
-        return results
     }
 
     func fetchLiveSuperChats(roomID: Int) async -> [PiliLiveSuperChat] {
@@ -1584,7 +1559,7 @@ extension PiliPlusAPIClient {
               let items = d["items"] as? [[String: Any]] else {
             return []
         }
-        return items.compactMap(parseDynamicObject)
+        return items.compactMap { parseDynamicObject($0) }
     }
 
     func searchUserDynamics(mid: Int, keyword: String, page: Int = 1) async throws -> [PiliDynamicItem] {
@@ -1597,7 +1572,7 @@ extension PiliPlusAPIClient {
               let items = d["items"] as? [[String: Any]] else {
             return []
         }
-        return items.compactMap(parseDynamicObject)
+        return items.compactMap { parseDynamicObject($0) }
     }
 
     func createDynamicVote(title: String, options: [String], durationDays: Int = 7, maxChoice: Int = 1) async throws -> Int {
@@ -1630,7 +1605,7 @@ extension PiliPlusAPIClient {
         )
     }
 
-    func parseDynamicObject(_ item: [String: Any]) -> PiliDynamicItem? {
+    func parseDynamicObject(_ item: [String: Any], allowOrig: Bool = true) -> PiliDynamicItem? {
         guard let idStr = item["id_str"] as? String else { return nil }
         let modules = item["modules"] as? [String: Any]
         let author = modules?["module_author"] as? [String: Any]
@@ -1671,9 +1646,47 @@ extension PiliPlusAPIClient {
             }
         }
         let opusText = ((major?["opus"] as? [String: Any])?["summary"] as? [String: Any])?["text"] as? String ?? ""
-        let addType = (dyn?["additional"] as? [String: Any])?["type"] as? String ?? ""
+        let additional = dyn?["additional"] as? [String: Any]
+        let addType = additional?["type"] as? String ?? ""
         let isGoods = addType == "ADDITIONAL_TYPE_GOODS"
         let isOpus = (major?["type"] as? String) == "MAJOR_TYPE_OPUS"
+        let disputeText = (modules?["module_dispute"] as? [String: Any])?["title"] as? String ?? ""
+        let voteObj = additional?["vote"] as? [String: Any]
+        let voteID = voteObj?["vote_id"] as? Int ?? 0
+        let voteTitle = (voteObj?["desc"] as? String) ?? ""
+        let reserveObj = additional?["reserve"] as? [String: Any]
+        let reserveSID = reserveObj?["rid"] as? Int ?? 0
+        let reserveTitle = (reserveObj?["title"] as? String) ?? ""
+        let reserveCount = reserveObj?["reserve_total"] as? Int ?? 0
+        let reserveBtn = (reserveObj?["button"] as? [String: Any])?["status"] as? Int ?? 0
+
+        var liveRoomID = 0
+        var liveTitle = ""
+        if let liveRcmd = major?["live_rcmd"] as? [String: Any],
+           let contentStr = liveRcmd["content"] as? String,
+           let cData = contentStr.data(using: .utf8),
+           let cJSON = try? JSONSerialization.jsonObject(with: cData) as? [String: Any],
+           let playInfo = cJSON["live_play_info"] as? [String: Any] {
+            liveRoomID = playInfo["room_id"] as? Int ?? 0
+            liveTitle = (playInfo["title"] as? String) ?? ""
+        } else if let liveObj = major?["live"] as? [String: Any] {
+            liveRoomID = liveObj["id"] as? Int ?? 0
+            liveTitle = (liveObj["title"] as? String) ?? ""
+        }
+
+        var origSummary: PiliDynamicOrigSummary?
+        if allowOrig, let origRaw = item["orig"] as? [String: Any], let parsedOrig = parseDynamicObject(origRaw, allowOrig: false) {
+            origSummary = PiliDynamicOrigSummary(
+                idStr: parsedOrig.idStr,
+                authorName: parsedOrig.authorName,
+                authorMid: parsedOrig.authorMid,
+                authorFace: parsedOrig.authorFace,
+                text: parsedOrig.text,
+                images: parsedOrig.images,
+                video: parsedOrig.video
+            )
+        }
+
         return PiliDynamicItem(
             idStr: idStr,
             authorName: (author?["name"] as? String) ?? "",
@@ -1688,7 +1701,17 @@ extension PiliPlusAPIClient {
             likeCount: (stat?["like"] as? [String: Any])?["count"] as? Int ?? 0,
             isGoods: isGoods,
             opusID: isOpus ? idStr : "",
-            hasLivePhoto: hasLivePhoto
+            hasLivePhoto: hasLivePhoto,
+            argueMsg: disputeText,
+            voteID: voteID,
+            voteTitle: voteTitle,
+            reserveSID: reserveSID,
+            reserveTitle: reserveTitle,
+            reserveCount: reserveCount,
+            isReserved: reserveBtn == 1,
+            liveRoomID: liveRoomID,
+            liveTitle: liveTitle,
+            origDynamic: origSummary
         )
     }
 
@@ -2245,7 +2268,12 @@ extension PiliPlusAPIClient {
                 authorMid: row["author_mid"] as? Int ?? 0,
                 durationSeconds: row["duration"] as? Int ?? 0
             )
-            return PiliHistoryItem(video: video, progressSeconds: row["progress"] as? Int ?? 0, viewAt: row["view_at"] as? TimeInterval ?? 0)
+            return PiliHistoryItem(
+                video: video,
+                progressSeconds: row["progress"] as? Int ?? 0,
+                viewAt: row["view_at"] as? TimeInterval ?? 0,
+                deviceType: history?["dt"] as? Int ?? 2
+            )
         }
     }
 

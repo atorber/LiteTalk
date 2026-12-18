@@ -29,6 +29,9 @@ import VideoToolbox
 #if canImport(ImageIO)
 import ImageIO
 #endif
+#if canImport(LocalAuthentication)
+import LocalAuthentication
+#endif
 
 /// Used only when JavaScriptCore requires a synchronous read on its worker queue.
 private final class MiniProgramBlockingValue<Value: Sendable>: @unchecked Sendable {
@@ -218,7 +221,9 @@ public final class MiniProgramDualRuntimeCoordinator {
         }
 
         func matchUnloadedSubPackage(for path: String) -> String? {
-            let trimmed = path.hasPrefix("/") ? String(path.dropFirst()) : path
+            var trimmed = path
+            while trimmed.hasPrefix("./") { trimmed.removeFirst(2) }
+            while trimmed.hasPrefix("/") { trimmed.removeFirst() }
             lock.lock()
             defer { lock.unlock() }
             var best: String?
@@ -285,6 +290,8 @@ public final class MiniProgramDualRuntimeCoordinator {
     #endif
 
     private var locationGeneration: UInt64 = 0
+    private var userCaptureScreenObserver: NSObjectProtocol?
+    public private(set) var userCaptureScreenExplicitSetting: Bool? = nil
     private var networkManager: MiniProgramNetworkManager?
     private var serviceRuntime: MiniProgramServiceRuntime?
     private(set) var isMiniGame = false
@@ -1561,6 +1568,11 @@ public final class MiniProgramDualRuntimeCoordinator {
         cancelMediaPanels()
         batteryMonitor.stop()
         #endif
+        if let obs = userCaptureScreenObserver {
+            NotificationCenter.default.removeObserver(obs)
+            userCaptureScreenObserver = nil
+        }
+        userCaptureScreenExplicitSetting = nil
         systemStatusTask?.cancel()
         systemStatusTask = nil
         nearby.notify = nil
@@ -3995,7 +4007,7 @@ public final class MiniProgramDualRuntimeCoordinator {
             let r = currentPage?.route ?? ""
             reply(Self.jsonString(["errMsg": "getCurrentRoute:ok", "route": r, "currentRoute": r]))
 
-        case "loadJsFiles", "loadLibFiles":
+        case "loadLibFiles":
             guard let paths = params["paths"] as? [String], (1...256).contains(paths.count),
                   let page = findPage(webviewId: webviewId) ?? (webviewId == 0 ? currentPage : nil) else {
                 reply(Self.jsonString(["errMsg": "\(event):fail invalid page or script list"]))
@@ -4005,31 +4017,19 @@ public final class MiniProgramDualRuntimeCoordinator {
             var budget = 32 * 1024 * 1024
             for path in paths {
                 guard !isTornDown, !Task.isCancelled else { return }
-                let script: String?
-                if event == "loadLibFiles" {
-                    script = try? await MiniProgramPublicLibStore.shared.loadText(
-                        name: path, sessionId: session.sessionId, assetLoader: assetLoader)
-                } else {
-                    if let loaded = await loadAssetText(path: path) {
-                        script = loaded
-                    } else if let modName = snapshot.matchUnloadedSubPackage(for: path),
-                              await deliverModule(modName), !isTornDown, !Task.isCancelled {
-                        script = await loadAssetText(path: path)
-                    } else {
-                        script = nil
-                    }
-                }
+                let script = try? await MiniProgramPublicLibStore.shared.loadText(
+                    name: path, sessionId: session.sessionId, assetLoader: assetLoader)
                 budget -= script?.utf8.count ?? 0
-                guard budget >= 0, event != "loadLibFiles" || script != nil else {
+                guard budget >= 0, script != nil else {
                     reply(Self.jsonString(["errMsg": "\(event):fail cannot load script"]))
                     return
                 }
                 sources.append(script)
             }
             guard let scripts = MiniProgramScriptBatch.resolve(
-                paths, sources: sources, layer: .view, loadedEntries: event == "loadJsFiles" ? page.loadedViewEntries : []
+                paths, sources: sources, layer: .view, loadedEntries: []
             ) else {
-                appendDiagnostic(kind: "warn", message: "loadJsFiles 解析失败：\(paths.prefix(4).joined(separator: ", "))")
+                appendDiagnostic(kind: "warn", message: "loadLibFiles 解析失败：\(paths.prefix(4).joined(separator: ", "))")
                 reply(Self.jsonString(["errMsg": "\(event):fail cannot load script"]))
                 return
             }
@@ -4037,6 +4037,58 @@ public final class MiniProgramDualRuntimeCoordinator {
                 guard !isTornDown, await page.inject(script) else {
                     reply(Self.jsonString(["errMsg": "\(event):fail cannot load script"]))
                     return
+                }
+            }
+            reply(Self.jsonString(["errMsg": "\(event):ok"]))
+
+        case "loadJsFiles":
+            guard let paths = params["paths"] as? [String], (1...256).contains(paths.count),
+                  paths.allSatisfy(Self.isSafeViewScriptPath(_:)),
+                  let page = findPage(webviewId: webviewId) ?? (webviewId == 0 ? currentPage : nil) else {
+                reply(Self.jsonString(["errMsg": "\(event):fail invalid page or script list"]))
+                return
+            }
+            var loadedScripts: [(String, String)] = []
+            var missingPaths: [String] = []
+            var budget = 32 * 1024 * 1024
+            for path in paths {
+                guard !isTornDown, !Task.isCancelled else { return }
+                let script: String?
+                if let loaded = await loadAssetText(path: path) {
+                    script = loaded
+                } else if let modName = snapshot.matchUnloadedSubPackage(for: path),
+                          await deliverModule(modName), !isTornDown, !Task.isCancelled {
+                    script = await loadAssetText(path: path)
+                } else {
+                    script = nil
+                }
+                if let script, script.contains(where: { !$0.isWhitespace }) {
+                    budget -= script.utf8.count
+                    guard budget >= 0 else {
+                        reply(Self.jsonString(["errMsg": "\(event):fail cannot load script"]))
+                        return
+                    }
+                    loadedScripts.append((path, script))
+                } else {
+                    missingPaths.append(path)
+                }
+            }
+            let normalizedLoaded = Set(loadedScripts.map { Self.normalizedRelativeScriptPath($0.0) })
+            let unexpectedMissing = missingPaths.filter {
+                !Self.isExpectedViewScriptSkip($0, loadedNormalizedPaths: normalizedLoaded)
+            }
+            if !unexpectedMissing.isEmpty {
+                appendDiagnostic(
+                    kind: "warn",
+                    message: "loadJsFiles 部分脚本缺失：\(unexpectedMissing.prefix(6).joined(separator: ", "))"
+                )
+            }
+            for (path, script) in loadedScripts {
+                guard !isTornDown, !Task.isCancelled else { return }
+                if await page.inject(script) {
+                    page.recordLoadedViewEntry(path)
+                } else if !isTornDown {
+                    appendDiagnostic(kind: "warn", message: "loadJsFiles 脚本注入失败：\(path.prefix(120))")
                 }
             }
             reply(Self.jsonString(["errMsg": "\(event):ok"]))
@@ -4633,6 +4685,50 @@ public final class MiniProgramDualRuntimeCoordinator {
             #else
             reply(#"{"errMsg":"openSystemSetting:fail unsupported setting"}"#)
             #endif
+        case "openSystemBluetoothSetting":
+            #if os(iOS)
+            guard let page = currentPage, webviewId == 0 || page.webviewId == webviewId,
+                  let url = URL(string: UIApplication.openSettingsURLString) else {
+                reply(#"{"errMsg":"openSystemBluetoothSetting:fail unavailable"}"#)
+                return
+            }
+            guard !isTornDown, !enteredBackground, !Task.isCancelled, currentPage === page,
+                  UIApplication.shared.applicationState == .active else {
+                reply(#"{"errMsg":"openSystemBluetoothSetting:fail inactive"}"#)
+                return
+            }
+            let opened = await UIApplication.shared.open(url)
+            reply(Self.jsonString(["errMsg": opened ? "openSystemBluetoothSetting:ok" : "openSystemBluetoothSetting:fail unavailable"]))
+            #else
+            reply(#"{"errMsg":"openSystemBluetoothSetting:fail unsupported"}"#)
+            #endif
+        case "onUserCaptureScreen":
+            userCaptureScreenExplicitSetting = true
+            #if canImport(UIKit)
+            if userCaptureScreenObserver == nil {
+                userCaptureScreenObserver = NotificationCenter.default.addObserver(
+                    forName: UIApplication.userDidTakeScreenshotNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.userCaptureScreenExplicitSetting == true,
+                              !self.isTornDown,
+                              !self.enteredBackground else { return }
+                        self.notifyServiceEvent(event: "onUserCaptureScreen", paramsJSON: "{}")
+                    }
+                }
+            }
+            #endif
+            reply(#"{"errMsg":"onUserCaptureScreen:ok"}"#)
+        case "offUserCaptureScreen":
+            userCaptureScreenExplicitSetting = false
+            if let obs = userCaptureScreenObserver {
+                NotificationCenter.default.removeObserver(obs)
+                userCaptureScreenObserver = nil
+            }
+            reply(#"{"errMsg":"offUserCaptureScreen:ok"}"#)
         case "openSetting":
             reply(await permissions.openSettings(rawParamsJSON, fromJS: true))
             refreshWindowMetrics()
@@ -5755,17 +5851,67 @@ public final class MiniProgramDualRuntimeCoordinator {
             }
             reply(Self.jsonString(result))
         case "checkIsSupportSoterAuthentication":
-            let modes = hardwareBridge?.supportSoterModes() ?? []
+            let modes = localSoterSupportModes()
             reply(Self.jsonString(["errMsg": "checkIsSupportSoterAuthentication:ok", "supportMode": modes]))
         case "checkIsSoterEnrolledInDevice":
             let mode = params["checkAuthMode"] as? String ?? ""
-            let enrolled = (hardwareBridge?.supportSoterModes() ?? []).contains(mode)
+            let enrolled = localSoterSupportModes().contains(mode)
             reply(Self.jsonString(["errMsg": "checkIsSoterEnrolledInDevice:ok", "isEnrolled": enrolled]))
         case "startSoterAuthentication":
             let challenge = params["challenge"] as? String ?? ""
             let authContent = params["authContent"] as? String ?? ""
-            let out = await hardwareBridge?.startSoterAuth(challenge: challenge, authContent: authContent) ?? ["errMsg": "startSoterAuthentication:fail unsupported"]
-            reply(Self.jsonString(out))
+            if let bridgeOut = await hardwareBridge?.startSoterAuth(challenge: challenge, authContent: authContent),
+               (bridgeOut["errCode"] as? Int) != 90001,
+               (bridgeOut["errMsg"] as? String)?.contains("unavailable") != true {
+                reply(Self.jsonString(bridgeOut))
+                return
+            }
+            #if canImport(LocalAuthentication)
+            let context = LAContext()
+            var authError: NSError?
+            guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) else {
+                reply(Self.jsonString([
+                    "errMsg": "startSoterAuthentication:fail \(authError?.localizedDescription ?? "biometrics unavailable")",
+                    "errCode": 90001
+                ]))
+                return
+            }
+            let reason = authContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "验证身份以继续"
+                : authContent
+            do {
+                let verified = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
+                guard !isTornDown, !enteredBackground, verified else {
+                    reply(Self.jsonString(["errMsg": "startSoterAuthentication:fail auth cancel", "errCode": 90008]))
+                    return
+                }
+                let authMode: String
+                switch context.biometryType {
+                case .faceID: authMode = "facial"
+                case .touchID: authMode = "fingerPrint"
+                default:
+                    if #available(iOS 17.0, macOS 14.0, *), context.biometryType == .opticID {
+                        authMode = "facial"
+                    } else {
+                        authMode = "fingerPrint"
+                    }
+                }
+                reply(Self.jsonString([
+                    "errMsg": "startSoterAuthentication:ok",
+                    "errCode": 0,
+                    "authMode": authMode,
+                    "resultJSON": Self.jsonString(["challenge": challenge, "localAuth": true]),
+                    "resultJSONSignature": ""
+                ]))
+            } catch {
+                reply(Self.jsonString([
+                    "errMsg": "startSoterAuthentication:fail \(error.localizedDescription)",
+                    "errCode": 90008
+                ]))
+            }
+            #else
+            reply(Self.jsonString(["errMsg": "startSoterAuthentication:fail unsupported", "errCode": 90001]))
+            #endif
         case "openBluetoothAdapter":
             reply(Self.jsonString(await hardwareBridge?.openBluetoothAdapter() ?? ["errMsg": "openBluetoothAdapter:fail unavailable"]))
             refreshWindowMetrics()
@@ -5785,13 +5931,14 @@ public final class MiniProgramDualRuntimeCoordinator {
             reply(Self.jsonString(hardwareBridge?.getBluetoothDevices() ?? ["errMsg": "getBluetoothDevices:fail unavailable"]))
         case "closeBLEConnection", "getConnectedBluetoothDevices", "createBLEConnection", "getBLEDeviceServices",
              "getBLEDeviceCharacteristics", "notifyBLECharacteristicValueChange", "notifyBLECharacteristicValueChanged",
-             "readBLECharacteristicValue", "writeBLECharacteristicValue", "getBLEDeviceRSSI", "getBLEMTU":
+             "readBLECharacteristicValue", "writeBLECharacteristicValue", "getBLEDeviceRSSI", "getBLEMTU", "setBLEMTU":
             guard let hardwareBridge, let owner = currentPage, !enteredBackground,
                   webviewId == 0 || owner.webviewId == webviewId else {
                 reply(Self.jsonString(MiniProgramBluetooth.failure(event, "inactive page", 10006)))
                 return
             }
-            let result = await hardwareBridge.performBLE(event, params: params) { [weak self, weak owner] title, detail in
+            let bridgeEvent = event == "setBLEMTU" ? "getBLEMTU" : event
+            var result = await hardwareBridge.performBLE(bridgeEvent, params: params) { [weak self, weak owner] title, detail in
                 guard let self, let owner, self.currentPage === owner, !self.enteredBackground,
                       !self.isTornDown, !self.preparingHostPrompt, self.permissions.canPrompt else { return false }
                 self.preparingHostPrompt = true
@@ -5800,6 +5947,26 @@ public final class MiniProgramDualRuntimeCoordinator {
                     message: "「\(self.session.launchInfo.displayTitle)」\n" + detail, allow: "确认", deny: "取消")
                 return accepted && !self.enteredBackground && !self.isTornDown &&
                     self.currentPage === owner && self.state.localScopeOverrides["scope.bluetooth"] == true
+            }
+            if event == "setBLEMTU" {
+                let requestedMTU = params["mtu"] as? Int ?? (params["mtu"] as? NSNumber)?.intValue
+                if (result["errCode"] as? Int) == 0 {
+                    let maxWrite = result["maximumWriteValueLength"] as? Int ?? result["mtu"] as? Int ?? 23
+                    let boundedMax = max(23, min(512, maxWrite))
+                    let negotiated = requestedMTU.map { min(max(23, $0), boundedMax) } ?? boundedMax
+                    let deviceId = (params["deviceId"] as? String) ?? ""
+                    if !deviceId.isEmpty {
+                        notifyServiceEvent(event: "onBLEMTUChange", paramsJSON: Self.jsonString([
+                            "deviceId": deviceId,
+                            "mtu": negotiated
+                        ]))
+                    }
+                    result["errMsg"] = "setBLEMTU:ok"
+                    result["mtu"] = negotiated
+                    result["maximumWriteValueLength"] = maxWrite
+                } else if let msg = result["errMsg"] as? String {
+                    result["errMsg"] = msg.replacingOccurrences(of: "getBLEMTU:", with: "setBLEMTU:")
+                }
             }
             reply(Self.jsonString(result))
         case "addPhoneContact", "addPhoneCalendar":
@@ -7023,6 +7190,27 @@ public final class MiniProgramDualRuntimeCoordinator {
         return lines.joined(separator: "\n")
     }
 
+    private func localSoterSupportModes() -> [String] {
+        let bridged = hardwareBridge?.supportSoterModes() ?? []
+        if !bridged.isEmpty { return bridged }
+        #if canImport(LocalAuthentication)
+        let ctx = LAContext()
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) else { return [] }
+        switch ctx.biometryType {
+        case .faceID: return ["facial"]
+        case .touchID: return ["fingerPrint"]
+        default:
+            if #available(iOS 17.0, macOS 14.0, *), ctx.biometryType == .opticID {
+                return ["facial"]
+            }
+            return []
+        }
+        #else
+        return []
+        #endif
+    }
+
     nonisolated static func unsupportedCapability(_ raw: String) -> Bool {
         let schema = raw.hasPrefix("wx.") ? String(raw.dropFirst(3)) : raw
         switch schema {
@@ -7071,9 +7259,9 @@ public final class MiniProgramDualRuntimeCoordinator {
             #else
             return true
             #endif
-        case "startSoterAuthentication", "getWifiList", "setWifiList",
+        case "getWifiList", "setWifiList",
             "requestVirtualPayment", "requestPaymentToBank", "startHCE", "sendHCEMessage", "stopHCE",
-            "setVisualEffectOnCapture", "setBLEMTU", "onBLEMTUChange", "offBLEMTUChange":
+            "setVisualEffectOnCapture":
             return true
         case "initFaceDetect", "faceDetect", "stopFaceDetect":
             #if canImport(Vision)
@@ -7081,7 +7269,7 @@ public final class MiniProgramDualRuntimeCoordinator {
             #else
             return true
             #endif
-        case "openSystemBluetoothSetting", "getHCEState", "captureScreen":
+        case "getHCEState", "captureScreen":
             return true
         #if !os(iOS)
         case "createBLEPeripheralServer", "BLEPeripheralServer","openAppAuthorizeSetting", "saveFileToDisk", "cropImage", "editImage", "shareFileMessage",
@@ -7117,7 +7305,7 @@ public final class MiniProgramDualRuntimeCoordinator {
         case "createBLEPeripheralServer", "openBluetoothAdapter", "startBluetoothDevicesDiscovery", "getBluetoothDevices",
              "getConnectedBluetoothDevices", "createBLEConnection", "getBLEDeviceServices",
              "getBLEDeviceCharacteristics", "notifyBLECharacteristicValueChange", "notifyBLECharacteristicValueChanged",
-             "readBLECharacteristicValue", "writeBLECharacteristicValue", "getBLEDeviceRSSI", "getBLEMTU":
+             "readBLECharacteristicValue", "writeBLECharacteristicValue", "getBLEDeviceRSSI", "getBLEMTU", "setBLEMTU":
             return "scope.bluetooth"
         default: return nil
         }
@@ -7196,6 +7384,41 @@ public final class MiniProgramDualRuntimeCoordinator {
 
     private func normalizeRoute(_ raw: String) -> String {
         MiniProgramPolicy.normalizeRoute(raw)
+    }
+
+    private static func normalizedRelativeScriptPath(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasPrefix("./") { trimmed.removeFirst(2) }
+        while trimmed.hasPrefix("/") { trimmed.removeFirst() }
+        return trimmed
+    }
+
+    private static func isSafeViewScriptPath(_ path: String) -> Bool {
+        guard !path.isEmpty, path.utf8.count <= 512,
+              !path.contains(":"), !path.contains("\\"),
+              !path.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) else {
+            return false
+        }
+        return !path.split(separator: "/", omittingEmptySubsequences: false).contains("..")
+    }
+
+    private static func isExpectedViewScriptSkip(_ path: String, loadedNormalizedPaths: Set<String>) -> Bool {
+        let norm = normalizedRelativeScriptPath(path)
+        if norm.hasSuffix("__COMMON__.common.js") || norm.hasSuffix("__COMMON__.webview.js") {
+            return true
+        }
+        if (norm.hasSuffix("/pageframe.js") || norm.hasSuffix("/page-frame.js")
+                || norm == "pageframe.js" || norm == "page-frame.js")
+            && (norm.contains("__plugin__/") || norm.contains("__plugins__/") || norm.contains("__extended__/")) {
+            return true
+        }
+        if norm.hasSuffix(".common.js") {
+            let sibling = String(norm.dropLast(".common.js".count)) + ".webview.js"
+            if loadedNormalizedPaths.contains(sibling) {
+                return true
+            }
+        }
+        return false
     }
 
     private func loadAssetText(path: String, using loader: MiniProgramAssetLoader? = nil) async -> String? {

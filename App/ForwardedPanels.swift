@@ -597,17 +597,7 @@ private struct ForwardedItemRow: View {
         }
         .fullScreenCover(item: Binding(get: { openLinkURL.map(ForwardedLinkTarget.init) },
                                       set: { if $0 == nil { openLinkURL = nil } })) { target in
-            WeChatWebViewer(
-                initialURL: target.url,
-                accountID: workspace?.account,
-                accountDisplayName: workspace?.accountDisplayName,
-                resolver: workspace.map { workspace in
-                    { url, reason, referer, cookie in
-                        await workspace.resolveWeChatWebPage(url: url, scene: .directChat, reason: reason,
-                                                             referer: referer, cookieBase64: cookie)
-                    }
-                }
-            )
+            WeChatWebViewerSheet(initialURL: target.url, workspace: workspace)
         }
     }
 

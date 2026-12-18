@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -235,6 +236,7 @@ struct StickerComposePanel: View {
     var chatID: String = ""
     let simulated: Bool
     var workspace: NativeWorkspace? = nil
+    var quotePreview: String? = nil
     let submit: (OutgoingSticker) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -242,6 +244,7 @@ struct StickerComposePanel: View {
         case search
         case saved
         case pack(String)
+        case localPack(String)
         case builtin
     }
 
@@ -291,16 +294,31 @@ struct StickerComposePanel: View {
     private let quickSearchKeywords = ["开心", "谢谢", "哈哈", "点赞", "晚安", "加油", "委屈", "OK"]
 
     private var isConnected: Bool { workspace?.phase == .connected }
+    private var localEmojiPacks: [LocalEmojiPackLibrary.LocalEmojiPack] {
+        let remoteIDs = Set(addedPacks.map(\.id))
+        return LocalEmojiPackLibrary.shared.packs(for: workspace?.account).filter { !remoteIDs.contains($0.productId) }
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if isConnected {
+                if isConnected || !localEmojiPacks.isEmpty {
                     collectionTabs
                     Divider()
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        if let quotePreview {
+                            Label(quotePreview, systemImage: "quote.bubble")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                                .padding(.horizontal, 14)
+                        }
                         if let message {
                             Text(verbatim: message)
                                 .font(.footnote)
@@ -453,17 +471,24 @@ struct StickerComposePanel: View {
     private var collectionTabs: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                tabChip(selected: tab == .search, title: AppLanguage.text("搜表情"), systemImage: "magnifyingglass", pack: nil) {
-                    tab = .search
-                }
-                tabChip(selected: tab == .saved, title: "收藏", systemImage: "heart.fill", pack: nil) {
-                    tab = .saved
-                }
-                if let workspace {
-                    ForEach(addedPacks) { pack in
-                        tabChip(selected: tab == .pack(pack.id), title: pack.displayTitle, systemImage: nil, pack: (workspace, pack)) {
-                            tab = .pack(pack.id)
+                if isConnected {
+                    tabChip(selected: tab == .search, title: AppLanguage.text("搜表情"), systemImage: "magnifyingglass", pack: nil) {
+                        tab = .search
+                    }
+                    tabChip(selected: tab == .saved, title: "收藏", systemImage: "heart.fill", pack: nil) {
+                        tab = .saved
+                    }
+                    if let workspace {
+                        ForEach(addedPacks) { pack in
+                            tabChip(selected: tab == .pack(pack.id), title: pack.displayTitle, systemImage: nil, pack: (workspace, pack)) {
+                                tab = .pack(pack.id)
+                            }
                         }
+                    }
+                }
+                ForEach(localEmojiPacks) { localPack in
+                    tabChip(selected: tab == .localPack(localPack.productId), title: localPack.packName, systemImage: "face.smiling.inverse", pack: nil) {
+                        tab = .localPack(localPack.productId)
                     }
                 }
                 tabChip(selected: tab == .builtin, title: "默认", systemImage: "face.smiling", pack: nil) {
@@ -521,6 +546,8 @@ struct StickerComposePanel: View {
             } else {
                 builtinGrid
             }
+        case .localPack(let packID):
+            localPackGrid(packID: packID)
         case .builtin:
             builtinGrid
         }
@@ -1031,6 +1058,61 @@ struct StickerComposePanel: View {
         }
     }
 
+    @ViewBuilder
+    private func localPackGrid(packID: String) -> some View {
+        let account = workspace?.account ?? ""
+        if let localPack = localEmojiPacks.first(where: { $0.productId == packID }) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                ForEach(localPack.items) { item in
+                    if let bytes = LocalEmojiPackLibrary.shared.loadStickerBytes(item: item, packID: packID, account: account) {
+                        VStack(spacing: 3) {
+                            Button {
+                                Task { await sendLocalPackSticker(bytes: bytes, itemID: item.id) }
+                            } label: {
+                                PackArchiveThumbnail(bytes: bytes, edge: 68)
+                                    .frame(maxWidth: .infinity)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                                    .overlay {
+                                        if sendingID == item.id {
+                                            RoundedRectangle(cornerRadius: 10).fill(.ultraThinMaterial)
+                                            ProgressView()
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sendingID != nil)
+                            if !item.meaning.isEmpty {
+                                Text(item.meaning).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+        } else {
+            ContentUnavailableView("本地表情包已移除", systemImage: "face.smiling")
+                .frame(maxWidth: .infinity, minHeight: 140)
+        }
+    }
+
+    private func sendLocalPackSticker(bytes: Data, itemID: String) async {
+        guard sendingID == nil else { return }
+        sendingID = itemID
+        message = nil
+        defer { sendingID = nil }
+        do {
+            let draft = try await OutgoingSticker.prepare(bytes)
+            guard !Task.isCancelled else { return }
+            submit(draft)
+            dismiss()
+        } catch {
+            if !Task.isCancelled {
+                message = AppLanguage.text("该表情格式暂不支持直接发送。")
+            }
+        }
+    }
+
     private var builtinGrid: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 12) {
             ForEach(catalog) { entry in
@@ -1471,6 +1553,143 @@ struct EmojiStoreAndRecommendPanel: View {
 }
 
 @MainActor
+@Observable
+final class LocalEmojiPackLibrary {
+    static let shared = LocalEmojiPackLibrary()
+
+    struct LocalEmojiItem: Codable, Identifiable, Equatable, Sendable {
+        var id: String { fileName }
+        let md5: String
+        let meaning: String
+        let fileName: String
+    }
+
+    struct LocalEmojiPack: Codable, Identifiable, Equatable, Sendable {
+        var id: String { productId }
+        let productId: String
+        let packName: String
+        let packDesc: String
+        let iconUrl: String?
+        let items: [LocalEmojiItem]
+        let installedAt: TimeInterval
+    }
+
+    private var packsByAccount: [String: [LocalEmojiPack]] = [:]
+
+    private init() {}
+
+    func packs(for account: String?) -> [LocalEmojiPack] {
+        guard let account, !account.isEmpty else { return [] }
+        if let cached = packsByAccount[account] { return cached }
+        let loaded = loadFromDisk(account: account)
+        packsByAccount[account] = loaded
+        return loaded
+    }
+
+    func isInstalled(packID: String, account: String?) -> Bool {
+        packs(for: account).contains { $0.productId == packID && !$0.items.isEmpty }
+    }
+
+    func loadStickerBytes(item: LocalEmojiItem, packID: String, account: String) -> Data? {
+        if !item.md5.isEmpty, let hit = StickerTileLoader.shared.cachedBytes(id: item.md5) {
+            return hit
+        }
+        guard let dir = packDirectory(account: account, packID: packID) else { return nil }
+        let fileURL = dir.appendingPathComponent(item.fileName)
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else { return nil }
+        if !item.md5.isEmpty {
+            StickerTileLoader.shared.cacheVerifiedBytes(id: item.md5, bytes: data)
+        }
+        return data
+    }
+
+    func savePack(
+        _ pack: EmojiStorePackPayload,
+        downloaded: [(item: EmojiItemSummaryPayload, bytes: Data)],
+        account: String
+    ) throws -> LocalEmojiPack {
+        guard !account.isEmpty, let baseDir = rootDirectory(account: account),
+              let packDir = packDirectory(account: account, packID: pack.productId) else {
+            throw StickerPackCacheError.damaged
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: packDir, withIntermediateDirectories: true)
+
+        var storedItems: [LocalEmojiItem] = []
+        var seenFiles = Set<String>()
+        for (index, entry) in downloaded.enumerated() {
+            let safeDigest = AttachedSticker.validDigest(entry.item.md5)
+                ? entry.item.md5
+                : SHA256.hash(data: entry.bytes).map { String(format: "%02x", $0) }.joined()
+            let fileName = "\(safeDigest)-\(index).sticker"
+            guard seenFiles.insert(fileName).inserted else { continue }
+            let target = packDir.appendingPathComponent(fileName)
+            try entry.bytes.write(to: target, options: .atomic)
+            if AttachedSticker.validDigest(entry.item.md5) {
+                StickerTileLoader.shared.cacheVerifiedBytes(id: entry.item.md5, bytes: entry.bytes)
+            }
+            storedItems.append(LocalEmojiItem(md5: entry.item.md5, meaning: entry.item.meaning, fileName: fileName))
+        }
+
+        let record = LocalEmojiPack(
+            productId: pack.productId,
+            packName: pack.packName.isEmpty ? AppLanguage.text("表情包") : pack.packName,
+            packDesc: pack.packDesc,
+            iconUrl: pack.iconUrl,
+            items: storedItems,
+            installedAt: Date().timeIntervalSince1970
+        )
+
+        var current = packs(for: account)
+        current.removeAll { $0.productId == record.productId }
+        current.insert(record, at: 0)
+        try persist(current, into: baseDir)
+        packsByAccount[account] = current
+        return record
+    }
+
+    func removePack(packID: String, account: String) {
+        guard !account.isEmpty, let baseDir = rootDirectory(account: account) else { return }
+        if let packDir = packDirectory(account: account, packID: packID) {
+            try? FileManager.default.removeItem(at: packDir)
+        }
+        var current = packs(for: account)
+        current.removeAll { $0.productId == packID }
+        try? persist(current, into: baseDir)
+        packsByAccount[account] = current
+    }
+
+    private func rootDirectory(account: String) -> URL? {
+        try? StickerPackCache.appCache(account: account).root.appendingPathComponent("local_emoji", isDirectory: true)
+    }
+
+    private func packDirectory(account: String, packID: String) -> URL? {
+        guard let root = rootDirectory(account: account) else { return nil }
+        let hash = SHA256.hash(data: Data(packID.utf8)).map { String(format: "%02x", $0) }.joined()
+        return root.appendingPathComponent(hash, isDirectory: true)
+    }
+
+    private func manifestURL(in root: URL) -> URL {
+        root.appendingPathComponent("packs.json")
+    }
+
+    private func loadFromDisk(account: String) -> [LocalEmojiPack] {
+        guard let root = rootDirectory(account: account),
+              let data = try? Data(contentsOf: manifestURL(in: root)),
+              let decoded = try? JSONDecoder().decode([LocalEmojiPack].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func persist(_ packs: [LocalEmojiPack], into root: URL) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(packs)
+        try data.write(to: manifestURL(in: root), options: .atomic)
+    }
+}
+
+@MainActor
 private struct EmojiPackDetailSheet: View {
     let pack: EmojiStorePackPayload
     let workspace: NativeWorkspace?
@@ -1478,6 +1697,15 @@ private struct EmojiPackDetailSheet: View {
     @State private var detail: EmojiStorePackPayload?
     @State private var items: [EmojiItemSummaryPayload] = []
     @State private var loading = true
+    @State private var installing = false
+    @State private var downloadedCount = 0
+    @State private var totalCount = 0
+    @State private var installNotice: String?
+    @State private var installError: String?
+
+    private var isInstalled: Bool {
+        LocalEmojiPackLibrary.shared.isInstalled(packID: pack.productId, account: workspace?.account)
+    }
 
     var body: some View {
         NavigationStack {
@@ -1485,6 +1713,57 @@ private struct EmojiPackDetailSheet: View {
                 Section {
                     Text(detail?.packDesc ?? pack.packDesc)
                         .font(.subheadline)
+                }
+                if !loading && !items.isEmpty, let workspace, workspace.phase == .connected {
+                    Section {
+                        if installing {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ProgressView(value: Double(downloadedCount), total: Double(max(1, totalCount)))
+                                    .tint(.teal)
+                                Text("正在下载并缓存（\(downloadedCount)/\(totalCount)）…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            .padding(.vertical, 4)
+                        } else {
+                            Button {
+                                Task { await installPack(workspace: workspace) }
+                            } label: {
+                                HStack {
+                                    Label(
+                                        AppLanguage.text(isInstalled ? "重新缓存到我的表情库" : "添加到我的表情库"),
+                                        systemImage: isInstalled ? "checkmark.circle.fill" : "plus.circle.fill"
+                                    )
+                                    .foregroundStyle(.teal)
+                                    Spacer()
+                                    if isInstalled {
+                                        Text(AppLanguage.text("已添加"))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            if isInstalled {
+                                Button(role: .destructive) {
+                                    LocalEmojiPackLibrary.shared.removePack(packID: pack.productId, account: workspace.account)
+                                    installNotice = AppLanguage.text("已从本地表情库移除")
+                                } label: {
+                                    Label(AppLanguage.text("从我的表情库移除"), systemImage: "trash")
+                                }
+                            }
+                        }
+                        if let installNotice {
+                            Label(installNotice, systemImage: "checkmark.seal.fill")
+                                .font(.caption)
+                                .foregroundStyle(.teal)
+                        }
+                        if let installError {
+                            Label(installError, systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
                 }
                 if loading {
                     ProgressView(AppLanguage.text("正在加载专辑详情…"))
@@ -1523,5 +1802,80 @@ private struct EmojiPackDetailSheet: View {
                 loading = false
             }
         }
+    }
+
+    private func installPack(workspace: NativeWorkspace) async {
+        guard !installing, !items.isEmpty, workspace.phase == .connected else { return }
+        installing = true
+        installNotice = nil
+        installError = nil
+        downloadedCount = 0
+        totalCount = items.count
+        defer { installing = false }
+
+        var prepared: [(item: EmojiItemSummaryPayload, bytes: Data)] = []
+        var failedCount = 0
+
+        for item in items {
+            if Task.isCancelled || workspace.phase != .connected { break }
+            var params: [String: Any] = ["md5": item.md5]
+            if let url = item.url { params["url"] = url }
+            if let enc = item.encryptUrl { params["encrypt_url"] = enc }
+            if let aes = item.aesKey { params["aes_key"] = aes }
+            if let thumb = item.thumbUrl { params["thumb_url"] = thumb }
+            if let ext = item.externUrl { params["extern_url"] = ext }
+
+            if case .success(let reply) = await workspace.callMobileFeature("prepare_emoji_sticker", params: params),
+               let localPath = reply.preparedEmoji?.localPath, !localPath.isEmpty,
+               let rawBytes = try? Data(contentsOf: URL(fileURLWithPath: localPath)),
+               !rawBytes.isEmpty {
+                if let normalized = await normalizeStickerData(rawBytes) {
+                    prepared.append((item, normalized))
+                } else {
+                    failedCount += 1
+                }
+            } else {
+                failedCount += 1
+            }
+            downloadedCount += 1
+        }
+
+        guard !prepared.isEmpty else {
+            installError = AppLanguage.text("未能下载该表情专辑中的表情，请稍后重试。")
+            return
+        }
+
+        do {
+            let targetPack = detail ?? pack
+            _ = try LocalEmojiPackLibrary.shared.savePack(targetPack, downloaded: prepared, account: workspace.account)
+            if failedCount > 0 {
+                installNotice = AppLanguage.text("已添加 \(prepared.count) 个表情到我的表情库（\(failedCount) 个下载失败）")
+            } else {
+                installNotice = AppLanguage.text("已将全部 \(prepared.count) 个表情添加到我的表情库，可在聊天表情面板直接使用")
+            }
+        } catch {
+            installError = AppLanguage.text("保存本地表情缓存失败，请检查存储空间。")
+        }
+    }
+
+    private func normalizeStickerData(_ bytes: Data) async -> Data? {
+        if let direct = try? await OutgoingSticker.prepare(bytes) {
+            return direct.original
+        }
+        let fallbackCG: CGImage?
+        if let ui = UIImage(data: bytes)?.cgImage {
+            fallbackCG = ui
+        } else if let frames = try? await StickerFrames.presentation(bytes, maxDisplayEdge: 512) {
+            fallbackCG = frames.images.first
+        } else {
+            fallbackCG = nil
+        }
+        if let cg = fallbackCG,
+           let fitted = try? StickerFrames.fitFrame(cg, edge: 512),
+           let png = UIImage(cgImage: fitted).pngData(),
+           let prepared = try? await OutgoingSticker.prepare(png) {
+            return prepared.original
+        }
+        return nil
     }
 }

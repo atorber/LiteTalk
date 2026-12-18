@@ -15,6 +15,13 @@ pub(crate) fn double(number: u32, value: f64) -> Vec<u8> {
     out
 }
 
+/// Encode a protobuf `float` (wire type 5: 32-bit little-endian IEEE 754).
+pub(crate) fn float(number: u32, value: f32) -> Vec<u8> {
+    let mut out = p::varint(((number as u64) << 3) | 5);
+    out.extend_from_slice(&value.to_le_bytes());
+    out
+}
+
 /// Encode a protobuf `bool` (wire type 0).
 pub(crate) fn boolean(number: u32, value: bool) -> Vec<u8> {
     p::uint(number, u64::from(value))

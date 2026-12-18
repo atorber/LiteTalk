@@ -248,9 +248,19 @@ struct OutgoingPicture: Sendable {
     let original: DiskOutgoingFile?
     let convertedToJPEG: Bool
 
+    var isPNG: Bool { Self.isPNGBytes(jpeg) }
+
+    static func isJPEGBytes(_ data: Data) -> Bool {
+        data.count >= 4 && data.starts(with: [0xff, 0xd8, 0xff]) && data.suffix(2) == Data([0xff, 0xd9])
+    }
+
+    static func isPNGBytes(_ data: Data) -> Bool {
+        data.count >= 24 && data.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    }
+
     init?(jpeg: Data, original: DiskOutgoingFile? = nil, convertedToJPEG: Bool = false) {
-        guard jpeg.count >= 4, jpeg.count <= Self.maxBytes,
-              jpeg.starts(with: [0xff, 0xd8, 0xff]), jpeg.suffix(2) == Data([0xff, 0xd9]),
+        let validFormat = Self.isJPEGBytes(jpeg) || (original == nil && !convertedToJPEG && Self.isPNGBytes(jpeg))
+        guard jpeg.count <= Self.maxBytes, validFormat,
               !convertedToJPEG || original != nil,
               original.map({ $0.staging.name == "photo.jpg" &&
                   OriginalPhotoSource(bytes: $0.staging.expectedBytes, sha256: $0.sha256).isValid }) ?? true
@@ -301,6 +311,8 @@ struct PictureSubmission {
     let confirmedRecipient: String
     var imageGroupID: String? = nil
     var imageGroupCount: Int? = nil
+    var quoteServerID: String? = nil
+    var quoteCreatedAt: UInt32? = nil
 }
 
 @MainActor
@@ -355,6 +367,23 @@ struct PickedPhoto: Transferable, Identifiable {
         guard values.isRegularFile == true, let size = values.fileSize,
               (1...(50 * 1024 * 1024)).contains(size) else { throw PhotoImportError.unsupported }
         let still = try stillImage(url, edgeLimit: 16_384, pixelLimit: 50_000_000)
+        if !still.firstFrameOnly {
+            if still.kind == UTType.png.identifier,
+               size <= 3_135_488,
+               min(still.width, still.height) <= 1080,
+               still.width * still.height <= 10_240_000,
+               let raw = try? Data(contentsOf: url, options: .mappedIfSafe),
+               let picture = OutgoingPicture(jpeg: raw) {
+                return .init(picture: picture, firstFrameOnly: false)
+            }
+            if still.kind == UTType.jpeg.identifier,
+               size <= OutgoingPicture.maxBytes,
+               still.width <= 4096, still.height <= 4096,
+               let raw = try? Data(contentsOf: url, options: .mappedIfSafe),
+               let picture = OutgoingPicture(jpeg: raw) {
+                return .init(picture: picture, firstFrameOnly: false)
+            }
+        }
         return try display(still.source, firstFrameOnly: still.firstFrameOnly)
     }
 

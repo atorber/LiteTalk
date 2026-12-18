@@ -1385,3 +1385,61 @@ enum MomentCompositionKind: String {
         }
     }
 }
+
+enum MomentsTimelineItem: Identifiable {
+    case post(MomentPost)
+    case collapsed(id: String, publisher: String, authorFallback: String, posts: [MomentPost])
+
+    var id: String {
+        switch self {
+        case .post(let post): return post.id
+        case .collapsed(let id, _, _, _): return id
+        }
+    }
+}
+
+enum MomentsFeedGrouping {
+    static let marketingKeywords: [String] = [
+        "代理", "招代理", "现货秒发", "清仓", "下单链接", "包邮", "V信咨询", "全网最低",
+        "微商", "团购", "秒杀", "正品代购", "私信下单", "加V", "微信咨询"
+    ]
+
+    static func isMarketingPost(_ post: MomentPost) -> Bool {
+        let text = post.content
+        guard !text.isEmpty else { return false }
+        let lowered = text.lowercased()
+        return marketingKeywords.contains { lowered.contains($0.lowercased()) }
+    }
+
+    static func buildTimelineItems(
+        posts: [MomentPost],
+        ownAccount: String,
+        collapseEnabled: Bool
+    ) -> [MomentsTimelineItem] {
+        guard collapseEnabled, !posts.isEmpty else {
+            return posts.map { .post($0) }
+        }
+        var items: [MomentsTimelineItem] = []
+        var idx = 0
+        while idx < posts.count {
+            let current = posts[idx]
+            let publisher = current.publisher
+            let isOwn = !ownAccount.isEmpty && publisher.caseInsensitiveCompare(ownAccount) == .orderedSame
+            var end = idx + 1
+            while end < posts.count && posts[end].publisher == publisher {
+                end += 1
+            }
+            let run = Array(posts[idx..<end])
+            if isOwn {
+                items.append(contentsOf: run.map { .post($0) })
+            } else if run.count >= 3 || (run.count == 2 && run.allSatisfy(isMarketingPost)) {
+                let foldID = "fold-\(publisher)-\(run.first!.id)"
+                items.append(.collapsed(id: foldID, publisher: publisher, authorFallback: current.title, posts: run))
+            } else {
+                items.append(contentsOf: run.map { .post($0) })
+            }
+            idx = end
+        }
+        return items
+    }
+}

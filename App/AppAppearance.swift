@@ -1,8 +1,11 @@
+import ChatCore
 import Foundation
 import LocalAuthentication
 import Observation
 #if os(iOS)
+import AVFoundation
 import PhotosUI
+import Speech
 import SwiftUI
 import UIKit
 #endif
@@ -120,6 +123,10 @@ enum AppPalette {
 @MainActor
 struct AppAppearancePanel: View {
     @Binding var selection: AppAppearance
+    var workspace: NativeWorkspace? = nil
+    var store: DemoStore? = nil
+    @State private var showCareQuickCall = false
+    @State private var showHearingAid = false
 
     var body: some View {
         Form {
@@ -154,21 +161,66 @@ struct AppAppearancePanel: View {
                 Text("仅影响这台设备上的小而美。跟随系统会随 iOS 外观设置切换。")
             }
 
-            Section(header: Text(AppLanguage.text("关怀与字体模式"))) {
+            Section {
                 Toggle(AppLanguage.text("关怀模式（超大字体与高对比）"), isOn: Binding(
                     get: { CareModePreferences.shared.careModeEnabled },
                     set: { CareModePreferences.shared.careModeEnabled = $0 }
                 ))
+                Toggle(AppLanguage.text("点击消息朗读文字"), isOn: Binding(
+                    get: { CareModePreferences.shared.tapToSpeakEnabled },
+                    set: { CareModePreferences.shared.tapToSpeakEnabled = $0 }
+                ))
+                Button {
+                    showCareQuickCall = true
+                } label: {
+                    Label(AppLanguage.text("关怀一键通话"), systemImage: "phone.circle.fill")
+                }
+                Button {
+                    showHearingAid = true
+                } label: {
+                    Label(AppLanguage.text("无障碍：听障助听模式"), systemImage: "ear.and.waveform")
+                }
                 if !CareModePreferences.shared.careModeEnabled {
-                    Picker(AppLanguage.text("字体大小"), selection: Binding(
-                        get: { CareModePreferences.shared.fontScale },
-                        set: { CareModePreferences.shared.fontScale = $0 }
-                    )) {
-                        ForEach(AppFontScale.allCases) { scale in
-                            Text(scale.title).tag(scale)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(AppLanguage.text("字体大小：\(CareModePreferences.shared.fontScale.title)"))
+                                .font(.subheadline)
+                            Spacer()
+                            let isDefault = CareModePreferences.shared.fontScale == .standard
+                            Button(AppLanguage.text("恢复默认")) {
+                                CareModePreferences.shared.fontScale = .standard
+                            }
+                            .font(.footnote.weight(.medium))
+                            .frame(minHeight: 28)
+                            .opacity(isDefault ? 0 : 1)
+                            .disabled(isDefault)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(CareModePreferences.shared.fontScale.sliderIndex) },
+                                set: { CareModePreferences.shared.fontScale = AppFontScale.fromSliderIndex(Int($0.rounded())) }
+                            ),
+                            in: 0...Double(AppFontScale.allCases.count - 1),
+                            step: 1
+                        )
+                        HStack {
+                            Text(AppLanguage.text("A 小"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(AppLanguage.text("标准"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(AppLanguage.text("大 A"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
                     }
+                    .padding(.vertical, 2)
                 }
+            } header: {
+                Text(AppLanguage.text("关怀与字体模式"))
             }
 
             Section(header: Text(AppLanguage.text("安全与聊天背景"))) {
@@ -185,6 +237,12 @@ struct AppAppearancePanel: View {
         }
         .navigationTitle("外观")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showCareQuickCall) {
+            CareQuickCallSheet(workspace: workspace, store: store)
+        }
+        .sheet(isPresented: $showHearingAid) {
+            HearingAidAssistantSheet()
+        }
     }
 
     private var preview: some View {
@@ -199,6 +257,7 @@ struct AppAppearancePanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppPalette.chatCanvas, in: RoundedRectangle(cornerRadius: 15))
         .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.10)) }
+        .dynamicTypeSize(CareModePreferences.shared.effectiveDynamicTypeSize ?? .large)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("聊天配色预览")
     }
@@ -216,23 +275,36 @@ struct AppAppearancePanel: View {
 // MARK: - 关怀模式与字体缩放
 
 enum AppFontScale: String, CaseIterable, Identifiable {
-    case standard, large, extraLarge
+    case compact, standard, large, extraLarge, huge
     var id: Self { self }
 
     var title: String {
         switch self {
+        case .compact: return AppLanguage.text("紧凑")
         case .standard: return AppLanguage.text("标准")
         case .large: return AppLanguage.text("较大")
         case .extraLarge: return AppLanguage.text("特大")
+        case .huge: return AppLanguage.text("超大")
         }
     }
 
     var dynamicSize: DynamicTypeSize {
         switch self {
+        case .compact: return .medium
         case .standard: return .large
         case .large: return .xxLarge
         case .extraLarge: return .accessibility2
+        case .huge: return .accessibility3
         }
+    }
+
+    var sliderIndex: Int {
+        Self.allCases.firstIndex(of: self) ?? 1
+    }
+
+    static func fromSliderIndex(_ index: Int) -> AppFontScale {
+        let clamped = min(max(index, 0), allCases.count - 1)
+        return allCases[clamped]
     }
 }
 
@@ -243,12 +315,20 @@ final class CareModePreferences {
 
     private let careKey = "xiaomei.caremode.enabled.v1"
     private let scaleKey = "xiaomei.fontscale.v1"
+    private let tapToSpeakKey = "xiaomei.caremode.taptospeak.v1"
+    private let quickCallPeersKey = "xiaomei.caremode.quickcall.peers.v1"
 
     var careModeEnabled: Bool {
         didSet { UserDefaults.standard.set(careModeEnabled, forKey: careKey) }
     }
     var fontScale: AppFontScale {
         didSet { UserDefaults.standard.set(fontScale.rawValue, forKey: scaleKey) }
+    }
+    var tapToSpeakEnabled: Bool {
+        didSet { UserDefaults.standard.set(tapToSpeakEnabled, forKey: tapToSpeakKey) }
+    }
+    var quickCallPeers: [String] {
+        didSet { UserDefaults.standard.set(quickCallPeers, forKey: quickCallPeersKey) }
     }
 
     var effectiveDynamicTypeSize: DynamicTypeSize? {
@@ -261,6 +341,737 @@ final class CareModePreferences {
         self.careModeEnabled = UserDefaults.standard.bool(forKey: careKey)
         let saved = UserDefaults.standard.string(forKey: scaleKey) ?? ""
         self.fontScale = AppFontScale(rawValue: saved) ?? .standard
+        self.tapToSpeakEnabled = UserDefaults.standard.bool(forKey: tapToSpeakKey)
+        self.quickCallPeers = UserDefaults.standard.stringArray(forKey: quickCallPeersKey) ?? []
+    }
+
+    func addQuickCallPeer(_ peerID: String) {
+        let trimmed = peerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !quickCallPeers.contains(trimmed) else { return }
+        quickCallPeers.append(trimmed)
+    }
+
+    func removeQuickCallPeer(_ peerID: String) {
+        quickCallPeers.removeAll { $0 == peerID }
+    }
+}
+
+// MARK: - 关怀一键通话
+
+@MainActor
+struct CareQuickCallSheet: View {
+    var workspace: NativeWorkspace? = nil
+    var store: DemoStore? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var prefs = CareModePreferences.shared
+    @State private var showPicker = false
+    @State private var editingPeers = false
+    @State private var callStatusAlert: String?
+    @State private var showSettingsOption = false
+    @State private var dialingPeer: String?
+
+    private var resolvedContacts: [Chat] {
+        prefs.quickCallPeers.map { peerID in
+            if let existing = store?.chats.first(where: { $0.id == peerID }) {
+                return existing
+            }
+            return Chat(id: peerID, title: peerID, symbol: "person.fill", tint: 0, group: false)
+        }
+    }
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(AppLanguage.text("常用家人快捷通话"))
+                            .font(.title2.bold())
+                        Text(AppLanguage.text("点击下方大按钮即可直接向家人发起语音或视频通话"))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if resolvedContacts.isEmpty {
+                        VStack(spacing: 16) {
+                            Image(systemName: "person.2.circle.fill")
+                                .font(.system(size: 54))
+                                .foregroundStyle(AppPalette.accent)
+                            Text(AppLanguage.text("暂未添加常用联系人"))
+                                .font(.title3.bold())
+                            Text(AppLanguage.text("可从通讯录添加家人或常用联系人，开启大字高对比度一键呼叫。"))
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            Button {
+                                showPicker = true
+                            } label: {
+                                Label(AppLanguage.text("从通讯录添加家人"), systemImage: "plus.circle.fill")
+                                    .font(.headline)
+                                    .frame(maxWidth: .infinity, minHeight: 52)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(24)
+                        .frame(maxWidth: .infinity)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                    } else {
+                        LazyVGrid(columns: columns, spacing: 14) {
+                            ForEach(resolvedContacts) { chat in
+                                quickCallCard(chat)
+                            }
+                        }
+                    }
+                }
+                .padding()
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle(AppLanguage.text("关怀一键通话"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !resolvedContacts.isEmpty {
+                        Button(editingPeers ? AppLanguage.text("完成") : AppLanguage.text("管理")) {
+                            editingPeers.toggle()
+                        }
+                    }
+                    Button {
+                        showPicker = true
+                    } label: {
+                        Image(systemName: "person.badge.plus")
+                    }
+                    .accessibilityLabel(AppLanguage.text("添加联系人"))
+                }
+            }
+            .sheet(isPresented: $showPicker) {
+                CareContactPickerSheet(store: store, workspace: workspace) { selected in
+                    prefs.addQuickCallPeer(selected.id)
+                }
+            }
+            .alert(AppLanguage.text("无法发起通话"), isPresented: Binding(
+                get: { callStatusAlert != nil },
+                set: { if !$0 { callStatusAlert = nil; showSettingsOption = false } }
+            )) {
+                if showSettingsOption {
+                    Button(AppLanguage.text("前往系统设置")) {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
+                }
+                Button(AppLanguage.text("知道了"), role: .cancel) {
+                    callStatusAlert = nil
+                    showSettingsOption = false
+                }
+            } message: {
+                Text(callStatusAlert ?? "")
+            }
+        }
+    }
+
+    private func quickCallCard(_ chat: Chat) -> some View {
+        let displayName = store?.currentTitle(chat) ?? chat.title
+        let busy = dialingPeer == chat.id
+        return VStack(spacing: 12) {
+            ZStack(alignment: .topTrailing) {
+                Avatar(chat: chat, size: 78, store: store, workspace: workspace)
+                if editingPeers {
+                    Button {
+                        prefs.removeQuickCallPeer(chat.id)
+                    } label: {
+                        Image(systemName: "minus.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.white, .red)
+                    }
+                    .offset(x: 8, y: -8)
+                }
+            }
+            Text(verbatim: displayName)
+                .font(.title3.bold())
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .frame(minHeight: 44)
+
+            VStack(spacing: 8) {
+                Button {
+                    Task { await initiateCall(chat: chat, video: false) }
+                } label: {
+                    Label(AppLanguage.text("语音通话"), systemImage: "phone.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .disabled(busy || editingPeers)
+
+                Button {
+                    Task { await initiateCall(chat: chat, video: true) }
+                } label: {
+                    Label(AppLanguage.text("视频通话"), systemImage: "video.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .disabled(busy || editingPeers)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+    }
+
+    private func initiateCall(chat: Chat, video: Bool) async {
+        guard let workspace, let store, workspace.phase == .connected else {
+            showSettingsOption = false
+            callStatusAlert = AppLanguage.text("请先连接微信账号后再发起通话。")
+            return
+        }
+        dialingPeer = chat.id
+        defer { dialingPeer = nil }
+        await workspace.prepareCallMicrophone()
+        if !workspace.callMicAllowed {
+            showSettingsOption = true
+            callStatusAlert = AppLanguage.text("未获得麦克风权限，请在系统设置中允许小而美使用麦克风。")
+            return
+        }
+        if video {
+            await workspace.prepareCallCamera()
+        }
+        guard let selection = workspace.voiceDialSelection(for: chat, in: store) else {
+            showSettingsOption = false
+            callStatusAlert = AppLanguage.text("当前暂无法向「\(store.currentTitle(chat))」发起直连通话，请确认该联系人可发消息且当前没有正在进行的通话。")
+            return
+        }
+        workspace.dialVoice(selection, for: chat, in: store, video: video)
+        dismiss()
+    }
+}
+
+@MainActor
+private struct CareContactPickerSheet: View {
+    let store: DemoStore?
+    let workspace: NativeWorkspace?
+    let onSelect: (Chat) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+
+    private var contacts: [Chat] {
+        guard let store else { return [] }
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = store.chats.filter { chat in
+            !chat.group && !chat.isFileTransfer && !chat.id.hasPrefix("gh_")
+                && store.canMessageIdentity(chat.id)
+                && !CareModePreferences.shared.quickCallPeers.contains(chat.id)
+        }
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            store.currentTitle($0).localizedStandardContains(q) || $0.id.localizedStandardContains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if contacts.isEmpty {
+                    ContentUnavailableView(
+                        AppLanguage.text("没有可选联系人"),
+                        systemImage: "person.crop.circle.badge.exclamationmark",
+                        description: Text(AppLanguage.text("请先同步通讯录，或所有合适联系人均已添加。"))
+                    )
+                } else {
+                    ForEach(contacts) { contact in
+                        Button {
+                            onSelect(contact)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Avatar(chat: contact, size: 42, store: store, workspace: workspace)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(verbatim: store?.currentTitle(contact) ?? contact.title)
+                                        .font(.headline)
+                                    if contact.id != (store?.currentTitle(contact) ?? contact.title) {
+                                        Text(verbatim: contact.id)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "plus.circle.fill")
+                                    .foregroundStyle(.tint)
+                            }
+                            .frame(minHeight: 48)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .searchable(text: $search, prompt: AppLanguage.text("搜索家人或好友"))
+            .navigationTitle(AppLanguage.text("添加常用联系人"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 无障碍：听障助听模式
+
+private final class HearingAidAudioBridge: @unchecked Sendable {
+    let audioEngine = AVAudioEngine()
+    var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    var recognitionTask: SFSpeechRecognitionTask?
+    let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
+    let synthesizer = AVSpeechSynthesizer()
+}
+
+@MainActor
+@Observable
+final class HearingAidController {
+    var isListening = false
+    var transcript = ""
+    var levelNormalized: Float = 0
+    var levelDecibels: Float = -60
+    var statusNotice: String?
+    var permissionDenied = false
+
+    private let bridge = HearingAidAudioBridge()
+
+    func toggleListening() {
+        if isListening {
+            stopListening()
+        } else {
+            Task { await startListening() }
+        }
+    }
+
+    func startListening() async {
+        guard !isListening else { return }
+        statusNotice = nil
+        permissionDenied = false
+
+        let micOK = await AVAudioApplication.requestRecordPermission()
+        guard micOK else {
+            permissionDenied = true
+            statusNotice = AppLanguage.text("未获得麦克风权限，无法实时转录语音。")
+            return
+        }
+
+        let speechAuth = await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status)
+            }
+        }
+        guard speechAuth == .authorized else {
+            permissionDenied = true
+            statusNotice = AppLanguage.text("未获得语音识别权限，请在系统设置中允许语音识别。")
+            return
+        }
+
+        guard let recognizer = bridge.speechRecognizer, recognizer.isAvailable else {
+            statusNotice = AppLanguage.text("当前设备语音识别服务暂不可用。")
+            return
+        }
+
+        stopListening()
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = true
+            if recognizer.supportsOnDeviceRecognition {
+                request.requiresOnDeviceRecognition = false
+            }
+            bridge.recognitionRequest = request
+
+            let inputNode = bridge.audioEngine.inputNode
+            let recordingFormat = inputNode.outputFormat(forBus: 0)
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
+                request.append(buffer)
+                guard let channelData = buffer.floatChannelData?[0] else { return }
+                let frameCount = Int(buffer.frameLength)
+                guard frameCount > 0 else { return }
+                var sum: Float = 0
+                for i in 0..<frameCount {
+                    let s = channelData[i]
+                    sum += s * s
+                }
+                let rms = sqrt(sum / Float(frameCount))
+                let db = max(-60, min(0, 20 * log10(max(rms, 1e-6))))
+                let normalized = max(0, min(1, (db + 60) / 60))
+                Task { @MainActor [weak self] in
+                    self?.levelDecibels = db
+                    self?.levelNormalized = normalized
+                }
+            }
+
+            bridge.audioEngine.prepare()
+            try bridge.audioEngine.start()
+            isListening = true
+
+            bridge.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                let formatted = result?.bestTranscription.formattedString
+                let isFinal = result?.isFinal ?? false
+                let errText = error?.localizedDescription
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let formatted, !formatted.isEmpty {
+                        self.transcript = formatted
+                    }
+                    if isFinal || errText != nil {
+                        if let errText, self.isListening {
+                            self.statusNotice = errText
+                        }
+                        self.stopListening()
+                    }
+                }
+            }
+        } catch {
+            statusNotice = error.localizedDescription
+            stopListening()
+        }
+    }
+
+    func stopListening() {
+        if bridge.audioEngine.isRunning {
+            bridge.audioEngine.stop()
+        }
+        bridge.audioEngine.inputNode.removeTap(onBus: 0)
+        bridge.recognitionRequest?.endAudio()
+        bridge.recognitionRequest = nil
+        bridge.recognitionTask?.cancel()
+        bridge.recognitionTask = nil
+        isListening = false
+        levelNormalized = 0
+        levelDecibels = -60
+    }
+
+    func speak(_ text: String, rate: Float = AVSpeechUtteranceDefaultSpeechRate) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let wasListening = isListening
+        if wasListening { stopListening() }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.defaultToSpeaker])
+        try? session.setActive(true)
+        if bridge.synthesizer.isSpeaking {
+            bridge.synthesizer.stopSpeaking(at: .immediate)
+        }
+        let utterance = AVSpeechUtterance(string: trimmed)
+        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN") ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
+        utterance.rate = rate
+        utterance.volume = 1.0
+        bridge.synthesizer.speak(utterance)
+    }
+}
+
+@MainActor
+struct HearingAidAssistantSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var controller = HearingAidController()
+    @State private var captionSize: Double = 36
+    @State private var cardText = ""
+    @State private var showFullScreenCard = false
+    @State private var speechRate: Float = AVSpeechUtteranceDefaultSpeechRate
+
+    private let quickPhrases = [
+        "你好，我有听力障碍，请尽量面对我说话。",
+        "请讲慢一点，谢谢您。",
+        "我正在看手机实时字幕。",
+        "请把重点写下来或打字给我看。",
+        "我已经明白您的意思了，谢谢！"
+    ]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    liveCaptionBox
+                    meterCard
+                    faceToFaceCardSection
+                    quickBroadcastSection
+                }
+                .padding()
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle(AppLanguage.text("无障碍 · 听障助听模式"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) {
+                        controller.stopListening()
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        controller.toggleListening()
+                    } label: {
+                        Label(
+                            controller.isListening ? AppLanguage.text("停止") : AppLanguage.text("开始聆听"),
+                            systemImage: controller.isListening ? "stop.circle.fill" : "mic.circle.fill"
+                        )
+                        .foregroundStyle(controller.isListening ? .red : AppPalette.accent)
+                    }
+                }
+            }
+            .onDisappear { controller.stopListening() }
+            .fullScreenCover(isPresented: $showFullScreenCard) {
+                FullScreenCommunicationCard(text: cardText) {
+                    controller.speak(cardText, rate: speechRate)
+                }
+            }
+        }
+    }
+
+    private var liveCaptionBox: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(AppLanguage.text("实时语音转超大字幕"), systemImage: "captions.bubble.fill")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                if !controller.transcript.isEmpty {
+                    Button(AppLanguage.text("清空")) {
+                        controller.transcript = ""
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.yellow)
+                }
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Text(
+                        controller.transcript.isEmpty
+                            ? (controller.isListening ? AppLanguage.text("正在聆听对方说话…") : AppLanguage.text("点击“开始实时字幕”，将环境语音转为超大高对比字幕"))
+                            : controller.transcript
+                    )
+                    .font(.system(size: captionSize, weight: .bold))
+                    .foregroundStyle(controller.transcript.isEmpty ? Color.white.opacity(0.65) : Color(red: 1.0, green: 0.92, blue: 0.25))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                    .id("bottom")
+                }
+                .frame(height: 210)
+                .onChange(of: controller.transcript) { _, _ in
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
+            }
+
+            HStack(spacing: 12) {
+                Text(AppLanguage.text("字号 \(Int(captionSize))"))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.8))
+                Slider(value: $captionSize, in: 24...56, step: 2)
+                    .tint(.yellow)
+            }
+
+            Button {
+                controller.toggleListening()
+            } label: {
+                Label(
+                    controller.isListening ? AppLanguage.text("停止实时字幕") : AppLanguage.text("开始实时字幕"),
+                    systemImage: controller.isListening ? "stop.fill" : "waveform.and.mic"
+                )
+                .font(.headline)
+                .frame(maxWidth: .infinity, minHeight: 48)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(controller.isListening ? .red : .yellow)
+            .foregroundStyle(controller.isListening ? .white : .black)
+
+            if let notice = controller.statusNotice {
+                HStack {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                    if controller.permissionDenied {
+                        Spacer()
+                        Button(AppLanguage.text("去设置")) {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        }
+                        .font(.footnote.bold())
+                        .foregroundStyle(.yellow)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(Color.black, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private var meterCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(AppLanguage.text("环境音量分贝"), systemImage: "speaker.wave.3.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(String(format: "%.0f dB", controller.levelDecibels))
+                    .font(.subheadline.monospacedDigit().bold())
+                    .foregroundStyle(controller.levelNormalized > 0.75 ? .orange : AppPalette.accent)
+            }
+            HStack(spacing: 4) {
+                ForEach(0..<20, id: \.self) { index in
+                    let threshold = Float(index + 1) / 20.0
+                    let active = controller.levelNormalized >= threshold
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(active ? (index >= 15 ? Color.red : (index >= 10 ? Color.orange : Color.green)) : Color.secondary.opacity(0.2))
+                        .frame(height: 18)
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var faceToFaceCardSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(AppLanguage.text("面对面全屏大字卡片"), systemImage: "rectangle.and.text.magnifyingglass")
+                .font(.headline)
+            TextField(AppLanguage.text("输入想给对方看的话…"), text: $cardText, axis: .vertical)
+                .lineLimit(2...5)
+                .padding(10)
+                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+            HStack(spacing: 10) {
+                Button {
+                    showFullScreenCard = true
+                } label: {
+                    Label(AppLanguage.text("全屏大字展示"), systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(cardText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button {
+                    controller.speak(cardText, rate: speechRate)
+                } label: {
+                    Label(AppLanguage.text("语音播报"), systemImage: "speaker.wave.2.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .disabled(cardText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var quickBroadcastSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(AppLanguage.text("预设快捷语音播报"), systemImage: "megaphone.fill")
+                    .font(.headline)
+                Spacer()
+                Text(speechRate < 0.45 ? AppLanguage.text("慢速") : AppLanguage.text("正常"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(quickPhrases, id: \.self) { phrase in
+                Button {
+                    cardText = phrase
+                    controller.speak(phrase, rate: speechRate)
+                } label: {
+                    HStack {
+                        Text(phrase)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                        Spacer()
+                        Image(systemName: "play.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(AppPalette.accent)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+@MainActor
+private struct FullScreenCommunicationCard: View {
+    let text: String
+    let onSpeak: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 24) {
+                HStack {
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+                Spacer()
+                ScrollView {
+                    Text(text)
+                        .font(.system(size: 46, weight: .heavy))
+                        .foregroundStyle(Color(red: 1.0, green: 0.92, blue: 0.25))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        .padding()
+                }
+                Spacer()
+                HStack(spacing: 14) {
+                    Button(action: onSpeak) {
+                        Label(AppLanguage.text("朗读给对方听"), systemImage: "speaker.wave.2.fill")
+                            .font(.title3.bold())
+                            .frame(maxWidth: .infinity, minHeight: 54)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.yellow)
+                    .foregroundStyle(.black)
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(AppLanguage.text("返回"))
+                            .font(.title3.bold())
+                            .frame(minWidth: 90, minHeight: 54)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                }
+            }
+            .padding(22)
+        }
     }
 }
 
@@ -575,7 +1386,7 @@ struct ChatWallpaperPickerView: View {
 // MARK: - 多任务浮窗 (MinimizeTask)
 
 enum FloatingTaskKind: String, Codable, Sendable {
-    case webPage, article, note, audio, file
+    case webPage, article, note, audio, file, miniProgram
     var icon: String {
         switch self {
         case .webPage: return "safari"
@@ -583,6 +1394,7 @@ enum FloatingTaskKind: String, Codable, Sendable {
         case .note: return "note.text"
         case .audio: return "headphones"
         case .file: return "doc.fill"
+        case .miniProgram: return "app.dashed"
         }
     }
 }
@@ -593,6 +1405,10 @@ struct FloatingTaskItem: Identifiable, Codable, Equatable, Sendable {
     let title: String
     let subtitle: String
     let urlString: String?
+    var noteFavID: Int64? = nil
+    var miniProgramAppID: String? = nil
+    var miniProgramUsername: String? = nil
+    var miniProgramPath: String? = nil
 }
 
 @MainActor
@@ -605,9 +1421,23 @@ final class FloatingTaskHub {
 
     private init() {}
 
-    func minimize(kind: FloatingTaskKind, title: String, subtitle: String = "", urlString: String? = nil) {
+    func minimize(
+        kind: FloatingTaskKind,
+        title: String,
+        subtitle: String = "",
+        urlString: String? = nil,
+        noteFavID: Int64? = nil,
+        miniProgramAppID: String? = nil,
+        miniProgramUsername: String? = nil,
+        miniProgramPath: String? = nil
+    ) {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let id = "\(kind.rawValue)-\(urlString ?? cleanTitle)"
+        let keyPart = noteFavID.map(String.init)
+            ?? miniProgramAppID.flatMap({ $0.isEmpty ? nil : $0 })
+            ?? miniProgramUsername.flatMap({ $0.isEmpty ? nil : $0 })
+            ?? urlString
+            ?? cleanTitle
+        let id = "\(kind.rawValue)-\(keyPart)"
         tasks.removeAll { $0.id == id }
         tasks.insert(
             FloatingTaskItem(
@@ -615,7 +1445,11 @@ final class FloatingTaskHub {
                 kind: kind,
                 title: cleanTitle.isEmpty ? AppLanguage.text("浮窗内容") : cleanTitle,
                 subtitle: subtitle,
-                urlString: urlString
+                urlString: urlString,
+                noteFavID: noteFavID,
+                miniProgramAppID: miniProgramAppID,
+                miniProgramUsername: miniProgramUsername,
+                miniProgramPath: miniProgramPath
             ),
             at: 0
         )
@@ -734,6 +1568,31 @@ struct FloatingTaskOverlayView: View {
                         sizeLabel: item.subtitle.isEmpty ? nil : item.subtitle,
                         allowMinimize: false
                     )
+                } else if item.kind == .note,
+                          let ws = workspace,
+                          let inbox = ws.inbox {
+                    let favID = item.noteFavID ?? item.urlString.flatMap(Int64.init)
+                    NavigationStack {
+                        CloudFavoritesPanel(workspace: ws, inbox: inbox, initialFavoriteID: favID)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button(AppLanguage.text("关闭")) { hub.activePresentedTask = nil }
+                                }
+                            }
+                    }
+                } else if item.kind == .miniProgram {
+                    let launch = MiniProgramLaunchInfo(
+                        appId: item.miniProgramAppID ?? "",
+                        username: item.miniProgramUsername,
+                        pagePath: item.miniProgramPath,
+                        scene: MiniProgramScene.discoveryRecent.rawValue,
+                        title: item.title,
+                        webUrl: item.urlString,
+                        accountUsername: workspace?.account,
+                        accountDisplayName: workspace?.accountDisplayName,
+                        shortLink: (item.urlString?.hasPrefix("#小程序://") == true) ? item.urlString : nil
+                    )
+                    MiniProgramLaunchSheet(launch: launch, workspace: workspace)
                 } else {
                     NavigationStack {
                         VStack(spacing: 16) {

@@ -49,6 +49,8 @@ pub struct XMVideoStream {
 fn sanitize_stream_error(stage: &str, err: &anyhow::Error) -> String {
     let raw = if wechat_protocol::media::RangeUnsupported::find(err).is_some() {
         "range_unsupported".to_owned()
+    } else if let Some(failure) = wechat_protocol::media::CdnDownloadFailure::find(err) {
+        format!("cdn_failure_{}", failure.cause.as_str())
     } else if wechat_protocol::is_session_rejected(err) {
         "session_rejected".to_owned()
     } else if let Some(sr) = wechat_protocol::ServiceRejected::find(err) {

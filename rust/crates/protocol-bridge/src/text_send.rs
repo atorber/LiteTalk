@@ -372,6 +372,7 @@ pub struct QuoteOriginal<'a> {
     pub sent_at: u32,
     pub outgoing: bool,
     pub group_sender: Option<&'a str>,
+    pub message_type: u32,
 }
 
 impl QuoteOriginal<'_> {
@@ -400,7 +401,10 @@ impl QuoteOriginal<'_> {
             text.account,
             text.content,
             &QuoteReference {
-                message_type: 1,
+                message_type: i32::try_from(self.message_type)
+                    .ok()
+                    .filter(|&t| t > 0)
+                    .unwrap_or(1),
                 server_id: self.server_id.into(),
                 from_user: from.into(),
                 chat_user: author.into(),
@@ -509,6 +513,7 @@ mod tests {
             sent_at: 50,
             outgoing: false,
             group_sender: None,
+            message_type: 1,
         };
         let xml = origin.build(&intent).unwrap();
         assert!(xml.contains("<svrid>22</svrid>") && xml.contains("<fromusr>peer</fromusr>"));
@@ -576,6 +581,7 @@ mod tests {
             sent_at: 50,
             outgoing: false,
             group_sender: Some("member_a"),
+            message_type: 1,
         };
         let xml = original.build(&intent).unwrap();
         assert!(xml.contains("<fromusr>group@chatroom</fromusr>"));

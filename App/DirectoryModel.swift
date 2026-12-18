@@ -333,7 +333,7 @@ struct ContactChangePage: Codable {
             savedGroups.keys.allSatisfy { GroupCreationDraft.validRoom($0) } &&
             events.allSatisfy { event in
                 ContactChangeCheckpoint.validTarget(event.peer, own: own) &&
-                    (event.kind != .remove || ContactRemarkSnapshot.validPeer(event.peer) || ContactRemarkSnapshot.validBusinessPeer(event.peer)) &&
+                    (event.kind != .remove || ContactRemarkSnapshot.validPeer(event.peer) || ContactRemarkSnapshot.validBusinessPeer(event.peer) || DirectoryCache.validOpenIM(event.peer)) &&
                     (event.kind != .depart || GroupCreationDraft.validRoom(event.peer))
             }
     }
@@ -1143,11 +1143,11 @@ struct ContactRemarkSnapshot: Decodable, Equatable {
     }
 
     static func validPeer(_ id: String) -> Bool {
-        DirectoryCache.validID(id) && id.utf8.count <= 256 && !id.contains("@") && !id.hasPrefix("gh_")
+        DirectoryCache.validID(id) && id.utf8.count <= 256 && !id.contains("@") && !id.lowercased().hasPrefix("gh_")
     }
 
     static func validBusinessPeer(_ id: String) -> Bool {
-        DirectoryCache.validID(id) && id.utf8.count <= 256 && id.hasPrefix("gh_") && !id.contains("@")
+        DirectoryCache.validID(id) && id.utf8.count <= 256 && id.lowercased().hasPrefix("gh_") && !id.contains("@")
             && !["gh_22b87fa7cb3c", "gh_43f2581f6fd6"].contains(id.lowercased())
     }
 

@@ -20,18 +20,26 @@ struct PiliDynamicDetailView: View {
     @State private var editText = ""
     @State private var showSaveCard = false
     @State private var showOpusDetail = false
+    @State private var showReactionsSheet = false
+    @State private var isPrivateOnly = false
+    @State private var isReserved = false
+    @State private var reserveInfoText: String?
+    @State private var routedLiveRoom: PiliLiveRoomItem?
+    @State private var settings = PiliPlusSettingsStore.shared
     @State private var selectedVideo: PiliVideoItem?
     @State private var sharePayload: PiliSharePayload?
     @State private var toast: String?
     @Environment(\.dismiss) private var dismiss
 
-    private let biliPink = Color(red: 0.984, green: 0.447, blue: 0.6)
+    private var biliPink: Color { settings.accentColor }
 
     init(dynamic: PiliDynamicItem, store: DemoStore, workspace: NativeWorkspace?) {
         self.dynamic = dynamic
         self.store = store
         self.workspace = workspace
         _likeCount = State(initialValue: dynamic.likeCount)
+        _isPrivateOnly = State(initialValue: dynamic.isPrivateOnly)
+        _isReserved = State(initialValue: dynamic.isReserved)
     }
 
     var body: some View {
@@ -58,7 +66,14 @@ struct PiliDynamicDetailView: View {
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
-                                Text(reply.message).font(.subheadline)
+                                PiliRichTextView(
+                                    text: reply.message,
+                                    emoteMap: reply.emoteMap,
+                                    onOpenBVID: { bvid in
+                                        selectedVideo = PiliVideoItem(aid: 0, bvid: bvid, title: bvid, coverURL: "", authorName: "")
+                                    }
+                                )
+                                .font(.subheadline)
                             }
                             .padding(.vertical, 2)
                         }
@@ -100,6 +115,22 @@ struct PiliDynamicDetailView: View {
                         Task {
                             try? await PiliPlusAPIClient.shared.togglePinDynamic(dynID: dynamic.idStr, pin: true)
                             toast = "已请求置顶"
+                        }
+                    }
+                    Button(isPrivateOnly ? "恢复公开可见" : "设为仅自己可见") {
+                        Task {
+                            let target = !isPrivateOnly
+                            do {
+                                try await PiliPlusAPIClient.shared.setDynamicPrivateVisibility(dynID: dynamic.idStr, onlySelf: target)
+                                isPrivateOnly = target
+                                toast = target ? "已设为仅自己可见" : "已恢复公开"
+                            } catch { toast = error.localizedDescription }
+                        }
+                    }
+                    Button("检测动态可见性 / 反诈") {
+                        Task {
+                            let res = await PiliPlusAPIClient.shared.checkDynamicVisibility(dynID: dynamic.idStr)
+                            toast = res.isEmpty ? "动态状态正常" : res
                         }
                     }
                     Button("复制正文") {
@@ -163,8 +194,14 @@ struct PiliDynamicDetailView: View {
                 toast = outcome.message
             }
         }
+        .sheet(isPresented: $showReactionsSheet) {
+            PiliDynamicReactionsSheet(dynID: dynamic.idStr, store: store, workspace: workspace)
+        }
         .navigationDestination(item: $selectedVideo) { video in
             PiliPlusVideoDetailView(video: video, store: store, workspace: workspace)
+        }
+        .navigationDestination(item: $routedLiveRoom) { room in
+            PiliPlusLivePlayerView(room: room, store: store, workspace: workspace)
         }
         .overlay(alignment: .bottom) {
             if let toast {
@@ -177,7 +214,13 @@ struct PiliDynamicDetailView: View {
                     .padding(.bottom, 56)
             }
         }
-        .task { await loadComments() }
+        .task {
+            await loadComments()
+            if settings.snapshot.autoCheckDynamicAntiFraud {
+                let res = await PiliPlusAPIClient.shared.checkDynamicVisibility(dynID: dynamic.idStr)
+                if !res.isEmpty { toast = res }
+            }
+        }
     }
 
     private var dynamicHeaderSection: some View {
@@ -192,10 +235,129 @@ struct PiliDynamicDetailView: View {
                 }
                 Spacer()
             }
+            if settings.snapshot.showDynamicDisputeBanner, !dynamic.argueMsg.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(dynamic.argueMsg)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if dynamic.voteID > 0 {
+                PiliDynamicVoteCardView(
+                    voteID: dynamic.voteID,
+                    dynID: dynamic.idStr,
+                    fallbackTitle: dynamic.voteTitle
+                ) { msg in
+                    toast = msg
+                }
+            }
+            if dynamic.reserveSID > 0 {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(dynamic.reserveTitle.isEmpty ? "直播/稿件预约" : dynamic.reserveTitle)
+                            .font(.caption.weight(.semibold))
+                        Text(reserveInfoText ?? "\(dynamic.reserveCount) 人已预约")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("详情") {
+                        Task {
+                            if let info = try? await PiliPlusAPIClient.shared.fetchDynamicReserveInfo(sid: dynamic.reserveSID) {
+                                isReserved = info.isFollow
+                                reserveInfoText = "\(info.total) 人已预约 · \(info.desc)"
+                            }
+                        }
+                    }
+                    .font(.caption2)
+                    Button(isReserved ? "已预约" : "预约") {
+                        Task {
+                            do {
+                                let res = try await PiliPlusAPIClient.shared.doDynamicReserve(
+                                    reserveID: dynamic.reserveSID,
+                                    curBtnStatus: isReserved ? 1 : 0
+                                )
+                                isReserved = res
+                                toast = res ? "预约成功" : "已取消预约"
+                            } catch { toast = error.localizedDescription }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(isReserved ? Color.secondary : biliPink)
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if dynamic.liveRoomID > 0 {
+                Button {
+                    routedLiveRoom = PiliLiveRoomItem(
+                        roomid: dynamic.liveRoomID, uid: dynamic.authorMid,
+                        title: dynamic.liveTitle.isEmpty ? "\(dynamic.authorName) 的直播间" : dynamic.liveTitle,
+                        uname: dynamic.authorName, face: dynamic.authorFace, coverURL: "",
+                        areaName: "直播", parentAreaName: "", online: 0
+                    )
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .foregroundStyle(biliPink)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(dynamic.liveTitle.isEmpty ? "进入直播间 \(dynamic.liveRoomID)" : dynamic.liveTitle)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("正在直播 · 房间 \(dynamic.liveRoomID)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(biliPink.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+            }
             if !dynamic.text.isEmpty {
-                Text(dynamic.text)
-                    .font(.body)
-                    .textSelection(.enabled)
+                PiliRichTextView(
+                    text: dynamic.text,
+                    onOpenBVID: { bvid in
+                        selectedVideo = PiliVideoItem(aid: 0, bvid: bvid, title: bvid, coverURL: "", authorName: "")
+                    }
+                )
+                .font(.body)
+                .textSelection(.enabled)
+            }
+            if let orig = dynamic.origDynamic {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("@\(orig.authorName)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(biliPink)
+                    if !orig.text.isEmpty {
+                        Text(orig.text)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                    }
+                    if let ov = orig.video {
+                        Button {
+                            selectedVideo = ov
+                        } label: {
+                            HStack(spacing: 8) {
+                                PiliRemoteImage(url: ov.coverURL, cornerRadius: 6).frame(width: 90, height: 54)
+                                Text(ov.title).font(.caption.weight(.medium)).foregroundStyle(.primary).lineLimit(2)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 8))
             }
             if !dynamic.images.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 6)], spacing: 6) {
@@ -242,6 +404,14 @@ struct PiliDynamicDetailView: View {
                     showRepostSheet = true
                 } label: {
                     Label("转发", systemImage: "arrowshape.turn.up.right")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showReactionsSheet = true
+                } label: {
+                    Label("赞转名单", systemImage: "person.2")
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -305,6 +475,7 @@ struct PiliDynamicComposerView: View {
     @State private var showReserveSheet = false
     @State private var reserveTitle = ""
     @State private var reserveHoursLater = 24
+    @State private var createdReserveSID: Int?
     @State private var publishing = false
     @State private var error: String?
 
@@ -394,17 +565,28 @@ struct PiliDynamicComposerView: View {
                     Form {
                         TextField("预约主题（例如：周末直播）", text: $reserveTitle)
                         Stepper("开始时间：\(reserveHoursLater) 小时后", value: $reserveHoursLater, in: 1...720)
+                        if let createdReserveSID {
+                            Text("当前预约 SID：\(createdReserveSID)（可直接修改更新）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .navigationTitle("创建直播/内容预约")
+                    .navigationTitle(createdReserveSID == nil ? "创建直播/内容预约" : "修改预约")
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("取消") { showReserveSheet = false } }
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("创建") {
+                            Button(createdReserveSID == nil ? "创建" : "更新") {
                                 Task {
                                     let ts = Int(Date().timeIntervalSince1970) + reserveHoursLater * 3600
-                                    try? await PiliPlusAPIClient.shared.createDynamicReserve(title: reserveTitle, livePlanStartSeconds: ts)
-                                    text += " [预约:\(reserveTitle)] "
-                                    reserveTitle = ""
+                                    if let sid = createdReserveSID {
+                                        createdReserveSID = try? await PiliPlusAPIClient.shared.updateDynamicReserve(
+                                            sid: sid, title: reserveTitle, livePlanStartTime: ts
+                                        )
+                                        text += " [已更新预约:\(reserveTitle)] "
+                                    } else {
+                                        try? await PiliPlusAPIClient.shared.createDynamicReserve(title: reserveTitle, livePlanStartSeconds: ts)
+                                        text += " [预约:\(reserveTitle)] "
+                                    }
                                     showReserveSheet = false
                                 }
                             }
@@ -543,6 +725,9 @@ struct PiliDynamicTopicsView: View {
     @State private var topicDynamics: [PiliDynamicItem] = []
     @State private var loading = true
     @State private var selectedDynamic: PiliDynamicItem?
+    @State private var favoredTopicIDs: Set<Int> = []
+    @State private var likedTopicIDs: Set<Int> = []
+    @State private var toastMsg: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -563,6 +748,49 @@ struct PiliDynamicTopicsView: View {
                     }
                     .padding(10)
                 }
+            }
+
+            if let cur = selectedTopic {
+                let isFav = favoredTopicIDs.contains(cur.topicID)
+                let isLike = likedTopicIDs.contains(cur.topicID)
+                HStack(spacing: 12) {
+                    Text("# \(cur.name)")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        let next = !isFav
+                        Task {
+                            do {
+                                try await PiliPlusAPIClient.shared.toggleFavTopic(topicID: cur.topicID, add: next)
+                                if next { favoredTopicIDs.insert(cur.topicID) } else { favoredTopicIDs.remove(cur.topicID) }
+                                toastMsg = next ? "已收藏话题" : "已取消收藏话题"
+                            } catch { toastMsg = error.localizedDescription }
+                        }
+                    } label: {
+                        Label(isFav ? "已收藏" : "收藏", systemImage: isFav ? "star.fill" : "star")
+                            .font(.caption2)
+                            .foregroundStyle(isFav ? Color.orange : Color.secondary)
+                    }
+                    Button {
+                        let next = !isLike
+                        let upMid = topicDynamics.first?.authorMid ?? 0
+                        Task {
+                            do {
+                                try await PiliPlusAPIClient.shared.toggleLikeTopic(topicID: cur.topicID, upMid: upMid, like: next)
+                                if next { likedTopicIDs.insert(cur.topicID) } else { likedTopicIDs.remove(cur.topicID) }
+                                toastMsg = next ? "已点赞话题" : "已取消点赞"
+                            } catch { toastMsg = error.localizedDescription }
+                        }
+                    } label: {
+                        Label(isLike ? "已赞" : "点赞", systemImage: isLike ? "hand.thumbsup.fill" : "hand.thumbsup")
+                            .font(.caption2)
+                            .foregroundStyle(isLike ? Color.pink : Color.secondary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+                .overlay(alignment: .bottom) { PiliToastBanner(message: toastMsg) }
             }
 
             List {
@@ -618,6 +846,10 @@ struct PiliDynamicTopicsView: View {
 
 @MainActor
 struct PiliMessagesHubView: View {
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+
+    @State private var settings = PiliPlusSettingsStore.shared
     @State private var unread = PiliMsgUnreadSummary()
     @State private var activeTab = 0 // 0: 私信, 1: 折叠陌生人, 2: 互动消息
     @State private var selectedKind: PiliMsgFeedKind = .reply
@@ -625,16 +857,23 @@ struct PiliMessagesHubView: View {
     @State private var sessions: [PiliWhisperSession] = []
     @State private var foldedSessions: [PiliWhisperSession] = []
     @State private var selectedSession: PiliWhisperSession?
+    @State private var selectedLikeDetail: PiliMsgFeedItem?
+    @State private var routedVideo: PiliVideoItem?
     @State private var browserURL: String?
     @State private var loading = false
     @State private var toast: String?
 
     var body: some View {
         VStack(spacing: 0) {
+            let enabledTypes = Set(settings.snapshot.msgUnreadTypesRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            let interactUnread = (enabledTypes.isEmpty || enabledTypes.contains("reply") ? unread.reply : 0)
+                + (enabledTypes.isEmpty || enabledTypes.contains("at") ? unread.at : 0)
+                + (enabledTypes.isEmpty || enabledTypes.contains("like") ? unread.like : 0)
+                + (enabledTypes.isEmpty || enabledTypes.contains("sys") ? unread.sysMsg : 0)
             Picker("消息", selection: $activeTab) {
                 Text("私信（\(unread.followWhisper)）").tag(0)
                 Text("折叠消息（\(unread.unfollowWhisper)）").tag(1)
-                Text("互动（\(unread.reply + unread.at + unread.like + unread.sysMsg)）").tag(2)
+                Text("互动（\(interactUnread)）").tag(2)
             }
             .pickerStyle(.segmented)
             .padding(10)
@@ -698,8 +937,9 @@ struct PiliMessagesHubView: View {
                 .listStyle(.plain)
             } else {
                 VStack(spacing: 0) {
+                    let kinds = PiliMsgFeedKind.allCases.filter { !(settings.snapshot.disableLikeMeFeed && $0 == .like) }
                     Picker("通知分类", selection: $selectedKind) {
-                        ForEach(PiliMsgFeedKind.allCases) { k in
+                        ForEach(kinds) { k in
                             Text(k.rawValue).tag(k)
                         }
                     }
@@ -711,27 +951,7 @@ struct PiliMessagesHubView: View {
                     }
 
                     List(feedItems) { item in
-                        Button {
-                            if !item.targetURI.isEmpty {
-                                browserURL = item.targetURI
-                            }
-                        } label: {
-                            HStack(alignment: .top, spacing: 10) {
-                                if !item.avatarURL.isEmpty {
-                                    PiliRemoteImage(url: item.avatarURL, cornerRadius: 18).frame(width: 36, height: 36)
-                                }
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                                    if !item.subtitle.isEmpty {
-                                        Text(item.subtitle).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    if !item.detailText.isEmpty {
-                                        Text(item.detailText).font(.caption).foregroundStyle(.primary).lineLimit(3)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.vertical, 2)
+                        feedItemRow(item)
                     }
                     .listStyle(.plain)
                 }
@@ -742,8 +962,32 @@ struct PiliMessagesHubView: View {
         .navigationDestination(item: $selectedSession) { sess in
             PiliWhisperChatView(session: sess)
         }
+        .navigationDestination(item: $selectedLikeDetail) { item in
+            PiliMsgLikeDetailView(cardID: item.id, titleText: item.detailText.isEmpty ? item.title : item.detailText, store: store, workspace: workspace)
+        }
+        .navigationDestination(item: $routedVideo) { vid in
+            PiliPlusVideoDetailView(video: vid, store: store, workspace: workspace)
+        }
         .navigationDestination(item: $browserURL) { uri in
             PiliBuiltInBrowserView(urlString: uri)
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 10) {
+                    Button("清空未读") {
+                        Task {
+                            await PiliPlusAPIClient.shared.clearAllMessageUnread()
+                            toast = "已同步清除未读数"
+                            await reload()
+                        }
+                    }
+                    .font(.caption)
+                    NavigationLink("关键词屏蔽") {
+                        PiliWhisperBlockKeywordsView()
+                    }
+                    .font(.caption)
+                }
+            }
         }
         .overlay(alignment: .bottom) {
             if let toast {
@@ -765,6 +1009,65 @@ struct PiliMessagesHubView: View {
     private func loadFeed() async {
         feedItems = (try? await PiliPlusAPIClient.shared.fetchMsgFeed(kind: selectedKind)) ?? []
     }
+
+    @ViewBuilder
+    private func feedItemRow(_ item: PiliMsgFeedItem) -> some View {
+        Button {
+            if item.kind == .like {
+                selectedLikeDetail = item
+            } else if let bvRange = item.targetURI.range(of: "BV[0-9A-Za-z]{10}", options: .regularExpression) {
+                let bvid = String(item.targetURI[bvRange])
+                routedVideo = PiliVideoItem(aid: 0, bvid: bvid, title: item.title, coverURL: "", authorName: "")
+            } else if !item.targetURI.isEmpty {
+                browserURL = item.targetURI
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                if !item.avatarURL.isEmpty {
+                    PiliRemoteImage(url: item.avatarURL, cornerRadius: 18).frame(width: 36, height: 36)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    if !item.subtitle.isEmpty {
+                        Text(item.subtitle).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !item.detailText.isEmpty {
+                        Text(item.detailText).font(.caption).foregroundStyle(.primary).lineLimit(3)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .swipeActions(edge: .trailing) {
+            Button("删除", role: .destructive) {
+                Task {
+                    guard let numID = Int64(item.id) else { return }
+                    do {
+                        if item.kind == .system {
+                            try await PiliPlusAPIClient.shared.deleteSystemMessage(id: numID)
+                        } else {
+                            let tp = item.kind == .reply ? 1 : (item.kind == .at ? 2 : 0)
+                            try await PiliPlusAPIClient.shared.deleteMsgFeedItem(tp: tp, id: numID)
+                        }
+                        feedItems.removeAll { $0.id == item.id }
+                        toast = "已删除该条通知"
+                    } catch { toast = error.localizedDescription }
+                }
+            }
+            if item.kind != .system {
+                Button("不再提醒") {
+                    Task {
+                        guard let numID = Int64(item.id) else { return }
+                        do {
+                            try await PiliPlusAPIClient.shared.setMsgFeedNotice(id: numID, noticeState: 1)
+                            toast = "已关闭该条内容后续提醒"
+                        } catch { toast = error.localizedDescription }
+                    }
+                }
+                .tint(.orange)
+            }
+        }
+    }
 }
 
 @MainActor
@@ -776,6 +1079,9 @@ struct PiliWhisperChatView: View {
     @State private var pickedPhoto: PhotosPickerItem?
     @State private var myUID: Int64 = 0
     @State private var dndEnabled: Bool
+    @State private var showEmotes = false
+    @State private var emotes: [PiliEmotePackage] = []
+    @State private var blockKeywords: [String] = []
     @State private var toast: String?
 
     init(session: PiliWhisperSession) {
@@ -786,7 +1092,10 @@ struct PiliWhisperChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
-                List(messages) { msg in
+                let visibleMessages = messages.filter { msg in
+                    !blockKeywords.contains { kw in !kw.isEmpty && msg.contentText.localizedCaseInsensitiveContains(kw) }
+                }
+                List(visibleMessages) { msg in
                     let isMine = msg.senderUID == myUID
                     HStack {
                         if isMine { Spacer(minLength: 48) }
@@ -799,14 +1108,28 @@ struct PiliWhisperChatView: View {
                                 .padding(10)
                                 .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
                             } else if !msg.imageURL.isEmpty {
-                                PiliRemoteImage(url: msg.imageURL, cornerRadius: 10)
+                                let imgView = PiliRemoteImage(url: msg.imageURL, cornerRadius: 10)
                                     .frame(width: 150, height: 150)
+                                if PiliPlusSettingsStore.shared.snapshot.enableImgMenu {
+                                    imgView.contextMenu {
+                                        Button(PiliPlusSettingsStore.shared.snapshot.silentDownImg ? "静默保存图片" : "保存到相册") {
+                                            Task {
+                                                if let img = await PiliImageCache.shared.load(msg.imageURL) {
+                                                    UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                                                    toast = "图片已保存到相册"
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    imgView
+                                }
                             } else {
                                 Text(msg.contentText)
                                     .font(.subheadline)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 8)
-                                    .background(isMine ? Color(red: 0.984, green: 0.447, blue: 0.6) : Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                                    .background(isMine ? PiliPlusSettingsStore.shared.accentColor : Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                                     .foregroundStyle(isMine ? Color.white : Color.primary)
                             }
                         }
@@ -818,6 +1141,13 @@ struct PiliWhisperChatView: View {
                                     Task {
                                         try? await PiliPlusAPIClient.shared.recallWhisperMessage(receiverID: session.talkerID, msgKey: msg.id)
                                         await reload()
+                                    }
+                                }
+                            } else if !isMine {
+                                Button("举报此消息", role: .destructive) {
+                                    Task {
+                                        try? await PiliPlusAPIClient.shared.reportWhisperMessage(accusedUID: session.talkerID, msgContent: msg.contentText)
+                                        toast = "已提交举报"
                                     }
                                 }
                             }
@@ -834,7 +1164,37 @@ struct PiliWhisperChatView: View {
                 }
             }
 
+            if showEmotes && !emotes.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(emotes.prefix(3)) { pkg in
+                            ForEach(pkg.emotes.prefix(16)) { em in
+                                Button {
+                                    input.append(em.text)
+                                } label: {
+                                    PiliRemoteImage(url: em.url, cornerRadius: 4).frame(width: 26, height: 26)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                }
+                .background(Color(uiColor: .secondarySystemBackground))
+            }
+
             HStack(spacing: 8) {
+                Button {
+                    withAnimation { showEmotes.toggle() }
+                    if emotes.isEmpty {
+                        Task { emotes = await PiliPlusAPIClient.shared.fetchEmotePanel(business: "reply") }
+                    }
+                } label: {
+                    Image(systemName: "face.smiling")
+                        .font(.title3)
+                        .foregroundStyle(showEmotes ? PiliPlusSettingsStore.shared.accentColor : .secondary)
+                }
                 PhotosPicker(selection: $pickedPhoto, matching: .images) {
                     Image(systemName: "photo")
                         .font(.title3)
@@ -868,7 +1228,7 @@ struct PiliWhisperChatView: View {
         .navigationTitle(session.talkerName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 Toggle("免打扰", isOn: $dndEnabled)
                     .toggleStyle(.button)
                     .font(.caption)
@@ -878,6 +1238,11 @@ struct PiliWhisperChatView: View {
                             toast = val ? "已开启免打扰" : "已关闭免打扰"
                         }
                     }
+                NavigationLink {
+                    PiliWhisperSettingsView(session: session)
+                } label: {
+                    Image(systemName: "gearshape")
+                }
             }
         }
         .overlay(alignment: .bottom) {
@@ -885,7 +1250,10 @@ struct PiliWhisperChatView: View {
                 Text(toast).font(.caption).foregroundStyle(Color.white).padding(8).background(.black.opacity(0.8), in: Capsule()).padding(.bottom, 54)
             }
         }
-        .task { await reload() }
+        .task {
+            blockKeywords = await PiliPlusAPIClient.shared.fetchWhisperBlockKeywords()
+            await reload()
+        }
     }
 
     private func reload() async {

@@ -5,6 +5,11 @@ import Observation
 import SwiftUI
 import WebKit
 #endif
+#if os(iOS)
+import Photos
+import UIKit
+import Vision
+#endif
 
 /// Where a page was opened from. The values are the scene numbers the WeChat client sends.
 public enum WeChatWebScene: UInt32, Sendable, Equatable {
@@ -307,7 +312,8 @@ public enum WeChatWebPolicy {
                   action: "shareMeta",
                   title: String(params.title || ""),
                   desc: String(params.desc || ""),
-                  link: String(params.link || "")
+                  link: String(params.link || ""),
+                  imgUrl: String(params.imgUrl || params.img_url || "")
                 });
                 respond(cb, { err_msg: name + ":ok" });
                 break;
@@ -371,9 +377,78 @@ public enum WeChatWebPolicy {
               } catch (e) {}
             }
           };
+          var wireLongPressImage = function () {
+            if (!isMain || window.__xmImgLongPressBound) { return; }
+            window.__xmImgLongPressBound = true;
+            try {
+              if (!document.getElementById("xm-img-callout-style")) {
+                var st = document.createElement("style");
+                st.id = "xm-img-callout-style";
+                st.textContent = "img{-webkit-touch-callout:none;}";
+                (document.head || document.documentElement).appendChild(st);
+              }
+            } catch (e) {}
+            var timer = null;
+            var startX = 0;
+            var startY = 0;
+            var suppressClickUntil = 0;
+            var clear = function () {
+              if (timer) { clearTimeout(timer); timer = null; }
+            };
+            var resolveImgSrc = function (img) {
+              if (!img) { return ""; }
+              var raw = img.currentSrc || img.src || img.getAttribute("data-src") || img.getAttribute("data-original") || "";
+              if (!raw) { return ""; }
+              try { return new URL(raw, location.href).href; } catch (e) { return raw; }
+            };
+            document.addEventListener("touchstart", function (ev) {
+              clear();
+              if (!ev.touches || ev.touches.length !== 1) { return; }
+              var target = ev.target;
+              var img = target && target.closest ? target.closest("img") : null;
+              if (!img) { return; }
+              var src = resolveImgSrc(img);
+              var ls = src.toLowerCase();
+              if (ls.indexOf("http://") !== 0 && ls.indexOf("https://") !== 0) { return; }
+              startX = ev.touches[0].clientX;
+              startY = ev.touches[0].clientY;
+              timer = setTimeout(function () {
+                timer = null;
+                suppressClickUntil = Date.now() + 800;
+                var imgs = document.querySelectorAll("img");
+                var urls = [];
+                var seen = new Set();
+                for (var i = 0; i < imgs.length && urls.length < 50; i++) {
+                  var u = resolveImgSrc(imgs[i]);
+                  if ((u.toLowerCase().indexOf("http://") === 0 || u.toLowerCase().indexOf("https://") === 0) && !seen.has(u)) {
+                    seen.add(u);
+                    urls.push(u);
+                  }
+                }
+                if (!seen.has(src)) { urls.unshift(src); }
+                post({ action: "longPressImage", url: src, urls: urls });
+              }, 500);
+            }, { passive: true, capture: true });
+            document.addEventListener("touchmove", function (ev) {
+              if (!timer || !ev.touches || ev.touches.length !== 1) { clear(); return; }
+              var dx = Math.abs(ev.touches[0].clientX - startX);
+              var dy = Math.abs(ev.touches[0].clientY - startY);
+              if (dx > 12 || dy > 12) { clear(); }
+            }, { passive: true, capture: true });
+            document.addEventListener("touchend", clear, { passive: true, capture: true });
+            document.addEventListener("touchcancel", clear, { passive: true, capture: true });
+            document.addEventListener("scroll", clear, { passive: true, capture: true });
+            document.addEventListener("click", function (ev) {
+              if (Date.now() < suppressClickUntil) {
+                ev.preventDefault();
+                ev.stopPropagation();
+              }
+            }, true);
+          };
           var ready = function () {
             try { document.dispatchEvent(new Event("WeixinJSBridgeReady")); } catch (e) {}
             wireOpenTags();
+            wireLongPressImage();
             if (isMain && typeof MutationObserver !== "undefined" && document.body) {
               try {
                 var obs = new MutationObserver(wireOpenTags);
@@ -422,13 +497,19 @@ public final class WeChatWebController {
     public var scrapedShareTitle: String?
     public var scrapedShareDesc: String?
     public var scrapedShareLink: URL?
+    public var scrapedShareImageURL: String?
     public var pendingDialog: WeChatWebJSDialog?
     public var pendingExternalSchemeURL: URL?
     public var downloadedFileURL: URL?
     public var toastMessage: String?
     public var optionMenuHidden = false
     public var isTranslated = false
+    public var translationMode: WeChatWebTranslationMode = .original
+    public var cachedTranslations: [String] = []
     public var isTranslating = false
+    public var longPressedImageURL: URL?
+    public var longPressedImageGallery: [URL] = []
+    public var detectedImageQRCode: String?
     public var fontSizeLevel: Int = WeChatWebFontPreference.load()
     public var shouldDismiss = false
 
@@ -454,6 +535,8 @@ public final class WeChatWebController {
     public func reload() {
         errorMessage = nil
         isTranslated = false
+        translationMode = .original
+        cachedTranslations = []
         if webView?.url == nil { reauthenticateAction?() } else { webView?.reload() }
     }
     public func stopLoading() { webView?.stopLoading() }
@@ -597,7 +680,10 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
         controller.scrapedShareTitle = nil
         controller.scrapedShareDesc = nil
         controller.scrapedShareLink = nil
+        controller.scrapedShareImageURL = nil
         controller.isTranslated = false
+        controller.translationMode = .original
+        controller.cachedTranslations = []
         controller.isLoading = true
         lastA8KeyAttemptedURL = url.absoluteString
         let wantsResolution = force || WeChatWebPolicy.needsA8KeyUpgrade(url: url)
@@ -720,11 +806,21 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
                 guard let self else { return }
                 let metaTitle = (obj["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let metaDesc = (obj["desc"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let metaImage = (obj["image"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let metaURL = (obj["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if controller.scrapedShareTitle == nil && !metaTitle.isEmpty {
                     controller.scrapedShareTitle = metaTitle
                 }
                 if controller.scrapedShareDesc == nil && !metaDesc.isEmpty {
                     controller.scrapedShareDesc = metaDesc
+                }
+                if controller.scrapedShareImageURL == nil && !metaImage.isEmpty {
+                    controller.scrapedShareImageURL = metaImage
+                }
+                if controller.scrapedShareLink == nil,
+                   let parsedMetaURL = URL(string: metaURL),
+                   ["http", "https"].contains(parsedMetaURL.scheme?.lowercased() ?? "") {
+                    controller.scrapedShareLink = parsedMetaURL
                 }
             }
         }
@@ -904,9 +1000,21 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
             let t = (body["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let d = (body["desc"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let l = (body["link"] as? String).flatMap(URL.init(string:))
+            let img = (body["imgUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !t.isEmpty { controller.scrapedShareTitle = t }
             if !d.isEmpty { controller.scrapedShareDesc = d }
             if let l, ["http", "https"].contains(l.scheme?.lowercased() ?? "") { controller.scrapedShareLink = l }
+            if !img.isEmpty { controller.scrapedShareImageURL = img }
+        case "longPressImage":
+            guard isMainFrame,
+                  let raw = body["url"] as? String,
+                  let url = URL(string: raw),
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+            let gallery = (body["urls"] as? [String] ?? [])
+                .compactMap(URL.init(string:))
+                .filter { ["http", "https"].contains($0.scheme?.lowercased() ?? "") }
+            controller.longPressedImageGallery = gallery.isEmpty ? [url] : gallery
+            controller.longPressedImageURL = url
         case "scanQRCode":
             guard isMainFrame, let cbId = body["cbId"] as? Int else { return }
             let needResult = (body["needResult"] as? Int ?? 0) != 0
@@ -1002,6 +1110,22 @@ public struct WeChatWebViewer: View {
         controller.scrapedShareTitle ?? title
     }
 
+    private var shareDescription: String {
+        controller.scrapedShareDesc ?? ""
+    }
+
+    private var shareThumbURL: String? {
+        controller.scrapedShareImageURL
+    }
+
+    private var translationMenuTitle: String {
+        switch controller.translationMode {
+        case .original: return "翻译网页（双语对照）"
+        case .bilingual: return "仅显示译文"
+        case .translatedOnly: return "还原原文"
+        }
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -1090,7 +1214,12 @@ public struct WeChatWebViewer: View {
                     } else {
                         #if canImport(AVFoundation)
                         Button {
-                            speechReader.toggle(webView: host.webView, fallbackTitle: title)
+                            speechReader.toggle(
+                                webView: host.webView,
+                                currentURL: controller.currentURL,
+                                fallbackTitle: title,
+                                onBizListenArticle: bridgeActions.onBizListenArticle
+                            )
                         } label: {
                             Image(systemName: speechReader.isSpeaking ? "speaker.slash.fill" : "headphones")
                         }
@@ -1111,7 +1240,12 @@ public struct WeChatWebViewer: View {
                         }
                         #if canImport(AVFoundation)
                         Button {
-                            speechReader.toggle(webView: host.webView, fallbackTitle: title)
+                            speechReader.toggle(
+                                webView: host.webView,
+                                currentURL: controller.currentURL,
+                                fallbackTitle: title,
+                                onBizListenArticle: bridgeActions.onBizListenArticle
+                            )
                         } label: {
                             Label(speechReader.isSpeaking ? "停止朗读" : "听全文",
                                   systemImage: speechReader.isSpeaking ? "speaker.slash" : "headphones")
@@ -1122,15 +1256,25 @@ public struct WeChatWebViewer: View {
                             if !showSearchBar { clearSearch() }
                         } label: { Label("搜索页面内容", systemImage: "doc.text.magnifyingglass") }
                         Button { showFontSheet = true } label: { Label("调整字体大小", systemImage: "textformat.size") }
-                        if bridgeActions.onTranslateTexts != nil {
+                        if bridgeActions.onWebTranslateH5 != nil || bridgeActions.onTranslateTexts != nil {
                             Button {
                                 Task { await toggleTranslation() }
                             } label: {
-                                Label(controller.isTranslated ? "还原原文" : "翻译网页", systemImage: "character.book.closed")
+                                Label(translationMenuTitle, systemImage: "character.book.closed")
                             }
                             .disabled(controller.isTranslating)
                         }
                         if !controller.optionMenuHidden {
+                            if let onShareChat = bridgeActions.onShareToChat {
+                                Button {
+                                    onShareChat(shareTitle, shareDescription, shareAddress, shareThumbURL)
+                                } label: { Label("转发给好友", systemImage: "arrowshape.turn.up.right") }
+                            }
+                            if let onShareMoments = bridgeActions.onShareToMoments {
+                                Button {
+                                    onShareMoments(shareTitle, shareDescription, shareAddress, shareThumbURL)
+                                } label: { Label("分享到朋友圈", systemImage: "circle.hexagongrid") }
+                            }
                             if let onSave = bridgeActions.onSaveFavorite {
                                 Button {
                                     Task {
@@ -1257,6 +1401,70 @@ public struct WeChatWebViewer: View {
                 )
             }
         }
+        #if os(iOS)
+        .confirmationDialog(
+            "图片操作",
+            isPresented: Binding(
+                get: { controller.longPressedImageURL != nil },
+                set: { if !$0 { controller.longPressedImageURL = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let imgURL = controller.longPressedImageURL {
+                Button("预览大图") {
+                    let gallery = controller.longPressedImageGallery
+                    controller.previewImageURLs = gallery.isEmpty ? [imgURL] : gallery
+                    controller.previewInitialURL = imgURL
+                    controller.longPressedImageURL = nil
+                }
+                Button("识别图中二维码") {
+                    controller.longPressedImageURL = nil
+                    Task { await detectQRCodeFromWebImage(imgURL) }
+                }
+                Button("保存到相册") {
+                    controller.longPressedImageURL = nil
+                    Task { await saveWebImageToAlbum(imgURL) }
+                }
+                if let onForward = bridgeActions.onForwardWebImage {
+                    Button("转发给好友") {
+                        controller.longPressedImageURL = nil
+                        onForward(imgURL)
+                    }
+                }
+                if let onSaveFav = bridgeActions.onSaveWebImageFavorite {
+                    Button("收藏") {
+                        controller.longPressedImageURL = nil
+                        onSaveFav(imgURL)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { controller.longPressedImageURL = nil }
+        }
+        .alert(
+            "识别到二维码",
+            isPresented: Binding(
+                get: { controller.detectedImageQRCode != nil },
+                set: { if !$0 { controller.detectedImageQRCode = nil } }
+            )
+        ) {
+            if let qr = controller.detectedImageQRCode {
+                if let onHandle = bridgeActions.onHandleQRCodeValue {
+                    Button("打开/处理") {
+                        controller.detectedImageQRCode = nil
+                        onHandle(qr)
+                    }
+                }
+                Button("复制内容") {
+                    UIPasteboard.general.string = qr
+                    controller.detectedImageQRCode = nil
+                    controller.showToast("已复制二维码内容")
+                }
+            }
+            Button("取消", role: .cancel) { controller.detectedImageQRCode = nil }
+        } message: {
+            Text(controller.detectedImageQRCode ?? "")
+        }
+        #endif
     }
 
     private var inPageSearchBar: some View {
@@ -1371,36 +1579,105 @@ public struct WeChatWebViewer: View {
     }
 
     private func toggleTranslation() async {
-        guard let onTranslate = bridgeActions.onTranslateTexts else { return }
-        if controller.isTranslated {
-            host.webView.evaluateJavaScript(WeChatWebPageScripts.restoreOriginalScript, in: nil, in: .defaultClient, completionHandler: nil)
-            controller.isTranslated = false
-            controller.showToast("已还原原文")
-            return
-        }
-        controller.isTranslating = true
-        defer { controller.isTranslating = false }
-        controller.showToast("正在翻译网页…")
-        let raw: String? = await withCheckedContinuation { cont in
-            host.webView.evaluateJavaScript(WeChatWebPageScripts.collectTranslatableBlocksScript, in: nil, in: .defaultClient) { res in
-                cont.resume(returning: (try? res.get()) as? String)
+        guard bridgeActions.onWebTranslateH5 != nil || bridgeActions.onTranslateTexts != nil else { return }
+        switch controller.translationMode {
+        case .original:
+            controller.isTranslating = true
+            defer { controller.isTranslating = false }
+            controller.showToast("正在翻译网页…")
+            let raw: String? = await withCheckedContinuation { cont in
+                host.webView.evaluateJavaScript(WeChatWebPageScripts.collectTranslatableBlocksScript, in: nil, in: .defaultClient) { res in
+                    cont.resume(returning: (try? res.get()) as? String)
+                }
             }
+            guard let data = raw?.data(using: .utf8),
+                  let blocks = try? JSONDecoder().decode([String].self, from: data),
+                  !blocks.isEmpty else {
+                controller.showToast("当前页面暂无可翻译文本")
+                return
+            }
+            var translated: [String]? = nil
+            if let onH5 = bridgeActions.onWebTranslateH5 {
+                translated = await onH5(blocks, controller.currentURL.absoluteString, "")
+            }
+            if (translated?.isEmpty ?? true), let onFallback = bridgeActions.onTranslateTexts {
+                translated = await onFallback(blocks)
+            }
+            guard let translated, !translated.isEmpty else {
+                controller.showToast("翻译失败，请稍后重试")
+                return
+            }
+            controller.cachedTranslations = translated
+            let applyJS = WeChatWebPageScripts.applyBilingualTranslationsScript(translated)
+            host.webView.evaluateJavaScript(applyJS, in: nil, in: .defaultClient, completionHandler: nil)
+            controller.translationMode = .bilingual
+            controller.isTranslated = true
+            controller.showToast("已开启双语对照")
+
+        case .bilingual:
+            let translated = controller.cachedTranslations
+            guard !translated.isEmpty else {
+                host.webView.evaluateJavaScript(WeChatWebPageScripts.restoreOriginalScript, in: nil, in: .defaultClient, completionHandler: nil)
+                controller.translationMode = .original
+                controller.isTranslated = false
+                return
+            }
+            let applyJS = WeChatWebPageScripts.applyTranslationsScript(translated)
+            host.webView.evaluateJavaScript(applyJS, in: nil, in: .defaultClient, completionHandler: nil)
+            controller.translationMode = .translatedOnly
+            controller.isTranslated = true
+            controller.showToast("已切换为仅显示译文")
+
+        case .translatedOnly:
+            host.webView.evaluateJavaScript(WeChatWebPageScripts.restoreOriginalScript, in: nil, in: .defaultClient, completionHandler: nil)
+            controller.translationMode = .original
+            controller.isTranslated = false
+            controller.cachedTranslations = []
+            controller.showToast("已还原原文")
         }
-        guard let data = raw?.data(using: .utf8),
-              let blocks = try? JSONDecoder().decode([String].self, from: data),
-              !blocks.isEmpty else {
-            controller.showToast("当前页面暂无可翻译文本")
-            return
-        }
-        guard let translated = await onTranslate(blocks), !translated.isEmpty else {
-            controller.showToast("翻译失败，请稍后重试")
-            return
-        }
-        let applyJS = WeChatWebPageScripts.applyTranslationsScript(translated)
-        host.webView.evaluateJavaScript(applyJS, in: nil, in: .defaultClient, completionHandler: nil)
-        controller.isTranslated = true
-        controller.showToast("已翻译网页内容")
     }
+
+    #if os(iOS)
+    private func saveWebImageToAlbum(_ url: URL) async {
+        guard let data = try? await URLSession.shared.data(from: url).0,
+              let image = UIImage(data: data) else {
+            controller.showToast("图片加载失败")
+            return
+        }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            controller.showToast("未获得相册写入权限")
+            return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            }
+            controller.showToast("已保存到相册")
+        } catch {
+            controller.showToast("保存失败")
+        }
+    }
+
+    private func detectQRCodeFromWebImage(_ url: URL) async {
+        guard let data = try? await URLSession.shared.data(from: url).0,
+              let cg = UIImage(data: data)?.cgImage else {
+            controller.showToast("无法读取图片")
+            return
+        }
+        let found: String? = await Task.detached(priority: .userInitiated) {
+            let request = VNDetectBarcodesRequest()
+            let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+            try? handler.perform([request])
+            return request.results?.first?.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.value
+        if let found, !found.isEmpty {
+            controller.detectedImageQRCode = found
+        } else {
+            controller.showToast("图中未识别到二维码")
+        }
+    }
+    #endif
 
     private var bottomBar: some View {
         HStack {

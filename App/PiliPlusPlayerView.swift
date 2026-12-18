@@ -26,7 +26,15 @@ final class PiliImageCache {
     }
 
     func load(_ rawURL: String) async -> UIImage? {
-        let normalized = PiliFormat.httpsURL(rawURL)
+        cache.totalCostLimit = max(32, min(512, PiliRuntimeConfigCache.shared.maxCacheSizeMB)) * 1024 * 1024
+        let qPct = PiliRuntimeConfigCache.shared.imageQualityPercent
+        var normalized = PiliFormat.httpsURL(rawURL)
+        if qPct < 100,
+           normalized.contains("hdslb.com"),
+           !normalized.contains("@"),
+           !normalized.hasSuffix(".gif") {
+            normalized += "@\(max(30, qPct))q.webp"
+        }
         guard !normalized.isEmpty, let url = URL(string: normalized) else { return nil }
         if let hit = cache.object(forKey: normalized as NSString) {
             return hit
@@ -100,6 +108,114 @@ struct PiliRemoteImage: View {
     }
 }
 
+// MARK: - Sleep Shutdown Timer & Screenshot Exporter
+
+@MainActor
+@Observable
+final class PiliShutdownTimer {
+    static let shared = PiliShutdownTimer()
+
+    enum Mode: Equatable {
+        case off
+        case afterCurrentEpisode
+        case minutes(Int)
+    }
+
+    private(set) var mode: Mode = .off
+    private(set) var remainingSeconds: Int = 0
+    private var timerTask: Task<Void, Never>?
+    var onShouldStopPlayback: (() -> Void)?
+
+    private init() {}
+
+    var statusText: String? {
+        switch mode {
+        case .off:
+            return nil
+        case .afterCurrentEpisode:
+            return "播完本集停止"
+        case .minutes:
+            let mins = remainingSeconds / 60
+            let secs = remainingSeconds % 60
+            return String(format: "%02d:%02d后停止", mins, secs)
+        }
+    }
+
+    func setMode(_ newMode: Mode, stopAction: @escaping () -> Void) {
+        onShouldStopPlayback = stopAction
+        timerTask?.cancel()
+        timerTask = nil
+        mode = newMode
+        switch newMode {
+        case .off:
+            remainingSeconds = 0
+        case .afterCurrentEpisode:
+            remainingSeconds = 0
+        case .minutes(let m):
+            remainingSeconds = max(60, m * 60)
+            timerTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self else { return }
+                    if self.remainingSeconds > 1 {
+                        self.remainingSeconds -= 1
+                    } else {
+                        self.remainingSeconds = 0
+                        self.mode = .off
+                        self.onShouldStopPlayback?()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    func handlePlaybackEndedIfNeeded(controller: PiliPlusPlayerController) -> Bool {
+        guard mode == .afterCurrentEpisode else { return false }
+        mode = .off
+        controller.player.pause()
+        onShouldStopPlayback?()
+        return true
+    }
+
+    func cancel() {
+        timerTask?.cancel()
+        timerTask = nil
+        mode = .off
+        remainingSeconds = 0
+    }
+}
+
+enum PiliVideoScreenshotExporter {
+    static func captureFramePNG(from asset: AVAsset?, at seconds: Double) async throws -> URL {
+        guard let asset else {
+            throw NSError(domain: "PiliScreenshot", code: -1, userInfo: [NSLocalizedDescriptionKey: "当前视频流不支持截图"])
+        }
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        let cgImage: CGImage = try await withCheckedThrowingContinuation { cont in
+            gen.generateCGImageAsynchronously(for: target) { image, _, err in
+                if let image {
+                    cont.resume(returning: image)
+                } else {
+                    cont.resume(throwing: err ?? NSError(domain: "PiliScreenshot", code: -2, userInfo: [NSLocalizedDescriptionKey: "截取画面失败"]))
+                }
+            }
+        }
+        let uiImage = UIImage(cgImage: cgImage)
+        guard let data = uiImage.pngData() else {
+            throw NSError(domain: "PiliScreenshot", code: -3, userInfo: [NSLocalizedDescriptionKey: "图片编码失败"])
+        }
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pili_shot_\(Int(Date().timeIntervalSince1970)).png")
+        try data.write(to: outURL)
+        return outURL
+    }
+}
+
 // MARK: - Player Controller (DASH / PiP / Subtitles / SponsorBlock / Danmaku)
 
 @MainActor
@@ -119,8 +235,10 @@ final class PiliPlusPlayerController {
     var currentSeconds: Double = 0
     var durationSeconds: Double = 0
     var playbackRate: Float = PiliPlusSettingsStore.shared.snapshot.defaultRate
-    var volumeLevel: Float = 1.0
+    var volumeLevel: Float = Float(min(1.0, max(0.1, PiliPlusSettingsStore.shared.snapshot.playerVolume)))
     var brightnessLevel: Double = 1.0
+    var abLoopStart: Double?
+    var abLoopEnd: Double?
     var isMuted = false
     var audioOnlyMode = PiliPlusSettingsStore.shared.snapshot.audioOnlyDefault
     var danmakuEnabled = PiliPlusSettingsStore.shared.snapshot.danmakuEnabled
@@ -148,16 +266,33 @@ final class PiliPlusPlayerController {
 
     var sponsorSegments: [PiliSponsorSegment] = []
     var activeSponsorPrompt: PiliSponsorSegment?
+    var activePOISegment: PiliSponsorSegment?
     private var skippedSponsorIDs: Set<String> = []
+    private var sponsorMuted = false
+    private var mutedBeforeSponsor = false
+
+    var videoNaturalSize: CGSize = .zero
+    var videoFitMode: PiliVideoFitMode = PiliPlusSettingsStore.shared.videoFitMode
+    var playRepeatMode: PiliPlayRepeatMode = PiliPlusSettingsStore.shared.playRepeatMode
+    var pinchScale: CGFloat = 1.0
+    var isLocked = false
+    var onlineCountText: String = ""
+    var liveSuperChats: [PiliLiveSuperChat] = []
 
     var selectedDanmakuForAction: PiliDanmakuItem?
     var pipSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
     weak var pipController: AVPictureInPictureController?
 
     var onPlaybackEnded: (() -> Void)?
+    var onRequestAutoFullscreen: (() -> Void)?
+    var onToggleAudioOnly: ((Bool) -> Void)?
+    var onLikeAction: (() -> Void)?
+    var onCoinAction: (() -> Void)?
+    var onFavAction: (() -> Void)?
+    var onNextEpisodeAction: (() -> Void)?
 
     private(set) var activeDanmaku: [ActiveDanmaku] = []
-    private var allDanmaku: [PiliDanmakuItem] = []
+    private(set) var allDanmaku: [PiliDanmakuItem] = []
     private var nextDanmakuIndex = 0
     private var trackBusyUntil: [Date] = Array(repeating: .distantPast, count: 8)
     private var timeObserver: Any?
@@ -233,11 +368,30 @@ final class PiliPlusPlayerController {
                     if itemDur.isFinite && itemDur > 0 {
                         self.durationSeconds = itemDur
                     }
+                    let presSize = observedItem.presentationSize
+                    if presSize.width > 0 && presSize.height > 0 {
+                        self.videoNaturalSize = presSize
+                    } else {
+                        Task { @MainActor [weak self] in
+                            if let track = try? await observedItem.asset.loadTracks(withMediaType: .video).first,
+                               let nat = try? await track.load(.naturalSize),
+                               let tf = try? await track.load(.preferredTransform) {
+                                let transformed = nat.applying(tf)
+                                let size = CGSize(width: abs(transformed.width), height: abs(transformed.height))
+                                if size.width > 0 && size.height > 0 {
+                                    self?.videoNaturalSize = size
+                                }
+                            }
+                        }
+                    }
                     if seconds > 1 {
                         self.seek(to: seconds)
                     }
                     if PiliPlusSettingsStore.shared.snapshot.autoPlay {
                         self.player.playImmediately(atRate: self.playbackRate)
+                    }
+                    if PiliPlusSettingsStore.shared.snapshot.autoFullscreen {
+                        self.onRequestAutoFullscreen?()
                     }
                     PiliAudioSessionCoordinator.shared.activatePlayback(
                         title: self.mediaTitle,
@@ -273,7 +427,16 @@ final class PiliPlusPlayerController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.onPlaybackEnded?()
+                guard let self else { return }
+                if PiliShutdownTimer.shared.handlePlaybackEndedIfNeeded(controller: self) {
+                    return
+                }
+                if self.playRepeatMode == .singleLoop {
+                    self.seek(to: 0)
+                    self.player.playImmediately(atRate: self.playbackRate)
+                } else {
+                    self.onPlaybackEnded?()
+                }
             }
         }
 
@@ -291,6 +454,10 @@ final class PiliPlusPlayerController {
                 self.advanceDanmaku(at: self.currentSeconds)
                 self.updateSubtitle(at: self.currentSeconds)
                 self.evaluateSponsorBlock(at: self.currentSeconds)
+                if let start = self.abLoopStart, let end = self.abLoopEnd,
+                   self.isPlaying, self.currentSeconds >= end {
+                    self.seek(to: start)
+                }
             }
         }
     }
@@ -319,10 +486,20 @@ final class PiliPlusPlayerController {
         subtitleCues = []
         currentSubtitleText = nil
         selectedSubtitleID = nil
-        guard PiliPlusSettingsStore.shared.snapshot.subtitleEnabled,
-              let preferred = tracks.first(where: { $0.lan.contains("zh") }) ?? tracks.first else {
-            return
+        let settings = PiliPlusSettingsStore.shared
+        guard settings.snapshot.subtitleEnabled else { return }
+        let preferred: PiliSubtitleTrack?
+        switch settings.subtitleLangPref {
+        case .off:
+            preferred = nil
+        case .preferredZh:
+            preferred = tracks.first(where: { !$0.isAI && $0.lan.contains("zh") })
+                ?? tracks.first(where: { !$0.isAI })
+                ?? tracks.first(where: { $0.lan.contains("zh") })
+        case .allowAI:
+            preferred = tracks.first(where: { $0.lan.contains("zh") }) ?? tracks.first
         }
+        guard let preferred else { return }
         Task { await selectSubtitle(track: preferred) }
     }
 
@@ -340,15 +517,24 @@ final class PiliPlusPlayerController {
         }
     }
 
-    func appendSentDanmaku(text: String) {
+    func appendSentDanmaku(
+        text: String,
+        mode: PiliDanmakuItem.Mode = .scroll,
+        fontSize: CGFloat = 18,
+        colorRGB: UInt32 = 0xFB7299,
+        rawDmid: Int64 = 0
+    ) {
         let mine = PiliDanmakuItem(
             id: "self_\(UUID().uuidString)",
             timeSeconds: currentSeconds,
-            mode: .scroll,
-            fontSize: 18,
-            colorRGB: 0xFB7299,
-            text: text
+            mode: mode,
+            fontSize: fontSize,
+            colorRGB: colorRGB,
+            text: text,
+            rawDmid: rawDmid,
+            isMine: true
         )
+        allDanmaku.append(mine)
         let now = Date()
         let speed = PiliPlusSettingsStore.shared.snapshot.danmakuSpeed
         activeDanmaku.append(ActiveDanmaku(id: mine.id, item: mine, track: 0, spawnDate: now, duration: speed))
@@ -364,8 +550,27 @@ final class PiliPlusPlayerController {
 
     func setRate(_ rate: Float) {
         playbackRate = rate
+        if !PiliPlusSettingsStore.shared.snapshot.tempPlayerConf {
+            PiliPlusSettingsStore.shared.snapshot.defaultRate = rate
+        }
         if isPlaying {
             player.rate = rate
+        }
+    }
+
+    func toggleABLoop() -> String {
+        if abLoopStart == nil {
+            abLoopStart = currentSeconds
+            return "已设 A 点 \(PiliFormat.duration(Int(currentSeconds)))（再点设 B 点）"
+        } else if abLoopEnd == nil, let start = abLoopStart {
+            let end = max(start + 1.0, currentSeconds)
+            abLoopEnd = end
+            seek(to: start)
+            return "A-B 循环已开启：\(PiliFormat.duration(Int(start))) - \(PiliFormat.duration(Int(end)))"
+        } else {
+            abLoopStart = nil
+            abLoopEnd = nil
+            return "已关闭 A-B 区间循环"
         }
     }
 
@@ -418,16 +623,33 @@ final class PiliPlusPlayerController {
         skippedSponsorIDs.insert(seg.uuid)
         activeSponsorPrompt = nil
         seek(to: seg.endTime)
+        let snap = PiliPlusSettingsStore.shared.snapshot
+        if snap.sponsorBlockToastEnabled {
+            Task { @MainActor in
+                PiliGaiaVgateCoordinator.shared.showToast("已跳过：\(seg.category.title)")
+            }
+        }
+        if snap.sponsorBlockTrackEnabled {
+            let server = snap.sponsorBlockServer
+            let uuid = seg.uuid
+            Task { await PiliPlusAPIClient.shared.reportSponsorSegmentViewed(uuid: uuid, server: server) }
+        }
     }
 
     func teardown() {
         cleanupObservers()
+        if sponsorMuted {
+            isMuted = mutedBeforeSponsor
+            player.isMuted = mutedBeforeSponsor
+            sponsorMuted = false
+        }
         player.pause()
         player.replaceCurrentItem(with: nil)
         activeDanmaku.removeAll()
         subtitleCues.removeAll()
         sponsorSegments.removeAll()
         activeSponsorPrompt = nil
+        activePOISegment = nil
     }
 
     private func cleanupObservers() {
@@ -463,20 +685,54 @@ final class PiliPlusPlayerController {
         let settings = PiliPlusSettingsStore.shared
         guard settings.snapshot.sponsorBlockEnabled, !sponsorSegments.isEmpty else {
             activeSponsorPrompt = nil
+            activePOISegment = nil
+            if sponsorMuted {
+                sponsorMuted = false
+                isMuted = mutedBeforeSponsor
+                player.isMuted = mutedBeforeSponsor
+            }
             return
         }
-        if let active = sponsorSegments.first(where: { time >= $0.startTime && time < $0.endTime - 0.3 && !skippedSponsorIDs.contains($0.uuid) }) {
+        let minDur = max(0, settings.snapshot.sponsorBlockMinDuration)
+        let matching = sponsorSegments.filter {
+            time >= $0.startTime && time < $0.endTime - 0.3 &&
+            ($0.endTime - $0.startTime) >= minDur &&
+            !skippedSponsorIDs.contains($0.uuid)
+        }
+        if let poi = matching.first(where: { $0.category == .poiHighlight }) {
+            activePOISegment = poi
+        } else {
+            activePOISegment = nil
+        }
+
+        if let active = matching.first {
             let action = settings.action(for: active.category)
             switch action {
             case .autoSkip:
                 skipSponsorSegment(active)
             case .manualSkip:
                 activeSponsorPrompt = active
-            case .showOnly, .ignore:
+            case .mute:
+                activeSponsorPrompt = nil
+                if !sponsorMuted {
+                    mutedBeforeSponsor = isMuted
+                    sponsorMuted = true
+                    player.isMuted = true
+                }
+                return
+            case .showOnly:
+                activeSponsorPrompt = active
+            case .ignore:
                 activeSponsorPrompt = nil
             }
         } else {
             activeSponsorPrompt = nil
+        }
+
+        if sponsorMuted {
+            sponsorMuted = false
+            isMuted = mutedBeforeSponsor
+            player.isMuted = mutedBeforeSponsor
         }
     }
 
@@ -509,19 +765,36 @@ final class PiliPlusPlayerController {
             if snap.danmakuBlockScroll && item.mode == .scroll { continue }
             if snap.danmakuBlockTop && item.mode == .top { continue }
             if snap.danmakuBlockBottom && item.mode == .bottom { continue }
+            if snap.danmakuBlockAdvanced && item.mode == .advanced { continue }
             if snap.danmakuBlockColor && item.colorRGB != 0xFFFFFF { continue }
             if snap.danmakuBlockGuest && item.pool == 2 { continue }
+            if snap.danmakuMinWeight > 0 && item.weight > 0 && item.weight < snap.danmakuMinWeight { continue }
             if snap.danmakuMergeDuplicates && recentTexts.contains(item.text) { continue }
             if matchesLocalBlockRule(item, rules: snap.localDanmakuRules) { continue }
 
-            guard activeDanmaku.count < 28 else { continue }
+            let maxActive = snap.danmakuMassiveMode ? 64 : 28
+            guard activeDanmaku.count < maxActive else { continue }
             recentTexts.insert(item.text)
+            let effectiveItem: PiliDanmakuItem
+            if snap.danmakuStatic2Scroll && (item.mode == .top || item.mode == .bottom) {
+                effectiveItem = PiliDanmakuItem(
+                    id: item.id, timeSeconds: item.timeSeconds, mode: .scroll,
+                    fontSize: item.fontSize, colorRGB: item.colorRGB, text: item.text,
+                    rawDmid: item.rawDmid, userHash: item.userHash, pool: item.pool,
+                    weight: item.weight, colorful: item.colorful, isMine: item.isMine
+                )
+            } else {
+                effectiveItem = item
+            }
             let track = pickTrack(now: now, maxTracks: max(2, Int(round(8.0 * snap.danmakuDisplayArea))))
-            let life = item.mode == .scroll ? max(3.5, snap.danmakuSpeed) : 3.2
-            trackBusyUntil[track] = now.addingTimeInterval(item.mode == .scroll ? 1.2 : 3.2)
+            let scrollDuration = snap.danmakuFixedV
+                ? max(3.5, snap.danmakuSpeed)
+                : max(3.0, snap.danmakuSpeed - min(1.5, Double(effectiveItem.text.count) * 0.04))
+            let life = effectiveItem.mode == .scroll ? scrollDuration : max(2.0, snap.danmakuStaticDuration)
+            trackBusyUntil[track] = now.addingTimeInterval(effectiveItem.mode == .scroll ? (snap.danmakuMassiveMode ? 0.5 : 1.2) : life)
             activeDanmaku.append(ActiveDanmaku(
-                id: item.id,
-                item: item,
+                id: effectiveItem.id,
+                item: effectiveItem,
                 track: track,
                 spawnDate: now,
                 duration: life
@@ -559,6 +832,7 @@ final class PiliPlusPlayerController {
 
 struct PiliVideoSurfaceView: UIViewRepresentable {
     let player: AVPlayer
+    var videoGravity: AVLayerVideoGravity = .resizeAspect
     var onPiPControllerReady: ((AVPictureInPictureController?) -> Void)? = nil
 
     final class PlayerContainerView: UIView {
@@ -577,7 +851,7 @@ struct PiliVideoSurfaceView: UIViewRepresentable {
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
         view.backgroundColor = .black
-        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.videoGravity = videoGravity
         view.playerLayer.player = player
         if AVPictureInPictureController.isPictureInPictureSupported() {
             let pip = AVPictureInPictureController(playerLayer: view.playerLayer)
@@ -595,6 +869,9 @@ struct PiliVideoSurfaceView: UIViewRepresentable {
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
+        if uiView.playerLayer.videoGravity != videoGravity {
+            uiView.playerLayer.videoGravity = videoGravity
+        }
         context.coordinator.pipController?.canStartPictureInPictureAutomaticallyFromInline = PiliPlusSettingsStore.shared.snapshot.autoPiPEnabled
     }
 }
@@ -604,6 +881,7 @@ struct PiliVideoSurfaceView: UIViewRepresentable {
 struct PiliDanmakuOverlay: View {
     let items: [PiliPlusPlayerController.ActiveDanmaku]
     var fontScale: Double = PiliPlusSettingsStore.shared.snapshot.danmakuFontScale
+    var lineHeightScale: Double = PiliPlusSettingsStore.shared.snapshot.danmakuLineHeight
     var opacity: Double = PiliPlusSettingsStore.shared.snapshot.danmakuOpacity
     var displayArea: Double = PiliPlusSettingsStore.shared.snapshot.danmakuDisplayArea
     var strokeEnabled: Bool = PiliPlusSettingsStore.shared.snapshot.danmakuStrokeEnabled
@@ -614,7 +892,7 @@ struct PiliDanmakuOverlay: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
             GeometryReader { geo in
-                let trackHeight = max(20, (geo.size.height * max(0.25, displayArea)) / 8.0)
+                let trackHeight = max(18, (geo.size.height * max(0.25, displayArea)) / 8.0 * CGFloat(max(0.8, lineHeightScale)))
                 ForEach(items) { active in
                     let elapsed = max(0, context.date.timeIntervalSince(active.spawnDate))
                     let progress = min(1.0, elapsed / active.duration)
@@ -649,25 +927,33 @@ struct PiliDanmakuOverlay: View {
 
     @ViewBuilder
     private func danmakuLabel(_ item: PiliDanmakuItem, color: Color, size: CGFloat) -> some View {
+        let snap = PiliPlusSettingsStore.shared.snapshot
+        let fontWeight: Font.Weight = switch snap.danmakuFontWeightRaw {
+        case ...450: .regular
+        case 451...550: .medium
+        case 650...: .bold
+        default: .semibold
+        }
+        let strokeR = strokeEnabled ? CGFloat(max(0.5, snap.danmakuStrokeWidth)) : 0
         if allowInteractiveTap {
             Button {
                 onTapDanmaku?(item)
             } label: {
                 Text(item.text)
-                    .font(.system(size: size, weight: .semibold))
+                    .font(.system(size: size, weight: fontWeight))
                     .foregroundStyle(color)
-                    .shadow(color: strokeEnabled ? .black.opacity(0.95) : .clear, radius: strokeEnabled ? 1.5 : 0, x: strokeEnabled ? 1 : 0, y: strokeEnabled ? 1 : 0)
-                    .shadow(color: strokeEnabled ? .black.opacity(0.85) : .clear, radius: strokeEnabled ? 0.5 : 0, x: strokeEnabled ? -0.5 : 0, y: strokeEnabled ? -0.5 : 0)
+                    .shadow(color: strokeEnabled ? .black.opacity(0.95) : .clear, radius: strokeR, x: strokeEnabled ? 1 : 0, y: strokeEnabled ? 1 : 0)
+                    .shadow(color: strokeEnabled ? .black.opacity(0.85) : .clear, radius: strokeR * 0.4, x: strokeEnabled ? -0.5 : 0, y: strokeEnabled ? -0.5 : 0)
                     .lineLimit(1)
                     .fixedSize()
             }
             .buttonStyle(.plain)
         } else {
             Text(item.text)
-                .font(.system(size: size, weight: .semibold))
+                .font(.system(size: size, weight: fontWeight))
                 .foregroundStyle(color)
-                .shadow(color: strokeEnabled ? .black.opacity(0.95) : .clear, radius: strokeEnabled ? 1.5 : 0, x: strokeEnabled ? 1 : 0, y: strokeEnabled ? 1 : 0)
-                .shadow(color: strokeEnabled ? .black.opacity(0.85) : .clear, radius: strokeEnabled ? 0.5 : 0, x: strokeEnabled ? -0.5 : 0, y: strokeEnabled ? -0.5 : 0)
+                .shadow(color: strokeEnabled ? .black.opacity(0.95) : .clear, radius: strokeR, x: strokeEnabled ? 1 : 0, y: strokeEnabled ? 1 : 0)
+                .shadow(color: strokeEnabled ? .black.opacity(0.85) : .clear, radius: strokeR * 0.4, x: strokeEnabled ? -0.5 : 0, y: strokeEnabled ? -0.5 : 0)
                 .lineLimit(1)
                 .fixedSize()
         }
@@ -680,6 +966,15 @@ struct PiliPlusPlayerView: View {
     let controller: PiliPlusPlayerController
     var onSelectQuality: ((Int) -> Void)? = nil
     var onQuickShare: (() -> Void)? = nil
+    var onToggleAudioOnly: ((Bool) -> Void)? = nil
+    var isLiked: Bool = false
+    var isCoined: Bool = false
+    var isFavored: Bool = false
+    var onLike: (() -> Void)? = nil
+    var onCoin: (() -> Void)? = nil
+    var onFavorite: (() -> Void)? = nil
+    var onNextEpisode: (() -> Void)? = nil
+    var onSendDanmaku: ((String) -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var settings = PiliPlusSettingsStore.shared
@@ -687,6 +982,7 @@ struct PiliPlusPlayerView: View {
     @State private var hideWorkItem: DispatchWorkItem?
     @State private var showFullscreen = false
     @State private var showDanmakuSettings = false
+    @State private var showDanmakuList = false
     @State private var showCastSheet = false
     @State private var showSponsorSubmit = false
     @State private var scrubValue: Double = 0
@@ -694,14 +990,22 @@ struct PiliPlusPlayerView: View {
     @State private var seekHint: String?
     @State private var gifExportURL: URL?
 
-    private let biliPink = Color(red: 0.984, green: 0.447, blue: 0.6)
+    private var biliPink: Color { settings.accentColor }
 
     var body: some View {
         ZStack {
             Color.black
-            PiliVideoSurfaceView(player: controller.player) { pip in
+            PiliVideoSurfaceView(
+                player: controller.player,
+                videoGravity: controller.videoFitMode.videoGravity
+            ) { pip in
                 controller.pipController = pip
             }
+            .scaleEffect(controller.pinchScale)
+            .aspectRatio(
+                controller.videoFitMode == .ratio4x3 ? (4.0 / 3.0) : (settings.snapshot.enableVerticalExpand && controller.videoNaturalSize.height > controller.videoNaturalSize.width ? (9.0 / 16.0) : (16.0 / 9.0)),
+                contentMode: .fit
+            )
 
             if controller.audioOnlyMode {
                 VStack(spacing: 8) {
@@ -739,35 +1043,48 @@ struct PiliPlusPlayerView: View {
                     } else {
                         seekHint = nil
                     }
+                },
+                onToggleFullscreen: {
+                    showFullscreen = true
                 }
             )
 
-            if controller.danmakuEnabled {
+            let pipActive = controller.pipController?.isPictureInPictureActive == true
+            if controller.danmakuEnabled && !(settings.snapshot.pipNoDanmaku && pipActive) {
                 PiliDanmakuOverlay(
                     items: controller.activeDanmaku,
                     fontScale: settings.snapshot.danmakuFontScale,
+                    lineHeightScale: settings.snapshot.danmakuLineHeight,
                     opacity: settings.snapshot.danmakuOpacity,
                     displayArea: settings.snapshot.danmakuDisplayArea,
                     strokeEnabled: settings.snapshot.danmakuStrokeEnabled,
                     colorfulEnabled: settings.snapshot.danmakuColorfulEnabled,
-                    allowInteractiveTap: showControls
+                    allowInteractiveTap: showControls && settings.snapshot.enableTapDm
                 ) { item in
                     controller.selectedDanmakuForAction = item
                 }
             }
 
+            if !controller.liveSuperChats.isEmpty, settings.snapshot.superChatDisplayModeRaw != "list" {
+                PiliLiveSuperChatBanner(superChats: controller.liveSuperChats)
+                    .padding(.top, 36)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+
             if let subText = controller.currentSubtitleText, settings.snapshot.subtitleEnabled {
+                let subWeight: Font.Weight = settings.snapshot.subtitleFontWeightRaw == "bold" ? .bold : (settings.snapshot.subtitleFontWeightRaw == "regular" ? .regular : .medium)
                 VStack {
                     Spacer()
                     Text(subText)
-                        .font(.system(size: settings.snapshot.subtitleFontSize, weight: .medium))
+                        .font(.system(size: settings.snapshot.subtitleFontSize, weight: subWeight))
                         .foregroundStyle(Color.white)
+                        .shadow(color: .black.opacity(settings.snapshot.subtitleStrokeWidth > 0 ? 0.9 : 0), radius: settings.snapshot.subtitleStrokeWidth)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(Color.black.opacity(settings.snapshot.subtitleBgOpacity), in: RoundedRectangle(cornerRadius: 6))
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, showControls ? 54 : 12)
+                        .padding(.horizontal, CGFloat(settings.snapshot.subtitlePaddingH))
+                        .padding(.bottom, (showControls ? 54 : 12) + CGFloat(settings.snapshot.subtitleBottomMargin * 0.4))
                 }
                 .allowsHitTesting(false)
             }
@@ -857,13 +1174,31 @@ struct PiliPlusPlayerView: View {
 
             if showControls {
                 controlsOverlay
+            } else if settings.snapshot.btmProgressAlwaysShow, controller.durationSeconds > 0 {
+                VStack {
+                    Spacer()
+                    ProgressView(value: min(1.0, max(0.0, controller.currentSeconds / max(1.0, controller.durationSeconds))))
+                        .tint(biliPink)
+                        .scaleEffect(x: 1, y: 0.55, anchor: .bottom)
+                }
+                .allowsHitTesting(false)
             }
         }
         .aspectRatio(16.0 / 9.0, contentMode: .fit)
-        .onAppear { scheduleHideControls() }
+        .onAppear {
+            controller.onRequestAutoFullscreen = {
+                if !showFullscreen { showFullscreen = true }
+            }
+            controller.onToggleAudioOnly = onToggleAudioOnly
+            controller.onLikeAction = onLike
+            controller.onCoinAction = onCoin
+            controller.onFavAction = onFavorite
+            controller.onNextEpisodeAction = onNextEpisode
+            scheduleHideControls()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background,
-               !settings.snapshot.backgroundAudioEnabled,
+               !(settings.snapshot.backgroundAudioEnabled && settings.snapshot.continuePlayInBackground),
                controller.pipController?.isPictureInPictureActive != true {
                 controller.player.pause()
             }
@@ -871,6 +1206,11 @@ struct PiliPlusPlayerView: View {
         .sheet(isPresented: $showDanmakuSettings) {
             PiliPlayerDanmakuAndSubtitleSheet(controller: controller)
                 .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showDanmakuList) {
+            PiliVideoDanmakuListSheet(controller: controller) { msg in
+                flashSeekHint(msg)
+            }
         }
         .sheet(isPresented: $showCastSheet) {
             PiliPlayerCastSheet(
@@ -899,7 +1239,15 @@ struct PiliPlusPlayerView: View {
             PiliPlusFullscreenPlayerView(
                 controller: controller,
                 onSelectQuality: onSelectQuality,
-                onQuickShare: onQuickShare
+                onQuickShare: onQuickShare,
+                isLiked: isLiked,
+                isCoined: isCoined,
+                isFavored: isFavored,
+                onLike: onLike,
+                onCoin: onCoin,
+                onFavorite: onFavorite,
+                onNextEpisode: onNextEpisode,
+                onSendDanmaku: onSendDanmaku
             )
         }
     }
@@ -922,6 +1270,14 @@ struct PiliPlusPlayerView: View {
                     .padding(.vertical, 4)
                     .background(.black.opacity(0.65), in: Capsule())
                     .id("\(loc.imageURL)_\(loc.row)_\(loc.col)")
+            }
+            if settings.snapshot.showOnlineWatchingCount, !controller.onlineCountText.isEmpty {
+                Text(controller.onlineCountText)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Color.white.opacity(0.9))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(.black.opacity(0.45), in: Capsule())
             }
             Spacer()
             if controller.pipSupported {
@@ -961,10 +1317,17 @@ struct PiliPlusPlayerView: View {
                 }
                 Button(controller.audioOnlyMode ? "切回音视频画面" : "切换纯音频省流/后台听") {
                     controller.audioOnlyMode.toggle()
+                    controller.onToggleAudioOnly?(controller.audioOnlyMode)
                     flashSeekHint(controller.audioOnlyMode ? "已开启纯音频界面" : "已恢复视频画面")
                 }
                 Button("弹幕与字幕高级设置") {
                     showDanmakuSettings = true
+                }
+                Button("弹幕列表与搜索 (\(controller.allDanmaku.count))") {
+                    showDanmakuList = true
+                }
+                Button(controller.abLoopEnd != nil ? "关闭 A-B 循环" : (controller.abLoopStart != nil ? "设为 B 点并开启循环" : "A-B 循环：设为 A 点")) {
+                    flashSeekHint(controller.toggleABLoop())
                 }
                 if !controller.currentBVID.isEmpty {
                     Button("提交 SponsorBlock 空降片段") {
@@ -1030,30 +1393,39 @@ struct PiliPlusPlayerView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Color.white)
 
-                Slider(
-                    value: Binding(
-                        get: { isDraggingSlider ? scrubValue : controller.currentSeconds },
-                        set: { val in
-                            scrubValue = val
-                            if !isDraggingSlider {
-                                isDraggingSlider = true
+                ZStack {
+                    Slider(
+                        value: Binding(
+                            get: { isDraggingSlider ? scrubValue : controller.currentSeconds },
+                            set: { val in
+                                scrubValue = val
+                                if !isDraggingSlider {
+                                    isDraggingSlider = true
+                                    controller.beginScrubbing()
+                                }
+                            }
+                        ),
+                        in: 0...max(1, controller.durationSeconds),
+                        onEditingChanged: { editing in
+                            isDraggingSlider = editing
+                            if editing {
                                 controller.beginScrubbing()
+                                hideWorkItem?.cancel()
+                            } else {
+                                controller.endScrubbing(at: scrubValue)
+                                scheduleHideControls()
                             }
                         }
-                    ),
-                    in: 0...max(1, controller.durationSeconds),
-                    onEditingChanged: { editing in
-                        isDraggingSlider = editing
-                        if editing {
-                            controller.beginScrubbing()
-                            hideWorkItem?.cancel()
-                        } else {
-                            controller.endScrubbing(at: scrubValue)
-                            scheduleHideControls()
-                        }
+                    )
+                    .tint(biliPink)
+                    if settings.snapshot.sponsorBlockEnabled, settings.snapshot.sponsorBlockBarColorsEnabled, !controller.sponsorSegments.isEmpty, controller.durationSeconds > 0 {
+                        PiliSponsorProgressBar(
+                            segments: controller.sponsorSegments,
+                            duration: controller.durationSeconds
+                        )
+                        .allowsHitTesting(false)
                     }
-                )
-                .tint(biliPink)
+                }
 
                 Text(PiliFormat.duration(Int(controller.durationSeconds)))
                     .font(.caption2.monospacedDigit())
@@ -1084,8 +1456,11 @@ struct PiliPlusPlayerView: View {
     }
 
     private var rateMenu: some View {
-        Menu {
-            ForEach([Float(3.0), 2.0, 1.5, 1.25, 1.0, 0.75, 0.5], id: \.self) { rate in
+        let rates = settings.snapshot.customPlaybackRates.isEmpty
+            ? [Float(3.0), 2.0, 1.5, 1.25, 1.0, 0.75, 0.5]
+            : settings.snapshot.customPlaybackRates.sorted(by: >)
+        return Menu {
+            ForEach(rates, id: \.self) { rate in
                 Button {
                     controller.setRate(rate)
                 } label: {
@@ -1155,7 +1530,8 @@ struct PiliPlusPlayerView: View {
             }
         }
         hideWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
+        let delay: Double = settings.snapshot.enableLongShowControl ? 6.5 : 3.5
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func flashSeekHint(_ text: String) {
@@ -1205,7 +1581,7 @@ private struct VideoshotPreviewStrip: View {
     }
 }
 
-private struct PiliIdentifiedURL: Identifiable {
+struct PiliIdentifiedURL: Identifiable {
     let id = UUID()
     let url: URL
 }
@@ -1387,6 +1763,27 @@ private struct PiliDanmakuActionPopover: View {
                         }
                         controller.selectedDanmakuForAction = nil
                     }
+                    Button("举报") {
+                        Task {
+                            try? await PiliPlusAPIClient.shared.reportDanmaku(
+                                cid: controller.currentCID,
+                                dmid: dm.rawDmid,
+                                reason: 11,
+                                content: dm.text
+                            )
+                            onFeedback("已提交弹幕举报")
+                        }
+                        controller.selectedDanmakuForAction = nil
+                    }
+                    if dm.isMine {
+                        Button("撤回", role: .destructive) {
+                            Task {
+                                try? await PiliPlusAPIClient.shared.recallDanmaku(cid: controller.currentCID, dmid: dm.rawDmid)
+                                onFeedback("已申请撤回弹幕")
+                            }
+                            controller.selectedDanmakuForAction = nil
+                        }
+                    }
                 }
                 Button("复制") {
                     UIPasteboard.general.string = dm.text
@@ -1421,12 +1818,16 @@ private struct PiliPlayerGestureOverlay: View {
     let controller: PiliPlusPlayerController
     let onToggleControls: () -> Void
     let onHint: (String?, Bool) -> Void
+    var onToggleFullscreen: (() -> Void)? = nil
 
     @State private var dragStartBrightness: Double?
     @State private var dragStartVolume: Float?
+    @State private var dragStartSeekSec: Double?
     @State private var draggedRateBoost = false
     @State private var savedRate: Float = 1.0
     @GestureState private var isLongPressBoostActive = false
+
+    private var snap: PiliSettingsSnapshot { PiliPlusSettingsStore.shared.snapshot }
 
     var body: some View {
         GeometryReader { geo in
@@ -1435,8 +1836,14 @@ private struct PiliPlayerGestureOverlay: View {
                     .contentShape(Rectangle())
                     .gesture(
                         TapGesture(count: 2).onEnded {
-                            controller.seekBy(delta: -10)
-                            onHint("快退 10 秒", true)
+                            guard !controller.isLocked else { onToggleControls(); return }
+                            if snap.doubleTapSeekEnabled {
+                                let sec = max(3, snap.doubleTapSeekSeconds)
+                                controller.seekBy(delta: -sec)
+                                onHint("快退 \(Int(sec)) 秒", true)
+                            } else {
+                                controller.togglePlayPause()
+                            }
                         }
                         .exclusively(before: TapGesture(count: 1).onEnded {
                             onToggleControls()
@@ -1445,14 +1852,18 @@ private struct PiliPlayerGestureOverlay: View {
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 16)
                             .onChanged { val in
-                                guard abs(val.translation.height) > abs(val.translation.width) else { return }
-                                let base = dragStartBrightness ?? controller.brightnessLevel
+                                guard !controller.isLocked, snap.enableSlideVolumeBrightness, abs(val.translation.height) > abs(val.translation.width) else { return }
+                                let base = dragStartBrightness ?? (snap.setSystemBrightness ? Double(UIScreen.main.brightness) : controller.brightnessLevel)
                                 if dragStartBrightness == nil {
                                     dragStartBrightness = base
                                 }
                                 let delta = -val.translation.height / max(120, geo.size.height)
-                                controller.brightnessLevel = max(0.3, min(1.0, base + delta))
-                                onHint("亮度 \(Int(controller.brightnessLevel * 100))%", true)
+                                let updated = max(0.15, min(1.0, base + delta))
+                                controller.brightnessLevel = snap.setSystemBrightness ? 1.0 : updated
+                                if snap.setSystemBrightness {
+                                    UIScreen.main.brightness = CGFloat(updated)
+                                }
+                                onHint("亮度 \(Int(updated * 100))%", true)
                             }
                             .onEnded { _ in
                                 dragStartBrightness = nil
@@ -1463,6 +1874,7 @@ private struct PiliPlayerGestureOverlay: View {
                     .contentShape(Rectangle())
                     .gesture(
                         TapGesture(count: 2).onEnded {
+                            guard !controller.isLocked else { onToggleControls(); return }
                             controller.togglePlayPause()
                             onHint(controller.isPlaying ? "暂停" : "播放", true)
                         }
@@ -1470,13 +1882,33 @@ private struct PiliPlayerGestureOverlay: View {
                             onToggleControls()
                         })
                     )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 28)
+                            .onEnded { val in
+                                guard !controller.isLocked,
+                                      snap.enableSlideFS,
+                                      let onToggleFullscreen,
+                                      abs(val.translation.height) > abs(val.translation.width),
+                                      abs(val.translation.height) > 36 else { return }
+                                let swipedUp = val.translation.height < 0
+                                if snap.reverseFullscreenGesture ? !swipedUp : swipedUp {
+                                    onToggleFullscreen()
+                                }
+                            }
+                    )
 
                 Color.clear
                     .contentShape(Rectangle())
                     .gesture(
                         TapGesture(count: 2).onEnded {
-                            controller.seekBy(delta: 10)
-                            onHint("快进 10 秒", true)
+                            guard !controller.isLocked else { onToggleControls(); return }
+                            if snap.doubleTapSeekEnabled {
+                                let sec = max(3, snap.doubleTapSeekSeconds)
+                                controller.seekBy(delta: sec)
+                                onHint("快进 \(Int(sec)) 秒", true)
+                            } else {
+                                controller.togglePlayPause()
+                            }
                         }
                         .exclusively(before: TapGesture(count: 1).onEnded {
                             onToggleControls()
@@ -1485,13 +1917,14 @@ private struct PiliPlayerGestureOverlay: View {
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 16)
                             .onChanged { val in
-                                guard abs(val.translation.height) > abs(val.translation.width) else { return }
+                                guard !controller.isLocked, snap.enableSlideVolumeBrightness, abs(val.translation.height) > abs(val.translation.width) else { return }
                                 let base = dragStartVolume ?? controller.volumeLevel
                                 if dragStartVolume == nil {
                                     dragStartVolume = base
                                 }
                                 let delta = Float(-val.translation.height / max(120, geo.size.height))
-                                controller.setVolume(base + delta)
+                                let maxVol = Float(max(0.4, min(1.0, snap.maxVolumeScale)))
+                                controller.setVolume(min(maxVol, base + delta))
                                 onHint("音量 \(Int(controller.volumeLevel * 100))%", true)
                             }
                             .onEnded { _ in
@@ -1500,6 +1933,29 @@ private struct PiliPlayerGestureOverlay: View {
                     )
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24)
+                    .onChanged { val in
+                        guard !controller.isLocked,
+                              abs(val.translation.width) > abs(val.translation.height) * 1.4,
+                              controller.durationSeconds > 2 else { return }
+                        let base = dragStartSeekSec ?? controller.currentSeconds
+                        if dragStartSeekSec == nil { dragStartSeekSec = base }
+                        let ratio = val.translation.width / max(200, geo.size.width)
+                        let span = snap.useRelativeSlide ? Double(max(20, snap.sliderDuration)) : controller.durationSeconds
+                        let target = max(0, min(controller.durationSeconds, base + ratio * span))
+                        onHint("松手跳转 \(PiliFormat.duration(Int(target)))", false)
+                    }
+                    .onEnded { val in
+                        defer { dragStartSeekSec = nil }
+                        guard let base = dragStartSeekSec else { return }
+                        let ratio = val.translation.width / max(200, geo.size.width)
+                        let span = snap.useRelativeSlide ? Double(max(20, snap.sliderDuration)) : controller.durationSeconds
+                        let target = max(0, min(controller.durationSeconds, base + ratio * span))
+                        controller.seek(to: target)
+                        onHint(nil, false)
+                    }
+            )
             .simultaneousGesture(
                 LongPressGesture(minimumDuration: 0.45)
                     .sequenced(before: DragGesture(minimumDistance: 0))
@@ -1510,12 +1966,14 @@ private struct PiliPlayerGestureOverlay: View {
                     }
             )
             .onChange(of: isLongPressBoostActive) { _, active in
+                guard !controller.isLocked else { return }
                 if active {
                     if !draggedRateBoost && controller.isPlaying {
                         savedRate = controller.playbackRate
                         draggedRateBoost = true
-                        controller.setRate(2.0)
-                        onHint("2.0x 倍速播放中", false)
+                        let boost = snap.enableAutoLongPressSpeed ? max(1.5, min(4.0, savedRate * 2.0)) : max(1.5, snap.longPressRate)
+                        controller.setRate(boost)
+                        onHint(String(format: "%.2gx 倍速播放中", boost), false)
                     }
                 } else if draggedRateBoost {
                     draggedRateBoost = false
@@ -1526,6 +1984,7 @@ private struct PiliPlayerGestureOverlay: View {
             .onDisappear {
                 dragStartBrightness = nil
                 dragStartVolume = nil
+                dragStartSeekSec = nil
                 if draggedRateBoost {
                     draggedRateBoost = false
                     controller.setRate(savedRate)
@@ -1542,23 +2001,61 @@ private struct PiliPlusFullscreenPlayerView: View {
     let controller: PiliPlusPlayerController
     var onSelectQuality: ((Int) -> Void)?
     var onQuickShare: (() -> Void)?
+    var isLiked: Bool = false
+    var isCoined: Bool = false
+    var isFavored: Bool = false
+    var onLike: (() -> Void)?
+    var onCoin: (() -> Void)?
+    var onFavorite: (() -> Void)?
+    var onNextEpisode: (() -> Void)?
+    var onSendDanmaku: ((String) -> Void)?
+
     @State private var settings = PiliPlusSettingsStore.shared
+    @State private var shutdownTimer = PiliShutdownTimer.shared
     @State private var showControls = true
     @State private var hideWorkItem: DispatchWorkItem?
     @State private var scrubValue: Double = 0
     @State private var isDraggingSlider = false
     @State private var seekHint: String?
+    @State private var showDanmakuSettings = false
+    @State private var showDanmakuList = false
+    @State private var showCastSheet = false
+    @State private var showDanmakuInput = false
+    @State private var fullscreenDanmakuDraft = ""
+    @State private var screenshotURL: URL?
+    @State private var isLandscapeNow = true
+    @State private var subtitleDragOffset: CGFloat = 0
+    @State private var basePinchScale: CGFloat = 1.0
+    @State private var batteryPercent: Int = 100
+    @State private var clockText: String = ""
     @Environment(\.dismiss) private var dismiss
 
-    private let biliPink = Color(red: 0.984, green: 0.447, blue: 0.6)
+    private var biliPink: Color { settings.accentColor }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            PiliVideoSurfaceView(player: controller.player) { pip in
+            PiliVideoSurfaceView(
+                player: controller.player,
+                videoGravity: controller.videoFitMode.videoGravity
+            ) { pip in
                 controller.pipController = pip
             }
+            .scaleEffect(controller.pinchScale)
             .ignoresSafeArea()
+
+            if controller.audioOnlyMode {
+                VStack(spacing: 10) {
+                    Image(systemName: "headphones.circle.fill")
+                        .font(.system(size: 56))
+                        .foregroundStyle(biliPink)
+                    Text("纯音频播放中 · \(controller.mediaTitle)")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 28)
+                }
+            }
 
             if controller.brightnessLevel < 0.99 {
                 Color.black.opacity(max(0, min(0.75, 1.0 - controller.brightnessLevel)))
@@ -1579,37 +2076,100 @@ private struct PiliPlusFullscreenPlayerView: View {
                     } else {
                         seekHint = nil
                     }
+                },
+                onToggleFullscreen: {
+                    dismiss()
                 }
+            )
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { val in
+                        guard !controller.isLocked else { return }
+                        controller.pinchScale = max(0.75, min(2.4, basePinchScale * val))
+                    }
+                    .onEnded { _ in
+                        basePinchScale = controller.pinchScale
+                    }
             )
             .ignoresSafeArea()
 
-            if controller.danmakuEnabled {
+            let pipActive = controller.pipController?.isPictureInPictureActive == true
+            if controller.danmakuEnabled && !(settings.snapshot.pipNoDanmaku && pipActive) {
                 PiliDanmakuOverlay(
                     items: controller.activeDanmaku,
                     fontScale: settings.snapshot.fullscreenDanmakuFontScale,
+                    lineHeightScale: settings.snapshot.danmakuLineHeight,
                     opacity: settings.snapshot.danmakuOpacity,
                     displayArea: settings.snapshot.danmakuDisplayArea,
                     strokeEnabled: settings.snapshot.danmakuStrokeEnabled,
                     colorfulEnabled: settings.snapshot.danmakuColorfulEnabled,
-                    allowInteractiveTap: showControls
+                    allowInteractiveTap: showControls && !controller.isLocked && settings.snapshot.enableTapDm
                 ) { item in
                     controller.selectedDanmakuForAction = item
                 }
                 .ignoresSafeArea()
             }
 
+            if !controller.liveSuperChats.isEmpty, settings.snapshot.enableFullScreenSC, settings.snapshot.superChatDisplayModeRaw != "list" {
+                PiliLiveSuperChatBanner(superChats: controller.liveSuperChats)
+                    .padding(.top, 54)
+                    .padding(.leading, 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+
             if let subText = controller.currentSubtitleText, settings.snapshot.subtitleEnabled {
+                let fsWeight: Font.Weight = settings.snapshot.subtitleFontWeightRaw == "bold" ? .bold : (settings.snapshot.subtitleFontWeightRaw == "regular" ? .regular : .medium)
                 VStack {
                     Spacer()
                     Text(subText)
-                        .font(.system(size: settings.snapshot.subtitleFontSize + 2, weight: .medium))
+                        .font(.system(size: (settings.snapshot.subtitleFontSize + 2) * settings.snapshot.subtitleFontScaleFS, weight: fsWeight))
                         .foregroundStyle(Color.white)
+                        .shadow(color: .black.opacity(settings.snapshot.subtitleStrokeWidth > 0 ? 0.9 : 0), radius: settings.snapshot.subtitleStrokeWidth)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
                         .background(Color.black.opacity(settings.snapshot.subtitleBgOpacity), in: RoundedRectangle(cornerRadius: 6))
-                        .padding(.bottom, showControls ? 64 : 18)
+                        .padding(.horizontal, CGFloat(settings.snapshot.subtitlePaddingH))
+                        .padding(.bottom, max(8, (showControls ? 66 : 16) + CGFloat(settings.snapshot.subtitleBottomMargin) - subtitleDragOffset))
+                        .gesture(
+                            DragGesture(minimumDistance: 6)
+                                .onChanged { val in
+                                    guard showControls, !controller.isLocked, settings.snapshot.enableDragSubtitle else { return }
+                                    subtitleDragOffset = val.translation.height
+                                }
+                                .onEnded { val in
+                                    guard settings.snapshot.enableDragSubtitle else { return }
+                                    let updated = settings.snapshot.subtitleBottomMargin - Double(val.translation.height)
+                                    settings.snapshot.subtitleBottomMargin = max(0, min(180, updated))
+                                    subtitleDragOffset = 0
+                                }
+                        )
                 }
-                .allowsHitTesting(false)
+                .allowsHitTesting(showControls && !controller.isLocked && settings.snapshot.enableDragSubtitle)
+            }
+
+            if let seg = controller.activeSponsorPrompt ?? controller.activePOISegment {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            controller.skipSponsorSegment(seg)
+                            flashSeekHint("已跳转「\(seg.category.title)」")
+                        } label: {
+                            Label(
+                                seg.category == .poiHighlight ? "高能精彩点" : "跳过 \(seg.category.title)",
+                                systemImage: seg.category == .poiHighlight ? "sparkles" : "forward.end.fill"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(biliPink.opacity(0.92), in: Capsule())
+                        }
+                    }
+                    .padding(.trailing, 18)
+                    .padding(.bottom, showControls ? 76 : 24)
+                }
             }
 
             if let seekHint {
@@ -1632,72 +2192,403 @@ private struct PiliPlusFullscreenPlayerView: View {
             }
 
             if showControls {
-                VStack {
-                    HStack(spacing: 12) {
+                if controller.isLocked {
+                    HStack {
                         Button {
-                            dismiss()
-                        } label: {
-                            Image(systemName: "chevron.down")
-                                .font(.title3.weight(.semibold))
-                                .foregroundStyle(Color.white)
-                                .padding(10)
-                                .background(.black.opacity(0.55), in: Circle())
-                        }
-                        Spacer()
-                        if controller.pipSupported {
-                            Button {
-                                controller.startPiP()
-                            } label: {
-                                Image(systemName: "pip.enter")
-                                    .font(.title3)
-                                    .foregroundStyle(Color.white)
-                                    .padding(10)
-                                    .background(.black.opacity(0.55), in: Circle())
-                            }
-                        }
-                        if let onQuickShare {
-                            Button {
-                                dismiss()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                    onQuickShare()
-                                }
-                            } label: {
-                                Label("分享到微信", systemImage: "paperplane.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color.white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(.black.opacity(0.55), in: Capsule())
-                            }
-                        }
-                        Button {
-                            controller.toggleDanmaku()
+                            controller.isLocked = false
+                            flashSeekHint("已解锁屏幕")
                             scheduleHideControls()
                         } label: {
-                            Image(systemName: controller.danmakuEnabled ? "captions.bubble.fill" : "captions.bubble")
+                            Image(systemName: "lock.fill")
                                 .font(.title3)
-                                .foregroundStyle(controller.danmakuEnabled ? biliPink : Color.white)
+                                .foregroundStyle(biliPink)
+                                .padding(12)
+                                .background(.black.opacity(0.6), in: Circle())
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 20)
+                } else {
+                    fullscreenControlsOverlay
+                }
+            } else if settings.snapshot.btmProgressAlwaysShow, controller.durationSeconds > 0 {
+                VStack {
+                    Spacer()
+                    ProgressView(value: min(1.0, max(0.0, controller.currentSeconds / max(1.0, controller.durationSeconds))))
+                        .tint(biliPink)
+                        .scaleEffect(x: 1, y: 0.55, anchor: .bottom)
+                        .padding(.horizontal, 12)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .statusBarHidden(true)
+        .onAppear {
+            PiliOrientationManager.enterFullscreen(
+                mode: settings.fullscreenOrientationMode,
+                videoSize: controller.videoNaturalSize
+            )
+            isLandscapeNow = PiliOrientationManager.isLandscapeFullscreen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                PiliOrientationManager.enterFullscreen(
+                    mode: settings.fullscreenOrientationMode,
+                    videoSize: controller.videoNaturalSize
+                )
+                isLandscapeNow = PiliOrientationManager.isLandscapeFullscreen
+            }
+            refreshBatteryAndClock()
+            scheduleHideControls()
+        }
+        .onDisappear {
+            controller.isLocked = false
+            PiliOrientationManager.exitFullscreen()
+        }
+        .onChange(of: controller.currentSeconds) { _, newSec in
+            if settings.snapshot.autoExitFullscreen,
+               controller.durationSeconds > 1,
+               newSec >= controller.durationSeconds - 0.35,
+               !controller.isPlaying,
+               controller.playRepeatMode != .singleLoop {
+                dismiss()
+            }
+        }
+        .sheet(isPresented: $showDanmakuSettings) {
+            PiliPlayerDanmakuAndSubtitleSheet(controller: controller)
+                .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showDanmakuList) {
+            PiliVideoDanmakuListSheet(controller: controller) { msg in
+                flashSeekHint(msg)
+            }
+        }
+        .sheet(isPresented: $showCastSheet) {
+            PiliPlayerCastSheet(
+                streamURL: controller.activeMediaURL,
+                title: controller.mediaTitle
+            )
+            .presentationDetents([.medium])
+        }
+        .sheet(item: Binding(
+            get: { screenshotURL.map { PiliIdentifiedURL(url: $0) } },
+            set: { if $0 == nil { screenshotURL = nil } }
+        )) { item in
+            PiliActivityShareSheet(items: [item.url])
+        }
+    }
+
+    private var fullscreenControlsOverlay: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(9)
+                        .background(.black.opacity(0.55), in: Circle())
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    if !controller.mediaTitle.isEmpty {
+                        Text(controller.mediaTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                    }
+                    HStack(spacing: 8) {
+                        if settings.snapshot.showFullscreenBatteryTime {
+                            Text("\(clockText) · 电量 \(batteryPercent)%")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color.white.opacity(0.8))
+                        }
+                        if settings.snapshot.showOnlineWatchingCount, !controller.onlineCountText.isEmpty {
+                            Text(controller.onlineCountText)
+                                .font(.caption2)
+                                .foregroundStyle(Color.white.opacity(0.8))
+                        }
+                        if let status = shutdownTimer.statusText {
+                            Text(status)
+                                .font(.caption2)
+                                .foregroundStyle(biliPink)
+                        }
+                    }
+                }
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    Button {
+                        isLandscapeNow = PiliOrientationManager.toggleLandscapePortraitInFullscreen()
+                        flashSeekHint(isLandscapeNow ? "已切换为横屏" : "已切换为竖屏")
+                        scheduleHideControls()
+                    } label: {
+                        Image(systemName: isLandscapeNow ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(8)
+                            .background(.black.opacity(0.55), in: Circle())
+                    }
+
+                    Menu {
+                        Section("立即切换屏幕方向") {
+                            Button("自动横屏（默认推荐）") {
+                                PiliOrientationManager.setOrientationInFullscreen(.landscape)
+                                isLandscapeNow = true
+                            }
+                            Button("固定左横屏") {
+                                PiliOrientationManager.setOrientationInFullscreen(.landscapeLeft)
+                                isLandscapeNow = true
+                            }
+                            Button("固定右横屏") {
+                                PiliOrientationManager.setOrientationInFullscreen(.landscapeRight)
+                                isLandscapeNow = true
+                            }
+                            Button("竖屏全屏") {
+                                PiliOrientationManager.setOrientationInFullscreen(.portrait)
+                                isLandscapeNow = false
+                            }
+                        }
+                        Section("全屏默认方向偏好") {
+                            ForEach(PiliFullscreenOrientationMode.allCases) { mode in
+                                Button {
+                                    settings.snapshot.fullscreenOrientationModeRaw = mode.rawValue
+                                    PiliOrientationManager.enterFullscreen(mode: mode, videoSize: controller.videoNaturalSize)
+                                    isLandscapeNow = PiliOrientationManager.isLandscapeFullscreen
+                                    flashSeekHint("默认方向已设为：\(mode.shortTitle)")
+                                } label: {
+                                    if settings.fullscreenOrientationMode == mode {
+                                        Label(mode.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(mode.title)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(isLandscapeNow ? "横屏" : "竖屏")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.55), in: Capsule())
+                    }
+                }
+
+                if settings.snapshot.showFullscreenScreenshotButton {
+                    Button {
+                        Task {
+                            do {
+                                let url = try await PiliVideoScreenshotExporter.captureFramePNG(
+                                    from: controller.player.currentItem?.asset,
+                                    at: controller.currentSeconds
+                                )
+                                screenshotURL = url
+                            } catch {
+                                flashSeekHint(error.localizedDescription)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "camera")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.white)
+                            .padding(8)
+                            .background(.black.opacity(0.55), in: Circle())
+                    }
+                }
+
+                if controller.pipSupported {
+                    Button {
+                        controller.startPiP()
+                    } label: {
+                        Image(systemName: "pip.enter")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.white)
+                            .padding(8)
+                            .background(.black.opacity(0.55), in: Circle())
+                    }
+                }
+
+                if let onQuickShare {
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            onQuickShare()
+                        }
+                    } label: {
+                        Label("分享", systemImage: "paperplane.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(.black.opacity(0.55), in: Capsule())
+                    }
+                }
+
+                Menu {
+                    Section("画面比例") {
+                        ForEach(PiliVideoFitMode.allCases) { fit in
+                            Button {
+                                controller.videoFitMode = fit
+                                if !settings.snapshot.tempPlayerConf {
+                                    settings.snapshot.videoFitModeRaw = fit.rawValue
+                                }
+                                if fit == .contain { controller.pinchScale = 1.0; basePinchScale = 1.0 }
+                            } label: {
+                                if controller.videoFitMode == fit {
+                                    Label(fit.title, systemImage: "checkmark")
+                                } else {
+                                    Text(fit.title)
+                                }
+                            }
+                        }
+                    }
+                    Section("连播与循环") {
+                        ForEach(PiliPlayRepeatMode.allCases) { mode in
+                            Button {
+                                controller.playRepeatMode = mode
+                                if !settings.snapshot.tempPlayerConf {
+                                    settings.snapshot.playRepeatModeRaw = mode.rawValue
+                                }
+                            } label: {
+                                if controller.playRepeatMode == mode {
+                                    Label(mode.title, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.title)
+                                }
+                            }
+                        }
+                    }
+                    Section("定时关闭") {
+                        Button("关闭定时") { shutdownTimer.setMode(.off) { controller.player.pause() } }
+                        Button("播完本集后停止") { shutdownTimer.setMode(.afterCurrentEpisode) { controller.player.pause() } }
+                        ForEach([15, 30, 45, 60], id: \.self) { mins in
+                            Button("\(mins) 分钟后停止") {
+                                shutdownTimer.setMode(.minutes(mins)) { controller.player.pause() }
+                            }
+                        }
+                    }
+                    Section("更多工具") {
+                        Button("弹幕列表与搜索 (\(controller.allDanmaku.count))") { showDanmakuList = true }
+                        Button(controller.abLoopEnd != nil ? "关闭 A-B 循环" : (controller.abLoopStart != nil ? "设为 B 点并循环" : "A-B 循环：设为 A 点")) {
+                            flashSeekHint(controller.toggleABLoop())
+                        }
+                        Button("弹幕与字幕设置") { showDanmakuSettings = true }
+                        Button("投屏播放") { showCastSheet = true }
+                        Button(controller.audioOnlyMode ? "恢复视频画面" : "纯音频省流模式") {
+                            controller.audioOnlyMode.toggle()
+                            controller.onToggleAudioOnly?(controller.audioOnlyMode)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(Color.white)
+                        .padding(8)
+                        .background(.black.opacity(0.55), in: Circle())
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+
+            Spacer()
+
+            if settings.snapshot.showFullscreenLockButton || (settings.snapshot.showFullscreenActionButtons && (onLike != nil || onCoin != nil || onFavorite != nil)) {
+                HStack {
+                    if settings.snapshot.showFullscreenLockButton {
+                        Button {
+                            controller.isLocked = true
+                            flashSeekHint("屏幕已锁定")
+                        } label: {
+                            Image(systemName: "lock.open")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.white)
                                 .padding(10)
                                 .background(.black.opacity(0.55), in: Circle())
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-
                     Spacer()
+                    if settings.snapshot.showFullscreenActionButtons {
+                        HStack(spacing: 10) {
+                            if let onLike {
+                                Button { onLike() } label: {
+                                    Image(systemName: isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                                        .foregroundStyle(isLiked ? biliPink : Color.white)
+                                        .padding(9)
+                                        .background(.black.opacity(0.55), in: Circle())
+                                }
+                            }
+                            if let onCoin {
+                                Button { onCoin() } label: {
+                                    Image(systemName: isCoined ? "centsign.circle.fill" : "centsign.circle")
+                                        .foregroundStyle(isCoined ? biliPink : Color.white)
+                                        .padding(9)
+                                        .background(.black.opacity(0.55), in: Circle())
+                                }
+                            }
+                            if let onFavorite {
+                                Button { onFavorite() } label: {
+                                    Image(systemName: isFavored ? "star.fill" : "star")
+                                        .foregroundStyle(isFavored ? biliPink : Color.white)
+                                        .padding(9)
+                                        .background(.black.opacity(0.55), in: Circle())
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
+            }
 
-                    HStack(spacing: 12) {
+            VStack(spacing: 6) {
+                if showDanmakuInput, let onSendDanmaku {
+                    HStack(spacing: 8) {
+                        TextField("发一条弹幕...", text: $fullscreenDanmakuDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .submitLabel(.send)
+                            .onSubmit {
+                                let txt = fullscreenDanmakuDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !txt.isEmpty else { return }
+                                onSendDanmaku(txt)
+                                fullscreenDanmakuDraft = ""
+                                showDanmakuInput = false
+                            }
+                        Button("发送") {
+                            let txt = fullscreenDanmakuDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !txt.isEmpty else { return }
+                            onSendDanmaku(txt)
+                            fullscreenDanmakuDraft = ""
+                            showDanmakuInput = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(biliPink)
+                        Button("取消") { showDanmakuInput = false }
+                            .foregroundStyle(.white)
+                    }
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        controller.togglePlayPause()
+                        scheduleHideControls()
+                    } label: {
+                        Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.title3)
+                            .foregroundStyle(Color.white)
+                    }
+                    if let onNextEpisode {
                         Button {
-                            controller.togglePlayPause()
-                            scheduleHideControls()
+                            onNextEpisode()
                         } label: {
-                            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.title3)
+                            Image(systemName: "forward.end.fill")
+                                .font(.subheadline)
                                 .foregroundStyle(Color.white)
                         }
-                        Text(PiliFormat.duration(Int(isDraggingSlider ? scrubValue : controller.currentSeconds)))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(Color.white)
+                    }
+                    Text(PiliFormat.duration(Int(isDraggingSlider ? scrubValue : controller.currentSeconds)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.white)
+                    ZStack {
                         Slider(
                             value: Binding(
                                 get: { isDraggingSlider ? scrubValue : controller.currentSeconds },
@@ -1722,24 +2613,100 @@ private struct PiliPlusFullscreenPlayerView: View {
                             }
                         )
                         .tint(biliPink)
-                        Text(PiliFormat.duration(Int(controller.durationSeconds)))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(Color.white.opacity(0.85))
+                        if settings.snapshot.sponsorBlockEnabled, settings.snapshot.sponsorBlockBarColorsEnabled, !controller.sponsorSegments.isEmpty, controller.durationSeconds > 0 {
+                            PiliSponsorProgressBar(
+                                segments: controller.sponsorSegments,
+                                duration: controller.durationSeconds
+                            )
+                            .allowsHitTesting(false)
+                        }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                    .background(.black.opacity(0.65))
+                    Text(PiliFormat.duration(Int(controller.durationSeconds)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.white.opacity(0.85))
+
+                    let rates = settings.snapshot.customPlaybackRates.isEmpty
+                        ? [Float(3.0), 2.0, 1.5, 1.25, 1.0, 0.75, 0.5]
+                        : settings.snapshot.customPlaybackRates.sorted(by: >)
+                    Menu {
+                        ForEach(rates, id: \.self) { r in
+                            Button(String(format: "%.2gx", r)) {
+                                controller.setRate(r)
+                            }
+                        }
+                    } label: {
+                        Text(String(format: "%.2gx", controller.playbackRate))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 6)
+                    }
+
+                    if !controller.availableQualities.isEmpty, let onSelectQuality {
+                        Menu {
+                            ForEach(controller.availableQualities) { opt in
+                                Button(opt.label) {
+                                    onSelectQuality(opt.qn)
+                                }
+                            }
+                            if !controller.chapters.isEmpty {
+                                Divider()
+                                ForEach(controller.chapters) { ch in
+                                    Button("\(PiliFormat.duration(Int(ch.from))) · \(ch.title)") {
+                                        controller.seek(to: ch.from)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(controller.currentQualityLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 6)
+                        }
+                    }
+
+                    if onSendDanmaku != nil {
+                        Button {
+                            withAnimation { showDanmakuInput.toggle() }
+                        } label: {
+                            Image(systemName: "text.bubble")
+                                .font(.subheadline)
+                                .foregroundStyle(showDanmakuInput ? biliPink : Color.white)
+                        }
+                    }
+
+                    Button {
+                        controller.toggleDanmaku()
+                        scheduleHideControls()
+                    } label: {
+                        Image(systemName: controller.danmakuEnabled ? "captions.bubble.fill" : "captions.bubble")
+                            .font(.subheadline)
+                            .foregroundStyle(controller.danmakuEnabled ? biliPink : Color.white)
+                    }
                 }
             }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(.black.opacity(0.68))
         }
-        .onAppear { scheduleHideControls() }
+    }
+
+    private func refreshBatteryAndClock() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let level = UIDevice.current.batteryLevel
+        batteryPercent = level >= 0 ? Int(round(level * 100)) : 100
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        clockText = f.string(from: Date())
     }
 
     private func toggleControlsVisibility() {
         withAnimation(.easeInOut(duration: 0.18)) {
             showControls.toggle()
         }
-        if showControls { scheduleHideControls() }
+        if showControls {
+            refreshBatteryAndClock()
+            scheduleHideControls()
+        }
     }
 
     private func scheduleHideControls() {
@@ -1752,13 +2719,74 @@ private struct PiliPlusFullscreenPlayerView: View {
             }
         }
         hideWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
+        let delay: Double = settings.snapshot.enableLongShowControl ? 6.5 : 3.5
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func flashSeekHint(_ text: String) {
         seekHint = text
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
             if seekHint == text { seekHint = nil }
+        }
+    }
+}
+
+private struct PiliSponsorProgressBar: View {
+    let segments: [PiliSponsorSegment]
+    let duration: Double
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                ForEach(segments) { seg in
+                    let startRatio = max(0, min(1, seg.startTime / max(1, duration)))
+                    let endRatio = max(startRatio, min(1, seg.endTime / max(1, duration)))
+                    let width = max(2, (endRatio - startRatio) * geo.size.width)
+                    let hex = seg.category.colorHex
+                    Capsule()
+                        .fill(Color(
+                            red: Double((hex >> 16) & 0xFF) / 255.0,
+                            green: Double((hex >> 8) & 0xFF) / 255.0,
+                            blue: Double(hex & 0xFF) / 255.0
+                        ))
+                        .frame(width: width, height: 3.5)
+                        .offset(x: startRatio * geo.size.width)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        }
+        .frame(height: 6)
+    }
+}
+
+private struct PiliLiveSuperChatBanner: View {
+    let superChats: [PiliLiveSuperChat]
+    @State private var settings = PiliPlusSettingsStore.shared
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(superChats.prefix(4)) { sc in
+                    HStack(spacing: 6) {
+                        PiliRemoteImage(url: sc.face, placeholderSymbol: "person.fill", cornerRadius: 11)
+                            .frame(width: 22, height: 22)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("\(sc.uname) · ¥\(sc.price)")
+                                .font(.caption2.weight(.bold))
+                            Text(sc.message)
+                                .font(.caption2)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.white)
+                    }
+                    .frame(maxWidth: max(180, settings.snapshot.fullScreenSCWidth))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.pink.opacity(max(0.3, min(1.0, settings.snapshot.fullScreenSCOpacity))), in: Capsule())
+                    .scaleEffect(max(0.75, min(1.3, settings.snapshot.fullScreenSCScale)))
+                }
+            }
+            .padding(.horizontal, 10)
         }
     }
 }
@@ -1833,7 +2861,8 @@ private struct PiliSponsorSubmitSheet: View {
                         Task {
                             do {
                                 try await PiliPlusAPIClient.shared.submitSponsorSegment(
-                                    bvid: bvid, cid: cid, startTime: startSec, endTime: endSec, category: category, server: server
+                                    bvid: bvid, cid: cid, startTime: startSec, endTime: endSec, category: category, server: server,
+                                    customUserID: PiliPlusSettingsStore.shared.snapshot.sponsorBlockUserID
                                 )
                                 onSubmitted()
                                 dismiss()
@@ -1845,5 +2874,73 @@ private struct PiliSponsorSubmitSheet: View {
             }
         }
         .presentationDetents([.medium])
+    }
+}
+
+// MARK: - Video Danmaku List & Search Sheet
+
+@MainActor
+private struct PiliVideoDanmakuListSheet: View {
+    let controller: PiliPlusPlayerController
+    let onFeedback: (String) -> Void
+
+    @State private var settings = PiliPlusSettingsStore.shared
+    @State private var searchText = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private var filteredDanmaku: [PiliDanmakuItem] {
+        let sorted = controller.allDanmaku.sorted { $0.timeSeconds < $1.timeSeconds }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return Array(sorted.prefix(400)) }
+        return sorted.filter { $0.text.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if filteredDanmaku.isEmpty {
+                    Text(controller.allDanmaku.isEmpty ? "当前视频暂无加载弹幕" : "没有匹配的弹幕")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(filteredDanmaku) { dm in
+                        Button {
+                            controller.seek(to: dm.timeSeconds)
+                            onFeedback("跳转到 \(PiliFormat.duration(Int(dm.timeSeconds)))")
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(PiliFormat.duration(Int(dm.timeSeconds)))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(settings.accentColor)
+                                    .frame(width: 48, alignment: .leading)
+                                Text(dm.text)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                Spacer()
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("复制") {
+                                UIPasteboard.general.string = dm.text
+                                onFeedback("已复制弹幕")
+                            }
+                            Button("屏蔽", role: .destructive) {
+                                settings.snapshot.localDanmakuRules.append(PiliDanmakuBlockRule(kind: .keyword, filter: dm.text))
+                                onFeedback("已加入屏蔽词")
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: "搜索弹幕关键词...")
+            .navigationTitle("视频弹幕列表 (\(controller.allDanmaku.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

@@ -1722,18 +1722,13 @@ struct LinkOpenPanel: View {
     var prefersReader = false
 
     var body: some View {
-        WeChatWebViewer(
+        WeChatWebViewerSheet(
             initialURL: link.address,
+            workspace: workspace,
             initialTitle: link.card?.title,
-            accountID: workspace?.account,
-            accountDisplayName: workspace?.accountDisplayName,
-            prefersReader: prefersReader,
-            resolver: workspace.map { workspace in
-                { url, reason, referer, cookie in
-                    await workspace.resolveWeChatWebPage(url: url, scene: scene, reason: reason, peerID: peerID,
-                                                         referer: referer, cookieBase64: cookie)
-                }
-            }
+            scene: scene,
+            peerID: peerID,
+            prefersReader: prefersReader
         )
     }
 }

@@ -1,6 +1,143 @@
 import AVFoundation
+import Speech
 import SwiftUI
 import UniformTypeIdentifiers
+
+@MainActor
+@Observable
+final class VoiceDictationController {
+    var isRecording = false
+    var transcript = ""
+    var errorMessage: String?
+    var selectedLocaleIdentifier = "zh-CN"
+
+    @ObservationIgnored private var audioEngine: AVAudioEngine?
+    @ObservationIgnored private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    @ObservationIgnored private var recognitionTask: SFSpeechRecognitionTask?
+    @ObservationIgnored private var sessionToken = UUID()
+
+    func startDictation(localeIdentifier: String = "zh-CN", onPartial: @escaping (String) -> Void) async {
+        stopDictation()
+        selectedLocaleIdentifier = localeIdentifier
+        errorMessage = nil
+        transcript = ""
+
+        let token = UUID()
+        sessionToken = token
+
+        let speechStatus = await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status)
+            }
+        }
+        guard sessionToken == token else { return }
+        switch speechStatus {
+        case .authorized:
+            break
+        case .denied:
+            errorMessage = AppLanguage.text("未授予语音识别权限，请在系统设置中开启「语音识别」。")
+            return
+        case .restricted:
+            errorMessage = AppLanguage.text("当前设备受限，无法使用语音识别。")
+            return
+        case .notDetermined:
+            errorMessage = AppLanguage.text("语音识别权限尚未确定，请重试。")
+            return
+        @unknown default:
+            errorMessage = AppLanguage.text("暂时无法获取语音识别权限。")
+            return
+        }
+
+        let micAllowed = await withCheckedContinuation { continuation in
+            AVAudioApplication.requestRecordPermission { allowed in
+                continuation.resume(returning: allowed)
+            }
+        }
+        guard sessionToken == token else { return }
+        guard micAllowed else {
+            errorMessage = AppLanguage.text("未授予麦克风权限，请在系统设置中开启后再试。")
+            return
+        }
+
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier))
+                ?? SFSpeechRecognizer(locale: Locale.current) else {
+            errorMessage = AppLanguage.text("当前语言不支持语音实时识别。")
+            return
+        }
+        guard recognizer.isAvailable else {
+            errorMessage = AppLanguage.text("语音识别服务当前不可用，请检查网络或稍后再试。")
+            return
+        }
+
+        do {
+            let audioSession = AVAudioSession.sharedInstance()
+            try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
+            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+
+            let engine = AVAudioEngine()
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = true
+            request.taskHint = .dictation
+
+            let inputNode = engine.inputNode
+            let recordingFormat = inputNode.outputFormat(forBus: 0)
+            guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
+                errorMessage = AppLanguage.text("未检测到可用的音频输入设备。")
+                try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+                return
+            }
+
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak request] buffer, _ in
+                request?.append(buffer)
+            }
+
+            engine.prepare()
+            try engine.start()
+
+            audioEngine = engine
+            recognitionRequest = request
+            isRecording = true
+
+            recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionToken == token else { return }
+                    if let result {
+                        let text = result.bestTranscription.formattedString
+                        self.transcript = text
+                        onPartial(text)
+                        if result.isFinal {
+                            self.stopDictation()
+                        }
+                    } else if let error {
+                        if self.isRecording {
+                            self.errorMessage = AppLanguage.text("语音识别中断：\(error.localizedDescription)")
+                            self.stopDictation()
+                        }
+                    }
+                }
+            }
+        } catch {
+            stopDictation()
+            errorMessage = AppLanguage.text("无法启动语音实时识别：\(error.localizedDescription)")
+        }
+    }
+
+    func stopDictation() {
+        sessionToken = UUID()
+        isRecording = false
+        if let engine = audioEngine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+        audioEngine = nil
+        recognitionRequest = nil
+        recognitionTask = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
 
 struct VoiceSelection: Identifiable {
     let key: MessageKey
@@ -34,6 +171,7 @@ struct VoiceCard: View {
 struct VoiceComposePanel: View {
     let recipient: String
     let simulated: Bool
+    var quotePreview: String? = nil
     var onRecordingChanged: ((Bool) -> Void)? = nil
     let submit: (VoiceRecording) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -54,6 +192,16 @@ struct VoiceComposePanel: View {
                 VStack(alignment: .leading, spacing: 18) {
                     Label(recipient, systemImage: "bubble.left")
                         .font(.headline)
+                    if let quotePreview {
+                        Label(quotePreview, systemImage: "quote.bubble")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                    }
                     VStack(spacing: 14) {
                         Image(systemName: capture.recording ? "mic.fill" : "waveform")
                             .font(.system(size: 34, weight: .medium))

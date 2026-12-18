@@ -20,9 +20,10 @@ use tokio::{
 };
 use wechat_protocol::{
     is_session_rejected,
+    media_send::MediaQuote,
     openim::ContactSyncScene,
     push::Notification,
-    sticker_send::{decode_sticker_send_acknowledgement, StickerSendChunk, STICKER_SEND_CHUNK},
+    sticker_send::{StickerChunkSize, StickerSendChunk, STICKER_SEND_CHUNK},
     wire, AsyncPushConnection, NativeClient,
 };
 
@@ -454,6 +455,7 @@ struct StickerRequest {
     recipient: String,
     client_id: String,
     gif: Vec<u8>,
+    quote: Option<MediaQuote>,
     reply: oneshot::Sender<Option<TextOutcome>>,
 }
 
@@ -903,11 +905,23 @@ impl Foreground {
 
     /// Prefer the live foreground link. None is returned only when the
     /// operation was not submitted, so the caller can fall back once.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn send_sticker(
         &self,
         recipient: &str,
         client_id: &str,
         gif: &[u8],
+    ) -> Option<TextOutcome> {
+        self.send_sticker_with_quote(recipient, client_id, gif, None)
+            .await
+    }
+
+    pub(crate) async fn send_sticker_with_quote(
+        &self,
+        recipient: &str,
+        client_id: &str,
+        gif: &[u8],
+        quote: Option<MediaQuote>,
     ) -> Option<TextOutcome> {
         let (reply, result) = oneshot::channel();
         {
@@ -926,6 +940,7 @@ impl Foreground {
                     recipient: recipient.into(),
                     client_id: client_id.into(),
                     gif: gif.to_vec(),
+                    quote,
                     reply,
                 })
                 .ok()?;
@@ -1333,6 +1348,7 @@ async fn submit_sticker(
         recipient,
         client_id,
         gif,
+        quote,
         mut reply,
     } = request;
     if reply.is_closed() {
@@ -1342,10 +1358,11 @@ async fn submit_sticker(
     let mut offset = 0;
     let mut known_id = None;
     let id = hex_digest(&gif);
+    let chunk_budget = gif.len().div_ceil(128 * 1024).max(gif.len().div_ceil(STICKER_SEND_CHUNK)) * 2 + 2;
     let send = async {
-        // Use the same acknowledgement decoder, offsets and budget as the
-        // established short-link protocol. Never infer a server receipt.
-        for index in 0..(gif.len().div_ceil(STICKER_SEND_CHUNK) * 2 + 2) {
+        // Long-link sends 128 KiB pieces across multi-record MMTLS packets,
+        // matching upstream PR #1276 while validating acknowledgements strictly.
+        for index in 0..chunk_budget {
             let chunk = StickerSendChunk {
                 id: &id,
                 recipient: &recipient,
@@ -1355,13 +1372,18 @@ async fn submit_sticker(
                 probe: index == 0,
             };
             let raw = link
-                .send_sticker_chunk_raw_guarded(&chunk, || {
-                    anyhow::ensure!(current(), "Foreground sticker scope ended");
-                    handed_off = true;
-                    Ok(())
-                })
+                .send_sticker_chunk_with_quote_raw_guarded(
+                    &chunk,
+                    StickerChunkSize::LongLink,
+                    quote,
+                    || {
+                        anyhow::ensure!(current(), "Foreground sticker scope ended");
+                        handed_off = true;
+                        Ok(())
+                    },
+                )
                 .await?;
-            let ack = decode_sticker_send_acknowledgement(&raw, &chunk)?;
+            let ack = StickerChunkSize::LongLink.decode_acknowledgement(&raw, &chunk)?;
             if let Some(server_id) = ack.server_id {
                 anyhow::ensure!(
                     known_id.as_ref().is_none_or(|known| known == &server_id),

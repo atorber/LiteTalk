@@ -991,43 +991,90 @@ struct PaymentDetailSheet: View {
 
 struct WCPaySignKeySettingsRow: View {
     @State private var keyInput = ""
-    @State private var configured = {
-        _ = WCPaySignKeyStore.readOrInitialize()
-        return WCPaySignKeyStore.read() != nil
-    }()
+    @State private var storedKey = loadKeyState()
     @State private var feedback: String?
+    @State private var confirmClearCustomKey = false
+
+    private static func loadKeyState() -> String? {
+        _ = WCPaySignKeyStore.readOrInitialize()
+        return WCPaySignKeyStore.read()
+    }
+
+    private var isCustomKey: Bool {
+        storedKey.map { $0.uppercased() != WCPaySignKeyStore.defaultKey } ?? false
+    }
+
+    private var statusText: String {
+        guard let storedKey, !storedKey.isEmpty else {
+            return AppLanguage.text("未配置（点击恢复默认可重新写入）")
+        }
+        return isCustomKey
+            ? AppLanguage.text("当前使用自定义密钥（已保存至设备钥匙串）")
+            : AppLanguage.text("当前使用内置默认密钥（已保存至设备钥匙串）")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(configured ? "已自动配置并保存至设备钥匙串" : "未配置（点击恢复默认可重新写入）")
+            Text(statusText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            SecureField("输入自定义 32 位十六进制密钥（可选）", text: $keyInput)
+            SecureField(AppLanguage.text("输入自定义 32 位十六进制密钥（可选）"), text: $keyInput)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.caption.monospaced())
             HStack {
-                Button("保存") {
-                    if WCPaySignKeyStore.save(keyInput) {
-                        configured = WCPaySignKeyStore.read() != nil
+                Button(AppLanguage.text("保存")) {
+                    let trimmed = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        if isCustomKey {
+                            confirmClearCustomKey = true
+                        } else if storedKey != nil {
+                            feedback = AppLanguage.text("请输入 32 位十六进制自定义密钥。")
+                        } else {
+                            feedback = AppLanguage.text("当前未保存自定义密钥。")
+                        }
+                        return
+                    }
+                    if WCPaySignKeyStore.save(trimmed) {
+                        storedKey = WCPaySignKeyStore.read()
                         keyInput = ""
-                        feedback = configured ? "已保存到本机钥匙串。" : "已清除密钥。"
+                        feedback = isCustomKey
+                            ? AppLanguage.text("已保存自定义密钥到本机钥匙串。")
+                            : AppLanguage.text("已保存到本机钥匙串。")
                     } else {
-                        feedback = "格式无效：需要 32 位十六进制字符。"
+                        feedback = AppLanguage.text("格式无效：需要 32 位十六进制字符。")
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                Button("恢复默认") {
+                Button(AppLanguage.text("恢复默认")) {
                     _ = WCPaySignKeyStore.save(WCPaySignKeyStore.defaultKey)
-                    configured = WCPaySignKeyStore.read() != nil
+                    storedKey = WCPaySignKeyStore.read()
                     keyInput = ""
-                    feedback = "已恢复默认密钥并保存到钥匙串。"
+                    feedback = AppLanguage.text("已恢复默认密钥并保存到钥匙串。")
                 }
                 .buttonStyle(.bordered)
+                if isCustomKey {
+                    Button(AppLanguage.text("清除"), role: .destructive) {
+                        confirmClearCustomKey = true
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
-            if let feedback {
+            if let feedback, !feedback.isEmpty {
                 Text(verbatim: feedback).font(.caption2).foregroundStyle(.secondary)
             }
+        }
+        .alert(AppLanguage.text("清除自定义支付密钥？"), isPresented: $confirmClearCustomKey) {
+            Button(AppLanguage.text("清除密钥"), role: .destructive) {
+                if WCPaySignKeyStore.save("") {
+                    storedKey = WCPaySignKeyStore.read()
+                    keyInput = ""
+                    feedback = AppLanguage.text("已清除自定义密钥。")
+                }
+            }
+            Button(AppLanguage.text("取消"), role: .cancel) {}
+        } message: {
+            Text(AppLanguage.text("清除后将不再保留你保存的自定义 32 位密钥，需要时可重新输入或恢复默认密钥。"))
         }
     }
 }

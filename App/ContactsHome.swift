@@ -97,6 +97,8 @@ struct ContactsDirectory: View {
     @State private var query = ""
     @State private var hudText: String?
     @State private var notice: String?
+    @State private var showMobileContacts = false
+    @State private var showRadarSearch = false
 
     private var visible: Bool { workspace.map { $0.phase == .connected && $0.inbox === store } ?? true }
     private var isSearching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -163,6 +165,16 @@ struct ContactsDirectory: View {
         } message: { Text(notice ?? "") }
         .onAppear {
             Task { await workspace?.syncOpenIMContacts() }
+        }
+        .sheet(isPresented: $showMobileContacts) {
+            if let workspace {
+                MobileContactsMatchSheet(workspace: workspace, store: store)
+            }
+        }
+        .sheet(isPresented: $showRadarSearch) {
+            if let workspace {
+                RadarSearchFriendsSheet(workspace: workspace, store: store)
+            }
         }
     }
 
@@ -274,6 +286,26 @@ struct ContactsDirectory: View {
                                    title: AppLanguage.text("新的朋友"), badge: store.unreadFriendRequestCount)
             }
             .id("idx_top")
+            Button {
+                showMobileContacts = true
+            } label: {
+                ContactFunctionRow(symbol: "phone.badge.plus", color: ContactsPalette.green,
+                                   title: AppLanguage.text("手机联系人"))
+            }
+            .buttonStyle(.plain)
+            Button {
+                showRadarSearch = true
+            } label: {
+                ContactFunctionRow(symbol: "dot.radiowaves.left.and.right", color: ContactsPalette.blue,
+                                   title: AppLanguage.text("雷达加朋友"))
+            }
+            .buttonStyle(.plain)
+            NavigationLink {
+                DirectoryToolsPanel(peer: "", store: store, workspace: workspace)
+            } label: {
+                ContactFunctionRow(symbol: "megaphone.fill", color: ContactsPalette.orange,
+                                   title: AppLanguage.text("群发助手与清理工具"))
+            }
             NavigationLink {
                 FriendPermissionDirectoryPanel(store: store, workspace: workspace, initialFilter: .chatsOnly)
             } label: {

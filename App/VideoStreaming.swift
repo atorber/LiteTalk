@@ -279,7 +279,7 @@ struct VideoStreamPreview: View {
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                 }
                 if failed {
-                    Text(download == nil ? "暂时无法在线播放，请稍后重试。" : "暂时无法在线播放，可重试或下载完整视频。")
+                    Text(friendlyStreamFailure(errorDetail))
                         .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     if let errorDetail {
                         Text(errorDetail)
@@ -395,5 +395,52 @@ struct VideoStreamPreview: View {
         } catch {
             if token == id { stop(failure: allowed() && !Task.isCancelled, detail: error.localizedDescription) }
         }
+    }
+
+    private func friendlyStreamFailure(_ detail: String?) -> String {
+        if let detail {
+            if detail.contains("range_unsupported") {
+                return "当前视频源不支持分段在线播放，请下载完整视频后观看。"
+            }
+            if detail.contains("session_rejected") {
+                return "登录状态已失效，请重新连接微信账号后再试。"
+            }
+            if detail.contains("cdn_http_403") || detail.contains("cdn_http_404") || detail.contains("cdn_http_410") {
+                return "视频文件已过期或访问被拒绝，无法在线播放。"
+            }
+            if detail.contains("cdn_http_429") {
+                return "视频请求过于频繁，请稍后再试。"
+            }
+            if detail.contains("cdn_http_") {
+                return "视频服务器返回异常，请稍后重试或下载完整视频。"
+            }
+            if detail.contains("cdn_failure_reply_empty") || detail.contains("cdn_failure_reply_unreadable")
+                || detail.contains("cdn_failure_empty_payload") || detail.contains("cdn_failure_reply_field_invalid")
+                || detail.contains("cdn_failure_reply_too_large") {
+                return "视频 CDN 返回空数据或异常响应，可能已过期，请重试或下载完整视频。"
+            }
+            if detail.contains("cdn_failure_total_size_") || detail.contains("cdn_failure_range_")
+                || detail.contains("cdn_failure_sequence_mismatch") || detail.contains("cdn_failure_short_strict_chunk")
+                || detail.contains("cdn_failure_transfer_incomplete") {
+                return "视频流分段校验不一致，请重试或下载完整视频。"
+            }
+            if detail.contains("cdn_failure_video_") || detail.contains("cdn_failure_unsupported_video_control")
+                || detail.contains("cdn_failure_representation_field_changed")
+                || detail.contains("cdn_failure_missing_response_digest")
+                || detail.contains("cdn_failure_response_digest_changed")
+                || detail.contains("cdn_failure_plaintext_limit_exceeded") {
+                return "视频编码或清晰度元数据异常，暂不支持在线播放，请尝试下载完整视频。"
+            }
+            if detail.contains("service_rejected_") {
+                return "微信服务拒绝了该视频请求，请刷新会话后重试。"
+            }
+            if detail.contains("transport_error") || detail.contains("avplayer prepare timeout") {
+                return "网络连接中断或超时，请检查网络后重试。"
+            }
+            if detail.contains("cdn_failure_") {
+                return "视频流获取失败，请稍后重试或尝试下载完整视频。"
+            }
+        }
+        return download == nil ? "暂时无法在线播放，请稍后重试。" : "暂时无法在线播放，可重试或下载完整视频。"
     }
 }

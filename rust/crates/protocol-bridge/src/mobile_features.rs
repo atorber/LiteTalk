@@ -9,7 +9,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wechat_ext_compat::{
-    cat1_ext, ecosystem_ext, group_advanced, location_ext, msg_translate, profile_ext,
+    cat1_ext, ecosystem_ext, group_advanced, location_ext, msg_translate, openim_ext, profile_ext,
     status_notify_ext, voice_trans,
 };
 use wechat_protocol::wire;
@@ -24,7 +24,8 @@ pub(crate) enum MobileFeatureError {
 }
 
 fn classify_mobile_error(error: anyhow::Error) -> MobileFeatureError {
-    if wechat_ext_rpc::is_session_rejected_any(&error) {
+    if wechat_ext_rpc::is_session_rejected_any(&error) || wechat_protocol::is_session_rejected(&error)
+    {
         return MobileFeatureError::Session(SessionError::ServiceRequiresApproval);
     }
     if let Some(rej) = wechat_ext_rpc::ExtensionServiceRejected::find(&error) {
@@ -36,6 +37,14 @@ fn classify_mobile_error(error: anyhow::Error) -> MobileFeatureError {
             format!("{} (ret={})", rej.service.label(), rej.code)
         };
         return MobileFeatureError::Detail(detail.chars().take(180).collect());
+    }
+    if let Some(rej) = wechat_protocol::ServiceRejected::find(&error) {
+        return MobileFeatureError::Detail(
+            format!("{} (ret={})", rej.service.label(), rej.code)
+                .chars()
+                .take(180)
+                .collect(),
+        );
     }
     for cause in error.chain() {
         let msg = cause.to_string();
@@ -65,30 +74,83 @@ fn classify_mobile_error(error: anyhow::Error) -> MobileFeatureError {
     MobileFeatureError::Detail(msg)
 }
 
-const FINDER_VIDEO_MAX_BYTES: usize = 96 * 1024 * 1024;
+const FINDER_VIDEO_MAX_BYTES: usize = 160 * 1024 * 1024;
 
-fn finder_video_host_allowed(url: &reqwest::Url) -> bool {
-    url.scheme() == "https"
-        && url.host_str().is_some_and(|h| {
-            h.ends_with(".qq.com") || h == "qq.com" || h.ends_with(".wechat.com") || h.ends_with(".weixin.qq.com")
-        })
+fn normalize_finder_video_url(media_url: &str) -> Result<reqwest::Url, MobileFeatureError> {
+    let mut url = reqwest::Url::parse(media_url.trim())
+        .map_err(|_| MobileFeatureError::Detail("视频地址无效".into()))?;
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return Err(MobileFeatureError::Detail("视频地址无效".into()));
+    }
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return Err(MobileFeatureError::Detail("视频地址不受信任".into()));
+    };
+    let trusted = host == "qq.com"
+        || host.ends_with(".qq.com")
+        || host.ends_with(".wechat.com")
+        || host.ends_with(".weixin.qq.com")
+        || host.ends_with(".gtimg.com")
+        || host.ends_with(".qpic.cn")
+        || host.ends_with(".myqcloud.com")
+        || host.ends_with(".qcloudcdn.com");
+    if !trusted {
+        return Err(MobileFeatureError::Detail("视频地址不受信任".into()));
+    }
+    if host == "wxapp.tc.qq.com" {
+        let _ = url.set_host(Some("finder.video.qq.com"));
+    }
+    let _ = url.set_scheme("https");
+    Ok(url)
+}
+
+fn looks_like_mp4_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 12
+        && matches!(
+            &bytes[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"styp" | b"pdin" | b"uuid"
+        )
+}
+
+fn looks_like_playable_video_container(bytes: &[u8]) -> bool {
+    if looks_like_mp4_header(bytes) {
+        return true;
+    }
+    bytes.len() >= 16
+        && (bytes.starts_with(b"FLV\x01")
+            || bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+            || (bytes[0] == 0x47 && bytes.get(188) == Some(&0x47)))
+}
+
+fn looks_like_html_or_text_error(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(96)];
+    let trimmed = std::str::from_utf8(sample)
+        .ok()
+        .map(|s| s.trim_start().to_ascii_lowercase());
+    trimmed.is_some_and(|s| {
+        s.starts_with("<html")
+            || s.starts_with("<!doc")
+            || s.starts_with("<?xml")
+            || s.starts_with("{\"err")
+            || s.starts_with("error")
+    })
 }
 
 /// Download a Finder (视频号) MP4, decrypt its ISAAC64-XOR prefix when a `decode_key` is given,
 /// and return a local temporary file path playable by AVPlayer.
 async fn prepare_finder_video(media_url: &str, decode_key: Option<&str>) -> Result<String, MobileFeatureError> {
-    let url = reqwest::Url::parse(media_url.trim())
-        .map_err(|_| MobileFeatureError::Detail("视频地址无效".into()))?;
-    if !finder_video_host_allowed(&url) {
-        return Err(MobileFeatureError::Detail("视频地址不受信任".into()));
-    }
+    let url = normalize_finder_video_url(media_url)?;
+    let normalized_str = url.as_str().to_owned();
     let key = decode_key
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|k| *k != 0);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in media_url.as_bytes().iter().chain(decode_key.unwrap_or("").as_bytes()) {
+    for byte in normalized_str
+        .as_bytes()
+        .iter()
+        .chain(decode_key.unwrap_or("").as_bytes())
+    {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -96,15 +158,24 @@ async fn prepare_finder_video(media_url: &str, decode_key: Option<&str>) -> Resu
     std::fs::create_dir_all(&dir).map_err(|e| MobileFeatureError::Detail(format!("无法创建缓存目录: {e}")))?;
     let path = dir.join(format!("{hash:016x}.mp4"));
     if path.metadata().map(|m| m.len() > 1024).unwrap_or(false) {
-        return Ok(path.to_string_lossy().into_owned());
+        let mut head = [0u8; 256];
+        let valid_cached = std::fs::File::open(&path)
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+            .map(|n| looks_like_playable_video_container(&head[..n]))
+            .unwrap_or(false);
+        if valid_cached {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        let _ = std::fs::remove_file(&path);
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|e| MobileFeatureError::Detail(e.to_string()))?;
     let resp = client
         .get(url)
+        .header("Accept-Encoding", "identity")
         .header("User-Agent", "MicroMessenger/8.0.81 CFNetwork Darwin")
         .header("Referer", "https://channels.weixin.qq.com/")
         .send()
@@ -112,6 +183,15 @@ async fn prepare_finder_video(media_url: &str, decode_key: Option<&str>) -> Resu
         .map_err(|e| MobileFeatureError::Detail(format!("视频下载失败: {e}")))?;
     if !resp.status().is_success() {
         return Err(MobileFeatureError::Detail(format!("视频下载失败 ({})", resp.status().as_u16())));
+    }
+    if let Some(x_errno) = resp
+        .headers()
+        .get("x-errno")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "0")
+    {
+        return Err(MobileFeatureError::Detail(format!("视频下载受限 (x-errno={x_errno})")));
     }
     if resp.content_length().is_some_and(|l| l as usize > FINDER_VIDEO_MAX_BYTES) {
         return Err(MobileFeatureError::Detail("视频文件过大".into()));
@@ -121,12 +201,20 @@ async fn prepare_finder_video(media_url: &str, decode_key: Option<&str>) -> Resu
         .await
         .map_err(|e| MobileFeatureError::Detail(format!("视频下载失败: {e}")))?
         .to_vec();
+    if bytes.len() < 256 {
+        return Err(MobileFeatureError::Detail("视频内容为空".into()));
+    }
     if bytes.len() > FINDER_VIDEO_MAX_BYTES {
         return Err(MobileFeatureError::Detail("视频文件过大".into()));
     }
     if let Some(seed) = key {
-        let stream = wechat_media::channels::channels_prefix_keystream(seed);
-        wechat_media::channels::apply_channels_prefix(&mut bytes, 0, &stream);
+        if !looks_like_mp4_header(&bytes) {
+            let stream = wechat_media::channels::channels_prefix_keystream(seed);
+            wechat_media::channels::apply_channels_prefix(&mut bytes, 0, &stream);
+        }
+    }
+    if looks_like_html_or_text_error(&bytes) || !looks_like_playable_video_container(&bytes) {
+        return Err(MobileFeatureError::Detail("视频解密校验失败（链接可能已过期）".into()));
     }
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, &bytes).map_err(|e| MobileFeatureError::Detail(format!("写入失败: {e}")))?;
@@ -287,6 +375,10 @@ pub(crate) enum MobileFeatureCommand {
     PersonalQrcode {
         #[serde(default)]
         style: u32,
+        #[serde(default)]
+        reset: bool,
+        #[serde(default)]
+        current_url: Option<String>,
     },
     VoiceTranscribe {
         voice_id: String,
@@ -406,6 +498,7 @@ pub(crate) enum MobileFeatureCommand {
         suffix: String,
     },
     UploadHdHeadImg {
+        #[serde(alias = "image_base64")]
         jpeg_base64: String,
     },
     GetOnlineInfo {
@@ -452,6 +545,10 @@ pub(crate) enum MobileFeatureCommand {
         category: String,
         #[serde(default)]
         offset: u32,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        filter: Option<String>,
     },
     TextStatusIcons,
     TextStatusHistories,
@@ -463,6 +560,14 @@ pub(crate) enum MobileFeatureCommand {
         description: String,
         #[serde(default)]
         existing_id: Option<String>,
+        #[serde(default)]
+        background_id: Option<String>,
+        #[serde(default)]
+        poi_name: Option<String>,
+        #[serde(default)]
+        longitude: Option<f64>,
+        #[serde(default)]
+        latitude: Option<f64>,
     },
     TextStatusClear {
         #[serde(default)]
@@ -504,6 +609,8 @@ pub(crate) enum MobileFeatureCommand {
         discover_line_id: Option<String>,
         #[serde(default)]
         discover_id: Option<String>,
+        #[serde(default)]
+        user_config: Option<ecosystem_ext::TingUserConfig>,
     },
     FinderAction {
         op: String,
@@ -639,6 +746,10 @@ pub(crate) enum MobileFeatureCommand {
         #[serde(default)]
         content: Option<String>,
         #[serde(default)]
+        comment_id: Option<String>,
+        #[serde(default)]
+        reply_to: Option<String>,
+        #[serde(default)]
         cancel: bool,
     },
     #[serde(rename = "ringback_action", alias = "ring_back_action")]
@@ -722,6 +833,8 @@ pub(crate) enum MobileFeatureCommand {
         query: Option<String>,
         #[serde(default)]
         cover_base64: Option<String>,
+        #[serde(default)]
+        max_feed_id: Option<u64>,
     },
     FavStarAction {
         fav_id: u32,
@@ -741,6 +854,12 @@ pub(crate) enum MobileFeatureCommand {
         flag: u32,
         #[serde(default)]
         follow: bool,
+        #[serde(default)]
+        begin_time: Option<u32>,
+        #[serde(default)]
+        end_time: Option<u32>,
+        #[serde(default)]
+        step_count: Option<u32>,
     },
     RcptInfoAction {
         op: String,
@@ -765,6 +884,14 @@ pub(crate) enum MobileFeatureCommand {
         end_min: u32,
         #[serde(default)]
         username: Option<String>,
+        #[serde(default)]
+        sns_flag: u32,
+        #[serde(default)]
+        sns_bgimg_id: String,
+        #[serde(default)]
+        sns_bgobject_id: u64,
+        #[serde(default)]
+        sns_flag_ex: u32,
     },
     LightToolAction {
         op: String,
@@ -831,6 +958,144 @@ pub(crate) enum MobileFeatureCommand {
         usernames: Vec<String>,
         #[serde(default)]
         add_to_label: bool,
+    },
+    OpenimChatroomAction {
+        op: String,
+        room: String,
+        #[serde(default)]
+        members: Vec<String>,
+        #[serde(default)]
+        desc_or_qrcode: Option<String>,
+        #[serde(default)]
+        inviter: Option<String>,
+        #[serde(default)]
+        ticket: Option<String>,
+    },
+    ExtDeviceLoginConfirm {
+        op: String,
+        login_url: String,
+        #[serde(default)]
+        sync_msg: bool,
+        #[serde(default)]
+        enable_auto_login: bool,
+    },
+    WebTranslateH5 {
+        #[serde(default)]
+        url: String,
+        sources: Vec<String>,
+        #[serde(default)]
+        from_lang: String,
+        #[serde(default)]
+        to_lang: String,
+    },
+    BizListenArticle {
+        url: String,
+    },
+    MassSend {
+        to_usernames: Vec<String>,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        image_base64: Option<String>,
+    },
+    ForcePushAction {
+        action: String,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        force_push_id: Option<String>,
+        #[serde(default)]
+        duration_secs: Option<i32>,
+        #[serde(default)]
+        desc: Option<String>,
+    },
+    FacingChatroomAction {
+        op_code: u32,
+        #[serde(default)]
+        password: String,
+        longitude: f32,
+        latitude: f32,
+        #[serde(default)]
+        precision: Option<i32>,
+        #[serde(default)]
+        ticket: Option<String>,
+    },
+    RadarSearchAction {
+        op_code: u32,
+        longitude: f32,
+        latitude: f32,
+        #[serde(default)]
+        precision: Option<i32>,
+    },
+    MobileContactsAction {
+        action: String,
+        #[serde(default)]
+        mobiles: Vec<String>,
+        #[serde(default)]
+        md5: Option<String>,
+    },
+    FavSpaceInfo,
+    SubscribeMsgAction {
+        action: String,
+        biz_username: String,
+        #[serde(default)]
+        is_open: Option<bool>,
+    },
+    InvoiceTitleAction {
+        action: String,
+        #[serde(default)]
+        item: Option<cat1_ext::InvoiceTitleItem>,
+        #[serde(default)]
+        group_id: Option<u32>,
+    },
+    MomentsCommentEmoji {
+        object_id: u64,
+        publisher: String,
+        #[serde(default)]
+        own_display_name: Option<String>,
+        #[serde(default)]
+        content: String,
+        emoji_md5: String,
+        #[serde(default)]
+        emoji_desc: String,
+    },
+    #[serde(rename = "topstory_action", alias = "top_story_action")]
+    TopStoryAction {
+        op: String,
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        offset: Option<u32>,
+        #[serde(default)]
+        last_buffer_base64: Option<String>,
+        #[serde(default)]
+        doc_id: Option<String>,
+        #[serde(default)]
+        doc_url: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        object_buffer: Option<String>,
+        #[serde(default)]
+        comment_id: Option<String>,
+        #[serde(default)]
+        reply_id: Option<String>,
+        #[serde(default)]
+        sub_reply_id: Option<String>,
+        #[serde(default)]
+        usernames: Vec<String>,
+        #[serde(default)]
+        block_type: Option<u32>,
+        #[serde(default)]
+        version: Option<u64>,
+        #[serde(default)]
+        action: Option<u32>,
+        #[serde(default)]
+        op_type: Option<u32>,
+        #[serde(default)]
+        scene: Option<u32>,
     },
 }
 
@@ -937,16 +1202,38 @@ impl NativeSession {
         };
 
         match cmd {
-            MobileFeatureCommand::PersonalQrcode { style } => {
-                let qr = profile_ext::fetch_personal_qrcode_guarded(&self.rpc, style, guard)
+            MobileFeatureCommand::PersonalQrcode {
+                style,
+                reset,
+                current_url,
+            } => {
+                use wechat_protocol::own_profile::OwnQrCodeStyle;
+                guard().map_err(classify_mobile_error)?;
+                let target_style = if style == 0 || style == 994 {
+                    OwnQrCodeStyle::Colorful
+                } else {
+                    OwnQrCodeStyle::Classic
+                };
+                let mut qr = self
+                    .client
+                    .own_qr_code(target_style, reset, current_url.as_deref())
                     .await
                     .map_err(classify_mobile_error)?;
+                if qr.url.is_none() && qr.image.is_empty() && target_style != OwnQrCodeStyle::Classic {
+                    guard().map_err(classify_mobile_error)?;
+                    qr = self
+                        .client
+                        .own_qr_code(OwnQrCodeStyle::Classic, reset, current_url.as_deref())
+                        .await
+                        .map_err(classify_mobile_error)?;
+                }
+                let footer = (!qr.footer.trim().is_empty()).then_some(qr.footer);
                 Ok(json!({
                     "personalQrCode": {
-                        "imageBase64": STANDARD.encode(&qr.image_bytes),
+                        "imageBase64": STANDARD.encode(&qr.image),
                         "style": qr.style,
-                        "footerWording": qr.footer_wording,
-                        "qrcodeUrl": qr.qrcode_url,
+                        "footerWording": footer,
+                        "qrcodeUrl": qr.url,
                     }
                 }))
             }
@@ -1190,37 +1477,138 @@ impl NativeSession {
                 province,
                 city,
             } => {
-                profile_ext::update_own_profile_guarded(
-                    &self.rpc,
-                    profile_ext::OwnProfileUpdate {
-                        nickname,
-                        signature,
-                        sex,
-                        country,
-                        province,
-                        city,
-                    },
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
+                use wechat_protocol::own_profile::{
+                    signature_display_units, OwnProfileGender, OwnProfileOplog,
+                    MAX_NICKNAME_BYTES, MAX_SIGNATURE_UNITS,
+                };
+                let mut ops = Vec::new();
+                if let Some(nick) = nickname.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if nick.len() > MAX_NICKNAME_BYTES {
+                        return Err(MobileFeatureError::Detail("昵称过长".into()));
+                    }
+                    ops.push(OwnProfileOplog::Nickname(nick.to_owned()));
+                }
+                if let Some(sig) = signature.as_deref().map(str::trim) {
+                    if signature_display_units(sig) > MAX_SIGNATURE_UNITS {
+                        return Err(MobileFeatureError::Detail(
+                            "个性签名不能超过 60 个字符（30 个汉字）".into(),
+                        ));
+                    }
+                    ops.push(OwnProfileOplog::Signature(sig.to_owned()));
+                }
+                if sex.is_some() || country.is_some() || province.is_some() || city.is_some() {
+                    guard().map_err(classify_mobile_error)?;
+                    let current = self
+                        .client
+                        .own_profile()
+                        .await
+                        .map_err(classify_mobile_error)?;
+                    let gender = match sex {
+                        Some(v) if v >= 0 => OwnProfileGender::from_wire(v as u32),
+                        _ => current.gender,
+                    };
+                    let target_country = country
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .unwrap_or(current.country);
+                    let target_province = province
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .unwrap_or(current.province);
+                    let target_city = city
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .unwrap_or(current.city);
+                    let preserved_sig = signature
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .unwrap_or(current.signature);
+                    ops.push(OwnProfileOplog::PersonCard {
+                        gender,
+                        country: target_country,
+                        province: target_province,
+                        city: target_city,
+                        signature: preserved_sig,
+                        personal_card: current.personal_card,
+                    });
+                }
+                if ops.is_empty() {
+                    return Err(MobileFeatureError::Detail("没有需要保存的资料修改".into()));
+                }
+                guard().map_err(classify_mobile_error)?;
+                let reply = self
+                    .client
+                    .update_own_profile_oplogs(&ops)
+                    .await
+                    .map_err(classify_mobile_error)?;
+                if reply.service_code != 0 || reply.command_results.iter().any(|&code| code != 0) {
+                    let msg = reply
+                        .error_messages
+                        .into_iter()
+                        .find(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| format!("保存资料失败 (ret={})", reply.service_code));
+                    return Err(MobileFeatureError::Detail(msg));
+                }
                 Ok(json!({ "ok": true }))
             }
             MobileFeatureCommand::ModPatSuffix { suffix } => {
-                profile_ext::update_pat_suffix_guarded(&self.rpc, &suffix, guard)
+                use wechat_protocol::own_profile::{OwnProfileOplog, MAX_PAT_SUFFIX_BYTES};
+                let trimmed = suffix.trim();
+                if trimmed.len() > MAX_PAT_SUFFIX_BYTES {
+                    return Err(MobileFeatureError::Detail(
+                        "拍一拍后缀不能超过 16 字节（约 5 个汉字或 16 个英文字符）".into(),
+                    ));
+                }
+                guard().map_err(classify_mobile_error)?;
+                let reply = self
+                    .client
+                    .update_own_profile_oplogs(&[OwnProfileOplog::PatSuffix(trimmed.to_owned())])
                     .await
                     .map_err(classify_mobile_error)?;
+                if reply.service_code != 0 || reply.command_results.iter().any(|&code| code != 0) {
+                    let msg = reply
+                        .error_messages
+                        .into_iter()
+                        .find(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| format!("修改拍一拍失败 (ret={})", reply.service_code));
+                    return Err(MobileFeatureError::Detail(msg));
+                }
                 Ok(json!({ "ok": true }))
             }
             MobileFeatureCommand::UploadHdHeadImg { jpeg_base64 } => {
                 let bytes = STANDARD
                     .decode(jpeg_base64.trim())
                     .map_err(|_| MobileFeatureError::Session(SessionError::InvalidPage))?;
-                let (big, small) =
-                    profile_ext::upload_hd_head_img_guarded(&self.rpc, &bytes, guard)
-                        .await
-                        .map_err(classify_mobile_error)?;
-                Ok(json!({ "bigHeadImgUrl": big, "smallHeadImgUrl": small }))
+                if bytes.is_empty() || bytes.len() > wechat_media::MAX_PROFILE_IMAGE_INPUT_BYTES {
+                    return Err(MobileFeatureError::Detail("头像图片大小超过 10 MiB 限制".into()));
+                }
+                let prepared = wechat_media::prepare_avatar_image(&bytes)
+                    .map_err(classify_mobile_error)?;
+                guard().map_err(classify_mobile_error)?;
+                let uploaded = match self.client.upload_own_avatar(&prepared.bytes).await {
+                    Ok(res) => res,
+                    Err(err)
+                        if wechat_protocol::ServiceRejected::find(&err)
+                            .is_some_and(|r| r.code == -2) =>
+                    {
+                        let legacy = wechat_media::prepare_legacy_avatar_jpeg(&bytes)
+                            .map_err(classify_mobile_error)?;
+                        guard().map_err(classify_mobile_error)?;
+                        self.client
+                            .upload_own_avatar(&legacy.bytes)
+                            .await
+                            .map_err(classify_mobile_error)?
+                    }
+                    Err(err) => return Err(classify_mobile_error(err)),
+                };
+                Ok(json!({
+                    "bigHeadImgUrl": uploaded.big_head_img_url,
+                    "smallHeadImgUrl": uploaded.small_head_img_url,
+                }))
             }
             MobileFeatureCommand::GetOnlineInfo { language } => {
                 let info = profile_ext::fetch_online_info_guarded(&self.rpc, &language, guard)
@@ -1356,12 +1744,14 @@ impl NativeSession {
                     }
                 }))
             }
-            MobileFeatureCommand::GlobalWebSearch { query, category, offset } => {
-                let reply = ecosystem_ext::global_web_search_paged_guarded(
+            MobileFeatureCommand::GlobalWebSearch { query, category, offset, cursor, filter } => {
+                let reply = ecosystem_ext::global_web_search_ext_guarded(
                     &self.rpc,
                     &query,
                     &category,
                     offset,
+                    cursor.as_deref(),
+                    filter.as_deref(),
                     guard,
                 )
                 .await
@@ -1385,14 +1775,22 @@ impl NativeSession {
                 icon_label,
                 description,
                 existing_id,
+                background_id,
+                poi_name,
+                longitude,
+                latitude,
             } => {
-                let reply = ecosystem_ext::mod_text_status_guarded(
+                let reply = ecosystem_ext::mod_text_status_ext_guarded(
                     &self.rpc,
                     &icon_id,
                     icon_label.as_deref(),
                     &description,
                     false,
                     existing_id.as_deref(),
+                    background_id.as_deref(),
+                    poi_name.as_deref(),
+                    longitude,
+                    latitude,
                     guard,
                 )
                 .await
@@ -1428,6 +1826,7 @@ impl NativeSession {
                 jump_category_id,
                 discover_line_id,
                 discover_id,
+                user_config,
             } => {
                 let reply = ecosystem_ext::ting_action_guarded(
                     &self.rpc,
@@ -1450,6 +1849,7 @@ impl NativeSession {
                         jump_category_id: jump_category_id.as_deref(),
                         discover_line_id: discover_line_id.as_deref(),
                         discover_id: discover_id.as_deref(),
+                        user_config,
                     },
                     guard,
                 )
@@ -1665,15 +2065,19 @@ impl NativeSession {
                 category_id,
                 name,
                 content,
+                comment_id,
+                reply_to,
                 cancel,
             } => {
-                let reply = cat1_ext::ting_advanced_action_guarded(
+                let reply = cat1_ext::ting_advanced_action_ext_guarded(
                     &self.rpc,
                     &op,
                     listen_id.as_deref(),
                     category_id.as_deref(),
                     name.as_deref(),
                     content.as_deref(),
+                    comment_id.as_deref(),
+                    reply_to.as_deref(),
                     cancel,
                     guard,
                 )
@@ -1808,6 +2212,7 @@ impl NativeSession {
                 username,
                 query,
                 cover_base64,
+                max_feed_id,
             } => {
                 let cov = match cover_base64 {
                     Some(ref b64) if !b64.trim().is_empty() => Some(
@@ -1837,7 +2242,7 @@ impl NativeSession {
                         "ok": true
                     }));
                 }
-                let reply = cat1_ext::sns_extra_action_guarded(
+                let reply = cat1_ext::sns_extra_action_ext_guarded(
                     &self.rpc,
                     &op,
                     tag_id,
@@ -1848,6 +2253,7 @@ impl NativeSession {
                     username.as_deref(),
                     query.as_deref(),
                     cov.as_deref(),
+                    max_feed_id,
                     guard,
                 )
                 .await
@@ -1867,8 +2273,11 @@ impl NativeSession {
                 motto,
                 flag,
                 follow,
+                begin_time,
+                end_time,
+                step_count,
             } => {
-                let reply = cat1_ext::werun_ext_action_guarded(
+                let reply = cat1_ext::werun_ext_action_ext_guarded(
                     &self.rpc,
                     &op,
                     username.as_deref(),
@@ -1876,6 +2285,9 @@ impl NativeSession {
                     motto.as_deref(),
                     flag,
                     follow,
+                    begin_time,
+                    end_time,
+                    step_count,
                     guard,
                 )
                 .await
@@ -1907,8 +2319,12 @@ impl NativeSession {
                 begin_min,
                 end_min,
                 username,
+                sns_flag,
+                sns_bgimg_id,
+                sns_bgobject_id,
+                sns_flag_ex,
             } => {
-                let ok = cat1_ext::privacy_switch_action_guarded(
+                let ok = cat1_ext::privacy_switch_action_ext_guarded(
                     &self.rpc,
                     &op,
                     enabled,
@@ -1918,6 +2334,10 @@ impl NativeSession {
                     begin_min,
                     end_min,
                     username.as_deref(),
+                    sns_flag,
+                    &sns_bgimg_id,
+                    sns_bgobject_id,
+                    sns_flag_ex,
                     guard,
                 )
                 .await
@@ -2286,6 +2706,317 @@ impl NativeSession {
                     _ => Err(MobileFeatureError::Session(SessionError::InvalidPage)),
                 }
             }
+            MobileFeatureCommand::OpenimChatroomAction {
+                op,
+                room,
+                members,
+                desc_or_qrcode,
+                inviter,
+                ticket,
+            } => {
+                let reply = openim_ext::openim_chatroom_action_guarded(
+                    &self.rpc,
+                    &op,
+                    &room,
+                    &members,
+                    desc_or_qrcode.as_deref(),
+                    inviter.as_deref(),
+                    ticket.as_deref(),
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "openimChatroom": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::ExtDeviceLoginConfirm {
+                op,
+                login_url,
+                sync_msg,
+                enable_auto_login,
+            } => {
+                let reply = profile_ext::ext_device_login_confirm_guarded(
+                    &self.rpc,
+                    &op,
+                    &login_url,
+                    sync_msg,
+                    enable_auto_login,
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "extDeviceLoginConfirm": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::WebTranslateH5 {
+                url,
+                sources,
+                from_lang,
+                to_lang,
+            } => {
+                let reply = cat1_ext::web_translate_h5_guarded(
+                    &self.rpc,
+                    &url,
+                    &sources,
+                    &from_lang,
+                    &to_lang,
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                Ok(json!({ "webTranslateH5": reply, "ok": true }))
+            }
+            MobileFeatureCommand::BizListenArticle { url } => {
+                let reply = cat1_ext::biz_listen_article_guarded(&self.rpc, &url, guard)
+                    .await
+                    .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "bizListenArticle": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::MassSend {
+                to_usernames,
+                text,
+                image_base64,
+            } => {
+                let decoded_img = match image_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(b64) => Some(
+                        STANDARD
+                            .decode(b64)
+                            .map_err(|_| MobileFeatureError::Session(SessionError::InvalidPage))?,
+                    ),
+                    None => None,
+                };
+                let reply = cat1_ext::mass_send_ext_guarded(
+                    &self.rpc,
+                    &to_usernames,
+                    &text,
+                    decoded_img.as_deref(),
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "massSend": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::ForcePushAction {
+                action,
+                username,
+                force_push_id,
+                duration_secs,
+                desc,
+            } => {
+                let reply = cat1_ext::force_push_action_ext_guarded(
+                    &self.rpc,
+                    &action,
+                    username.as_deref(),
+                    force_push_id.as_deref(),
+                    duration_secs,
+                    desc.as_deref(),
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "forcePush": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::FacingChatroomAction {
+                op_code,
+                password,
+                longitude,
+                latitude,
+                precision,
+                ticket,
+            } => {
+                let reply = cat1_ext::facing_chatroom_action_ext_guarded(
+                    &self.rpc,
+                    op_code,
+                    &password,
+                    longitude,
+                    latitude,
+                    precision,
+                    ticket.as_deref(),
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "facingChatroom": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::RadarSearchAction {
+                op_code,
+                longitude,
+                latitude,
+                precision,
+            } => {
+                let reply = cat1_ext::radar_search_action_ext_guarded(
+                    &self.rpc,
+                    op_code,
+                    longitude,
+                    latitude,
+                    precision,
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "radarSearch": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::MobileContactsAction {
+                action,
+                mobiles,
+                md5,
+            } => {
+                let reply = cat1_ext::mobile_contacts_action_ext_guarded(
+                    &self.rpc,
+                    &action,
+                    &mobiles,
+                    md5.as_deref(),
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "mobileContacts": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::FavSpaceInfo => {
+                let reply = cat1_ext::fav_space_info_ext_guarded(&self.rpc, guard)
+                    .await
+                    .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "favSpace": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::SubscribeMsgAction {
+                action,
+                biz_username,
+                is_open,
+            } => {
+                let reply = cat1_ext::subscribe_msg_action_ext_guarded(
+                    &self.rpc,
+                    &action,
+                    &biz_username,
+                    is_open,
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "subscribeMsg": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::InvoiceTitleAction {
+                action,
+                item,
+                group_id,
+            } => {
+                let reply = cat1_ext::invoice_title_action_ext_guarded(
+                    &self.rpc,
+                    &action,
+                    item.as_ref(),
+                    group_id,
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                let ok = reply.ok;
+                Ok(json!({ "invoiceTitle": reply, "ok": ok }))
+            }
+            MobileFeatureCommand::MomentsCommentEmoji {
+                object_id,
+                publisher,
+                own_display_name,
+                content,
+                emoji_md5,
+                emoji_desc,
+            } => {
+                let mut display = own_display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_default();
+                if display.is_empty() {
+                    if let Ok(profile) = profile_ext::fetch_own_profile_guarded(&self.rpc, &guard).await {
+                        display = if !profile.nickname.trim().is_empty() {
+                            profile.nickname
+                        } else {
+                            profile.username
+                        };
+                    }
+                }
+                if display.is_empty() {
+                    display = self
+                        .client
+                        .export_account_state()
+                        .map_err(classify_mobile_error)?
+                        .own_username
+                        .clone();
+                }
+                let created_at = wire::unix_time().map_err(classify_mobile_error)?;
+                let sequence = crate::moments::reserve_sequence()
+                    .ok_or_else(|| MobileFeatureError::Detail("评论序列不可用".into()))?;
+                let post = wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
+                    .moments_emoji_comment_guarded(
+                        object_id,
+                        publisher,
+                        display,
+                        content,
+                        emoji_md5,
+                        emoji_desc,
+                        created_at,
+                        sequence,
+                        guard,
+                    )
+                    .await
+                    .map_err(classify_mobile_error)?;
+                Ok(json!({ "ok": true, "post": post }))
+            }
+            MobileFeatureCommand::TopStoryAction {
+                op,
+                channel,
+                offset,
+                last_buffer_base64,
+                doc_id,
+                doc_url,
+                title,
+                content,
+                object_buffer,
+                comment_id,
+                reply_id,
+                sub_reply_id,
+                usernames,
+                block_type,
+                version,
+                action,
+                op_type,
+                scene,
+            } => {
+                let reply = ecosystem_ext::topstory_action_guarded(
+                    &self.rpc,
+                    ecosystem_ext::TopStoryActionInput {
+                        op: &op,
+                        channel: channel.as_deref(),
+                        offset,
+                        last_buffer_base64: last_buffer_base64.as_deref(),
+                        doc_id: doc_id.as_deref(),
+                        doc_url: doc_url.as_deref(),
+                        title: title.as_deref(),
+                        content: content.as_deref(),
+                        object_buffer: object_buffer.as_deref(),
+                        comment_id: comment_id.as_deref(),
+                        reply_id: reply_id.as_deref(),
+                        sub_reply_id: sub_reply_id.as_deref(),
+                        usernames: &usernames,
+                        block_type,
+                        version,
+                        action,
+                        op_type,
+                        scene,
+                    },
+                    guard,
+                )
+                .await
+                .map_err(classify_mobile_error)?;
+                Ok(json!({ "topStory": reply }))
+            }
             MobileFeatureCommand::MigrationInspectQr { .. }
             | MobileFeatureCommand::MigrationResolveQr { .. }
             | MobileFeatureCommand::MigrationStart { .. }
@@ -2414,5 +3145,18 @@ mod tests {
             MobileFeatureError::Detail(msg) => assert!(msg.contains("Unsupported native route")),
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn finder_video_url_normalization_and_mp4_header_detection() {
+        let norm = normalize_finder_video_url("http://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=123")
+            .expect("trusted host should normalize");
+        assert_eq!(norm.scheme(), "https");
+        assert_eq!(norm.host_str(), Some("finder.video.qq.com"));
+        assert!(normalize_finder_video_url("https://evil.example.com/a.mp4").is_err());
+
+        assert!(looks_like_mp4_header(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"));
+        assert!(!looks_like_mp4_header(b"<html><body>403</body></html>"));
+        assert!(looks_like_html_or_text_error(b"  <html>Forbidden</html>"));
     }
 }

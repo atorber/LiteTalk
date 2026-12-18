@@ -35,6 +35,38 @@ enum MiniProgramScriptBatch {
         }
     }
 
+    private static func isOptionalPluginViewFrame(_ path: String) -> Bool {
+        guard !path.isEmpty, path.utf8.count <= 512,
+              !path.contains(":"), !path.contains("\\"),
+              !path.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) else {
+            return false
+        }
+        var trimmed = path[...]
+        if trimmed.hasPrefix("./") {
+            trimmed = trimmed.dropFirst(2)
+        } else if trimmed.hasPrefix("/") {
+            trimmed = trimmed.dropFirst(1)
+        }
+        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard segments.count >= 3 else { return false }
+        guard segments.allSatisfy({ seg in
+            !seg.isEmpty && seg != "." && seg != ".."
+                && seg.range(of: #"^[A-Za-z0-9_.@-]+\z"#, options: .regularExpression) != nil
+        }) else {
+            return false
+        }
+        let prefixTag = segments[segments.count - 3]
+        let provider = segments[segments.count - 2]
+        let filename = segments[segments.count - 1]
+        guard prefixTag == "__plugin__" || prefixTag == "__plugins__" || prefixTag == "__extended__" else {
+            return false
+        }
+        guard filename == "pageframe.js" || filename == "page-frame.js" else {
+            return false
+        }
+        return provider.range(of: #"^[A-Za-z0-9_]{4,64}\z"#, options: .regularExpression) != nil
+    }
+
     static func resolve(_ paths: [String], sources: [String?], layer: Layer,
                         loadedEntries: Set<String> = []) -> [(String, String)]? {
         guard (1...256).contains(paths.count), paths.count == sources.count else { return nil }
@@ -44,6 +76,10 @@ enum MiniProgramScriptBatch {
             let path = paths[i]
             if let source = sources[i], source.contains(where: { !$0.isWhitespace }) {
                 result.append((path, source))
+                i += 1
+                continue
+            }
+            if layer == .view && isOptionalPluginViewFrame(path) {
                 i += 1
                 continue
             }

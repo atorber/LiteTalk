@@ -13,6 +13,8 @@ struct PiliCheeseDetailView: View {
 
     @State private var detail: PiliCheeseSeasonDetail?
     @State private var selectedEp: PiliPGCEpisode?
+    @State private var isFavored = false
+    @State private var toastMsg: String?
     @State private var playerController = PiliPlusPlayerController()
     @State private var loading = true
     @State private var error: String?
@@ -69,6 +71,26 @@ struct PiliCheeseDetailView: View {
         }
         .navigationTitle(detail?.title ?? "课堂")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    let next = !isFavored
+                    Task {
+                        do {
+                            try await PiliPlusAPIClient.shared.toggleFavPugv(seasonID: seasonID, add: next)
+                            isFavored = next
+                            toastMsg = next ? "已收藏课程" : "已取消收藏"
+                        } catch { toastMsg = error.localizedDescription }
+                    }
+                } label: {
+                    Image(systemName: isFavored ? "star.fill" : "star")
+                        .foregroundStyle(isFavored ? Color.orange : Color.primary)
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            PiliToastBanner(message: toastMsg)
+        }
         .task(id: seasonID) {
             do {
                 let d = try await PiliPlusAPIClient.shared.fetchCheeseDetail(seasonID: seasonID)
@@ -107,8 +129,10 @@ struct PiliOpusDetailView: View {
     let workspace: NativeWorkspace?
 
     @State private var detail: PiliOpusDetail?
+    @State private var settings = PiliPlusSettingsStore.shared
     @State private var showSaveCard = false
     @State private var loading = true
+    @State private var toastMsg: String?
 
     var body: some View {
         ScrollView {
@@ -123,7 +147,7 @@ struct PiliOpusDetailView: View {
                             Text(detail.pubTime).font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if detail.hasLivePhoto {
+                        if detail.hasLivePhoto && settings.snapshot.enableLivePhotoSave {
                             Label("Live Photo", systemImage: "livephoto")
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 8)
@@ -140,9 +164,23 @@ struct PiliOpusDetailView: View {
                         Text(para).font(.body).lineSpacing(4).textSelection(.enabled)
                     }
                     ForEach(detail.imageURLs, id: \.self) { imgURL in
-                        PiliRemoteImage(url: imgURL, cornerRadius: 10)
+                        let card = PiliRemoteImage(url: imgURL, cornerRadius: 10)
                             .frame(maxWidth: .infinity)
                             .frame(height: 240)
+                        if settings.snapshot.enableImgMenu {
+                            card.contextMenu {
+                                Button(settings.snapshot.silentDownImg ? "静默保存原图到相册" : "保存原图到相册") {
+                                    Task {
+                                        if let img = await PiliImageCache.shared.load(imgURL) {
+                                            UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                                            toastMsg = "已保存到相册"
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            card
+                        }
                     }
                 }
                 .padding(16)
@@ -152,6 +190,9 @@ struct PiliOpusDetailView: View {
         }
         .navigationTitle("图文详情")
         .navigationBarTitleDisplayMode(.inline)
+        .overlay(alignment: .bottom) {
+            PiliToastBanner(message: toastMsg)
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if detail != nil {

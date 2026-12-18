@@ -1,4 +1,6 @@
+import CoreImage
 import SwiftUI
+import UIKit
 
 @MainActor
 struct GroupManagementPanel: View {
@@ -22,6 +24,9 @@ struct GroupManagementPanel: View {
     @State private var selectedMember: Chat?
     @State private var busy = false
     @State private var notice: String?
+    @State private var showWatchMembersPicker = false
+    @State private var showUpgradeSheet = false
+    @State private var showReportSheet = false
 
     private var available: Bool { workspace.phase == .connected && workspace.inbox === store }
     private var left: Bool { store.isGroupDeparted(chat.id) }
@@ -56,7 +61,17 @@ struct GroupManagementPanel: View {
                         HStack(spacing: 14) {
                             Avatar(chat: chat, size: 50, store: store, workspace: workspace)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(snapshot?.title ?? store.currentTitle(chat)).font(.headline)
+                                HStack(spacing: 6) {
+                                    Text(snapshot?.title ?? store.currentTitle(chat)).font(.headline)
+                                    if chat.id.hasSuffix("@im.chatroom") {
+                                        Text(AppLanguage.text("企业微信外部群"))
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.orange, in: Capsule())
+                                    }
+                                }
                                 Text(left ? AppLanguage.text("已退出群聊") : (snapshot.map { AppLanguage.text("group.members.count", defaultValue: "\($0.roster.members.count) 位群成员") } ?? AppLanguage.text("尚未核对群资料")))
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
@@ -148,15 +163,48 @@ struct GroupManagementPanel: View {
                             } label: {
                                 Label(AppLanguage.text("消息免打扰 / 置顶聊天"), systemImage: "bell.badge")
                             }
+                            if !chat.id.hasSuffix("@im.chatroom") {
+                                let watchedCount = WatchMembersStore.shared.watchedMembers(in: chat.id).count
+                                Button {
+                                    showWatchMembersPicker = true
+                                } label: {
+                                    HStack {
+                                        Label(AppLanguage.text("折叠群聊仍提醒的成员"), systemImage: "bell.and.waves.left.and.right")
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        Text(watchedCount > 0 ? "\(watchedCount) 人" : AppLanguage.text("未设置"))
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .disabled(!available || scene != .active)
+
+                                Button {
+                                    showUpgradeSheet = true
+                                } label: {
+                                    Label(AppLanguage.text("升级为企微外部群"), systemImage: "building.2.fill")
+                                        .foregroundStyle(.primary)
+                                }
+                                .disabled(!available || scene != .active)
+                            }
                             NavigationLink {
                                 GroupAdvancedManagementView(
                                     room: chat.id,
                                     members: snapshot?.roster.members ?? [],
                                     isOwner: snapshot?.roster.members.first { $0.id == workspace.account }?.role == .owner,
-                                    workspace: workspace
+                                    workspace: workspace,
+                                    store: store
                                 )
                             } label: {
                                 Label(AppLanguage.text("群管理进阶（管理员 / 置顶 / 验证 / 转让）"), systemImage: "shield.lefthalf.filled")
+                            }
+                        }
+                        Section {
+                            Button {
+                                showReportSheet = true
+                            } label: {
+                                Label(AppLanguage.text("投诉该群聊"), systemImage: "exclamationmark.bubble")
+                                    .foregroundStyle(.red)
                             }
                         }
                         Section {
@@ -167,6 +215,13 @@ struct GroupManagementPanel: View {
                     }
                 }
                 .listStyle(.insetGrouped)
+                .sheet(isPresented: $showReportSheet) {
+                    ReportViolationSheet(
+                        workspace: workspace,
+                        targetTitle: snapshot?.title ?? store.currentTitle(chat),
+                        targetID: chat.id
+                    )
+                }
             } else {
                 ContentUnavailableView("账户已断开", systemImage: "lock",
                                        description: Text("重新连接后可核对群资料。"))
@@ -198,6 +253,24 @@ struct GroupManagementPanel: View {
         }
         .sheet(isPresented: $showRemarkEditor) {
             remarkEditorSheet
+        }
+        .sheet(isPresented: $showWatchMembersPicker) {
+            WatchMembersPickerSheet(
+                room: chat.id,
+                members: snapshot?.roster.members ?? store.roster(for: chat.id)?.members ?? [],
+                workspace: workspace,
+                store: store
+            ) { updated in
+                notice = updated.isEmpty
+                    ? AppLanguage.text("已清空关注的群成员")
+                    : AppLanguage.text("已保存 \(updated.count) 位关注成员（折叠群聊仍提醒）")
+            }
+        }
+        .sheet(isPresented: $showUpgradeSheet) {
+            UpgradeToOpenImRoomSheet(room: chat.id, workspace: workspace) { message in
+                notice = message
+                Task { await load() }
+            }
         }
         .onChange(of: scene) { _, phase in
             if phase != .active { editing = nil; selectedMember = nil; snapshot = nil; workspace.forgetGroupManagementSelection() }
@@ -720,78 +793,289 @@ private struct GroupEditSheet: View {
     }
 }
 
+private struct GroupTodoItem: Identifiable, Codable, Equatable {
+    let id: String
+    let title: String
+    let createdAt: Date
+    var completed: Bool = false
+}
+
 @MainActor
 private struct GroupAdvancedManagementView: View {
     let room: String
     let members: [GroupMember]
     let isOwner: Bool
     let workspace: NativeWorkspace
+    var store: DemoStore? = nil
 
     @State private var requireVerify = false
     @State private var onlyAdminTopic = false
+    @State private var syncedRequireVerify = false
+    @State private var syncedOnlyAdminTopic = false
+    @State private var isHydrating = false
     @State private var topMessages: [ChatRoomTopMsgItem] = []
     @State private var targetUser = ""
     @State private var todoTitle = ""
     @State private var todoIdInput = ""
+    @State private var todos: [GroupTodoItem] = []
+    @State private var showManualTodoInput = false
     @State private var inviteTicket = ""
+    @State private var inviteInviter = ""
     @State private var qrToRevoke = ""
+    @State private var qrImage: UIImage?
+    @State private var qrFooterWording: String?
+    @State private var qrLoading = false
+    @State private var showManualQRInput = false
     @State private var watchUsers: Set<String> = []
+    @State private var showWatchMembersPicker = false
+    @State private var showUpgradeSheet = false
+    @State private var showReportSheet = false
     @State private var confirmTransfer = false
+    @State private var confirmRemoveMember = false
     @State private var busy = false
     @State private var statusMessage: String?
 
+    @State private var openImDetail: OpenImChatRoomActionReplyPayload?
+    @State private var openImMembers: [OpenImChatRoomMemberPayload] = []
+    @State private var refreshingMembers = false
+    @State private var inviteSelectedMembers: Set<String> = []
+    @State private var inviteManualIds = ""
+    @State private var inviteReason = ""
+    @State private var showInvitePicker = false
+
+    private var isOpenImRoom: Bool { room.hasSuffix("@im.chatroom") }
+
+    private var effectiveIsOwner: Bool {
+        isOwner || (isOpenImRoom && openImDetail?.owner == workspace.account)
+    }
+
+    private var effectiveMembers: [GroupMember] {
+        if isOpenImRoom && !openImMembers.isEmpty {
+            return openImMembers.map { m in
+                let label = !m.displayName.isEmpty ? m.displayName : (!m.nickname.isEmpty ? m.nickname : m.username)
+                let role: MemberRole? = (m.username == openImDetail?.owner) ? .owner : nil
+                return GroupMember(
+                    id: m.username,
+                    displayName: label,
+                    role: role,
+                    nickname: m.nickname.isEmpty ? nil : m.nickname
+                )
+            }
+        }
+        return members
+    }
+
+    private var todosDefaultsKey: String { "xm.chatroom.todos.\(room)" }
+
     var body: some View {
         Form {
-            Section(AppLanguage.text("进群验证与群名权限")) {
-                Toggle(AppLanguage.text("群聊邀请确认（需群主或管理员确认）"), isOn: $requireVerify)
-                    .onChange(of: requireVerify) { _, next in
-                        Task { await toggleVerify(next) }
+            if isOpenImRoom {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Label(AppLanguage.text("企业微信外部群"), systemImage: "building.2.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.orange, in: Capsule())
+                            if let count = openImMembers.isEmpty ? nil : openImMembers.count {
+                                Text("\(count) \(AppLanguage.text("位成员"))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        if let topic = openImDetail?.topic, !topic.isEmpty {
+                            Text(topic)
+                                .font(.subheadline.weight(.medium))
+                        }
+                        Text(AppLanguage.text("已自动识别为 @im.chatroom 外部群。成员刷新、二维码获取与撤销、邀请/移除成员、管理员、转让群主与进群审批将通过企业微信外部群接口执行；普通群的群名权限、群待办、特别关注与群置顶消息不可用。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .disabled(busy)
-                Toggle(AppLanguage.text("仅群主和管理员可修改群聊名称"), isOn: $onlyAdminTopic)
-                    .onChange(of: onlyAdminTopic) { _, next in
-                        Task { await toggleOnlyAdminTopic(next) }
-                    }
-                    .disabled(busy)
+                    .padding(.vertical, 2)
+                }
             }
 
-            Section(AppLanguage.text("群待办与特别关注")) {
+            Section {
+                Toggle(AppLanguage.text("群聊邀请确认（需群主或管理员确认）"), isOn: $requireVerify)
+                    .onChange(of: requireVerify) { _, next in
+                        guard !isHydrating, next != syncedRequireVerify else { return }
+                        Task { await toggleVerify(next) }
+                    }
+                    .disabled(busy || isOpenImRoom)
+                Toggle(AppLanguage.text("仅群主和管理员可修改群聊名称"), isOn: $onlyAdminTopic)
+                    .onChange(of: onlyAdminTopic) { _, next in
+                        guard !isHydrating, next != syncedOnlyAdminTopic else { return }
+                        Task { await toggleOnlyAdminTopic(next) }
+                    }
+                    .disabled(busy || isOpenImRoom)
+            } header: {
+                Text(AppLanguage.text("进群验证与群名权限"))
+            } footer: {
+                if isOpenImRoom {
+                    Text(AppLanguage.text("企业微信外部群暂不支持修改普通群进群验证或群名权限（仅 @chatroom 支持）。"))
+                }
+            }
+
+            Section {
                 TextField(AppLanguage.text("待办内容（如：请填写接龙）"), text: $todoTitle)
                 Button(AppLanguage.text("发起群待办")) {
                     Task { await createTodo() }
                 }
-                .disabled(busy || todoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                TextField(AppLanguage.text("待办 ID（完成/撤回用）"), text: $todoIdInput)
-                Button(AppLanguage.text("标记群待办完成")) {
-                    Task { await replyTodo() }
-                }
-                .disabled(busy || todoIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(busy || isOpenImRoom || todoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                if !targetUser.isEmpty {
-                    let watched = watchUsers.contains(targetUser)
-                    Button(AppLanguage.text(watched ? "取消特别关注所选成员" : "特别关注所选成员（消息强提醒）")) {
-                        Task { await toggleWatchMember() }
+                if !todos.isEmpty {
+                    ForEach(todos) { item in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(.subheadline)
+                                    .strikethrough(item.completed, color: .secondary)
+                                    .foregroundStyle(item.completed ? .secondary : .primary)
+                                Text(item.id)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if item.completed {
+                                Label(AppLanguage.text("已完成"), systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else {
+                                Button(AppLanguage.text("完成")) {
+                                    Task { await replyTodo(todoId: item.id) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(busy || isOpenImRoom)
+
+                                Button(AppLanguage.text("撤回"), role: .destructive) {
+                                    Task { await withdrawTodo(item) }
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                .disabled(busy || isOpenImRoom)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard !item.completed, !busy, !isOpenImRoom else { return }
+                            Task { await replyTodo(todoId: item.id) }
+                        }
+                    }
+                    .onDelete { indexSet in
+                        todos.remove(atOffsets: indexSet)
+                        persistTodos()
+                    }
+                }
+
+                DisclosureGroup(AppLanguage.text("手动输入待办 ID"), isExpanded: $showManualTodoInput) {
+                    TextField(AppLanguage.text("待办 ID（完成/撤回用）"), text: $todoIdInput)
+                    Button(AppLanguage.text("标记群待办完成")) {
+                        Task { await replyTodo(todoId: todoIdInput) }
+                    }
+                    .disabled(busy || isOpenImRoom || todoIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if !isOpenImRoom {
+                    Button {
+                        showWatchMembersPicker = true
+                    } label: {
+                        HStack {
+                            Label(AppLanguage.text("关注的群成员（折叠群聊仍提醒）"), systemImage: "bell.and.waves.left.and.right")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(watchUsers.isEmpty ? AppLanguage.text("未设置") : "\(watchUsers.count) 人")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .disabled(busy)
+                }
+            } header: {
+                Text(AppLanguage.text("群待办与特别关注"))
+            } footer: {
+                if isOpenImRoom {
+                    Text(AppLanguage.text("企业微信外部群不支持群待办（todo_alter）和群成员特别关注功能。"))
+                } else if !todos.isEmpty {
+                    Text(AppLanguage.text("点击列表中的待办或右侧「完成」按钮即可回复完成群待办。"))
                 }
             }
 
             Section(AppLanguage.text("进群审批与二维码管理")) {
+                if isOpenImRoom {
+                    TextField(AppLanguage.text("邀请人账号 (inviter)"), text: $inviteInviter)
+                        .textInputAutocapitalization(.never)
+                }
                 TextField(AppLanguage.text("入群审批 Ticket"), text: $inviteTicket)
+                    .textInputAutocapitalization(.never)
                 Button(AppLanguage.text("通过所选成员入群审批")) {
                     Task { await approveInvite() }
                 }
-                .disabled(busy || inviteTicket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || targetUser.isEmpty)
+                .disabled(
+                    busy
+                        || inviteTicket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || targetUser.isEmpty
+                        || (isOpenImRoom && inviteInviter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                )
 
-                TextField(AppLanguage.text("要撤销的群二维码内容 / URL"), text: $qrToRevoke)
-                Button(AppLanguage.text("撤销当前群二维码"), role: .destructive) {
-                    Task { await revokeQRCode() }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        if let qrImage {
+                            Image(uiImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 56, height: 56)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(qrLoading
+                                 ? AppLanguage.text("正在获取当前群二维码…")
+                                 : (qrToRevoke.isEmpty ? AppLanguage.text("未自动识别到二维码内容") : AppLanguage.text("已自动获取当前群二维码")))
+                                .font(.subheadline)
+                            if !qrToRevoke.isEmpty {
+                                Text(qrToRevoke)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            } else if let qrFooterWording, !qrFooterWording.isEmpty {
+                                Text(qrFooterWording)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button {
+                            Task { await loadQRCodeForRevoke() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(qrLoading || busy)
+                    }
+
+                    Button(AppLanguage.text("撤销当前群二维码"), role: .destructive) {
+                        Task { await revokeQRCode() }
+                    }
+                    .disabled(busy || qrLoading || qrToRevoke.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    DisclosureGroup(AppLanguage.text("手动输入或粘贴二维码内容"), isExpanded: $showManualQRInput) {
+                        TextField(AppLanguage.text("要撤销的群二维码内容 / URL"), text: $qrToRevoke)
+                            .textInputAutocapitalization(.never)
+                    }
                 }
-                .disabled(busy || qrToRevoke.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .padding(.vertical, 4)
             }
 
-            Section(AppLanguage.text("群置顶消息")) {
-                if topMessages.isEmpty {
+            Section {
+                if isOpenImRoom {
+                    Text(AppLanguage.text("企业微信外部群暂不支持群置顶消息（chatroom_top_msg）。"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else if topMessages.isEmpty {
                     Text(AppLanguage.text("暂无已读取的置顶消息（可在聊天内长按消息点击「群置顶」）"))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -811,18 +1095,80 @@ private struct GroupAdvancedManagementView: View {
                         }
                     }
                 }
+            } header: {
+                Text(AppLanguage.text("群置顶消息"))
+            }
+
+            if isOpenImRoom {
+                Section(AppLanguage.text("企业微信外部群成员管理")) {
+                    Button {
+                        Task { await refreshOpenImDetail() }
+                    } label: {
+                        HStack {
+                            Label(AppLanguage.text("刷新外部群成员列表"), systemImage: "arrow.clockwise")
+                            Spacer()
+                            if refreshingMembers {
+                                ProgressView().controlSize(.small)
+                            } else if !openImMembers.isEmpty {
+                                Text("\(openImMembers.count) \(AppLanguage.text("人"))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .disabled(busy || refreshingMembers)
+
+                    if store != nil {
+                        Button {
+                            showInvitePicker = true
+                        } label: {
+                            HStack {
+                                Text(AppLanguage.text("选择要邀请的好友"))
+                                Spacer()
+                                Text(inviteSelectedMembers.isEmpty ? AppLanguage.text("未选择") : "\(inviteSelectedMembers.count) \(AppLanguage.text("人"))")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(busy)
+                    }
+
+                    TextField(AppLanguage.text("手动补充成员账号（逗号或空格分隔）"), text: $inviteManualIds)
+                        .textInputAutocapitalization(.never)
+                    TextField(AppLanguage.text("邀请附言（可选）"), text: $inviteReason)
+
+                    Button(AppLanguage.text("邀请成员加入外部群")) {
+                        Task { await addOpenImMembers() }
+                    }
+                    .disabled(busy || pendingInviteMembers.isEmpty)
+
+                    if !targetUser.isEmpty {
+                        Button(AppLanguage.text("将所选成员移出外部群"), role: .destructive) {
+                            confirmRemoveMember = true
+                        }
+                        .disabled(busy)
+                    }
+                }
             }
 
             Section(AppLanguage.text("群管理员与转让")) {
-                if !members.isEmpty {
+                if !effectiveMembers.isEmpty {
                     Picker(AppLanguage.text("选择群成员"), selection: $targetUser) {
                         Text(AppLanguage.text("请选择")).tag("")
-                        ForEach(members, id: \.id) { m in
+                        ForEach(effectiveMembers, id: \.id) { m in
                             Text(m.displayName.isEmpty ? m.id : m.displayName).tag(m.id)
+                        }
+                    }
+                    .onChange(of: targetUser) { _, next in
+                        if isOpenImRoom,
+                           inviteInviter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                           let inv = openImMembers.first(where: { $0.username == next })?.inviterUsername,
+                           !inv.isEmpty {
+                            inviteInviter = inv
                         }
                     }
                 } else {
                     TextField(AppLanguage.text("成员微信号 (wxid)"), text: $targetUser)
+                        .textInputAutocapitalization(.never)
                 }
                 Button(AppLanguage.text("设为管理员")) {
                     guard !busy, !targetUser.isEmpty else { return }
@@ -837,11 +1183,26 @@ private struct GroupAdvancedManagementView: View {
                     Task { await setAdmin(add: false) }
                 }
                 .disabled(busy || targetUser.isEmpty)
-                if isOwner {
+                if effectiveIsOwner {
                     Button(AppLanguage.text("转让群主给所选成员"), role: .destructive) {
                         confirmTransfer = true
                     }
                     .disabled(busy || targetUser.isEmpty)
+                }
+            }
+
+            if !isOpenImRoom {
+                Section {
+                    Button {
+                        showUpgradeSheet = true
+                    } label: {
+                        Label(AppLanguage.text("升级为企微外部群"), systemImage: "building.2.fill")
+                    }
+                    .disabled(busy)
+                } header: {
+                    Text(AppLanguage.text("群类型升级"))
+                } footer: {
+                    Text(AppLanguage.text("将当前普通微信群升级为企业微信外部群，升级前会先拉取微信端升级说明与确认票据。"))
                 }
             }
 
@@ -853,7 +1214,32 @@ private struct GroupAdvancedManagementView: View {
         }
         .navigationTitle(AppLanguage.text("群管理进阶"))
         .navigationBarTitleDisplayMode(.inline)
-        .task { await loadTop() }
+        .task {
+            watchUsers = WatchMembersStore.shared.watchedMembers(in: room)
+            loadPersistedTodos()
+            await loadInitialData()
+        }
+        .sheet(isPresented: $showInvitePicker) {
+            openImInvitePickerSheet
+        }
+        .sheet(isPresented: $showWatchMembersPicker) {
+            WatchMembersPickerSheet(
+                room: room,
+                members: effectiveMembers,
+                workspace: workspace,
+                store: store
+            ) { updated in
+                watchUsers = updated
+                statusMessage = updated.isEmpty
+                    ? AppLanguage.text("已清空群特别关注成员")
+                    : AppLanguage.text("已更新 \(updated.count) 位关注成员")
+            }
+        }
+        .sheet(isPresented: $showUpgradeSheet) {
+            UpgradeToOpenImRoomSheet(room: room, workspace: workspace) { message in
+                statusMessage = message
+            }
+        }
         .alert(AppLanguage.text("确认转让群主？"), isPresented: $confirmTransfer) {
             Button(AppLanguage.text("确认转让"), role: .destructive) {
                 Task { await transferOwner() }
@@ -862,16 +1248,106 @@ private struct GroupAdvancedManagementView: View {
         } message: {
             Text(AppLanguage.text("转让后你将失去群主权限，且无法撤销。"))
         }
+        .alert(AppLanguage.text("确认移出该群成员？"), isPresented: $confirmRemoveMember) {
+            Button(AppLanguage.text("确认移出"), role: .destructive) {
+                Task { await removeOpenImMember() }
+            }
+            Button(AppLanguage.text("取消"), role: .cancel) {}
+        } message: {
+            Text(AppLanguage.text("移出后，该成员将退出当前企业微信外部群。"))
+        }
+    }
+
+    private var pendingInviteMembers: [String] {
+        let manual = inviteManualIds
+            .split { $0 == "," || $0 == "，" || $0.isWhitespace }
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var seen = Set<String>()
+        var combined: [String] = []
+        for id in Array(inviteSelectedMembers).sorted() + manual {
+            if seen.insert(id).inserted {
+                combined.append(id)
+            }
+        }
+        return combined
+    }
+
+    @ViewBuilder
+    private var openImInvitePickerSheet: some View {
+        let existing = Set(effectiveMembers.map(\.id))
+        let candidates = (store?.groupCreationCandidates() ?? []).filter { !existing.contains($0.id) }
+        NavigationStack {
+            List {
+                if candidates.isEmpty {
+                    ContentUnavailableView(AppLanguage.text("没有可选好友"), systemImage: "person.2")
+                } else {
+                    ForEach(candidates) { candidate in
+                        let picked = inviteSelectedMembers.contains(candidate.id)
+                        Button {
+                            if picked { inviteSelectedMembers.remove(candidate.id) }
+                            else { inviteSelectedMembers.insert(candidate.id) }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(picked ? Color.accentColor : .secondary)
+                                if let store {
+                                    Avatar(chat: candidate, size: 34, store: store, workspace: workspace)
+                                    Text(store.currentTitle(candidate))
+                                        .foregroundStyle(.primary)
+                                } else {
+                                    Text(candidate.title)
+                                        .foregroundStyle(.primary)
+                                }
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(AppLanguage.text("选择邀请成员"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AppLanguage.text("完成")) { showInvitePicker = false }
+                }
+            }
+        }
     }
 
     private func topSenderName(_ item: ChatRoomTopMsgItem) -> String {
         let id = item.sender.isEmpty ? (item.opUserName ?? "") : item.sender
         if id.isEmpty { return AppLanguage.text("群成员") }
-        if let m = members.first(where: { $0.id == id }), !m.displayName.isEmpty { return m.displayName }
+        if let m = effectiveMembers.first(where: { $0.id == id }), !m.displayName.isEmpty { return m.displayName }
         return id.hasPrefix("wxid_") ? AppLanguage.text("群成员") : id
     }
 
+    private func hydrateToggles(verify: Bool, onlyAdmin: Bool) {
+        isHydrating = true
+        syncedRequireVerify = verify
+        syncedOnlyAdminTopic = onlyAdmin
+        requireVerify = verify
+        onlyAdminTopic = onlyAdmin
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            isHydrating = false
+        }
+    }
+
+    private func loadInitialData() async {
+        if isOpenImRoom {
+            await refreshOpenImDetail()
+            await loadQRCodeForRevoke()
+            return
+        }
+        await loadTop()
+        await loadQRCodeForRevoke()
+    }
+
     private func loadTop() async {
+        guard !isOpenImRoom else { return }
         if case .success(let reply) = await workspace.callMobileFeature("chatroom_top_msg_detail", params: [
             "room": room,
             "top_ids": [Int](),
@@ -881,12 +1357,120 @@ private struct GroupAdvancedManagementView: View {
         if case .success(let detailReply) = await workspace.callMobileFeature("chat_room_extra_action", params: [
             "op": "detail",
             "room": room,
-        ]), let ann = detailReply.chatRoomExtra?.announcement, !ann.isEmpty {
-            statusMessage = "\(AppLanguage.text("群公告"))：\(ann)"
+        ]), let extra = detailReply.chatRoomExtra {
+            let nextVerify = extra.requireVerify ?? false
+            let nextOnlyAdmin = extra.onlyAdminTopic ?? ((extra.chatroomStatus & 0x8000_0000) != 0)
+            hydrateToggles(verify: nextVerify, onlyAdmin: nextOnlyAdmin)
+            if let ann = extra.announcement, !ann.isEmpty {
+                statusMessage = "\(AppLanguage.text("群公告"))：\(ann)"
+            }
+        }
+    }
+
+    private func refreshOpenImDetail() async {
+        guard isOpenImRoom, !refreshingMembers else { return }
+        refreshingMembers = true
+        defer { refreshingMembers = false }
+        switch await workspace.callMobileFeature("openim_chatroom_action", params: [
+            "op": "detail",
+            "room": room,
+        ]) {
+        case .success(let reply):
+            if let detail = reply.openimChatroom {
+                openImDetail = detail
+                if let list = detail.members, !list.isEmpty {
+                    openImMembers = list
+                }
+                if let ann = detail.announcement, !ann.isEmpty {
+                    statusMessage = "\(AppLanguage.text("群公告"))：\(ann)"
+                }
+            }
+        case .failure(let err):
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func loadQRCodeForRevoke() async {
+        guard !qrLoading else { return }
+        qrLoading = true
+        defer { qrLoading = false }
+        if isOpenImRoom {
+            switch await workspace.callMobileFeature("openim_chatroom_action", params: [
+                "op": "qrcode",
+                "room": room,
+            ]) {
+            case .success(let reply):
+                if let payload = reply.openimChatroom {
+                    qrFooterWording = payload.footerWording
+                    if let b64 = payload.qrcodeBase64,
+                       let data = Data(base64Encoded: b64),
+                       let image = UIImage(data: data) {
+                        qrImage = image
+                        if let decoded = decodeQRCodeString(from: image), !decoded.isEmpty {
+                            qrToRevoke = decoded
+                        }
+                    }
+                }
+            case .failure(let err):
+                statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+            }
+        } else {
+            switch await workspace.loadGroupQRCode(room: room) {
+            case .success(let payload):
+                qrFooterWording = payload.footerWording
+                if let data = Data(base64Encoded: payload.imageBase64),
+                   let image = UIImage(data: data) {
+                    qrImage = image
+                    if let revokeId = payload.revokeId, !revokeId.isEmpty {
+                        qrToRevoke = revokeId
+                    } else if let decoded = decodeQRCodeString(from: image), !decoded.isEmpty {
+                        qrToRevoke = decoded
+                    }
+                } else if let revokeId = payload.revokeId, !revokeId.isEmpty {
+                    qrToRevoke = revokeId
+                }
+            case .failure(let err):
+                statusMessage = err.message
+            }
+        }
+    }
+
+    private func decodeQRCodeString(from image: UIImage) -> String? {
+        guard let ciImage = CIImage(image: image),
+              let detector = CIDetector(
+                ofType: CIDetectorTypeQRCode,
+                context: nil,
+                options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+              ) else {
+            return nil
+        }
+        for feature in detector.features(in: ciImage) {
+            if let qrFeature = feature as? CIQRCodeFeature,
+               let msg = qrFeature.messageString?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !msg.isEmpty {
+                return msg
+            }
+        }
+        return nil
+    }
+
+    private func loadPersistedTodos() {
+        guard let data = UserDefaults.standard.data(forKey: todosDefaultsKey),
+              let saved = try? JSONDecoder().decode([GroupTodoItem].self, from: data) else {
+            todos = []
+            return
+        }
+        todos = saved
+    }
+
+    private func persistTodos() {
+        if let data = try? JSONEncoder().encode(todos) {
+            UserDefaults.standard.set(data, forKey: todosDefaultsKey)
         }
     }
 
     private func toggleOnlyAdminTopic(_ on: Bool) async {
+        guard !isOpenImRoom else { return }
         busy = true
         defer { busy = false }
         switch await workspace.callMobileFeature("chat_room_extra_action", params: [
@@ -895,33 +1479,61 @@ private struct GroupAdvancedManagementView: View {
             "enabled": on,
         ]) {
         case .success:
+            syncedOnlyAdminTopic = on
             statusMessage = on ? AppLanguage.text("已设为仅群主和管理员可改群名") : AppLanguage.text("已允许所有成员修改群名")
         case .failure(let err):
-            statusMessage = err.message
+            hydrateToggles(verify: syncedRequireVerify, onlyAdmin: syncedOnlyAdminTopic)
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
     private func createTodo() async {
+        guard !isOpenImRoom else { return }
         let t = todoTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
+        let generatedId = "todo_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(4))"
         busy = true
         defer { busy = false }
         switch await workspace.callMobileFeature("chat_room_extra_action", params: [
             "op": "todo_alter",
             "room": room,
+            "todo_id": generatedId,
             "title": t,
             "enabled": true,
         ]) {
         case .success:
             todoTitle = ""
+            todos.insert(GroupTodoItem(id: generatedId, title: t, createdAt: Date()), at: 0)
+            persistTodos()
             statusMessage = AppLanguage.text("已发起群待办")
         case .failure(let err):
-            statusMessage = err.message
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
-    private func replyTodo() async {
-        let tid = todoIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func withdrawTodo(_ item: GroupTodoItem) async {
+        guard !isOpenImRoom else { return }
+        busy = true
+        defer { busy = false }
+        switch await workspace.callMobileFeature("chat_room_extra_action", params: [
+            "op": "todo_alter",
+            "room": room,
+            "todo_id": item.id,
+            "title": item.title,
+            "enabled": false,
+        ]) {
+        case .success:
+            todos.removeAll { $0.id == item.id }
+            persistTodos()
+            statusMessage = AppLanguage.text("已撤回群待办")
+        case .failure(let err):
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func replyTodo(todoId: String) async {
+        guard !isOpenImRoom else { return }
+        let tid = todoId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tid.isEmpty else { return }
         busy = true
         defer { busy = false }
@@ -931,15 +1543,21 @@ private struct GroupAdvancedManagementView: View {
             "todo_id": tid,
         ]) {
         case .success:
-            todoIdInput = ""
+            if tid == todoIdInput.trimmingCharacters(in: .whitespacesAndNewlines) {
+                todoIdInput = ""
+            }
+            if let idx = todos.firstIndex(where: { $0.id == tid }) {
+                todos[idx].completed = true
+                persistTodos()
+            }
             statusMessage = AppLanguage.text("已回复完成群待办")
         case .failure(let err):
-            statusMessage = err.message
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
     private func toggleWatchMember() async {
-        guard !targetUser.isEmpty else { return }
+        guard !isOpenImRoom, !targetUser.isEmpty else { return }
         var next = watchUsers
         if next.contains(targetUser) { next.remove(targetUser) } else { next.insert(targetUser) }
         busy = true
@@ -953,25 +1571,47 @@ private struct GroupAdvancedManagementView: View {
             watchUsers = next
             statusMessage = next.contains(targetUser) ? AppLanguage.text("已设为群特别关注成员") : AppLanguage.text("已取消特别关注")
         case .failure(let err):
-            statusMessage = err.message
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
     private func approveInvite() async {
-        guard !targetUser.isEmpty, !inviteTicket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let ticket = inviteTicket.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetUser.isEmpty, !ticket.isEmpty else { return }
+        if isOpenImRoom {
+            let inviter = inviteInviter.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !inviter.isEmpty else { return }
+            busy = true
+            defer { busy = false }
+            switch await workspace.callMobileFeature("openim_chatroom_action", params: [
+                "op": "approve_invite",
+                "room": room,
+                "members": [targetUser],
+                "inviter": inviter,
+                "ticket": ticket,
+            ]) {
+            case .success:
+                inviteTicket = ""
+                statusMessage = AppLanguage.text("已通过外部群进群审批")
+                await refreshOpenImDetail()
+            case .failure(let err):
+                statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+            }
+            return
+        }
         busy = true
         defer { busy = false }
         switch await workspace.callMobileFeature("chat_room_extra_action", params: [
             "op": "approve_invite",
             "room": room,
             "usernames": [targetUser],
-            "ticket": inviteTicket.trimmingCharacters(in: .whitespacesAndNewlines),
+            "ticket": ticket,
         ]) {
         case .success:
             inviteTicket = ""
             statusMessage = AppLanguage.text("已通过进群审批")
         case .failure(let err):
-            statusMessage = err.message
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
@@ -980,6 +1620,22 @@ private struct GroupAdvancedManagementView: View {
         guard !qr.isEmpty else { return }
         busy = true
         defer { busy = false }
+        if isOpenImRoom {
+            switch await workspace.callMobileFeature("openim_chatroom_action", params: [
+                "op": "revoke_qrcode",
+                "room": room,
+                "desc_or_qrcode": qr,
+            ]) {
+            case .success:
+                qrToRevoke = ""
+                qrImage = nil
+                statusMessage = AppLanguage.text("已撤销外部群二维码")
+                await loadQRCodeForRevoke()
+            case .failure(let err):
+                statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+            }
+            return
+        }
         switch await workspace.callMobileFeature("chat_room_extra_action", params: [
             "op": "revoke_qrcode",
             "room": room,
@@ -987,13 +1643,63 @@ private struct GroupAdvancedManagementView: View {
         ]) {
         case .success:
             qrToRevoke = ""
+            qrImage = nil
             statusMessage = AppLanguage.text("已撤销群二维码")
+            await loadQRCodeForRevoke()
         case .failure(let err):
-            statusMessage = err.message
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func addOpenImMembers() async {
+        guard isOpenImRoom else { return }
+        let membersToAdd = pendingInviteMembers
+        guard !membersToAdd.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        var params: [String: Any] = [
+            "op": "add_members",
+            "room": room,
+            "members": membersToAdd,
+        ]
+        let desc = inviteReason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !desc.isEmpty {
+            params["desc_or_qrcode"] = desc
+        }
+        switch await workspace.callMobileFeature("openim_chatroom_action", params: params) {
+        case .success(let reply):
+            inviteSelectedMembers = []
+            inviteManualIds = ""
+            inviteReason = ""
+            let popup = reply.openimChatroom?.popupWording
+            statusMessage = (popup?.isEmpty == false) ? popup : AppLanguage.text("已发送外部群邀请")
+            await refreshOpenImDetail()
+        case .failure(let err):
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func removeOpenImMember() async {
+        guard isOpenImRoom, !targetUser.isEmpty else { return }
+        let removedUser = targetUser
+        busy = true
+        defer { busy = false }
+        switch await workspace.callMobileFeature("openim_chatroom_action", params: [
+            "op": "del_members",
+            "room": room,
+            "members": [removedUser],
+        ]) {
+        case .success:
+            if targetUser == removedUser { targetUser = "" }
+            statusMessage = AppLanguage.text("已将成员移出外部群")
+            await refreshOpenImDetail()
+        case .failure(let err):
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
     private func unpin(_ item: ChatRoomTopMsgItem) async {
+        guard !isOpenImRoom else { return }
         busy = true
         defer { busy = false }
         let res = await workspace.callMobileFeature("chatroom_top_msg", params: [
@@ -1012,11 +1718,12 @@ private struct GroupAdvancedManagementView: View {
             topMessages.removeAll { $0.id == item.id }
             statusMessage = AppLanguage.text("已解除置顶")
         case .failure(let err):
-            statusMessage = err.message
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
     private func toggleVerify(_ on: Bool) async {
+        guard !isOpenImRoom else { return }
         busy = true
         defer { busy = false }
         let res = await workspace.callMobileFeature("mod_chatroom_access_verify", params: [
@@ -1025,9 +1732,11 @@ private struct GroupAdvancedManagementView: View {
         ])
         switch res {
         case .success:
+            syncedRequireVerify = on
             statusMessage = on ? AppLanguage.text("已开启进群验证") : AppLanguage.text("已关闭进群验证")
         case .failure(let err):
-            statusMessage = err.message
+            hydrateToggles(verify: syncedRequireVerify, onlyAdmin: syncedOnlyAdminTopic)
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
@@ -1039,6 +1748,21 @@ private struct GroupAdvancedManagementView: View {
         busy = true
         statusMessage = nil
         defer { busy = false }
+        if isOpenImRoom {
+            let res = await workspace.callMobileFeature("openim_chatroom_action", params: [
+                "op": add ? "add_admin" : "del_admin",
+                "room": room,
+                "members": [targetUser],
+            ])
+            switch res {
+            case .success:
+                statusMessage = add ? AppLanguage.text("已添加外部群管理员") : AppLanguage.text("已移除外部群管理员")
+                await refreshOpenImDetail()
+            case .failure(let err):
+                statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+            }
+            return
+        }
         let res = await workspace.callMobileFeature("set_chatroom_admin", params: [
             "room": room,
             "usernames": [targetUser],
@@ -1048,7 +1772,7 @@ private struct GroupAdvancedManagementView: View {
         case .success:
             statusMessage = add ? AppLanguage.text("已添加群管理员") : AppLanguage.text("已移除群管理员")
         case .failure(let err):
-            statusMessage = err.message
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
@@ -1056,6 +1780,21 @@ private struct GroupAdvancedManagementView: View {
         guard !targetUser.isEmpty else { return }
         busy = true
         defer { busy = false }
+        if isOpenImRoom {
+            let res = await workspace.callMobileFeature("openim_chatroom_action", params: [
+                "op": "transfer_owner",
+                "room": room,
+                "members": [targetUser],
+            ])
+            switch res {
+            case .success:
+                statusMessage = AppLanguage.text("已转让外部群群主")
+                await refreshOpenImDetail()
+            case .failure(let err):
+                statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+            }
+            return
+        }
         let res = await workspace.callMobileFeature("transfer_chatroom_owner", params: [
             "room": room,
             "new_owner": targetUser,
@@ -1064,7 +1803,354 @@ private struct GroupAdvancedManagementView: View {
         case .success:
             statusMessage = AppLanguage.text("已转让群主")
         case .failure(let err):
-            statusMessage = err.message
+            statusMessage = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+}
+
+// MARK: - 关注群成员持久化 & 可视化选择 / 普通群升级企微外部群
+
+@MainActor
+@Observable
+final class WatchMembersStore {
+    static let shared = WatchMembersStore()
+
+    private let defaultsKey = "xm.chatroom.watch_members.v1"
+    private var byRoom: [String: Set<String>] = [:]
+
+    private init() {
+        load()
+    }
+
+    func watchedMembers(in room: String) -> Set<String> {
+        byRoom[room] ?? []
+    }
+
+    func isWatched(_ username: String, in room: String) -> Bool {
+        byRoom[room]?.contains(username) ?? false
+    }
+
+    func setWatched(_ usernames: Set<String>, in room: String) {
+        guard !room.isEmpty else { return }
+        if usernames.isEmpty {
+            byRoom.removeValue(forKey: room)
+        } else {
+            byRoom[room] = usernames
+        }
+        save()
+    }
+
+    private func load() {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+              let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) else {
+            return
+        }
+        byRoom = decoded.mapValues { Set($0) }
+    }
+
+    private func save() {
+        let serializable = byRoom.mapValues { Array($0).sorted() }
+        if let data = try? JSONEncoder().encode(serializable) {
+            UserDefaults.standard.set(data, forKey: defaultsKey)
+        }
+    }
+}
+
+@MainActor
+struct WatchMembersPickerSheet: View {
+    let room: String
+    let members: [GroupMember]
+    let workspace: NativeWorkspace
+    var store: DemoStore? = nil
+    var onSaved: ((Set<String>) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var selected: Set<String> = []
+    @State private var saving = false
+    @State private var errorMessage: String?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 4)
+
+    private var selectableMembers: [GroupMember] {
+        let own = workspace.account
+        let base = members.filter { $0.id.caseInsensitiveCompare(own) != .orderedSame }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return base }
+        if let store {
+            return store.matchingGroupMembers(base, query: trimmed)
+        }
+        return base.filter {
+            $0.displayName.localizedStandardContains(trimmed) || $0.id.localizedStandardContains(trimmed)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(AppLanguage.text("设置群聊免打扰或折叠后，收到以下关注成员的消息仍会提醒你。"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+
+                    if let errorMessage {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 16)
+                    }
+
+                    HStack {
+                        Text(AppLanguage.text("已选 \(selected.count) 位成员"))
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button(AppLanguage.text("全选")) {
+                            selected.formUnion(selectableMembers.map(\.id))
+                        }
+                        .font(.caption)
+                        .disabled(saving || selectableMembers.isEmpty)
+                        if !selected.isEmpty {
+                            Button(AppLanguage.text("清空")) {
+                                selected.removeAll()
+                            }
+                            .font(.caption)
+                            .disabled(saving)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+
+                    if selectableMembers.isEmpty {
+                        ContentUnavailableView(
+                            members.isEmpty ? AppLanguage.text("暂无群成员资料") : AppLanguage.text("没有匹配成员"),
+                            systemImage: "person.2"
+                        )
+                        .padding(.top, 24)
+                    } else {
+                        LazyVGrid(columns: columns, spacing: 16) {
+                            ForEach(selectableMembers) { member in
+                                let picked = selected.contains(member.id)
+                                let memberChat = store?.profileForMember(member.id, in: room)
+                                    ?? Chat(id: member.id, title: member.displayName, symbol: "person.fill", tint: 0, group: false)
+                                Button {
+                                    if !selected.insert(member.id).inserted {
+                                        selected.remove(member.id)
+                                    }
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        ZStack(alignment: .topTrailing) {
+                                            Avatar(chat: memberChat, size: 52, store: store, workspace: workspace, room: room)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                        .stroke(picked ? Color.accentColor : Color.clear, lineWidth: 2.5)
+                                                )
+                                            Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                                                .font(.system(size: 16, weight: .semibold))
+                                                .foregroundStyle(picked ? Color.accentColor : Color.secondary)
+                                                .background(Color(.systemBackground), in: Circle())
+                                                .offset(x: 4, y: -4)
+                                        }
+                                        Text(member.displayName.isEmpty ? member.id : member.displayName)
+                                            .font(.caption2)
+                                            .foregroundStyle(picked ? .primary : .secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(saving)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+                .padding(.vertical, 12)
+            }
+            .searchable(text: $query, prompt: AppLanguage.text("搜索群成员"))
+            .navigationTitle(AppLanguage.text("关注的群成员"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                        .disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? AppLanguage.text("保存中…") : AppLanguage.text("保存")) {
+                        Task { await saveWatchedMembers() }
+                    }
+                    .disabled(saving)
+                }
+            }
+            .onAppear {
+                selected = WatchMembersStore.shared.watchedMembers(in: room)
+            }
+        }
+    }
+
+    private func saveWatchedMembers() async {
+        guard !saving else { return }
+        saving = true
+        errorMessage = nil
+        defer { saving = false }
+
+        let sorted = Array(selected).sorted()
+        switch await workspace.callMobileFeature("chat_room_extra_action", params: [
+            "op": "watch_members",
+            "room": room,
+            "usernames": sorted,
+        ]) {
+        case .success:
+            WatchMembersStore.shared.setWatched(selected, in: room)
+            onSaved?(selected)
+            dismiss()
+        case .failure(let err):
+            errorMessage = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+}
+
+@MainActor
+struct UpgradeToOpenImRoomSheet: View {
+    let room: String
+    let workspace: NativeWorkspace
+    var onUpgraded: ((String) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var loadingInfo = false
+    @State private var upgrading = false
+    @State private var upgradeTicket: String?
+    @State private var infoWording: String?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(AppLanguage.text("升级说明与注意事项")) {
+                    if loadingInfo {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text(AppLanguage.text("正在向微信核对升级条件…"))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        if let infoWording, !infoWording.isEmpty {
+                            Text(infoWording)
+                                .font(.subheadline)
+                        } else {
+                            Text(AppLanguage.text("升级后，该群将转为企业微信外部群，支持企业微信联系人在群内协作，并受企业群管理规则约束。"))
+                                .font(.subheadline)
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(AppLanguage.text("升级操作不可逆，无法降回普通微信群。"), systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Label(AppLanguage.text("仅群主或满足条件的群聊可成功升级。"), systemImage: "info.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                if let upgradeTicket, !upgradeTicket.isEmpty {
+                    Section(AppLanguage.text("升级凭证")) {
+                        Text(upgradeTicket)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "xmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section {
+                    Button {
+                        Task { await confirmUpgrade() }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if upgrading {
+                                ProgressView().padding(.trailing, 6)
+                            }
+                            Text(upgrading ? AppLanguage.text("正在升级…") : AppLanguage.text("确认升级为企微外部群"))
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                    }
+                    .disabled(loadingInfo || upgrading || workspace.phase != .connected)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(AppLanguage.text("升级为企微外部群"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                        .disabled(upgrading)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await fetchUpgradeInfo() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(loadingInfo || upgrading)
+                }
+            }
+            .task {
+                await fetchUpgradeInfo()
+            }
+        }
+    }
+
+    private func fetchUpgradeInfo() async {
+        guard !loadingInfo else { return }
+        loadingInfo = true
+        errorMessage = nil
+        defer { loadingInfo = false }
+
+        switch await workspace.callMobileFeature("openim_chatroom_action", params: [
+            "op": "upgrade_info",
+            "room": room,
+        ]) {
+        case .success(let reply):
+            upgradeTicket = reply.openimChatroom?.upgradeTicket
+            infoWording = reply.openimChatroom?.popupWording
+        case .failure(let err):
+            errorMessage = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func confirmUpgrade() async {
+        guard !upgrading else { return }
+        upgrading = true
+        errorMessage = nil
+        defer { upgrading = false }
+
+        var params: [String: Any] = [
+            "op": "upgrade_openim",
+            "room": room,
+        ]
+        if let upgradeTicket, !upgradeTicket.isEmpty {
+            params["ticket"] = upgradeTicket
+        }
+
+        switch await workspace.callMobileFeature("openim_chatroom_action", params: params) {
+        case .success(let reply):
+            let msg = (reply.openimChatroom?.popupWording?.isEmpty == false)
+                ? reply.openimChatroom!.popupWording!
+                : AppLanguage.text("已提交升级为企微外部群")
+            onUpgraded?(msg)
+            dismiss()
+        case .failure(let err):
+            errorMessage = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 }

@@ -60,6 +60,35 @@ pub const WEB_SEARCH_CONFIG_CGI: u16 = 1948;
 pub const WEB_SEARCH_CONFIG_PATH: &str = "/cgi-bin/mmsearch-bin/websearchconfig";
 pub const SEARCH_WEB_QUERY_CGI: u16 = 2975;
 pub const SEARCH_WEB_QUERY_PATH: &str = "/cgi-bin/mmsearch-bin/searchwebquery";
+pub const SNS_SEARCH_OBJECT_CGI: u16 = 9825;
+pub const SNS_SEARCH_OBJECT_PATH: &str = "/cgi-bin/micromsg-bin/mmsnssearchobject";
+pub const SEARCH_GET_TTS_INFO_CGI: u16 = 24997;
+pub const SEARCH_GET_TTS_INFO_PATH: &str = "/cgi-bin/mmsearch-bin/getttsinfo";
+pub const SEARCH_BAIKE_TTS_INFO_CGI: u16 = 27451;
+pub const SEARCH_BAIKE_TTS_INFO_PATH: &str = "/cgi-bin/mmsearch-bin/searchbaike/baike_tts_info";
+pub const SEARCH_BAIKE_TTS_PLAY_CGI: u16 = 29764;
+pub const SEARCH_BAIKE_TTS_PLAY_PATH: &str = "/cgi-bin/mmsearch-bin/searchbaike/baike_tts_play";
+
+pub const TOPSTORY_WEB_RECOMMEND_CGI: u16 = 1943;
+pub const TOPSTORY_WEB_RECOMMEND_PATH: &str = "/cgi-bin/mmsearch-bin/mmwebrecommend";
+pub const TOPSTORY_RECOMMEND_FLOW_CGI: u16 = 8325;
+pub const TOPSTORY_RECOMMEND_FLOW_PATH: &str = "/cgi-bin/mmsearch-bin/searchrecommendflow";
+pub const TOPSTORY_FINDER_FLOW_CGI: u16 = 7017;
+pub const TOPSTORY_FINDER_FLOW_PATH: &str = "/cgi-bin/micromsg-bin/findertopstoryflow";
+pub const TOPSTORY_BIZ_RECOMMEND_CGI: u16 = 4326;
+pub const TOPSTORY_BIZ_RECOMMEND_PATH: &str = "/cgi-bin/mmbiz-bin/timeline/getrecommendfeedsv2";
+pub const TOPSTORY_CLOSE_RECOMMEND_CGI: u16 = 4393;
+pub const TOPSTORY_CLOSE_RECOMMEND_PATH: &str = "/cgi-bin/mmsearch-bin/usercloserecommend";
+pub const TOPSTORY_COLIKE_POST_CGI: u16 = 2534;
+pub const TOPSTORY_COLIKE_POST_PATH: &str = "/cgi-bin/mmsearch-bin/colikepost";
+pub const TOPSTORY_POST_COMMENT_CGI: u16 = 2906;
+pub const TOPSTORY_POST_COMMENT_PATH: &str = "/cgi-bin/mmsearch-bin/topstorypluginpostcomment";
+pub const TOPSTORY_SET_COMMENT_CGI: u16 = 2802;
+pub const TOPSTORY_SET_COMMENT_PATH: &str = "/cgi-bin/mmsearch-bin/topstorypluginsetcomment";
+pub const TOPSTORY_GET_COLIKE_BLOCK_LIST_CGI: u16 = 2748;
+pub const TOPSTORY_GET_COLIKE_BLOCK_LIST_PATH: &str = "/cgi-bin/mmsearch-bin/getcolikeblocklist";
+pub const TOPSTORY_COLIKE_BLOCK_CGI: u16 = 2859;
+pub const TOPSTORY_COLIKE_BLOCK_PATH: &str = "/cgi-bin/mmsearch-bin/colikeblock";
 
 pub const TEXT_STATUS_ICON_CONFIG_CGI: u16 = 4255;
 pub const TEXT_STATUS_ICON_CONFIG_PATH: &str = "/cgi-bin/micromsg-bin/textstatusgeticonconfig";
@@ -102,6 +131,20 @@ pub const TING_ADD_TO_PLAYLIST_CGI: u16 = 10585;
 pub const TING_ADD_TO_PLAYLIST_PATH: &str = "/cgi-bin/mmlistenappsvr/listenaddtoplaylist";
 pub const TING_SUBSCRIBE_CGI: u16 = 9876;
 pub const TING_SUBSCRIBE_PATH: &str = "/cgi-bin/mmlistenappsvr/listensubscribe";
+pub const TING_SEARCH_SUG_CGI: u16 = 8355;
+pub const TING_SEARCH_SUG_PATH: &str = "/cgi-bin/mmlistenappsvr/listensearchsug";
+pub const TING_COMMENT_INFO_CGI: u16 = 8141;
+pub const TING_COMMENT_INFO_PATH: &str = "/cgi-bin/mmlistenappsvr/listencommentinfo";
+pub const TING_AUDIO_MODIFY_FEED_LIST_CGI: u16 = 26473;
+pub const TING_AUDIO_MODIFY_FEED_LIST_PATH: &str = "/cgi-bin/mmlistenappsvr/listenaudiomodifyfeedlist";
+pub const TING_SYNC_CGI: u16 = 10541;
+pub const TING_SYNC_PATH: &str = "/cgi-bin/mmlistenappsvr/listensync";
+pub const TING_NEW_SYNC_CGI: u16 = 23111;
+pub const TING_NEW_SYNC_PATH: &str = "/cgi-bin/mmlistenappsvr/listennewsync";
+pub const TING_GET_USER_CONFIG_CGI: u16 = 7324;
+pub const TING_GET_USER_CONFIG_PATH: &str = "/cgi-bin/mmlistenappsvr/listengetuserconfig";
+pub const TING_REPLACE_USER_CONFIG_CGI: u16 = 7183;
+pub const TING_REPLACE_USER_CONFIG_PATH: &str = "/cgi-bin/mmlistenappsvr/listenreplaceuserconfig";
 
 pub const FINDER_SEARCH_CGI: u16 = 3820;
 pub const FINDER_SEARCH_PATH: &str = "/cgi-bin/micromsg-bin/findersearch";
@@ -910,9 +953,21 @@ pub struct GlobalSearchResultItem {
     pub tag_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_service_account: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sns_feed_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sns_publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sns_create_time: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_value: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_day_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_series: Vec<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WebSearchReply {
     pub items: Vec<GlobalSearchResultItem>,
@@ -923,6 +978,8 @@ pub struct WebSearchReply {
     pub next_offset: u32,
     #[serde(default)]
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_buffer_base64: Option<String>,
 }
 
 fn encode_comm_kv_str(key: &str, val: &str) -> Result<Vec<u8>> {
@@ -1021,6 +1078,10 @@ pub fn encode_web_search_request_with_ext(
     parts.push(p::bytes(17, &kv_height));
     for (k, v) in extra_kv {
         parts.push(p::bytes(17, &encode_comm_kv_str(k, v)?));
+    }
+    if business_type == 8 {
+        let sns_ctrl = p::message(&[p::uint(1, 0)])?;
+        parts.push(p::bytes(23, &sns_ctrl));
     }
     parts.push(p::bytes(19, b"zh_CN"));
     if !session_id.is_empty() {
@@ -1137,6 +1198,8 @@ fn push_unique_search_item(items: &mut Vec<GlobalSearchResultItem>, item: Global
         && item.weapp_app_id.is_none()
         && item.finder_object_id.is_none()
         && item.listen_id.is_none()
+        && item.sns_feed_id.is_none()
+        && item.index_value.is_none()
         && item.summary.trim().is_empty()
     {
         return;
@@ -1149,6 +1212,7 @@ fn push_unique_search_item(items: &mut Vec<GlobalSearchResultItem>, item: Global
             && it.weapp_app_id == item.weapp_app_id
             && it.finder_object_id == item.finder_object_id
             && it.listen_id == item.listen_id
+            && it.sns_feed_id == item.sns_feed_id
     }) {
         items.push(item);
     }
@@ -1195,6 +1259,7 @@ fn infer_search_item_type(
         "news" => "news",
         "shop" | "goods" => "shop",
         "novel" | "book" => "novel",
+        "wxindex" | "index" | "wechatindex" => "wxindex",
         "articles" | "article" => "article",
         "web" => "web",
         _ => "web",
@@ -1419,6 +1484,7 @@ pub fn decode_pardus_search_resp(raw: &[u8], category: &str) -> Result<WebSearch
         related_queries,
         next_offset: 0,
         has_more: false,
+        ..Default::default()
     })
 }
 
@@ -1480,6 +1546,7 @@ fn decode_search_json_or_pb(raw: &[u8], category: &str) -> Result<WebSearchReply
         related_queries,
         next_offset,
         has_more,
+        ..Default::default()
     })
 }
 
@@ -1548,6 +1615,35 @@ fn json_u32_any(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str])
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
         })
     })
+}
+
+fn json_u64_any(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| {
+        obj.get(*k).and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().replace(',', "").parse::<u64>().ok()))
+        })
+    })
+}
+
+fn json_u64_series_any(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Vec<u64> {
+    for k in keys {
+        if let Some(arr) = obj.get(*k).and_then(|v| v.as_array()) {
+            let vals: Vec<u64> = arr
+                .iter()
+                .filter_map(|e| {
+                    e.as_u64()
+                        .or_else(|| e.get("value").or_else(|| e.get("index")).and_then(|x| x.as_u64()))
+                        .or_else(|| e.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+                .take(31)
+                .collect();
+            if vals.len() >= 2 {
+                return vals;
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn json_price_any(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
@@ -1704,6 +1800,42 @@ fn extract_search_json_depth(
             let duration_ms = json_u32_any(obj, &["durationMs", "duration_ms"]);
             let service_type = json_u32_any(obj, &["serviceType", "service_type", "verifyType", "brandFlag"]).unwrap_or(0);
             let is_service_account = matches!(category, "serviceAccounts" | "serviceAccount") || service_type == 2;
+            let index_value = json_u64_any(obj, &["index", "indexValue", "wxIndex", "heatValue", "score", "dayIndex"]);
+            let index_day_rate = json_str_any(obj, &["dayRate", "ringRate", "changeRate", "dailyRate", "rateStr"])
+                .map(clean_search_html)
+                .filter(|s| !s.is_empty());
+            let index_series = json_u64_series_any(obj, &["trend", "indexList", "series", "dataList", "values"]);
+            let sns_feed_id = json_str_any(obj, &["snsFeedId", "snsId", "feedId", "objectId"])
+                .filter(|_| matches!(category, "moments" | "sns" | "timeline"))
+                .map(str::to_owned);
+            let sns_publisher = json_str_any(obj, &["publishUsername", "username", "userName", "author"])
+                .filter(|_| matches!(category, "moments" | "sns" | "timeline"))
+                .map(str::to_owned);
+            let sns_create_time = if matches!(category, "moments" | "sns" | "timeline") {
+                json_u32_any(obj, &["createTime", "create_time", "publishTime", "timestamp"])
+            } else {
+                None
+            };
+            let is_moment_candidate = matches!(category, "moments" | "sns" | "timeline")
+                && biz_username.is_none()
+                && weapp_username.is_none()
+                && weapp_app_id.is_none()
+                && listen_id.is_none()
+                && !url.contains("mp.weixin.qq.com")
+                && (sns_feed_id.is_some()
+                    || json_str_any(obj, &["contentDesc", "snsContent", "timelineXml", "rawXml"]).is_some()
+                    || (sns_publisher.is_some() && sns_create_time.is_some()));
+            if matches!(category, "moments" | "sns" | "timeline") && !is_moment_candidate {
+                for (_, child) in obj.iter() {
+                    match child {
+                        serde_json::Value::Object(_) | serde_json::Value::Array(_) | serde_json::Value::String(_) => {
+                            extract_search_json_depth(child, category, items, suggestions, related_queries, depth + 1);
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
             if category == "guide"
                 && !title.is_empty()
                 && url.is_empty()
@@ -1724,6 +1856,8 @@ fn extract_search_json_depth(
                     || weapp_app_id.is_some()
                     || finder_object_id.is_some()
                     || listen_id.is_some()
+                    || index_value.is_some()
+                    || sns_feed_id.is_some()
                     || (explicit_title && !summary_text.is_empty() && category != "guide"))
             {
                 let summary = summary_text.clone();
@@ -1733,16 +1867,20 @@ fn extract_search_json_depth(
                 )
                 .unwrap_or("微信搜索");
                 let source = clean_search_html(source_raw);
-                let item_type = infer_search_item_type(
-                    category,
-                    url,
-                    biz_username.as_deref(),
-                    weapp_username.as_deref(),
-                    weapp_app_id.as_deref(),
-                    finder_object_id.as_deref(),
-                    listen_id.as_deref(),
-                    is_service_account,
-                );
+                let item_type = if index_value.is_some() || matches!(category, "wxindex" | "index" | "wechatindex") {
+                    "wxindex"
+                } else {
+                    infer_search_item_type(
+                        category,
+                        url,
+                        biz_username.as_deref(),
+                        weapp_username.as_deref(),
+                        weapp_app_id.as_deref(),
+                        finder_object_id.as_deref(),
+                        listen_id.as_deref(),
+                        is_service_account,
+                    )
+                };
                 push_unique_search_item(items, GlobalSearchResultItem {
                     title,
                     summary,
@@ -1771,6 +1909,12 @@ fn extract_search_json_depth(
                     price_text,
                     tag_label,
                     is_service_account: if is_service_account { Some(true) } else { None },
+                    sns_feed_id,
+                    sns_publisher,
+                    sns_create_time,
+                    index_value,
+                    index_day_rate,
+                    index_series,
                 });
             }
             for (_, child) in obj.iter() {
@@ -2036,6 +2180,7 @@ pub async fn search_biz_accounts_guarded<F: Fn() -> Result<()>>(
         related_queries: Vec::new(),
         next_offset: offset,
         has_more: false,
+        ..Default::default()
     };
     if offset == 0 {
         let q_c = q.clone();
@@ -2082,6 +2227,9 @@ fn merge_web_search_reply(dst: &mut WebSearchReply, src: WebSearchReply) {
     for item in src.items {
         push_unique_search_item(&mut dst.items, item);
     }
+    if dst.session_buffer_base64.is_none() {
+        dst.session_buffer_base64 = src.session_buffer_base64;
+    }
     for s in src.suggestions {
         push_unique_str(&mut dst.suggestions, s, 20);
     }
@@ -2094,6 +2242,166 @@ fn merge_web_search_reply(dst: &mut WebSearchReply, src: WebSearchReply) {
     if src.has_more {
         dst.has_more = true;
     }
+}
+
+pub fn encode_sns_search_object_request(
+    base_req: &[u8],
+    query: &str,
+    cursor: &str,
+    filter: &str,
+) -> Result<Vec<u8>> {
+    // WeChat 8.0.81 aff::SnsSearchObjectRequest (CGI 9825):
+    // 1 = BaseRequest, 2 = query, 3 = cursor/context, 4 = filter
+    let mut fields = vec![
+        p::bytes(1, base_req),
+        p::bytes(2, query.as_bytes()),
+    ];
+    if !cursor.is_empty() {
+        fields.push(p::bytes(3, cursor.as_bytes()));
+    }
+    if !filter.is_empty() {
+        fields.push(p::bytes(4, filter.as_bytes()));
+    }
+    p::message(&fields)
+}
+
+pub fn decode_sns_search_object_response(raw: &[u8]) -> Result<WebSearchReply> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "sns_search_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::Ecosystem, &f)?;
+    let mut items = Vec::new();
+    for item_raw in repeated_bytes(&f, 2) {
+        let Ok(rf) = p::decode(item_raw) else { continue };
+        let Some(obj_raw) = opt_bytes(&rf, 1).ok().flatten() else { continue };
+        let Ok(of) = p::decode(obj_raw) else { continue };
+        let obj_id = opt_u64(&of, 1).ok().flatten().unwrap_or(0);
+        let username = opt_str(&of, 2).ok().flatten().unwrap_or_default();
+        let nickname = opt_str(&of, 3).ok().flatten().unwrap_or_default();
+        let create_time = opt_u32(&of, 4).ok().flatten().unwrap_or(0);
+        let item_highlight = opt_str(&rf, 5)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                repeated_bytes(&rf, 3)
+                    .into_iter()
+                    .chain(repeated_bytes(&rf, 4))
+                    .filter_map(|b| std::str::from_utf8(b).ok())
+                    .map(|s| s.trim().to_owned())
+                    .find(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        let xml_bytes = opt_bytes(&of, 5)
+            .ok()
+            .flatten()
+            .and_then(|env| p::decode(env).ok())
+            .and_then(|ef| opt_bytes(&ef, 2).ok().flatten().map(|b| b.to_vec()))
+            .or_else(|| opt_bytes(&of, 5).ok().flatten().map(|b| b.to_vec()))
+            .unwrap_or_default();
+        let xml_str = String::from_utf8_lossy(&xml_bytes);
+        let mut content_desc = String::new();
+        let mut share_title = String::new();
+        let mut content_url = String::new();
+        let mut thumb_url: Option<String> = None;
+        if let Ok(doc) = roxmltree::Document::parse(&xml_str) {
+            content_desc = doc
+                .descendants()
+                .find(|n| n.has_tag_name("contentDesc"))
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            if let Some(co) = doc.descendants().find(|n| n.has_tag_name("contentObject") || n.has_tag_name("ContentObject")) {
+                share_title = co
+                    .descendants()
+                    .find(|n| n.has_tag_name("title") || n.has_tag_name("description"))
+                    .and_then(|n| n.text())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned();
+                content_url = co
+                    .descendants()
+                    .find(|n| n.has_tag_name("contentUrl"))
+                    .and_then(|n| n.text())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned();
+                thumb_url = non_empty_http_url(
+                    co.descendants()
+                        .find(|n| n.has_tag_name("thumb") || n.has_tag_name("Thumb"))
+                        .and_then(|n| n.text())
+                        .map(|s| s.trim().to_owned()),
+                )
+                .or_else(|| {
+                    co.descendants()
+                        .filter(|n| n.has_tag_name("media") || n.has_tag_name("Media"))
+                        .find_map(|m| {
+                            m.descendants()
+                                .find(|n| n.has_tag_name("thumb") || n.has_tag_name("url"))
+                                .and_then(|n| n.text())
+                                .and_then(|s| non_empty_http_url(Some(s.trim().to_owned())))
+                        })
+                });
+            }
+        }
+        let clean_content = clean_search_html(&content_desc);
+        let clean_share = clean_search_html(&share_title);
+        let clean_highlight = clean_search_html(&item_highlight);
+        let display_author = if !nickname.trim().is_empty() {
+            nickname.trim().to_owned()
+        } else {
+            username.clone()
+        };
+        let title = if !clean_content.is_empty() {
+            clean_content.clone()
+        } else if !clean_share.is_empty() {
+            clean_share.clone()
+        } else if !clean_highlight.is_empty() {
+            clean_highlight.clone()
+        } else {
+            format!("{display_author} 的朋友圈")
+        };
+        let summary = if !clean_share.is_empty() && clean_share != title {
+            clean_share
+        } else if !clean_highlight.is_empty() && clean_highlight != title {
+            clean_highlight
+        } else if !display_author.is_empty() {
+            format!("来自 {display_author} 的朋友圈")
+        } else {
+            String::new()
+        };
+        if obj_id == 0 && title.is_empty() {
+            continue;
+        }
+        let sns_feed_id = if obj_id != 0 { Some(obj_id.to_string()) } else { None };
+        let sns_publisher = if !username.is_empty() { Some(username) } else { None };
+        push_unique_search_item(
+            &mut items,
+            GlobalSearchResultItem {
+                title,
+                summary,
+                url: content_url,
+                source: if display_author.is_empty() { "朋友圈".into() } else { display_author },
+                category: "moments".into(),
+                icon_url: thumb_url,
+                item_type: Some("moments".into()),
+                sns_feed_id,
+                sns_publisher,
+                sns_create_time: (create_time > 0).then_some(create_time),
+                ..Default::default()
+            },
+        );
+    }
+    let next_cursor = opt_str(&f, 3).ok().flatten().filter(|s| !s.is_empty());
+    let has_more = opt_u32(&f, 5).ok().flatten().unwrap_or(0) != 0 || next_cursor.is_some();
+    Ok(WebSearchReply {
+        items,
+        suggestions: Vec::new(),
+        related_queries: Vec::new(),
+        next_offset: 0,
+        has_more,
+        session_buffer_base64: next_cursor,
+    })
 }
 
 pub async fn global_web_search_guarded<F: Fn() -> Result<()>>(
@@ -2169,6 +2477,18 @@ pub async fn global_web_search_paged_guarded<F: Fn() -> Result<()>>(
     offset: u32,
     before_submit: F,
 ) -> Result<WebSearchReply> {
+    global_web_search_ext_guarded(rpc, query, category, offset, None, None, before_submit).await
+}
+
+pub async fn global_web_search_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    query: &str,
+    category: &str,
+    offset: u32,
+    cursor: Option<&str>,
+    filter: Option<&str>,
+    before_submit: F,
+) -> Result<WebSearchReply> {
     let q = query.trim().to_owned();
     let raw_cat = category.trim().to_owned();
     let (is_suggest, cat) = if let Some(scope) = raw_cat.strip_prefix("suggest:") {
@@ -2187,13 +2507,7 @@ pub async fn global_web_search_paged_guarded<F: Fn() -> Result<()>>(
     let business_type = search_business_type_for_category(&cat);
 
     if cat == "guide" {
-        let mut guide_reply = WebSearchReply {
-            items: Vec::new(),
-            suggestions: Vec::new(),
-            related_queries: Vec::new(),
-            next_offset: 0,
-            has_more: false,
-        };
+        let mut guide_reply = WebSearchReply::default();
         for (scene, req_type) in [(20u32, 0u32), (20u32, 1u32), (3u32, 0u32)] {
             if let Ok(reply) = call_cgi_ios_first(
                 rpc,
@@ -2239,13 +2553,7 @@ pub async fn global_web_search_paged_guarded<F: Fn() -> Result<()>>(
     ensure!(!q.is_empty() && q.len() <= 256, "invalid_search_query");
 
     if is_suggest {
-        let mut merged = WebSearchReply {
-            items: Vec::new(),
-            suggestions: Vec::new(),
-            related_queries: Vec::new(),
-            next_offset: 0,
-            has_more: false,
-        };
+        let mut merged = WebSearchReply::default();
         let q_p = q.clone();
         let sess_p = session_id.clone();
         let req_p = request_id.clone();
@@ -2340,10 +2648,9 @@ pub async fn global_web_search_paged_guarded<F: Fn() -> Result<()>>(
             if !items.is_empty() {
                 return Ok(WebSearchReply {
                     items,
-                    suggestions: Vec::new(),
-                    related_queries: Vec::new(),
                     next_offset: finder_reply.offset,
                     has_more: finder_reply.has_more,
+                    ..Default::default()
                 });
             }
         }
@@ -2374,10 +2681,7 @@ pub async fn global_web_search_paged_guarded<F: Fn() -> Result<()>>(
             if !items.is_empty() {
                 return Ok(WebSearchReply {
                     items,
-                    suggestions: Vec::new(),
-                    related_queries: Vec::new(),
-                    next_offset: 0,
-                    has_more: false,
+                    ..Default::default()
                 });
             }
         }
@@ -2440,23 +2744,91 @@ pub async fn global_web_search_paged_guarded<F: Fn() -> Result<()>>(
             if !items.is_empty() {
                 return Ok(WebSearchReply {
                     items,
-                    suggestions: Vec::new(),
-                    related_queries: Vec::new(),
-                    next_offset: 0,
-                    has_more: false,
+                    ..Default::default()
                 });
             }
         }
     }
 
-    let mut merged = WebSearchReply {
-        items: Vec::new(),
-        suggestions: Vec::new(),
-        related_queries: Vec::new(),
-        next_offset: 0,
-        has_more: false,
-    };
+    let mut merged = WebSearchReply::default();
     let mut last_err: Option<anyhow::Error> = None;
+
+    // 0. Moments search (`mmsnssearchobject`, CGI 9825) when searching 朋友圈.
+    // Self-contained early return: NEVER fall through to PardusSearch (CGI 1076) or business_type=0!
+    let cursor_str = cursor.unwrap_or("").trim().to_owned();
+    let raw_filter = filter.unwrap_or("").trim();
+    let filter_str = if raw_filter.starts_with('{') { "" } else { raw_filter }.to_owned();
+    if matches!(cat.as_str(), "moments" | "sns" | "timeline") {
+        if offset == 0 || !cursor_str.is_empty() {
+            let q_sns = q.clone();
+            let c_sns = cursor_str.clone();
+            let f_sns = filter_str.clone();
+            match call_cgi_with_ios_fallback(
+                rpc,
+                move |state, ios| {
+                    let req = encode_sns_search_object_request(&base_req_for(state, ios)?, &q_sns, &c_sns, &f_sns)?;
+                    Ok((SNS_SEARCH_OBJECT_CGI, Cow::Borrowed(SNS_SEARCH_OBJECT_PATH), req))
+                },
+                |_, raw| decode_sns_search_object_response(raw),
+                &before_submit,
+            )
+            .await
+            {
+                Ok(sns_reply) => merge_web_search_reply(&mut merged, sns_reply),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if merged.items.is_empty() && cursor_str.is_empty() {
+            let sns_routes = [
+                (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20u32, 8u64),
+                (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 3u32, 8u64),
+            ];
+            let mut web_moments = WebSearchReply::default();
+            let _ = try_web_search_routes(
+                rpc,
+                &sns_routes,
+                &q,
+                &cat,
+                offset,
+                &search_id,
+                &session_id,
+                &[("verticalType", "moments")],
+                &mut web_moments,
+                &mut last_err,
+                &before_submit,
+            )
+            .await;
+            for mut item in web_moments.items {
+                let is_pure_moment = item.sns_feed_id.is_some()
+                    || item.item_type.as_deref() == Some("moments")
+                    || (item.biz_username.is_none()
+                        && item.weapp_username.is_none()
+                        && item.weapp_app_id.is_none()
+                        && item.finder_object_id.is_none()
+                        && item.listen_id.is_none()
+                        && !item.url.contains("mp.weixin.qq.com")
+                        && (item.sns_publisher.is_some() || item.sns_create_time.is_some()));
+                if is_pure_moment {
+                    item.category = "moments".into();
+                    item.item_type = Some("moments".into());
+                    push_unique_search_item(&mut merged.items, item);
+                }
+            }
+            if !merged.items.is_empty() {
+                merged.has_more = web_moments.has_more;
+                merged.next_offset = web_moments.next_offset;
+            }
+        }
+        if !merged.items.is_empty() {
+            return Ok(merged);
+        }
+        if let Some(err) = last_err {
+            if !wechat_ext_rpc::is_session_rejected_any(&err) {
+                return Err(err);
+            }
+        }
+        return Ok(merged);
+    }
 
     // 1. Native iOS PardusSearch (CGI 1076) on initial query for instant structured results
     if offset == 0 && !matches!(cat.as_str(), "channels" | "finder" | "video") {
@@ -2505,6 +2877,10 @@ pub async fn global_web_search_paged_guarded<F: Fn() -> Result<()>>(
             (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20, 20_971_520),
             (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20, 64),
         ],
+        "wxindex" | "index" | "wechatindex" => vec![
+            (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20, 0),
+            (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 3, 0),
+        ],
         _ => vec![
             (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20, business_type),
             (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 3, business_type),
@@ -2520,9 +2896,29 @@ pub async fn global_web_search_paged_guarded<F: Fn() -> Result<()>>(
         "shop" | "goods" => vec![("verticalType", "goods")],
         "novel" | "book" => vec![("verticalType", "novel")],
         "wiki" | "baike" => vec![("verticalType", "baike")],
+        "wxindex" | "index" | "wechatindex" => vec![("verticalType", "wxindex")],
         "serviceAccounts" | "serviceAccount" => vec![("verticalType", "service_account")],
         _ => Vec::new(),
     };
+
+    if matches!(cat.as_str(), "wxindex" | "index" | "wechatindex") && offset == 0 {
+        let q_idx = format!("{q} 微信指数");
+        let idx_routes = [(MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20u32, 0u64)];
+        let _ = try_web_search_routes(
+            rpc,
+            &idx_routes,
+            &q_idx,
+            &cat,
+            0,
+            &search_id,
+            &session_id,
+            &extra_kv,
+            &mut merged,
+            &mut last_err,
+            &before_submit,
+        )
+        .await;
+    }
 
     if try_web_search_routes(
         rpc,
@@ -2741,6 +3137,35 @@ pub fn encode_mod_text_status_with_base(
     existing_id: Option<&str>,
     ios: bool,
 ) -> Result<Vec<u8>> {
+    encode_mod_text_status_ext_with_base(
+        state,
+        icon_id,
+        icon_label,
+        description,
+        clear,
+        existing_id,
+        None,
+        None,
+        None,
+        None,
+        ios,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mod_text_status_ext_with_base(
+    state: &AccountState,
+    icon_id: &str,
+    icon_label: Option<&str>,
+    description: &str,
+    clear: bool,
+    existing_id: Option<&str>,
+    background_id: Option<&str>,
+    poi_name: Option<&str>,
+    longitude: Option<f64>,
+    latitude: Option<f64>,
+    ios: bool,
+) -> Result<Vec<u8>> {
     let desc = description.trim();
     ensure!(desc.chars().count() <= 140, "invalid_text_status_desc");
     let ext_info = if clear {
@@ -2763,9 +3188,15 @@ pub fn encode_mod_text_status_with_base(
         topic_fields.push(p::bytes(28, b"zh_CN"));
         let topic_info = p::message(&topic_fields)?;
         let client_msg_id = format!("lt_{now}");
+        let bg_id = background_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .unwrap_or("text_state_default_image_2");
+        let lng = longitude.unwrap_or(0.0);
+        let lat = latitude.unwrap_or(0.0);
         let mut ext_fields = vec![
-            double(1, 0.0),
-            double(2, 0.0),
+            double(1, lng),
+            double(2, lat),
             p::uint(3, 0),
             p::bytes(4, &topic_info),
             p::uint(9, 0),
@@ -2773,13 +3204,15 @@ pub fn encode_mod_text_status_with_base(
             p::uint(11, u64::from(now)),
             p::uint(12, u64::from(now.saturating_add(86_400))),
             p::uint(15, 0),
-            p::bytes(18, b"text_state_default_image_2"),
+            p::bytes(18, bg_id.as_bytes()),
             p::uint(26, 0),
             p::bytes(31, desc.as_bytes()),
             p::bytes(33, client_msg_id.as_bytes()),
             p::uint(37, 0),
         ];
-        let _ = &mut ext_fields;
+        if let Some(poi) = poi_name.map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 80) {
+            ext_fields.push(p::bytes(34, poi.as_bytes()));
+        }
         let status_ext = p::message(&ext_fields)?;
         STANDARD.encode(status_ext)
     };
@@ -3154,23 +3587,59 @@ pub async fn mod_text_status_guarded<F: Fn() -> Result<()>>(
     existing_id: Option<&str>,
     before_submit: F,
 ) -> Result<TextStatusReply> {
+    mod_text_status_ext_guarded(
+        rpc,
+        icon_id,
+        icon_label,
+        description,
+        clear,
+        existing_id,
+        None,
+        None,
+        None,
+        None,
+        before_submit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn mod_text_status_ext_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    icon_id: &str,
+    icon_label: Option<&str>,
+    description: &str,
+    clear: bool,
+    existing_id: Option<&str>,
+    background_id: Option<&str>,
+    poi_name: Option<&str>,
+    longitude: Option<f64>,
+    latitude: Option<f64>,
+    before_submit: F,
+) -> Result<TextStatusReply> {
     let icon = icon_id.to_owned();
     let label = icon_label.map(str::to_owned);
     let desc = description.to_owned();
     let existing = existing_id.map(str::to_owned);
+    let bg = background_id.map(str::to_owned);
+    let poi = poi_name.map(str::to_owned);
     call_cgi_with_ios_fallback(
         rpc,
         |state, ios| {
             Ok((
                 MOD_TEXT_STATUS_CGI,
                 Cow::Borrowed(MOD_TEXT_STATUS_PATH),
-                encode_mod_text_status_with_base(
+                encode_mod_text_status_ext_with_base(
                     state,
                     &icon,
                     label.as_deref(),
                     &desc,
                     clear,
                     existing.as_deref(),
+                    bg.as_deref(),
+                    poi.as_deref(),
+                    longitude,
+                    latitude,
                     ios,
                 )?,
             ))
@@ -3373,6 +3842,38 @@ pub struct TingPlayInfo {
     pub tts_text: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TingUserConfig {
+    #[serde(default)]
+    pub is_personalized_recommend: bool,
+    #[serde(default)]
+    pub is_auto_play_relate_video: bool,
+    #[serde(default)]
+    pub is_show_in_dropdown: bool,
+    #[serde(default)]
+    pub use_sq_url_in_mobile_network: bool,
+    #[serde(default)]
+    pub is_shared_listen_radio_visible_to_friend: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TingSyncItem {
+    pub sync_id: String,
+    #[serde(default)]
+    pub item_type: u32,
+    pub title: String,
+    #[serde(default)]
+    pub sub_title: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TingReply {
@@ -3392,6 +3893,28 @@ pub struct TingReply {
     pub replace_recommend_info_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_category_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_lyric: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend_like_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub friend_like_avatars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub featured_comments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_config: Option<TingUserConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_items: Vec<TingSyncItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_buffer_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3414,6 +3937,7 @@ pub struct TingActionInput<'a> {
     pub jump_category_id: Option<&'a str>,
     pub discover_line_id: Option<&'a str>,
     pub discover_id: Option<&'a str>,
+    pub user_config: Option<TingUserConfig>,
 }
 
 pub const TING_FEED_ID_LIST_CGI: u16 = 8657;
@@ -3927,12 +4451,29 @@ fn ting_recommend_info_b64(bytes: Option<&[u8]>) -> Option<String> {
     bytes.filter(|b| !b.is_empty() && b.len() <= 64 * 1024).map(|b| STANDARD.encode(b))
 }
 
+fn recommend_info_has_server_ctx(bytes: Option<&[u8]>) -> bool {
+    let Some(b) = bytes else { return false };
+    let Ok(rf) = p::decode(b) else { return false };
+    [5u32, 6, 11, 15, 30, 36, 51, 52].iter().any(|&tag| {
+        p::optional_data(&rf, tag)
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.is_empty())
+    })
+}
+
 fn ting_recommend_desc(bytes: Option<&[u8]>) -> Option<String> {
     let rf = p::decode(bytes?).ok()?;
     opt_str(&rf, 2)
         .ok()
         .flatten()
         .or_else(|| opt_str(&rf, 12).ok().flatten())
+        .or_else(|| {
+            repeated_bytes(&rf, 16)
+                .into_iter()
+                .filter_map(|db| p::decode(db).ok())
+                .find_map(|df| opt_str(&df, 2).ok().flatten().or_else(|| opt_str(&df, 1).ok().flatten()))
+        })
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
@@ -4050,7 +4591,7 @@ fn ting_recommend_friend_meta(bytes: Option<&[u8]>) -> TingRecommendMeta {
         }
     }
 
-    // MMListenRecommendInfo: tag 28 = clientRecommendInfo -> tag 2 = repeated friendComments (1=content), tag 3 = friendCommendListExtInfo -> tag 3 = repeated MMListenMusicStory (1=url, 2=title, 6=abstract)
+    // MMListenRecommendInfo: tag 28 = clientRecommendInfo -> tag 2 = repeated friendComments (1=content, 2=commentUser), tag 3 = friendCommendListExtInfo -> tag 2 = descByAuthor, tag 3 = repeated MMListenMusicStory (1=url, 2=title, 6=abstract)
     let mut music_story_abstract: Option<String> = None;
     let mut music_story_url: Option<String> = None;
     let mut friend_comment: Option<String> = None;
@@ -4064,7 +4605,35 @@ fn ting_recommend_friend_meta(bytes: Option<&[u8]>) -> TingRecommendMeta {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                     {
-                        friend_comment = Some(content);
+                        if friend_comment.is_none() {
+                            friend_comment = Some(content);
+                        }
+                    }
+                    if let Ok(Some(cub)) = p::optional_data(&ff, 2) {
+                        let (cu_nick, cu_head) = decode_user_info(cub);
+                        let cu_uname = p::decode(cub).ok().and_then(|cuf| {
+                            opt_str(&cuf, 1)
+                                .ok()
+                                .flatten()
+                                .or_else(|| opt_str(&cuf, 2).ok().flatten())
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                        if let Some(ref av) = cu_head {
+                            if !avatars.contains(av) && avatars.len() < 4 {
+                                avatars.push(av.clone());
+                            }
+                        }
+                        if first_nick.is_none() {
+                            first_nick = cu_nick;
+                        }
+                        if first_avatar.is_none() {
+                            first_avatar = cu_head;
+                        }
+                        if first_username.is_none() {
+                            first_username = cu_uname;
+                        }
+                    }
+                    if friend_comment.is_some() && first_nick.is_some() {
                         break;
                     }
                 }
@@ -4088,6 +4657,18 @@ fn ting_recommend_friend_meta(bytes: Option<&[u8]>) -> TingRecommendMeta {
                             }
                             if music_story_abstract.is_some() {
                                 break;
+                            }
+                        }
+                    }
+                    if music_story_abstract.is_none() {
+                        if let Ok(Some(dab)) = p::optional_data(&ef, 2) {
+                            if let Ok(daf) = p::decode(dab) {
+                                music_story_abstract = opt_str(&daf, 1)
+                                    .ok()
+                                    .flatten()
+                                    .or_else(|| opt_str(&daf, 2).ok().flatten())
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty());
                             }
                         }
                     }
@@ -4562,7 +5143,16 @@ fn decode_mm_listen_item(it: &[p::Field]) -> Option<TingTrackItem> {
         && music_fields.as_ref().and_then(|mf| opt_u32(mf, 18).ok().flatten()) != Some(0)
         && unplayable_toast.is_none();
 
-    Some(TingTrackItem {
+    let item_rec_meta = ting_recommend_friend_meta(p::optional_data(it, 3).ok().flatten());
+    let from_desc = p::optional_data(it, 11)
+        .ok()
+        .flatten()
+        .and_then(|fb| p::decode(fb).ok())
+        .and_then(|ff| opt_str(&ff, 1).ok().flatten())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let mut track = TingTrackItem {
         listen_id,
         title: if title.is_empty() { "未命名音频".into() } else { title },
         author,
@@ -4574,7 +5164,7 @@ fn decode_mm_listen_item(it: &[p::Field]) -> Option<TingTrackItem> {
         item_type: opt_u32(it, 2).ok().flatten().unwrap_or(0),
         is_liked: opt_u32(it, 10).ok().flatten().unwrap_or(0) != 0,
         is_playable,
-        source_desc: None,
+        source_desc: from_desc,
         friend_nickname: None,
         friend_avatar_url: None,
         friend_username: None,
@@ -4585,7 +5175,9 @@ fn decode_mm_listen_item(it: &[p::Field]) -> Option<TingTrackItem> {
         public_time_wording: None,
         section_name: None,
         recommend_users_count: None,
-    })
+    };
+    apply_recommend_meta(&mut track, &item_rec_meta);
+    Some(track)
 }
 
 fn decode_ting_tracks(fields: &[p::Field]) -> Vec<TingTrackItem> {
@@ -4786,8 +5378,18 @@ fn decode_discover_response(
                         .map(str::to_owned)
                         .collect();
                 }
-                if cat.recommend_info_base64.is_none() {
-                    cat.recommend_info_base64 = item_rec_b64.clone();
+                if cat.recommend_info_base64.is_none()
+                    || (recommend_info_has_server_ctx(item_rec_bytes)
+                        && !recommend_info_has_server_ctx(
+                            cat.recommend_info_base64
+                                .as_deref()
+                                .and_then(|b64| STANDARD.decode(b64).ok())
+                                .as_deref(),
+                        ))
+                {
+                    if let Some(ref b64) = item_rec_b64 {
+                        cat.recommend_info_base64 = Some(b64.clone());
+                    }
                 }
                 if cat.recommend_desc.is_none() {
                     cat.recommend_desc = item_rec_desc.clone();
@@ -5416,7 +6018,95 @@ fn empty_ting_reply() -> TingReply {
         toast_message: None,
         replace_recommend_info_base64: None,
         canonical_category_id: None,
+        translate_lyric: None,
+        suggestions: Vec::new(),
+        like_count: None,
+        friend_like_count: None,
+        comment_count: None,
+        share_count: None,
+        friend_like_avatars: Vec::new(),
+        featured_comments: Vec::new(),
+        user_config: None,
+        sync_items: Vec::new(),
+        sync_buffer_base64: None,
     }
+}
+
+pub fn decode_ting_user_config_msg(fields: &[p::Field]) -> TingUserConfig {
+    TingUserConfig {
+        is_personalized_recommend: opt_u32(fields, 1).ok().flatten().unwrap_or(0) != 0,
+        is_auto_play_relate_video: opt_u32(fields, 2).ok().flatten().unwrap_or(0) != 0,
+        is_show_in_dropdown: opt_u32(fields, 3).ok().flatten().unwrap_or(0) != 0,
+        use_sq_url_in_mobile_network: opt_u32(fields, 4).ok().flatten().unwrap_or(0) != 0,
+        is_shared_listen_radio_visible_to_friend: opt_u32(fields, 13).ok().flatten().unwrap_or(0) != 0,
+    }
+}
+
+pub fn encode_ting_user_config_msg(cfg: &TingUserConfig) -> Result<Vec<u8>> {
+    p::message(&[
+        boolean(1, cfg.is_personalized_recommend),
+        boolean(2, cfg.is_auto_play_relate_video),
+        boolean(3, cfg.is_show_in_dropdown),
+        boolean(4, cfg.use_sq_url_in_mobile_network),
+        boolean(13, cfg.is_shared_listen_radio_visible_to_friend),
+    ])
+}
+
+fn decode_ting_sync_item(fields: &[p::Field]) -> Option<TingSyncItem> {
+    let sync_id = opt_str(fields, 1).ok().flatten().unwrap_or_default();
+    let item_type = opt_u32(fields, 2).ok().flatten().unwrap_or(0);
+    let title = opt_str(fields, 3).ok().flatten().unwrap_or_default();
+    let desc = opt_str(fields, 4).ok().flatten().unwrap_or_default();
+    let sub_title = opt_str(fields, 7).ok().flatten().unwrap_or_default();
+    let (listen_id, category_id) = p::optional_data(fields, 8)
+        .ok()
+        .flatten()
+        .and_then(|jb| p::decode(jb).ok())
+        .map(|jf| {
+            let lid = opt_str(&jf, 2).ok().flatten().filter(|s| !s.is_empty());
+            let cid = p::optional_data(&jf, 3)
+                .ok()
+                .flatten()
+                .and_then(|cb| p::decode(cb).ok())
+                .and_then(|cf| opt_str(&cf, 1).ok().flatten())
+                .filter(|s| !s.is_empty());
+            (lid, cid)
+        })
+        .unwrap_or((None, None));
+    if title.is_empty() && desc.is_empty() && sub_title.is_empty() && listen_id.is_none() {
+        return None;
+    }
+    Some(TingSyncItem {
+        sync_id,
+        item_type,
+        title,
+        sub_title,
+        desc,
+        listen_id,
+        category_id,
+    })
+}
+
+pub fn decode_ting_sync_response(f: &[p::Field]) -> (Vec<TingSyncItem>, Option<String>) {
+    let mut items = Vec::new();
+    for tag in [2u32, 5, 6, 9, 10] {
+        if let Ok(Some(raw_item)) = p::optional_data(f, tag) {
+            if let Ok(df) = p::decode(raw_item) {
+                if let Some(it) = decode_ting_sync_item(&df) {
+                    if !items.iter().any(|x: &TingSyncItem| x.sync_id == it.sync_id && x.title == it.title) {
+                        items.push(it);
+                    }
+                }
+            }
+        }
+    }
+    let buf = opt_bytes(f, 4)
+        .ok()
+        .flatten()
+        .filter(|b| !b.is_empty())
+        .or_else(|| opt_bytes(f, 7).ok().flatten().filter(|b| !b.is_empty()))
+        .map(|b| STANDARD.encode(b));
+    (items, buf)
 }
 
 fn encode_ting_search_fields(
@@ -5790,16 +6480,22 @@ pub async fn ting_action_guarded<F: Fn() -> Result<()>>(
                 .unwrap_or((None, None, None, None, None, None));
             let music_base = ting_music_base_request_with_ctx(music_global_ctx.as_deref())?;
             let audio_base = p::message(&[p::uint(1, 1)])?;
+            let has_rec_ctx = recommend_info_has_server_ctx(rec_bytes.as_deref());
             let mut candidate_cids: Vec<String> = Vec::new();
             let jump_input_cid = input
                 .jump_category_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            for cand in [Some(cid.clone()), jump_input_cid, rec_jump_cid, rec_audio_cid]
-                .into_iter()
-                .flatten()
-            {
+            let cid_is_wrapper = cid.is_empty()
+                || input.discover_id.is_some_and(|did| did.trim() == cid)
+                || cid.starts_with("discover_");
+            let ordered_cands = if cid_is_wrapper {
+                [rec_jump_cid.clone(), jump_input_cid.clone(), rec_audio_cid.clone(), Some(cid.clone())]
+            } else {
+                [Some(cid.clone()), jump_input_cid.clone(), rec_jump_cid.clone(), rec_audio_cid.clone()]
+            };
+            for cand in ordered_cands.into_iter().flatten() {
                 if !cand.is_empty() && !candidate_cids.contains(&cand) {
                     candidate_cids.push(cand);
                 }
@@ -5808,14 +6504,18 @@ pub async fn ting_action_guarded<F: Fn() -> Result<()>>(
             let mut collected_sub_cards: Vec<TingCardItem> = Vec::new();
 
             // Pass 1: MMListenFeedIdListRequest (CGI 8657) across candidate categoryIds + follow replaceRecommendInfo.
+            // When card carries server recommendInfo context, always preserve ctxRecommendInfo on Pass 1 so we don't accidentally pull unrelated generic tracks.
+            let mut pass1_plans: Vec<(bool, Option<u64>, bool, bool, bool)> = vec![
+                (false, None, false, true, true),
+                (true, Some(1u64), false, true, true),
+                (false, None, false, true, false),
+                (true, Some(0u64), true, true, false),
+            ];
+            if !has_rec_ctx {
+                pass1_plans.push((false, Some(1u64), false, false, false));
+            }
             for cand_cid in &candidate_cids {
-                for (with_load_opts, load_scene, with_audio, use_rec_and_simple, use_top_ids) in [
-                    (false, None, false, true, true),
-                    (true, Some(1u64), false, true, true),
-                    (false, None, false, true, false),
-                    (true, Some(0u64), true, true, false),
-                    (false, Some(1u64), false, false, false),
-                ] {
+                for &(with_load_opts, load_scene, with_audio, use_rec_and_simple, use_top_ids) in &pass1_plans {
                     let rec_opt = use_rec_and_simple.then_some(rec_bytes.as_deref()).flatten();
                     let top_ids_arg: &[String] = if use_top_ids { input.top_listen_ids } else { &[] };
                     let Ok(mut dec) = fetch_ting_feed_id_list_guarded(
@@ -5839,7 +6539,10 @@ pub async fn ting_action_guarded<F: Fn() -> Result<()>>(
                     if server_toast.is_none() {
                         server_toast = dec.toast_message.clone();
                     }
-                    if dec.tracks.is_empty() {
+                    let need_jump_follow = dec.tracks.is_empty()
+                        || (dec.replace_jump_cid.as_ref().is_some_and(|j| j != cand_cid)
+                            && dec.tracks.iter().all(|t| t.friend_nickname.is_none() && t.source_desc.is_none()));
+                    if need_jump_follow {
                         if let Some(jump_cid) = dec.replace_jump_cid.clone().filter(|j| j != cand_cid) {
                             let next_rec = dec
                                 .replace_recommend_info_base64
@@ -6532,11 +7235,11 @@ pub async fn ting_action_guarded<F: Fn() -> Result<()>>(
             )
             .await?;
             let mut found_lyric = None;
+            let mut found_trans = None;
             for ib in repeated_bytes(&f, 2) {
                 if let Ok(lf) = p::decode(ib) {
-                    found_lyric = opt_str(&lf, 3)?
+                    let orig = opt_str(&lf, 3)?
                         .filter(|s| !s.trim().is_empty())
-                        .or_else(|| opt_str(&lf, 5).ok().flatten().filter(|s| !s.trim().is_empty()))
                         .or_else(|| {
                             p::optional_data(&lf, 4)
                                 .ok()
@@ -6544,6 +7247,13 @@ pub async fn ting_action_guarded<F: Fn() -> Result<()>>(
                                 .and_then(|tb| p::decode(tb).ok())
                                 .and_then(|tf| opt_str(&tf, 4).ok().flatten())
                         });
+                    let trans = opt_str(&lf, 5).ok().flatten().filter(|s| !s.trim().is_empty());
+                    if found_lyric.is_none() {
+                        found_lyric = orig.or_else(|| trans.clone());
+                    }
+                    if found_trans.is_none() {
+                        found_trans = trans;
+                    }
                     if found_lyric.is_some() {
                         break;
                     }
@@ -6551,6 +7261,151 @@ pub async fn ting_action_guarded<F: Fn() -> Result<()>>(
             }
             let mut reply = empty_ting_reply();
             reply.lyric = found_lyric;
+            reply.translate_lyric = found_trans;
+            Ok(reply)
+        }
+        "search_sug" => {
+            ensure!(!query.is_empty(), "missing_query");
+            let q = query.clone();
+            let stype = input.search_type.unwrap_or(1);
+            let ts = wechat_protocol::wire::unix_time().unwrap_or(1);
+            let sid = format!("ting_sug_{ts}");
+            let req_id = format!("ting_sugr_{ts}");
+            let f = call_ting_raw(
+                rpc,
+                TING_SEARCH_SUG_CGI,
+                TING_SEARCH_SUG_PATH,
+                move |_, _| {
+                    Ok(vec![
+                        p::uint(2, u64::from(stype)),
+                        p::bytes(3, q.as_bytes()),
+                        p::uint(4, 1),
+                        p::bytes(6, sid.as_bytes()),
+                        p::bytes(100, req_id.as_bytes()),
+                    ])
+                },
+                before_submit,
+            )
+            .await?;
+            let mut suggestions = Vec::new();
+            for wb in repeated_bytes(&f, 2) {
+                if let Ok(w) = std::str::from_utf8(wb) {
+                    push_unique_str(&mut suggestions, w.to_owned(), 16);
+                }
+            }
+            for rb in repeated_bytes(&f, 3) {
+                if let Ok(rf) = p::decode(rb) {
+                    if let Ok(Some(w)) = opt_str(&rf, 1).or_else(|_| opt_str(&rf, 2)) {
+                        push_unique_str(&mut suggestions, w, 16);
+                    }
+                }
+            }
+            let mut reply = empty_ting_reply();
+            reply.suggestions = suggestions;
+            Ok(reply)
+        }
+        "comment_info" => {
+            ensure!(!lid.is_empty(), "missing_listen_id");
+            let lid_req = lid.clone();
+            let f = call_ting_raw(
+                rpc,
+                TING_COMMENT_INFO_CGI,
+                TING_COMMENT_INFO_PATH,
+                move |_, _| Ok(vec![p::bytes(2, lid_req.as_bytes()), p::uint(4, 1)]),
+                before_submit,
+            )
+            .await?;
+            let mut reply = empty_ting_reply();
+            for rb in repeated_bytes(&f, 2) {
+                let Ok(rf) = p::decode(rb) else { continue };
+                let info_bytes = p::optional_data(&rf, 2).ok().flatten().unwrap_or(rb);
+                let Ok(ci) = p::decode(info_bytes) else { continue };
+                reply.liked = opt_u32(&ci, 2).ok().flatten().map(|v| v != 0);
+                reply.like_count = opt_u32(&ci, 3).ok().flatten();
+                reply.friend_like_count = opt_u32(&ci, 4).ok().flatten();
+                reply.share_count = opt_u32(&ci, 5).ok().flatten();
+                reply.comment_count = opt_u32(&ci, 7).ok().flatten();
+                for ub in repeated_bytes(&ci, 10).into_iter().chain(repeated_bytes(&ci, 14)) {
+                    let (_, av) = decode_user_info(ub);
+                    let av_alt = av.or_else(|| {
+                        p::decode(ub)
+                            .ok()
+                            .and_then(|uf| non_empty_http_url(opt_str(&uf, 4).ok().flatten()))
+                    });
+                    if let Some(url) = av_alt {
+                        if !reply.friend_like_avatars.contains(&url) && reply.friend_like_avatars.len() < 5 {
+                            reply.friend_like_avatars.push(url);
+                        }
+                    }
+                }
+                for cb in repeated_bytes(&ci, 11) {
+                    if let Ok(cf) = p::decode(cb) {
+                        let content = opt_str(&cf, 3)
+                            .ok()
+                            .flatten()
+                            .or_else(|| opt_str(&cf, 4).ok().flatten())
+                            .unwrap_or_default();
+                        let nick = p::optional_data(&cf, 2)
+                            .ok()
+                            .flatten()
+                            .and_then(|ub| decode_user_info(ub).0)
+                            .unwrap_or_default();
+                        let text = if !nick.is_empty() && !content.is_empty() {
+                            format!("{nick}: {content}")
+                        } else {
+                            content
+                        };
+                        if !text.trim().is_empty() && reply.featured_comments.len() < 5 {
+                            reply.featured_comments.push(text.trim().to_owned());
+                        }
+                    }
+                }
+                break;
+            }
+            Ok(reply)
+        }
+        "modify_listen_later" => {
+            ensure!(!lid.is_empty(), "missing_listen_id");
+            let lid_req = lid.clone();
+            let cid_req = if cid.is_empty() { "1024".to_owned() } else { cid.clone() };
+            let cancel = input.cancel_like;
+            let ctx = encode_listen_ctx(&lid_req, input.item_type, input.title, input.author, input.web_url)?;
+            let mod_res = call_ting_raw(
+                rpc,
+                TING_AUDIO_MODIFY_FEED_LIST_CGI,
+                TING_AUDIO_MODIFY_FEED_LIST_PATH,
+                move |_, _| {
+                    Ok(vec![
+                        p::uint(3, if cancel { 2 } else { 1 }),
+                        p::bytes(4, cid_req.as_bytes()),
+                        p::bytes(5, lid_req.as_bytes()),
+                        p::bytes(6, &ctx),
+                        p::uint(7, 1),
+                    ])
+                },
+                &before_submit,
+            )
+            .await;
+            if mod_res.is_err() {
+                let lid_fb = lid.clone();
+                let _ = call_ting_raw(
+                    rpc,
+                    TING_ADD_TO_PLAYLIST_CGI,
+                    TING_ADD_TO_PLAYLIST_PATH,
+                    move |_, _| {
+                        Ok(vec![
+                            p::bytes(3, lid_fb.as_bytes()),
+                            boolean(4, cancel),
+                            p::uint(7, 1),
+                            p::uint(8, 1),
+                        ])
+                    },
+                    &before_submit,
+                )
+                .await?;
+            }
+            let mut reply = empty_ting_reply();
+            reply.added_to_playlist = Some(!cancel);
             Ok(reply)
         }
         "tts" => {
@@ -6655,6 +7510,207 @@ pub async fn ting_action_guarded<F: Fn() -> Result<()>>(
             reply.subscribed = Some(!cancel);
             Ok(reply)
         }
+        "sync" => {
+            let sb = session_buf.clone();
+            let f = match call_ting_raw(
+                rpc,
+                TING_SYNC_CGI,
+                TING_SYNC_PATH,
+                move |_, _| {
+                    let mut out = vec![p::uint(4, 1)];
+                    if let Some(ref b) = sb {
+                        out.push(p::bytes(3, b));
+                    }
+                    Ok(out)
+                },
+                &before_submit,
+            )
+            .await
+            {
+                Ok(ok) => ok,
+                Err(_) => {
+                    let sb2 = session_buf.clone();
+                    call_ting_raw(
+                        rpc,
+                        TING_NEW_SYNC_CGI,
+                        TING_NEW_SYNC_PATH,
+                        move |_, _| {
+                            let mut out = vec![p::uint(4, 1)];
+                            if let Some(ref b) = sb2 {
+                                out.push(p::bytes(3, b));
+                            }
+                            Ok(out)
+                        },
+                        &before_submit,
+                    )
+                    .await?
+                }
+            };
+            let (sync_items, sync_buf) = decode_ting_sync_response(&f);
+            let mut reply = empty_ting_reply();
+            reply.sync_items = sync_items;
+            reply.sync_buffer_base64 = sync_buf;
+            Ok(reply)
+        }
+        "get_user_config" => {
+            let f = call_ting_raw(
+                rpc,
+                TING_GET_USER_CONFIG_CGI,
+                TING_GET_USER_CONFIG_PATH,
+                |_, _| Ok(Vec::new()),
+                before_submit,
+            )
+            .await?;
+            let cfg = p::optional_data(&f, 2)?
+                .and_then(|b| p::decode(b).ok())
+                .map(|cf| decode_ting_user_config_msg(&cf))
+                .unwrap_or_default();
+            let mut reply = empty_ting_reply();
+            reply.user_config = Some(cfg);
+            Ok(reply)
+        }
+        "set_user_config" => {
+            let cfg = input.user_config.clone().unwrap_or_default();
+            let cfg_bytes = encode_ting_user_config_msg(&cfg)?;
+            let _ = call_ting_raw(
+                rpc,
+                TING_REPLACE_USER_CONFIG_CGI,
+                TING_REPLACE_USER_CONFIG_PATH,
+                move |_, _| Ok(vec![p::bytes(2, &cfg_bytes)]),
+                before_submit,
+            )
+            .await?;
+            let mut reply = empty_ting_reply();
+            reply.user_config = Some(cfg);
+            reply.toast_message = Some("已同步听一听设置".into());
+            Ok(reply)
+        }
+        "recommend_next" => {
+            let mut tracks: Vec<TingTrackItem> = Vec::new();
+            if !cid.is_empty() {
+                let cid_req = cid.clone();
+                if let Ok(cf) = call_ting_raw(
+                    rpc,
+                    TING_CATEGORY_FEED_CGI,
+                    TING_CATEGORY_FEED_PATH,
+                    move |_, _| Ok(vec![p::bytes(2, cid_req.as_bytes()), p::uint(4, 20), p::uint(5, 1)]),
+                    &before_submit,
+                )
+                .await
+                {
+                    let (t, _, _, _, _) = decode_category_feed_response(&cf, &cid);
+                    tracks.extend(t);
+                }
+            }
+            if tracks.is_empty() {
+                let df = call_ting_raw(
+                    rpc,
+                    TING_DISCOVER_CGI,
+                    TING_DISCOVER_PATH,
+                    move |_, _| {
+                        Ok(vec![
+                            p::uint(3, 12),
+                            p::uint(4, 1),
+                            p::uint(8, 12),
+                            p::uint(10, 1),
+                            p::bytes(23, &ting_music_base_request()?),
+                        ])
+                    },
+                    &before_submit,
+                )
+                .await?;
+                let (_sections, mut disc_tracks, _, _, _) = decode_discover_response(&df);
+                tracks.append(&mut disc_tracks);
+            }
+            if !lid.is_empty() {
+                tracks.retain(|t| t.listen_id != lid);
+            }
+            let mut reply = empty_ting_reply();
+            reply.tracks = tracks;
+            Ok(reply)
+        }
+        "baike_tts" => {
+            let q_req = if !query.is_empty() {
+                query.clone()
+            } else {
+                input.title.unwrap_or("").trim().to_owned()
+            };
+            ensure!(!q_req.is_empty(), "missing_query");
+            let web_url_req = input.web_url.unwrap_or("").trim().to_owned();
+            let mut info = TingPlayInfo {
+                listen_id: q_req.clone(),
+                play_url: None,
+                expire_time: 0,
+                is_try: false,
+                is_limit_free: false,
+                is_no_copyright: false,
+                unplayable_msg: None,
+                try_wording: None,
+                duration_ms: 0,
+                tts_text: None,
+            };
+            for (cgi, path) in [
+                (SEARCH_BAIKE_TTS_PLAY_CGI, SEARCH_BAIKE_TTS_PLAY_PATH),
+                (SEARCH_BAIKE_TTS_INFO_CGI, SEARCH_BAIKE_TTS_INFO_PATH),
+                (SEARCH_GET_TTS_INFO_CGI, SEARCH_GET_TTS_INFO_PATH),
+            ] {
+                let q_try = q_req.clone();
+                let url_try = web_url_req.clone();
+                if let Ok(f) = call_cgi_ios_first(
+                    rpc,
+                    move |state, ios| {
+                        let req_json = serde_json::json!({
+                            "query": q_try,
+                            "title": q_try,
+                            "url": url_try,
+                            "scene": 20,
+                        })
+                        .to_string();
+                        let req = p::message(&[
+                            p::bytes(1, &base_req_for(state, ios)?),
+                            p::bytes(2, q_try.as_bytes()),
+                            p::bytes(3, req_json.as_bytes()),
+                        ])?;
+                        Ok((cgi, Cow::Borrowed(path), req))
+                    },
+                    |_, raw| Ok(p::decode(raw)?),
+                    &before_submit,
+                )
+                .await
+                {
+                    for field in &f {
+                        if let p::Value::Bytes(b) = &field.value {
+                            if let Ok(s) = std::str::from_utf8(b) {
+                                let t = s.trim();
+                                if (t.starts_with("http://") || t.starts_with("https://")) && info.play_url.is_none() {
+                                    info.play_url = Some(t.to_owned());
+                                } else if t.starts_with('{') {
+                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+                                        if let Some(m) = v.as_object() {
+                                            if info.play_url.is_none() {
+                                                info.play_url = json_str_any(m, &["playUrl", "audioUrl", "ttsUrl", "url"])
+                                                    .map(str::to_owned);
+                                            }
+                                            if info.tts_text.is_none() {
+                                                info.tts_text = json_str_any(m, &["text", "ttsText", "abstract", "summary"])
+                                                    .map(clean_search_html);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if info.play_url.is_some() || info.tts_text.is_some() {
+                        break;
+                    }
+                }
+            }
+            let mut reply = empty_ting_reply();
+            reply.lyric = info.tts_text.clone();
+            reply.play_info = Some(info);
+            Ok(reply)
+        }
         _ => anyhow::bail!("unsupported_ting_op:{op}"),
     }
 }
@@ -6738,13 +7794,43 @@ fn decode_finder_search_pagination(fields: &[p::Field], req_offset: u32) -> Resu
     Ok((resp_offset, has_more, last_buf))
 }
 
+/// Normalize Finder CDN URLs (`wxapp.tc.qq.com` -> `finder.video.qq.com`, `http` -> `https`).
+pub(crate) fn normalize_finder_cdn_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    if matches!(parsed.scheme(), "http" | "https") {
+        if parsed.host_str() == Some("wxapp.tc.qq.com") {
+            let _ = parsed.set_host(Some("finder.video.qq.com"));
+        }
+        let _ = parsed.set_scheme("https");
+    }
+    parsed.to_string()
+}
+
 /// Join a Finder CDN url with its token (`?token=` / `&token=`).
 pub(crate) fn join_finder_token(base: &str, token: &str) -> String {
+    let base = base.trim();
+    let token = token.trim();
+    if base.is_empty() {
+        return String::new();
+    }
     if token.is_empty() {
         return base.to_owned();
     }
     if token.starts_with('?') && base.contains('?') {
         return format!("{base}&{}", &token[1..]);
+    }
+    if token.starts_with('&') && !base.contains('?') {
+        return format!("{base}?{}", &token[1..]);
+    }
+    if !token.starts_with('?') && !token.starts_with('&') && !token.starts_with('/') {
+        let sep = if base.contains('?') { '&' } else { '?' };
+        return format!("{base}{sep}{token}");
     }
     format!("{base}{token}")
 }
@@ -6773,32 +7859,83 @@ pub(crate) fn decode_finder_object(bytes: &[u8]) -> Option<FinderFeedSummary> {
     let mut media_url = None;
     let mut decode_key: Option<String> = None;
     let mut duration_secs = 0u32;
+    let mut media_entries: Vec<(u32, String, Option<String>, u32, Option<String>)> = Vec::new();
     if let Ok(Some(desc_bytes)) = p::optional_data(&of, 4) {
         if let Ok(df) = p::decode(desc_bytes) {
             description = clean_search_html(&opt_str(&df, 1).ok().flatten().unwrap_or_default());
             for mb in repeated_bytes(&df, 2) {
                 if let Ok(mf) = p::decode(mb) {
-                    if media_url.is_none() {
-                        let u = opt_str(&mf, 1).ok().flatten().filter(|s| !s.is_empty());
-                        let tok = opt_str(&mf, 13).ok().flatten().unwrap_or_default();
-                        media_url = u.map(|base| join_finder_token(&base, &tok));
-                        decode_key = opt_str(&mf, 12).ok().flatten().filter(|s| !s.is_empty() && s != "0");
-                        duration_secs = opt_u32(&mf, 4).ok().flatten().unwrap_or(0);
-                    }
-                    if cover_url.is_none() {
-                        let cover = opt_str(&mf, 11).ok().flatten().filter(|s| !s.is_empty());
-                        cover_url = if let Some(c) = cover {
+                    let mtype = opt_u32(&mf, 3).ok().flatten().unwrap_or(0);
+                    let raw_media = opt_str(&mf, 1)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|base| {
+                            let tok = opt_str(&mf, 13).ok().flatten().unwrap_or_default();
+                            normalize_finder_cdn_url(&join_finder_token(&base, &tok))
+                        })
+                        .or_else(|| {
+                            opt_str(&mf, 23)
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|base| {
+                                    let tok = opt_str(&mf, 29).ok().flatten().unwrap_or_default();
+                                    normalize_finder_cdn_url(&join_finder_token(&base, &tok))
+                                })
+                        });
+                    let dkey = opt_str(&mf, 12)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty() && s != "0");
+                    let dur = opt_u32(&mf, 4).ok().flatten().unwrap_or(0);
+                    let entry_cover = opt_str(&mf, 11)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|c| {
                             let tok = opt_str(&mf, 15).ok().flatten().unwrap_or_default();
-                            Some(join_finder_token(&c, &tok))
-                        } else {
-                            opt_str(&mf, 2).ok().flatten().filter(|s| !s.is_empty()).map(|c| {
+                            normalize_finder_cdn_url(&join_finder_token(&c, &tok))
+                        })
+                        .or_else(|| {
+                            opt_str(&mf, 2).ok().flatten().filter(|s| !s.trim().is_empty()).map(|c| {
                                 let tok = opt_str(&mf, 14).ok().flatten().unwrap_or_default();
-                                join_finder_token(&c, &tok)
+                                normalize_finder_cdn_url(&join_finder_token(&c, &tok))
                             })
-                        };
+                        })
+                        .or_else(|| {
+                            opt_str(&mf, 30).ok().flatten().filter(|s| !s.trim().is_empty()).map(|c| {
+                                let tok = opt_str(&mf, 31).ok().flatten().unwrap_or_default();
+                                normalize_finder_cdn_url(&join_finder_token(&c, &tok))
+                            })
+                        })
+                        .or_else(|| {
+                            opt_str(&mf, 21).ok().flatten().filter(|s| !s.trim().is_empty()).map(|c| {
+                                let tok = opt_str(&mf, 22).ok().flatten().unwrap_or_default();
+                                normalize_finder_cdn_url(&join_finder_token(&c, &tok))
+                            })
+                        });
+                    if cover_url.is_none() {
+                        cover_url = entry_cover.clone();
+                    }
+                    if let Some(murl) = raw_media {
+                        media_entries.push((mtype, murl, dkey, dur, entry_cover));
                     }
                 }
             }
+        }
+    }
+    if let Some((_, murl, dkey, dur, mcov)) = media_entries
+        .iter()
+        .find(|(mt, _, _, _, _)| *mt == 4)
+        .or_else(|| media_entries.first())
+    {
+        media_url = Some(murl.clone());
+        decode_key = dkey.clone();
+        duration_secs = *dur;
+        if cover_url.is_none() {
+            cover_url = mcov.clone();
         }
     }
     Some(FinderFeedSummary {
@@ -6933,7 +8070,7 @@ pub async fn finder_action_guarded<F: Fn() -> Result<()>>(
     let (cgi, path) = match op_s.as_str() {
         "user_page" => (FINDER_USER_PAGE_CGI, FINDER_USER_PAGE_PATH),
         "contact_preview" => (FINDER_USER_PAGE_PREVIEW_CGI, FINDER_USER_PAGE_PREVIEW_PATH),
-        "comments" => (FINDER_COMMENTS_CGI, FINDER_COMMENTS_PATH),
+        "comments" | "detail" => (FINDER_COMMENTS_CGI, FINDER_COMMENTS_PATH),
         "fav" | "unfav" => (FINDER_FAV_CGI, FINDER_FAV_PATH),
         _ => (FINDER_SEARCH_CGI, FINDER_SEARCH_PATH),
     };
@@ -6958,10 +8095,14 @@ pub async fn finder_action_guarded<F: Fn() -> Result<()>>(
                         fields.push(p::bytes(8, lb));
                     }
                 }
-                "comments" => {
+                "comments" | "detail" => {
                     ensure!(oid != 0, "missing_object_id");
                     fields.push(p::uint(2, oid));
                     fields.push(p::uint(4, 1));
+                    if let Some(ref lb) = last_buf_bytes {
+                        fields.push(p::bytes(5, lb));
+                        fields.push(p::uint(10, 2));
+                    }
                     if !user.is_empty() {
                         fields.push(p::bytes(7, user.as_bytes()));
                     }
@@ -7006,7 +8147,18 @@ pub async fn finder_action_guarded<F: Fn() -> Result<()>>(
             let mut resp_offset = 0u32;
             if op_dec == "contact_preview" {
                 return decode_finder_contact_preview_resp(&f);
+            } else if op_dec == "detail" {
+                if let Some(ob) = p::optional_data(&f, 3)? {
+                    if let Some(feed) = decode_finder_object(ob) {
+                        feeds.push(feed);
+                    }
+                }
             } else if op_dec == "comments" {
+                if let Some(ob) = p::optional_data(&f, 3)? {
+                    if let Some(feed) = decode_finder_object(ob) {
+                        feeds.push(feed);
+                    }
+                }
                 // FinderCommentInfo: 1=username, 2=nickname, 3=content, 4=commentId, 9=createtime, 13=likeCount
                 for cb in repeated_bytes(&f, 2) {
                     if let Ok(cf) = p::decode(cb) {
@@ -7023,6 +8175,8 @@ pub async fn finder_action_guarded<F: Fn() -> Result<()>>(
                         }
                     }
                 }
+                last_buffer_base64 = opt_bytes(&f, 4)?.filter(|b| !b.is_empty()).map(|b| STANDARD.encode(b));
+                has_more = opt_u32(&f, 7)?.unwrap_or(0) != 0 && last_buffer_base64.is_some();
             } else if op_dec == "user_page" {
                 for ob in repeated_bytes(&f, 2) {
                     if let Some(feed) = decode_finder_object(ob) {
@@ -8197,6 +9351,1160 @@ pub async fn create_migration_pc_server_session<F: Fn() -> Result<()>>(
     .await
 }
 
+// ============================================================================
+// 8. TopStory / 看一看 (mmwebrecommend / searchrecommendflow / findertopstoryflow)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TopStoryCommentItem {
+    pub comment_id: String,
+    pub nickname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub like_count: u32,
+    #[serde(default)]
+    pub is_liked: bool,
+    #[serde(default)]
+    pub is_mine: bool,
+    #[serde(default)]
+    pub create_time: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TopStoryItem {
+    pub doc_id: String,
+    pub title: String,
+    pub summary: String,
+    pub url: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thumb_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_time: Option<String>,
+    #[serde(default)]
+    pub wow_count: u32,
+    #[serde(default)]
+    pub comment_count: u32,
+    #[serde(default)]
+    pub is_wow: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub friend_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub friend_avatars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend_comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_label: Option<String>,
+    pub item_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_buffer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finder_feed: Option<FinderFeedSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<TopStoryCommentItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TopStoryReply {
+    pub items: Vec<TopStoryItem>,
+    #[serde(default)]
+    pub next_offset: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_buffer_base64: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<TopStoryCommentItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_usernames: Vec<String>,
+    #[serde(default)]
+    pub block_version: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TopStoryActionInput<'a> {
+    pub op: &'a str,
+    pub channel: Option<&'a str>,
+    pub offset: Option<u32>,
+    pub last_buffer_base64: Option<&'a str>,
+    pub doc_id: Option<&'a str>,
+    pub doc_url: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub content: Option<&'a str>,
+    pub object_buffer: Option<&'a str>,
+    pub comment_id: Option<&'a str>,
+    pub reply_id: Option<&'a str>,
+    pub sub_reply_id: Option<&'a str>,
+    pub usernames: &'a [String],
+    pub block_type: Option<u32>,
+    pub version: Option<u64>,
+    pub action: Option<u32>,
+    pub op_type: Option<u32>,
+    pub scene: Option<u32>,
+}
+
+pub fn encode_web_recommend_request(
+    offset: u32,
+    channel_id: u32,
+    scene: u32,
+    count: u32,
+    search_id: &str,
+    session_id: &str,
+) -> Result<Vec<u8>> {
+    // WebRecommendRequest (WeChat 8.0.81):
+    // 1=offset, 2=h5Version, 3=isHomePage, 6=scene, 7=searchId, 8=sceneActionType,
+    // 9=displayPattern, 10=extReqParams, 11=sessionId, 13=channelId, 21=count, 22=isFromClient
+    let kv_net = encode_comm_kv_str("netType", "wifi")?;
+    let kv_font = encode_comm_kv_str("fontSize", "1.000")?;
+    let mut parts = vec![
+        p::uint(1, u64::from(offset)),
+        p::uint(2, u64::from(WEB_SEARCH_CLI_VERSION)),
+        p::uint(3, if offset == 0 { 1 } else { 0 }),
+        p::uint(6, u64::from(scene)),
+    ];
+    if !search_id.is_empty() {
+        parts.push(p::bytes(7, search_id.as_bytes()));
+    }
+    parts.push(p::uint(8, 1));
+    parts.push(p::uint(9, 2));
+    parts.push(p::bytes(10, &kv_net));
+    parts.push(p::bytes(10, &kv_font));
+    if !session_id.is_empty() {
+        parts.push(p::bytes(11, session_id.as_bytes()));
+    }
+    parts.push(p::uint(13, u64::from(channel_id)));
+    parts.push(p::uint(21, u64::from(count.clamp(1, 30))));
+    parts.push(boolean(22, true));
+    p::message(&parts)
+}
+
+fn push_unique_topstory_item(items: &mut Vec<TopStoryItem>, item: TopStoryItem) {
+    if item.title.trim().is_empty() || items.len() >= 60 {
+        return;
+    }
+    if items.iter().any(|existing| {
+        (!item.doc_id.is_empty() && existing.doc_id == item.doc_id)
+            || (!item.url.is_empty() && existing.url == item.url && existing.title == item.title)
+    }) {
+        return;
+    }
+    items.push(item);
+}
+
+fn extract_topstory_json_depth(
+    val: &serde_json::Value,
+    default_type: &str,
+    items: &mut Vec<TopStoryItem>,
+    depth: u8,
+) {
+    if depth > 10 || items.len() >= 60 {
+        return;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if (t.starts_with('{') || t.starts_with('[')) && t.len() > 2 {
+                if let Ok(inner) = serde_json::from_str::<serde_json::Value>(t) {
+                    extract_topstory_json_depth(&inner, default_type, items, depth + 1);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for entry in arr.iter().take(60) {
+                extract_topstory_json_depth(entry, default_type, items, depth + 1);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            let title = clean_search_html(
+                json_str_any(obj, &["title", "docTitle", "doc_title", "name"]).unwrap_or(""),
+            );
+            let url = json_str_any(
+                obj,
+                &["docUrl", "doc_url", "url", "jumpUrl", "jump_url", "shareUrl", "contentUrl", "h5Url"],
+            )
+            .unwrap_or("");
+            let doc_id = json_str_any(obj, &["docId", "doc_id", "id", "itemId", "articleId"])
+                .unwrap_or("")
+                .to_owned();
+            if !title.is_empty() && (!url.is_empty() || !doc_id.is_empty()) {
+                let summary = clean_search_html(
+                    json_str_any(obj, &["digest", "summary", "desc", "description", "recommendReason", "reason"]).unwrap_or(""),
+                );
+                let source = clean_search_html(
+                    json_str_any(obj, &["source", "nickName", "nickname", "author", "bizName", "accountName"]).unwrap_or("微信看一看"),
+                );
+                let source_avatar = non_empty_http_url(
+                    json_str_any(obj, &["sourceIcon", "headImgUrl", "headimgurl", "avatarUrl"]).map(str::to_owned),
+                );
+                let mut thumb_urls = Vec::new();
+                if let Some(u) = non_empty_http_url(
+                    json_str_any(obj, &["thumbUrl", "thumb_url", "coverUrl", "cover_url", "imgUrl", "picUrl"]).map(str::to_owned),
+                ) {
+                    thumb_urls.push(u);
+                }
+                for k in ["thumbUrls", "imgUrls", "pics", "imageList"] {
+                    if let Some(arr) = obj.get(k).and_then(|v| v.as_array()) {
+                        for e in arr.iter().take(4) {
+                            let cand = e
+                                .as_str()
+                                .or_else(|| e.get("url").and_then(|x| x.as_str()))
+                                .or_else(|| e.get("thumbUrl").and_then(|x| x.as_str()))
+                                .map(str::to_owned);
+                            if let Some(u) = non_empty_http_url(cand) {
+                                if !thumb_urls.contains(&u) {
+                                    thumb_urls.push(u);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut friend_names = Vec::new();
+                let mut friend_avatars = Vec::new();
+                let mut friend_comment = json_str_any(obj, &["friendComment", "colikeWording", "commentWording"])
+                    .map(clean_search_html)
+                    .filter(|s| !s.is_empty());
+                for fk in ["friendList", "colikeUsers", "wowFriends", "friends"] {
+                    if let Some(arr) = obj.get(fk).and_then(|v| v.as_array()) {
+                        for f in arr.iter().take(6) {
+                            if let Some(n) = f.get("nickName").or_else(|| f.get("nickname")).or_else(|| f.get("name")).and_then(|x| x.as_str()) {
+                                let cn = clean_search_html(n);
+                                if !cn.is_empty() && !friend_names.contains(&cn) {
+                                    friend_names.push(cn);
+                                }
+                            }
+                            if let Some(av) = non_empty_http_url(
+                                f.get("headImgUrl").or_else(|| f.get("avatarUrl")).and_then(|x| x.as_str()).map(str::to_owned),
+                            ) {
+                                if !friend_avatars.contains(&av) {
+                                    friend_avatars.push(av);
+                                }
+                            }
+                            if friend_comment.is_none() {
+                                friend_comment = f
+                                    .get("comment")
+                                    .or_else(|| f.get("wording"))
+                                    .and_then(|x| x.as_str())
+                                    .map(clean_search_html)
+                                    .filter(|s| !s.is_empty());
+                            }
+                        }
+                    }
+                }
+                let is_wow = obj.get("isColike").or_else(|| obj.get("isWow")).or_else(|| obj.get("hasColike")).and_then(|x| x.as_bool()).unwrap_or(false)
+                    || obj.get("colikeFlag").and_then(|x| x.as_u64()).unwrap_or(0) != 0;
+                let object_buffer = json_str_any(obj, &["objectBuffer", "byPass", "bypass", "extInfo"]).map(str::to_owned);
+                let tag_label = json_str_any(obj, &["tag", "tagText", "hotWording", "reason"]).map(clean_search_html).filter(|s| !s.is_empty());
+                let publish_time = json_str_any(obj, &["date", "pubTime", "publishTime", "timeStr"]).map(str::to_owned);
+                let wow_count = json_u32_any(obj, &["wowCount", "colikeCount", "likeCount", "praiseCount"]).unwrap_or(0);
+                let comment_count = json_u32_any(obj, &["commentCount", "replyCount"]).unwrap_or(0);
+                let mut embedded_comments = Vec::new();
+                extract_topstory_comments_map(obj, &mut embedded_comments, 0);
+                push_unique_topstory_item(
+                    items,
+                    TopStoryItem {
+                        doc_id: if doc_id.is_empty() { url.to_owned() } else { doc_id },
+                        title,
+                        summary,
+                        url: url.to_owned(),
+                        source: if source.is_empty() { "微信看一看".into() } else { source },
+                        source_avatar,
+                        thumb_urls,
+                        publish_time,
+                        wow_count,
+                        comment_count,
+                        is_wow,
+                        friend_names,
+                        friend_avatars,
+                        friend_comment,
+                        tag_label,
+                        item_type: default_type.to_owned(),
+                        object_buffer,
+                        finder_feed: None,
+                        comments: embedded_comments,
+                    },
+                );
+            }
+            for (_, child) in obj.iter() {
+                if matches!(child, serde_json::Value::Object(_) | serde_json::Value::Array(_) | serde_json::Value::String(_)) {
+                    extract_topstory_json_depth(child, default_type, items, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn decode_web_recommend_response(raw: &[u8]) -> Result<TopStoryReply> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "topstory_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::Ecosystem, &f)?;
+    let next_offset = opt_u32(&f, 3)?.unwrap_or(0);
+    let mut items = Vec::new();
+    if let Some(json_str) = opt_str(&f, 4)? {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str.trim()) {
+            extract_topstory_json_depth(&val, "article", &mut items, 0);
+        }
+    }
+    let has_more = next_offset > 0 && !items.is_empty();
+    Ok(TopStoryReply {
+        items,
+        next_offset,
+        last_buffer_base64: None,
+        has_more,
+        message: None,
+        ..Default::default()
+    })
+}
+
+fn extract_topstory_comments_json(val: &serde_json::Value, out: &mut Vec<TopStoryCommentItem>, depth: u8) {
+    if depth > 4 || out.len() >= 60 {
+        return;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if (t.starts_with('{') || t.starts_with('[')) && t.len() <= 200_000 {
+                if let Ok(inner) = serde_json::from_str::<serde_json::Value>(t) {
+                    extract_topstory_comments_json(&inner, out, depth + 1);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                extract_topstory_comments_json(v, out, depth + 1);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            extract_topstory_comments_map(obj, out, depth);
+        }
+        _ => {}
+    }
+}
+
+fn extract_topstory_comments_map(obj: &serde_json::Map<String, serde_json::Value>, out: &mut Vec<TopStoryCommentItem>, depth: u8) {
+    if depth > 4 || out.len() >= 60 {
+        return;
+    }
+    for key in ["comments", "commentList", "replyList", "hotCommentList", "friendCommentList"] {
+        if let Some(arr) = obj.get(key).and_then(|x| x.as_array()) {
+            for c in arr {
+                let Some(cm) = c.as_object() else { continue };
+                let content = json_str_any(cm, &["content", "comment", "text", "wording"])
+                    .map(clean_search_html)
+                    .unwrap_or_default();
+                if content.is_empty() {
+                    continue;
+                }
+                let comment_id = json_str_any(cm, &["commentId", "replyId", "id"])
+                    .unwrap_or("")
+                    .to_owned();
+                let nickname = json_str_any(cm, &["nickName", "nickname", "userName", "authorName"])
+                    .map(clean_search_html)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "微信朋友".into());
+                let avatar_url = json_str_any(cm, &["headImgUrl", "headUrl", "avatar", "avatarUrl"])
+                    .map(str::to_owned)
+                    .and_then(|s| non_empty_http_url(Some(s)));
+                let reply_to = json_str_any(cm, &["replyNickName", "toNickName", "replyTo"])
+                    .map(clean_search_html)
+                    .filter(|s| !s.is_empty());
+                let like_count = json_u32_any(cm, &["likeCount", "praiseCount", "likeNum"]).unwrap_or(0);
+                let is_liked = cm.get("isLiked").or_else(|| cm.get("isPraise")).and_then(|x| x.as_bool()).unwrap_or(false)
+                    || cm.get("likeFlag").and_then(|x| x.as_u64()).unwrap_or(0) != 0;
+                let is_mine = cm.get("isSelf").or_else(|| cm.get("isMine")).and_then(|x| x.as_bool()).unwrap_or(false);
+                let create_time = json_u32_any(cm, &["createTime", "time", "publishTime"]).unwrap_or(0);
+                let id_final = if comment_id.is_empty() {
+                    format!("tc_{}_{}", out.len(), content.len())
+                } else {
+                    comment_id
+                };
+                if !out.iter().any(|x| x.comment_id == id_final && x.content == content) {
+                    out.push(TopStoryCommentItem {
+                        comment_id: id_final,
+                        nickname,
+                        avatar_url,
+                        content,
+                        reply_to,
+                        like_count,
+                        is_liked,
+                        is_mine,
+                        create_time,
+                    });
+                }
+            }
+        }
+    }
+    for (_, child) in obj.iter() {
+        if matches!(child, serde_json::Value::Object(_) | serde_json::Value::Array(_)) {
+            extract_topstory_comments_json(child, out, depth + 1);
+        }
+    }
+}
+
+pub fn encode_recommend_feeds_v2_req(
+    state: &AccountState,
+    ios: bool,
+    scene: u32,
+    buf: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    // WeChat 8.0.81 GetRecommendFeedsReq (CGI 4326):
+    // 1=baseRequest, 2=scene, 3=buffer
+    let mut fields = vec![
+        p::bytes(1, &base_req_for(state, ios)?),
+        p::uint(2, u64::from(scene.max(1))),
+    ];
+    if let Some(b) = buf.filter(|x| !x.is_empty()) {
+        fields.push(p::bytes(3, b));
+    }
+    p::message(&fields)
+}
+
+pub fn decode_recommend_feeds_v2_resp(raw: &[u8]) -> Result<TopStoryReply> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "biz_recommend_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::Ecosystem, &f)?;
+    let mut items = Vec::new();
+    for card_raw in repeated_bytes(&f, 2) {
+        let Ok(cf) = p::decode(card_raw) else { continue };
+        let card_wording = opt_str(&cf, 9).ok().flatten().map(|s| clean_search_html(&s)).filter(|s| !s.is_empty());
+        let card_tag = p::optional_data(&cf, 10)
+            .ok()
+            .flatten()
+            .and_then(|tb| p::decode(tb).ok())
+            .and_then(|tf| opt_str(&tf, 1).ok().flatten())
+            .map(|s| clean_search_html(&s))
+            .filter(|s| !s.is_empty());
+        let card_avatars: Vec<String> = repeated_bytes(&cf, 12)
+            .into_iter()
+            .filter_map(|b| std::str::from_utf8(b).ok())
+            .filter_map(|s| non_empty_http_url(Some(s.to_owned())))
+            .collect();
+        let canvas_buf = opt_str(&cf, 13).ok().flatten().filter(|s| !s.is_empty());
+        let card_id = opt_str(&cf, 5).ok().flatten().unwrap_or_default();
+
+        for item_raw in repeated_bytes(&cf, 2) {
+            let Ok(itf) = p::decode(item_raw) else { continue };
+            let (biz_user, biz_nick, biz_icon) = p::optional_data(&itf, 1)
+                .ok()
+                .flatten()
+                .and_then(|bb| p::decode(bb).ok())
+                .map(|bf| {
+                    (
+                        opt_str(&bf, 1).ok().flatten().unwrap_or_default(),
+                        opt_str(&bf, 2).ok().flatten().unwrap_or_default(),
+                        non_empty_http_url(opt_str(&bf, 3).ok().flatten()),
+                    )
+                })
+                .unwrap_or_default();
+            let Some(im_raw) = opt_bytes(&itf, 2).ok().flatten() else { continue };
+            let Ok(imf) = p::decode(im_raw) else { continue };
+            let title = clean_search_html(&opt_str(&imf, 1).ok().flatten().unwrap_or_default());
+            let digest = clean_search_html(&opt_str(&imf, 2).ok().flatten().unwrap_or_default());
+            let content_url = opt_str(&imf, 3).ok().flatten().unwrap_or_default();
+            let mut thumbs = Vec::new();
+            for t_tag in [4u32, 5, 6] {
+                if let Some(u) = non_empty_http_url(opt_str(&imf, t_tag).ok().flatten()) {
+                    if !thumbs.contains(&u) {
+                        thumbs.push(u);
+                    }
+                }
+            }
+            if let Ok(Some(pic_raw)) = p::optional_data(&imf, 11) {
+                if let Ok(pf) = p::decode(pic_raw) {
+                    for pb in repeated_bytes(&pf, 2) {
+                        if let Ok(ps) = std::str::from_utf8(pb) {
+                            if let Some(u) = non_empty_http_url(Some(ps.to_owned())) {
+                                if !thumbs.contains(&u) {
+                                    thumbs.push(u);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if title.is_empty() {
+                continue;
+            }
+            let item_wording = opt_str(&itf, 6).ok().flatten().map(|s| clean_search_html(&s)).filter(|s| !s.is_empty());
+            let item_tag = p::optional_data(&itf, 8)
+                .ok()
+                .flatten()
+                .and_then(|tb| p::decode(tb).ok())
+                .and_then(|tf| opt_str(&tf, 1).ok().flatten())
+                .map(|s| clean_search_html(&s))
+                .filter(|s| !s.is_empty());
+            let item_canvas = opt_str(&itf, 10).ok().flatten().filter(|s| !s.is_empty());
+            let create_time = opt_u32(&imf, 8).ok().flatten().unwrap_or(0);
+            let show_type = opt_u32(&imf, 7).ok().flatten().unwrap_or(0);
+            let source = if !biz_nick.is_empty() {
+                biz_nick
+            } else if !biz_user.is_empty() {
+                biz_user
+            } else {
+                "公众号精选".into()
+            };
+            let doc_id = if !content_url.is_empty() {
+                content_url.clone()
+            } else if !card_id.is_empty() {
+                card_id.clone()
+            } else {
+                title.clone()
+            };
+            push_unique_topstory_item(
+                &mut items,
+                TopStoryItem {
+                    doc_id,
+                    title,
+                    summary: if !digest.is_empty() { digest } else { item_wording.or_else(|| card_wording.clone()).unwrap_or_default() },
+                    url: content_url,
+                    source,
+                    source_avatar: biz_icon,
+                    thumb_urls: thumbs,
+                    publish_time: (create_time > 0).then(|| create_time.to_string()),
+                    friend_avatars: card_avatars.clone(),
+                    tag_label: item_tag.or_else(|| card_tag.clone()).or_else(|| Some("公众号精选".into())),
+                    item_type: if show_type == 5 { "video".into() } else { "article".into() },
+                    object_buffer: item_canvas.or_else(|| canvas_buf.clone()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let next_buf = opt_bytes(&f, 5)?.filter(|b| !b.is_empty()).map(|b| STANDARD.encode(b));
+    let has_more = next_buf.is_some() && !items.is_empty();
+    Ok(TopStoryReply {
+        items,
+        next_offset: 0,
+        last_buffer_base64: next_buf,
+        has_more,
+        message: None,
+        ..Default::default()
+    })
+}
+
+pub fn encode_get_colike_block_list_req(block_type: u32, offset: u32, version: u64) -> Result<Vec<u8>> {
+    // WeChat 8.0.81 GetColikeBlockListRequest (CGI 2748):
+    // 1=type (1=hide/不看他, 3=block/不让他看), 2=offset, 3=version
+    p::message(&[
+        p::uint(1, u64::from(block_type)),
+        p::uint(2, u64::from(offset)),
+        p::uint(3, version),
+    ])
+}
+
+pub fn decode_get_colike_block_list_resp(raw: &[u8]) -> Result<(Vec<String>, bool, u64, u32)> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "colike_block_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::Ecosystem, &f)?;
+    let mut usernames = Vec::new();
+    for ib in repeated_bytes(&f, 2) {
+        if let Ok(it) = p::decode(ib) {
+            if let Some(u) = opt_str(&it, 1)?.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+                if !usernames.contains(&u) {
+                    usernames.push(u);
+                }
+            }
+        }
+    }
+    let continue_flag = opt_u32(&f, 3)?.unwrap_or(0) != 0;
+    let version = opt_u64(&f, 6)?.unwrap_or(0);
+    let next_offset = opt_u32(&f, 7)?.unwrap_or(usernames.len() as u32);
+    Ok((usernames, continue_flag, version, next_offset))
+}
+
+pub fn encode_colike_block_req(action: u32, usernames: &[String]) -> Result<Vec<u8>> {
+    // WeChat 8.0.81 ColikeBlockRequest (CGI 2859):
+    // 1=repeated ColikeBlockRequest_Item (1=action, 2=username)
+    let mut items = Vec::new();
+    for raw in usernames {
+        let u = raw.trim();
+        if u.is_empty() {
+            continue;
+        }
+        let item = p::message(&[p::uint(1, u64::from(action)), p::bytes(2, u.as_bytes())])?;
+        items.push(p::bytes(1, &item));
+    }
+    ensure!(!items.is_empty(), "missing_colike_usernames");
+    p::message(&items)
+}
+
+pub fn encode_search_recommend_flow_req(
+    base_req: &[u8],
+    scene: u32,
+    last_buf: Option<&[u8]>,
+    direction: u32,
+) -> Result<Vec<u8>> {
+    // SearchRecommendFlowReq (CGI 8325): 1=baseRequest, 2=scene, 4=lastBuffer, 5=direction
+    let mut fields = vec![
+        p::bytes(1, base_req),
+        p::uint(2, u64::from(scene)),
+        p::uint(5, u64::from(direction)),
+    ];
+    if let Some(lb) = last_buf.filter(|b| !b.is_empty()) {
+        fields.push(p::bytes(4, lb));
+    }
+    p::message(&fields)
+}
+
+pub fn decode_search_recommend_flow_resp(raw: &[u8]) -> Result<TopStoryReply> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "topstory_flow_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::Ecosystem, &f)?;
+    let mut items = Vec::new();
+    for ib in repeated_bytes(&f, 2) {
+        let Ok(it) = p::decode(ib) else { continue };
+        let item_id = opt_str(&it, 6).ok().flatten().unwrap_or_default();
+        let top_text = opt_str(&it, 5).ok().flatten().filter(|s| !s.trim().is_empty());
+        let tail_text = opt_str(&it, 4).ok().flatten().filter(|s| !s.trim().is_empty());
+        let ext_info = opt_str(&it, 7).ok().flatten();
+        // LiteAppInfo -> ArticleInfo (tag 2 -> tag 3: 1=url, 2=title, 3=nickname)
+        if let Ok(Some(lb)) = p::optional_data(&it, 2) {
+            if let Ok(lf) = p::decode(lb) {
+                if let Ok(Some(ab)) = p::optional_data(&lf, 3) {
+                    if let Ok(af) = p::decode(ab) {
+                        let url = opt_str(&af, 1).ok().flatten().unwrap_or_default();
+                        let title = clean_search_html(&opt_str(&af, 2).ok().flatten().unwrap_or_default());
+                        let nick = clean_search_html(&opt_str(&af, 3).ok().flatten().unwrap_or_default());
+                        if !title.is_empty() {
+                            push_unique_topstory_item(
+                                &mut items,
+                                TopStoryItem {
+                                    doc_id: if item_id.is_empty() { url.clone() } else { item_id.clone() },
+                                    title,
+                                    summary: tail_text.clone().unwrap_or_default(),
+                                    url,
+                                    source: if nick.is_empty() { "微信看一看".into() } else { nick },
+                                    tag_label: top_text.clone(),
+                                    item_type: "article".into(),
+                                    object_buffer: ext_info.clone(),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // FinderInfo (tag 1: 1=exportId, 2=extInfo)
+        if let Ok(Some(fb)) = p::optional_data(&it, 1) {
+            if let Ok(ff) = p::decode(fb) {
+                let export_id = opt_str(&ff, 1).ok().flatten().unwrap_or_default();
+                let ext = opt_str(&ff, 2).ok().flatten().unwrap_or_default();
+                let mut title = String::new();
+                let mut nick = String::new();
+                let mut cover = None;
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(ext.trim()) {
+                    extract_topstory_json_depth(&val, "video", &mut items, 0);
+                    title = val.get("title").or_else(|| val.get("description")).and_then(|x| x.as_str()).unwrap_or("").to_owned();
+                    nick = val.get("nickname").and_then(|x| x.as_str()).unwrap_or("").to_owned();
+                    cover = non_empty_http_url(val.get("coverUrl").and_then(|x| x.as_str()).map(str::to_owned));
+                }
+                if !export_id.is_empty() && !title.is_empty() {
+                    push_unique_topstory_item(
+                        &mut items,
+                        TopStoryItem {
+                            doc_id: if item_id.is_empty() { export_id } else { item_id },
+                            title: clean_search_html(&title),
+                            summary: tail_text.unwrap_or_default(),
+                            url: String::new(),
+                            source: if nick.is_empty() { "视频号".into() } else { nick },
+                            thumb_urls: cover.into_iter().collect(),
+                            tag_label: top_text,
+                            item_type: "video".into(),
+                            object_buffer: Some(ext),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let last_buf = opt_bytes(&f, 3)?.filter(|b| !b.is_empty()).map(|b| STANDARD.encode(b));
+    let has_more = opt_u32(&f, 4)?.unwrap_or(0) != 0 && last_buf.is_some();
+    Ok(TopStoryReply {
+        items,
+        next_offset: 0,
+        last_buffer_base64: last_buf,
+        has_more,
+        message: None,
+        ..Default::default()
+    })
+}
+
+pub fn encode_finder_topstory_flow_req(
+    state: &AccountState,
+    ios: bool,
+    last_buf: Option<&[u8]>,
+    pull_type: u32,
+    tab_type: u32,
+) -> Result<Vec<u8>> {
+    // FinderTopStoryFlowReq (CGI 7017):
+    // 1=baseRequest, 2=finderBasereq, 3=lastBuffer, 6=pullType, 11=tabType
+    let fbase = encode_finder_base_req(138)?;
+    let mut fields = vec![
+        p::bytes(1, &base_req_for(state, ios)?),
+        p::bytes(2, &fbase),
+        p::uint(6, u64::from(pull_type)),
+        p::uint(11, u64::from(tab_type)),
+    ];
+    if let Some(lb) = last_buf.filter(|b| !b.is_empty()) {
+        fields.push(p::bytes(3, lb));
+    }
+    p::message(&fields)
+}
+
+pub fn decode_finder_topstory_flow_resp(raw: &[u8]) -> Result<TopStoryReply> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "finder_topstory_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::Ecosystem, &f)?;
+    let mut items = Vec::new();
+    for ob in repeated_bytes(&f, 2) {
+        if let Some(feed) = decode_finder_object(ob) {
+            let title = if !feed.description.is_empty() {
+                feed.description.clone()
+            } else {
+                feed.nickname.clone()
+            };
+            let url = feed.media_url.clone().or_else(|| feed.cover_url.clone()).unwrap_or_default();
+            push_unique_topstory_item(
+                &mut items,
+                TopStoryItem {
+                    doc_id: feed.object_id.clone(),
+                    title,
+                    summary: format!("{} · 点赞 {} · 评论 {}", feed.nickname, feed.like_count, feed.comment_count),
+                    url,
+                    source: if feed.nickname.is_empty() { "视频号".into() } else { feed.nickname.clone() },
+                    source_avatar: feed.avatar_url.clone(),
+                    thumb_urls: feed.cover_url.clone().into_iter().collect(),
+                    wow_count: feed.like_count,
+                    comment_count: feed.comment_count,
+                    is_wow: feed.liked_by_me,
+                    item_type: "video".into(),
+                    finder_feed: Some(feed),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let last_buf = opt_bytes(&f, 3)?.filter(|b| !b.is_empty()).map(|b| STANDARD.encode(b));
+    let has_more = opt_u32(&f, 4)?.unwrap_or(0) != 0 && last_buf.is_some();
+    Ok(TopStoryReply {
+        items,
+        next_offset: 0,
+        last_buffer_base64: last_buf,
+        has_more,
+        message: None,
+        ..Default::default()
+    })
+}
+
+pub async fn topstory_action_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    input: TopStoryActionInput<'_>,
+    before_submit: F,
+) -> Result<TopStoryReply> {
+    let op = input.op.trim();
+    let offset = input.offset.unwrap_or(0);
+    let last_buf = input
+        .last_buffer_base64
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| STANDARD.decode(s).ok())
+        .filter(|b| !b.is_empty());
+    let ts = wechat_protocol::wire::unix_time().unwrap_or(1);
+    let search_id = format!("ts-{ts}-{offset}");
+    let session_id = format!("tss-{ts}");
+
+    match op {
+        "video" | "videos" => {
+            let lb_clone = last_buf.clone();
+            let pull_type = if last_buf.is_some() { 2 } else { 0 };
+            let mut reply = call_cgi_with_ios_fallback(
+                rpc,
+                move |state, ios| {
+                    let req = encode_finder_topstory_flow_req(state, ios, lb_clone.as_deref(), pull_type, 0)?;
+                    Ok((TOPSTORY_FINDER_FLOW_CGI, Cow::Borrowed(TOPSTORY_FINDER_FLOW_PATH), req))
+                },
+                |_, raw| decode_finder_topstory_flow_resp(raw),
+                &before_submit,
+            )
+            .await
+            .unwrap_or_default();
+            if reply.items.is_empty() {
+                if let Ok(flow) = call_cgi_ios_first(
+                    rpc,
+                    move |state, ios| {
+                        let req = encode_search_recommend_flow_req(&base_req_for(state, ios)?, 53, last_buf.as_deref(), 1)?;
+                        Ok((TOPSTORY_RECOMMEND_FLOW_CGI, Cow::Borrowed(TOPSTORY_RECOMMEND_FLOW_PATH), req))
+                    },
+                    |_, raw| decode_search_recommend_flow_resp(raw),
+                    &before_submit,
+                )
+                .await
+                {
+                    for item in flow.items {
+                        push_unique_topstory_item(&mut reply.items, item);
+                    }
+                    if reply.last_buffer_base64.is_none() {
+                        reply.last_buffer_base64 = flow.last_buffer_base64;
+                        reply.has_more = flow.has_more;
+                    }
+                }
+            }
+            Ok(reply)
+        }
+        "biz_recommend" => {
+            let lb = last_buf.clone();
+            call_cgi_ios_first(
+                rpc,
+                move |state, ios| {
+                    let req = encode_recommend_feeds_v2_req(state, ios, 1, lb.as_deref())?;
+                    Ok((TOPSTORY_BIZ_RECOMMEND_CGI, Cow::Borrowed(TOPSTORY_BIZ_RECOMMEND_PATH), req))
+                },
+                |_, raw| decode_recommend_feeds_v2_resp(raw),
+                &before_submit,
+            )
+            .await
+        }
+        "friends" | "recommend" | "feed" => {
+            let is_friends = op == "friends";
+            let candidates: &[(u32, u32)] = if is_friends {
+                &[(100202, 21), (200, 21), (100202, 22)]
+            } else {
+                &[(100201, 21), (100, 21), (110, 21)]
+            };
+            let mut merged = TopStoryReply::default();
+            let mut last_err: Option<anyhow::Error> = None;
+            for &(channel_id, scene) in candidates {
+                let sid = search_id.clone();
+                let sess = session_id.clone();
+                match call_cgi_ios_first(
+                    rpc,
+                    move |_, _| {
+                        let req = encode_web_recommend_request(offset, channel_id, scene, 15, &sid, &sess)?;
+                        Ok((TOPSTORY_WEB_RECOMMEND_CGI, Cow::Borrowed(TOPSTORY_WEB_RECOMMEND_PATH), req))
+                    },
+                    |_, raw| decode_web_recommend_response(raw),
+                    &before_submit,
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        for item in resp.items {
+                            push_unique_topstory_item(&mut merged.items, item);
+                        }
+                        merged.next_offset = resp.next_offset.max(offset.saturating_add(15));
+                        merged.has_more = resp.has_more || !merged.items.is_empty();
+                        if !merged.items.is_empty() {
+                            break;
+                        }
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if merged.items.is_empty() {
+                let lb = last_buf.clone();
+                let flow_scene = if is_friends { 103 } else { 53 };
+                if let Ok(flow) = call_cgi_ios_first(
+                    rpc,
+                    move |state, ios| {
+                        let req = encode_search_recommend_flow_req(&base_req_for(state, ios)?, flow_scene, lb.as_deref(), 1)?;
+                        Ok((TOPSTORY_RECOMMEND_FLOW_CGI, Cow::Borrowed(TOPSTORY_RECOMMEND_FLOW_PATH), req))
+                    },
+                    |_, raw| decode_search_recommend_flow_resp(raw),
+                    &before_submit,
+                )
+                .await
+                {
+                    for item in flow.items {
+                        push_unique_topstory_item(&mut merged.items, item);
+                    }
+                    merged.last_buffer_base64 = flow.last_buffer_base64;
+                    merged.has_more = flow.has_more;
+                }
+            }
+            if merged.items.is_empty() && !is_friends {
+                let lb = last_buf.clone();
+                if let Ok(biz) = call_cgi_ios_first(
+                    rpc,
+                    move |state, ios| {
+                        let req = encode_recommend_feeds_v2_req(state, ios, 1, lb.as_deref())?;
+                        Ok((TOPSTORY_BIZ_RECOMMEND_CGI, Cow::Borrowed(TOPSTORY_BIZ_RECOMMEND_PATH), req))
+                    },
+                    |_, raw| decode_recommend_feeds_v2_resp(raw),
+                    &before_submit,
+                )
+                .await
+                {
+                    for item in biz.items {
+                        push_unique_topstory_item(&mut merged.items, item);
+                    }
+                    merged.last_buffer_base64 = biz.last_buffer_base64;
+                    merged.has_more = biz.has_more;
+                }
+            }
+            if merged.items.is_empty() {
+                if let Some(err) = last_err {
+                    return Err(err);
+                }
+            }
+            Ok(merged)
+        }
+        "wow" => {
+            let doc_id = input.doc_id.unwrap_or("").trim().to_owned();
+            let obj_buf = input.object_buffer.unwrap_or("").trim().to_owned();
+            let doc_url = input.doc_url.unwrap_or("").trim().to_owned();
+            let title = input.title.unwrap_or("").trim().to_owned();
+            let comment = input.content.unwrap_or("").trim().to_owned();
+            ensure!(!doc_id.is_empty() || !doc_url.is_empty(), "missing_topstory_doc");
+            let req_id = format!("wow-{ts}");
+            let eff_buf = if !obj_buf.is_empty() {
+                obj_buf
+            } else {
+                serde_json::json!({ "docId": doc_id, "docUrl": doc_url, "title": title }).to_string()
+            };
+            call_cgi_ios_first(
+                rpc,
+                move |_, _| {
+                    let req = p::message(&[
+                        p::uint(1, u64::from(ts)),
+                        p::bytes(2, eff_buf.as_bytes()),
+                        p::bytes(3, comment.as_bytes()),
+                        p::bytes(4, req_id.as_bytes()),
+                    ])?;
+                    Ok((TOPSTORY_COLIKE_POST_CGI, Cow::Borrowed(TOPSTORY_COLIKE_POST_PATH), req))
+                },
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::Ecosystem, &f)?;
+                    Ok(TopStoryReply {
+                        message: Some("已同步到看一看「在看」".into()),
+                        ..Default::default()
+                    })
+                },
+                &before_submit,
+            )
+            .await
+        }
+        "comment" => {
+            let doc_id = input.doc_id.unwrap_or("").trim().to_owned();
+            let content = input.content.unwrap_or("").trim().to_owned();
+            let doc_url = input.doc_url.unwrap_or("").trim().to_owned();
+            let title = input.title.unwrap_or("").trim().to_owned();
+            let reply_id = input.reply_id.unwrap_or("").trim().to_owned();
+            let sub_reply_id = input.sub_reply_id.unwrap_or("").trim().to_owned();
+            ensure!(!doc_id.is_empty() && !content.is_empty(), "missing_comment_params");
+            let req_id = format!("tsc-{ts}");
+            let scene = input.scene.unwrap_or(21);
+            call_cgi_ios_first(
+                rpc,
+                move |_, _| {
+                    let mut fields = vec![
+                        p::bytes(1, req_id.as_bytes()),
+                        p::bytes(2, doc_id.as_bytes()),
+                        p::bytes(3, content.as_bytes()),
+                    ];
+                    if !reply_id.is_empty() {
+                        fields.push(p::bytes(4, reply_id.as_bytes()));
+                    }
+                    if !sub_reply_id.is_empty() {
+                        fields.push(p::bytes(5, sub_reply_id.as_bytes()));
+                    }
+                    fields.push(p::bytes(6, doc_url.as_bytes()));
+                    fields.push(p::bytes(7, title.as_bytes()));
+                    fields.push(p::bytes(8, search_id.as_bytes()));
+                    fields.push(p::uint(9, u64::from(scene)));
+                    fields.push(p::uint(13, 1));
+                    let req = p::message(&fields)?;
+                    Ok((TOPSTORY_POST_COMMENT_CGI, Cow::Borrowed(TOPSTORY_POST_COMMENT_PATH), req))
+                },
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::Ecosystem, &f)?;
+                    let comment_id = opt_str(&f, 2).ok().flatten().filter(|s| !s.is_empty());
+                    Ok(TopStoryReply {
+                        message: Some(comment_id.unwrap_or_else(|| "评论已发送".into())),
+                        ..Default::default()
+                    })
+                },
+                &before_submit,
+            )
+            .await
+        }
+        "comment_list" => {
+            let doc_id = input.doc_id.unwrap_or("").trim().to_owned();
+            let doc_url = input.doc_url.unwrap_or("").trim().to_owned();
+            ensure!(!doc_id.is_empty() || !doc_url.is_empty(), "missing_topstory_doc");
+            let mut comments = Vec::new();
+            let sid = search_id.clone();
+            let sess = session_id.clone();
+            if let Ok(raw_reply) = call_cgi_ios_first(
+                rpc,
+                move |_, _| {
+                    let kv_doc = encode_comm_kv_str("docId", &doc_id)?;
+                    let kv_url = encode_comm_kv_str("docUrl", &doc_url)?;
+                    let mut parts = vec![
+                        p::uint(1, u64::from(offset)),
+                        p::uint(2, u64::from(WEB_SEARCH_CLI_VERSION)),
+                        p::uint(6, 21),
+                        p::bytes(7, sid.as_bytes()),
+                        p::uint(8, 1),
+                        p::bytes(10, &kv_doc),
+                        p::bytes(10, &kv_url),
+                        p::bytes(11, sess.as_bytes()),
+                        p::uint(13, 100202),
+                        p::uint(21, 20),
+                        boolean(22, true),
+                    ];
+                    let req = p::message(&parts)?;
+                    Ok((TOPSTORY_WEB_RECOMMEND_CGI, Cow::Borrowed(TOPSTORY_WEB_RECOMMEND_PATH), req))
+                },
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::Ecosystem, &f)?;
+                    let mut out = Vec::new();
+                    if let Some(js) = opt_str(&f, 4)? {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(js.trim()) {
+                            extract_topstory_comments_json(&val, &mut out, 0);
+                        }
+                    }
+                    Ok(out)
+                },
+                &before_submit,
+            )
+            .await
+            {
+                comments = raw_reply;
+            }
+            Ok(TopStoryReply {
+                comments,
+                ..Default::default()
+            })
+        }
+        "get_colike_block_list" => {
+            let block_type = input.block_type.unwrap_or(1);
+            let version = input.version.unwrap_or(0);
+            call_cgi_ios_first(
+                rpc,
+                move |_, _| {
+                    let req = encode_get_colike_block_list_req(block_type, offset, version)?;
+                    Ok((TOPSTORY_GET_COLIKE_BLOCK_LIST_CGI, Cow::Borrowed(TOPSTORY_GET_COLIKE_BLOCK_LIST_PATH), req))
+                },
+                |_, raw| {
+                    let (usernames, has_more, ver, next_off) = decode_get_colike_block_list_resp(raw)?;
+                    Ok(TopStoryReply {
+                        block_usernames: usernames,
+                        block_version: ver,
+                        next_offset: next_off,
+                        has_more,
+                        ..Default::default()
+                    })
+                },
+                &before_submit,
+            )
+            .await
+        }
+        "set_colike_block" => {
+            let action = input.action.unwrap_or(1);
+            let users: Vec<String> = input
+                .usernames
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            ensure!(!users.is_empty(), "missing_colike_usernames");
+            call_cgi_ios_first(
+                rpc,
+                move |_, _| {
+                    let req = encode_colike_block_req(action, &users)?;
+                    Ok((TOPSTORY_COLIKE_BLOCK_CGI, Cow::Borrowed(TOPSTORY_COLIKE_BLOCK_PATH), req))
+                },
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::Ecosystem, &f)?;
+                    Ok(TopStoryReply {
+                        message: Some("看一看隐私名单已更新".into()),
+                        ..Default::default()
+                    })
+                },
+                &before_submit,
+            )
+            .await
+        }
+        "set_comment" => {
+            let doc_id = input.doc_id.unwrap_or("").trim().to_owned();
+            let comment_id = input.comment_id.unwrap_or("").trim().to_owned();
+            ensure!(!doc_id.is_empty() && !comment_id.is_empty(), "missing_set_comment_params");
+            let op_type = input.op_type.unwrap_or(1);
+            let req_id = format!("tssc-{ts}");
+            call_cgi_ios_first(
+                rpc,
+                move |_, _| {
+                    let req = p::message(&[
+                        p::bytes(1, doc_id.as_bytes()),
+                        p::bytes(2, comment_id.as_bytes()),
+                        p::uint(3, u64::from(op_type)),
+                        p::bytes(4, req_id.as_bytes()),
+                        p::uint(6, 21),
+                        p::bytes(7, search_id.as_bytes()),
+                    ])?;
+                    Ok((TOPSTORY_SET_COMMENT_CGI, Cow::Borrowed(TOPSTORY_SET_COMMENT_PATH), req))
+                },
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::Ecosystem, &f)?;
+                    Ok(TopStoryReply {
+                        message: Some("操作成功".into()),
+                        ..Default::default()
+                    })
+                },
+                &before_submit,
+            )
+            .await
+        }
+        "dislike" => {
+            let doc_id = input.doc_id.unwrap_or("").trim().to_owned();
+            if !doc_id.is_empty() {
+                let did = doc_id.clone();
+                let _ = call_cgi_ios_first(
+                    rpc,
+                    move |state, ios| {
+                        let req = p::message(&[
+                            p::bytes(1, &base_req_for(state, ios)?),
+                            p::bytes(2, did.as_bytes()),
+                            p::uint(3, 21),
+                        ])?;
+                        Ok((TOPSTORY_CLOSE_RECOMMEND_CGI, Cow::Borrowed(TOPSTORY_CLOSE_RECOMMEND_PATH), req))
+                    },
+                    |_, raw| {
+                        let f = p::decode(raw)?;
+                        check_base_response(ExtensionService::Ecosystem, &f)?;
+                        Ok(())
+                    },
+                    &before_submit,
+                )
+                .await;
+            }
+            Ok(TopStoryReply {
+                message: Some("已减少此类推荐".into()),
+                ..Default::default()
+            })
+        }
+        _ => anyhow::bail!("unsupported_topstory_op:{op}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9142,10 +11450,10 @@ mod tests {
         assert_eq!(dec.tracks[1].source_desc.as_deref(), Some("晚安好梦"));
         assert_eq!(dec.pending.len(), 2);
         assert_eq!(dec.pending[0].listen_id, "lid_bare");
-        assert_eq!(dec.pending[0].source_desc.as_deref(), Some("朋友B分享"));
+        assert_eq!(dec.pending[0].meta.source_desc.as_deref(), Some("朋友B分享"));
         assert!(dec.pending[0].simple_fallback.is_none());
         assert_eq!(dec.pending[1].listen_id, "lid_simple");
-        assert_eq!(dec.pending[1].source_desc.as_deref(), Some("朋友C分享"));
+        assert_eq!(dec.pending[1].meta.source_desc.as_deref(), Some("朋友C分享"));
         assert_eq!(dec.pending[1].simple_fallback.as_ref().map(|t| t.title.as_str()), Some("稻香"));
 
         // Verify MMListenMusicBaseRequest carries musicGlobalContextBuffer (tag 1) & capability options (tag 3),
@@ -9181,8 +11489,8 @@ mod tests {
         assert_eq!(dec_jump.toast_message.as_deref(), Some("暂无更多推荐"));
         assert_eq!(dec_jump.pending.len(), 1);
         assert_eq!(dec_jump.pending[0].listen_id, "lid_base_4");
-        assert_eq!(dec_jump.pending[0].friend_nickname.as_deref(), Some("小红"));
-        assert_eq!(dec_jump.pending[0].friend_avatar_url.as_deref(), Some("https://wx.qlogo.cn/friend_a.jpg"));
+        assert_eq!(dec_jump.pending[0].meta.friend_nickname.as_deref(), Some("小红"));
+        assert_eq!(dec_jump.pending[0].meta.friend_avatar_url.as_deref(), Some("https://wx.qlogo.cn/friend_a.jpg"));
 
         let cf_jump_sp = p::message(&[
             p::bytes(1, b"lid_jump_sp"),
@@ -9300,5 +11608,197 @@ mod tests {
         assert_eq!(opt_str(&prf, 3).unwrap().as_deref(), Some("wxid_friend"));
         assert_eq!(opt_u32(&prf, 4).unwrap(), None);
         assert_eq!(opt_u32(&prf, 6).unwrap(), Some(1));
+
+        // SnsSearchObjectRequest / Response (CGI 9825)
+        let sns_req = encode_sns_search_object_request(&base_req_for(&st, true).unwrap(), "咖啡", "", "").unwrap();
+        let srf = p::decode(&sns_req).unwrap();
+        assert_eq!(opt_str(&srf, 2).unwrap().as_deref(), Some("咖啡"));
+        let xml = b"<TimelineObject><contentDesc>Weekend coffee</contentDesc><ContentObject><title>Cafe</title><contentUrl>https://example.com/c</contentUrl></ContentObject></TimelineObject>";
+        let env = p::message(&[p::uint(1, xml.len() as u64), p::bytes(2, xml)]).unwrap();
+        let sns_obj = p::message(&[
+            p::uint(1, 1234567890123),
+            p::bytes(2, b"wxid_alice"),
+            p::bytes(3, "Alice".as_bytes()),
+            p::uint(4, 1700000000),
+            p::bytes(5, &env),
+        ])
+        .unwrap();
+        let sns_item = p::message(&[p::bytes(1, &sns_obj)]).unwrap();
+        let sns_resp = p::message(&[p::bytes(1, &base_ok), p::bytes(2, &sns_item)]).unwrap();
+        let dec_sns = decode_sns_search_object_response(&sns_resp).unwrap();
+        assert_eq!(dec_sns.items.len(), 1);
+        assert_eq!(dec_sns.items[0].sns_feed_id.as_deref(), Some("1234567890123"));
+        assert_eq!(dec_sns.items[0].sns_publisher.as_deref(), Some("wxid_alice"));
+        assert_eq!(dec_sns.items[0].title, "Weekend coffee");
+
+        // WxIndex JSON extraction
+        let idx_val = serde_json::json!({
+            "data": [{
+                "title": "AI",
+                "indexValue": 12504321,
+                "dayRate": "+14.2%",
+                "trend": [100, 120, 150, 180],
+                "summary": "微信指数日环比上升"
+            }]
+        });
+        let mut idx_items = Vec::new();
+        let mut idx_sugs = Vec::new();
+        let mut idx_rel = Vec::new();
+        extract_search_json_full(&idx_val, "wxindex", &mut idx_items, &mut idx_sugs, &mut idx_rel);
+        assert_eq!(idx_items.len(), 1);
+        assert_eq!(idx_items[0].item_type.as_deref(), Some("wxindex"));
+        assert_eq!(idx_items[0].index_value, Some(12504321));
+        assert_eq!(idx_items[0].index_day_rate.as_deref(), Some("+14.2%"));
+        assert_eq!(idx_items[0].index_series, vec![100, 120, 150, 180]);
+
+        // TopStory WebRecommendRequest / Response & SearchRecommendFlowReq / Resp
+        let wr_req = encode_web_recommend_request(0, 100202, 21, 15, "ts-1", "tss-1").unwrap();
+        let wrf = p::decode(&wr_req).unwrap();
+        assert_eq!(opt_u32(&wrf, 6).unwrap(), Some(21));
+        assert_eq!(opt_u32(&wrf, 13).unwrap(), Some(100202));
+        let wr_json = serde_json::json!({
+            "data": [{
+                "docId": "doc_1",
+                "title": "TopStory Article",
+                "digest": "Summary text",
+                "docUrl": "https://mp.weixin.qq.com/s/test",
+                "source": "TechDaily",
+                "wowCount": 42,
+                "friendList": [{"nickName": "Bob", "headImgUrl": "https://wx.qlogo.cn/b.jpg"}]
+            }]
+        })
+        .to_string();
+        let wr_resp = p::message(&[p::bytes(1, &base_ok), p::uint(3, 15), p::bytes(4, wr_json.as_bytes())]).unwrap();
+        let dec_wr = decode_web_recommend_response(&wr_resp).unwrap();
+        assert_eq!(dec_wr.items.len(), 1);
+        assert_eq!(dec_wr.items[0].doc_id, "doc_1");
+        assert_eq!(dec_wr.items[0].friend_names, vec!["Bob"]);
+
+        let srf_req = encode_search_recommend_flow_req(&base_req_for(&st, true).unwrap(), 53, None, 1).unwrap();
+        let srff = p::decode(&srf_req).unwrap();
+        assert_eq!(opt_u32(&srff, 2).unwrap(), Some(53));
+        let ft_req = encode_finder_topstory_flow_req(&st, true, None, 0, 0).unwrap();
+        assert_eq!(opt_u32(&p::decode(&ft_req).unwrap(), 11).unwrap(), Some(0));
+
+        // GetRecommendFeedsReq / Resp (CGI 4326)
+        let rfeeds_req = encode_recommend_feeds_v2_req(&st, true, 1, None).unwrap();
+        let rff = p::decode(&rfeeds_req).unwrap();
+        assert_eq!(opt_u32(&rff, 2).unwrap(), Some(1));
+        let biz_info = p::message(&[p::bytes(1, b"gh_tech"), p::bytes(2, "TechBiz".as_bytes())]).unwrap();
+        let item_msg = p::message(&[
+            p::bytes(1, "Weekly Digest".as_bytes()),
+            p::bytes(2, "Summary".as_bytes()),
+            p::bytes(3, b"https://mp.weixin.qq.com/s/biz1"),
+        ])
+        .unwrap();
+        let rec_item = p::message(&[p::bytes(1, &biz_info), p::bytes(2, &item_msg)]).unwrap();
+        let rec_card = p::message(&[p::bytes(2, &rec_item), p::bytes(9, "1 friend read".as_bytes())]).unwrap();
+        let rfeeds_resp = p::message(&[p::bytes(1, &base_ok), p::bytes(2, &rec_card), p::bytes(5, b"buf1")]).unwrap();
+        let dec_rfeeds = decode_recommend_feeds_v2_resp(&rfeeds_resp).unwrap();
+        assert_eq!(dec_rfeeds.items.len(), 1);
+        assert_eq!(dec_rfeeds.items[0].source, "TechBiz");
+        assert!(dec_rfeeds.has_more);
+
+        // Colike block list (CGI 2748 / 2859)
+        let cbl_req = encode_get_colike_block_list_req(1, 0, 42).unwrap();
+        let cblf = p::decode(&cbl_req).unwrap();
+        assert_eq!(opt_u32(&cblf, 1).unwrap(), Some(1));
+        assert_eq!(opt_u64(&cblf, 3).unwrap(), Some(42));
+        let cbl_item = p::message(&[p::bytes(1, b"wxid_hidden")]).unwrap();
+        let cbl_resp = p::message(&[
+            p::bytes(1, &base_ok),
+            p::bytes(2, &cbl_item),
+            p::uint(3, 0),
+            p::uint(6, 99),
+        ])
+        .unwrap();
+        let (hidden_users, cont, ver, _) = decode_get_colike_block_list_resp(&cbl_resp).unwrap();
+        assert_eq!(hidden_users, vec!["wxid_hidden"]);
+        assert!(!cont);
+        assert_eq!(ver, 99);
+        let blk_req = encode_colike_block_req(1, &["wxid_hidden".to_owned()]).unwrap();
+        assert!(opt_bytes(&p::decode(&blk_req).unwrap(), 1).unwrap().is_some());
+
+        // Ting user config & sync (CGI 7324/7183/10541)
+        let ucfg = TingUserConfig {
+            is_personalized_recommend: true,
+            is_auto_play_relate_video: true,
+            is_show_in_dropdown: true,
+            use_sq_url_in_mobile_network: false,
+            is_shared_listen_radio_visible_to_friend: true,
+        };
+        let ucfg_bytes = encode_ting_user_config_msg(&ucfg).unwrap();
+        assert_eq!(decode_ting_user_config_msg(&p::decode(&ucfg_bytes).unwrap()), ucfg);
+        let jump = p::message(&[p::uint(1, 1), p::bytes(2, b"lid_sync_1")]).unwrap();
+        let sync_item = p::message(&[
+            p::bytes(1, b"sync_1"),
+            p::bytes(3, "Morning Mix".as_bytes()),
+            p::bytes(8, &jump),
+        ])
+        .unwrap();
+        let sync_resp = p::message(&[p::bytes(1, &base_ok), p::bytes(2, &sync_item), p::bytes(4, b"sbuf")]).unwrap();
+        let (sync_items, sync_buf) = decode_ting_sync_response(&p::decode(&sync_resp).unwrap());
+        assert_eq!(sync_items.len(), 1);
+        assert_eq!(sync_items[0].listen_id.as_deref(), Some("lid_sync_1"));
+        assert!(sync_buf.is_some());
+
+        // Step 1/4/6 regressions: Finder mediaType==4 + URL normalization, MMListenItem recommendInfo, and DiscoverItem ctx preference.
+        assert_eq!(
+            normalize_finder_cdn_url("http://wxapp.tc.qq.com/video/1.mp4?enc=1"),
+            "https://finder.video.qq.com/video/1.mp4?enc=1"
+        );
+        assert_eq!(
+            join_finder_token("https://finder.video.qq.com/v.mp4", "token=abc"),
+            "https://finder.video.qq.com/v.mp4?token=abc"
+        );
+        assert_eq!(
+            join_finder_token("https://finder.video.qq.com/v.mp4?a=1", "?token=abc"),
+            "https://finder.video.qq.com/v.mp4?a=1&token=abc"
+        );
+        let m_img = p::message(&[
+            p::bytes(1, b"http://wxapp.tc.qq.com/img.jpg"),
+            p::uint(3, 2),
+        ])
+        .unwrap();
+        let m_vid = p::message(&[
+            p::bytes(1, b"http://wxapp.tc.qq.com/v.mp4"),
+            p::uint(3, 4),
+            p::uint(4, 33),
+            p::bytes(12, b"12345678"),
+            p::bytes(13, b"&token=xyz"),
+        ])
+        .unwrap();
+        let fdesc = p::message(&[
+            p::bytes(1, "视频正文".as_bytes()),
+            p::bytes(2, &m_img),
+            p::bytes(2, &m_vid),
+        ])
+        .unwrap();
+        let fobj = p::message(&[
+            p::uint(1, 555666),
+            p::bytes(2, "作者".as_bytes()),
+            p::bytes(4, &fdesc),
+        ])
+        .unwrap();
+        let fdec = decode_finder_object(&fobj).unwrap();
+        assert_eq!(
+            fdec.media_url.as_deref(),
+            Some("https://finder.video.qq.com/v.mp4?token=xyz")
+        );
+        assert_eq!(fdec.decode_key.as_deref(), Some("12345678"));
+        assert_eq!(fdec.duration_secs, 33);
+
+        // MMListenItem tag 3 recommendInfo is preserved during decode_mm_listen_item
+        let litem = p::message(&[
+            p::bytes(1, b"lid_with_rec"),
+            p::bytes(3, &frec),
+            p::bytes(13, "告白气球".as_bytes()),
+            p::bytes(14, "周杰伦".as_bytes()),
+        ])
+        .unwrap();
+        let decoded_li = decode_mm_listen_item(&p::decode(&litem).unwrap()).unwrap();
+        assert_eq!(decoded_li.friend_nickname.as_deref(), Some("小红"));
+        assert_eq!(decoded_li.friend_comment.as_deref(), Some("好听"));
+        assert!(recommend_info_has_server_ctx(Some(&rep_rec)));
     }
 }

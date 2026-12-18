@@ -48,6 +48,7 @@ struct DiscoverTabView: View {
     let native: NativeWorkspace?
     private let discover = DiscoverVisibilityStore.shared
     @State private var showScanner = false
+    @State private var showRadarFriends = false
 
     var body: some View {
         List {
@@ -82,9 +83,18 @@ struct DiscoverTabView: View {
                 }
                 if discover.showTing {
                     NavigationLink {
-                        TingAudioHubPanel(workspace: native)
+                        TingAudioHubPanel(workspace: native, store: store)
                     } label: {
                         TabIconRow(symbol: "headphones", color: TabPalette.red, title: AppLanguage.text("听一听"))
+                    }
+                }
+            }
+            if discover.showWeSee {
+                Section {
+                    NavigationLink {
+                        TopStoryHubPanel(workspace: native, store: store)
+                    } label: {
+                        TabIconRow(symbol: "sparkles", color: TabPalette.yellow, title: AppLanguage.text("看一看"))
                     }
                 }
             }
@@ -106,11 +116,36 @@ struct DiscoverTabView: View {
                     }
                 }
             }
+            if let native {
+                Section {
+                    Button {
+                        showRadarFriends = true
+                    } label: {
+                        TabIconRow(symbol: "dot.radiowaves.left.and.right", color: TabPalette.teal, title: AppLanguage.text("雷达加朋友"))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
         .navigationTitle(AppLanguage.text("发现"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showScanner = true
+                } label: {
+                    Image(systemName: "qrcode.viewfinder")
+                }
+                .accessibilityLabel(AppLanguage.text("扫一扫"))
+            }
+        }
         .sheet(isPresented: $showScanner) {
             UniversalQRScannerSheet(workspace: native, store: store)
+        }
+        .sheet(isPresented: $showRadarFriends) {
+            if let native {
+                RadarSearchFriendsSheet(workspace: native, store: store)
+            }
         }
         .task(id: native?.phase) { await syncDiscoverEntrancesFromServer() }
         .onAppear { Task { await syncDiscoverEntrancesFromServer() } }
@@ -204,6 +239,11 @@ struct MeTabView<Settings: View>: View {
             }
             .task(id: native?.phase) { await refreshProfile() }
             .onAppear { Task { await refreshProfile() } }
+            .onReceive(NotificationCenter.default.publisher(for: .xmOwnProfileDidSync)) { note in
+                guard let syncedAccount = note.object as? String,
+                      syncedAccount == native?.account else { return }
+                Task { await refreshProfile() }
+            }
         }
     }
 
@@ -227,7 +267,9 @@ struct MeTabView<Settings: View>: View {
                         .frame(width: 64, height: 64)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(verbatim: profile?.nickname.isEmpty == false ? (profile?.nickname ?? name) : name)
+                            Text(verbatim: (native?.ownNickname?.isEmpty == false ? native?.ownNickname : nil)
+                                 ?? (profile?.nickname.isEmpty == false ? profile?.nickname : nil)
+                                 ?? name)
                                 .font(.title3.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
@@ -309,6 +351,8 @@ struct MeTabView<Settings: View>: View {
 struct MeServicesPanel: View {
     let native: NativeWorkspace
     let store: DemoStore
+    @State private var showServiceManage = false
+    @State private var showCareQuickCall = false
 
     var body: some View {
         List {
@@ -323,9 +367,34 @@ struct MeServicesPanel: View {
                 } label: {
                     TabIconRow(symbol: "envelope.open.fill", color: TabPalette.red, title: AppLanguage.text("我的红包封面"))
                 }
+                NavigationLink {
+                    MyInvoiceTitlesPanel(workspace: native)
+                } label: {
+                    TabIconRow(symbol: "doc.text.fill", color: TabPalette.blue, title: AppLanguage.text("发票抬头"))
+                }
+            }
+            Section {
+                Button {
+                    showServiceManage = true
+                } label: {
+                    TabIconRow(symbol: "bell.badge.fill", color: TabPalette.orange, title: AppLanguage.text("服务通知管理"))
+                }
+                .buttonStyle(.plain)
+                Button {
+                    showCareQuickCall = true
+                } label: {
+                    TabIconRow(symbol: "phone.circle.fill", color: TabPalette.teal, title: AppLanguage.text("关怀一键通话"))
+                }
+                .buttonStyle(.plain)
             }
         }
         .navigationTitle(AppLanguage.text("服务"))
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showServiceManage) {
+            ServiceNotificationManageSheet(workspace: native, store: store)
+        }
+        .sheet(isPresented: $showCareQuickCall) {
+            CareQuickCallSheet(workspace: native, store: store)
+        }
     }
 }

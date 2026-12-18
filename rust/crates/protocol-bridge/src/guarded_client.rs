@@ -15,9 +15,9 @@ use wechat_protocol::{
     file_upload::FileUploadReservation,
     group_mutation_requests,
     media::{CdnConfig, LargeCdnRoute, UploadedImage, UploadedMedia, UploadedVideo},
-    media_send::MediaSendResult,
+    media_send::{MediaQuote, MediaSendOptions, MediaSendResult},
     pat::{pat_client_id, SendPatResponse},
-    sticker_send::{decode_sticker_send_acknowledgement, StickerSendChunk},
+    sticker_send::{decode_sticker_send_acknowledgement, StickerChunkSize, StickerSendChunk},
     sticker_upload::StickerUploadAcknowledgement,
     wire::ContactRecord,
     AcceptContactRequest, AppAttachChunk, AppAttachRequest, AsyncPushConnection, ChannelsMedia,
@@ -178,6 +178,14 @@ pub trait NativeClientGuardedExt {
         gif: &[u8],
         before_submit: F,
     ) -> Result<String>;
+    async fn send_sticker_with_quote_guarded<F: FnMut() -> Result<()>>(
+        &self,
+        recipient: &str,
+        client_id: &str,
+        gif: &[u8],
+        quote: Option<MediaQuote>,
+        before_submit: F,
+    ) -> Result<String>;
     async fn send_ordinary_file_guarded<F: FnOnce() -> Result<()>>(
         &self,
         destination: &str,
@@ -202,12 +210,29 @@ pub trait NativeClientGuardedExt {
         upload: &UploadedImage,
         before_submit: F,
     ) -> Result<MediaSendResult>;
+    async fn send_image_with_options_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &UploadedImage,
+        options: MediaSendOptions,
+        before_submit: F,
+    ) -> Result<MediaSendResult>;
     async fn send_video_guarded<F: FnOnce() -> Result<()>>(
         &self,
         destination: &str,
         client_id: &str,
         upload: &UploadedVideo,
         play_seconds: u32,
+        before_submit: F,
+    ) -> Result<MediaSendResult>;
+    async fn send_video_with_options_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &UploadedVideo,
+        play_seconds: u32,
+        options: MediaSendOptions,
         before_submit: F,
     ) -> Result<MediaSendResult>;
     async fn send_voice_guarded<F: FnOnce() -> Result<()>>(
@@ -217,6 +242,16 @@ pub trait NativeClientGuardedExt {
         created_at: u32,
         duration_ms: u32,
         encoded: &[u8],
+        before_submit: F,
+    ) -> Result<MediaSendResult>;
+    async fn send_voice_with_quote_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        duration_ms: u32,
+        encoded: &[u8],
+        quote: Option<MediaQuote>,
         before_submit: F,
     ) -> Result<MediaSendResult>;
     async fn send_share_guarded<F: FnOnce() -> Result<()>>(
@@ -569,6 +604,18 @@ impl NativeClientGuardedExt for NativeClient {
         recipient: &str,
         client_id: &str,
         gif: &[u8],
+        before_submit: F,
+    ) -> Result<String> {
+        self.send_sticker_with_quote_guarded(recipient, client_id, gif, None, before_submit)
+            .await
+    }
+
+    async fn send_sticker_with_quote_guarded<F: FnMut() -> Result<()>>(
+        &self,
+        recipient: &str,
+        client_id: &str,
+        gif: &[u8],
+        quote: Option<MediaQuote>,
         mut before_submit: F,
     ) -> Result<String> {
         use md5::{Digest, Md5};
@@ -593,7 +640,7 @@ impl NativeClientGuardedExt for NativeClient {
                 offset,
                 probe,
             };
-            let raw = self.send_sticker_chunk_raw(&chunk).await?;
+            let raw = self.send_sticker_chunk_with_quote_raw(&chunk, quote).await?;
             let ack = decode_sticker_send_acknowledgement(&raw, &chunk)?;
             if let Some(id) = ack.server_id {
                 last_server_id = id;
@@ -652,6 +699,19 @@ impl NativeClientGuardedExt for NativeClient {
         self.send_image(destination, client_id, upload).await
     }
 
+    async fn send_image_with_options_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &UploadedImage,
+        options: MediaSendOptions,
+        before_submit: F,
+    ) -> Result<MediaSendResult> {
+        check_guard(self, before_submit)?;
+        self.send_image_with_options(destination, client_id, upload, options)
+            .await
+    }
+
     async fn send_video_guarded<F: FnOnce() -> Result<()>>(
         &self,
         destination: &str,
@@ -662,6 +722,20 @@ impl NativeClientGuardedExt for NativeClient {
     ) -> Result<MediaSendResult> {
         check_guard(self, before_submit)?;
         self.send_video(destination, client_id, upload, play_seconds)
+            .await
+    }
+
+    async fn send_video_with_options_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &UploadedVideo,
+        play_seconds: u32,
+        options: MediaSendOptions,
+        before_submit: F,
+    ) -> Result<MediaSendResult> {
+        check_guard(self, before_submit)?;
+        self.send_video_with_options(destination, client_id, upload, play_seconds, options)
             .await
     }
 
@@ -676,6 +750,21 @@ impl NativeClientGuardedExt for NativeClient {
     ) -> Result<MediaSendResult> {
         check_guard(self, before_submit)?;
         self.send_voice(destination, client_id, created_at, duration_ms, encoded)
+            .await
+    }
+
+    async fn send_voice_with_quote_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        duration_ms: u32,
+        encoded: &[u8],
+        quote: Option<MediaQuote>,
+        before_submit: F,
+    ) -> Result<MediaSendResult> {
+        check_guard(self, before_submit)?;
+        self.send_voice_with_quote(destination, client_id, created_at, duration_ms, encoded, quote)
             .await
     }
 
@@ -1022,6 +1111,13 @@ pub trait AsyncPushConnectionGuardedExt {
         chunk: &StickerSendChunk<'_>,
         before_submit: F,
     ) -> Result<Vec<u8>>;
+    async fn send_sticker_chunk_with_quote_raw_guarded<F: FnOnce() -> Result<()>>(
+        &mut self,
+        chunk: &StickerSendChunk<'_>,
+        size: StickerChunkSize,
+        quote: Option<MediaQuote>,
+        before_submit: F,
+    ) -> Result<Vec<u8>>;
 }
 
 impl AsyncPushConnectionGuardedExt for AsyncPushConnection {
@@ -1051,5 +1147,17 @@ impl AsyncPushConnectionGuardedExt for AsyncPushConnection {
     ) -> Result<Vec<u8>> {
         before_submit().map_err(tag_not_submitted)?;
         self.send_sticker_chunk_raw(chunk).await
+    }
+
+    async fn send_sticker_chunk_with_quote_raw_guarded<F: FnOnce() -> Result<()>>(
+        &mut self,
+        chunk: &StickerSendChunk<'_>,
+        size: StickerChunkSize,
+        quote: Option<MediaQuote>,
+        before_submit: F,
+    ) -> Result<Vec<u8>> {
+        before_submit().map_err(tag_not_submitted)?;
+        self.send_sticker_chunk_with_quote_raw(chunk, size, quote)
+            .await
     }
 }

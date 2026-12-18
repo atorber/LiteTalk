@@ -1892,20 +1892,9 @@ pub(crate) fn application_preview(
                 })
         }
         40 => None,
-        _ => {
-            let label = readonly_card_text(app, "sourcedisplayname", 128)
-                .or_else(|| child(app, "appinfo").and_then(|ai| readonly_card_text(ai, "appname", 128)))
-                .unwrap_or_else(|| "应用卡片".to_owned());
-            readonly_card_summary(
-                &label,
-                [
-                    readonly_card_text(app, "title", 512),
-                    readonly_card_text(app, "des", 1024),
-                    card_text(app, "url", 2048).and_then(|v| canonical_web(&v)),
-                ],
-            )
-        }
+        _ => None,
     };
+    let summary = summary.and_then(|s| clean_push_text(&s, 16 * 1024));
     Some((subtype as u32, summary))
 }
 
@@ -1996,8 +1985,8 @@ pub(crate) fn rich_app_card(message: &AddMessage, account: &str) -> Option<serde
             })
         }
         63 | 77 | 88 | 89 | 95 => {
-            let live = child(app, "finderLive")?;
-            let live_status = txt(live, "liveStatus", 32).or_else(|| txt(live, "finderLiveStatus", 32));
+            let live = child(app, "finderLive");
+            let live_status = live.and_then(|n| txt(n, "liveStatus", 32).or_else(|| txt(n, "finderLiveStatus", 32)));
             let status_text = match live_status.as_deref() {
                 Some("1") => Some("直播中".to_owned()),
                 Some("2") => Some("已结束".to_owned()),
@@ -2006,11 +1995,11 @@ pub(crate) fn rich_app_card(message: &AddMessage, account: &str) -> Option<serde
             serde_json::json!({
                 "kind": "finderLive",
                 "badge": "视频号直播",
-                "title": txt(live, "desc", 1024).or(app_title),
-                "subtitle": txt(live, "nickname", 512).or_else(|| txt(live, "bizNickname", 512)),
+                "title": live.and_then(|n| txt(n, "desc", 1024)).or(app_title),
+                "subtitle": live.and_then(|n| txt(n, "nickname", 512).or_else(|| txt(n, "bizNickname", 512))).or(app_source),
                 "statusText": status_text,
-                "coverUrl": img(live, "coverUrl").or(app_thumb),
-                "avatarUrl": img(live, "headUrl").or_else(|| img(live, "bizHeadUrl")),
+                "coverUrl": live.and_then(|n| img(n, "coverUrl")).or(app_thumb),
+                "avatarUrl": live.and_then(|n| img(n, "headUrl").or_else(|| img(n, "bizHeadUrl"))),
                 "url": app_url,
             })
         }
@@ -2036,45 +2025,45 @@ pub(crate) fn rich_app_card(message: &AddMessage, account: &str) -> Option<serde
             "url": app_url,
         }),
         82 => {
-            let prod = child(app, "finderLiveProductShare")?;
+            let prod = child(app, "finderLiveProductShare");
             serde_json::json!({
                 "kind": "product",
                 "badge": "微信小店",
-                "title": txt(prod, "productTitle", 1024).or(app_title),
-                "subtitle": txt(prod, "platformName", 512).or(app_source),
-                "price": txt(prod, "sellingPriceWording", 128).or_else(|| txt(prod, "sellingPrice", 128)),
-                "coverUrl": img(prod, "coverUrl").or(app_thumb),
-                "avatarUrl": img(prod, "platformHeadImg"),
-                "weappAppID": txt(prod, "appId", 64),
-                "weappPath": txt(prod, "pagePath", 1024),
+                "title": prod.and_then(|n| txt(n, "productTitle", 1024)).or(app_title),
+                "subtitle": prod.and_then(|n| txt(n, "platformName", 512)).or(app_source),
+                "price": prod.and_then(|n| txt(n, "sellingPriceWording", 128).or_else(|| txt(n, "sellingPrice", 128))),
+                "coverUrl": prod.and_then(|n| img(n, "coverUrl")).or(app_thumb),
+                "avatarUrl": prod.and_then(|n| img(n, "platformHeadImg")),
+                "weappAppID": prod.and_then(|n| txt(n, "appId", 64)),
+                "weappPath": prod.and_then(|n| txt(n, "pagePath", 1024)),
                 "url": app_url,
             })
         }
         94 | 111 => {
-            let shop = child(app, "finderShopWindowShare")?;
+            let shop = child(app, "finderShopWindowShare");
             serde_json::json!({
                 "kind": "shop",
                 "badge": "视频号橱窗",
-                "title": txt(shop, "nickname", 512).or(app_title),
-                "subtitle": txt(shop, "shopDescription", 1024).or_else(|| txt(shop, "saleWording", 512)).or(app_des),
-                "avatarUrl": img(shop, "avatar").or(app_thumb),
-                "weappAppID": txt(shop, "appId", 64),
-                "weappUsername": txt(shop, "appUsername", 256),
-                "weappPath": txt(shop, "path", 1024),
+                "title": shop.and_then(|n| txt(n, "nickname", 512)).or(app_title),
+                "subtitle": shop.and_then(|n| txt(n, "shopDescription", 1024).or_else(|| txt(n, "saleWording", 512))).or(app_des),
+                "avatarUrl": shop.and_then(|n| img(n, "avatar")).or(app_thumb),
+                "weappAppID": shop.and_then(|n| txt(n, "appId", 64)),
+                "weappUsername": shop.and_then(|n| txt(n, "appUsername", 256)),
+                "weappPath": shop.and_then(|n| txt(n, "path", 1024)),
                 "url": app_url,
             })
         }
         96 => {
-            let ord = child(app, "finderOrder")?;
+            let ord = child(app, "finderOrder");
             serde_json::json!({
                 "kind": "order",
                 "badge": "微信小店订单",
-                "title": txt(ord, "products", 1024).or(app_title),
-                "subtitle": txt(ord, "newStateWording", 512).or_else(|| txt(ord, "stateWording", 512)),
-                "price": txt(ord, "newPriceWording", 128).or_else(|| txt(ord, "priceWording", 128)),
-                "coverUrl": img(ord, "productImageURL").or(app_thumb),
-                "weappAppID": txt(ord, "appID", 64),
-                "weappPath": txt(ord, "path", 1024),
+                "title": ord.and_then(|n| txt(n, "products", 1024)).or(app_title),
+                "subtitle": ord.and_then(|n| txt(n, "newStateWording", 512).or_else(|| txt(n, "stateWording", 512))).or(app_des),
+                "price": ord.and_then(|n| txt(n, "newPriceWording", 128).or_else(|| txt(n, "priceWording", 128))),
+                "coverUrl": ord.and_then(|n| img(n, "productImageURL")).or(app_thumb),
+                "weappAppID": ord.and_then(|n| txt(n, "appID", 64)),
+                "weappPath": ord.and_then(|n| txt(n, "path", 1024)),
                 "url": app_url,
             })
         }
@@ -2167,7 +2156,24 @@ pub(crate) fn rich_app_card(message: &AddMessage, account: &str) -> Option<serde
             })
         }
     };
-    Some(card)
+    let has_content = [
+        "title",
+        "subtitle",
+        "source",
+        "price",
+        "statusText",
+        "extra",
+        "coverUrl",
+        "avatarUrl",
+        "url",
+        "listenId",
+        "categoryId",
+        "weappAppID",
+        "weappUsername",
+    ]
+    .iter()
+    .any(|k| card.get(*k).is_some_and(|v| !v.is_null()));
+    has_content.then_some(card)
 }
 
 /// Extract structured Mini Program launch context from a chat `<appmsg>` (`type` 33 or 36).
@@ -3107,9 +3113,11 @@ pub(crate) fn canonical_web(value: &str) -> Option<String> {
         return None;
     }
     let (scheme, authority) = value.split_once("://")?;
+    let host_part = authority.split(['/', '?', '#']).next()?;
     if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         || authority.starts_with('/')
-        || authority.split(['/', '?', '#']).next()?.contains('@')
+        || host_part.contains('@')
+        || host_part.contains('%')
     {
         return None;
     }
@@ -3379,6 +3387,60 @@ pub(crate) fn format_ext_common_info_group_xml(
     Ok(format!(
         "<extcommoninfo><groupinfo><type>1</type><id>{group_id}</id><count>{count}</count></groupinfo></extcommoninfo>"
     ))
+}
+
+pub(crate) fn format_ext_common_info_xml(
+    group: Option<(&str, u32)>,
+    quote: Option<wechat_protocol::media_send::MediaQuote>,
+) -> anyhow::Result<Option<String>> {
+    if group.is_none() && quote.is_none() {
+        return Ok(None);
+    }
+    let mut inner = String::new();
+    if let Some(q) = quote {
+        let rendered = q.to_string();
+        if let Some(stripped) = rendered
+            .strip_prefix("<extcommoninfo>")
+            .and_then(|s| s.strip_suffix("</extcommoninfo>"))
+        {
+            inner.push_str(stripped);
+        }
+    }
+    if let Some((group_id, count)) = group {
+        let group_xml = format_ext_common_info_group_xml(group_id, count)?;
+        if let Some(stripped) = group_xml
+            .strip_prefix("<extcommoninfo>")
+            .and_then(|s| s.strip_suffix("</extcommoninfo>"))
+        {
+            inner.push_str(stripped);
+        }
+    }
+    Ok((!inner.is_empty()).then(|| format!("<extcommoninfo>{inner}</extcommoninfo>")))
+}
+
+/// Extract `<extcommoninfo><refermsg><svrid>` on incoming/synced image (3), voice (34),
+/// video (43/62), or sticker (47) messages.
+pub(crate) fn media_quote_server_id(message: &AddMessage, account: &str) -> Option<String> {
+    let payload_tag = match message.message_type {
+        3 => "img",
+        34 => "voicemsg",
+        43 | 62 => "videomsg",
+        47 => "emoji",
+        _ => return None,
+    };
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "msg" || root.tag_name().namespace().is_some() {
+        return None;
+    }
+    child(root, payload_tag)?;
+    let ext = child(root, "extcommoninfo")?;
+    let refer = child(ext, "refermsg")?;
+    let target_id = id(&field(refer, "svrid")?)?;
+    if message.server_message_id.as_deref() == Some(&target_id) {
+        return None;
+    }
+    Some(target_id)
 }
 
 pub(crate) fn media_group_from_packet(payload: &[u8], account: &str) -> Option<MediaGroupInfo> {

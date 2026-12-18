@@ -110,6 +110,18 @@ struct MiniProgramLaunchSheet: View {
             onOpenOfficialAccount: { [weak workspace] username in
                 TopSheetPresenter.present(HostOfficialAccountSheet(username: username, workspace: workspace))
             },
+            onMinimize: {
+                FloatingTaskHub.shared.minimize(
+                    kind: .miniProgram,
+                    title: enrichedLaunch.displayTitle,
+                    subtitle: enrichedLaunch.sourceDisplayName ?? enrichedLaunch.pagePath ?? "",
+                    urlString: enrichedLaunch.webUrl ?? enrichedLaunch.shortLink,
+                    miniProgramAppID: enrichedLaunch.appId.isEmpty ? nil : enrichedLaunch.appId,
+                    miniProgramUsername: enrichedLaunch.username,
+                    miniProgramPath: enrichedLaunch.pagePath
+                )
+                dismiss()
+            },
             onDismiss: { dismiss() }
         )
     }
@@ -508,6 +520,7 @@ private struct MiniProgramSharePanel: View {
 @MainActor
 struct MiniProgramDirectoryPanel: View {
     var workspace: NativeWorkspace?
+    var focusSearchOnAppear: Bool = false
 
     @State private var starred: [MiniProgramUsageItem] = []
     @State private var recent: [MiniProgramUsageItem] = []
@@ -516,9 +529,12 @@ struct MiniProgramDirectoryPanel: View {
     @State private var resumeHint: MiniProgramResumeHint?
     @State private var showAllStarred = false
     @State private var editingRecent = false
+    @State private var editingStarred = false
+    @State private var showDesktopDrawer = false
     @State private var actionNotice: String?
     @State private var showManualLauncher = false
     @State private var searchText = ""
+    @FocusState private var searchFieldFocused: Bool
     @State private var searchResults: [MiniProgramSearchItem] = []
     @State private var searchLoading = false
     @State private var searchLoadingMore = false
@@ -533,6 +549,7 @@ struct MiniProgramDirectoryPanel: View {
     @State private var usernameInput = ""
     @State private var pagePathInput = ""
     @State private var activeLaunch: MiniProgramLaunchInfo?
+    private var starredStore = MiniProgramDesktopStarredStore.shared
 
     private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
 
@@ -622,8 +639,9 @@ struct MiniProgramDirectoryPanel: View {
     }
 
     var body: some View {
+        let mergedStarred = starredStore.mergedStarred(serverStarred: starred, recent: recent)
         let filteredRecent = filteredItems(recent)
-        let filteredStarred = filteredItems(starred)
+        let filteredStarred = filteredItems(mergedStarred)
         ScrollView {
             VStack(spacing: 14) {
                 HStack(spacing: 8) {
@@ -631,6 +649,7 @@ struct MiniProgramDirectoryPanel: View {
                         .foregroundStyle(.secondary)
                     TextField("搜索小程序名称或 AppID", text: $searchText)
                         .textFieldStyle(.plain)
+                        .focused($searchFieldFocused)
                         #if os(iOS)
                         .submitLabel(.search)
                         #endif
@@ -648,6 +667,16 @@ struct MiniProgramDirectoryPanel: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    Button {
+                        showDesktopDrawer = true
+                    } label: {
+                        Image(systemName: "rectangle.stack.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.tint)
+                            .padding(.leading, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开小程序桌面抽屉")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -700,11 +729,12 @@ struct MiniProgramDirectoryPanel: View {
 
                     if !filteredStarred.isEmpty {
                         usageGridCard(
-                            title: "我的常用",
+                            title: "我的小程序（星标）",
                             items: showAllStarred ? filteredStarred : Array(filteredStarred.prefix(8)),
                             totalCount: filteredStarred.count,
                             expanded: $showAllStarred,
-                            emptyLoading: false
+                            emptyLoading: false,
+                            isStarredSection: true
                         )
                     }
                 }
@@ -781,24 +811,43 @@ struct MiniProgramDirectoryPanel: View {
         .background(adaptiveGroupBg)
         .navigationTitle("小程序")
         .toolbar {
-            if workspace?.phase == .connected {
-                #if os(iOS)
-                ToolbarItem(placement: .topBarTrailing) {
+            #if os(iOS)
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showDesktopDrawer = true
+                } label: {
+                    Label("桌面抽屉", systemImage: "square.grid.2x2")
+                }
+                if workspace?.phase == .connected {
                     Button {
                         Task { await refreshUsage() }
                     } label: {
                         if loading { ProgressView() } else { Image(systemName: "arrow.clockwise") }
                     }
                 }
-                #else
-                ToolbarItem(placement: .automatic) {
+            }
+            #else
+            ToolbarItemGroup(placement: .automatic) {
+                Button {
+                    showDesktopDrawer = true
+                } label: {
+                    Label("桌面抽屉", systemImage: "square.grid.2x2")
+                }
+                if workspace?.phase == .connected {
                     Button {
                         Task { await refreshUsage() }
                     } label: {
                         if loading { ProgressView() } else { Image(systemName: "arrow.clockwise") }
                     }
                 }
-                #endif
+            }
+            #endif
+        }
+        .onAppear {
+            if focusSearchOnAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    searchFieldFocused = true
+                }
             }
         }
         .task {
@@ -806,6 +855,7 @@ struct MiniProgramDirectoryPanel: View {
             if let cached = workspace?.cachedMiniProgramUsageList() {
                 starred = cached.starred
                 recent = cached.recent
+                starredStore.syncFromServerStarred(cached.starred)
             }
             await refreshUsage()
         }
@@ -843,9 +893,19 @@ struct MiniProgramDirectoryPanel: View {
         .fullScreenCover(item: $activeLaunch) { launch in
             MiniProgramLaunchSheet(launch: launch, workspace: workspace)
         }
+        .fullScreenCover(isPresented: $showDesktopDrawer) {
+            MiniProgramDesktopDrawerView(workspace: workspace) {
+                showDesktopDrawer = false
+            }
+        }
         #else
         .sheet(item: $activeLaunch) { launch in
             MiniProgramLaunchSheet(launch: launch, workspace: workspace)
+        }
+        .sheet(isPresented: $showDesktopDrawer) {
+            MiniProgramDesktopDrawerView(workspace: workspace) {
+                showDesktopDrawer = false
+            }
         }
         #endif
     }
@@ -857,7 +917,8 @@ struct MiniProgramDirectoryPanel: View {
         totalCount: Int,
         expanded: Binding<Bool>,
         emptyLoading: Bool,
-        isRecent: Bool = false
+        isRecent: Bool = false,
+        isStarredSection: Bool = false
     ) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -868,6 +929,14 @@ struct MiniProgramDirectoryPanel: View {
                 if isRecent, !items.isEmpty {
                     Button(editingRecent ? "完成" : "编辑") {
                         withAnimation(.easeInOut(duration: 0.2)) { editingRecent.toggle() }
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.tint)
+                    .buttonStyle(.plain)
+                }
+                if isStarredSection, !items.isEmpty {
+                    Button(editingStarred ? "完成" : "管理") {
+                        withAnimation(.easeInOut(duration: 0.2)) { editingStarred.toggle() }
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.tint)
@@ -901,7 +970,12 @@ struct MiniProgramDirectoryPanel: View {
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 16) {
                     ForEach(items) { item in
-                        usageGridItem(item, removable: isRecent && editingRecent)
+                        usageGridItem(
+                            item,
+                            removable: isRecent && editingRecent,
+                            unstarOnTap: isStarredSection && editingStarred,
+                            isStarredSection: isStarredSection
+                        )
                     }
                 }
             }
@@ -980,10 +1054,18 @@ struct MiniProgramDirectoryPanel: View {
         )
     }
 
-    private func usageGridItem(_ item: MiniProgramUsageItem, removable: Bool = false) -> some View {
-        Button {
+    private func usageGridItem(
+        _ item: MiniProgramUsageItem,
+        removable: Bool = false,
+        unstarOnTap: Bool = false,
+        isStarredSection: Bool = false
+    ) -> some View {
+        let starredNow = starredStore.isStarred(item) || item.isStar
+        return Button {
             if removable {
                 Task { await removeRecent(item) }
+            } else if unstarOnTap {
+                Task { await toggleStar(item, forceUnstar: true) }
             } else {
                 openRecent(item)
             }
@@ -1003,7 +1085,7 @@ struct MiniProgramDirectoryPanel: View {
             }
             .contentShape(Rectangle())
             .overlay(alignment: .topTrailing) {
-                if removable {
+                if removable || unstarOnTap {
                     Image(systemName: "minus.circle.fill")
                         .font(.title3)
                         .symbolRenderingMode(.palette)
@@ -1014,14 +1096,23 @@ struct MiniProgramDirectoryPanel: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            if !item.username.isEmpty {
+            if isStarredSection || starredNow {
                 Button {
-                    Task { await toggleStar(item) }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        starredStore.moveToFront(item)
+                    }
                 } label: {
-                    Label(item.isStar ? "取消常用" : "添加到常用", systemImage: item.isStar ? "star.slash" : "star")
+                    Label("上移排前", systemImage: "arrow.up.to.line")
                 }
             }
             if !item.username.isEmpty || !item.appId.isEmpty {
+                Button {
+                    Task { await toggleStar(item, forceUnstar: starredNow) }
+                } label: {
+                    Label(starredNow ? "取消星标" : "添加到我的小程序", systemImage: starredNow ? "star.slash" : "star")
+                }
+            }
+            if !isStarredSection && (!item.username.isEmpty || !item.appId.isEmpty) {
                 Button(role: .destructive) {
                     Task { await removeRecent(item) }
                 } label: {
@@ -1031,14 +1122,20 @@ struct MiniProgramDirectoryPanel: View {
         }
     }
 
-    private func toggleStar(_ item: MiniProgramUsageItem) async {
-        guard let workspace, !item.username.isEmpty else { return }
-        let payload = "{\"username\":\"\(item.username)\",\"versionType\":\(item.versionType),\"recordType\":2,\"isDelete\":\(item.isStar ? "true" : "false")}"
+    private func toggleStar(_ item: MiniProgramUsageItem, forceUnstar: Bool? = nil) async {
+        let shouldUnstar = forceUnstar ?? (starredStore.isStarred(item) || item.isStar)
+        if shouldUnstar {
+            starredStore.unstar(item)
+        } else {
+            starredStore.star(item)
+        }
+        guard let workspace, workspace.phase == .connected, !item.username.isEmpty else { return }
+        let payload = "{\"username\":\"\(item.username)\",\"versionType\":\(item.versionType),\"recordType\":2,\"isDelete\":\(shouldUnstar ? "true" : "false")}"
         let res = await workspace.invokeMiniProgramBridge(sessionId: "", method: "updateUsageRecord", paramsJSON: payload)
         if res.ok {
             await refreshUsage()
         } else {
-            actionNotice = res.error ?? "未能更新常用小程序，请重试"
+            actionNotice = res.error ?? "已更新本地星标，云端同步暂未完成"
         }
     }
 
@@ -1082,6 +1179,7 @@ struct MiniProgramDirectoryPanel: View {
         let res = await workspace.fetchMiniProgramUsageList()
         starred = res.starred
         recent = res.recent
+        starredStore.syncFromServerStarred(res.starred)
         loading = false
         await backfillMissingMetadata()
     }
@@ -1528,5 +1626,673 @@ struct MiniProgramChatCardView: View {
         #else
         nil
         #endif
+    }
+}
+
+/// Persisted store for locally starred Mini Program AppIDs and their display order.
+@MainActor
+@Observable
+final class MiniProgramDesktopStarredStore {
+    static let shared = MiniProgramDesktopStarredStore()
+
+    private static let orderKey = "litetalk.miniprogram.desktopStarredOrder"
+    private static let metadataKey = "litetalk.miniprogram.desktopStarredItems"
+
+    var orderedKeys: [String] = []
+    var cachedItems: [String: MiniProgramUsageItem] = [:]
+
+    init() {
+        orderedKeys = UserDefaults.standard.stringArray(forKey: Self.orderKey) ?? []
+        if let data = UserDefaults.standard.data(forKey: Self.metadataKey),
+           let decoded = try? JSONDecoder().decode([String: MiniProgramUsageItem].self, from: data) {
+            cachedItems = decoded
+        }
+    }
+
+    func canonicalKey(for item: MiniProgramUsageItem) -> String {
+        let appId = item.appId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !appId.isEmpty { return appId }
+        return item.id
+    }
+
+    func isStarred(_ item: MiniProgramUsageItem) -> Bool {
+        let key = canonicalKey(for: item)
+        if orderedKeys.contains(key) { return true }
+        if !item.username.isEmpty {
+            return cachedItems.values.contains { $0.username == item.username && orderedKeys.contains(canonicalKey(for: $0)) }
+        }
+        return false
+    }
+
+    func star(_ item: MiniProgramUsageItem) {
+        let key = canonicalKey(for: item)
+        var copy = item
+        copy.isStar = true
+        cachedItems[key] = copy
+        if !orderedKeys.contains(key) {
+            orderedKeys.insert(key, at: 0)
+        }
+        persist()
+    }
+
+    func unstar(_ item: MiniProgramUsageItem) {
+        let key = canonicalKey(for: item)
+        orderedKeys.removeAll { $0 == key || (!item.username.isEmpty && cachedItems[$0]?.username == item.username) }
+        cachedItems.removeValue(forKey: key)
+        persist()
+    }
+
+    func moveToFront(_ item: MiniProgramUsageItem) {
+        let key = canonicalKey(for: item)
+        if !orderedKeys.contains(key) {
+            star(item)
+            return
+        }
+        orderedKeys.removeAll { $0 == key }
+        orderedKeys.insert(key, at: 0)
+        persist()
+    }
+
+    func moveForward(_ item: MiniProgramUsageItem) {
+        let key = canonicalKey(for: item)
+        guard let idx = orderedKeys.firstIndex(of: key), idx > 0 else { return }
+        orderedKeys.swapAt(idx, idx - 1)
+        persist()
+    }
+
+    func reorder(draggingKey: String, onto targetKey: String) {
+        guard draggingKey != targetKey,
+              let from = orderedKeys.firstIndex(of: draggingKey),
+              let to = orderedKeys.firstIndex(of: targetKey) else { return }
+        let moved = orderedKeys.remove(at: from)
+        orderedKeys.insert(moved, at: to)
+        persist()
+    }
+
+    func syncFromServerStarred(_ serverStarred: [MiniProgramUsageItem]) {
+        var changed = false
+        for item in serverStarred {
+            let key = canonicalKey(for: item)
+            var copy = item
+            copy.isStar = true
+            cachedItems[key] = copy
+            if !orderedKeys.contains(key) {
+                orderedKeys.append(key)
+                changed = true
+            }
+        }
+        if changed || !serverStarred.isEmpty {
+            persist()
+        }
+    }
+
+    func mergedStarred(serverStarred: [MiniProgramUsageItem], recent: [MiniProgramUsageItem]) -> [MiniProgramUsageItem] {
+        var lookup: [String: MiniProgramUsageItem] = cachedItems
+        for item in recent + serverStarred {
+            let key = canonicalKey(for: item)
+            if let existing = lookup[key] {
+                var merged = item
+                if merged.nickname.isEmpty { merged.nickname = existing.nickname }
+                if merged.iconUrl.isEmpty { merged.iconUrl = existing.iconUrl }
+                if merged.appId.isEmpty { merged.appId = existing.appId }
+                if merged.username.isEmpty { merged.username = existing.username }
+                merged.isStar = true
+                lookup[key] = merged
+            } else {
+                lookup[key] = item
+            }
+        }
+        var result: [MiniProgramUsageItem] = []
+        var seen = Set<String>()
+        for key in orderedKeys {
+            if let item = lookup[key], seen.insert(key).inserted {
+                var copy = item
+                copy.isStar = true
+                result.append(copy)
+            }
+        }
+        for item in serverStarred {
+            let key = canonicalKey(for: item)
+            if seen.insert(key).inserted {
+                var copy = item
+                copy.isStar = true
+                result.append(copy)
+            }
+        }
+        return result
+    }
+
+    private func persist() {
+        UserDefaults.standard.set(orderedKeys, forKey: Self.orderKey)
+        if let data = try? JSONEncoder().encode(cachedItems) {
+            UserDefaults.standard.set(data, forKey: Self.metadataKey)
+        }
+    }
+}
+
+/// WeChat-style pull-down Mini Program desktop drawer with search entry, horizontal recent grid, and pinned starred grid.
+@MainActor
+struct MiniProgramDesktopDrawerView: View {
+    let workspace: NativeWorkspace?
+    var onClose: (() -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var starred: [MiniProgramUsageItem] = []
+    @State private var recent: [MiniProgramUsageItem] = []
+    @State private var loading = false
+    @State private var editingRecent = false
+    @State private var draggingStarredKey: String?
+    @State private var showDirectorySearch = false
+    @State private var showMoreDirectory = false
+    @State private var activeLaunch: MiniProgramLaunchInfo?
+    @State private var actionNotice: String?
+
+    private var starredStore = MiniProgramDesktopStarredStore.shared
+    private let starredColumns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 4)
+
+    init(workspace: NativeWorkspace?, onClose: (() -> Void)? = nil) {
+        self.workspace = workspace
+        self.onClose = onClose
+    }
+
+    private var mergedStarred: [MiniProgramUsageItem] {
+        starredStore.mergedStarred(serverStarred: starred, recent: recent)
+    }
+
+    private var recentRows: [GridItem] {
+        let count = recent.count
+        if count > 4 {
+            return [GridItem(.fixed(88), spacing: 14), GridItem(.fixed(88), spacing: 14)]
+        }
+        return [GridItem(.fixed(88), spacing: 14)]
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.09, green: 0.10, blue: 0.14),
+                    Color(red: 0.12, green: 0.14, blue: 0.19),
+                    Color(red: 0.07, green: 0.08, blue: 0.11),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .opacity(0.45)
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                drawerHeader
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        topSearchBar
+                        recentSection
+                        starredSection
+                        moreMiniProgramsFooter
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+                    .padding(.bottom, 28)
+                }
+
+                bottomCollapseBar
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task {
+            if let cached = workspace?.cachedMiniProgramUsageList() {
+                starred = cached.starred
+                recent = cached.recent
+                starredStore.syncFromServerStarred(cached.starred)
+            }
+            await refreshUsage()
+        }
+        .onChange(of: activeLaunch) { _, current in
+            if current == nil {
+                if let cached = workspace?.cachedMiniProgramUsageList() {
+                    starred = cached.starred
+                    recent = cached.recent
+                }
+                Task { await refreshUsage() }
+            }
+        }
+        .alert("小程序", isPresented: Binding(get: { actionNotice != nil }, set: { if !$0 { actionNotice = nil } })) {
+            Button("好", role: .cancel) { actionNotice = nil }
+        } message: {
+            Text(actionNotice ?? "")
+        }
+        .sheet(isPresented: $showDirectorySearch) {
+            NavigationStack {
+                MiniProgramDirectoryPanel(workspace: workspace, focusSearchOnAppear: true)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { showDirectorySearch = false }
+                        }
+                    }
+            }
+        }
+        .sheet(isPresented: $showMoreDirectory) {
+            NavigationStack {
+                MiniProgramDirectoryPanel(workspace: workspace)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { showMoreDirectory = false }
+                        }
+                    }
+            }
+        }
+        #if os(iOS)
+        .fullScreenCover(item: $activeLaunch) { launch in
+            MiniProgramLaunchSheet(launch: launch, workspace: workspace)
+        }
+        #else
+        .sheet(item: $activeLaunch) { launch in
+            MiniProgramLaunchSheet(launch: launch, workspace: workspace)
+        }
+        #endif
+    }
+
+    private var drawerHeader: some View {
+        VStack(spacing: 10) {
+            Capsule()
+                .fill(Color.white.opacity(0.24))
+                .frame(width: 38, height: 4)
+                .padding(.top, 8)
+
+            HStack {
+                Text("小程序")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                if loading {
+                    ProgressView()
+                        .tint(.white.opacity(0.8))
+                        .controlSize(.small)
+                }
+                Button {
+                    closeDrawer()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭小程序桌面")
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private var topSearchBar: some View {
+        Button {
+            showDirectorySearch = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.white.opacity(0.65))
+                Text("搜索小程序")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.65))
+                Spacer()
+                Image(systemName: "arrow.up.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(Color.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var recentSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("最近使用")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                Spacer()
+                if !recent.isEmpty {
+                    Button(editingRecent ? "完成" : "编辑") {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            editingRecent.toggle()
+                        }
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if recent.isEmpty && loading {
+                HStack {
+                    Spacer()
+                    ProgressView().tint(.white.opacity(0.8))
+                    Spacer()
+                }
+                .padding(.vertical, 24)
+            } else if recent.isEmpty {
+                VStack(spacing: 8) {
+                    Text("暂无最近使用记录")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.55))
+                    Button("去发现小程序") {
+                        showMoreDirectory = true
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 20)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHGrid(rows: recentRows, spacing: 14) {
+                        ForEach(recent) { item in
+                            drawerRecentItem(item)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 2)
+                }
+            }
+        }
+    }
+
+    private func drawerRecentItem(_ item: MiniProgramUsageItem) -> some View {
+        let isStar = starredStore.isStarred(item) || item.isStar
+        return Button {
+            if editingRecent {
+                Task { await removeRecent(item) }
+            } else {
+                launchItem(item)
+            }
+        } label: {
+            VStack(spacing: 7) {
+                MiniProgramAppIconView(
+                    iconUrl: item.iconUrl.isEmpty ? nil : item.iconUrl,
+                    fallbackName: item.displayName,
+                    size: 52
+                )
+                .overlay(alignment: .topTrailing) {
+                    if editingRecent {
+                        Image(systemName: "minus.circle.fill")
+                            .font(.subheadline)
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, .red)
+                            .offset(x: 5, y: -5)
+                    } else if isStar {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.yellow)
+                            .padding(3)
+                            .background(Color.black.opacity(0.55), in: Circle())
+                            .offset(x: 4, y: -4)
+                    }
+                }
+                Text(item.displayName)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 68)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                Task { await toggleStar(item, forceUnstar: isStar) }
+            } label: {
+                Label(isStar ? "取消星标" : "添加到我的小程序", systemImage: isStar ? "star.slash" : "star")
+            }
+            Button(role: .destructive) {
+                Task { await removeRecent(item) }
+            } label: {
+                Label("从最近移除", systemImage: "trash")
+            }
+        }
+    }
+
+    private var starredSection: some View {
+        let items = mergedStarred
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("我的小程序")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                if !items.isEmpty {
+                    Text("\(items.count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.6))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                }
+                Spacer()
+                if !items.isEmpty {
+                    Text("长按或拖拽排序")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.45))
+                }
+            }
+
+            if items.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "star.circle")
+                        .font(.title2)
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text("长按最近使用的小程序可添加到这里")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 22)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                LazyVGrid(columns: starredColumns, spacing: 16) {
+                    ForEach(items) { item in
+                        let itemKey = starredStore.canonicalKey(for: item)
+                        Button {
+                            launchItem(item)
+                        } label: {
+                            VStack(spacing: 7) {
+                                MiniProgramAppIconView(
+                                    iconUrl: item.iconUrl.isEmpty ? nil : item.iconUrl,
+                                    fallbackName: item.displayName,
+                                    size: 52
+                                )
+                                Text(item.displayName)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .draggable(itemKey) {
+                            MiniProgramAppIconView(
+                                iconUrl: item.iconUrl.isEmpty ? nil : item.iconUrl,
+                                fallbackName: item.displayName,
+                                size: 48
+                            )
+                            .onAppear { draggingStarredKey = itemKey }
+                        }
+                        .dropDestination(for: String.self) { droppedKeys, _ in
+                            guard let source = droppedKeys.first ?? draggingStarredKey else { return false }
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                starredStore.reorder(draggingKey: source, onto: itemKey)
+                            }
+                            draggingStarredKey = nil
+                            return true
+                        }
+                        .contextMenu {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    starredStore.moveForward(item)
+                                }
+                            } label: {
+                                Label("上移一位", systemImage: "arrow.up")
+                            }
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    starredStore.moveToFront(item)
+                                }
+                            } label: {
+                                Label("置顶排前", systemImage: "arrow.up.to.line")
+                            }
+                            Button(role: .destructive) {
+                                Task { await toggleStar(item, forceUnstar: true) }
+                            } label: {
+                                Label("取消星标", systemImage: "star.slash")
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+        }
+    }
+
+    private var moreMiniProgramsFooter: some View {
+        Button {
+            showMoreDirectory = true
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "square.grid.2x2.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.green)
+                Text("更多小程序")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("全部与内置体验")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.55))
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var bottomCollapseBar: some View {
+        Button {
+            closeDrawer()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.up")
+                    .font(.caption.weight(.semibold))
+                Text("收起小程序桌面")
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(.white.opacity(0.65))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(Color.black.opacity(0.22))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func closeDrawer() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
+
+    private func launchItem(_ item: MiniProgramUsageItem) {
+        activeLaunch = MiniProgramLaunchInfo(
+            appId: item.appId,
+            username: item.username.isEmpty ? nil : item.username,
+            scene: MiniProgramScene.discoveryRecent.rawValue,
+            version: item.appVersion == 0 ? nil : item.appVersion,
+            versionType: item.versionType,
+            title: item.displayName,
+            sourceDisplayName: item.displayName,
+            iconUrl: item.iconUrl.isEmpty ? nil : item.iconUrl,
+            accountUsername: workspace?.account,
+            accountDisplayName: workspace?.accountDisplayName
+        )
+    }
+
+    private func refreshUsage() async {
+        guard let workspace, workspace.phase == .connected, !loading else { return }
+        loading = true
+        let res = await workspace.fetchMiniProgramUsageList()
+        starred = res.starred
+        recent = res.recent
+        starredStore.syncFromServerStarred(res.starred)
+        loading = false
+    }
+
+    private func toggleStar(_ item: MiniProgramUsageItem, forceUnstar: Bool) async {
+        if forceUnstar {
+            starredStore.unstar(item)
+            starred.removeAll { starredStore.canonicalKey(for: $0) == starredStore.canonicalKey(for: item) }
+        } else {
+            starredStore.star(item)
+        }
+        guard let workspace, workspace.phase == .connected, !item.username.isEmpty else { return }
+        let escaped = item.username.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let payload = "{\"username\":\"\(escaped)\",\"versionType\":\(item.versionType),\"recordType\":2,\"isDelete\":\(forceUnstar ? "true" : "false")}"
+        let res = await workspace.invokeMiniProgramBridge(sessionId: "", method: "updateUsageRecord", paramsJSON: payload)
+        if res.ok {
+            await refreshUsage()
+        } else {
+            actionNotice = res.error ?? "已更新本地星标，云端同步暂未完成"
+        }
+    }
+
+    private func removeRecent(_ item: MiniProgramUsageItem) async {
+        guard let workspace else {
+            recent.removeAll { $0.id == item.id }
+            return
+        }
+        let account = workspace.account
+        var username = item.username
+        if username.isEmpty, !item.appId.isEmpty {
+            username = await workspace.lookupMiniProgramMetadata(appId: item.appId, username: nil)?.username ?? ""
+        }
+        if !username.isEmpty, workspace.phase == .connected {
+            let escaped = username.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let payload = "{\"username\":\"\(escaped)\",\"versionType\":\(item.versionType),\"recordType\":1,\"isDelete\":true}"
+            let res = await workspace.invokeMiniProgramBridge(sessionId: "", method: "updateUsageRecord", paramsJSON: payload)
+            guard res.ok else {
+                actionNotice = res.error ?? "未能从微信服务器移除，请重试"
+                return
+            }
+        }
+        guard workspace.account == account else { return }
+        let removed = recent.filter { other in
+            other.id == item.id
+                || (other.versionType == item.versionType
+                    && ((!username.isEmpty && other.username == username)
+                        || (!item.appId.isEmpty && other.appId == item.appId)))
+        }
+        recent.removeAll { other in removed.contains(where: { $0.id == other.id }) }
+        for r in removed {
+            workspace.miniProgramLocalLaunchTimes.removeValue(forKey: "\(account)|\(r.id)")
+        }
+        workspace.persistMiniProgramUsageCache(starred: starred, recent: recent)
     }
 }

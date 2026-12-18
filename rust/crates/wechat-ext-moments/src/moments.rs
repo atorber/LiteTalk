@@ -873,6 +873,102 @@ pub fn action_request(state: &AccountState, action: &MomentAction<'_>) -> Result
         },
     )
 }
+
+/// Optional sticker metadata when posting a Moments emoji/sticker comment.
+pub struct MomentCommentEmojiInput<'a> {
+    pub md5: &'a str,
+    pub desc: &'a str,
+    pub width: i32,
+    pub height: i32,
+    pub size: i32,
+}
+
+/// Build an `SnsCommentRequest` carrying an attached `SnsEmojiInfo` sticker.
+pub fn emoji_comment_request(
+    state: &AccountState,
+    action: &MomentAction<'_>,
+    emoji: &MomentCommentEmojiInput<'_>,
+) -> Result<Vec<u8>> {
+    ensure!(action.action_type == 2, "Emoji comment requires comment action_type");
+    ensure!(!emoji.md5.trim().is_empty() && emoji.md5.len() <= 128, "Invalid emoji md5");
+    ensure!(
+        action.object_id != 0 && action.created_at != 0,
+        "Missing Moments action identity"
+    );
+    wechat_protocol::ordinary_identity(action.publisher)?;
+    wechat_protocol::ordinary_identity(&state.own_username)?;
+    ensure!(
+        !action.own_display_name.is_empty() && action.own_display_name.len() <= 1024,
+        "Missing Moments sender display name"
+    );
+    let reply = action.reply_to.as_ref();
+    let create_time = reply.map_or(action.created_at, |r| r.create_time);
+    let client_id = wechat_protocol::moments::comment_client_id(
+        action.object_id,
+        action.created_at,
+        action.sequence,
+        reply.map(|v| v.comment_id),
+    );
+    let content = if action.content.trim().is_empty() {
+        if emoji.desc.trim().is_empty() {
+            "[表情]"
+        } else {
+            emoji.desc.trim()
+        }
+    } else {
+        action.content.trim()
+    };
+    let mut emoji_fields = vec![p::bytes(1, emoji.md5.trim().as_bytes())];
+    if emoji.width > 0 {
+        emoji_fields.push(p::int32(3, emoji.width));
+    }
+    if emoji.height > 0 {
+        emoji_fields.push(p::int32(4, emoji.height));
+    }
+    if emoji.size > 0 {
+        emoji_fields.push(p::int32(5, emoji.size));
+    }
+    if !emoji.desc.trim().is_empty() {
+        emoji_fields.push(p::bytes(6, emoji.desc.trim().as_bytes()));
+    }
+    let emoji_msg = p::message(&emoji_fields)?;
+
+    let mut action_fields = vec![
+        p::bytes(1, state.own_username.as_bytes()),
+        p::bytes(2, action.publisher.as_bytes()),
+        p::bytes(3, action.own_display_name.as_bytes()),
+        p::bytes(4, action.publisher.as_bytes()),
+        p::uint(5, 2),
+        p::uint(6, 0),
+        p::uint(7, u64::from(create_time)),
+        p::bytes(8, content.as_bytes()),
+    ];
+    if let Some(r) = reply {
+        action_fields.push(p::int32(9, r.comment_id));
+        action_fields.push(p::uint(12, r.comment_id2));
+    }
+    action_fields.push(p::bytes(17, &emoji_msg));
+    action_fields.push(p::uint(18, 1));
+    action_fields.push(p::int32(23, 2));
+
+    let mut group = vec![p::uint(1, action.object_id), p::bytes(3, &p::message(&action_fields)?)];
+    if let Some(r) = reply {
+        group.push(p::bytes(
+            4,
+            &p::message(&[
+                p::bytes(1, r.username.as_bytes()),
+                p::bytes(3, r.nickname.as_bytes()),
+                p::uint(5, u64::from(r.kind)),
+                p::uint(6, u64::from(r.source)),
+            ])?,
+        ));
+    }
+    p::message(&[
+        p::bytes(1, &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, &p::message(&group)?),
+        p::bytes(3, client_id.as_bytes()),
+    ])
+}
 /// Build deletion of one explicitly selected own post, not an unlike or a
 /// comment deletion. The caller must obtain the selected object through an
 /// authenticated fresh read and recheck user confirmation/account scope before

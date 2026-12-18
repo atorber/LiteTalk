@@ -216,6 +216,7 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
     private var uploadIdToTaskIdent: [String: Int] = [:]
     private var socketTasks: [Int: SocketContext] = [:]
     private var socketIdToTaskIdent: [String: Int] = [:]
+    private var closedSocketIds: Set<String> = []
 
     public init(
         fileSystem: MiniProgramFileSystem,
@@ -259,6 +260,7 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
         downloadTasks.removeAll(); downloadIdToTaskIdent.removeAll()
         uploadTasks.removeAll(); uploadIdToTaskIdent.removeAll()
         socketTasks.removeAll(); socketIdToTaskIdent.removeAll()
+        closedSocketIds.removeAll()
         lock.unlock()
 
         reqs.forEach { $0.task.cancel() }
@@ -641,9 +643,45 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
         return ["errMsg": "createSocketTask:ok", "socketTaskId": socketId]
     }
 
+    private func recordClosedSocketId(_ socketId: String) {
+        guard !socketId.isEmpty else { return }
+        if closedSocketIds.count >= 256 {
+            closedSocketIds.removeAll()
+        }
+        closedSocketIds.insert(socketId)
+    }
+
     public func operateSocketTask(params: [String: Any], completion: @escaping ([String: Any]) -> Void) {
         let socketId = stringOrIntId(params["socketTaskId"])
         let op = params["operationType"] as? String ?? ""
+        if op == "close" {
+            let rawCode = params["code"] as? Int ?? 1000
+            let validCode = (rawCode == 1000 || (3000...4999).contains(rawCode)) ? rawCode : 1000
+            let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: validCode) ?? .normalClosure
+            let rawReason = params["reason"] as? String ?? ""
+            var reasonData = Data(rawReason.utf8)
+            if reasonData.count > 123 {
+                reasonData = reasonData.prefix(123)
+            }
+            let reasonStr = String(decoding: reasonData, as: UTF8.self)
+            lock.lock()
+            let ctx = socketIdToTaskIdent.removeValue(forKey: socketId).flatMap {
+                socketTasks.removeValue(forKey: $0)
+            }
+            recordClosedSocketId(socketId)
+            lock.unlock()
+            if let ctx {
+                ctx.task.cancel(with: closeCode, reason: reasonData.isEmpty ? nil : reasonData)
+                emitEvent("onSocketTaskStateChange", [
+                    "socketTaskId": socketId,
+                    "state": "close",
+                    "code": closeCode.rawValue,
+                    "reason": reasonStr
+                ])
+            }
+            completion(["errMsg": "operateSocketTask:ok"])
+            return
+        }
         lock.lock()
         let ctx = socketIdToTaskIdent[socketId].flatMap { socketTasks[$0] }
         lock.unlock()
@@ -669,11 +707,6 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
                     completion(["errMsg": "operateSocketTask:ok"])
                 }
             }
-        case "close":
-            let code = URLSessionWebSocketTask.CloseCode(rawValue: params["code"] as? Int ?? 1000) ?? .normalClosure
-            let reason = (params["reason"] as? String).map { Data($0.utf8) }
-            ctx.task.cancel(with: code, reason: reason)
-            completion(["errMsg": "operateSocketTask:ok"])
         default:
             completion(["errMsg": "operateSocketTask:fail invalid operationType"])
         }
@@ -990,7 +1023,10 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         lock.lock()
         let sctx = socketTasks.removeValue(forKey: webSocketTask.taskIdentifier)
-        if let sctx { socketIdToTaskIdent.removeValue(forKey: sctx.socketId) }
+        if let sctx {
+            socketIdToTaskIdent.removeValue(forKey: sctx.socketId)
+            recordClosedSocketId(sctx.socketId)
+        }
         lock.unlock()
         guard let sctx else { return }
         emitEvent("onSocketTaskStateChange", [
@@ -1028,7 +1064,10 @@ public final class MiniProgramNetworkManager: NSObject, URLSessionDataDelegate, 
             case .failure(let err):
                 self.lock.lock()
                 let stillTracked = self.socketTasks.removeValue(forKey: task.taskIdentifier) != nil
-                if stillTracked { self.socketIdToTaskIdent.removeValue(forKey: socketId) }
+                if stillTracked {
+                    self.socketIdToTaskIdent.removeValue(forKey: socketId)
+                    self.recordClosedSocketId(socketId)
+                }
                 self.lock.unlock()
                 if stillTracked {
                     self.emitEvent("onSocketTaskStateChange", [

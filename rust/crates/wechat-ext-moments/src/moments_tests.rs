@@ -225,10 +225,42 @@ fn reply_uses_fresh_wide_id_source_kind_and_timestamp() {
         (&reference, 5, 2),
         (&reference, 6, 17),
     ] {
-        assert!(
-            matches!(p::optional(fields,number).unwrap(),Some(p::Value::Varint(v)) if *v == value)
-        );
+    assert!(
+        matches!(p::optional(fields,number).unwrap(),Some(p::Value::Varint(v)) if *v == value)
+    );
     }
+}
+
+#[test]
+fn emoji_comment_encodes_sns_emoji_info_and_content_type() {
+    let body = emoji_comment_request(
+        &fixture_state(),
+        &MomentAction {
+            object_id: 99,
+            publisher: "fixture_self",
+            own_display_name: "Self",
+            content: "",
+            action_type: 2,
+            created_at: 200,
+            sequence: 2,
+            reply_to: None,
+        },
+        &MomentCommentEmojiInput {
+            md5: "0123456789abcdef0123456789abcdef",
+            desc: "[大笑]",
+            width: 120,
+            height: 120,
+            size: 1024,
+        },
+    )
+    .unwrap();
+    let outer = p::decode(&body).unwrap();
+    let group = p::decode(p::data(&outer, 2).unwrap()).unwrap();
+    let action = p::decode(p::data(&group, 3).unwrap()).unwrap();
+    assert!(matches!(p::optional(&action, 18).unwrap(), Some(p::Value::Varint(1))));
+    assert!(matches!(p::optional(&action, 23).unwrap(), Some(p::Value::Varint(2))));
+    let emoji = p::decode(p::data(&action, 17).unwrap()).unwrap();
+    assert_eq!(p::data(&emoji, 1).unwrap(), b"0123456789abcdef0123456789abcdef");
 }
 
 #[test]

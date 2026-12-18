@@ -867,9 +867,8 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
                         await renderer?.installCompanyImages(in: webView)
                     }
                 }
-                if loadError == nil, !code.allSatisfy(\.isWhitespace),
-                   scriptPath.hasSuffix("/common.app.js") || scriptPath.hasSuffix("/webview.app.js") {
-                    loadedViewEntries.insert(scriptPath)
+                if loadError == nil, !code.allSatisfy(\.isWhitespace) {
+                    recordLoadedViewEntry(scriptPath)
                 }
             }
         }
@@ -1281,6 +1280,16 @@ public final class MiniProgramPageViewInstance: NSObject, WKNavigationDelegate, 
             return s;
             """, arguments: ["route": route, "skyline": skyline, "deferred": deferred], in: nil, contentWorld: .page) as? String
         return raw ?? "route=\(route) skyline=\(skyline) deferred=\(deferred) eval=failed"
+    }
+
+    func recordLoadedViewEntry(_ rawPath: String) {
+        var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasPrefix("./") { trimmed.removeFirst(2) }
+        while trimmed.hasPrefix("/") { trimmed.removeFirst() }
+        let normalized = "/" + trimmed
+        if normalized.hasSuffix("/common.app.js") || normalized.hasSuffix("/webview.app.js") {
+            loadedViewEntries.insert(normalized)
+        }
     }
 
     func inject(_ script: String) async -> Bool {

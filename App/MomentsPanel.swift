@@ -1,3 +1,4 @@
+import AVFoundation
 import ChatCore
 import PhotosUI
 import SwiftUI
@@ -235,6 +236,44 @@ extension NativeWorkspace {
         reply.account == account,
         reply.kind == "moment_raw_xml" else { return nil }
         return reply.rawXML
+    }
+
+    func setMomentPostPrivacy(postId: String, makePrivate: Bool) async -> Result<Void, MobileFeatureError> {
+        guard let fid = UInt64(postId) else {
+            return .failure(.init(message: AppLanguage.text("动态 ID 无效")))
+        }
+        switch await callMobileFeature("sns_extra_action", params: [
+            "op": "object_op",
+            "feed_id": fid,
+            "op_type": UInt32(makePrivate ? 2 : 3),
+        ]) {
+        case .success:
+            return .success(())
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    var momentsOwnDisplayName: String {
+        if let nick = messageInboxForDisplay?.snapshot.directory?.contacts[account]?.nickname, !nick.isEmpty {
+            return nick
+        }
+        if !accountDisplayName.isEmpty { return accountDisplayName }
+        return account
+    }
+
+    func setMomentPostSticky(postId: String, sticky: Bool) async -> Result<Void, MobileFeatureError> {
+        let feedId = UInt64(postId) ?? 0
+        switch await callMobileFeature("sns_extra_action", params: [
+            "op": sticky ? "sticky" : "unsticky",
+            "feed_id": feedId,
+        ]) {
+        case .success:
+            momentsFeed.setStickyFeed(postId, sticky: sticky)
+            return .success(())
+        case .failure(let err):
+            return .failure(err)
+        }
     }
 
     func submitMoment(
@@ -496,9 +535,44 @@ final class MomentsFeedStore {
     var coverPostByUser: [String: MomentPost] = [:]
     var ownCoverLocalImage: UIImage?
     var ownCoverLoadedLease: UUID?
+    var stickyFeedIds: Set<String> = []
+    var collapseMarketingMoments: Bool = UserDefaults.standard.object(forKey: "xm.moments.collapseMarketingMoments") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(collapseMarketingMoments, forKey: "xm.moments.collapseMarketingMoments")
+        }
+    }
 
     private static func coverDefaultsKey(for account: String) -> String {
         "xm.moments.covers.\(account)"
+    }
+
+    private static func stickyDefaultsKey(for account: String) -> String {
+        "xm.moments.sticky.\(account)"
+    }
+
+    func loadStickyFeeds(for account: String) {
+        guard !account.isEmpty else {
+            stickyFeedIds = []
+            return
+        }
+        let saved = UserDefaults.standard.stringArray(forKey: Self.stickyDefaultsKey(for: account)) ?? []
+        stickyFeedIds = Set(saved)
+    }
+
+    func isStickyFeed(_ postId: String) -> Bool {
+        stickyFeedIds.contains(postId)
+    }
+
+    func setStickyFeed(_ postId: String, sticky: Bool) {
+        guard !postId.isEmpty else { return }
+        if sticky {
+            stickyFeedIds.insert(postId)
+        } else {
+            stickyFeedIds.remove(postId)
+        }
+        if !account.isEmpty {
+            UserDefaults.standard.set(Array(stickyFeedIds).sorted(), forKey: Self.stickyDefaultsKey(for: account))
+        }
     }
 
     func loadPersistedCovers(for account: String) {
@@ -567,6 +641,7 @@ final class MomentsFeedStore {
         ownCoverLocalImage = nil
         ownCoverLoadedLease = nil
         loadPersistedCovers(for: newAccount)
+        loadStickyFeeds(for: newAccount)
     }
 
     func retainingHistory(_ feed: MomentsSnapshot, removing: Set<String> = []) -> MomentsSnapshot {
@@ -605,8 +680,13 @@ private enum MomentsWeChatTheme {
     static let separator = Color(UIColor.separator).opacity(0.45)
 }
 
-private func resizeMomentCoverJPEG(from data: Data, maxDimension: CGFloat = 1600, maxBytes: Int = 2 * 1024 * 1024) -> Data? {
+private func resizeMomentCoverJPEG(from data: Data, maxDimension: CGFloat = 2560, maxBytes: Int = 9 * 1024 * 1024) -> Data? {
     guard let image = UIImage(data: data) else { return nil }
+    let isPNG = data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    let isJPEG = data.starts(with: [0xFF, 0xD8, 0xFF])
+    if (isPNG || isJPEG) && data.count <= 10 * 1024 * 1024 {
+        return data
+    }
     let size = image.size
     let maxSide = max(size.width, size.height)
     let target: UIImage
@@ -620,7 +700,7 @@ private func resizeMomentCoverJPEG(from data: Data, maxDimension: CGFloat = 1600
     } else {
         target = image
     }
-    for q in [0.85, 0.72, 0.55] {
+    for q in [0.90, 0.80, 0.68, 0.50] {
         if let jpeg = target.jpegData(compressionQuality: q), jpeg.count <= maxBytes {
             return jpeg
         }
@@ -1088,7 +1168,7 @@ private struct MomentsWeChatLikeCommentBox: View {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 6) {
                                         ForEach(comment.emojis) { emoji in
-                                            MomentCommentEmojiTile(
+                                            MomentCommentEmojiAttachmentView(
                                                 workspace: workspace,
                                                 post: post,
                                                 commentIndex: UInt32(idx),
@@ -1178,7 +1258,7 @@ private struct MomentCommentRow: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(comment.emojis) { emoji in
-                            MomentCommentEmojiTile(
+                            MomentCommentEmojiAttachmentView(
                                 workspace: workspace,
                                 post: post,
                                 commentIndex: commentIndex,
@@ -1273,6 +1353,7 @@ struct MomentsPanel: View {
     @State private var sharedLink: ChatWebLink?
     @State private var miniProgramToOpen: MiniProgramLaunchInfo?
     @State private var inspectingMusicTarget: InspectingMusicTarget?
+    @State private var reportingPost: MomentPost?
     @State private var confirmLocalDelete: MomentPost?
     @State private var showingInteractions = false
     @State private var showingSnsAdvancedTools = false
@@ -1288,6 +1369,7 @@ struct MomentsPanel: View {
     @State private var coverPickerItem: PhotosPickerItem?
     @State private var uploadingCover = false
     @State private var navigateToOwnAlbum = false
+    @State private var expandedFoldIDs: Set<String> = []
     @Environment(\.openURL) private var openURL
     private let ledger = MomentsSubmissionLedger.device
 
@@ -1383,17 +1465,55 @@ struct MomentsPanel: View {
                     }
 
                     if let snapshot, snapshot.account == workspace.account {
-                        ForEach(snapshot.posts) { post in
-                            VStack(spacing: 0) {
-                                postRow(post)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 14)
-                                    .background(highlightedPostID == post.id ? Color.accentColor.opacity(0.10) : Color.clear)
-                                Rectangle()
-                                    .fill(MomentsWeChatTheme.separator)
-                                    .frame(height: 0.5)
+                        timelineCollapseToggleBar
+                        let timelineItems = MomentsFeedGrouping.buildTimelineItems(
+                            posts: snapshot.posts,
+                            ownAccount: workspace.account,
+                            collapseEnabled: feedStore.collapseMarketingMoments
+                        )
+                        ForEach(timelineItems) { item in
+                            switch item {
+                            case .post(let post):
+                                VStack(spacing: 0) {
+                                    postRow(post)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 14)
+                                        .background(highlightedPostID == post.id ? Color.accentColor.opacity(0.10) : Color.clear)
+                                    Rectangle()
+                                        .fill(MomentsWeChatTheme.separator)
+                                        .frame(height: 0.5)
+                                }
+                                .id(post.id)
+                            case .collapsed(let foldID, let publisher, let authorFallback, let groupPosts):
+                                let authorTitle = displayName(for: publisher, fallback: authorFallback)
+                                let isExpanded = expandedFoldIDs.contains(foldID)
+                                VStack(spacing: 0) {
+                                    collapsedGroupCard(
+                                        foldID: foldID,
+                                        authorTitle: authorTitle,
+                                        count: groupPosts.count,
+                                        expanded: isExpanded
+                                    )
+                                    if isExpanded {
+                                        ForEach(groupPosts) { post in
+                                            VStack(spacing: 0) {
+                                                postRow(post)
+                                                    .padding(.horizontal, 14)
+                                                    .padding(.vertical, 14)
+                                                    .background(highlightedPostID == post.id ? Color.accentColor.opacity(0.10) : Color.clear)
+                                                Rectangle()
+                                                    .fill(MomentsWeChatTheme.separator)
+                                                    .frame(height: 0.5)
+                                            }
+                                            .id(post.id)
+                                        }
+                                    } else {
+                                        Rectangle()
+                                            .fill(MomentsWeChatTheme.separator)
+                                            .frame(height: 0.5)
+                                    }
+                                }
                             }
-                            .id(post.id)
                         }
 
                         MomentsFeedBottomStatusView(
@@ -1545,6 +1665,19 @@ struct MomentsPanel: View {
                     onJump: { item in
                         showingInteractions = false
                         if snapshot?.posts.contains(where: { $0.id == item.postId }) == true {
+                            if let snapshot {
+                                let timelineItems = MomentsFeedGrouping.buildTimelineItems(
+                                    posts: snapshot.posts,
+                                    ownAccount: workspace.account,
+                                    collapseEnabled: feedStore.collapseMarketingMoments
+                                )
+                                for entry in timelineItems {
+                                    if case .collapsed(let foldID, _, _, let groupPosts) = entry,
+                                       groupPosts.contains(where: { $0.id == item.postId }) {
+                                        expandedFoldIDs.insert(foldID)
+                                    }
+                                }
+                            }
                             highlightedPostID = item.postId
                             Task {
                                 try? await Task.sleep(for: .milliseconds(150))
@@ -1596,10 +1729,17 @@ struct MomentsPanel: View {
             )
         }
         .sheet(item: $proposal) { item in
-            MomentsActionSheet(proposal: item) { content in
-                proposal = nil
-                Task { await submit(item, content: content) }
-            }
+            MomentsActionSheet(
+                workspace: workspace,
+                proposal: item,
+                submit: { content in
+                    proposal = nil
+                    Task { await submit(item, content: content) }
+                },
+                onSendEmojiComment: { content, md5, desc in
+                    await sendEmojiComment(for: item.post, content: content, md5: md5, desc: desc)
+                }
+            )
         }
         .confirmationDialog(
             commentMenuTarget.map { displayName(for: $0.comment.username, fallback: $0.comment.title) } ?? "评论操作",
@@ -1673,6 +1813,13 @@ struct MomentsPanel: View {
                 rawXMLLoader: target.momentPostID.map { postID in
                     { await workspace.momentRawXML(postId: postID) }
                 }
+            )
+        }
+        .sheet(item: $reportingPost) { post in
+            ReportViolationSheet(
+                workspace: workspace,
+                targetTitle: "朋友圈动态 · \(post.publisher)",
+                targetID: post.id
             )
         }
         .onChange(of: workspace.lease) { _, _ in
@@ -1784,6 +1931,66 @@ struct MomentsPanel: View {
         }
     }
 
+    private var timelineCollapseToggleBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal.decrease.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(AppLanguage.text("折叠微商/刷屏动态"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Toggle(
+                AppLanguage.text("折叠微商/刷屏动态"),
+                isOn: Binding(
+                    get: { feedStore.collapseMarketingMoments },
+                    set: { feedStore.collapseMarketingMoments = $0 }
+                )
+            )
+            .labelsHidden()
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(MomentsWeChatTheme.commentCardBg.opacity(0.6))
+    }
+
+    @ViewBuilder
+    private func collapsedGroupCard(foldID: String, authorTitle: String, count: Int, expanded: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if expanded {
+                    expandedFoldIDs.remove(foldID)
+                } else {
+                    expandedFoldIDs.insert(foldID)
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: expanded ? "chevron.down.circle.fill" : "rectangle.stack.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Text(
+                    expanded
+                        ? AppLanguage.text("已展开 \(count) 条来自「\(authorTitle)」的动态 · 点击收起")
+                        : AppLanguage.text("已折叠 \(count) 条来自「\(authorTitle)」的动态 · 点击查看")
+                )
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MomentsWeChatTheme.commentCardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+        .buttonStyle(.plain)
+    }
+
     @ViewBuilder private func postRow(_ post: MomentPost) -> some View {
         let isRemoteDeleted = post.remoteDeleted == true
         let canInteract = !busy && connected && ledgerAvailable && !isRemoteDeleted && post.deleteAccepted != true && !pending.contains { $0.post == post.id }
@@ -1810,18 +2017,25 @@ struct MomentsPanel: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 8) {
-                NavigationLink {
-                    UserMomentsPanel(
-                        workspace: workspace,
-                        username: post.publisher,
-                        displayTitle: post.publisher == workspace.account ? AppLanguage.text("我的朋友圈") : authorTitle
-                    )
-                } label: {
-                    Text(verbatim: authorTitle)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(MomentsWeChatTheme.linkBlue)
+                HStack(alignment: .center, spacing: 8) {
+                    NavigationLink {
+                        UserMomentsPanel(
+                            workspace: workspace,
+                            username: post.publisher,
+                            displayTitle: post.publisher == workspace.account ? AppLanguage.text("我的朋友圈") : authorTitle
+                        )
+                    } label: {
+                        Text(verbatim: authorTitle)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(MomentsWeChatTheme.linkBlue)
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                    if post.publisher.caseInsensitiveCompare(workspace.account) == .orderedSame,
+                       feedStore.isStickyFeed(post.id) {
+                        MomentsStickyBadge()
+                    }
                 }
-                .buttonStyle(.plain)
 
                 if isRemoteDeleted {
                     Label("该朋友圈已被删除，已保留原内容", systemImage: "exclamationmark.triangle.fill")
@@ -1904,6 +2118,7 @@ struct MomentsPanel: View {
                             .foregroundStyle(MomentsWeChatTheme.linkBlue)
                             .buttonStyle(.plain)
                             .disabled(busy || !connected || !ledgerAvailable || pending.contains { $0.post == post.id })
+                        ownPostMoreMenu(post)
                     }
                     Spacer()
                     MomentsWeChatOperateBar(
@@ -1964,6 +2179,105 @@ struct MomentsPanel: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contextMenu {
+            postMenuContent(post)
+        }
+    }
+
+    @ViewBuilder
+    private func ownPostMoreMenu(_ post: MomentPost) -> some View {
+        let locked = busy || !connected || !ledgerAvailable || pending.contains { $0.post == post.id }
+        Menu {
+            postMenuContent(post)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MomentsWeChatTheme.linkBlue)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+        }
+        .disabled(locked)
+        .accessibilityLabel(AppLanguage.text("更多操作"))
+    }
+
+    @ViewBuilder
+    private func postMenuContent(_ post: MomentPost) -> some View {
+        MomentPostActionsMenuContent(
+            post: post,
+            account: workspace.account,
+            connected: connected,
+            busy: busy,
+            deleteLocked: busy || !connected || !ledgerAvailable || pending.contains { $0.post == post.id },
+            isSticky: feedStore.isStickyFeed(post.id),
+            onToggleSticky: {
+                Task { await togglePostSticky(post) }
+            },
+            onSetPrivacy: { makePrivate in
+                Task { await updatePostPrivacy(post, makePrivate: makePrivate) }
+            },
+            onCopyContent: {
+                ChatClipboard.copy(post.content)
+                notice = AppLanguage.text("已复制动态文案")
+            },
+            onDelete: {
+                if post.remoteDeleted == true { confirmLocalDelete = post }
+                else { propose(post, kind: "delete_post") }
+            },
+            onReport: {
+                reportingPost = post
+            }
+        )
+    }
+
+    private func togglePostSticky(_ post: MomentPost) async {
+        guard connected, !busy else { return }
+        busy = true
+        defer { busy = false }
+        let nextSticky = !feedStore.isStickyFeed(post.id)
+        switch await workspace.setMomentPostSticky(postId: post.id, sticky: nextSticky) {
+        case .success:
+            notice = nextSticky ? AppLanguage.text("已置顶该动态") : AppLanguage.text("已取消置顶")
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func sendEmojiComment(for post: MomentPost, content: String, md5: String, desc: String) async -> String? {
+        guard connected, !busy else { return AppLanguage.text("当前不可发送评论") }
+        guard let objectId = UInt64(post.id), objectId != 0 else {
+            return AppLanguage.text("动态 ID 无效")
+        }
+        busy = true
+        defer { busy = false }
+        switch await workspace.sendMomentsEmojiComment(
+            objectId: objectId,
+            publisher: post.publisher,
+            ownDisplayName: ownDisplayName,
+            content: content,
+            emojiMd5: md5,
+            emojiDesc: desc
+        ) {
+        case .success:
+            notice = AppLanguage.text("表情评论已发送")
+            await load("refresh", force: true, silent: true)
+            return nil
+        case .failure(let err):
+            let msg = MobileFeatureError.friendly(err.message) ?? err.message
+            notice = msg
+            return msg
+        }
+    }
+
+    private func updatePostPrivacy(_ post: MomentPost, makePrivate: Bool) async {
+        guard connected, !busy else { return }
+        busy = true
+        defer { busy = false }
+        switch await workspace.setMomentPostPrivacy(postId: post.id, makePrivate: makePrivate) {
+        case .success:
+            notice = makePrivate ? AppLanguage.text("已将该动态设为仅自己可见（私密）") : AppLanguage.text("已将该动态恢复公开可见")
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
@@ -2483,12 +2797,262 @@ private struct MomentProposal: Identifiable {
     }
     var destructive: Bool { kind == "delete_post" || kind == "delete_comment" }
 }
+private struct MomentsStickyBadge: View {
+    var body: some View {
+        Label(AppLanguage.text("置顶"), systemImage: "pin.fill")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.green, in: Capsule())
+    }
+}
+
+@MainActor
+private struct MomentCommentEmojiAttachmentView: View {
+    let workspace: NativeWorkspace
+    let post: MomentPost
+    let commentIndex: UInt32
+    let emoji: MomentCommentEmoji
+
+    @State private var cachedFrames: StickerFrames?
+
+    private var badgeLabel: String {
+        let trimmed = emoji.desc.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "[\(AppLanguage.text("表情"))]" : "[\(trimmed)]"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let cachedFrames {
+                AnimatedSticker(frames: cachedFrames)
+                    .frame(width: 68, height: 68)
+                    .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else if emoji.available {
+                MomentCommentEmojiTile(
+                    workspace: workspace,
+                    post: post,
+                    commentIndex: commentIndex,
+                    emoji: emoji
+                )
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: "face.smiling")
+                        .font(.caption)
+                        .foregroundStyle(.teal)
+                    Text(verbatim: badgeLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if !emoji.desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (cachedFrames != nil || emoji.available) {
+                Text(verbatim: badgeLabel)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .task(id: emoji.md5) {
+            guard !emoji.md5.isEmpty else { return }
+            if let hit = InlineStickerFramesCache.shared.get(digest: emoji.md5, maxEdge: 160) {
+                cachedFrames = hit
+                return
+            }
+            if let bytes = StickerTileLoader.shared.cachedBytes(id: emoji.md5),
+               let decoded = try? await StickerFrames.presentation(bytes, maxDisplayEdge: 160),
+               !Task.isCancelled {
+                InlineStickerFramesCache.shared.put(decoded, digest: emoji.md5, maxEdge: 160)
+                cachedFrames = decoded
+            }
+        }
+    }
+}
+
+@MainActor
+struct MomentsCommentEmojiPicker: View {
+    struct BuiltInEmoji: Identifiable {
+        let id: String
+        let emoji: String
+        let label: String
+    }
+
+    struct StickerCandidate: Identifiable, Hashable {
+        let md5: String
+        let packId: String?
+        let caption: String
+        var id: String { md5 }
+    }
+
+    static let builtInEmojis: [BuiltInEmoji] = [
+        .init(id: "[微笑]", emoji: "🙂", label: "微笑"),
+        .init(id: "[撇嘴]", emoji: "😬", label: "撇嘴"),
+        .init(id: "[色]", emoji: "😍", label: "色"),
+        .init(id: "[得意]", emoji: "😎", label: "得意"),
+        .init(id: "[流泪]", emoji: "😢", label: "流泪"),
+        .init(id: "[害羞]", emoji: "😊", label: "害羞"),
+        .init(id: "[闭嘴]", emoji: "🤐", label: "闭嘴"),
+        .init(id: "[睡]", emoji: "😴", label: "睡"),
+        .init(id: "[大哭]", emoji: "😭", label: "大哭"),
+        .init(id: "[尴尬]", emoji: "😅", label: "尴尬"),
+        .init(id: "[发怒]", emoji: "😡", label: "发怒"),
+        .init(id: "[调皮]", emoji: "😛", label: "调皮"),
+        .init(id: "[呲牙]", emoji: "😁", label: "呲牙"),
+        .init(id: "[惊讶]", emoji: "😮", label: "惊讶"),
+        .init(id: "[难过]", emoji: "🙁", label: "难过"),
+        .init(id: "[囧]", emoji: "😳", label: "囧"),
+        .init(id: "[抓狂]", emoji: "😱", label: "抓狂"),
+        .init(id: "[偷笑]", emoji: "🤭", label: "偷笑"),
+        .init(id: "[愉快]", emoji: "😃", label: "愉快"),
+        .init(id: "[白眼]", emoji: "🙄", label: "白眼"),
+        .init(id: "[破涕为笑]", emoji: "😂", label: "破涕为笑"),
+        .init(id: "[握手]", emoji: "🤝", label: "握手"),
+        .init(id: "[抱拳]", emoji: "🙏", label: "抱拳"),
+        .init(id: "[玫瑰]", emoji: "🌹", label: "玫瑰"),
+        .init(id: "[爱心]", emoji: "❤️", label: "爱心"),
+        .init(id: "[赞]", emoji: "👍", label: "赞"),
+        .init(id: "[弱]", emoji: "👎", label: "弱"),
+        .init(id: "[胜利]", emoji: "✌️", label: "胜利"),
+        .init(id: "[OK]", emoji: "👌", label: "OK"),
+        .init(id: "[加油]", emoji: "💪", label: "加油"),
+    ]
+
+    let workspace: NativeWorkspace
+    var isSending: Bool = false
+    let onSelectBuiltInEmoji: (String) -> Void
+    let onSelectSticker: (_ md5: String, _ desc: String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var stickers: [StickerCandidate] = []
+    @State private var loading = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(AppLanguage.text("微信常用表情（点击直接追加发送）")) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 10) {
+                        ForEach(Self.builtInEmojis) { item in
+                            Button {
+                                onSelectBuiltInEmoji(item.emoji)
+                                dismiss()
+                            } label: {
+                                VStack(spacing: 3) {
+                                    Text(item.emoji)
+                                        .font(.title2)
+                                    Text(item.label)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(MomentsWeChatTheme.commentCardBg, in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isSending)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section(AppLanguage.text("收藏与已缓存表情包（点击发送表情评论）")) {
+                    if loading && stickers.isEmpty {
+                        HStack {
+                            Spacer()
+                            ProgressView(AppLanguage.text("正在加载表情包…"))
+                            Spacer()
+                        }
+                    } else if stickers.isEmpty {
+                        Text(AppLanguage.text("暂无已缓存的表情包，可在聊天表情库收藏或添加表情包后使用。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                            ForEach(stickers) { item in
+                                Button {
+                                    onSelectSticker(item.md5, item.caption)
+                                    dismiss()
+                                } label: {
+                                    StickerGridTile(
+                                        workspace: workspace,
+                                        id: item.md5,
+                                        pack: item.packId,
+                                        restoreAdded: false
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isSending)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text("选择表情"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+            }
+            .task {
+                await loadStickers()
+            }
+        }
+    }
+
+    private func loadStickers() async {
+        var seen = Set<String>()
+        var collected: [StickerCandidate] = []
+        if let saved = workspace.refreshedStickerLibrary?.saved {
+            for md5 in saved where seen.insert(md5).inserted {
+                collected.append(.init(md5: md5, packId: nil, caption: AppLanguage.text("表情")))
+            }
+        }
+        if !collected.isEmpty {
+            stickers = collected
+        }
+        guard workspace.phase == .connected else { return }
+        loading = true
+        defer { loading = false }
+        if let savedResult = try? await workspace.stickerLibrary(["tab": "saved"]),
+           let saved = savedResult.saved {
+            for md5 in saved where seen.insert(md5).inserted {
+                collected.append(.init(md5: md5, packId: nil, caption: AppLanguage.text("表情")))
+            }
+        }
+        if let addedResult = try? await workspace.stickerLibrary(["tab": "added"]),
+           let packs = addedResult.packs {
+            for pack in packs.prefix(6) {
+                if let detail = try? await workspace.stickerLibrary(["pack": pack.id]),
+                   let entries = detail.entries {
+                    for entry in entries.prefix(16) where seen.insert(entry.id).inserted {
+                        let caption = (entry.caption?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? pack.displayTitle
+                        collected.append(.init(md5: entry.id, packId: pack.id, caption: caption))
+                    }
+                }
+            }
+        }
+        if !Task.isCancelled {
+            stickers = collected
+        }
+    }
+}
+
 private struct MomentsActionSheet: View {
+    let workspace: NativeWorkspace
     let proposal: MomentProposal
     let submit: (String) -> Void
+    var onSendEmojiComment: ((_ content: String, _ md5: String, _ desc: String) async -> String?)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var confirm = false
+    @State private var showingEmojiPicker = false
+    @State private var sendingEmoji = false
+    @State private var emojiError: String?
     var body: some View {
         NavigationStack {
             Form {
@@ -2503,16 +3067,67 @@ private struct MomentsActionSheet: View {
                         }
                     }
                     Section(proposal.replyTo == nil ? "普通评论" : "回复内容") {
-                        TextEditor(text: $text).frame(minHeight: 120)
+                        HStack(alignment: .bottom, spacing: 8) {
+                            TextEditor(text: $text).frame(minHeight: 120)
+                            Button {
+                                showingEmojiPicker = true
+                            } label: {
+                                Image(systemName: "face.smiling")
+                                    .font(.title2)
+                                    .foregroundStyle(MomentsWeChatTheme.linkBlue)
+                                    .padding(6)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(sendingEmoji)
+                            .accessibilityLabel(AppLanguage.text("笑脸/表情"))
+                        }
+                        if sendingEmoji {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(AppLanguage.text("正在发送表情评论…")).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        if let emojiError {
+                            Text(verbatim: emojiError).font(.caption).foregroundStyle(.red)
+                        }
                         Text("\(text.utf8.count)/2000 字节").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if let comment = proposal.comment { Section("确认删除这条评论") { Text(verbatim: comment.content) } }
                 Button("确认\(proposal.title)…", role: proposal.destructive ? .destructive : nil) { confirm = true }
-                    .disabled(proposal.kind == "comment" && (text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || text.utf8.count > 2000))
+                    .disabled(sendingEmoji || (proposal.kind == "comment" && (text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || text.utf8.count > 2000)))
             }
             .navigationTitle(proposal.title)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+            .sheet(isPresented: $showingEmojiPicker) {
+                MomentsCommentEmojiPicker(
+                    workspace: workspace,
+                    isSending: sendingEmoji,
+                    onSelectBuiltInEmoji: { emoji in
+                        let combined = text + emoji
+                        text = combined
+                        guard combined.utf8.count <= 2000 else {
+                            emojiError = AppLanguage.text("评论内容超出长度限制")
+                            return
+                        }
+                        submit(combined)
+                    },
+                    onSelectSticker: { md5, desc in
+                        guard let onSendEmojiComment else { return }
+                        sendingEmoji = true
+                        emojiError = nil
+                        Task {
+                            let err = await onSendEmojiComment(text, md5, desc)
+                            sendingEmoji = false
+                            if let err {
+                                emojiError = err
+                            } else {
+                                dismiss()
+                            }
+                        }
+                    }
+                )
+            }
             .confirmationDialog("只提交一次\(proposal.title)？", isPresented: $confirm, titleVisibility: .visible) {
                 Button("提交一次", role: proposal.destructive ? .destructive : nil) { submit(text) }
                 Button("取消", role: .cancel) {}
@@ -2546,6 +3161,7 @@ struct UserMomentsPanel: View {
     @State private var sharedLink: ChatWebLink?
     @State private var miniProgramToOpen: MiniProgramLaunchInfo?
     @State private var inspectingMusicTarget: InspectingMusicTarget?
+    @State private var reportingPost: MomentPost?
     @State private var confirmLocalDelete: MomentPost?
     @State private var commentMenuTarget: (post: MomentPost, comment: MomentComment)?
     @State private var showingCommentMenu = false
@@ -2565,6 +3181,14 @@ struct UserMomentsPanel: View {
     private var effectiveCoverURL: String? { workspace.momentsFeed.coverURLByUser[username] }
     private var effectiveCoverPost: MomentPost? { workspace.momentsFeed.coverPostByUser[username] }
     private var effectiveLocalCover: UIImage? { isOwnAlbum ? workspace.momentsFeed.ownCoverLocalImage : nil }
+    private var displayedPosts: [MomentPost] {
+        guard isOwnAlbum else { return posts }
+        let sticky = workspace.momentsFeed.stickyFeedIds
+        guard !sticky.isEmpty else { return posts }
+        let top = posts.filter { sticky.contains($0.id) }
+        let rest = posts.filter { !sticky.contains($0.id) }
+        return top + rest
+    }
 
     var body: some View {
         ScrollView {
@@ -2605,10 +3229,10 @@ struct UserMomentsPanel: View {
                         .padding(.bottom, 8)
                 }
 
-                if !posts.isEmpty {
+                if !displayedPosts.isEmpty {
                     let currentYear = Calendar.current.component(.year, from: .now)
-                    ForEach(Array(posts.enumerated()), id: \.element.id) { index, post in
-                        let previous = index > 0 ? posts[index - 1] : nil
+                    ForEach(Array(displayedPosts.enumerated()), id: \.element.id) { index, post in
+                        let previous = index > 0 ? displayedPosts[index - 1] : nil
                         let year = albumYear(for: post.createdAt)
                         let prevYear = previous.map { albumYear(for: $0.createdAt) }
                         if year > 0 && year != currentYear && prevYear != year {
@@ -2806,10 +3430,17 @@ struct UserMomentsPanel: View {
             ).id(workspace.lease)
         }
         .sheet(item: $proposal) { item in
-            MomentsActionSheet(proposal: item) { content in
-                proposal = nil
-                Task { await submit(item, content: content) }
-            }
+            MomentsActionSheet(
+                workspace: workspace,
+                proposal: item,
+                submit: { content in
+                    proposal = nil
+                    Task { await submit(item, content: content) }
+                },
+                onSendEmojiComment: { content, md5, desc in
+                    await sendEmojiComment(for: item.post, content: content, md5: md5, desc: desc)
+                }
+            )
         }
         .confirmationDialog(
             commentMenuTarget.map { displayName(for: $0.comment.username, fallback: $0.comment.title) } ?? "评论操作",
@@ -2859,6 +3490,13 @@ struct UserMomentsPanel: View {
                 }
             )
         }
+        .sheet(item: $reportingPost) { post in
+            ReportViolationSheet(
+                workspace: workspace,
+                targetTitle: "朋友圈动态 · \(post.publisher)",
+                targetID: post.id
+            )
+        }
     }
 
     private var ownTodayQuickPostRow: some View {
@@ -2899,6 +3537,12 @@ struct UserMomentsPanel: View {
                 .frame(width: 60, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 8) {
+                if isOwnAlbum && workspace.momentsFeed.isStickyFeed(post.id) {
+                    HStack {
+                        Spacer()
+                        MomentsStickyBadge()
+                    }
+                }
                 if isRemoteDeleted {
                     Label("该朋友圈已被删除，已保留原内容", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -3022,6 +3666,7 @@ struct UserMomentsPanel: View {
                             .foregroundStyle(MomentsWeChatTheme.linkBlue)
                             .buttonStyle(.plain)
                             .disabled(busy || !connected || !ledgerAvailable || pending.contains { $0.post == post.id })
+                        albumOwnPostMoreMenu(post)
                     }
                     Spacer()
                     MomentsWeChatOperateBar(
@@ -3069,6 +3714,105 @@ struct UserMomentsPanel: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contextMenu {
+            albumPostMenuContent(post)
+        }
+    }
+
+    @ViewBuilder
+    private func albumOwnPostMoreMenu(_ post: MomentPost) -> some View {
+        let locked = busy || !connected || !ledgerAvailable || pending.contains { $0.post == post.id }
+        Menu {
+            albumPostMenuContent(post)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(MomentsWeChatTheme.linkBlue)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+        }
+        .disabled(locked)
+        .accessibilityLabel(AppLanguage.text("更多操作"))
+    }
+
+    @ViewBuilder
+    private func albumPostMenuContent(_ post: MomentPost) -> some View {
+        MomentPostActionsMenuContent(
+            post: post,
+            account: workspace.account,
+            connected: connected,
+            busy: busy,
+            deleteLocked: busy || !connected || !ledgerAvailable || pending.contains { $0.post == post.id },
+            isSticky: workspace.momentsFeed.isStickyFeed(post.id),
+            onToggleSticky: {
+                Task { await toggleAlbumPostSticky(post) }
+            },
+            onSetPrivacy: { makePrivate in
+                Task { await updateAlbumPostPrivacy(post, makePrivate: makePrivate) }
+            },
+            onCopyContent: {
+                ChatClipboard.copy(post.content)
+                notice = AppLanguage.text("已复制动态文案")
+            },
+            onDelete: {
+                if post.remoteDeleted == true { confirmLocalDelete = post }
+                else { propose(post, kind: "delete_post") }
+            },
+            onReport: {
+                reportingPost = post
+            }
+        )
+    }
+
+    private func toggleAlbumPostSticky(_ post: MomentPost) async {
+        guard connected, !busy else { return }
+        busy = true
+        defer { busy = false }
+        let nextSticky = !workspace.momentsFeed.isStickyFeed(post.id)
+        switch await workspace.setMomentPostSticky(postId: post.id, sticky: nextSticky) {
+        case .success:
+            notice = nextSticky ? AppLanguage.text("已置顶该动态") : AppLanguage.text("已取消置顶")
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func sendEmojiComment(for post: MomentPost, content: String, md5: String, desc: String) async -> String? {
+        guard connected, !busy else { return AppLanguage.text("当前不可发送评论") }
+        guard let objectId = UInt64(post.id), objectId != 0 else {
+            return AppLanguage.text("动态 ID 无效")
+        }
+        busy = true
+        defer { busy = false }
+        switch await workspace.sendMomentsEmojiComment(
+            objectId: objectId,
+            publisher: post.publisher,
+            ownDisplayName: workspace.momentsOwnDisplayName,
+            content: content,
+            emojiMd5: md5,
+            emojiDesc: desc
+        ) {
+        case .success:
+            notice = AppLanguage.text("表情评论已发送")
+            await loadPage(more: false, silent: true)
+            return nil
+        case .failure(let err):
+            let msg = MobileFeatureError.friendly(err.message) ?? err.message
+            notice = msg
+            return msg
+        }
+    }
+
+    private func updateAlbumPostPrivacy(_ post: MomentPost, makePrivate: Bool) async {
+        guard connected, !busy else { return }
+        busy = true
+        defer { busy = false }
+        switch await workspace.setMomentPostPrivacy(postId: post.id, makePrivate: makePrivate) {
+        case .success:
+            notice = makePrivate ? AppLanguage.text("已将该动态设为仅自己可见（私密）") : AppLanguage.text("已将该动态恢复公开可见")
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
         }
     }
 
@@ -3558,7 +4302,7 @@ private struct MomentsInteractionsPanel: View {
 }
 
 @MainActor
-private struct MomentDetailView: View {
+struct MomentDetailView: View {
     let workspace: NativeWorkspace
     let postId: String
     @Environment(\.scenePhase) private var scene
@@ -3575,9 +4319,12 @@ private struct MomentDetailView: View {
     @State private var sharedLink: ChatWebLink?
     @State private var miniProgramToOpen: MiniProgramLaunchInfo?
     @State private var inspectingMusicTarget: InspectingMusicTarget?
+    @State private var reportingPost: MomentPost?
     @State private var confirmLocalDelete: MomentPost?
     @State private var commentMenuTarget: (post: MomentPost, comment: MomentComment)?
     @State private var showingCommentMenu = false
+    @State private var inlineCommentDraft = ""
+    @State private var showingInlineEmojiPicker = false
     private let ledger = MomentsSubmissionLedger.device
 
     private var connected: Bool { workspace.phase == .connected && workspace.appInForeground && scene == .active }
@@ -3613,6 +4360,10 @@ private struct MomentDetailView: View {
                         }
                         .buttonStyle(.plain)
                         Spacer()
+                        if post.publisher.caseInsensitiveCompare(workspace.account) == .orderedSame,
+                           workspace.momentsFeed.isStickyFeed(post.id) {
+                            MomentsStickyBadge()
+                        }
                         if post.remoteDeleted == true {
                             Button("删除", role: .destructive) { confirmLocalDelete = post }
                                 .font(.caption).buttonStyle(.borderless)
@@ -3621,7 +4372,11 @@ private struct MomentDetailView: View {
                             Button("删除", role: .destructive) { propose(post, kind: "delete_post") }
                                 .font(.caption).buttonStyle(.borderless)
                                 .disabled(busy || !connected || !ledgerAvailable || pending.contains { $0.post == post.id })
+                            detailOwnPostMoreMenu(post)
                         }
+                    }
+                    .contextMenu {
+                        detailPostMenuContent(post)
                     }
                     if post.remoteDeleted == true {
                         Label("该朋友圈已被删除，已保留原内容", systemImage: "exclamationmark.triangle.fill")
@@ -3717,6 +4472,86 @@ private struct MomentDetailView: View {
         }
         .navigationTitle("动态详情")
         .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) {
+            if let post, post.remoteDeleted != true, post.deleteAccepted != true {
+                let canInteract = !busy && connected && ledgerAvailable && !pending.contains { $0.post == post.id }
+                HStack(spacing: 8) {
+                    TextField(AppLanguage.text("写评论…"), text: $inlineCommentDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(!canInteract)
+                    Button {
+                        showingInlineEmojiPicker = true
+                    } label: {
+                        Image(systemName: "face.smiling")
+                            .font(.title3)
+                            .foregroundStyle(MomentsWeChatTheme.linkBlue)
+                            .frame(width: 34, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canInteract)
+                    .accessibilityLabel(AppLanguage.text("笑脸/表情"))
+
+                    Button(AppLanguage.text("发送")) {
+                        let text = inlineCommentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty, text.utf8.count <= 2000 else { return }
+                        inlineCommentDraft = ""
+                        let item = MomentProposal(
+                            account: workspace.account,
+                            lease: workspace.lease,
+                            post: post,
+                            authorTitle: displayName(for: post.publisher, fallback: post.title),
+                            kind: "comment",
+                            comment: nil,
+                            replyTo: nil,
+                            replyAuthorTitle: nil
+                        )
+                        Task { await submit(item, content: text) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!canInteract || inlineCommentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || inlineCommentDraft.utf8.count > 2000)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.bar)
+            }
+        }
+        .sheet(isPresented: $showingInlineEmojiPicker) {
+            if let post {
+                MomentsCommentEmojiPicker(
+                    workspace: workspace,
+                    isSending: busy,
+                    onSelectBuiltInEmoji: { emoji in
+                        let combined = (inlineCommentDraft + emoji).trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !combined.isEmpty, combined.utf8.count <= 2000 else {
+                            notice = AppLanguage.text("评论内容超出长度限制")
+                            return
+                        }
+                        inlineCommentDraft = ""
+                        let item = MomentProposal(
+                            account: workspace.account,
+                            lease: workspace.lease,
+                            post: post,
+                            authorTitle: displayName(for: post.publisher, fallback: post.title),
+                            kind: "comment",
+                            comment: nil,
+                            replyTo: nil,
+                            replyAuthorTitle: nil
+                        )
+                        Task { await submit(item, content: combined) }
+                    },
+                    onSelectSticker: { md5, desc in
+                        let draft = inlineCommentDraft
+                        Task {
+                            let err = await sendEmojiComment(for: post, content: draft, md5: md5, desc: desc)
+                            if err == nil {
+                                inlineCommentDraft = ""
+                            }
+                        }
+                    }
+                )
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
@@ -3728,10 +4563,17 @@ private struct MomentDetailView: View {
             await load()
         }
         .sheet(item: $proposal) { item in
-            MomentsActionSheet(proposal: item) { content in
-                proposal = nil
-                Task { await submit(item, content: content) }
-            }
+            MomentsActionSheet(
+                workspace: workspace,
+                proposal: item,
+                submit: { content in
+                    proposal = nil
+                    Task { await submit(item, content: content) }
+                },
+                onSendEmojiComment: { content, md5, desc in
+                    await sendEmojiComment(for: item.post, content: content, md5: md5, desc: desc)
+                }
+            )
         }
         .confirmationDialog(
             commentMenuTarget.map { displayName(for: $0.comment.username, fallback: $0.comment.title) } ?? "评论操作",
@@ -3781,6 +4623,13 @@ private struct MomentDetailView: View {
                 }
             )
         }
+        .sheet(item: $reportingPost) { post in
+            ReportViolationSheet(
+                workspace: workspace,
+                targetTitle: "朋友圈动态 · \(post.publisher)",
+                targetID: post.id
+            )
+        }
     }
 
     private func displayName(for username: String, fallback: String) -> String {
@@ -3828,6 +4677,101 @@ private struct MomentDetailView: View {
                          authorTitle: displayName(for: post.publisher, fallback: post.title),
                          kind: kind, comment: comment, replyTo: replyTo,
                          replyAuthorTitle: replyTo.map { displayName(for: $0.username, fallback: $0.title) })
+    }
+
+    @ViewBuilder
+    private func detailOwnPostMoreMenu(_ post: MomentPost) -> some View {
+        let locked = busy || !connected || !ledgerAvailable || pending.contains { $0.post == post.id }
+        Menu {
+            detailPostMenuContent(post)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.body)
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .disabled(locked)
+        .accessibilityLabel(AppLanguage.text("更多操作"))
+    }
+
+    @ViewBuilder
+    private func detailPostMenuContent(_ post: MomentPost) -> some View {
+        MomentPostActionsMenuContent(
+            post: post,
+            account: workspace.account,
+            connected: connected,
+            busy: busy,
+            deleteLocked: busy || !connected || !ledgerAvailable || pending.contains { $0.post == post.id },
+            isSticky: workspace.momentsFeed.isStickyFeed(post.id),
+            onToggleSticky: {
+                Task { await toggleDetailPostSticky(post) }
+            },
+            onSetPrivacy: { makePrivate in
+                Task { await updateDetailPostPrivacy(post, makePrivate: makePrivate) }
+            },
+            onCopyContent: {
+                ChatClipboard.copy(post.content)
+                notice = AppLanguage.text("已复制动态文案")
+            },
+            onDelete: {
+                if post.remoteDeleted == true { confirmLocalDelete = post }
+                else { propose(post, kind: "delete_post") }
+            },
+            onReport: {
+                reportingPost = post
+            }
+        )
+    }
+
+    private func toggleDetailPostSticky(_ post: MomentPost) async {
+        guard connected, !busy else { return }
+        busy = true
+        defer { busy = false }
+        let nextSticky = !workspace.momentsFeed.isStickyFeed(post.id)
+        switch await workspace.setMomentPostSticky(postId: post.id, sticky: nextSticky) {
+        case .success:
+            notice = nextSticky ? AppLanguage.text("已置顶该动态") : AppLanguage.text("已取消置顶")
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func sendEmojiComment(for post: MomentPost, content: String, md5: String, desc: String) async -> String? {
+        guard connected, !busy else { return AppLanguage.text("当前不可发送评论") }
+        guard let objectId = UInt64(post.id), objectId != 0 else {
+            return AppLanguage.text("动态 ID 无效")
+        }
+        busy = true
+        defer { busy = false }
+        switch await workspace.sendMomentsEmojiComment(
+            objectId: objectId,
+            publisher: post.publisher,
+            ownDisplayName: workspace.momentsOwnDisplayName,
+            content: content,
+            emojiMd5: md5,
+            emojiDesc: desc
+        ) {
+        case .success:
+            notice = AppLanguage.text("表情评论已发送")
+            await load()
+            return nil
+        case .failure(let err):
+            let msg = MobileFeatureError.friendly(err.message) ?? err.message
+            notice = msg
+            return msg
+        }
+    }
+
+    private func updateDetailPostPrivacy(_ post: MomentPost, makePrivate: Bool) async {
+        guard connected, !busy else { return }
+        busy = true
+        defer { busy = false }
+        switch await workspace.setMomentPostPrivacy(postId: post.id, makePrivate: makePrivate) {
+        case .success:
+            notice = makePrivate ? AppLanguage.text("已将该动态设为仅自己可见（私密）") : AppLanguage.text("已将该动态恢复公开可见")
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
+        }
     }
 
     private func load() async {
@@ -4180,6 +5124,71 @@ private struct MomentShareCardView: View {
 }
 
 @MainActor
+private struct MomentPostActionsMenuContent: View {
+    let post: MomentPost
+    let account: String
+    let connected: Bool
+    let busy: Bool
+    let deleteLocked: Bool
+    var isSticky: Bool = false
+    var onToggleSticky: (() -> Void)? = nil
+    let onSetPrivacy: (Bool) -> Void
+    let onCopyContent: () -> Void
+    let onDelete: () -> Void
+    var onReport: (() -> Void)? = nil
+
+    private var isOwn: Bool {
+        !account.isEmpty && post.publisher.caseInsensitiveCompare(account) == .orderedSame
+    }
+
+    private var isRemoteDeleted: Bool { post.remoteDeleted == true }
+
+    var body: some View {
+        if isOwn && !isRemoteDeleted && post.deleteAccepted != true {
+            if let onToggleSticky {
+                Button(action: onToggleSticky) {
+                    Label(AppLanguage.text(isSticky ? "取消置顶" : "置顶"), systemImage: isSticky ? "pin.slash" : "pin")
+                }
+                .disabled(busy || !connected)
+            }
+            Button {
+                onSetPrivacy(true)
+            } label: {
+                Label(AppLanguage.text("设为私密"), systemImage: "lock")
+            }
+            .disabled(busy || !connected)
+            Button {
+                onSetPrivacy(false)
+            } label: {
+                Label(AppLanguage.text("设为公开"), systemImage: "globe")
+            }
+            .disabled(busy || !connected)
+        }
+        if !post.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Button(action: onCopyContent) {
+                Label(AppLanguage.text("复制文案"), systemImage: "doc.on.doc")
+            }
+        }
+        if !isOwn, let onReport {
+            Button(role: .destructive, action: onReport) {
+                Label(AppLanguage.text("投诉该动态"), systemImage: "exclamationmark.bubble")
+            }
+        }
+        if isRemoteDeleted {
+            Button(role: .destructive, action: onDelete) {
+                Label(AppLanguage.text("删除"), systemImage: "trash")
+            }
+            .disabled(busy || !connected)
+        } else if isOwn {
+            Button(role: .destructive, action: onDelete) {
+                Label(AppLanguage.text("删除"), systemImage: "trash")
+            }
+            .disabled(deleteLocked)
+        }
+    }
+}
+
+@MainActor
 private struct MomentsAdvancedToolsSheet: View {
     let workspace: NativeWorkspace
     var onCoverUpdated: ((String?, String?) -> Void)? = nil
@@ -4187,10 +5196,30 @@ private struct MomentsAdvancedToolsSheet: View {
 
     @State private var tags: [SnsTagEntryPayload] = []
     @State private var newTagName = ""
+    @State private var renamingTag: SnsTagEntryPayload?
+    @State private var renameTagDraft = ""
+    @State private var deletingTag: SnsTagEntryPayload?
+    @State private var editingMembersTag: SnsTagEntryPayload?
+    @State private var tagBusy = false
+
     @State private var withTaUsername = ""
+    @State private var withTaSelectedDisplayName = ""
+    @State private var showingWithTaPicker = false
+    @State private var showWithTaManualInput = false
     @State private var withTaResult: UInt32?
+    @State private var withTaItems: [SnsWithTaItemPayload] = []
+    @State private var withTaHasMore = false
+    @State private var withTaMinFeedId: String?
+    @State private var withTaLoading = false
+
     @State private var bgmQuery = ""
+    @State private var bgmItems: [SnsBgmItemPayload] = []
     @State private var bgmTitles: [String] = []
+    @State private var bgmLoading = false
+    @State private var bgmPlayer: AVPlayer?
+    @State private var playingMusicId: String?
+    @State private var bgmEndObserver: NSObjectProtocol?
+
     @State private var objectFeedId = ""
     @State private var coverPhoto: PhotosPickerItem?
     @State private var notice: String?
@@ -4202,6 +5231,20 @@ private struct MomentsAdvancedToolsSheet: View {
                     Section { Text(notice).font(.footnote).foregroundStyle(.secondary) }
                 }
 
+                Section {
+                    Toggle(
+                        AppLanguage.text("折叠微商/刷屏动态"),
+                        isOn: Binding(
+                            get: { workspace.momentsFeed.collapseMarketingMoments },
+                            set: { workspace.momentsFeed.collapseMarketingMoments = $0 }
+                        )
+                    )
+                } header: {
+                    Text(AppLanguage.text("时间线智能整理"))
+                } footer: {
+                    Text(AppLanguage.text("自动折叠同一好友连续 3 条及以上刷屏，或包含营销关键词的连续 2 条及以上动态。"))
+                }
+
                 Section(AppLanguage.text("朋友圈分组标签")) {
                     HStack {
                         TextField(AppLanguage.text("新建分组名称"), text: $newTagName)
@@ -4209,26 +5252,56 @@ private struct MomentsAdvancedToolsSheet: View {
                             let name = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !name.isEmpty else { return }
                             Task {
-                                if case .success = await workspace.callMobileFeature("sns_extra_action", params: [
+                                tagBusy = true
+                                defer { tagBusy = false }
+                                switch await workspace.callMobileFeature("sns_extra_action", params: [
                                     "op": "tag_option",
                                     "op_type": 1,
                                     "tag_name": name,
                                 ]) {
+                                case .success:
                                     newTagName = ""
                                     await loadTags()
+                                    notice = AppLanguage.text("已创建分组标签")
+                                case .failure(let err):
+                                    notice = MobileFeatureError.friendly(err.message) ?? err.message
                                 }
                             }
                         }
                         .buttonStyle(.bordered)
-                        .disabled(newTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(tagBusy || newTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
-                        HStack {
-                            Text(tag.tagName)
+                    ForEach(tags) { tag in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(tag.tagName)
+                                Text("\(tag.members.count) \(AppLanguage.text("人"))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             Spacer()
-                            Text("\(tag.members.count) \(AppLanguage.text("人"))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Menu {
+                                Button {
+                                    editingMembersTag = tag
+                                } label: {
+                                    Label(AppLanguage.text("编辑标签成员"), systemImage: "person.2")
+                                }
+                                Button {
+                                    renameTagDraft = tag.tagName
+                                    renamingTag = tag
+                                } label: {
+                                    Label(AppLanguage.text("重命名"), systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    deletingTag = tag
+                                } label: {
+                                    Label(AppLanguage.text("删除"), systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .disabled(tagBusy)
                         }
                     }
                 }
@@ -4241,25 +5314,101 @@ private struct MomentsAdvancedToolsSheet: View {
 
                 Section(AppLanguage.text("与 TA 共同的朋友圈")) {
                     HStack {
-                        TextField(AppLanguage.text("好友微信号"), text: $withTaUsername)
-                        Button(AppLanguage.text("查询")) {
-                            let u = withTaUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !u.isEmpty else { return }
-                            Task {
-                                if case .success(let r) = await workspace.callMobileFeature("sns_extra_action", params: [
-                                    "op": "with_ta",
-                                    "username": u,
-                                ]) {
-                                    withTaResult = r.snsExtra?.withTaCount
-                                }
+                        Button {
+                            showingWithTaPicker = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "person.crop.circle")
+                                Text(withTaSelectedLabel)
+                                    .foregroundStyle(withTaUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .secondary : .primary)
+                                    .lineLimit(1)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(AppLanguage.text("查询")) {
+                            Task { await loadWithTa(loadMore: false) }
                         }
                         .buttonStyle(.bordered)
+                        .disabled(withTaLoading || withTaUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+
+                    DisclosureGroup(AppLanguage.text("手动输入好友微信号"), isExpanded: $showWithTaManualInput) {
+                        TextField(AppLanguage.text("好友微信号"), text: $withTaUsername)
+                            .textInputAutocapitalization(.never)
+                            .onChange(of: withTaUsername) { _, _ in
+                                withTaSelectedDisplayName = ""
+                            }
+                    }
+
+                    if withTaLoading && withTaItems.isEmpty {
+                        ProgressView(AppLanguage.text("正在查询共同回忆…"))
+                    }
+
                     if let withTaResult {
                         Text("\(AppLanguage.text("共找到共同回忆动态"))：\(withTaResult) \(AppLanguage.text("条"))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+
+                    ForEach(withTaItems) { item in
+                        HStack(alignment: .top, spacing: 10) {
+                            if let thumbStr = item.thumbUrl, let thumbURL = URL(string: thumbStr) {
+                                AsyncImage(url: thumbURL) { phase in
+                                    switch phase {
+                                    case .success(let image):
+                                        image.resizable().scaledToFill()
+                                    case .failure:
+                                        Color.secondary.opacity(0.15)
+                                    default:
+                                        ProgressView().controlSize(.small)
+                                    }
+                                }
+                                .frame(width: 52, height: 52)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(verbatim: item.nickname.isEmpty ? item.username : item.nickname)
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    if item.createTime > 0 {
+                                        Text(verbatim: MomentDisplayPolicy.timestamp(item.createTime))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if !item.contentDesc.isEmpty {
+                                    Text(verbatim: WeChatEmojiDisplay.bundled.render(item.contentDesc))
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(3)
+                                } else {
+                                    Text(AppLanguage.text("图片/视频动态"))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if withTaHasMore, let minFeedId = withTaMinFeedId, UInt64(minFeedId) != nil {
+                        Button {
+                            Task { await loadWithTa(loadMore: true) }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if withTaLoading {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text(AppLanguage.text("加载更多"))
+                                }
+                                Spacer()
+                            }
+                        }
+                        .disabled(withTaLoading)
                     }
                 }
 
@@ -4267,21 +5416,58 @@ private struct MomentsAdvancedToolsSheet: View {
                     HStack {
                         TextField(AppLanguage.text("输入歌曲名或关键字"), text: $bgmQuery)
                         Button(AppLanguage.text("搜索")) {
-                            let q = bgmQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !q.isEmpty else { return }
-                            Task {
-                                if case .success(let r) = await workspace.callMobileFeature("sns_extra_action", params: [
-                                    "op": "bgm_search",
-                                    "query": q,
-                                ]) {
-                                    bgmTitles = r.snsExtra?.bgmTitles ?? []
-                                }
-                            }
+                            Task { await searchBgm() }
                         }
                         .buttonStyle(.bordered)
+                        .disabled(bgmLoading || bgmQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    ForEach(Array(bgmTitles.enumerated()), id: \.offset) { _, t in
-                        Text(t).font(.subheadline)
+                    if bgmLoading {
+                        ProgressView(AppLanguage.text("正在搜索配乐…"))
+                    } else if !bgmItems.isEmpty {
+                        ForEach(bgmItems) { item in
+                            let isPlaying = playingMusicId == item.id
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.songName.isEmpty ? item.musicId : item.songName)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    if !item.singerName.isEmpty {
+                                        Text(item.singerName)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                if let musicUrl = item.musicUrl, let audioURL = URL(string: musicUrl) {
+                                    Button {
+                                        toggleBgmPreview(item: item, url: audioURL)
+                                    } label: {
+                                        Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(isPlaying ? Color.red : Color.accentColor)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel(AppLanguage.text(isPlaying ? "停止试听" : "试听"))
+
+                                    Button {
+                                        ChatClipboard.copy(musicUrl)
+                                        notice = AppLanguage.text("已复制配乐链接")
+                                    } label: {
+                                        Image(systemName: "doc.on.doc")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel(AppLanguage.text("复制链接"))
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    } else {
+                        ForEach(Array(bgmTitles.enumerated()), id: \.offset) { _, t in
+                            Text(t).font(.subheadline)
+                        }
                     }
                 }
 
@@ -4302,7 +5488,52 @@ private struct MomentsAdvancedToolsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(AppLanguage.text("关闭")) { dismiss() }
+                    Button(AppLanguage.text("关闭")) {
+                        stopBgmPlayback()
+                        dismiss()
+                    }
+                }
+            }
+            .sheet(item: $editingMembersTag) { tag in
+                SnsTagMembersPickerSheet(workspace: workspace, tag: tag) { nextMembers in
+                    await saveTagMembers(tag: tag, nextMembers: nextMembers)
+                }
+            }
+            .sheet(isPresented: $showingWithTaPicker) {
+                SnsWithTaFriendPickerSheet(workspace: workspace) { chosenId, chosenName in
+                    withTaUsername = chosenId
+                    withTaSelectedDisplayName = chosenName
+                    Task { await loadWithTa(loadMore: false) }
+                }
+            }
+            .alert(
+                AppLanguage.text("重命名分组标签"),
+                isPresented: Binding(get: { renamingTag != nil }, set: { if !$0 { renamingTag = nil } })
+            ) {
+                TextField(AppLanguage.text("分组名称"), text: $renameTagDraft)
+                Button(AppLanguage.text("保存")) {
+                    guard let tag = renamingTag else { return }
+                    let trimmed = renameTagDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    renamingTag = nil
+                    guard !trimmed.isEmpty else { return }
+                    Task { await renameTag(tag, to: trimmed) }
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) { renamingTag = nil }
+            }
+            .confirmationDialog(
+                AppLanguage.text("确认删除该分组标签？"),
+                isPresented: Binding(get: { deletingTag != nil }, set: { if !$0 { deletingTag = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button(AppLanguage.text("删除标签"), role: .destructive) {
+                    guard let tag = deletingTag else { return }
+                    deletingTag = nil
+                    Task { await deleteTag(tag) }
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) { deletingTag = nil }
+            } message: {
+                if let tag = deletingTag {
+                    Text(tag.tagName)
                 }
             }
             .onChange(of: coverPhoto) { _, item in
@@ -4325,13 +5556,177 @@ private struct MomentsAdvancedToolsSheet: View {
                     }
                 }
             }
+            .onDisappear { stopBgmPlayback() }
             .task { await loadTags() }
         }
+    }
+
+    private var withTaSelectedLabel: String {
+        let trimmed = withTaUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return AppLanguage.text("选择好友…") }
+        if !withTaSelectedDisplayName.isEmpty { return withTaSelectedDisplayName }
+        return workspace.messageInboxForDisplay?.currentTitle(
+            .init(id: trimmed, title: trimmed, symbol: "person.fill", tint: 0, group: false)
+        ) ?? trimmed
     }
 
     private func loadTags() async {
         if case .success(let r) = await workspace.callMobileFeature("sns_extra_action", params: ["op": "tag_list"]) {
             tags = r.snsExtra?.tags ?? []
+        }
+    }
+
+    private func renameTag(_ tag: SnsTagEntryPayload, to newName: String) async {
+        tagBusy = true
+        defer { tagBusy = false }
+        switch await workspace.callMobileFeature("sns_extra_action", params: [
+            "op": "tag_option",
+            "op_type": 4,
+            "tag_id": tag.tagId,
+            "tag_name": newName,
+        ]) {
+        case .success:
+            await loadTags()
+            notice = AppLanguage.text("已重命名分组标签")
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func deleteTag(_ tag: SnsTagEntryPayload) async {
+        tagBusy = true
+        defer { tagBusy = false }
+        switch await workspace.callMobileFeature("sns_extra_action", params: [
+            "op": "tag_option",
+            "op_type": 2,
+            "tag_id": tag.tagId,
+            "tag_name": tag.tagName,
+        ]) {
+        case .success:
+            await loadTags()
+            notice = AppLanguage.text("已删除分组标签")
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func saveTagMembers(tag: SnsTagEntryPayload, nextMembers: Set<String>) async {
+        let original = Set(tag.members)
+        let added = Array(nextMembers.subtracting(original)).sorted()
+        let removed = Array(original.subtracting(nextMembers)).sorted()
+        guard !added.isEmpty || !removed.isEmpty else { return }
+        tagBusy = true
+        defer { tagBusy = false }
+        if !added.isEmpty {
+            if case .failure(let err) = await workspace.callMobileFeature("sns_extra_action", params: [
+                "op": "tag_members",
+                "op_type": 1,
+                "tag_id": tag.tagId,
+                "tag_name": tag.tagName,
+                "members": added,
+            ]) {
+                notice = MobileFeatureError.friendly(err.message) ?? err.message
+                return
+            }
+        }
+        if !removed.isEmpty {
+            if case .failure(let err) = await workspace.callMobileFeature("sns_extra_action", params: [
+                "op": "tag_members",
+                "op_type": 2,
+                "tag_id": tag.tagId,
+                "tag_name": tag.tagName,
+                "members": removed,
+            ]) {
+                notice = MobileFeatureError.friendly(err.message) ?? err.message
+                await loadTags()
+                return
+            }
+        }
+        await loadTags()
+        notice = AppLanguage.text("已更新标签成员")
+    }
+
+    private func loadWithTa(loadMore: Bool) async {
+        let u = withTaUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !u.isEmpty, !withTaLoading else { return }
+        var params: [String: Any] = [
+            "op": "with_ta",
+            "username": u,
+        ]
+        if loadMore {
+            guard let minStr = withTaMinFeedId, let cursor = UInt64(minStr), cursor > 0 else { return }
+            params["max_feed_id"] = cursor
+        }
+        withTaLoading = true
+        defer { withTaLoading = false }
+        switch await workspace.callMobileFeature("sns_extra_action", params: params) {
+        case .success(let r):
+            let extra = r.snsExtra
+            let fetched = extra?.withTaItems ?? []
+            if loadMore {
+                let existingIDs = Set(withTaItems.map(\.id))
+                withTaItems.append(contentsOf: fetched.filter { !existingIDs.contains($0.id) })
+                withTaResult = UInt32(withTaItems.count)
+            } else {
+                withTaItems = fetched
+                withTaResult = extra?.withTaCount ?? UInt32(fetched.count)
+            }
+            withTaHasMore = extra?.withTaHasMore ?? false
+            withTaMinFeedId = extra?.withTaMinFeedId
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func searchBgm() async {
+        let q = bgmQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !bgmLoading else { return }
+        bgmLoading = true
+        defer { bgmLoading = false }
+        stopBgmPlayback()
+        switch await workspace.callMobileFeature("sns_extra_action", params: [
+            "op": "bgm_search",
+            "query": q,
+        ]) {
+        case .success(let r):
+            bgmItems = r.snsExtra?.bgmItems ?? []
+            bgmTitles = r.snsExtra?.bgmTitles ?? []
+        case .failure(let err):
+            notice = MobileFeatureError.friendly(err.message) ?? err.message
+        }
+    }
+
+    private func toggleBgmPreview(item: SnsBgmItemPayload, url: URL) {
+        if playingMusicId == item.id {
+            stopBgmPlayback()
+            return
+        }
+        stopBgmPlayback()
+        let playerItem = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: playerItem)
+        bgmPlayer = player
+        playingMusicId = item.id
+        bgmEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                if playingMusicId == item.id {
+                    stopBgmPlayback()
+                }
+            }
+        }
+        player.play()
+    }
+
+    private func stopBgmPlayback() {
+        bgmPlayer?.pause()
+        bgmPlayer = nil
+        playingMusicId = nil
+        if let observer = bgmEndObserver {
+            NotificationCenter.default.removeObserver(observer)
+            bgmEndObserver = nil
         }
     }
 
@@ -4344,7 +5739,140 @@ private struct MomentsAdvancedToolsSheet: View {
                 "op_type": opType,
             ]) {
             case .success: notice = AppLanguage.text("已更新动态可见权限")
-            case .failure(let err): notice = err.message
+            case .failure(let err): notice = MobileFeatureError.friendly(err.message) ?? err.message
+            }
+        }
+    }
+}
+
+@MainActor
+private struct SnsTagMembersPickerSheet: View {
+    let workspace: NativeWorkspace
+    let tag: SnsTagEntryPayload
+    let onSave: (Set<String>) async -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var selected: Set<String>
+    @State private var saving = false
+
+    init(workspace: NativeWorkspace, tag: SnsTagEntryPayload, onSave: @escaping (Set<String>) async -> Void) {
+        self.workspace = workspace
+        self.tag = tag
+        self.onSave = onSave
+        _selected = State(initialValue: Set(tag.members))
+    }
+
+    private var store: DemoStore? { workspace.messageInboxForDisplay }
+
+    private var candidates: [Chat] {
+        var list = store?.directContactsForPicker(query) ?? []
+        let known = Set(list.map(\.id))
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        for memberId in tag.members where !known.contains(memberId) {
+            let label = store?.currentTitle(.init(id: memberId, title: memberId, symbol: "person.fill", tint: 0, group: false)) ?? memberId
+            if q.isEmpty || label.localizedStandardContains(q) || memberId.localizedStandardContains(q) {
+                list.append(.init(id: memberId, title: label, symbol: "person.fill", tint: 0, group: false))
+            }
+        }
+        return list
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if candidates.isEmpty {
+                    ContentUnavailableView(AppLanguage.text("没有可选好友"), systemImage: "person.2")
+                } else {
+                    ForEach(candidates) { chat in
+                        let isSelected = selected.contains(chat.id)
+                        Button {
+                            if isSelected { selected.remove(chat.id) } else { selected.insert(chat.id) }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                Avatar(chat: chat, size: 34, store: store, workspace: workspace)
+                                Text(store?.currentTitle(chat) ?? chat.title)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .searchable(text: $query, prompt: AppLanguage.text("搜索好友"))
+            .navigationTitle("\(tag.tagName) · \(AppLanguage.text("标签成员"))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                        .disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AppLanguage.text("保存")) {
+                        saving = true
+                        Task {
+                            await onSave(selected)
+                            saving = false
+                            dismiss()
+                        }
+                    }
+                    .disabled(saving)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct SnsWithTaFriendPickerSheet: View {
+    let workspace: NativeWorkspace
+    let onSelect: (String, String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private var store: DemoStore? { workspace.messageInboxForDisplay }
+
+    var body: some View {
+        let contacts = store?.directContactsForPicker(query) ?? []
+        NavigationStack {
+            List {
+                if contacts.isEmpty {
+                    ContentUnavailableView(AppLanguage.text("没有可选好友"), systemImage: "person.2")
+                } else {
+                    ForEach(contacts) { chat in
+                        let title = store?.currentTitle(chat) ?? chat.title
+                        Button {
+                            dismiss()
+                            onSelect(chat.id, title)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Avatar(chat: chat, size: 34, store: store, workspace: workspace)
+                                Text(title)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .searchable(text: $query, prompt: AppLanguage.text("搜索好友"))
+            .navigationTitle(AppLanguage.text("选择好友"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                }
             }
         }
     }

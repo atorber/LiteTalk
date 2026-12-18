@@ -1802,24 +1802,19 @@ impl NativeSession {
         F: Fn() -> bool + Clone + Send + Sync + 'static,
     {
         use md5::{Digest as _, Md5};
-        use std::io::Cursor;
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
         use wechat_ext_moments::{
-            sns_upload_header_selector, upload_sns_media_async, MomentUploadedImage,
-            SnsCdnFileMode, SnsCdnRsaPublicKey, SnsNormalCdnRoute, SnsUploadRequest,
+            sns_upload_header_selector, upload_sns_media_async, SnsCdnFileMode, SnsCdnRsaPublicKey,
+            SnsNormalCdnRoute, SnsUploadRequest,
         };
         use wechat_protocol::moments as up;
-        anyhow::ensure!(!data.is_empty() && data.len() <= 4 * 1024 * 1024, "invalid_cover_size");
-        anyhow::ensure!(current(), "Moments scope ended");
-        let dims = image::ImageReader::new(Cursor::new(data))
-            .with_guessed_format()
-            .ok()
-            .and_then(|r| r.into_dimensions().ok())
-            .ok_or_else(|| anyhow::anyhow!("invalid_cover_image"))?;
         anyhow::ensure!(
-            (1..=32768).contains(&dims.0) && (1..=32768).contains(&dims.1),
-            "invalid_cover_dimensions"
+            !data.is_empty() && data.len() <= wechat_media::MAX_PROFILE_IMAGE_INPUT_BYTES,
+            "invalid_cover_size"
         );
+        anyhow::ensure!(current(), "Moments scope ended");
+        let prepared = wechat_media::prepare_moments_cover_image(data)
+            .map_err(|_| anyhow::anyhow!("invalid_cover_image"))?;
 
         let now_duration = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1862,67 +1857,102 @@ impl NativeSession {
         let streams =
             crate::native_transport::bind_sns_cdn_streams(&cdn_config, &self.transport, direct_scope)?;
 
-        let md5_hex = format!("{:x}", Md5::digest(data));
         let timeout = Duration::from_secs(30);
-        let (file_url, thumb_url) = if let Some(routes) = &routes {
-            let asset = up::SnsUpload {
-                kind: up::SnsUploadKind::Photo,
-                data: data.to_vec(),
-                file_key: up::sns_photo_file_key(now_duration.as_millis() as u64, 0),
-                width: dims.0,
-                height: dims.1,
-                cover: None,
+        let mut uploaded_medias = Vec::with_capacity(2);
+        for (idx, item) in [&prepared.thumb, &prepared.cover].into_iter().enumerate() {
+            anyhow::ensure!(current(), "Moments scope ended");
+            let md5_hex = format!("{:x}", Md5::digest(&item.bytes));
+            let (file_url, thumb_url) = if let Some(routes) = &routes {
+                let asset = up::SnsUpload {
+                    kind: up::SnsUploadKind::Photo,
+                    data: item.bytes.clone(),
+                    file_key: up::sns_photo_file_key(now_duration.as_millis() as u64, idx),
+                    width: item.width,
+                    height: item.height,
+                    cover: None,
+                };
+                let receipt = up::upload_sns(routes, &asset, streams.as_ref(), timeout).await?;
+                wechat_ext_moments::standard_upload_urls(receipt, item.bytes.len(), &md5_hex)?
+            } else {
+                let rsa_key = SnsCdnRsaPublicKey::default_sns_v1()?;
+                let guard_up = current.clone();
+                let upload_req = SnsUploadRequest {
+                    task_id: format!("sns_bg_{}_{idx}", now_duration.as_millis()),
+                    file_type,
+                    app_type: scene,
+                    header_selector: sns_upload_header_selector(scene, file_type),
+                    file_mode: SnsCdnFileMode::Plaintext,
+                    rsa_key,
+                    data: item.bytes.clone(),
+                    thumb_data: None,
+                    thumb_file_type: None,
+                    image_dimensions: Some((item.width, item.height)),
+                    wx_msg_signature: None,
+                    timeout,
+                };
+                let receipt = upload_sns_media_async(
+                    &cdn_config,
+                    &upload_req,
+                    streams.as_ref(),
+                    self.transport.clock.as_ref(),
+                    |_, _| {
+                        anyhow::ensure!(guard_up(), "Moments scope ended");
+                        Ok(())
+                    },
+                )
+                .await?;
+                (receipt.file_url, receipt.thumb_url)
             };
-            let receipt = up::upload_sns(routes, &asset, streams.as_ref(), timeout).await?;
-            wechat_ext_moments::standard_upload_urls(receipt, data.len(), &md5_hex)?
-        } else {
-            let rsa_key = SnsCdnRsaPublicKey::default_sns_v1()?;
-            let guard_up = current.clone();
-            let upload_req = SnsUploadRequest {
-                task_id: format!("sns_bg_{}", now_duration.as_millis()),
-                file_type,
-                app_type: scene,
-                header_selector: sns_upload_header_selector(scene, file_type),
-                file_mode: SnsCdnFileMode::Plaintext,
-                rsa_key,
-                data: data.to_vec(),
-                thumb_data: None,
-                thumb_file_type: None,
-                image_dimensions: Some(dims),
-                wx_msg_signature: None,
-                timeout,
-            };
-            let receipt = upload_sns_media_async(
-                &cdn_config,
-                &upload_req,
-                streams.as_ref(),
-                self.transport.clock.as_ref(),
-                |_, _| {
-                    anyhow::ensure!(guard_up(), "Moments scope ended");
+            uploaded_medias.push(up::PostMedia::new(
+                file_url.clone(),
+                thumb_url.unwrap_or_else(|| file_url.clone()),
+                md5_hex,
+                (item.width, item.height),
+                item.bytes.len() as u64,
+            ));
+        }
+        anyhow::ensure!(current() && uploaded_medias.len() == 2, "Moments scope ended");
+        let cover_media = uploaded_medias.pop().unwrap();
+        let thumb_media = uploaded_medias.pop().unwrap();
+        let cover_url = cover_media.url.clone();
+        let content = up::PostContent::Cover {
+            thumb: thumb_media,
+            cover: cover_media,
+            offset: 0,
+        };
+        let client_id = up::post_client_id(created_at, &content);
+        let guard_post = current.clone();
+        let cover_object_id = self
+            .rpc
+            .call_cgi_guarded(
+                move |state| {
+                    let obj = up::PostObject::new(
+                        state.own_username.clone(),
+                        created_at,
+                        String::new(),
+                        content,
+                    );
+                    let req = up::PostRequest::new(
+                        obj,
+                        client_id,
+                        up::PostVisibility::Everyone,
+                        Vec::new(),
+                    );
+                    Ok((
+                        up::POST_CGI,
+                        std::borrow::Cow::Borrowed(up::POST_PATH),
+                        up::post_request(state, &req)?,
+                    ))
+                },
+                |_, reply| wechat_ext_moments::decode_cover_post_response(reply),
+                move || {
+                    anyhow::ensure!(guard_post(), "Moments scope ended");
                     Ok(())
                 },
             )
             .await?;
-            (receipt.file_url, receipt.thumb_url)
-        };
-        anyhow::ensure!(current(), "Moments scope ended");
 
-        let guard_post = current.clone();
-        let cover_image = MomentUploadedImage {
-            thumb_url: thumb_url.unwrap_or_else(|| file_url.clone()),
-            url: file_url.clone(),
-            width: dims.0,
-            height: dims.1,
-            total_size: data.len() as u64,
-        };
-        let cover_object_id = wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
-            .moments_post_cover_guarded(cover_image, created_at, move || {
-                anyhow::ensure!(guard_post(), "Moments scope ended");
-                Ok(())
-            })
-            .await?;
-
-        Ok((file_url, cover_object_id))
+        Ok((cover_url, cover_object_id))
     }
 }
 

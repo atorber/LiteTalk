@@ -1527,26 +1527,39 @@ fn query_param(raw_path: &str, key: &str) -> Option<String> {
 }
 
 fn resolve_plugin_fallback(pkg: &MiniProgramPackage, norm: &str) -> Option<Vec<u8>> {
-    if let Some(idx) = norm.find("/__plugins__/") {
-        let candidate = &norm[idx..];
-        if let Some(bytes) = pkg.get_file(candidate) {
+    let lookup_with_frame_alias = |prefix: &str, rest: &str| -> Option<Vec<u8>> {
+        if let Some(bytes) = pkg.get_file(&format!("{prefix}{rest}")) {
             return Some(bytes.to_vec());
         }
+        let alt_rest = if let Some(stem) = rest.strip_suffix("/pageframe.js") {
+            Some(format!("{stem}/page-frame.js"))
+        } else if let Some(stem) = rest.strip_suffix("/page-frame.js") {
+            Some(format!("{stem}/pageframe.js"))
+        } else {
+            None
+        };
+        if let Some(alt) = alt_rest {
+            if let Some(bytes) = pkg.get_file(&format!("{prefix}{alt}")) {
+                return Some(bytes.to_vec());
+            }
+        }
+        None
+    };
+
+    if let Some(idx) = norm.find("/__plugins__/") {
         let rest = &norm[idx + "/__plugins__/".len()..];
-        let singular = format!("/__plugin__/{rest}");
-        if let Some(bytes) = pkg.get_file(&singular) {
-            return Some(bytes.to_vec());
+        if let Some(bytes) = lookup_with_frame_alias("/__plugins__/", rest)
+            .or_else(|| lookup_with_frame_alias("/__plugin__/", rest))
+        {
+            return Some(bytes);
         }
     }
     if let Some(idx) = norm.find("/__plugin__/") {
-        let candidate = &norm[idx..];
-        if let Some(bytes) = pkg.get_file(candidate) {
-            return Some(bytes.to_vec());
-        }
         let rest = &norm[idx + "/__plugin__/".len()..];
-        let plural = format!("/__plugins__/{rest}");
-        if let Some(bytes) = pkg.get_file(&plural) {
-            return Some(bytes.to_vec());
+        if let Some(bytes) = lookup_with_frame_alias("/__plugin__/", rest)
+            .or_else(|| lookup_with_frame_alias("/__plugins__/", rest))
+        {
+            return Some(bytes);
         }
     }
     None

@@ -426,6 +426,8 @@ struct VoiceSubmission {
     let voice: OutgoingVoice
     let confirmedRecipient: String
     var part: VoicePart? = nil
+    var quoteServerID: String? = nil
+    var quoteCreatedAt: UInt32? = nil
 }
 
 @MainActor

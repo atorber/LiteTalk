@@ -466,6 +466,8 @@ struct QuoteInput {
     sent_at: u32,
     outgoing: bool,
     group_sender: Option<String>,
+    #[serde(default)]
+    message_type: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -481,6 +483,20 @@ struct PictureInput {
     image_group_id: Option<String>,
     #[serde(default)]
     image_group_count: Option<u32>,
+    #[serde(default)]
+    quote_server_id: Option<String>,
+    #[serde(default)]
+    quote_created_at: Option<u32>,
+}
+
+fn resolve_media_quote(
+    server_id: Option<&str>,
+    created_at: Option<u32>,
+) -> Option<wechat_protocol::media_send::MediaQuote> {
+    let raw_id = server_id?.trim();
+    let parsed_id = raw_id.parse::<u64>().ok()?;
+    let ts = created_at?;
+    wechat_protocol::media_send::MediaQuote::new(parsed_id, ts).ok()
 }
 
 #[derive(Deserialize)]
@@ -636,6 +652,10 @@ struct VideoSubmissionInput {
     image_group_id: Option<String>,
     #[serde(default)]
     image_group_count: Option<u32>,
+    #[serde(default)]
+    quote_server_id: Option<String>,
+    #[serde(default)]
+    quote_created_at: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1922,13 +1942,20 @@ impl XMNativeSession {
             .as_deref()
             .zip(input.image_group_count)
             .filter(|(id, count)| !id.is_empty() && *count >= 2);
-        delivery_result(self.runtime.block_on(session.submit_picture_with_options(
-            intent,
-            jpeg,
-            self.allowed.clone(),
-            original,
-            media_group,
-        )))
+        let media_quote = resolve_media_quote(
+            input.quote_server_id.as_deref(),
+            input.quote_created_at,
+        );
+        delivery_result(self.runtime.block_on(
+            session.submit_picture_with_options_and_quote(
+                intent,
+                jpeg,
+                self.allowed.clone(),
+                original,
+                media_group,
+                media_quote,
+            ),
+        ))
     }
 
     fn send_file(&self, input: FileSubmissionInput, bytes: &[u8]) -> Value {
@@ -2249,15 +2276,22 @@ impl XMNativeSession {
             .as_deref()
             .zip(input.image_group_count)
             .filter(|(id, count)| !id.is_empty() && *count >= 2);
-        delivery_result(self.runtime.block_on(session.submit_video_with_options(
-            intent,
-            clip,
-            poster,
-            input.seconds,
-            self.allowed.clone(),
-            None,
-            media_group,
-        )))
+        let media_quote = resolve_media_quote(
+            input.quote_server_id.as_deref(),
+            input.quote_created_at,
+        );
+        delivery_result(self.runtime.block_on(
+            session.submit_video_with_options_and_quote(
+                intent,
+                clip,
+                poster,
+                input.seconds,
+                self.allowed.clone(),
+                None,
+                media_group,
+                media_quote,
+            ),
+        ))
     }
 
     fn send_original_video(
@@ -2301,15 +2335,22 @@ impl XMNativeSession {
             .as_deref()
             .zip(video.image_group_count)
             .filter(|(id, count)| !id.is_empty() && *count >= 2);
-        delivery_result(self.runtime.block_on(session.submit_video_with_options(
-            intent,
-            clip,
-            poster,
-            video.seconds,
-            self.allowed.clone(),
-            Some((original, transfer)),
-            media_group,
-        )))
+        let media_quote = resolve_media_quote(
+            video.quote_server_id.as_deref(),
+            video.quote_created_at,
+        );
+        delivery_result(self.runtime.block_on(
+            session.submit_video_with_options_and_quote(
+                intent,
+                clip,
+                poster,
+                video.seconds,
+                self.allowed.clone(),
+                Some((original, transfer)),
+                media_group,
+                media_quote,
+            ),
+        ))
     }
 
     fn send_voice(&self, input: PictureInput, pcm: &[u8]) -> Value {
@@ -2332,10 +2373,15 @@ impl XMNativeSession {
             created_at: input.created_at,
             mentions: &[],
         };
-        delivery_result(self.runtime.block_on(session.submit_voice_once(
+        let media_quote = resolve_media_quote(
+            input.quote_server_id.as_deref(),
+            input.quote_created_at,
+        );
+        delivery_result(self.runtime.block_on(session.submit_voice_with_quote(
             intent,
             pcm,
             self.allowed.clone(),
+            media_quote,
         )))
     }
 
@@ -2400,11 +2446,16 @@ impl XMNativeSession {
             created_at: input.created_at,
             mentions: &[],
         };
-        delivery_result(self.runtime.block_on(session.submit_sticker_once(
+        let media_quote = resolve_media_quote(
+            input.quote_server_id.as_deref(),
+            input.quote_created_at,
+        );
+        delivery_result(self.runtime.block_on(session.submit_sticker_with_quote(
             intent,
             gif,
             self.allowed.clone(),
             Some(&self.foreground),
+            media_quote,
         )))
     }
 
@@ -5834,6 +5885,7 @@ impl XMNativeSession {
                         sent_at: original.sent_at,
                         outgoing: original.outgoing,
                         group_sender: original.group_sender.as_deref(),
+                        message_type: original.message_type.filter(|&t| t > 0).unwrap_or(1),
                     };
                     if mention_everyone {
                         self.runtime.block_on(session.submit_quote_with_everyone(

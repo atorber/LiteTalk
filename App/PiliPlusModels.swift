@@ -35,10 +35,12 @@ struct PiliVideoItem: Identifiable, Hashable, Codable, Sendable {
     let pages: [PiliVideoPage]
 
     var webURL: String {
+        let mobile = PiliRuntimeConfigCache.shared.useMobileVideoPage
+        let host = mobile ? "https://m.bilibili.com" : "https://www.bilibili.com"
         if !bvid.isEmpty {
-            return "https://www.bilibili.com/video/\(bvid)/"
+            return "\(host)/video/\(bvid)/"
         }
-        return "https://www.bilibili.com/video/av\(aid)/"
+        return "\(host)/video/av\(aid)/"
     }
 
     init(
@@ -95,6 +97,7 @@ struct PiliVideoDetail: Sendable {
     var coined: Bool
     var favored: Bool
     var following: Bool
+    var argueMsg: String = ""
 }
 
 struct PiliQualityOption: Identifiable, Hashable, Sendable {
@@ -117,6 +120,7 @@ struct PiliDanmakuItem: Identifiable, Hashable, Sendable {
         case scroll = 1
         case bottom = 4
         case top = 5
+        case advanced = 7
     }
 
     let id: String
@@ -128,6 +132,9 @@ struct PiliDanmakuItem: Identifiable, Hashable, Sendable {
     let rawDmid: Int64
     let userHash: String
     let pool: Int
+    let weight: Int
+    let colorful: Bool
+    let isMine: Bool
 
     init(
         id: String,
@@ -138,7 +145,10 @@ struct PiliDanmakuItem: Identifiable, Hashable, Sendable {
         text: String,
         rawDmid: Int64 = 0,
         userHash: String = "",
-        pool: Int = 0
+        pool: Int = 0,
+        weight: Int = 0,
+        colorful: Bool = false,
+        isMine: Bool = false
     ) {
         self.id = id
         self.timeSeconds = timeSeconds
@@ -149,6 +159,9 @@ struct PiliDanmakuItem: Identifiable, Hashable, Sendable {
         self.rawDmid = rawDmid
         self.userHash = userHash
         self.pool = pool
+        self.weight = weight
+        self.colorful = colorful
+        self.isMine = isMine
     }
 }
 
@@ -175,6 +188,11 @@ struct PiliReplyItem: Identifiable, Hashable, Sendable {
     let subReplies: [PiliReplyItem]
     let pictures: [PiliReplyPicture]
     let isGoods: Bool
+    var upLiked: Bool = false
+    var memberLevel: Int = 0
+    var medalName: String = ""
+    var medalLevel: Int = 0
+    var emoteMap: [String: String] = [:]
 
     init(
         rpid: Int64,
@@ -190,7 +208,12 @@ struct PiliReplyItem: Identifiable, Hashable, Sendable {
         subReplyCount: Int,
         subReplies: [PiliReplyItem],
         pictures: [PiliReplyPicture] = [],
-        isGoods: Bool = false
+        isGoods: Bool = false,
+        upLiked: Bool = false,
+        memberLevel: Int = 0,
+        medalName: String = "",
+        medalLevel: Int = 0,
+        emoteMap: [String: String] = [:]
     ) {
         self.rpid = rpid
         self.oid = oid
@@ -206,6 +229,11 @@ struct PiliReplyItem: Identifiable, Hashable, Sendable {
         self.subReplies = subReplies
         self.pictures = pictures
         self.isGoods = isGoods
+        self.upLiked = upLiked
+        self.memberLevel = memberLevel
+        self.medalName = medalName
+        self.medalLevel = medalLevel
+        self.emoteMap = emoteMap
     }
 }
 
@@ -239,6 +267,16 @@ struct PiliUserProfile: Sendable {
     var isFollowing: Bool
 }
 
+struct PiliDynamicOrigSummary: Hashable, Sendable {
+    let idStr: String
+    let authorName: String
+    let authorMid: Int
+    let authorFace: String
+    let text: String
+    let images: [String]
+    let video: PiliVideoItem?
+}
+
 struct PiliDynamicItem: Identifiable, Hashable, Sendable {
     var id: String { idStr }
     let idStr: String
@@ -255,6 +293,17 @@ struct PiliDynamicItem: Identifiable, Hashable, Sendable {
     let isGoods: Bool
     let opusID: String
     let hasLivePhoto: Bool
+    var argueMsg: String = ""
+    var voteID: Int = 0
+    var voteTitle: String = ""
+    var reserveSID: Int = 0
+    var reserveTitle: String = ""
+    var reserveCount: Int = 0
+    var isReserved: Bool = false
+    var liveRoomID: Int = 0
+    var liveTitle: String = ""
+    var origDynamic: PiliDynamicOrigSummary? = nil
+    var isPrivateOnly: Bool = false
 
     init(
         idStr: String,
@@ -270,7 +319,18 @@ struct PiliDynamicItem: Identifiable, Hashable, Sendable {
         likeCount: Int,
         isGoods: Bool = false,
         opusID: String = "",
-        hasLivePhoto: Bool = false
+        hasLivePhoto: Bool = false,
+        argueMsg: String = "",
+        voteID: Int = 0,
+        voteTitle: String = "",
+        reserveSID: Int = 0,
+        reserveTitle: String = "",
+        reserveCount: Int = 0,
+        isReserved: Bool = false,
+        liveRoomID: Int = 0,
+        liveTitle: String = "",
+        origDynamic: PiliDynamicOrigSummary? = nil,
+        isPrivateOnly: Bool = false
     ) {
         self.idStr = idStr
         self.authorName = authorName
@@ -286,6 +346,17 @@ struct PiliDynamicItem: Identifiable, Hashable, Sendable {
         self.isGoods = isGoods
         self.opusID = opusID
         self.hasLivePhoto = hasLivePhoto
+        self.argueMsg = argueMsg
+        self.voteID = voteID
+        self.voteTitle = voteTitle
+        self.reserveSID = reserveSID
+        self.reserveTitle = reserveTitle
+        self.reserveCount = reserveCount
+        self.isReserved = isReserved
+        self.liveRoomID = liveRoomID
+        self.liveTitle = liveTitle
+        self.origDynamic = origDynamic
+        self.isPrivateOnly = isPrivateOnly
     }
 }
 
@@ -333,6 +404,14 @@ struct PiliHistoryItem: Identifiable, Hashable, Sendable {
     let video: PiliVideoItem
     let progressSeconds: Int
     let viewAt: TimeInterval
+    let deviceType: Int
+
+    init(video: PiliVideoItem, progressSeconds: Int, viewAt: TimeInterval, deviceType: Int = 2) {
+        self.video = video
+        self.progressSeconds = progressSeconds
+        self.viewAt = viewAt
+        self.deviceType = deviceType
+    }
 }
 
 struct PiliAccountSession: Codable, Equatable, Sendable {
@@ -400,6 +479,7 @@ enum PiliDynamicCategory: String, CaseIterable, Identifiable {
 }
 
 enum PiliSearchTab: String, CaseIterable, Identifiable {
+    case all = "all"
     case video = "video"
     case user = "bili_user"
     case live = "live_room"
@@ -409,6 +489,7 @@ enum PiliSearchTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .all: "综合"
         case .video: "视频"
         case .user: "UP主"
         case .live: "直播"

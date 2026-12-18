@@ -6,14 +6,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use wechat_ext_rpc::ExtensionRpcSession;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use wechat_ext_rpc::{ExtensionRpcSession, ExtensionService};
 use wechat_protocol::{openim, protobuf as p, wire, AccountState, MAX_MESSAGE_BYTES};
+
+use crate::pb_helpers::{
+    call_cgi_with_ios_fallback, check_base_response, opt_str, opt_u32, opt_u64, repeated_bytes,
+    IOS_CLIENT_VERSION,
+};
 
 const MAX_CUSTOM_FIELDS: usize = 16;
 const MAX_FIELD_LEN: usize = 256;
 const MAX_URL_LEN: usize = 4096;
 
 pub const OPENIM_KEFU_CONTACT_CGI: (u16, &str) = (4010, "/cgi-bin/micromsg-bin/getopenimkefucontact");
+pub const OPENIM_CHATROOM_CONTACT_CGI: (u16, &str) = (407, "/cgi-bin/micromsg-bin/getopenimchatroomcontact");
+pub const OPENIM_CHATROOM_MEMBER_DETAIL_CGI: (u16, &str) = (942, "/cgi-bin/micromsg-bin/getopenimchatroommemberdetail");
+pub const OPENIM_CHATROOM_QRCODE_CGI: (u16, &str) = (890, "/cgi-bin/micromsg-bin/getopenimchatroomqrcode");
+pub const OPENIM_CHATROOM_REVOKE_QRCODE_CGI: (u16, &str) = (772, "/cgi-bin/micromsg-bin/revokeopenimchatroomqrcode");
+pub const OPENIM_CHATROOM_ADD_MEMBER_CGI: (u16, &str) = (814, "/cgi-bin/micromsg-bin/addopenimchatroommember");
+pub const OPENIM_CHATROOM_DEL_MEMBER_CGI: (u16, &str) = (943, "/cgi-bin/micromsg-bin/delopenimchatroommember");
+pub const OPENIM_CHATROOM_ADD_ADMIN_CGI: (u16, &str) = (776, "/cgi-bin/micromsg-bin/addopenimchatroomadmin");
+pub const OPENIM_CHATROOM_DEL_ADMIN_CGI: (u16, &str) = (3677, "/cgi-bin/micromsg-bin/delopenimchatroomadmin");
+pub const OPENIM_CHATROOM_MOD_OWNER_CGI: (u16, &str) = (811, "/cgi-bin/micromsg-bin/modopenimchatroomowner");
+pub const OPENIM_CHATROOM_APPROVE_INVITE_CGI: (u16, &str) = (941, "/cgi-bin/micromsg-bin/approveaddopenimchatroommember");
+pub const ASSOCIATE_CHATROOM_MANAGE_INFO_CGI: (u16, &str) = (3553, "/cgi-bin/micromsg-bin/getassociatechatroommanageinfo");
+pub const UPGRADE_ASSOCIATE_CHATROOM_CGI: (u16, &str) = (3927, "/cgi-bin/micromsg-bin/upgradeassociatechatroom");
+pub const UPGRADE_CHATROOM_CGI: (u16, &str) = (482, "/cgi-bin/micromsg-bin/upgradechatroom");
 const OPENIM_KEFU_DEFAULT_SCENE: u32 = 13;
 
 fn is_false(v: &bool) -> bool {
@@ -645,6 +664,435 @@ where
     decode_openim_contact_sync_response(&raw)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenImChatRoomMemberSummary {
+    pub username: String,
+    pub nickname: String,
+    pub display_name: String,
+    pub big_head_img_url: Option<String>,
+    pub small_head_img_url: Option<String>,
+    pub member_flag: u32,
+    pub app_id: Option<String>,
+    pub desc_wording_id: Option<String>,
+    pub inviter_username: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenImChatRoomActionReply {
+    pub ok: bool,
+    pub room: String,
+    pub op: String,
+    pub topic: Option<String>,
+    pub owner: Option<String>,
+    pub announcement: Option<String>,
+    pub announcement_editor: Option<String>,
+    pub announcement_publish_time: Option<u32>,
+    pub chatroom_max_count: Option<u32>,
+    pub ext_flag: Option<u64>,
+    pub app_id: Option<String>,
+    pub members: Vec<OpenImChatRoomMemberSummary>,
+    pub qrcode_base64: Option<String>,
+    pub footer_wording: Option<String>,
+    pub popup_wording: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_ticket: Option<String>,
+}
+
+fn validate_any_chatroom(room: &str) -> Result<String> {
+    let trimmed = room.trim();
+    ensure!(
+        (trimmed.ends_with("@im.chatroom") || trimmed.ends_with("@chatroom"))
+            && trimmed.len() <= 128
+            && !trimmed.chars().any(char::is_control),
+        "invalid_chatroom"
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn validate_openim_room(room: &str) -> Result<String> {
+    let trimmed = room.trim();
+    ensure!(
+        trimmed.ends_with("@im.chatroom")
+            && trimmed.len() <= 128
+            && !trimmed.chars().any(char::is_control),
+        "invalid_openim_chatroom"
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn decode_openim_member_list(member_data_bytes: &[u8]) -> Result<Vec<OpenImChatRoomMemberSummary>> {
+    let mdf = p::decode(member_data_bytes)?;
+    let mut members = Vec::new();
+    for entry in repeated_bytes(&mdf, 1) {
+        let mf = p::decode(entry)?;
+        let Some(username) = opt_str(&mf, 1)? else { continue };
+        members.push(OpenImChatRoomMemberSummary {
+            username,
+            nickname: opt_str(&mf, 2)?.unwrap_or_default(),
+            display_name: opt_str(&mf, 3)?.unwrap_or_default(),
+            big_head_img_url: opt_str(&mf, 4)?,
+            small_head_img_url: opt_str(&mf, 5)?,
+            member_flag: opt_u32(&mf, 6)?.unwrap_or(0),
+            app_id: opt_str(&mf, 7)?,
+            desc_wording_id: opt_str(&mf, 8)?,
+            inviter_username: opt_str(&mf, 9)?,
+        });
+    }
+    Ok(members)
+}
+
+pub fn decode_openim_chatroom_contact_resp(raw: &[u8], room: &str) -> Result<OpenImChatRoomActionReply> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "openim_chatroom_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+    let mut out = OpenImChatRoomActionReply {
+        ok: true,
+        room: room.to_owned(),
+        op: "detail".to_owned(),
+        ..Default::default()
+    };
+    if let Some(contact_bytes) = p::optional_data(&f, 2)? {
+        let cf = p::decode(contact_bytes)?;
+        out.app_id = opt_str(&cf, 10)?;
+        if let Some(cr_bytes) = p::optional_data(&cf, 3)? {
+            let cr = p::decode(cr_bytes)?;
+            out.owner = opt_str(&cr, 1)?;
+            out.topic = opt_str(&cr, 5)?;
+            out.announcement = opt_str(&cr, 8)?;
+            out.announcement_editor = opt_str(&cr, 9)?;
+            out.announcement_publish_time = opt_u32(&cr, 10)?;
+            out.chatroom_max_count = opt_u32(&cr, 11)?;
+            out.ext_flag = opt_u64(&cr, 12)?;
+        }
+        if let Some(md_bytes) = p::optional_data(&cf, 5)? {
+            out.members = decode_openim_member_list(md_bytes)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_openim_chatroom_member_detail_resp(raw: &[u8]) -> Result<Vec<OpenImChatRoomMemberSummary>> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "openim_chatroom_members_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+    if let Some(md_bytes) = p::optional_data(&f, 3)? {
+        decode_openim_member_list(md_bytes)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+pub fn decode_openim_chatroom_qrcode_resp(raw: &[u8], room: &str) -> Result<OpenImChatRoomActionReply> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "openim_chatroom_qr_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+    let qr_bytes = p::optional_data(&f, 2)?.unwrap_or(&[]);
+    let qrcode_base64 = (!qr_bytes.is_empty()).then(|| STANDARD.encode(qr_bytes));
+    Ok(OpenImChatRoomActionReply {
+        ok: true,
+        room: room.to_owned(),
+        op: "qrcode".to_owned(),
+        qrcode_base64,
+        footer_wording: opt_str(&f, 3)?,
+        ..Default::default()
+    })
+}
+
+pub async fn openim_chatroom_action_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    op: &str,
+    room: &str,
+    members: &[String],
+    desc_or_qrcode: Option<&str>,
+    inviter: Option<&str>,
+    ticket: Option<&str>,
+    before_submit: F,
+) -> Result<OpenImChatRoomActionReply> {
+    let op_s = op.trim().to_owned();
+    let room_s = if matches!(op_s.as_str(), "upgrade_info" | "upgrade_openim") {
+        validate_any_chatroom(room)?
+    } else {
+        validate_openim_room(room)?
+    };
+    let clean_members: Vec<String> = members
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .collect();
+
+    match op_s.as_str() {
+        "detail" => {
+            let r1 = room_s.clone();
+            let mut reply = call_cgi_with_ios_fallback(
+                rpc,
+                move |_, _| {
+                    let req = p::message(&[p::bytes(1, r1.as_bytes())])?;
+                    Ok((
+                        OPENIM_CHATROOM_CONTACT_CGI.0,
+                        Cow::Borrowed(OPENIM_CHATROOM_CONTACT_CGI.1),
+                        req,
+                    ))
+                },
+                move |_, raw| decode_openim_chatroom_contact_resp(raw, &room_s),
+                &before_submit,
+            )
+            .await?;
+
+            // Enrich full member list via CGI 942
+            let r2 = reply.room.clone();
+            if let Ok(detailed_members) = call_cgi_with_ios_fallback(
+                rpc,
+                move |_, _| {
+                    let req = p::message(&[p::bytes(1, r2.as_bytes()), p::uint(2, 0)])?;
+                    Ok((
+                        OPENIM_CHATROOM_MEMBER_DETAIL_CGI.0,
+                        Cow::Borrowed(OPENIM_CHATROOM_MEMBER_DETAIL_CGI.1),
+                        req,
+                    ))
+                },
+                |_, raw| decode_openim_chatroom_member_detail_resp(raw),
+                &before_submit,
+            )
+            .await
+            {
+                if !detailed_members.is_empty() {
+                    reply.members = detailed_members;
+                }
+            }
+            Ok(reply)
+        }
+        "qrcode" => {
+            let r1 = room_s.clone();
+            call_cgi_with_ios_fallback(
+                rpc,
+                move |_, _| {
+                    let req = p::message(&[p::bytes(1, r1.as_bytes())])?;
+                    Ok((
+                        OPENIM_CHATROOM_QRCODE_CGI.0,
+                        Cow::Borrowed(OPENIM_CHATROOM_QRCODE_CGI.1),
+                        req,
+                    ))
+                },
+                move |_, raw| decode_openim_chatroom_qrcode_resp(raw, &room_s),
+                before_submit,
+            )
+            .await
+        }
+        "revoke_qrcode" => {
+            let qr = desc_or_qrcode.map(str::trim).unwrap_or("").to_owned();
+            ensure!(!qr.is_empty() && qr.len() <= 2048, "missing_qrcode_to_revoke");
+            let r1 = room_s.clone();
+            let req = p::message(&[p::bytes(1, r1.as_bytes()), p::bytes(2, qr.as_bytes())])?;
+            rpc.call_cgi_guarded_with_client_version(
+                Some(IOS_CLIENT_VERSION),
+                move |_| Ok((OPENIM_CHATROOM_REVOKE_QRCODE_CGI.0, Cow::Borrowed(OPENIM_CHATROOM_REVOKE_QRCODE_CGI.1), req.clone())),
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+                    Ok(OpenImChatRoomActionReply { ok: true, room: room_s.clone(), op: "revoke_qrcode".to_owned(), ..Default::default() })
+                },
+                before_submit,
+            )
+            .await
+        }
+        "add_members" => {
+            ensure!(!clean_members.is_empty(), "missing_members");
+            let desc = desc_or_qrcode.map(str::trim).unwrap_or("").to_owned();
+            let mut fields = vec![p::bytes(1, room_s.as_bytes())];
+            for m in &clean_members {
+                let mi = p::message(&[p::bytes(1, m.as_bytes())])?;
+                fields.push(p::bytes(2, &mi));
+            }
+            if !desc.is_empty() {
+                fields.push(p::bytes(3, desc.as_bytes()));
+            }
+            let req = p::message(&fields)?;
+            rpc.call_cgi_guarded_with_client_version(
+                Some(IOS_CLIENT_VERSION),
+                move |_| Ok((OPENIM_CHATROOM_ADD_MEMBER_CGI.0, Cow::Borrowed(OPENIM_CHATROOM_ADD_MEMBER_CGI.1), req.clone())),
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+                    Ok(OpenImChatRoomActionReply {
+                        ok: true,
+                        room: room_s.clone(),
+                        op: "add_members".to_owned(),
+                        popup_wording: opt_str(&f, 3)?,
+                        ..Default::default()
+                    })
+                },
+                before_submit,
+            )
+            .await
+        }
+        "del_members" => {
+            ensure!(!clean_members.is_empty(), "missing_members");
+            let mut fields = vec![p::bytes(1, room_s.as_bytes())];
+            for m in &clean_members {
+                let mi = p::message(&[p::bytes(1, m.as_bytes())])?;
+                fields.push(p::bytes(2, &mi));
+            }
+            let req = p::message(&fields)?;
+            rpc.call_cgi_guarded_with_client_version(
+                Some(IOS_CLIENT_VERSION),
+                move |_| Ok((OPENIM_CHATROOM_DEL_MEMBER_CGI.0, Cow::Borrowed(OPENIM_CHATROOM_DEL_MEMBER_CGI.1), req.clone())),
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+                    Ok(OpenImChatRoomActionReply { ok: true, room: room_s.clone(), op: "del_members".to_owned(), ..Default::default() })
+                },
+                before_submit,
+            )
+            .await
+        }
+        "add_admin" | "del_admin" => {
+            ensure!(!clean_members.is_empty(), "missing_admin_members");
+            let mut fields = vec![p::bytes(1, room_s.as_bytes())];
+            for m in &clean_members {
+                fields.push(p::bytes(2, m.as_bytes()));
+            }
+            let req = p::message(&fields)?;
+            let (cgi, path) = if op_s == "add_admin" {
+                OPENIM_CHATROOM_ADD_ADMIN_CGI
+            } else {
+                OPENIM_CHATROOM_DEL_ADMIN_CGI
+            };
+            rpc.call_cgi_guarded_with_client_version(
+                Some(IOS_CLIENT_VERSION),
+                move |_| Ok((cgi, Cow::Borrowed(path), req.clone())),
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+                    Ok(OpenImChatRoomActionReply { ok: true, room: room_s.clone(), op: op_s.clone(), ..Default::default() })
+                },
+                before_submit,
+            )
+            .await
+        }
+        "transfer_owner" => {
+            let new_owner = clean_members.first().ok_or_else(|| anyhow!("missing_new_owner"))?;
+            let owner_in = p::message(&[p::bytes(1, new_owner.as_bytes())])?;
+            let req = p::message(&[p::bytes(1, room_s.as_bytes()), p::bytes(2, &owner_in)])?;
+            rpc.call_cgi_guarded_with_client_version(
+                Some(IOS_CLIENT_VERSION),
+                move |_| Ok((OPENIM_CHATROOM_MOD_OWNER_CGI.0, Cow::Borrowed(OPENIM_CHATROOM_MOD_OWNER_CGI.1), req.clone())),
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+                    Ok(OpenImChatRoomActionReply { ok: true, room: room_s.clone(), op: "transfer_owner".to_owned(), ..Default::default() })
+                },
+                before_submit,
+            )
+            .await
+        }
+        "approve_invite" => {
+            let inv = inviter.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("missing_inviter"))?;
+            let tkt = ticket.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("missing_ticket"))?;
+            ensure!(!clean_members.is_empty(), "missing_invited_members");
+            let inv_msg = p::message(&[p::bytes(1, inv.as_bytes())])?;
+            let mut fields = vec![p::bytes(1, room_s.as_bytes()), p::bytes(2, &inv_msg)];
+            for m in &clean_members {
+                let mi = p::message(&[p::bytes(1, m.as_bytes())])?;
+                fields.push(p::bytes(3, &mi));
+            }
+            fields.push(p::bytes(4, tkt.as_bytes()));
+            let req = p::message(&fields)?;
+            rpc.call_cgi_guarded_with_client_version(
+                Some(IOS_CLIENT_VERSION),
+                move |_| Ok((OPENIM_CHATROOM_APPROVE_INVITE_CGI.0, Cow::Borrowed(OPENIM_CHATROOM_APPROVE_INVITE_CGI.1), req.clone())),
+                |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+                    Ok(OpenImChatRoomActionReply { ok: true, room: room_s.clone(), op: "approve_invite".to_owned(), ..Default::default() })
+                },
+                before_submit,
+            )
+            .await
+        }
+        "upgrade_info" => {
+            let r1 = room_s.clone();
+            let req = p::message(&[p::bytes(1, r1.as_bytes()), p::uint(2, 1)])?;
+            call_cgi_with_ios_fallback(
+                rpc,
+                move |_, _| Ok((ASSOCIATE_CHATROOM_MANAGE_INFO_CGI.0, Cow::Borrowed(ASSOCIATE_CHATROOM_MANAGE_INFO_CGI.1), req.clone())),
+                move |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+                    let tkt = opt_str(&f, 2)?.or(opt_str(&f, 3)?);
+                    let wording = opt_str(&f, 4)?.or(opt_str(&f, 5)?);
+                    Ok(OpenImChatRoomActionReply {
+                        ok: true,
+                        room: room_s.clone(),
+                        op: "upgrade_info".to_owned(),
+                        popup_wording: wording,
+                        upgrade_ticket: tkt,
+                        ..Default::default()
+                    })
+                },
+                before_submit,
+            )
+            .await
+        }
+        "upgrade_openim" => {
+            let tkt = ticket.map(str::trim).unwrap_or("").to_owned();
+            let mut fields = vec![p::bytes(1, room_s.as_bytes())];
+            if !tkt.is_empty() {
+                fields.push(p::bytes(2, tkt.as_bytes()));
+            }
+            fields.push(p::uint(3, 1));
+            let req = p::message(&fields)?;
+            let r1 = room_s.clone();
+            let assoc_res = call_cgi_with_ios_fallback(
+                rpc,
+                move |_, _| Ok((UPGRADE_ASSOCIATE_CHATROOM_CGI.0, Cow::Borrowed(UPGRADE_ASSOCIATE_CHATROOM_CGI.1), req.clone())),
+                move |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+                    Ok(OpenImChatRoomActionReply {
+                        ok: true,
+                        room: r1.clone(),
+                        op: "upgrade_openim".to_owned(),
+                        popup_wording: opt_str(&f, 2)?,
+                        ..Default::default()
+                    })
+                },
+                &before_submit,
+            )
+            .await;
+            if let Ok(reply) = assoc_res {
+                return Ok(reply);
+            }
+            let r2 = room_s.clone();
+            call_cgi_with_ios_fallback(
+                rpc,
+                move |state, ios| {
+                    let req_up = p::message(&[
+                        p::bytes(1, &crate::pb_helpers::base_req_for(state, ios)?),
+                        p::bytes(2, r2.as_bytes()),
+                    ])?;
+                    Ok((UPGRADE_CHATROOM_CGI.0, Cow::Borrowed(UPGRADE_CHATROOM_CGI.1), req_up))
+                },
+                move |_, raw| {
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::GroupAdvanced, &f)?;
+                    Ok(OpenImChatRoomActionReply {
+                        ok: true,
+                        room: room_s.clone(),
+                        op: "upgrade_openim".to_owned(),
+                        popup_wording: opt_str(&f, 3)?,
+                        ..Default::default()
+                    })
+                },
+                before_submit,
+            )
+            .await
+        }
+        _ => anyhow::bail!("unsupported_openim_chatroom_op"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1098,5 +1546,60 @@ mod tests {
         assert_eq!(detail.custom_info[0].value, "在线客服");
 
         assert!(decode_openim_kefu_contact_detail(&resp, "other@kefu.openim").is_err());
+    }
+
+    #[test]
+    fn decodes_openim_chatroom_contact_members_and_qr() {
+        let base_ok = p::message(&[p::int32(1, 0)]).unwrap();
+        let member = p::message(&[
+            p::bytes(1, b"wxid_member1"),
+            p::bytes(2, "张三".as_bytes()),
+            p::bytes(3, "群昵称张三".as_bytes()),
+            p::bytes(6, b"\x01".as_slice()), // wait varint:
+        ])
+        .unwrap();
+        let _ = member;
+        let member_ok = p::message(&[
+            p::bytes(1, b"wxid_member1"),
+            p::bytes(2, "张三".as_bytes()),
+            p::bytes(3, "群昵称张三".as_bytes()),
+            p::uint(6, 1),
+            p::bytes(7, b"app_corp_1"),
+            p::bytes(9, b"wxid_inviter"),
+        ])
+        .unwrap();
+        let member_data = p::message(&[p::bytes(1, &member_ok), p::uint(2, 0)]).unwrap();
+        let cr_data = p::message(&[
+            p::bytes(1, b"wxid_owner"),
+            p::bytes(5, "企微外部协作群".as_bytes()),
+            p::bytes(8, "禁止外传".as_bytes()),
+            p::uint(11, 500),
+        ])
+        .unwrap();
+        let contact = p::message(&[
+            p::bytes(1, b"123@im.chatroom"),
+            p::bytes(3, &cr_data),
+            p::bytes(5, &member_data),
+            p::bytes(10, b"app_corp_1"),
+        ])
+        .unwrap();
+        let resp = p::message(&[p::bytes(1, &base_ok), p::bytes(2, &contact)]).unwrap();
+        let dec = decode_openim_chatroom_contact_resp(&resp, "123@im.chatroom").unwrap();
+        assert_eq!(dec.topic.as_deref(), Some("企微外部协作群"));
+        assert_eq!(dec.owner.as_deref(), Some("wxid_owner"));
+        assert_eq!(dec.announcement.as_deref(), Some("禁止外传"));
+        assert_eq!(dec.members.len(), 1);
+        assert_eq!(dec.members[0].display_name, "群昵称张三");
+        assert!(validate_openim_room("123@chatroom").is_err());
+
+        let qr_resp = p::message(&[
+            p::bytes(1, &base_ok),
+            p::bytes(2, b"PNG_BYTES"),
+            p::bytes(3, "7天内有效".as_bytes()),
+        ])
+        .unwrap();
+        let qr_dec = decode_openim_chatroom_qrcode_resp(&qr_resp, "123@im.chatroom").unwrap();
+        assert!(qr_dec.qrcode_base64.is_some());
+        assert_eq!(qr_dec.footer_wording.as_deref(), Some("7天内有效"));
     }
 }

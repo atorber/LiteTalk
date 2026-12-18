@@ -4,15 +4,24 @@ import SwiftUI
 // MARK: - 服务号 / 订阅号 / 搜索关注
 
 enum OfficialAccountHubMode: Int, CaseIterable, Identifiable {
-    case service = 0, subscription = 1, search = 2
+    case service = 0, subscription = 1, feed = 2, search = 3
     var id: Int { rawValue }
     var title: String {
         switch self {
         case .service: AppLanguage.text("服务号")
         case .subscription: AppLanguage.text("订阅号")
+        case .feed: AppLanguage.text("订阅号更新")
         case .search: AppLanguage.text("搜索关注")
         }
     }
+}
+
+private struct OfficialFeedArticleEntry: Identifiable {
+    let bizUsername: String
+    let accountTitle: String
+    let brandIconUrl: String?
+    let article: BizArticlePayload
+    var id: String { "\(bizUsername)-\(article.id)" }
 }
 
 @MainActor
@@ -34,6 +43,9 @@ struct OfficialAccountsHubPanel: View {
     @State private var busy: Set<String> = []
     @State private var openURL: URL?
     @State private var initialized = false
+    @State private var feedArticles: [OfficialFeedArticleEntry] = []
+    @State private var loadingFeed = false
+    @State private var feedError: String?
 
     private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -77,12 +89,17 @@ struct OfficialAccountsHubPanel: View {
                 switch mode {
                 case .service: accountRows(serviceAccounts, emptyTitle: AppLanguage.text("暂无服务号"))
                 case .subscription: accountRows(subscriptionAccounts, emptyTitle: AppLanguage.text("暂无订阅号"))
+                case .feed: feedRows
                 case .search: searchRows
                 }
             }
             .listStyle(.plain)
             .refreshable {
-                await workspace?.refreshDirectory()
+                if mode == .feed {
+                    await loadSubscriptionFeed(force: true)
+                } else {
+                    await workspace?.refreshDirectory()
+                }
             }
         }
         .searchable(text: $query, prompt: AppLanguage.text("搜索服务号、公众号或微信号"))
@@ -99,14 +116,241 @@ struct OfficialAccountsHubPanel: View {
                 mode = initialMode
             }
             workspace?.schedulePeerStatusCheck((serviceAccounts + subscriptionAccounts).map(\.id))
+            if mode == .feed && feedArticles.isEmpty && !loadingFeed {
+                Task { await loadSubscriptionFeed(force: false) }
+            }
         }
         .onChange(of: mode) { _, newMode in
             if newMode != .search {
                 workspace?.schedulePeerStatusCheck((serviceAccounts + subscriptionAccounts).map(\.id))
             }
+            if newMode == .feed && feedArticles.isEmpty && !loadingFeed {
+                Task { await loadSubscriptionFeed(force: false) }
+            }
         }
         .onChange(of: query) { _, _ in
             if mode == .search { submitted = false }
+        }
+    }
+
+    private var frequentSubscriptionAccounts: [Chat] {
+        let listing = store?.conversationListing("", categories: [])
+        return subscriptionAccounts.sorted { lhs, rhs in
+            let lt = listing?.latest[lhs.id]?.timestamp ?? 0
+            let rt = listing?.latest[rhs.id]?.timestamp ?? 0
+            return lt > rt
+        }
+    }
+
+    @ViewBuilder
+    private var feedRows: some View {
+        let frequent = Array(frequentSubscriptionAccounts.prefix(12))
+        if !frequent.isEmpty {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(AppLanguage.text("常读公众号"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) {
+                            ForEach(frequent, id: \.id) { chat in
+                                NavigationLink {
+                                    OfficialAccountProfileView(
+                                        bizUsername: chat.id,
+                                        displayTitle: store?.currentTitle(chat) ?? chat.title,
+                                        workspace: workspace,
+                                        store: store
+                                    )
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        if let store {
+                                            Avatar(chat: chat, size: 46, store: store, workspace: workspace)
+                                        }
+                                        Text(store?.currentTitle(chat) ?? chat.title)
+                                            .font(.caption2)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                            .frame(width: 60)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+
+        if loadingFeed && feedArticles.isEmpty {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text(AppLanguage.text("正在聚合订阅号最新文章…")).foregroundStyle(.secondary)
+            }
+        } else if feedArticles.isEmpty {
+            ContentUnavailableView(
+                AppLanguage.text("暂无订阅号更新"),
+                systemImage: "newspaper",
+                description: Text(feedError ?? AppLanguage.text("关注订阅号并连接账号后，可在此聚合浏览最新文章。"))
+            )
+            .listRowSeparator(.hidden)
+        } else {
+            let filtered = trimmed.isEmpty
+                ? feedArticles
+                : feedArticles.filter {
+                    $0.article.title.localizedStandardContains(trimmed)
+                        || $0.accountTitle.localizedStandardContains(trimmed)
+                        || $0.article.digest.localizedStandardContains(trimmed)
+                }
+            ForEach(filtered) { entry in
+                Button {
+                    if let url = URL(string: entry.article.contentUrl),
+                       let scheme = url.scheme?.lowercased(),
+                       scheme == "http" || scheme == "https" {
+                        openURL = url
+                    }
+                } label: {
+                    feedArticleRow(entry)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func feedArticleRow(_ entry: OfficialFeedArticleEntry) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    if let icon = entry.brandIconUrl, let iconURL = URL(string: icon) {
+                        AsyncImage(url: iconURL) { phase in
+                            if case .success(let image) = phase {
+                                image.resizable().scaledToFill()
+                            } else {
+                                Color(.tertiarySystemFill)
+                            }
+                        }
+                        .frame(width: 18, height: 18)
+                        .clipShape(Circle())
+                    }
+                    Text(entry.accountTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if entry.article.createTime > 0 {
+                        Text(Date(timeIntervalSince1970: TimeInterval(entry.article.createTime)), format: .dateTime.month().day())
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                Text(entry.article.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                if !entry.article.digest.isEmpty {
+                    Text(entry.article.digest)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                if (entry.article.readNum ?? 0) > 0 || (entry.article.likeNum ?? 0) > 0 {
+                    HStack(spacing: 12) {
+                        if let reads = entry.article.readNum, reads > 0 {
+                            Label("\(reads)", systemImage: "eye")
+                        }
+                        if let likes = entry.article.likeNum, likes > 0 {
+                            Label("\(likes)", systemImage: "hand.thumbsup")
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                }
+            }
+
+            if let thumbStr = entry.article.coverUrlSquare ?? entry.article.coverUrl,
+               let thumbURL = URL(string: thumbStr) {
+                AsyncImage(url: thumbURL) { phase in
+                    if case .success(let image) = phase {
+                        image.resizable().scaledToFill()
+                    } else {
+                        Color(.tertiarySystemFill)
+                    }
+                }
+                .frame(width: 72, height: 72)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func loadSubscriptionFeed(force: Bool) async {
+        guard let workspace, workspace.phase == .connected else {
+            feedError = AppLanguage.text("连接微信账号后可聚合订阅号最新文章。")
+            return
+        }
+        let accounts = Array(frequentSubscriptionAccounts.prefix(15))
+        guard !accounts.isEmpty else {
+            feedArticles = []
+            feedError = AppLanguage.text("暂无已关注的订阅号。")
+            return
+        }
+        if loadingFeed && !force { return }
+        loadingFeed = true
+        feedError = nil
+        defer { loadingFeed = false }
+
+        var aggregated: [OfficialFeedArticleEntry] = []
+        var seenURLs = Set<String>()
+        let accountInputs: [(id: String, title: String)] = accounts.map {
+            ($0.id, store?.currentTitle($0) ?? $0.title)
+        }
+
+        // Batch up to 4 concurrent biz_profile_v2 fetches
+        var idx = 0
+        while idx < accountInputs.count {
+            let end = min(idx + 4, accountInputs.count)
+            let slice = Array(accountInputs[idx..<end])
+            let batchEntries = await withTaskGroup(of: [OfficialFeedArticleEntry].self) { group in
+                for item in slice {
+                    group.addTask {
+                        let res = await workspace.callMobileFeature("biz_profile_v2", params: [
+                            "biz_username": item.id,
+                            "page_size": 5,
+                        ])
+                        guard case .success(let reply) = res, let profile = reply.bizProfile else {
+                            return []
+                        }
+                        let resolvedName = (profile.nickname?.isEmpty == false) ? (profile.nickname ?? item.title) : item.title
+                        return profile.articles.map { article in
+                            OfficialFeedArticleEntry(
+                                bizUsername: item.id,
+                                accountTitle: resolvedName,
+                                brandIconUrl: profile.brandIconUrl,
+                                article: article
+                            )
+                        }
+                    }
+                }
+                var out: [OfficialFeedArticleEntry] = []
+                for await list in group { out.append(contentsOf: list) }
+                return out
+            }
+            for entry in batchEntries {
+                let dedupKey = entry.article.contentUrl.isEmpty ? entry.id : entry.article.contentUrl
+                if seenURLs.insert(dedupKey).inserted {
+                    aggregated.append(entry)
+                }
+            }
+            idx = end
+        }
+
+        aggregated.sort { $0.article.createTime > $1.article.createTime }
+        feedArticles = aggregated
+        if aggregated.isEmpty {
+            feedError = AppLanguage.text("暂未获取到订阅号近期推送文章。")
         }
     }
 

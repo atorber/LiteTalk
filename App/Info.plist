@@ -26,6 +26,44 @@
 		<string>_ipp._tcp</string>
 		<string>_ipps._tcp</string>
 	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>dev.agentwechat.xiaomei</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>xiaomei</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>仅在你确认将消息提醒添加到系统日历时使用。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>仅在你确认将消息提醒添加到系统日历时使用。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>仅在你确认将消息提醒保存到系统「提醒事项」时使用。</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>仅在你确认将消息提醒保存到系统「提醒事项」时使用。</string>
+	<key>NSHealthShareUsageDescription</key>
+	<string>仅在你开启微信运动步数同步后读取今日健康步数。</string>
+	<key>NSFocusStatusUsageDescription</key>
+	<string>仅在你开启「跟随系统专注模式自动静音」后读取专注状态。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

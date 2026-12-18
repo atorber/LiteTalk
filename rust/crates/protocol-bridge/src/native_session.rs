@@ -3701,6 +3701,18 @@ impl NativeSession {
         authorized: Arc<AtomicBool>,
         foreground: Option<&crate::foreground_push::Foreground>,
     ) -> TextOutcome {
+        self.submit_sticker_with_quote(intent, gif, authorized, foreground, None)
+            .await
+    }
+
+    pub(crate) async fn submit_sticker_with_quote(
+        &mut self,
+        intent: PersistedText<'_>,
+        gif: &[u8],
+        authorized: Arc<AtomicBool>,
+        foreground: Option<&crate::foreground_push::Foreground>,
+        quote: Option<wechat_protocol::media_send::MediaQuote>,
+    ) -> TextOutcome {
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
             || !intent.mentions.is_empty()
@@ -3724,7 +3736,7 @@ impl NativeSession {
         self.attempted_send.insert(intent.client_id);
         if let Some(foreground) = foreground {
             if let Some(outcome) = foreground
-                .send_sticker(intent.recipient, &client_id, gif)
+                .send_sticker_with_quote(intent.recipient, &client_id, gif, quote)
                 .await
             {
                 return outcome;
@@ -3735,14 +3747,19 @@ impl NativeSession {
         }
         match tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            self.client
-                .send_sticker_guarded(intent.recipient, &client_id, gif, move || {
+            self.client.send_sticker_with_quote_guarded(
+                intent.recipient,
+                &client_id,
+                gif,
+                quote,
+                move || {
                     anyhow::ensure!(
                         lease.current() && authorized.load(Ordering::Acquire),
                         "Sticker send authorization ended"
                     );
                     Ok(())
-                }),
+                },
+            ),
         )
         .await
         {
@@ -3940,6 +3957,17 @@ impl NativeSession {
         pcm: &[u8],
         authorized: Arc<AtomicBool>,
     ) -> TextOutcome {
+        self.submit_voice_with_quote(intent, pcm, authorized, None)
+            .await
+    }
+
+    pub(crate) async fn submit_voice_with_quote(
+        &mut self,
+        intent: PersistedText<'_>,
+        pcm: &[u8],
+        authorized: Arc<AtomicBool>,
+        quote: Option<wechat_protocol::media_send::MediaQuote>,
+    ) -> TextOutcome {
         use std::time::Duration;
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
@@ -3968,12 +3996,13 @@ impl NativeSession {
         self.attempted_send.insert(intent.client_id);
         match tokio::time::timeout(
             Duration::from_secs(40),
-            self.client.send_voice_guarded(
+            self.client.send_voice_with_quote_guarded(
                 intent.recipient,
                 &client_id,
                 intent.created_at,
                 duration_ms,
                 &encoded,
+                quote,
                 move || {
                     anyhow::ensure!(
                         lease.current() && authorized.load(Ordering::Acquire),
@@ -4676,6 +4705,7 @@ impl NativeSession {
             .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn submit_video_with_options(
         &mut self,
         intent: PersistedText<'_>,
@@ -4685,6 +4715,31 @@ impl NativeSession {
         authorized: Arc<AtomicBool>,
         original: Option<(crate::file_send::Input<'_>, crate::file_send::Transfer)>,
         media_group: Option<(&str, u32)>,
+    ) -> TextOutcome {
+        self.submit_video_with_options_and_quote(
+            intent,
+            clip,
+            poster,
+            seconds,
+            authorized,
+            original,
+            media_group,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn submit_video_with_options_and_quote(
+        &mut self,
+        intent: PersistedText<'_>,
+        clip: &[u8],
+        poster: &[u8],
+        seconds: u32,
+        authorized: Arc<AtomicBool>,
+        original: Option<(crate::file_send::Input<'_>, crate::file_send::Transfer)>,
+        media_group: Option<(&str, u32)>,
+        media_quote: Option<wechat_protocol::media_send::MediaQuote>,
     ) -> TextOutcome {
         use crate::file_send::{Journal, Source, Stage};
         use std::time::Duration;
@@ -5018,9 +5073,9 @@ impl NativeSession {
             );
             Ok(())
         };
-        if let Some((group_id, group_count)) = media_group {
-            let Ok(ext_xml) =
-                crate::message_projection::format_ext_common_info_group_xml(group_id, group_count)
+        if media_group.is_some() {
+            let Ok(Some(ext_xml)) =
+                crate::message_projection::format_ext_common_info_xml(media_group, media_quote)
             else {
                 return TextOutcome::NotSubmitted;
             };
@@ -5047,6 +5102,24 @@ impl NativeSession {
                     move |_state, reply| {
                         wechat_protocol::media_send::decode_video_send(reply, &client_id)
                     },
+                    before_submit,
+                ),
+            )
+            .await
+            {
+                Ok(reply) => classify_quote(reply),
+                Err(_) => TextOutcome::NeedsReview,
+            }
+        } else if let Some(quote) = media_quote {
+            let options = wechat_protocol::media_send::MediaSendOptions::new().with_quote(quote);
+            match tokio::time::timeout(
+                Duration::from_secs(20),
+                self.client.send_video_with_options_guarded(
+                    intent.recipient,
+                    &client_id,
+                    &upload,
+                    seconds,
+                    options,
                     before_submit,
                 ),
             )
@@ -5097,6 +5170,7 @@ impl NativeSession {
             .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn submit_picture_with_options(
         &mut self,
         intent: PersistedText<'_>,
@@ -5104,6 +5178,26 @@ impl NativeSession {
         authorized: Arc<AtomicBool>,
         original: Option<(crate::file_send::Input<'_>, crate::file_send::Transfer)>,
         media_group: Option<(&str, u32)>,
+    ) -> TextOutcome {
+        self.submit_picture_with_options_and_quote(
+            intent,
+            jpeg,
+            authorized,
+            original,
+            media_group,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn submit_picture_with_options_and_quote(
+        &mut self,
+        intent: PersistedText<'_>,
+        jpeg: &[u8],
+        authorized: Arc<AtomicBool>,
+        original: Option<(crate::file_send::Input<'_>, crate::file_send::Transfer)>,
+        media_group: Option<(&str, u32)>,
+        media_quote: Option<wechat_protocol::media_send::MediaQuote>,
     ) -> TextOutcome {
         use crate::file_send::{digest_shape, Journal, Source, Stage};
         use sha2::{Digest, Sha256};
@@ -5146,6 +5240,10 @@ impl NativeSession {
         }
         if !active() {
             return TextOutcome::NotSubmitted;
+        }
+        enum PreparedKind {
+            WithOriginal(wechat_protocol::media::PreparedImageUpload),
+            StandardOnly(wechat_protocol::media::PreparedStandardImageUpload),
         }
         let mut journal = None;
         let prepared = if let Some((input, operation)) = original {
@@ -5198,17 +5296,20 @@ impl NativeSession {
                 return TextOutcome::NotSubmitted;
             }
             journal = Some(private_journal);
-            prepared
+            PreparedKind::WithOriginal(prepared)
         } else {
-            let Some(prepared) = pictures::prepare_upload(jpeg, intent.recipient) else {
+            let Some(prepared) = pictures::prepare_standard_upload(jpeg, intent.recipient) else {
                 return TextOutcome::NotSubmitted;
             };
-            prepared
+            PreparedKind::StandardOnly(prepared)
         };
         if !active() {
             return TextOutcome::NotSubmitted;
         }
-        let size = u64::from(prepared.original.plaintext_bytes);
+        let size = match &prepared {
+            PreparedKind::WithOriginal(p) => u64::from(p.original.plaintext_bytes),
+            PreparedKind::StandardOnly(p) => u64::from(p.standard.plaintext_bytes),
+        };
         let deadline = if transfer.is_some() {
             Duration::from_secs(45 + size / (256 * 1024))
         } else {
@@ -5234,30 +5335,53 @@ impl NativeSession {
         let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(10)) else {
             return TextOutcome::NotSubmitted;
         };
-        let Ok(Ok(upload)) = tokio::time::timeout(
-            deadline,
-            cdn.upload_image_with_progress_async(
-                &prepared,
-                cdn.http.as_ref(),
-                &*self.transport.clock,
-                |position, total| {
-                    anyhow::ensure!(active(), "Image upload authorization ended");
-                    if let Some(transfer) = &transfer {
-                        anyhow::ensure!(
-                            position <= size + 16 && total.is_none_or(|total| total <= size + 16),
-                            "Image upload outside approved size"
-                        );
-                        transfer.report(Stage::Uploading, position.min(size));
-                    }
-                    Ok(())
-                },
-            ),
-        )
-        .await
-        else {
+        let upload_res = match &prepared {
+            PreparedKind::WithOriginal(p) => {
+                tokio::time::timeout(
+                    deadline,
+                    cdn.upload_image_with_progress_async(
+                        p,
+                        cdn.http.as_ref(),
+                        &*self.transport.clock,
+                        |position, total| {
+                            anyhow::ensure!(active(), "Image upload authorization ended");
+                            if let Some(transfer) = &transfer {
+                                anyhow::ensure!(
+                                    position <= size + 16
+                                        && total.is_none_or(|total| total <= size + 16),
+                                    "Image upload outside approved size"
+                                );
+                                transfer.report(Stage::Uploading, position.min(size));
+                            }
+                            Ok(())
+                        },
+                    ),
+                )
+                .await
+            }
+            PreparedKind::StandardOnly(p) => {
+                tokio::time::timeout(
+                    deadline,
+                    cdn.upload_standard_image_with_progress_async(
+                        p,
+                        cdn.http.as_ref(),
+                        &*self.transport.clock,
+                        |position, total| {
+                            anyhow::ensure!(active(), "Image upload authorization ended");
+                            let _ = (position, total);
+                            Ok(())
+                        },
+                    ),
+                )
+                .await
+            }
+        };
+        let Ok(Ok(upload)) = upload_res else {
             return TextOutcome::NotSubmitted;
         };
-        if let (Some(transfer), Some(mut journal)) = (&transfer, journal) {
+        if let (PreparedKind::WithOriginal(prepared), Some(transfer), Some(mut journal)) =
+            (&prepared, &transfer, journal)
+        {
             let Some(copy) = upload.original.as_ref() else {
                 return TextOutcome::NotSubmitted;
             };
@@ -5353,9 +5477,9 @@ impl NativeSession {
             return TextOutcome::NotSubmitted;
         }
         let client_id = intent.client_id.to_string();
-        if let Some((group_id, group_count)) = media_group {
-            let Ok(ext_xml) =
-                crate::message_projection::format_ext_common_info_group_xml(group_id, group_count)
+        if media_group.is_some() {
+            let Ok(Some(ext_xml)) =
+                crate::message_projection::format_ext_common_info_xml(media_group, media_quote)
             else {
                 return TextOutcome::NotSubmitted;
             };
@@ -5389,6 +5513,23 @@ impl NativeSession {
                         )
                     },
                     guard,
+                ),
+            )
+            .await
+            {
+                Ok(result) => classify_quote(result),
+                Err(_) => TextOutcome::NeedsReview,
+            }
+        } else if let Some(quote) = media_quote {
+            let options = wechat_protocol::media_send::MediaSendOptions::new().with_quote(quote);
+            match tokio::time::timeout(
+                Duration::from_secs(20),
+                self.client.send_image_with_options_guarded(
+                    intent.recipient,
+                    &client_id,
+                    &upload,
+                    options,
+                    check(active),
                 ),
             )
             .await
@@ -7719,7 +7860,7 @@ impl NativeSession {
                         "pageConfigs": {},
                     }))
                 } else {
-                    let (resolved_root, embedded, game) = {
+                    let (resolved_root, embedded, game, main_plugin_providers) = {
                         let guard = self.miniprogram_sessions.lock().await;
                         let package = &guard
                             .get(session_id)
@@ -7729,12 +7870,48 @@ impl NativeSession {
                             let (root, ready) = wechat_ext_miniprogram::game_resources::resolve(
                                 package, trimmed_root,
                             ).ok_or(SessionError::InvalidPage)?;
-                            (root, ready, true)
+                            (root, ready, true, Vec::new())
                         } else {
                             let root = package
                                 .module_root(trimmed_root)
                                 .ok_or(SessionError::InvalidPage)?;
-                            (root.to_owned(), package.contains_module_code(root), false)
+                            let root_trimmed = root.trim_matches('/');
+                            let mut providers: Vec<String> = Vec::new();
+                            let mut push_provider = |raw: &str| {
+                                let p = raw.trim();
+                                if !p.is_empty() && !providers.iter().any(|existing| existing == p) {
+                                    providers.push(p.to_string());
+                                }
+                            };
+                            for sp in &package.config.sub_packages {
+                                if sp.root.trim_matches('/') == root_trimmed {
+                                    if let Some(map) = sp.extra.get("plugins").and_then(|v| v.as_object()) {
+                                        for item in map.values() {
+                                            if let Some(p) = item.get("provider").and_then(|v| v.as_str()) {
+                                                push_provider(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(map) = package.config.plugins.as_object() {
+                                for item in map.values() {
+                                    if item
+                                        .get("subpackage")
+                                        .and_then(|v| v.as_str())
+                                        .is_some_and(|sp| sp.trim_matches('/') == root_trimmed)
+                                    {
+                                        if let Some(p) = item.get("provider").and_then(|v| v.as_str()) {
+                                            push_provider(p);
+                                        }
+                                    }
+                                }
+                            }
+                            providers.retain(|p| {
+                                let prefix = format!("/__plugins__/{p}/");
+                                !package.files.keys().any(|k| k.starts_with(&prefix))
+                            });
+                            (root.to_owned(), package.contains_module_code(root), false, providers)
                         }
                     };
                     let root = resolved_root.as_str();
@@ -7796,28 +7973,36 @@ impl NativeSession {
                             if let Some(map) = page_configs.as_object_mut() {
                                 wechat_ext_miniprogram::runtime::normalize_webview_renderer_in_page_configs(map);
                             }
-                            let mut loaded_plugins = Vec::new();
+                            let mut needed_providers = main_plugin_providers;
                             if let Some(sub_plugins) = sub.config.plugins.as_object() {
                                 for pval in sub_plugins.values() {
                                     if let Some(provider) =
                                         pval.get("provider").and_then(|v| v.as_str())
                                     {
-                                        if let Some(meta_plug) =
-                                            metadata.plugins.iter().find(|p| p.provider == provider)
+                                        let trimmed = provider.trim();
+                                        if !trimmed.is_empty()
+                                            && !needed_providers.iter().any(|p| p == trimmed)
                                         {
-                                            if let Ok(plug_pkg) =
-                                                wechat_ext_miniprogram::fetch_plugin_package_cached(
-                                                    &self.rpc,
-                                                    &launch,
-                                                    meta_plug,
-                                                    disk_cache.as_ref(),
-                                                )
-                                                .await
-                                            {
-                                                loaded_plugins
-                                                    .push((provider.to_string(), plug_pkg));
-                                            }
+                                            needed_providers.push(trimmed.to_string());
                                         }
+                                    }
+                                }
+                            }
+                            let mut loaded_plugins = Vec::new();
+                            for provider in needed_providers {
+                                if let Some(meta_plug) =
+                                    metadata.plugins.iter().find(|p| p.provider == provider)
+                                {
+                                    if let Ok(plug_pkg) =
+                                        wechat_ext_miniprogram::fetch_plugin_package_cached(
+                                            &self.rpc,
+                                            &launch,
+                                            meta_plug,
+                                            disk_cache.as_ref(),
+                                        )
+                                        .await
+                                    {
+                                        loaded_plugins.push((provider, plug_pkg));
                                     }
                                 }
                             }
@@ -13467,6 +13652,7 @@ mod tests {
             sent_at: 1_699_999_999,
             outgoing: false,
             group_sender: None,
+            message_type: 1,
         };
         let approval = Arc::new(AtomicBool::new(true));
         let rt = runtime();

@@ -329,6 +329,7 @@ private struct CloudCatalogSheet: View {
 struct CloudFavoritesPanel: View {
     let workspace: NativeWorkspace
     let inbox: DemoStore
+    var initialFavoriteID: Int64? = nil
     @Environment(\.scenePhase) private var scene
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
@@ -355,6 +356,8 @@ struct CloudFavoritesPanel: View {
     @State private var favStarNotice: String?
     @State private var thumbnails = FavoriteThumbnailCache()
     @State private var quota: (scope: TagIndexScope, info: CloudFavoritesPage.Quota)?
+    @State private var favSpaceInfo: FavSpaceInfoPayload?
+    @State private var favSpaceLoading = false
     @State private var reviewAlert = false
     @State private var acknowledgedLookup: Task<Void, Never>?
     @State private var acknowledgedLookupToken: UUID?
@@ -366,6 +369,8 @@ struct CloudFavoritesPanel: View {
     @State private var batchSelection = Set<CloudFavoriteDeleteBatch.Target>()
     @State private var batchReview: BatchReview?
     @State private var batchSelectionChanged = false
+    @State private var autoOpenedItem: CloudFavorite?
+    @State private var openedInitialFavorite = false
 
     private enum Failure { case cache, sync, tagIndex, full, cursorLoop, continuationLimit }
     private struct SyncProgress {
@@ -515,6 +520,13 @@ struct CloudFavoritesPanel: View {
             guard entering || (!syncWasStopped && workspace.cloudFavoritesHint != nil) else { return }
             startSync(limit: nil, affectedTagIDs: nil)
         }
+        .task(id: tagIndexScope) {
+            guard let scope = tagIndexScope else {
+                favSpaceInfo = nil
+                return
+            }
+            await loadFavSpaceInfo(expectedScope: scope)
+        }
         .onChange(of: cacheAccount, initial: true) { _, current in
             running?.cancel()
             snapshot = nil
@@ -546,6 +558,18 @@ struct CloudFavoritesPanel: View {
         }
         .onChange(of: currentSnapshot?.updated) {
             if selectingBatch != nil { batchSelection.removeAll() }
+            tryAutoOpenInitialFavorite()
+        }
+        .onChange(of: currentSnapshot?.records.count, initial: true) {
+            tryAutoOpenInitialFavorite()
+        }
+        .navigationDestination(isPresented: Binding(
+            get: { autoOpenedItem != nil },
+            set: { if !$0 { autoOpenedItem = nil } }
+        )) {
+            if let item = autoOpenedItem {
+                favoriteDetail(item, account: workspace.account)
+            }
         }
         .onDisappear {
             libraryVisible = false
@@ -675,17 +699,12 @@ struct CloudFavoritesPanel: View {
 
     private var cloudList: some View {
         List {
-            Section {
-                if let quota, quota.scope == tagIndexScope, quota.info.valid {
-                    ProgressView(value: quota.info.fraction) {
-                        Text("微信收藏空间")
-                    } currentValueLabel: {
-                        let used = ByteCountFormatter.string(fromByteCount: quota.info.used, countStyle: .file)
-                        let total = ByteCountFormatter.string(fromByteCount: quota.info.total, countStyle: .file)
-                        Text("\(used) / \(total)").font(.caption.monospacedDigit())
-                    }
-                    .tint(quota.info.fraction >= 0.9 ? .orange : .accentColor)
+            if favSpaceInfo != nil || favSpaceLoading || (quota != nil && quota?.scope == tagIndexScope && quota?.info.valid == true) {
+                Section {
+                    favSpaceCapacityCard
                 }
+            }
+            Section {
                 Button(action: startManualSync) {
                     if let progress = currentSyncProgress {
                         ProgressView("本次已保存 \(progress.savedPages) 页")
@@ -826,11 +845,134 @@ struct CloudFavoritesPanel: View {
         }
         .searchable(text: $query, prompt: "搜索已同步的收藏或标签")
         .refreshable {
+            if let scope = tagIndexScope {
+                await loadFavSpaceInfo(expectedScope: scope)
+            }
             if failure == .cache { recoverCache() }
             if failure != .cache {
                 startManualSync()
                 if currentSyncProgress != nil { await running?.value }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var favSpaceCapacityCard: some View {
+        let info = favSpaceInfo
+        let usedBytes: UInt64 = info?.usedSize ?? UInt64(max(0, quota?.info.used ?? 0))
+        let totalBytes: UInt64 = info?.totalSize ?? UInt64(max(0, quota?.info.total ?? 0))
+        let fraction: Double = totalBytes > 0 ? min(1.0, max(0.0, Double(usedBytes) / Double(totalBytes))) : 0
+        let isCritical = fraction >= 0.85
+        let isHigh = fraction >= 0.70
+        let tintColor: Color = isCritical ? .red : (isHigh ? .orange : .teal)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("收藏云空间", systemImage: isHigh ? "externaldrive.badge.exclamationmark" : "externaldrive.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isCritical ? .red : .primary)
+                Spacer()
+                if favSpaceLoading && info == nil {
+                    ProgressView().controlSize(.mini)
+                } else if totalBytes > 0 {
+                    Text(String(format: "已用 %.1f%%", fraction * 100))
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(tintColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(tintColor.opacity(0.14), in: Capsule())
+                }
+            }
+
+            if totalBytes > 0 {
+                let usedMB = String(format: "%.1f MB", Double(usedBytes) / (1024.0 * 1024.0))
+                let totalGB = totalBytes >= 1024 * 1024 * 1024
+                    ? String(format: "%.2f GB", Double(totalBytes) / (1024.0 * 1024.0 * 1024.0))
+                    : String(format: "%.0f MB", Double(totalBytes) / (1024.0 * 1024.0))
+
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.18))
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: isCritical ? [.orange, .red] : (isHigh ? [.yellow, .orange] : [.teal, .green]),
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(6, proxy.size.width * fraction))
+                    }
+                }
+                .frame(height: 8)
+
+                Text("已用 \(usedMB) / 总容量 \(totalGB)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if let info {
+                HStack(spacing: 8) {
+                    spaceLimitPill(
+                        title: "单个文件上限",
+                        bytes: UInt64(info.maxFileSize)
+                    )
+                    spaceLimitPill(
+                        title: "自动上传上限",
+                        bytes: UInt64(info.maxAutoUploadSize)
+                    )
+                }
+            }
+
+            if isHigh && totalBytes > 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                    Text(isCritical ? "云空间占用过高，请及时清理冗余收藏或大附件" : "云空间占用较高，建议留意剩余容量")
+                        .font(.caption)
+                }
+                .foregroundStyle(isCritical ? .red : .orange)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((isCritical ? Color.red : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func spaceLimitPill(title: String, bytes: UInt64) -> some View {
+        let formatted: String = {
+            guard bytes > 0 else { return "--" }
+            if bytes >= 1024 * 1024 {
+                return String(format: "%.0f MB", Double(bytes) / (1024.0 * 1024.0))
+            } else if bytes >= 1024 {
+                return String(format: "%.0f KB", Double(bytes) / 1024.0)
+            } else {
+                return "\(bytes) B"
+            }
+        }()
+        return HStack(spacing: 4) {
+            Text(title)
+                .foregroundStyle(.secondary)
+            Text(formatted)
+                .fontWeight(.medium)
+                .foregroundStyle(.primary)
+        }
+        .font(.caption2.monospacedDigit())
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color(.tertiarySystemFill), in: Capsule())
+    }
+
+    private func loadFavSpaceInfo(expectedScope: TagIndexScope) async {
+        guard !favSpaceLoading else { return }
+        favSpaceLoading = true
+        defer { favSpaceLoading = false }
+        if case .success(let info) = await workspace.fetchFavSpaceInfo(),
+           tagIndexScope == expectedScope, info.ok {
+            favSpaceInfo = info
         }
     }
 
@@ -1253,6 +1395,17 @@ struct CloudFavoritesPanel: View {
             }
         }
         return result
+    }
+
+    private func tryAutoOpenInitialFavorite() {
+        guard !openedInitialFavorite,
+              let targetID = initialFavoriteID, targetID > 0,
+              let favID = UInt32(exactly: targetID),
+              let match = currentSnapshot?.records[favID],
+              !match.deleted,
+              match.kind?.isCloudOffered == true else { return }
+        openedInitialFavorite = true
+        autoOpenedItem = match
     }
 
     private func recoverCache() {
@@ -1790,6 +1943,9 @@ private struct CloudFavoriteDetail: View {
     @State private var confirmDelete = false
     @State private var message: CloudFavoriteOutcome?
     @State private var submitting = false
+    @State private var loadedNoteDocument: CloudNoteDocument?
+    @State private var longImageContent: NoteLongImageContent?
+    @State private var preparingLongImage = false
     private var active: Bool { scene == .active && workspace.displayedFavoritesInbox === inbox }
     private var canRead: Bool { active && workspace.phase == .connected }
     private var canEdit: Bool {
@@ -1807,19 +1963,16 @@ private struct CloudFavoriteDetail: View {
         .onChange(of: canRead) { _, allowed in
             if !allowed { showingURL = false; reviewedURL = nil; record = nil }
         }
-        .fullScreenCover(isPresented: $showingURL, onDismiss: { reviewedURL = nil }) {
+        .fullScreenCover(isPresented: Binding(
+            get: { showingURL && canRead && reviewedURL != nil && record?.rich.webAddress == reviewedURL },
+            set: { if !$0 { showingURL = false } }
+        ), onDismiss: { reviewedURL = nil }) {
             if canRead, let url = reviewedURL, record?.rich.webAddress == url {
-                WeChatWebViewer(
-                    initialURL: url,
-                    accountID: workspace.account,
-                    accountDisplayName: workspace.accountDisplayName,
-                    prefersReader: prefersReader,
-                    resolver: { url, reason, referer, cookie in
-                        await workspace.resolveWeChatWebPage(url: url, scene: .favorites, reason: reason,
-                                                             referer: referer, cookieBase64: cookie)
-                    }
-                )
+                WeChatWebViewerSheet(initialURL: url, workspace: workspace)
             }
+        }
+        .sheet(item: $longImageContent) { content in
+            NoteLongImageSheet(content: content)
         }
         .sheet(item: $editingNote, onDismiss: { Task { await refresh() } }) { target in
             CloudNoteEditor(workspace: workspace, inbox: inbox, target: target, submit: submitNote)
@@ -1931,8 +2084,37 @@ private struct CloudFavoriteDetail: View {
                                               canEdit: canEdit, edit: { document in
                         guard canEdit else { return }
                         editingNote = CloudNoteTarget(workspace: workspace, record: record, document: document)
+                    }, didRead: { document in
+                        loadedNoteDocument = document
                     })
                         .id(version)
+                }
+                Section {
+                    Button {
+                        exportLongImage()
+                    } label: {
+                        if preparingLongImage {
+                            ProgressView("正在生成长图…")
+                        } else {
+                            Label("导出为长图", systemImage: "photo.stack")
+                        }
+                    }
+                    .disabled(preparingLongImage)
+                    Button {
+                        let noteTitle = (record?.title.isEmpty == false ? record?.title : nil)
+                            ?? (item.title.isEmpty ? item.typeTitle : item.title)
+                        let noteSubtitle = (record?.body.isEmpty == false ? record?.body : nil)
+                            ?? item.displayPreview
+                        FloatingTaskHub.shared.minimize(
+                            kind: .note,
+                            title: noteTitle,
+                            subtitle: String(noteSubtitle.prefix(60)),
+                            urlString: String(item.id)
+                        )
+                        dismiss()
+                    } label: {
+                        Label("最小化到浮窗", systemImage: "pip.enter")
+                    }
                 }
                 if record?.editableText == true {
                     Button("编辑微信收藏文字") { editingText = true }.disabled(!canEdit)
@@ -1985,7 +2167,7 @@ private struct CloudFavoriteDetail: View {
     }
 
     private func refresh() async {
-        record = nil; failed = false
+        record = nil; failed = false; loadedNoteDocument = nil
         guard canRead else { return }
         do {
             let result = try await workspace.readCloudFavorite(item.id, in: inbox)
@@ -1993,6 +2175,101 @@ private struct CloudFavoriteDetail: View {
         } catch {
             if canRead && !Task.isCancelled { failed = true }
         }
+    }
+
+    private func exportLongImage() {
+        guard !preparingLongImage else { return }
+        preparingLongImage = true
+        let currentRecord = record
+        let currentDoc = loadedNoteDocument
+        Task { @MainActor in
+            defer { preparingLongImage = false }
+            let rawTitle = (currentRecord?.title.isEmpty == false ? currentRecord?.title : nil)
+                ?? (item.title.isEmpty ? item.typeTitle : item.title)
+            let dateEpoch = (item.favoriteDate ?? 0) > 0 ? item.favoriteDate! : item.updated
+            let dateText = dateEpoch > 0
+                ? DateFormatter.localizedString(from: Date(timeIntervalSince1970: Double(dateEpoch)), dateStyle: .medium, timeStyle: .short)
+                : ""
+            var exportItems: [NoteLongImageContent.Item] = []
+
+            if let doc = currentDoc, let rich = currentRecord?.rich {
+                for block in doc.blocks {
+                    switch block {
+                    case .heading(let value):
+                        exportItems.append(.heading(value))
+                    case .text(let value):
+                        exportItems.append(contentsOf: NoteLongImageContent.parseText(value))
+                    case .bullet(let value):
+                        exportItems.append(.bullet(value))
+                    case .unknownAttachment:
+                        exportItems.append(.attachment(icon: "paperclip", name: AppLanguage.text("未识别的附件"), detail: ""))
+                    case .missingAttachment:
+                        exportItems.append(.attachment(icon: "exclamationmark.triangle", name: AppLanguage.text("附件不可用"), detail: ""))
+                    case .media(let index):
+                        if let asset = rich.media.first(where: { $0.index == index }) {
+                            await appendAsset(asset, version: currentRecord?.version, into: &exportItems)
+                        }
+                    }
+                }
+                let extraMedia = rich.media.filter { !doc.blocks.contains(.media($0.index)) }
+                for asset in extraMedia {
+                    await appendAsset(asset, version: currentRecord?.version, into: &exportItems)
+                }
+            } else {
+                let bodyText = (currentRecord?.body.isEmpty == false ? currentRecord?.body : nil) ?? item.displayPreview
+                if !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    exportItems.append(contentsOf: NoteLongImageContent.parseText(bodyText))
+                }
+                if let link = currentRecord?.rich.webAddress {
+                    exportItems.append(.attachment(icon: "link", name: link.absoluteString, detail: ""))
+                }
+                if let pin = currentRecord?.rich.location {
+                    let locName = pin.name.isEmpty ? AppLanguage.text("位置") : pin.name
+                    let locDetail = pin.address.isEmpty ? "\(pin.latitude), \(pin.longitude)" : pin.address
+                    exportItems.append(.attachment(icon: "mappin.and.ellipse", name: locName, detail: locDetail))
+                }
+                if let media = currentRecord?.rich.media {
+                    for asset in media {
+                        await appendAsset(asset, version: currentRecord?.version, into: &exportItems)
+                    }
+                }
+            }
+
+            if exportItems.isEmpty {
+                exportItems.append(.paragraph(item.typeTitle))
+            }
+
+            longImageContent = NoteLongImageContent(
+                title: rawTitle,
+                subtitle: workspace.accountDisplayName,
+                dateText: dateText,
+                items: exportItems
+            )
+        }
+    }
+
+    private func appendAsset(_ asset: CloudFavoriteAsset, version: CloudFavoriteVersion?,
+                             into items: inout [NoteLongImageContent.Item]) async {
+        if asset.kind == .image, canRead, let version {
+            if let copy = try? await workspace.downloadFavorite(asset, version: version, thumbnail: false, in: inbox),
+               let ui = UIImage(contentsOfFile: copy.url.path) {
+                items.append(.image(ui, caption: asset.title))
+                return
+            }
+            if let thumb = try? await workspace.downloadFavorite(asset, version: version, thumbnail: true, in: inbox),
+               let ui = UIImage(contentsOfFile: thumb.url.path) {
+                items.append(.image(ui, caption: asset.title))
+                return
+            }
+        }
+        let icon: String = switch asset.kind {
+        case .image: "photo"
+        case .video, .channels, .cover: "film"
+        default: "doc"
+        }
+        let name = asset.title.isEmpty ? AppLanguage.text("收藏附件") : asset.title
+        let sizeText = asset.size.flatMap { $0 <= UInt64(Int64.max) ? ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) : nil } ?? ""
+        items.append(.attachment(icon: icon, name: name, detail: sizeText))
     }
 }
 

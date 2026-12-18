@@ -26,6 +26,12 @@ pub const EXT_DEVICE_CONTROL_CGI: u16 = 792;
 pub const EXT_DEVICE_CONTROL_PATH: &str = "/cgi-bin/micromsg-bin/extdevicecontrol";
 pub const EXT_DEVICE_OPLOG_CGI: u16 = 4048;
 pub const EXT_DEVICE_OPLOG_PATH: &str = "/cgi-bin/micromsg-bin/extdeviceoplog";
+pub const EXT_DEVICE_LOGIN_CONFIRM_GET_CGI: u16 = 971;
+pub const EXT_DEVICE_LOGIN_CONFIRM_GET_PATH: &str = "/cgi-bin/micromsg-bin/extdeviceloginconfirmget";
+pub const EXT_DEVICE_LOGIN_CONFIRM_OK_CGI: u16 = 972;
+pub const EXT_DEVICE_LOGIN_CONFIRM_OK_PATH: &str = "/cgi-bin/micromsg-bin/extdeviceloginconfirmok";
+pub const EXT_DEVICE_LOGIN_CONFIRM_CANCEL_CGI: u16 = 973;
+pub const EXT_DEVICE_LOGIN_CONFIRM_CANCEL_PATH: &str = "/cgi-bin/micromsg-bin/extdeviceloginconfirmcancel";
 pub const UPLOAD_HD_HEAD_IMG_CGI: u16 = 157;
 pub const UPLOAD_HD_HEAD_IMG_PATH: &str = "/cgi-bin/micromsg-bin/uploadhdheadimg";
 pub const OPLOG_CGI: u16 = 681;
@@ -79,6 +85,16 @@ pub struct OwnProfileInfo {
     pub ext_status2: u64,
     #[serde(default)]
     pub discovery_page_ctrl_flag: u64,
+    #[serde(default)]
+    pub sns_flag: u32,
+    #[serde(default)]
+    pub sns_bgimg_id: String,
+    #[serde(default)]
+    pub sns_bgobject_id: u64,
+    #[serde(default)]
+    pub sns_flag_ex: u32,
+    #[serde(default)]
+    pub sns_privacy_recent: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -396,9 +412,19 @@ pub fn decode_get_profile_resp(raw: &[u8]) -> Result<OwnProfileInfo> {
     let (mut big_head_img_url, mut small_head_img_url, mut pat_suffix, mut text_status_id) =
         (None, None, String::new(), None);
     let (mut ext_status, mut ext_status2, mut discovery_page_ctrl_flag) = (0u64, 0u64, 0u64);
+    let (mut sns_flag, mut sns_bgimg_id, mut sns_bgobject_id, mut sns_flag_ex, mut sns_privacy_recent) =
+        (0u32, String::new(), 0u64, 0u32, 0u32);
     let mut text_status: Option<crate::ecosystem_ext::DecodedTextStatus> = None;
     if let Some(ext_bytes) = p::optional_data(&f, 3)? {
         let ef = p::decode(ext_bytes)?;
+        if let Some(sns_bytes) = p::optional_data(&ef, 1)? {
+            let sf = p::decode(sns_bytes)?;
+            sns_flag = opt_u32(&sf, 1)?.unwrap_or(0);
+            sns_bgimg_id = opt_str(&sf, 2)?.unwrap_or_default();
+            sns_bgobject_id = opt_u64(&sf, 3)?.unwrap_or(0);
+            sns_flag_ex = opt_u32(&sf, 4)?.unwrap_or(0);
+            sns_privacy_recent = opt_u32(&sf, 5)?.unwrap_or(0);
+        }
         if bind_mobile.is_empty() {
             bind_mobile = opt_str(&ef, 8)?.unwrap_or_default();
         }
@@ -438,6 +464,11 @@ pub fn decode_get_profile_resp(raw: &[u8]) -> Result<OwnProfileInfo> {
         ext_status,
         ext_status2,
         discovery_page_ctrl_flag,
+        sns_flag,
+        sns_bgimg_id,
+        sns_bgobject_id,
+        sns_flag_ex,
+        sns_privacy_recent,
     })
 }
 
@@ -733,6 +764,228 @@ pub async fn fetch_online_info_guarded<F: Fn() -> Result<()>>(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtDeviceLoginConfirmReply {
+    pub op: String,
+    pub ok: bool,
+    pub device_name: String,
+    pub title: String,
+    pub content: String,
+    pub warning: String,
+    pub button_ok: String,
+    pub button_cancel: String,
+    pub auto_login_tip: String,
+    pub need_show_sync_msg_button: bool,
+    pub login_client_version: u32,
+    pub icon_type: u32,
+    pub expired: bool,
+    pub error_message: Option<String>,
+    pub spam_verify_url: Option<String>,
+}
+
+pub fn decode_ext_device_login_confirm_get_resp(raw: &[u8]) -> Result<ExtDeviceLoginConfirmReply> {
+    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "ext_device_login_confirm_too_large");
+    let f = p::decode(raw)?;
+    check_base_response(ExtensionService::Profile, &f)?;
+
+    let device_name = opt_str(&f, 5)?.unwrap_or_default();
+    let login_client_version = opt_u32(&f, 6)?.unwrap_or(0);
+    let auto_login_tip = opt_str(&f, 8)?.unwrap_or_default();
+    let need_show_sync_msg_button = opt_u32(&f, 9)?.unwrap_or(0) != 0;
+
+    if let Some(ok_bytes) = p::optional_data(&f, 2)? {
+        let okf = p::decode(ok_bytes)?;
+        let icon_type = opt_u32(&okf, 1)?.unwrap_or(0);
+        let content = opt_str(&okf, 2)?.unwrap_or_default();
+        let button_ok = opt_str(&okf, 3)?.unwrap_or_else(|| "登录".to_owned());
+        let button_cancel = opt_str(&okf, 4)?.unwrap_or_else(|| "取消登录".to_owned());
+        let title = opt_str(&okf, 8)?.unwrap_or_else(|| {
+            if device_name.is_empty() {
+                "确认登录".to_owned()
+            } else {
+                format!("{device_name} 登录确认")
+            }
+        });
+        let warning = opt_str(&okf, 9)?.unwrap_or_default();
+        let spam_verify_url = opt_str(&okf, 11)?;
+        return Ok(ExtDeviceLoginConfirmReply {
+            op: "get".to_owned(),
+            ok: true,
+            device_name,
+            title,
+            content,
+            warning,
+            button_ok,
+            button_cancel,
+            auto_login_tip,
+            need_show_sync_msg_button,
+            login_client_version,
+            icon_type,
+            expired: false,
+            error_message: None,
+            spam_verify_url,
+        });
+    }
+
+    if let Some(err_bytes) = p::optional_data(&f, 3)? {
+        let ef = p::decode(err_bytes)?;
+        let content = opt_str(&ef, 2)?.unwrap_or_default();
+        let title = opt_str(&ef, 3)?.unwrap_or_else(|| "无法确认登录".to_owned());
+        return Ok(ExtDeviceLoginConfirmReply {
+            op: "get".to_owned(),
+            ok: false,
+            device_name,
+            title: title.clone(),
+            content: content.clone(),
+            warning: String::new(),
+            button_ok: opt_str(&ef, 4)?.unwrap_or_default(),
+            button_cancel: String::new(),
+            auto_login_tip,
+            need_show_sync_msg_button: false,
+            login_client_version,
+            icon_type: opt_u32(&ef, 1)?.unwrap_or(0),
+            expired: false,
+            error_message: Some(if content.is_empty() { title.clone() } else { content }),
+            spam_verify_url: None,
+        });
+    }
+
+    let expired = p::optional_data(&f, 4)?.is_some();
+    Ok(ExtDeviceLoginConfirmReply {
+        op: "get".to_owned(),
+        ok: !expired,
+        device_name,
+        title: if expired { "二维码已过期".to_owned() } else { "登录确认".to_owned() },
+        content: if expired { "桌面端登录二维码已过期，请刷新后重试。".to_owned() } else { String::new() },
+        warning: String::new(),
+        button_ok: "登录".to_owned(),
+        button_cancel: "取消".to_owned(),
+        auto_login_tip,
+        need_show_sync_msg_button,
+        login_client_version,
+        icon_type: 0,
+        expired,
+        error_message: if expired { Some("二维码已过期".to_owned()) } else { None },
+        spam_verify_url: None,
+    })
+}
+
+pub async fn ext_device_login_confirm_guarded<F: Fn() -> Result<()>>(
+    rpc: &ExtensionRpcSession,
+    op: &str,
+    login_url: &str,
+    sync_msg: bool,
+    enable_auto_login: bool,
+    before_submit: F,
+) -> Result<ExtDeviceLoginConfirmReply> {
+    let url = login_url.trim().to_owned();
+    ensure!(!url.is_empty() && url.len() <= 2048, "invalid_login_url");
+    let op_s = op.trim().to_owned();
+    match op_s.as_str() {
+        "get" => {
+            crate::pb_helpers::call_cgi_ios_first(
+                rpc,
+                move |_, _| {
+                    let req = p::message(&[
+                        p::bytes(1, url.as_bytes()),
+                        p::bytes(2, b"iPhone"),
+                    ])?;
+                    Ok((
+                        EXT_DEVICE_LOGIN_CONFIRM_GET_CGI,
+                        Cow::Borrowed(EXT_DEVICE_LOGIN_CONFIRM_GET_PATH),
+                        req,
+                    ))
+                },
+                |_, raw| decode_ext_device_login_confirm_get_resp(raw),
+                before_submit,
+            )
+            .await
+        }
+        "ok" => {
+            rpc.call_cgi_guarded_with_client_version(
+                Some(crate::pb_helpers::IOS_CLIENT_VERSION),
+                move |_| {
+                    let req = p::message(&[
+                        p::bytes(1, url.as_bytes()),
+                        crate::pb_helpers::boolean(4, sync_msg),
+                        p::uint(5, 0),
+                        crate::pb_helpers::boolean(7, enable_auto_login),
+                        crate::pb_helpers::boolean(8, sync_msg),
+                    ])?;
+                    Ok((
+                        EXT_DEVICE_LOGIN_CONFIRM_OK_CGI,
+                        Cow::Borrowed(EXT_DEVICE_LOGIN_CONFIRM_OK_PATH),
+                        req,
+                    ))
+                },
+                |_, raw| {
+                    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "ext_device_login_ok_too_large");
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::Profile, &f)?;
+                    Ok(ExtDeviceLoginConfirmReply {
+                        op: "ok".to_owned(),
+                        ok: true,
+                        device_name: String::new(),
+                        title: "已确认登录".to_owned(),
+                        content: String::new(),
+                        warning: String::new(),
+                        button_ok: String::new(),
+                        button_cancel: String::new(),
+                        auto_login_tip: String::new(),
+                        need_show_sync_msg_button: false,
+                        login_client_version: 0,
+                        icon_type: 0,
+                        expired: false,
+                        error_message: None,
+                        spam_verify_url: None,
+                    })
+                },
+                before_submit,
+            )
+            .await
+        }
+        "cancel" => {
+            rpc.call_cgi_guarded_with_client_version(
+                Some(crate::pb_helpers::IOS_CLIENT_VERSION),
+                move |_| {
+                    let req = p::message(&[p::bytes(1, url.as_bytes())])?;
+                    Ok((
+                        EXT_DEVICE_LOGIN_CONFIRM_CANCEL_CGI,
+                        Cow::Borrowed(EXT_DEVICE_LOGIN_CONFIRM_CANCEL_PATH),
+                        req,
+                    ))
+                },
+                |_, raw| {
+                    ensure!(raw.len() <= MAX_MESSAGE_BYTES, "ext_device_login_cancel_too_large");
+                    let f = p::decode(raw)?;
+                    check_base_response(ExtensionService::Profile, &f)?;
+                    Ok(ExtDeviceLoginConfirmReply {
+                        op: "cancel".to_owned(),
+                        ok: true,
+                        device_name: String::new(),
+                        title: "已取消登录".to_owned(),
+                        content: String::new(),
+                        warning: String::new(),
+                        button_ok: String::new(),
+                        button_cancel: String::new(),
+                        auto_login_tip: String::new(),
+                        need_show_sync_msg_button: false,
+                        login_client_version: 0,
+                        icon_type: 0,
+                        expired: false,
+                        error_message: None,
+                        spam_verify_url: None,
+                    })
+                },
+                before_submit,
+            )
+            .await
+        }
+        _ => anyhow::bail!("unsupported_ext_device_login_op"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,7 +1072,16 @@ mod tests {
             p::bytes(27, b"Lx_1056758714"),
         ])
         .unwrap();
+        let sns_user = p::message(&[
+            p::uint(1, 1),
+            p::bytes(2, b"bg_1"),
+            p::uint(3, 987654321),
+            p::uint(4, 0x200),
+            p::uint(5, 72),
+        ])
+        .unwrap();
         let ext_user = p::message(&[
+            p::bytes(1, &sns_user),
             p::bytes(9, b"https://wx.qlogo.cn/big"),
             p::bytes(10, b"https://wx.qlogo.cn/small"),
             p::uint(30, 0x1 | 0x4),
@@ -850,5 +1112,34 @@ mod tests {
         assert_eq!(prof.ext_status, 0x1 | 0x4);
         assert_eq!(prof.discovery_page_ctrl_flag, 0x20000);
         assert_eq!(prof.ext_status2, 1u64 << 47);
+        assert_eq!(prof.sns_flag, 1);
+        assert_eq!(prof.sns_bgimg_id, "bg_1");
+        assert_eq!(prof.sns_bgobject_id, 987654321);
+        assert_eq!(prof.sns_flag_ex, 0x200);
+        assert_eq!(prof.sns_privacy_recent, 72);
+
+        let okret = p::message(&[
+            p::uint(1, 1),
+            p::bytes(2, "确认在 Mac 上登录".as_bytes()),
+            p::bytes(3, "登录".as_bytes()),
+            p::bytes(4, "取消".as_bytes()),
+            p::bytes(8, "Mac 登录确认".as_bytes()),
+            p::bytes(9, "请核对设备".as_bytes()),
+        ])
+        .unwrap();
+        let confirm_resp = p::message(&[
+            p::bytes(1, &base_ok),
+            p::bytes(2, &okret),
+            p::bytes(5, b"MacBook Pro"),
+            p::uint(6, 0x18000000),
+            p::bytes(8, "开启自动登录".as_bytes()),
+            p::uint(9, 1),
+        ])
+        .unwrap();
+        let dec_confirm = decode_ext_device_login_confirm_get_resp(&confirm_resp).unwrap();
+        assert!(dec_confirm.ok);
+        assert_eq!(dec_confirm.device_name, "MacBook Pro");
+        assert_eq!(dec_confirm.title, "Mac 登录确认");
+        assert!(dec_confirm.need_show_sync_msg_button);
     }
 }

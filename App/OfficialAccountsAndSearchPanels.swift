@@ -1,4 +1,6 @@
+import AVFoundation
 import ChatCore
+import CoreImage
 import SwiftUI
 import UIKit
 
@@ -1038,6 +1040,7 @@ private enum WeChatSearchVertical: String, CaseIterable, Identifiable {
     case music
     case audio
     case sticker
+    case wxIndex
     case service
     case wiki
     case qa
@@ -1060,6 +1063,7 @@ private enum WeChatSearchVertical: String, CaseIterable, Identifiable {
         case .music: return AppLanguage.text("音乐")
         case .audio: return AppLanguage.text("听一听")
         case .sticker: return AppLanguage.text("表情")
+        case .wxIndex: return AppLanguage.text("微信指数")
         case .service: return AppLanguage.text("服务")
         case .wiki: return AppLanguage.text("百科")
         case .qa: return AppLanguage.text("问答")
@@ -1082,6 +1086,7 @@ private enum WeChatSearchVertical: String, CaseIterable, Identifiable {
         case .music: return AppLanguage.text("搜索音乐、歌手")
         case .audio: return AppLanguage.text("搜索音频、播客")
         case .sticker: return AppLanguage.text("搜索表情")
+        case .wxIndex: return AppLanguage.text("搜索关键词热度趋势（微信指数）")
         case .service: return AppLanguage.text("搜索服务")
         case .wiki: return AppLanguage.text("搜索百科")
         case .qa: return AppLanguage.text("搜索问答")
@@ -1104,6 +1109,7 @@ private enum WeChatSearchVertical: String, CaseIterable, Identifiable {
         case .music: return "music.note"
         case .audio: return "headphones"
         case .sticker: return "face.smiling"
+        case .wxIndex: return "chart.xyaxis.line"
         case .service: return "wrench.and.screwdriver"
         case .wiki: return "book.closed"
         case .qa: return "questionmark.bubble"
@@ -1123,6 +1129,7 @@ private enum WeChatSearchVertical: String, CaseIterable, Identifiable {
         case .channels, .shop, .news: return .orange
         case .music, .audio: return .pink
         case .sticker: return .yellow
+        case .wxIndex: return Color(red: 0.03, green: 0.76, blue: 0.38)
         case .service, .wiki: return .teal
         case .qa: return .indigo
         case .novel: return .brown
@@ -1135,9 +1142,28 @@ private enum WeChatSearchVertical: String, CaseIterable, Identifiable {
         .moments, .articles, .officialAccounts,
         .weapp, .channels, .serviceAccounts,
         .music, .audio, .sticker,
-        .service, .wiki, .qa,
-        .news, .shop, .novel,
+        .wxIndex, .service, .wiki,
+        .qa, .news, .shop,
+        .novel,
     ]
+}
+
+private enum MomentsSearchTimeScope: String, CaseIterable, Identifiable {
+    case all = "全部时间"
+    case week = "近一周"
+    case month = "近一月"
+    case halfYear = "近半年"
+
+    var id: String { rawValue }
+    var cutoffTimestamp: UInt32? {
+        let now = UInt32(Date().timeIntervalSince1970)
+        switch self {
+        case .all: return nil
+        case .week: return now > 7 * 86400 ? now - 7 * 86400 : 0
+        case .month: return now > 30 * 86400 ? now - 30 * 86400 : 0
+        case .halfYear: return now > 180 * 86400 ? now - 180 * 86400 : 0
+        }
+    }
 }
 
 private enum SearchActiveSheet: Identifiable {
@@ -1146,7 +1172,9 @@ private enum SearchActiveSheet: Identifiable {
     case finderVideo(FinderFeedPayload)
     case finderCreator(username: String)
     case sticker(GlobalSearchResultPayload)
+    case momentDetail(postId: String)
     case tingPlayer
+    case settings
 
     var id: String {
         switch self {
@@ -1155,7 +1183,9 @@ private enum SearchActiveSheet: Identifiable {
         case .finderVideo(let feed): return "finder:\(feed.id)"
         case .finderCreator(let u): return "creator:\(u)"
         case .sticker(let item): return "sticker:\(item.id)"
+        case .momentDetail(let pid): return "moment:\(pid)"
         case .tingPlayer: return "tingPlayer"
+        case .settings: return "settings"
         }
     }
 }
@@ -1185,7 +1215,15 @@ struct GlobalWebSearchPanel: View {
     @State private var weappInfoNotice: GlobalSearchResultPayload?
     @State private var suggestTask: Task<Void, Never>? = nil
     @FocusState private var searchFocused: Bool
-    @StateObject private var tingPlayer = TingAudioPlayerController()
+    @ObservedObject private var tingPlayer = TingAudioPlayerController.shared
+    @State private var dictation = VoiceDictationController()
+    @State private var editingHistory = false
+    @State private var momentsTimeScope: MomentsSearchTimeScope = .all
+    @State private var momentsAuthorFilter: String? = nil
+    @State private var momentsCursor: String? = nil
+    @StateObject private var speechNarrator = SearchSpeechNarrator()
+    @AppStorage("xiaomei.search.showRecent.v1") private var showRecentSection = true
+    @AppStorage("xiaomei.search.showHot.v1") private var showHotSection = true
 
     private static let historyKey = "xiaomei.websearch.history.v1"
     private let wechatGreen = Color(red: 0.03, green: 0.76, blue: 0.38)
@@ -1203,6 +1241,9 @@ struct GlobalWebSearchPanel: View {
             if let currentTrack = tingPlayer.currentTrack {
                 TingMiniPlayerBar(player: tingPlayer, track: currentTrack, workspace: workspace)
             }
+        }
+        .onDisappear {
+            speechNarrator.stop()
         }
         .background(Color(.systemGroupedBackground))
         .onChange(of: query) { _, newVal in
@@ -1268,8 +1309,28 @@ struct GlobalWebSearchPanel: View {
                 FinderCreatorProfileSheet(username: username, workspace: workspace)
             case .sticker(let item):
                 SearchStickerPreviewSheet(item: item)
+            case .momentDetail(let postId):
+                if let workspace {
+                    NavigationStack {
+                        MomentDetailView(workspace: workspace, postId: postId)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button(AppLanguage.text("关闭")) { activeSheet = nil }
+                                }
+                            }
+                    }
+                }
             case .tingPlayer:
-                TingFullPlayerSheet(player: tingPlayer, workspace: workspace)
+                TingFullPlayerSheet(player: tingPlayer, workspace: workspace, store: store)
+            case .settings:
+                SearchPageSettingsSheet(
+                    showRecent: $showRecentSection,
+                    showHot: $showHotSection,
+                    onClearHistory: {
+                        history = []
+                        UserDefaults.standard.removeObject(forKey: Self.historyKey)
+                    }
+                )
             }
         }
         .alert(
@@ -1342,6 +1403,24 @@ struct GlobalWebSearchPanel: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                Button {
+                    if dictation.isRecording {
+                        dictation.stopDictation()
+                    } else {
+                        Task {
+                            await dictation.startDictation { partial in
+                                query = partial
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: dictation.isRecording ? "waveform.circle.fill" : "mic")
+                        .font(.subheadline)
+                        .foregroundStyle(dictation.isRecording ? wechatGreen : .secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(AppLanguage.text("语音输入"))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -1443,6 +1522,9 @@ struct GlobalWebSearchPanel: View {
                     }
                     .padding()
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    if scoped == .wxIndex {
+                        wxIndexQuickCard
+                    }
                 } else {
                     VStack(spacing: 8) {
                         HStack(spacing: 8) {
@@ -1491,19 +1573,41 @@ struct GlobalWebSearchPanel: View {
                     }
                 }
 
-                if !history.isEmpty {
+                if showRecentSection && !history.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text(AppLanguage.text("最近搜索"))
+                            Text(AppLanguage.text("最近在搜"))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button(AppLanguage.text("清空")) {
-                                history = []
-                                UserDefaults.standard.removeObject(forKey: Self.historyKey)
+                            if editingHistory {
+                                Button(AppLanguage.text("不再展示")) {
+                                    showRecentSection = false
+                                    editingHistory = false
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.trailing, 8)
+                                Button(AppLanguage.text("清空")) {
+                                    history = []
+                                    UserDefaults.standard.removeObject(forKey: Self.historyKey)
+                                    editingHistory = false
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .padding(.trailing, 8)
+                                Button(AppLanguage.text("完成")) {
+                                    editingHistory = false
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(wechatGreen)
+                            } else {
+                                Button(AppLanguage.text("管理")) {
+                                    editingHistory = true
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                         }
 
                         let visibleHistory = historyExpanded ? history : Array(history.prefix(6))
@@ -1560,9 +1664,10 @@ struct GlobalWebSearchPanel: View {
                     }
                 }
 
+                if showHotSection {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text(AppLanguage.text("搜索发现"))
+                        Text(AppLanguage.text("大家在搜"))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -1625,11 +1730,29 @@ struct GlobalWebSearchPanel: View {
                             }
                         }
                     } else if !loadingGuide {
-                        Text(AppLanguage.text("输入关键词即可全网搜一搜公众号、文章、视频号、小程序与音乐"))
+                        Text(AppLanguage.text("输入关键词即可全网搜一搜公众号、文章、视频号、小程序、朋友圈、微信指数与音乐"))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
+                }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        activeSheet = .settings
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "slider.horizontal.3")
+                            Text(AppLanguage.text("页面设置"))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+                .padding(.top, 4)
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 24)
@@ -1689,6 +1812,16 @@ struct GlobalWebSearchPanel: View {
 
     private var resultsListView: some View {
         List {
+            if selectedVertical == .moments {
+                Section {
+                    momentsFilterBar
+                }
+            } else if selectedVertical == .wxIndex {
+                Section {
+                    wxIndexQuickCard
+                }
+            }
+
             if searching {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -1802,7 +1935,25 @@ struct GlobalWebSearchPanel: View {
     @ViewBuilder
     private func resultRow(_ item: GlobalSearchResultPayload) -> some View {
         let kind = item.itemType ?? item.category
-        if kind == "sticker" || kind == "stickers" {
+        if kind == "moments" || kind == "moment" || (item.snsFeedId?.isEmpty == false) {
+            Button {
+                if let fid = item.snsFeedId, !fid.isEmpty, workspace != nil {
+                    activeSheet = .momentDetail(postId: fid)
+                } else {
+                    handleTap(item)
+                }
+            } label: {
+                SearchMomentResultRowView(item: item, highlightQuery: query, store: store, workspace: workspace)
+            }
+            .buttonStyle(.plain)
+        } else if kind == "wxindex" || item.indexValue != nil || !(item.indexSeries ?? []).isEmpty {
+            Button {
+                handleTap(item)
+            } label: {
+                WxIndexResultCardView(item: item, highlightQuery: query)
+            }
+            .buttonStyle(.plain)
+        } else if kind == "sticker" || kind == "stickers" {
             Button {
                 activeSheet = .sticker(item)
             } label: {
@@ -1911,17 +2062,53 @@ struct GlobalWebSearchPanel: View {
             }
             .buttonStyle(.plain)
         } else {
-            Button {
-                handleTap(item)
-            } label: {
-                GlobalSearchResultRowView(item: item, highlightQuery: query)
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    handleTap(item)
+                } label: {
+                    GlobalSearchResultRowView(item: item, highlightQuery: query)
+                }
+                .buttonStyle(.plain)
+
+                if selectedVertical == .wiki || kind == "baike" || kind == "wiki" || kind == "article" || !item.summary.isEmpty {
+                    let isSpeakingThis = speechNarrator.activeItemId == item.id
+                    Button {
+                        speechNarrator.toggleSpeak(item: item, workspace: workspace)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if speechNarrator.loadingItemId == item.id {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: isSpeakingThis ? "stop.circle.fill" : "speaker.wave.2.fill")
+                                    .font(.caption)
+                            }
+                            Text(AppLanguage.text(isSpeakingThis ? "停止朗读" : "听摘要"))
+                                .font(.caption2.weight(.medium))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            (isSpeakingThis ? wechatGreen.opacity(0.16) : Color(.tertiarySystemFill)),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isSpeakingThis ? wechatGreen : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .buttonStyle(.plain)
         }
     }
 
     private func handleTap(_ item: GlobalSearchResultPayload) {
         let kind = item.itemType ?? item.category
+        if let fid = item.snsFeedId, !fid.isEmpty, workspace != nil {
+            activeSheet = .momentDetail(postId: fid)
+            return
+        }
+        if kind == "wxindex" {
+            openOfficialWxIndexMiniProgram()
+            return
+        }
         if (item.weappAppId?.isEmpty == false || item.weappUsername?.isEmpty == false)
             && (kind == "weapp" || kind == "miniProgram" || kind == "shop" || kind == "service" || item.url.isEmpty) {
             let launch = MiniProgramLaunchInfo(
@@ -2054,25 +2241,48 @@ struct GlobalWebSearchPanel: View {
         hasSubmitted = true
         if offset == 0 {
             searching = true
+            momentsCursor = nil
             saveHistory(trimmed)
         } else {
             loadingMore = true
         }
         errorMessage = nil
-        let res = await workspace.callMobileFeature("global_web_search", params: [
+        var params: [String: Any] = [
             "query": trimmed,
             "category": selectedVertical.rawValue,
             "offset": offset,
-        ])
+        ]
+        if selectedVertical == .moments {
+            if offset > 0, let momentsCursor, !momentsCursor.isEmpty {
+                params["cursor"] = momentsCursor
+            }
+        }
+        let res = await workspace.callMobileFeature("global_web_search", params: params)
+        var localMomentItems: [GlobalSearchResultPayload] = []
+        if selectedVertical == .moments && offset == 0 {
+            localMomentItems = await searchLocalMoments(query: trimmed)
+        }
         searching = false
         loadingMore = false
         switch res {
         case .success(let reply):
-            let newItems = reply.webSearch?.items ?? []
+            let serverItems = reply.webSearch?.items ?? []
+            var combined = localMomentItems
+            for item in serverItems {
+                if !combined.contains(where: {
+                    $0.id == item.id || ($0.snsFeedId != nil && $0.snsFeedId == item.snsFeedId)
+                }) {
+                    combined.append(item)
+                }
+            }
+            var filteredCombined = selectedVertical == .moments ? filterMomentResults(combined) : combined
+            if selectedVertical == .moments {
+                filteredCombined.sort { ($0.snsCreateTime ?? 0) > ($1.snsCreateTime ?? 0) }
+            }
             if offset == 0 {
-                results = newItems
+                results = filteredCombined
             } else {
-                for item in newItems where !results.contains(where: { $0.id == item.id }) {
+                for item in filteredCombined where !results.contains(where: { $0.id == item.id }) {
                     results.append(item)
                 }
             }
@@ -2080,14 +2290,234 @@ struct GlobalWebSearchPanel: View {
             relatedQueries = reply.webSearch?.relatedQueries ?? []
             nextOffset = reply.webSearch?.nextOffset ?? (offset + 10)
             hasMore = reply.webSearch?.hasMore ?? false
+            if selectedVertical == .moments {
+                momentsCursor = reply.webSearch?.sessionBufferBase64
+            }
             if results.isEmpty && suggestions.isEmpty && relatedQueries.isEmpty {
                 errorMessage = AppLanguage.text("未找到相关结果")
             }
         case .failure(let err):
             if offset == 0 {
-                errorMessage = err.message
+                if !localMomentItems.isEmpty {
+                    results = filterMomentResults(localMomentItems)
+                    errorMessage = nil
+                } else {
+                    errorMessage = err.message
+                }
             }
         }
+    }
+
+    private func filterMomentResults(_ items: [GlobalSearchResultPayload]) -> [GlobalSearchResultPayload] {
+        let cutoff = momentsTimeScope.cutoffTimestamp
+        return items.filter { item in
+            let isMoment = !(item.snsFeedId ?? "").isEmpty || item.itemType == "moments"
+            guard isMoment else { return false }
+            if item.bizUsername != nil || item.weappUsername != nil || item.finderObjectId != nil || item.listenId != nil {
+                return false
+            }
+            if let itemType = item.itemType, !itemType.isEmpty, itemType != "moments" {
+                return false
+            }
+            if let cutoff, let ts = item.snsCreateTime, ts > 0 && ts < cutoff {
+                return false
+            }
+            if let author = momentsAuthorFilter, !author.isEmpty {
+                let pubMatch = item.snsPublisher?.caseInsensitiveCompare(author) == .orderedSame
+                let srcMatch = item.source.localizedCaseInsensitiveContains(author)
+                let contact = item.snsPublisher.flatMap { store?.snapshot.directory?.contacts[$0] }
+                let remarkMatch = contact?.remark?.localizedCaseInsensitiveContains(author) == true
+                let nickMatch = contact?.nickname?.localizedCaseInsensitiveContains(author) == true
+                let prefMatch = contact?.preferredName.localizedCaseInsensitiveContains(author) == true
+                if !pubMatch && !srcMatch && !remarkMatch && !nickMatch && !prefMatch { return false }
+            }
+            return true
+        }
+    }
+
+    private func searchLocalMoments(query trimmed: String) async -> [GlobalSearchResultPayload] {
+        var posts: [MomentPost] = workspace?.momentsFeed.snapshot?.posts ?? []
+        if let store, let workspace, !workspace.account.isEmpty,
+           let rows = try? await store.retainedMoments() {
+            var seen = Set(posts.map(\.id))
+            for row in rows {
+                if let record = try? JSONDecoder().decode(MomentArchiveRecord.self, from: row.value),
+                   record.valid,
+                   record.account == workspace.account,
+                   let post = record.post,
+                   seen.insert(post.id).inserted {
+                    posts.append(post)
+                }
+            }
+        }
+        let lowered = trimmed.lowercased()
+        let matched = posts.filter { post in
+            if post.deleteAccepted == true || post.remoteDeleted == true { return false }
+            let authorName = store?.currentTitle(.init(id: post.publisher, title: post.title, symbol: "person.fill", tint: 0, group: false)) ?? post.title
+            if post.content.lowercased().contains(lowered)
+                || authorName.lowercased().contains(lowered)
+                || post.publisher.lowercased().contains(lowered)
+                || (post.share?.title.lowercased().contains(lowered) == true)
+                || (post.share?.subtitle?.lowercased().contains(lowered) == true)
+                || (post.location?.displayLabel.lowercased().contains(lowered) == true)
+                || post.comments.contains(where: { $0.content.lowercased().contains(lowered) }) {
+                return true
+            }
+            return false
+        }
+        return matched
+            .sorted { $0.createdAt > $1.createdAt }
+            .prefix(50)
+            .map { post in
+                let authorName = store?.currentTitle(.init(id: post.publisher, title: post.title, symbol: "person.fill", tint: 0, group: false)) ?? (post.title.isEmpty ? post.publisher : post.title)
+                let titleText = !post.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? post.content
+                    : (post.share?.title ?? "\(authorName) 的朋友圈")
+                let summaryText = post.share?.title.isEmpty == false && post.share?.title != titleText
+                    ? (post.share?.title ?? "")
+                    : (post.location?.displayLabel ?? "")
+                return GlobalSearchResultPayload(
+                    title: titleText,
+                    summary: summaryText,
+                    url: post.share?.webURL ?? post.share?.publicURL ?? "",
+                    source: authorName,
+                    category: "moments",
+                    iconUrl: nil,
+                    itemType: "moments",
+                    publishTime: MomentDisplayPolicy.timestamp(post.createdAt),
+                    snsFeedId: post.id,
+                    snsPublisher: post.publisher,
+                    snsCreateTime: post.createdAt
+                )
+            }
+    }
+
+    private var momentsFilterBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(MomentsSearchTimeScope.allCases) { scope in
+                        let selected = momentsTimeScope == scope
+                        Button {
+                            momentsTimeScope = scope
+                            if hasSubmitted { Task { await search(offset: 0) } }
+                        } label: {
+                            Text(AppLanguage.text(String.LocalizationValue(scope.rawValue)))
+                                .font(.caption.weight(selected ? .semibold : .regular))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(selected ? wechatGreen.opacity(0.16) : Color(.tertiarySystemFill), in: Capsule())
+                                .foregroundStyle(selected ? wechatGreen : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let store {
+                        let friends = store.chats.filter { !$0.group && !$0.id.hasPrefix("gh_") && !$0.isFileTransfer }.prefix(30)
+                        Menu {
+                            Button(AppLanguage.text("全部好友")) {
+                                momentsAuthorFilter = nil
+                                if hasSubmitted { Task { await search(offset: 0) } }
+                            }
+                            ForEach(Array(friends)) { friend in
+                                Button(store.currentTitle(friend)) {
+                                    momentsAuthorFilter = friend.id
+                                    if hasSubmitted { Task { await search(offset: 0) } }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "person.crop.circle")
+                                Text(momentsAuthorFilter.map { fid in
+                                    store.chats.first(where: { $0.id == fid }).map { store.currentTitle($0) } ?? fid
+                                } ?? AppLanguage.text("筛选好友"))
+                            }
+                            .font(.caption.weight(momentsAuthorFilter != nil ? .semibold : .regular))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(momentsAuthorFilter != nil ? wechatGreen.opacity(0.16) : Color(.tertiarySystemFill), in: Capsule())
+                            .foregroundStyle(momentsAuthorFilter != nil ? wechatGreen : .primary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var wxIndexQuickCard: some View {
+        let hotTopics = ["AI", "新能源汽车", "旅游", "电影", "黄金", "演唱会"]
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(AppLanguage.text("微信指数 · 热度趋势分析"), systemImage: "chart.xyaxis.line")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(wechatGreen)
+                Spacer()
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(hotTopics, id: \.self) { topic in
+                        Button {
+                            selectedVertical = .wxIndex
+                            scopedVertical = .wxIndex
+                            submitQuery(topic)
+                        } label: {
+                            Text(topic)
+                                .font(.caption)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(wechatGreen.opacity(0.12), in: Capsule())
+                                .foregroundStyle(wechatGreen)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            HStack(spacing: 10) {
+                Button {
+                    openOfficialWxIndexMiniProgram()
+                } label: {
+                    Label(AppLanguage.text("微信指数小程序"), systemImage: "app.dashed")
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(wechatGreen, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    if let url = URL(string: "https://search.weixin.qq.com/cgi-bin/wxaweb/wxindex") {
+                        activeSheet = .web(url)
+                    }
+                } label: {
+                    Label(AppLanguage.text("内置网页查看"), systemImage: "safari")
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func openOfficialWxIndexMiniProgram() {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        let pagePath = trimmed.isEmpty ? nil : "pages/index/index?word=\(encoded)"
+        let launch = MiniProgramLaunchInfo(
+            appId: "wx28b1c7b952527e54",
+            username: nil,
+            pagePath: pagePath,
+            scene: 1005,
+            title: AppLanguage.text("微信指数"),
+            sourceDisplayName: AppLanguage.text("微信指数"),
+            description: AppLanguage.text("微信官方热词趋势与传播热度分析"),
+            webUrl: "https://search.weixin.qq.com/cgi-bin/wxaweb/wxindex"
+        )
+        activeSheet = .miniProgram(launch)
     }
 
     private func loadHistory() {
@@ -2383,6 +2813,7 @@ private struct GlobalSearchResultRowView: View {
         case "novel", "book": return ("读书", .brown)
         case "service", "services": return ("服务", .teal)
         case "moments": return ("朋友圈", Color(red: 0.34, green: 0.42, blue: 0.58))
+        case "wxindex": return ("微信指数", wechatGreen)
         case "music", "audio", "ting": return ("音乐", .pink)
         case "article", "articles": return ("文章", wechatGreen)
         case "web": return ("网页", .cyan)
@@ -2561,5 +2992,1498 @@ struct OfficialAccountBottomMenuBar: View {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
         )
+    }
+}
+
+// MARK: - 小程序客服独立会话盒 & 服务通知拒收管理
+
+@MainActor
+@Observable
+final class ServiceNotificationRejectManager {
+    static let shared = ServiceNotificationRejectManager()
+
+    private static let storageKey = "litetalk.service_notification.rejected_senders"
+
+    var rejectedSenders: Set<String>
+
+    init() {
+        let saved = UserDefaults.standard.stringArray(forKey: Self.storageKey) ?? []
+        self.rejectedSenders = Set(saved.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+    }
+
+    func isRejected(_ username: String) -> Bool {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return rejectedSenders.contains(trimmed)
+    }
+
+    func setRejected(_ username: String, rejected: Bool, workspace: NativeWorkspace?) async -> Result<Void, MobileFeatureError> {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(.init(message: AppLanguage.text("无效的账号标识")))
+        }
+        if let workspace {
+            let reply = await workspace.callSubscribeMsg(action: "set", bizUsername: trimmed, isOpen: !rejected)
+            switch reply {
+            case .success:
+                updateLocal(trimmed, rejected: rejected)
+                return .success(())
+            case .failure(let err):
+                return .failure(err)
+            }
+        } else {
+            updateLocal(trimmed, rejected: rejected)
+            return .success(())
+        }
+    }
+
+    func updateLocal(_ username: String, rejected: Bool) {
+        if rejected {
+            rejectedSenders.insert(username)
+        } else {
+            rejectedSenders.remove(username)
+        }
+        UserDefaults.standard.set(rejectedSenders.sorted(), forKey: Self.storageKey)
+    }
+}
+
+@MainActor
+struct MiniProgramServiceBoxView: View {
+    let workspace: NativeWorkspace
+    let store: DemoStore
+    var onSelectPeer: ((String) -> Void)?
+
+    @State private var searchText = ""
+    @State private var independentReceiveEnabled: Bool = UserDefaults.standard.object(forKey: "litetalk.miniprogram.kefu.independentReceive") as? Bool ?? true
+    @State private var showRejectManager = false
+
+    init(workspace: NativeWorkspace, store: DemoStore, onSelectPeer: ((String) -> Void)? = nil) {
+        self.workspace = workspace
+        self.store = store
+        self.onSelectPeer = onSelectPeer
+    }
+
+    private func isMiniProgramServiceChat(_ chat: Chat) -> Bool {
+        let id = chat.id.lowercased()
+        if store.isContactRemoved(chat.id) { return false }
+        if id.hasSuffix("@app") { return true }
+        if id == "appbrandcustomerservicemsg" || id == "wa_app_kefu_message" { return true }
+        if id.contains("customerservicemsg") || id.contains("appbrand") { return true }
+        return false
+    }
+
+    private var filteredChats: [(chat: Chat, latest: ChatMessage?)] {
+        let listing = store.conversationListing("", categories: [])
+        let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = store.chats
+            .filter { isMiniProgramServiceChat($0) }
+            .map { chat -> (chat: Chat, latest: ChatMessage?) in
+                (chat, listing.latest[chat.id])
+            }
+            .sorted { lhs, rhs in
+                let lDate = lhs.latest?.date ?? .distantPast
+                let rDate = rhs.latest?.date ?? .distantPast
+                if lDate != rDate { return lDate > rDate }
+                return lhs.chat.id < rhs.chat.id
+            }
+
+        guard !term.isEmpty else { return matched }
+        return matched.filter { entry in
+            let title = store.currentTitle(entry.chat)
+            if title.localizedStandardContains(term) || entry.chat.id.localizedStandardContains(term) {
+                return true
+            }
+            if let latest = entry.latest, store.displayBody(latest).localizedStandardContains(term) {
+                return true
+            }
+            return false
+        }
+    }
+
+    var body: some View {
+        let rows = filteredChats
+        let totalUnread = rows.reduce(0) { $0 + store.unread(in: $1.chat.id) }
+
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "headphones.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.teal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(AppLanguage.text("小程序客服独立会话盒"))
+                                .font(.subheadline.weight(.semibold))
+                            Text(AppLanguage.text("聚合所有小程序 @app 客服消息，与普通好友消息分开接收与管理。"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $independentReceiveEnabled) {
+                        Text(AppLanguage.text("独立接收小程序客服消息"))
+                            .font(.subheadline)
+                    }
+                    .onChange(of: independentReceiveEnabled) { _, newValue in
+                        UserDefaults.standard.set(newValue, forKey: "litetalk.miniprogram.kefu.independentReceive")
+                    }
+
+                    Button {
+                        showRejectManager = true
+                    } label: {
+                        HStack {
+                            Label(AppLanguage.text("服务通知拒收管理"), systemImage: "bell.slash")
+                                .font(.subheadline)
+                            Spacer()
+                            let rejectedCount = ServiceNotificationRejectManager.shared.rejectedSenders.count
+                            if rejectedCount > 0 {
+                                Text(AppLanguage.text("已拒收 \(rejectedCount) 个"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section {
+                if rows.isEmpty {
+                    ContentUnavailableView(
+                        AppLanguage.text("暂无小程序客服会话"),
+                        systemImage: "headphones",
+                        description: Text(AppLanguage.text("向小程序发起客服咨询或收到 @app 客服回复后，将在此聚合显示。"))
+                    )
+                    .padding(.vertical, 16)
+                } else {
+                    ForEach(rows, id: \.chat.id) { entry in
+                        serviceChatRow(entry.chat, latest: entry.latest)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text(AppLanguage.text("客服会话"))
+                    Spacer()
+                    if totalUnread > 0 {
+                        Text(AppLanguage.text("\(totalUnread) 条未读"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .searchable(text: $searchText, prompt: Text(AppLanguage.text("搜索小程序客服会话")))
+        .navigationTitle(AppLanguage.text("小程序客服消息"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if totalUnread > 0 {
+                    Button(AppLanguage.text("全部已读")) {
+                        for item in rows where store.unread(in: item.chat.id) > 0 {
+                            store.markRead(item.chat.id, queueSync: true)
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showRejectManager) {
+            NavigationStack {
+                ServiceNotificationManageSheet(workspace: workspace, store: store)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func serviceChatRow(_ chat: Chat, latest: ChatMessage?) -> some View {
+        let unread = store.unread(in: chat.id)
+        let title = store.currentTitle(chat)
+        let rowContent = HStack(spacing: 12) {
+            Avatar(chat: chat, size: 46, store: store, workspace: workspace)
+                .overlay(alignment: .topTrailing) {
+                    if unread > 0 {
+                        Text(unread > 99 ? "99+" : "\(unread)")
+                            .font(.system(size: 11, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, unread > 9 ? 5 : 0)
+                            .frame(minWidth: 18, minHeight: 18)
+                            .background(Color.red, in: Capsule())
+                            .offset(x: 5, y: -5)
+                    }
+                }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(AppLanguage.text("客服"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.teal)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.teal.opacity(0.12), in: Capsule())
+                    Spacer()
+                    if let date = latest?.date {
+                        Text(date, style: .time)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let latest {
+                    Text(store.displayBody(latest))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text(chat.id)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.vertical, 3)
+
+        if let onSelectPeer {
+            Button {
+                onSelectPeer(chat.id)
+            } label: {
+                rowContent
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink {
+                Conversation(chat: chat, store: store, native: workspace)
+            } label: {
+                rowContent
+            }
+        }
+    }
+}
+
+@MainActor
+struct ServiceNotificationManageSheet: View {
+    let workspace: NativeWorkspace
+    let store: DemoStore
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
+    @State private var customUsername = ""
+    @State private var busyAccount: String?
+    @State private var loadingStatusFor: String?
+    @State private var serverStatusByAccount: [String: SubscribeMsgReplyPayload] = [:]
+    @State private var statusNotice: String?
+
+    private var rejectManager = ServiceNotificationRejectManager.shared
+
+    init(workspace: NativeWorkspace, store: DemoStore) {
+        self.workspace = workspace
+        self.store = store
+    }
+
+    private struct ServiceSenderItem: Identifiable, Hashable {
+        let username: String
+        let displayName: String
+        let sourceHint: String
+        var id: String { username }
+    }
+
+    private var senderItems: [ServiceSenderItem] {
+        var map: [String: ServiceSenderItem] = [:]
+        let holderIDs: Set<String> = [
+            "notifymessage", "notification_messages",
+            "brandsessionholder", "brandservicesessionholder",
+            "service_officialaccounts", "appbrandcustomerservicemsg",
+            "wa_app_kefu_message",
+        ]
+
+        for chat in store.chats {
+            let id = chat.id
+            guard !holderIDs.contains(id) else { continue }
+            let box = store.conversationBox(for: id)
+            let isService = box == .serviceNotices
+                || id.hasSuffix("@app")
+                || id.hasPrefix("gh_")
+                || store.snapshot.directory?.contacts[id]?.businessKind == .service
+            if isService {
+                let title = store.currentTitle(chat)
+                map[id] = ServiceSenderItem(
+                    username: id,
+                    displayName: title.isEmpty ? id : title,
+                    sourceHint: id.hasSuffix("@app") ? AppLanguage.text("小程序") : AppLanguage.text("服务号")
+                )
+            }
+        }
+
+        let noticeThreadIDs: Set<String> = ["notifymessage", "notification_messages", "service_officialaccounts", "brandservicesessionholder"]
+        for row in store.snapshot.messages where noticeThreadIDs.contains(row.threadID) {
+            if let mpUser = row.applicationMessage?.miniProgram?.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !mpUser.isEmpty, map[mpUser] == nil {
+                let title = row.applicationMessage?.miniProgram?.sourceDisplayName
+                    ?? store.snapshot.directory?.contacts[mpUser]?.displayName
+                    ?? mpUser
+                map[mpUser] = ServiceSenderItem(username: mpUser, displayName: title, sourceHint: AppLanguage.text("服务通知"))
+            }
+            if let richUser = row.applicationMessage?.richCard?.weappUsername?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !richUser.isEmpty, map[richUser] == nil {
+                let title = row.applicationMessage?.richCard?.source
+                    ?? store.snapshot.directory?.contacts[richUser]?.displayName
+                    ?? richUser
+                map[richUser] = ServiceSenderItem(username: richUser, displayName: title, sourceHint: AppLanguage.text("服务通知"))
+            }
+            if let sender = row.groupSenderID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !sender.isEmpty, !holderIDs.contains(sender), map[sender] == nil {
+                let title = store.snapshot.directory?.contacts[sender]?.displayName ?? sender
+                map[sender] = ServiceSenderItem(username: sender, displayName: title, sourceHint: AppLanguage.text("服务通知"))
+            }
+        }
+
+        for rejected in rejectManager.rejectedSenders where map[rejected] == nil {
+            let title = store.snapshot.directory?.contacts[rejected]?.displayName ?? rejected
+            map[rejected] = ServiceSenderItem(username: rejected, displayName: title, sourceHint: AppLanguage.text("已拒收"))
+        }
+
+        let all = map.values.sorted { lhs, rhs in
+            let lRej = rejectManager.isRejected(lhs.username)
+            let rRej = rejectManager.isRejected(rhs.username)
+            if lRej != rRej { return lRej && !rRej }
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+
+        let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return all }
+        return all.filter {
+            $0.displayName.localizedStandardContains(term) || $0.username.localizedStandardContains(term)
+        }
+    }
+
+    var body: some View {
+        let items = senderItems
+        List {
+            Section {
+                HStack(spacing: 8) {
+                    TextField(AppLanguage.text("输入账号 ID（如 gh_xxx 或 xxx@app）"), text: $customUsername)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button(AppLanguage.text("查询/拒收")) {
+                        let target = customUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !target.isEmpty else { return }
+                        customUsername = ""
+                        Task {
+                            await queryServerTemplates(for: target)
+                            _ = await rejectManager.setRejected(target, rejected: true, workspace: workspace.phase == .connected ? workspace : nil)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(customUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } header: {
+                Text(AppLanguage.text("添加管理账号"))
+            } footer: {
+                Text(AppLanguage.text("关闭接收将调用微信订阅消息开关并记入本地拒收列表；拒收后不再提醒该账号的服务通知。"))
+            }
+
+            if let statusNotice {
+                Section {
+                    Text(statusNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section {
+                if items.isEmpty {
+                    ContentUnavailableView(
+                        AppLanguage.text("暂无可管理的服务通知账号"),
+                        systemImage: "bell.badge",
+                        description: Text(AppLanguage.text("收到服务号、小程序通知或在上方输入账号 ID 后可在此设置接收或拒收。"))
+                    )
+                    .padding(.vertical, 12)
+                } else {
+                    ForEach(items) { item in
+                        accountRow(item)
+                    }
+                }
+            } header: {
+                Text(AppLanguage.text("通知账号（\(items.count)）"))
+            }
+        }
+        .searchable(text: $searchText, prompt: Text(AppLanguage.text("筛选账号名称或 ID")))
+        .navigationTitle(AppLanguage.text("服务通知拒收管理"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(AppLanguage.text("关闭")) { dismiss() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func accountRow(_ item: ServiceSenderItem) -> some View {
+        let rejected = rejectManager.isRejected(item.username)
+        let serverInfo = serverStatusByAccount[item.username]
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(item.displayName)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Text(item.sourceHint)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                    }
+                    Text(item.username)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if busyAccount == item.username {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button {
+                        Task { await toggleReject(item.username, toRejected: !rejected) }
+                    } label: {
+                        Text(AppLanguage.text(rejected ? "恢复接收" : "拒收通知"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(rejected ? .teal : .red)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Label(
+                    AppLanguage.text(rejected ? "已拒收此账号通知" : "正常接收通知"),
+                    systemImage: rejected ? "bell.slash.fill" : "bell.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(rejected ? .red : .teal)
+
+                Spacer()
+
+                Button {
+                    Task { await queryServerTemplates(for: item.username) }
+                } label: {
+                    if loadingStatusFor == item.username {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text(AppLanguage.text("查询模板状态"))
+                            .font(.caption)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(workspace.phase != .connected || loadingStatusFor != nil)
+            }
+
+            if let serverInfo {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(AppLanguage.text("服务端订阅总开关：\(serverInfo.isOpen ? "已开启" : "已关闭")（模板 \(serverInfo.items.count) 项）"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    ForEach(serverInfo.items) { tmpl in
+                        HStack(spacing: 6) {
+                            Image(systemName: tmpl.isOpen && !tmpl.isBan ? "checkmark.circle.fill" : "xmark.circle")
+                                .font(.caption2)
+                                .foregroundStyle(tmpl.isOpen && !tmpl.isBan ? .green : .secondary)
+                            Text(tmpl.title.isEmpty ? tmpl.templateId : tmpl.title)
+                                .font(.caption2)
+                                .lineLimit(1)
+                            Spacer()
+                            if tmpl.isBan {
+                                Text(AppLanguage.text("已封禁"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func toggleReject(_ username: String, toRejected: Bool) async {
+        busyAccount = username
+        defer { busyAccount = nil }
+        let res = await rejectManager.setRejected(
+            username,
+            rejected: toRejected,
+            workspace: workspace.phase == .connected ? workspace : nil
+        )
+        switch res {
+        case .success:
+            statusNotice = AppLanguage.text(toRejected ? "已拒收「\(username)」的服务通知" : "已恢复接收「\(username)」的服务通知")
+            if workspace.phase == .connected {
+                await queryServerTemplates(for: username)
+            }
+        case .failure(let err):
+            rejectManager.updateLocal(username, rejected: toRejected)
+            statusNotice = AppLanguage.text("已本地\(toRejected ? "拒收" : "恢复")，服务端同步提示：\(err.message)")
+        }
+    }
+
+    private func queryServerTemplates(for username: String) async {
+        guard workspace.phase == .connected else { return }
+        loadingStatusFor = username
+        defer { loadingStatusFor = nil }
+        switch await workspace.callSubscribeMsg(action: "get", bizUsername: username) {
+        case .success(let payload):
+            serverStatusByAccount[username] = payload
+            if !payload.isOpen {
+                rejectManager.updateLocal(username, rejected: true)
+            }
+        case .failure(let err):
+            statusNotice = err.message
+        }
+    }
+}
+
+// MARK: - 发票抬头管理
+
+@MainActor
+struct MyInvoiceTitlesPanel: View {
+    let workspace: NativeWorkspace?
+
+    @State private var items: [InvoiceTitleItemPayload] = []
+    @State private var loading = false
+    @State private var notice: String?
+    @State private var editingItem: InvoiceTitleDraft?
+    @State private var selectedDetail: InvoiceTitleItemPayload?
+
+    private static let cacheKey = "litetalk.invoice_titles.cache"
+
+    init(workspace: NativeWorkspace?) {
+        self.workspace = workspace
+    }
+
+    var body: some View {
+        List {
+            if loading && items.isEmpty {
+                HStack {
+                    Spacer()
+                    ProgressView(AppLanguage.text("正在加载发票抬头…"))
+                    Spacer()
+                }
+                .padding(.vertical, 20)
+            } else if items.isEmpty {
+                ContentUnavailableView(
+                    AppLanguage.text("暂无发票抬头"),
+                    systemImage: "doc.text.viewfinder",
+                    description: Text(AppLanguage.text("点击右上角“+”新增单位或个人发票抬头，支持一键复制与生成开票二维码。"))
+                )
+                .padding(.vertical, 20)
+            } else {
+                ForEach(items) { item in
+                    Button {
+                        selectedDetail = item
+                    } label: {
+                        invoiceRow(item)
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            Task { await deleteItem(item) }
+                        } label: {
+                            Label(AppLanguage.text("删除"), systemImage: "trash")
+                        }
+                        Button {
+                            editingItem = InvoiceTitleDraft(item: item)
+                        } label: {
+                            Label(AppLanguage.text("编辑"), systemImage: "pencil")
+                        }
+                        .tint(.blue)
+                    }
+                }
+            }
+
+            if let notice {
+                Section {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle(AppLanguage.text("我的发票抬头"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task { await reloadList() }
+                } label: {
+                    if loading { ProgressView() } else { Image(systemName: "arrow.clockwise") }
+                }
+                Button {
+                    editingItem = InvoiceTitleDraft()
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel(AppLanguage.text("新增发票抬头"))
+            }
+        }
+        .refreshable {
+            await reloadList()
+        }
+        .task {
+            loadLocalCache()
+            await reloadList()
+        }
+        .sheet(item: $editingItem) { draft in
+            InvoiceTitleEditorSheet(draft: draft) { savedItem in
+                await saveItem(savedItem)
+            }
+        }
+        .sheet(item: $selectedDetail) { detail in
+            InvoiceTitleDetailSheet(
+                item: detail,
+                onEdit: {
+                    selectedDetail = nil
+                    editingItem = InvoiceTitleDraft(item: detail)
+                }
+            )
+        }
+    }
+
+    private func invoiceRow(_ item: InvoiceTitleItemPayload) -> some View {
+        let isPersonal = InvoiceTitleDraft.isPersonalType(item.titleType)
+        return HStack(spacing: 12) {
+            Image(systemName: isPersonal ? "person.text.rectangle.fill" : "building.2.fill")
+                .font(.title3)
+                .foregroundStyle(isPersonal ? .teal : .blue)
+                .frame(width: 36, height: 36)
+                .background((isPersonal ? Color.teal : Color.blue).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(item.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(AppLanguage.text(isPersonal ? "个人" : "单位"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(isPersonal ? .teal : .blue)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background((isPersonal ? Color.teal : Color.blue).opacity(0.12), in: Capsule())
+                }
+                if !item.taxNumber.isEmpty {
+                    Text("税号：\(item.taxNumber)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if !item.email.isEmpty {
+                    Text(item.email)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            Image(systemName: "qrcode")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func loadLocalCache() {
+        guard let data = UserDefaults.standard.data(forKey: Self.cacheKey),
+              let cached = try? JSONDecoder().decode([InvoiceTitleItemPayload].self, from: data) else {
+            return
+        }
+        items = cached
+    }
+
+    private func persistLocalCache(_ list: [InvoiceTitleItemPayload]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: Self.cacheKey)
+        }
+    }
+
+    private func reloadList() async {
+        guard let workspace, workspace.phase == .connected else { return }
+        loading = true
+        defer { loading = false }
+        switch await workspace.callInvoiceTitle(action: "list") {
+        case .success(let reply):
+            let localOnly = items.filter { local in
+                local.id >= 1_000_000_000 && !reply.items.contains(where: { $0.title == local.title && $0.taxNumber == local.taxNumber })
+            }
+            let merged = reply.items + localOnly
+            items = merged
+            persistLocalCache(merged)
+            notice = nil
+        case .failure(let err):
+            if items.isEmpty {
+                notice = AppLanguage.text("暂未同步到微信云端抬头，当前使用本地缓存（\(err.message)）")
+            }
+        }
+    }
+
+    private func saveItem(_ item: InvoiceTitleItemPayload) async -> String? {
+        var resolved = item
+        if resolved.id == 0 {
+            resolved.id = UInt32(truncatingIfNeeded: Int(Date().timeIntervalSince1970)) | 0x4000_0000
+        }
+
+        if let workspace, workspace.phase == .connected {
+            let serverPayload = InvoiceTitleItemPayload(
+                id: item.id >= 1_000_000_000 ? 0 : item.id,
+                titleType: item.titleType,
+                title: item.title,
+                taxNumber: item.taxNumber,
+                companyAddress: item.companyAddress,
+                telephone: item.telephone,
+                bankName: item.bankName,
+                bankAccount: item.bankAccount,
+                email: item.email
+            )
+            switch await workspace.callInvoiceTitle(action: "save", item: serverPayload) {
+            case .success:
+                upsertLocal(resolved)
+                await reloadList()
+                notice = AppLanguage.text("已保存并同步到微信发票抬头")
+                return nil
+            case .failure(let err):
+                upsertLocal(resolved)
+                notice = AppLanguage.text("已保存到本地抬头缓存（云端同步提示：\(err.message)）")
+                return nil
+            }
+        } else {
+            upsertLocal(resolved)
+            notice = AppLanguage.text("未连接微信账号，已保存到本地缓存")
+            return nil
+        }
+    }
+
+    private func upsertLocal(_ item: InvoiceTitleItemPayload) {
+        if let idx = items.firstIndex(where: { $0.id == item.id }) {
+            items[idx] = item
+        } else {
+            items.insert(item, at: 0)
+        }
+        persistLocalCache(items)
+    }
+
+    private func deleteItem(_ item: InvoiceTitleItemPayload) async {
+        items.removeAll { $0.id == item.id }
+        persistLocalCache(items)
+        if let workspace, workspace.phase == .connected, item.id != 0, item.id < 1_000_000_000 {
+            switch await workspace.callInvoiceTitle(action: "delete", groupId: item.id) {
+            case .success:
+                notice = AppLanguage.text("已删除发票抬头")
+            case .failure(let err):
+                notice = AppLanguage.text("已从本地删除（云端删除提示：\(err.message)）")
+            }
+        }
+    }
+}
+
+private struct InvoiceTitleDraft: Identifiable {
+    let id = UUID()
+    var itemId: UInt32
+    var isPersonal: Bool
+    var title: String
+    var taxNumber: String
+    var companyAddress: String
+    var telephone: String
+    var bankName: String
+    var bankAccount: String
+    var email: String
+
+    init() {
+        self.itemId = 0
+        self.isPersonal = false
+        self.title = ""
+        self.taxNumber = ""
+        self.companyAddress = ""
+        self.telephone = ""
+        self.bankName = ""
+        self.bankAccount = ""
+        self.email = ""
+    }
+
+    init(item: InvoiceTitleItemPayload) {
+        self.itemId = item.id
+        self.isPersonal = Self.isPersonalType(item.titleType)
+        self.title = item.title
+        self.taxNumber = item.taxNumber
+        self.companyAddress = item.companyAddress
+        self.telephone = item.telephone
+        self.bankName = item.bankName
+        self.bankAccount = item.bankAccount
+        self.email = item.email
+    }
+
+    static func isPersonalType(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "1" || lower == "personal" || lower == "个人"
+    }
+
+    func toPayload() -> InvoiceTitleItemPayload {
+        InvoiceTitleItemPayload(
+            id: itemId,
+            titleType: isPersonal ? "1" : "0",
+            title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+            taxNumber: taxNumber.trimmingCharacters(in: .whitespacesAndNewlines),
+            companyAddress: companyAddress.trimmingCharacters(in: .whitespacesAndNewlines),
+            telephone: telephone.trimmingCharacters(in: .whitespacesAndNewlines),
+            bankName: bankName.trimmingCharacters(in: .whitespacesAndNewlines),
+            bankAccount: bankAccount.trimmingCharacters(in: .whitespacesAndNewlines),
+            email: email.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+}
+
+@MainActor
+private struct InvoiceTitleEditorSheet: View {
+    @State var draft: InvoiceTitleDraft
+    let onSave: (InvoiceTitleItemPayload) async -> String?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var saving = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(AppLanguage.text("抬头类型")) {
+                    Picker(AppLanguage.text("类型"), selection: $draft.isPersonal) {
+                        Text(AppLanguage.text("单位")).tag(false)
+                        Text(AppLanguage.text("个人")).tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section(AppLanguage.text("基本信息")) {
+                    TextField(AppLanguage.text(draft.isPersonal ? "姓名 / 个人抬头（必填）" : "企业名称（必填）"), text: $draft.title)
+                    if !draft.isPersonal {
+                        TextField(AppLanguage.text("纳税人识别号（税号）"), text: $draft.taxNumber)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                    }
+                }
+
+                if !draft.isPersonal {
+                    Section(AppLanguage.text("单位开票详情")) {
+                        TextField(AppLanguage.text("单位地址"), text: $draft.companyAddress)
+                        TextField(AppLanguage.text("电话号码"), text: $draft.telephone)
+                            .keyboardType(.phonePad)
+                        TextField(AppLanguage.text("开户银行"), text: $draft.bankName)
+                        TextField(AppLanguage.text("银行账号"), text: $draft.bankAccount)
+                            .keyboardType(.numbersAndPunctuation)
+                    }
+                }
+
+                Section(AppLanguage.text("收票联系")) {
+                    TextField(AppLanguage.text("电子邮箱"), text: $draft.email)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text(draft.itemId == 0 ? "新增发票抬头" : "编辑发票抬头"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                        .disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AppLanguage.text("保存")) {
+                        Task {
+                            saving = true
+                            errorMessage = await onSave(draft.toPayload())
+                            saving = false
+                            if errorMessage == nil {
+                                dismiss()
+                            }
+                        }
+                    }
+                    .disabled(saving || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct InvoiceTitleDetailSheet: View {
+    let item: InvoiceTitleItemPayload
+    let onEdit: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedFeedback = false
+
+    private var isPersonal: Bool {
+        InvoiceTitleDraft.isPersonalType(item.titleType)
+    }
+
+    private var formattedInvoiceText: String {
+        var lines: [String] = []
+        lines.append("抬头类型：\(isPersonal ? "个人" : "单位")")
+        lines.append("抬头名称：\(item.title)")
+        if !item.taxNumber.isEmpty { lines.append("税号：\(item.taxNumber)") }
+        if !item.companyAddress.isEmpty { lines.append("单位地址：\(item.companyAddress)") }
+        if !item.telephone.isEmpty { lines.append("电话号码：\(item.telephone)") }
+        if !item.bankName.isEmpty { lines.append("开户银行：\(item.bankName)") }
+        if !item.bankAccount.isEmpty { lines.append("银行账号：\(item.bankAccount)") }
+        if !item.email.isEmpty { lines.append("电子邮箱：\(item.email)") }
+        return lines.joined(separator: "\n")
+    }
+
+    private var qrPayloadString: String {
+        let addrTel = [item.companyAddress, item.telephone].filter { !$0.isEmpty }.joined(separator: " ")
+        let bankInfo = [item.bankName, item.bankAccount].filter { !$0.isEmpty }.joined(separator: " ")
+        var parts: [String] = ["名称：\(item.title)"]
+        if !item.taxNumber.isEmpty { parts.append("税号：\(item.taxNumber)") }
+        if !addrTel.isEmpty { parts.append("地址电话：\(addrTel)") }
+        if !bankInfo.isEmpty { parts.append("开户行及账号：\(bankInfo)") }
+        if !item.email.isEmpty { parts.append("邮箱：\(item.email)") }
+        return parts.joined(separator: "\n")
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(spacing: 12) {
+                        if let qrImage = generateQRCode(from: qrPayloadString) {
+                            Image(uiImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 196, height: 196)
+                                .padding(12)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+                        }
+                        Text(AppLanguage.text("开票时出示此二维码，商家扫码即可自动填入抬头"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                }
+
+                Section(AppLanguage.text("抬头信息")) {
+                    LabeledContent(AppLanguage.text("类型"), value: AppLanguage.text(isPersonal ? "个人" : "单位"))
+                    LabeledContent(AppLanguage.text("名称"), value: item.title)
+                    if !item.taxNumber.isEmpty {
+                        LabeledContent(AppLanguage.text("税号"), value: item.taxNumber)
+                    }
+                    if !item.companyAddress.isEmpty {
+                        LabeledContent(AppLanguage.text("单位地址"), value: item.companyAddress)
+                    }
+                    if !item.telephone.isEmpty {
+                        LabeledContent(AppLanguage.text("电话号码"), value: item.telephone)
+                    }
+                    if !item.bankName.isEmpty {
+                        LabeledContent(AppLanguage.text("开户银行"), value: item.bankName)
+                    }
+                    if !item.bankAccount.isEmpty {
+                        LabeledContent(AppLanguage.text("银行账号"), value: item.bankAccount)
+                    }
+                    if !item.email.isEmpty {
+                        LabeledContent(AppLanguage.text("电子邮箱"), value: item.email)
+                    }
+                }
+
+                Section {
+                    Button {
+                        UIPasteboard.general.string = formattedInvoiceText
+                        copiedFeedback = true
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label(
+                                AppLanguage.text(copiedFeedback ? "已复制完整开票文本" : "一键复制完整开票文本"),
+                                systemImage: copiedFeedback ? "checkmark.circle.fill" : "doc.on.doc"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            Spacer()
+                        }
+                    }
+                    .tint(copiedFeedback ? .green : .accentColor)
+                }
+            }
+            .navigationTitle(item.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("关闭")) { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(AppLanguage.text("编辑")) { onEdit() }
+                }
+            }
+        }
+    }
+
+    private func generateQRCode(from text: String) -> UIImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let outputImage = filter.outputImage else { return nil }
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+// MARK: - 搜一搜朋友圈结果行 & 微信指数卡片 & 页面设置
+
+private struct SearchMomentResultRowView: View {
+    let item: GlobalSearchResultPayload
+    let highlightQuery: String
+    let store: DemoStore?
+    let workspace: NativeWorkspace?
+
+    private var publisherName: String {
+        if let pub = item.snsPublisher, !pub.isEmpty,
+           let contact = store?.snapshot.directory?.contacts[pub] {
+            if let r = contact.remark?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
+                return r
+            }
+            if let n = contact.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+                return n
+            }
+            let p = contact.preferredName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !p.isEmpty, p != pub {
+                return p
+            }
+        }
+        let s = sanitizedSearchText(item.source)
+        if !s.isEmpty { return s }
+        if let pub = item.snsPublisher, !pub.isEmpty { return pub }
+        return String(localized: "微信好友")
+    }
+
+    private var bodyText: String {
+        let primary = sanitizedSearchText(item.summary.isEmpty ? item.title : item.summary)
+        return primary.isEmpty ? sanitizedSearchText(item.title) : primary
+    }
+
+    private var formattedTime: String {
+        if let ts = item.snsCreateTime, ts > 0 {
+            let date = Date(timeIntervalSince1970: TimeInterval(ts))
+            let fmt = DateFormatter()
+            fmt.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "yyyy-MM-dd HH:mm"
+            return fmt.string(from: date)
+        }
+        return sanitizedSearchText(item.publishTime ?? "")
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Avatar(
+                chat: .init(
+                    id: item.snsPublisher ?? "",
+                    title: publisherName,
+                    symbol: "person.fill",
+                    tint: 0,
+                    group: false
+                ),
+                size: 42,
+                store: store,
+                workspace: workspace
+            )
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(publisherName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                    if !formattedTime.isEmpty {
+                        Text(formattedTime)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !bodyText.isEmpty {
+                    Text(highlightedKeyword(
+                        bodyText,
+                        keyword: highlightQuery,
+                        color: Color(red: 0.03, green: 0.76, blue: 0.38)
+                    ))
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(4)
+                    .multilineTextAlignment(.leading)
+                }
+
+                if let thumb = item.iconUrl, !thumb.isEmpty, let url = URL(string: thumb) {
+                    AsyncImage(url: url) { phase in
+                        if let img = phase.image {
+                            img.resizable()
+                                .scaledToFill()
+                                .frame(width: 88, height: 88)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.caption2)
+                        .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+                    Text(AppLanguage.text(item.snsFeedId?.isEmpty == false ? "朋友圈 · 点击查看原动态" : "朋友圈"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+private struct WxIndexResultCardView: View {
+    let item: GlobalSearchResultPayload
+    let highlightQuery: String
+
+    private var cleanTitle: String {
+        let t = sanitizedSearchText(item.title)
+        return t.isEmpty ? sanitizedSearchText(highlightQuery) : t
+    }
+
+    private var formattedIndexValue: String {
+        guard let val = item.indexValue else { return "--" }
+        let nf = NumberFormatter()
+        nf.numberStyle = .decimal
+        return nf.string(from: NSNumber(value: val)) ?? "\(val)"
+    }
+
+    private var isPositiveRate: Bool {
+        guard let rate = item.indexDayRate?.trimmingCharacters(in: .whitespacesAndNewlines), !rate.isEmpty else {
+            return true
+        }
+        return !rate.hasPrefix("-")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                Label {
+                    Text(AppLanguage.text("微信指数"))
+                        .font(.caption.weight(.semibold))
+                } icon: {
+                    Image(systemName: "chart.xyaxis.line")
+                        .font(.caption)
+                }
+                .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color(red: 0.03, green: 0.76, blue: 0.38).opacity(0.12), in: Capsule())
+
+                Text(highlightedKeyword(
+                    cleanTitle,
+                    keyword: highlightQuery,
+                    color: Color(red: 0.03, green: 0.76, blue: 0.38)
+                ))
+                .font(.headline)
+                .lineLimit(1)
+
+                Spacer()
+
+                if let time = item.publishTime, !time.isEmpty {
+                    Text(sanitizedSearchText(time))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(formattedIndexValue)
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .foregroundStyle(.primary)
+                    Text(AppLanguage.text("热度指数"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let rate = item.indexDayRate, !rate.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 3) {
+                            Image(systemName: isPositiveRate ? "arrow.up.right" : "arrow.down.right")
+                                .font(.caption.weight(.semibold))
+                            Text(sanitizedSearchText(rate))
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(isPositiveRate ? .red : Color(red: 0.03, green: 0.76, blue: 0.38))
+                        Text(AppLanguage.text("日环比"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer()
+
+                if let series = item.indexSeries, series.count >= 2 {
+                    WxIndexSparklineView(values: series)
+                        .frame(width: 110, height: 38)
+                }
+            }
+
+            if !item.summary.isEmpty {
+                Text(sanitizedSearchText(item.summary))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            HStack {
+                Text(sanitizedSearchText(item.source.isEmpty ? "微信指数官方统计" : item.source))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                if !item.url.isEmpty {
+                    Text(AppLanguage.text("查看趋势详情 ›"))
+                        .font(.caption2)
+                        .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+                }
+            }
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+private struct WxIndexSparklineView: View {
+    let values: [UInt64]
+
+    var body: some View {
+        GeometryReader { geo in
+            let maxVal = values.max() ?? 1
+            let minVal = values.min() ?? 0
+            let span = max(Double(maxVal &- minVal), 1.0)
+            let count = max(values.count - 1, 1)
+            let accent = Color(red: 0.03, green: 0.76, blue: 0.38)
+
+            ZStack {
+                Path { path in
+                    for (idx, v) in values.enumerated() {
+                        let x = geo.size.width * CGFloat(idx) / CGFloat(count)
+                        let y = geo.size.height * (1.0 - CGFloat(Double(v &- minVal) / span))
+                        if idx == 0 {
+                            path.move(to: CGPoint(x: x, y: geo.size.height))
+                            path.addLine(to: CGPoint(x: x, y: y))
+                        } else {
+                            path.addLine(to: CGPoint(x: x, y: y))
+                        }
+                    }
+                    path.addLine(to: CGPoint(x: geo.size.width, y: geo.size.height))
+                    path.closeSubpath()
+                }
+                .fill(
+                    LinearGradient(
+                        colors: [accent.opacity(0.24), accent.opacity(0.02)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+
+                Path { path in
+                    for (idx, v) in values.enumerated() {
+                        let x = geo.size.width * CGFloat(idx) / CGFloat(count)
+                        let y = geo.size.height * (1.0 - CGFloat(Double(v &- minVal) / span))
+                        if idx == 0 {
+                            path.move(to: CGPoint(x: x, y: y))
+                        } else {
+                            path.addLine(to: CGPoint(x: x, y: y))
+                        }
+                    }
+                }
+                .stroke(accent, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+            }
+        }
+    }
+}
+
+private struct SearchPageSettingsSheet: View {
+    @Binding var showRecent: Bool
+    @Binding var showHot: Bool
+    let onClearHistory: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmClear = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(AppLanguage.text("搜一搜主页模块")) {
+                    Toggle(AppLanguage.text("显示最近搜索"), isOn: $showRecent)
+                        .tint(Color(red: 0.03, green: 0.76, blue: 0.38))
+                    Toggle(AppLanguage.text("显示大家都在搜 / 热点"), isOn: $showHot)
+                        .tint(Color(red: 0.03, green: 0.76, blue: 0.38))
+                }
+                Section {
+                    Button(role: .destructive) {
+                        confirmClear = true
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text(AppLanguage.text("清空全部搜索历史"))
+                            Spacer()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(AppLanguage.text("搜索页面设置"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(AppLanguage.text("完成")) { dismiss() }
+                }
+            }
+            .confirmationDialog(
+                AppLanguage.text("确认清空最近搜索记录？"),
+                isPresented: $confirmClear,
+                titleVisibility: .visible
+            ) {
+                Button(AppLanguage.text("清空"), role: .destructive) {
+                    onClearHistory()
+                    dismiss()
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) {}
+            }
+        }
+    }
+}
+
+@MainActor
+private final class SearchSpeechNarrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    @Published var activeItemId: String?
+    @Published var loadingItemId: String?
+
+    private let synthesizer = AVSpeechSynthesizer()
+    private var avPlayer: AVPlayer?
+    private var endObserver: Any?
+    private var speakTask: Task<Void, Never>?
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    func toggleSpeak(item: GlobalSearchResultPayload, workspace: NativeWorkspace?) {
+        if activeItemId == item.id || loadingItemId == item.id {
+            stop()
+            return
+        }
+        stop()
+        loadingItemId = item.id
+        let cleanTitle = sanitizedSearchText(item.title)
+        let cleanSummary = sanitizedSearchText(item.summary)
+        let fallbackText = [cleanTitle, cleanSummary].filter { !$0.isEmpty }.joined(separator: "。")
+        guard !fallbackText.isEmpty else {
+            loadingItemId = nil
+            return
+        }
+
+        speakTask = Task { [weak self] in
+            guard let self else { return }
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+            try? AVAudioSession.sharedInstance().setActive(true)
+
+            var remoteURL: URL?
+            var serverText: String?
+            if let workspace, workspace.phase == .connected {
+                if case .success(let reply) = await workspace.callMobileFeature("ting_action", params: [
+                    "op": "baike_tts",
+                    "query": cleanTitle.isEmpty ? cleanSummary : cleanTitle,
+                    "title": cleanTitle,
+                    "web_url": item.url,
+                ]) {
+                    if let urlStr = reply.ting?.playInfo?.playUrl, let url = URL(string: urlStr) {
+                        remoteURL = url
+                    }
+                    if let t = reply.ting?.playInfo?.ttsText ?? reply.ting?.lyric,
+                       !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        serverText = t
+                    }
+                }
+            }
+            guard !Task.isCancelled else {
+                loadingItemId = nil
+                return
+            }
+            loadingItemId = nil
+            activeItemId = item.id
+
+            if let remoteURL {
+                let pItem = AVPlayerItem(url: remoteURL)
+                let player = AVPlayer(playerItem: pItem)
+                self.avPlayer = player
+                self.endObserver = NotificationCenter.default.addObserver(
+                    forName: .AVPlayerItemDidPlayToEndTime,
+                    object: pItem,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.stop()
+                    }
+                }
+                player.play()
+                return
+            }
+
+            let utterance = AVSpeechUtterance(string: serverText ?? fallbackText)
+            utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+            synthesizer.speak(utterance)
+        }
+    }
+
+    func stop() {
+        speakTask?.cancel()
+        speakTask = nil
+        loadingItemId = nil
+        activeItemId = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        avPlayer?.pause()
+        avPlayer = nil
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            self.activeItemId = nil
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            self.activeItemId = nil
+        }
     }
 }

@@ -12,6 +12,29 @@ import UserNotifications
 #endif
 
 extension NativeWorkspace {
+    func applyIncomingOwnProfileUpdates(_ updates: [OwnProfileSyncUpdate]) {
+        guard !updates.isEmpty else { return }
+        var avatarChanged = false
+        for update in updates {
+            if let nick = update.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+                ownNickname = nick
+            }
+            if update.bigHeadImgUrl != nil || update.smallHeadImgUrl != nil {
+                avatarChanged = true
+            }
+            if let cover = update.momentsCoverUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !cover.isEmpty,
+               momentsFeed.coverURLByUser[account] != cover {
+                momentsFeed.ownCoverLocalImage = nil
+                momentsFeed.updateCover(for: account, url: cover, objectId: nil, post: nil)
+            }
+        }
+        if avatarChanged {
+            avatarCache.invalidate { $0.peer == account }
+        }
+        NotificationCenter.default.post(name: .xmOwnProfileDidSync, object: account)
+    }
+
     func applyIncomingCallEvents(_ events: [ForegroundCallEvent]) {
         guard !events.isEmpty else { return }
         let now = ContinuousClock.now
@@ -461,3 +484,7 @@ final class BackgroundAudioKeepAlive {
     }
 }
 #endif
+
+extension Notification.Name {
+    static let xmOwnProfileDidSync = Notification.Name("xm.ownProfileDidSync")
+}

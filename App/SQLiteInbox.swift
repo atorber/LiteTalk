@@ -1947,6 +1947,189 @@ struct SQLiteInbox: Sendable {
 
     func retainedLegacyFootprint() -> LocalStorageFootprint? { .read(at: legacy.url, directory: false) }
 
+    struct ThreadMediaUsageSummary: Identifiable, Hashable, Sendable {
+        let threadID: String
+        var imageBytes: UInt64 = 0
+        var videoBytes: UInt64 = 0
+        var fileBytes: UInt64 = 0
+        var otherBytes: UInt64 = 0
+        var imagePaths: [URL] = []
+        var videoPaths: [URL] = []
+        var filePaths: [URL] = []
+        var otherPaths: [URL] = []
+
+        var id: String { threadID }
+        var totalBytes: UInt64 { imageBytes + videoBytes + fileBytes + otherBytes }
+    }
+
+    private struct ScannedCacheSlot {
+        let url: URL
+        let prefixHash: String?
+        let explicitThreadID: String?
+        let category: DownloadCacheCategory
+        let bytes: UInt64
+    }
+
+    func threadMediaUsageSummaries(account: String, mediaDirectories: [URL]) throws -> [ThreadMediaUsageSummary] {
+        let slots = Self.collectMediaCacheSlots(in: mediaDirectories)
+        guard !slots.isEmpty else { return [] }
+        let neededPrefixes = Set(slots.compactMap(\.prefixHash))
+        var hashToThread: [String: String] = [:]
+        if !neededPrefixes.isEmpty {
+            let db = try connect()
+            hashToThread = try db.transaction(writing: false) {
+                try db.checkAccount(account)
+                var mapping: [String: String] = [:]
+                let msgQuery = try db.prepare("SELECT thread, message FROM messages")
+                while try msgQuery.step() {
+                    try Task.checkCancellation()
+                    let thread = try msgQuery.text(0)
+                    let message = try msgQuery.text(1)
+                    let digest = AccountMediaCache.Slot.messageHash(MessageKey(threadID: thread, serverOrLocalID: message))
+                    if neededPrefixes.contains(digest) {
+                        mapping[digest] = thread
+                    }
+                }
+                if let timelineQuery = try? db.prepare("SELECT thread, service FROM message_timeline") {
+                    while try timelineQuery.step() {
+                        try Task.checkCancellation()
+                        let thread = try timelineQuery.text(0)
+                        let service = try timelineQuery.text(1)
+                        let digest = AccountMediaCache.Slot.messageHash(MessageKey(threadID: thread, serverOrLocalID: service))
+                        if neededPrefixes.contains(digest) && mapping[digest] == nil {
+                            mapping[digest] = thread
+                        }
+                    }
+                }
+                return mapping
+            }
+        }
+        return Self.aggregateMediaSlots(slots, hashToThread: hashToThread)
+    }
+
+    static func scanThreadMediaUsage(account: String, mediaDirectories: [URL]) -> [ThreadMediaUsageSummary] {
+        if let db = try? SQLiteInbox.appSupport(for: account),
+           let summaries = try? db.threadMediaUsageSummaries(account: account, mediaDirectories: mediaDirectories) {
+            return summaries
+        }
+        let slots = collectMediaCacheSlots(in: mediaDirectories)
+        guard !slots.isEmpty else { return [] }
+        return aggregateMediaSlots(slots, hashToThread: [:])
+    }
+
+    private static func collectMediaCacheSlots(in mediaDirectories: [URL]) -> [ScannedCacheSlot] {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+        var slots: [ScannedCacheSlot] = []
+        for root in mediaDirectories {
+            guard let rootValues = try? root.resourceValues(forKeys: Set(keys)),
+                  rootValues.isDirectory == true, rootValues.isSymbolicLink != true,
+                  let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
+            else { continue }
+            for item in entries {
+                let name = item.lastPathComponent
+                if name == MediaCacheIndex.directoryName || name == "by-content" || name.hasPrefix(".pending-") {
+                    continue
+                }
+                guard let info = try? item.resourceValues(forKeys: Set(keys)),
+                      info.isSymbolicLink != true else { continue }
+                if MediaCacheIndex.validSlot(name), info.isDirectory == true {
+                    let prefix = String(name.prefix(64))
+                    let (category, bytes) = readSlotReceiptOrSize(at: item)
+                    if bytes > 0 {
+                        slots.append(.init(url: item, prefixHash: prefix, explicitThreadID: nil, category: category, bytes: bytes))
+                    }
+                } else if info.isDirectory == true {
+                    let childEntries = (try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
+                    if childEntries.isEmpty { continue }
+                    for child in childEntries {
+                        let childName = child.lastPathComponent
+                        if MediaCacheIndex.validSlot(childName) {
+                            let (category, bytes) = readSlotReceiptOrSize(at: child)
+                            if bytes > 0 {
+                                slots.append(.init(url: child, prefixHash: String(childName.prefix(64)), explicitThreadID: name, category: category, bytes: bytes))
+                            }
+                        } else {
+                            let bytes = directoryByteSize(at: child)
+                            if bytes > 0 {
+                                slots.append(.init(url: child, prefixHash: nil, explicitThreadID: name, category: inferCategoryFromFilename(childName), bytes: bytes))
+                            }
+                        }
+                    }
+                } else if let size = info.fileSize, size > 0 {
+                    slots.append(.init(url: item, prefixHash: nil, explicitThreadID: nil, category: inferCategoryFromFilename(name), bytes: UInt64(size)))
+                }
+            }
+        }
+        return slots
+    }
+
+    private static func aggregateMediaSlots(_ slots: [ScannedCacheSlot], hashToThread: [String: String]) -> [ThreadMediaUsageSummary] {
+        var byThread: [String: ThreadMediaUsageSummary] = [:]
+        for slot in slots {
+            let threadID = slot.prefixHash.flatMap { hashToThread[$0] } ?? slot.explicitThreadID ?? "__other__"
+            var summary = byThread[threadID] ?? ThreadMediaUsageSummary(threadID: threadID)
+            switch slot.category {
+            case .pictures:
+                summary.imageBytes += slot.bytes
+                summary.imagePaths.append(slot.url)
+            case .videos, .channels:
+                summary.videoBytes += slot.bytes
+                summary.videoPaths.append(slot.url)
+            case .files:
+                summary.fileBytes += slot.bytes
+                summary.filePaths.append(slot.url)
+            default:
+                summary.otherBytes += slot.bytes
+                summary.otherPaths.append(slot.url)
+            }
+            byThread[threadID] = summary
+        }
+        return byThread.values.sorted {
+            if $0.totalBytes != $1.totalBytes { return $0.totalBytes > $1.totalBytes }
+            return $0.threadID < $1.threadID
+        }
+    }
+
+    private static func readSlotReceiptOrSize(at slotDir: URL) -> (DownloadCacheCategory, UInt64) {
+        let receiptURL = slotDir.appendingPathComponent("receipt")
+        if let data = try? Data(contentsOf: receiptURL),
+           let receipt = try? PropertyListDecoder().decode(AccountMediaCache.Receipt.self, from: data) {
+            let category = receipt.category ?? .legacyFormat(receipt.format)
+            return (category, receipt.bytes)
+        }
+        return (.uncategorized, directoryByteSize(at: slotDir))
+    }
+
+    private static func directoryByteSize(at url: URL) -> UInt64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return UInt64(max(0, size))
+        }
+        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        var total: UInt64 = 0
+        while let item = enumerator.nextObject() as? URL {
+            guard let values = try? item.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isSymbolicLink != true, values.isRegularFile == true,
+                  let size = values.fileSize, size > 0 else { continue }
+            total += UInt64(size)
+        }
+        return total
+    }
+
+    private static func inferCategoryFromFilename(_ name: String) -> DownloadCacheCategory {
+        let ext = (name as NSString).pathExtension.lowercased()
+        if ["jpg", "jpeg", "png", "gif", "webp", "heic"].contains(ext) { return .pictures }
+        if ["mp4", "mov", "m4v", "avi"].contains(ext) { return .videos }
+        if ["silk", "amr", "mp3", "m4a", "wav"].contains(ext) { return .voice }
+        return .files
+    }
+
     private static func isOutOfSpace(_ error: Error) -> Bool {
         let error = error as NSError
         if error.domain == NSCocoaErrorDomain && error.code == NSFileWriteOutOfSpaceError { return true }

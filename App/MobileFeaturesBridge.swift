@@ -52,6 +52,7 @@ struct MobileFeatureReply: Decodable, Sendable {
     var werunExt: WeRunExtReplyPayload? = nil
     var rcptInfo: RcptInfoReplyPayload? = nil
     var lightTool: LightToolReplyPayload? = nil
+    var topStory: TopStoryReplyPayload? = nil
     var contactPrivacy: ContactPrivacyStatePayload? = nil
     var contactPrivacyBatch: ContactPrivacyBatchPayload? = nil
     var contactBlock: ContactBlockPayload? = nil
@@ -59,6 +60,18 @@ struct MobileFeatureReply: Decodable, Sendable {
     var finderVideo: FinderPreparedVideoPayload? = nil
     var werunProfile: WeRunUserProfilePayload? = nil
     var preparedEmoji: EmojiPreparedStickerPayload? = nil
+    var openimChatroom: OpenImChatRoomActionReplyPayload? = nil
+    var extDeviceLoginConfirm: ExtDeviceLoginConfirmPayload? = nil
+    var webTranslateH5: WebTranslateH5Payload? = nil
+    var bizListenArticle: BizListenArticlePayload? = nil
+    var massSend: MassSendReplyPayload? = nil
+    var forcePush: ForcePushReplyPayload? = nil
+    var facingChatroom: FacingChatRoomReplyPayload? = nil
+    var radarSearch: RadarSearchReplyPayload? = nil
+    var mobileContacts: MobileContactsReplyPayload? = nil
+    var favSpace: FavSpaceInfoPayload? = nil
+    var subscribeMsg: SubscribeMsgReplyPayload? = nil
+    var invoiceTitle: InvoiceTitleReplyPayload? = nil
 }
 
 struct OwnProfilePayload: Codable, Sendable {
@@ -83,6 +96,11 @@ struct OwnProfilePayload: Codable, Sendable {
     var extStatus2: UInt64? = nil
     var discoveryPageCtrlFlag: UInt64? = nil
     var textStatus: TextStatusSnapshotPayload? = nil
+    var snsFlag: UInt32? = nil
+    var snsBgimgId: String? = nil
+    var snsBgobjectId: UInt64? = nil
+    var snsFlagEx: UInt32? = nil
+    var snsPrivacyRecent: UInt32? = nil
 }
 
 struct TextStatusSnapshotPayload: Codable, Sendable, Equatable {
@@ -441,7 +459,7 @@ struct BizProfilePayload: Codable, Sendable {
 
 struct GlobalSearchResultPayload: Codable, Sendable, Identifiable, Equatable {
     var id: String {
-        "\(finderObjectId ?? "")-\(listenId ?? "")-\(weappAppId ?? "")-\(url)-\(bizUsername ?? "")-\(weappUsername ?? "")-\(title)"
+        "\(snsFeedId ?? "")-\(finderObjectId ?? "")-\(listenId ?? "")-\(weappAppId ?? "")-\(url)-\(bizUsername ?? "")-\(weappUsername ?? "")-\(title)"
     }
     let title: String
     let summary: String
@@ -470,6 +488,12 @@ struct GlobalSearchResultPayload: Codable, Sendable, Identifiable, Equatable {
     var priceText: String? = nil
     var tagLabel: String? = nil
     var isServiceAccount: Bool? = nil
+    var snsFeedId: String? = nil
+    var snsPublisher: String? = nil
+    var snsCreateTime: UInt32? = nil
+    var indexValue: UInt64? = nil
+    var indexDayRate: String? = nil
+    var indexSeries: [UInt64]? = nil
 }
 
 struct WebSearchPayload: Codable, Sendable {
@@ -478,6 +502,7 @@ struct WebSearchPayload: Codable, Sendable {
     var relatedQueries: [String]? = nil
     var nextOffset: UInt32? = nil
     var hasMore: Bool? = nil
+    var sessionBufferBase64: String? = nil
 }
 
 struct TextStatusIconPayload: Codable, Sendable, Identifiable, Equatable {
@@ -594,6 +619,25 @@ struct TingPlayInfoPayload: Codable, Sendable, Equatable {
     let ttsText: String?
 }
 
+struct TingUserConfigPayload: Codable, Sendable, Equatable {
+    var isPersonalizedRecommend: Bool = true
+    var isAutoPlayRelateVideo: Bool = true
+    var isShowInDropdown: Bool = true
+    var useSqUrlInMobileNetwork: Bool = false
+    var isSharedListenRadioVisibleToFriend: Bool = true
+}
+
+struct TingSyncItemPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { syncId.isEmpty ? "\(title)-\(listenId ?? "")" : syncId }
+    let syncId: String
+    var itemType: UInt32 = 0
+    let title: String
+    var subTitle: String = ""
+    var desc: String = ""
+    var listenId: String? = nil
+    var categoryId: String? = nil
+}
+
 struct TingPayload: Codable, Sendable {
     let tracks: [TingTrackPayload]
     let categories: [TingCategoryPayload]
@@ -608,6 +652,64 @@ struct TingPayload: Codable, Sendable {
     var toastMessage: String? = nil
     var replaceRecommendInfoBase64: String? = nil
     var canonicalCategoryId: String? = nil
+    var translateLyric: String? = nil
+    var suggestions: [String]? = nil
+    var likeCount: UInt32? = nil
+    var friendLikeCount: UInt32? = nil
+    var commentCount: UInt32? = nil
+    var shareCount: UInt32? = nil
+    var friendLikeAvatars: [String]? = nil
+    var featuredComments: [String]? = nil
+    var userConfig: TingUserConfigPayload? = nil
+    var syncItems: [TingSyncItemPayload]? = nil
+    var syncBufferBase64: String? = nil
+}
+
+struct TopStoryCommentPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { commentId.isEmpty ? "\(createTime)-\(nickname)-\(content)" : commentId }
+    let commentId: String
+    let nickname: String
+    var avatarUrl: String? = nil
+    let content: String
+    var replyTo: String? = nil
+    var likeCount: UInt32 = 0
+    var isLiked: Bool = false
+    var isMine: Bool = false
+    var createTime: UInt32 = 0
+}
+
+struct TopStoryItemPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { docId.isEmpty ? "\(url)-\(title)" : docId }
+    let docId: String
+    let title: String
+    let summary: String
+    let url: String
+    let source: String
+    var sourceAvatar: String? = nil
+    var thumbUrls: [String]? = nil
+    var publishTime: String? = nil
+    var wowCount: UInt32 = 0
+    var commentCount: UInt32 = 0
+    var isWow: Bool = false
+    var friendNames: [String]? = nil
+    var friendAvatars: [String]? = nil
+    var friendComment: String? = nil
+    var tagLabel: String? = nil
+    let itemType: String
+    var objectBuffer: String? = nil
+    var finderFeed: FinderFeedPayload? = nil
+    var comments: [TopStoryCommentPayload]? = nil
+}
+
+struct TopStoryReplyPayload: Codable, Sendable {
+    let items: [TopStoryItemPayload]
+    var nextOffset: UInt32 = 0
+    var lastBufferBase64: String? = nil
+    var hasMore: Bool = false
+    var message: String? = nil
+    var comments: [TopStoryCommentPayload]? = nil
+    var blockUsernames: [String]? = nil
+    var blockVersion: UInt64? = nil
 }
 
 struct FinderFeedPayload: Codable, Sendable, Identifiable, Equatable {
@@ -908,8 +1010,12 @@ struct TingCommentEntryPayload: Codable, Sendable, Identifiable, Equatable {
     let nickname: String
     let headImg: String?
     let content: String
-    let likeNum: UInt32
+    var likeNum: UInt32
     let createTime: UInt32
+    var isLiked: Bool? = nil
+    var isMine: Bool? = nil
+    var replyTo: String? = nil
+    var username: String? = nil
 }
 
 struct TingAdvancedReplyPayload: Codable, Sendable {
@@ -954,6 +1060,10 @@ struct ChatRoomExtraReplyPayload: Codable, Sendable {
     let announcementPublishTime: UInt32
     let chatroomStatus: UInt32
     let ok: Bool
+    var onlyAdminTopic: Bool? = nil
+    var requireVerify: Bool? = nil
+    var roomTools: [String]? = nil
+    var topMsgCount: UInt32? = nil
 }
 
 struct MsgRemindItemPayload: Codable, Sendable, Identifiable, Equatable {
@@ -984,6 +1094,26 @@ struct SnsTagEntryPayload: Codable, Sendable, Identifiable, Equatable {
     let members: [String]
 }
 
+struct SnsWithTaItemPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { feedId.isEmpty ? "\(createTime)-\(contentDesc)" : feedId }
+    let feedId: String
+    let username: String
+    let nickname: String
+    let createTime: UInt32
+    let contentDesc: String
+    var thumbUrl: String? = nil
+}
+
+struct SnsBgmItemPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { musicId.isEmpty ? "\(songName)-\(singerName)" : musicId }
+    let musicId: String
+    let songName: String
+    let singerName: String
+    var musicUrl: String? = nil
+    var beginTime: UInt32 = 0
+    var lyrics: [String]? = nil
+}
+
 struct SnsExtraReplyPayload: Codable, Sendable {
     let tags: [SnsTagEntryPayload]
     let bgmTitles: [String]
@@ -991,6 +1121,10 @@ struct SnsExtraReplyPayload: Codable, Sendable {
     let ok: Bool
     var coverUrl: String? = nil
     var coverObjectId: String? = nil
+    var withTaItems: [SnsWithTaItemPayload]? = nil
+    var withTaHasMore: Bool? = nil
+    var withTaMinFeedId: String? = nil
+    var bgmItems: [SnsBgmItemPayload]? = nil
 }
 
 struct WeRunHistoryDayPayload: Codable, Sendable, Identifiable, Equatable {
@@ -1004,10 +1138,17 @@ struct WeRunHistoryDayPayload: Codable, Sendable, Identifiable, Equatable {
     var likeList: [WeRunLikeUserPayload]? = nil
 }
 
+struct WeRunStepItemPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: UInt32 { timestamp }
+    let timestamp: UInt32
+    let step: UInt32
+}
+
 struct WeRunExtReplyPayload: Codable, Sendable {
     let history: [WeRunHistoryDayPayload]
     let followers: [String]
     let ok: Bool
+    var stepItems: [WeRunStepItemPayload]? = nil
 }
 
 struct RcptAddressNodePayload: Codable, Sendable, Identifiable, Equatable, Hashable {
@@ -1082,6 +1223,193 @@ struct ContactStarPayload: Codable, Sendable, Equatable {
     let starred: Bool
 }
 
+struct OpenImChatRoomMemberPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { username }
+    let username: String
+    let nickname: String
+    let displayName: String
+    var bigHeadImgUrl: String? = nil
+    var smallHeadImgUrl: String? = nil
+    var memberFlag: UInt32 = 0
+    var appId: String? = nil
+    var descWordingId: String? = nil
+    var inviterUsername: String? = nil
+}
+
+struct OpenImChatRoomActionReplyPayload: Codable, Sendable {
+    let ok: Bool
+    let room: String
+    let op: String
+    var topic: String? = nil
+    var owner: String? = nil
+    var announcement: String? = nil
+    var announcementEditor: String? = nil
+    var announcementPublishTime: UInt32? = nil
+    var chatroomMaxCount: UInt32? = nil
+    var extFlag: UInt64? = nil
+    var appId: String? = nil
+    var members: [OpenImChatRoomMemberPayload]? = nil
+    var qrcodeBase64: String? = nil
+    var footerWording: String? = nil
+    var popupWording: String? = nil
+    var upgradeTicket: String? = nil
+}
+
+struct ExtDeviceLoginConfirmPayload: Codable, Sendable {
+    let op: String
+    let ok: Bool
+    let deviceName: String
+    let title: String
+    let content: String
+    let warning: String
+    let buttonOk: String
+    let buttonCancel: String
+    let autoLoginTip: String
+    let needShowSyncMsgButton: Bool
+    let loginClientVersion: UInt32
+    let iconType: UInt32
+    let expired: Bool
+    var errorMessage: String? = nil
+    var spamVerifyUrl: String? = nil
+}
+
+struct WebTranslateH5Payload: Codable, Sendable {
+    let targets: [String]
+    let status: Int32
+    var brandWording: String? = nil
+    var toLang: String? = nil
+}
+
+struct BizListenArticlePayload: Codable, Sendable {
+    let ok: Bool
+    let fallbackTts: Bool
+    var listenId: String? = nil
+    var audioUrl: String? = nil
+    var title: String? = nil
+    var summary: String? = nil
+}
+
+struct MassSendReplyPayload: Codable, Sendable {
+    let ok: Bool
+    var newMsgId: String? = nil
+    let sentCount: Int
+    var detail: String? = nil
+}
+
+struct ForcePushItemPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { forcePushId.isEmpty ? username : forcePushId }
+    let forcePushId: String
+    let createTime: UInt32
+    let expiredTime: UInt32
+    let desc: String
+    let userIcon: String
+    let username: String
+    let extinfo: String
+}
+
+struct ForcePushReplyPayload: Codable, Sendable {
+    let ok: Bool
+    let items: [ForcePushItemPayload]
+    var detail: String? = nil
+}
+
+struct FacingMemberPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { username.isEmpty ? nickname : username }
+    let username: String
+    let nickname: String
+    let smallImgUrl: String
+}
+
+struct FacingChatRoomReplyPayload: Codable, Sendable {
+    let ok: Bool
+    var ticket: String? = nil
+    var chatroomName: String? = nil
+    let members: [FacingMemberPayload]
+    var detail: String? = nil
+}
+
+struct RadarMemberPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { username.isEmpty ? encodeUsername : username }
+    let username: String
+    let distance: UInt32
+    let nickname: String
+    let smallImgUrl: String
+    let encodeUsername: String
+    let antispamTicket: String
+}
+
+struct RadarSearchReplyPayload: Codable, Sendable {
+    let ok: Bool
+    var ticket: String? = nil
+    let opCode: UInt32
+    let members: [RadarMemberPayload]
+    var detail: String? = nil
+}
+
+struct MobileFriendPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { username }
+    let username: String
+    let nickname: String
+    let mobileMd5: String
+    let alias: String
+    let signature: String
+    let bigHeadImgUrl: String
+    let smallHeadImgUrl: String
+    let antispamTicket: String
+}
+
+struct MobileContactsReplyPayload: Codable, Sendable {
+    let ok: Bool
+    var md5: String? = nil
+    let friends: [MobileFriendPayload]
+    var detail: String? = nil
+}
+
+struct FavSpaceInfoPayload: Codable, Sendable {
+    let ok: Bool
+    let usedSize: UInt64
+    let totalSize: UInt64
+    let maxFileSize: UInt32
+    let maxAutoUploadSize: UInt32
+    let maxAutoDownloadSize: UInt32
+}
+
+struct SubscribeMsgItemPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: String { templateId.isEmpty ? title : templateId }
+    let templateId: String
+    let title: String
+    let settingStatus: UInt32
+    let isOpen: Bool
+    let isBan: Bool
+}
+
+struct SubscribeMsgReplyPayload: Codable, Sendable {
+    let ok: Bool
+    let isOpen: Bool
+    let notifySwitchStatus: UInt32
+    let items: [SubscribeMsgItemPayload]
+    var detail: String? = nil
+}
+
+struct InvoiceTitleItemPayload: Codable, Sendable, Identifiable, Equatable {
+    var id: UInt32
+    var titleType: String
+    var title: String
+    var taxNumber: String
+    var companyAddress: String
+    var telephone: String
+    var bankName: String
+    var bankAccount: String
+    var email: String
+}
+
+struct InvoiceTitleReplyPayload: Codable, Sendable {
+    let ok: Bool
+    let items: [InvoiceTitleItemPayload]
+    var rawJson: String? = nil
+    var detail: String? = nil
+}
+
 struct MobileFeatureError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -1090,7 +1418,15 @@ struct MobileFeatureError: LocalizedError {
     static func friendly(_ raw: String?) -> String? {
         guard let raw, !raw.isEmpty else { return nil }
         if raw == "invalid_page" { return AppLanguage.text("功能暂不可用，请更新后重试") }
-        if raw.contains("Native envelope returned -2") { return AppLanguage.text("提交的数据格式被微信拒绝，请检查填写内容后重试") }
+        if raw == "approval_required" || raw == "session_rejected" {
+            return AppLanguage.text("登录状态已失效，请重新连接微信账号")
+        }
+        if raw.contains("Native envelope returned -2") || raw.contains("(ret=-2)") {
+            return AppLanguage.text("提交的数据格式被微信拒绝，请检查填写内容后重试")
+        }
+        if raw.contains("(ret="), !raw.hasPrefix("微信服务") {
+            return AppLanguage.text("微信服务拒绝了该请求：\(raw)")
+        }
         return raw
     }
 }
@@ -1379,6 +1715,145 @@ extension NativeWorkspace {
                 return .success(detail)
             }
             return .failure(.init(message: AppLanguage.text("未返回群收款详情")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func sendMassMessage(toUsernames: [String], text: String, imageData: Data? = nil) async -> Result<MassSendReplyPayload, MobileFeatureError> {
+        var params: [String: Any] = ["to_usernames": toUsernames, "text": text]
+        if let imageData, !imageData.isEmpty {
+            params["image_base64"] = imageData.base64EncodedString()
+        }
+        switch await callMobileFeature("mass_send", params: params) {
+        case .success(let reply):
+            if let res = reply.massSend { return .success(res) }
+            return .failure(.init(message: AppLanguage.text("群发返回为空")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func callForcePushAction(_ action: String, username: String? = nil, forcePushId: String? = nil, durationSecs: Int? = nil, desc: String? = nil) async -> Result<ForcePushReplyPayload, MobileFeatureError> {
+        var params: [String: Any] = ["action": action]
+        if let username { params["username"] = username }
+        if let forcePushId { params["force_push_id"] = forcePushId }
+        if let durationSecs { params["duration_secs"] = durationSecs }
+        if let desc { params["desc"] = desc }
+        switch await callMobileFeature("force_push_action", params: params) {
+        case .success(let reply):
+            if let res = reply.forcePush { return .success(res) }
+            return .failure(.init(message: AppLanguage.text("强提醒请求失败")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func callFacingChatroom(opCode: UInt32, password: String, longitude: Float, latitude: Float, precision: Int = 50, ticket: String? = nil) async -> Result<FacingChatRoomReplyPayload, MobileFeatureError> {
+        var params: [String: Any] = [
+            "op_code": Int(opCode),
+            "password": password,
+            "longitude": Double(longitude),
+            "latitude": Double(latitude),
+            "precision": precision,
+        ]
+        if let ticket { params["ticket"] = ticket }
+        switch await callMobileFeature("facing_chatroom_action", params: params) {
+        case .success(let reply):
+            if let res = reply.facingChatroom { return .success(res) }
+            return .failure(.init(message: AppLanguage.text("面对面建群失败")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func callRadarSearch(opCode: UInt32, longitude: Float, latitude: Float, precision: Int = 50) async -> Result<RadarSearchReplyPayload, MobileFeatureError> {
+        let params: [String: Any] = [
+            "op_code": Int(opCode),
+            "longitude": Double(longitude),
+            "latitude": Double(latitude),
+            "precision": precision,
+        ]
+        switch await callMobileFeature("radar_search_action", params: params) {
+        case .success(let reply):
+            if let res = reply.radarSearch { return .success(res) }
+            return .failure(.init(message: AppLanguage.text("雷达搜人失败")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func callMobileContacts(action: String, mobiles: [String], md5: String? = nil) async -> Result<MobileContactsReplyPayload, MobileFeatureError> {
+        var params: [String: Any] = ["action": action, "mobiles": mobiles]
+        if let md5 { params["md5"] = md5 }
+        switch await callMobileFeature("mobile_contacts_action", params: params) {
+        case .success(let reply):
+            if let res = reply.mobileContacts { return .success(res) }
+            return .failure(.init(message: AppLanguage.text("通讯录匹配失败")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func fetchFavSpaceInfo() async -> Result<FavSpaceInfoPayload, MobileFeatureError> {
+        switch await callMobileFeature("fav_space_info", params: [:]) {
+        case .success(let reply):
+            if let res = reply.favSpace { return .success(res) }
+            return .failure(.init(message: AppLanguage.text("获取收藏空间失败")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func callSubscribeMsg(action: String, bizUsername: String, isOpen: Bool? = nil) async -> Result<SubscribeMsgReplyPayload, MobileFeatureError> {
+        var params: [String: Any] = ["action": action, "biz_username": bizUsername]
+        if let isOpen { params["is_open"] = isOpen }
+        switch await callMobileFeature("subscribe_msg_action", params: params) {
+        case .success(let reply):
+            if let res = reply.subscribeMsg { return .success(res) }
+            return .failure(.init(message: AppLanguage.text("订阅通知设置失败")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func callInvoiceTitle(action: String, item: InvoiceTitleItemPayload? = nil, groupId: UInt32? = nil) async -> Result<InvoiceTitleReplyPayload, MobileFeatureError> {
+        var params: [String: Any] = ["action": action]
+        if let groupId { params["group_id"] = Int(groupId) }
+        if let item {
+            params["item"] = [
+                "id": Int(item.id),
+                "titleType": item.titleType,
+                "title": item.title,
+                "taxNumber": item.taxNumber,
+                "companyAddress": item.companyAddress,
+                "telephone": item.telephone,
+                "bankName": item.bankName,
+                "bankAccount": item.bankAccount,
+                "email": item.email,
+            ]
+        }
+        switch await callMobileFeature("invoice_title_action", params: params) {
+        case .success(let reply):
+            if let res = reply.invoiceTitle { return .success(res) }
+            return .failure(.init(message: AppLanguage.text("发票抬头操作失败")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func sendMomentsEmojiComment(objectId: UInt64, publisher: String, ownDisplayName: String, content: String, emojiMd5: String, emojiDesc: String) async -> Result<Void, MobileFeatureError> {
+        let params: [String: Any] = [
+            "object_id": objectId,
+            "publisher": publisher,
+            "own_display_name": ownDisplayName,
+            "content": content,
+            "emoji_md5": emojiMd5,
+            "emoji_desc": emojiDesc,
+        ]
+        switch await callMobileFeature("moments_comment_emoji", params: params) {
+        case .success:
+            return .success(())
         case .failure(let err):
             return .failure(err)
         }

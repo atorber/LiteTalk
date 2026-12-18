@@ -2119,6 +2119,7 @@ extension NativeWorkspace {
             var quote: [String: Any] = [
                 "thread": original.key.threadID, "server_id": original.key.serverOrLocalID,
                 "body": original.body, "sent_at": original.sentAt, "outgoing": original.outgoing,
+                "message_type": original.messageType,
             ]
             if let sender = original.groupSenderID { quote["group_sender"] = sender }
             command["quote"] = quote
@@ -2167,6 +2168,10 @@ extension NativeWorkspace {
         if let gid = intent.imageGroupID, !gid.isEmpty, let count = intent.imageGroupCount, count >= 2 {
             control["image_group_id"] = gid
             control["image_group_count"] = count
+        }
+        if let qid = intent.quoteServerID, !qid.isEmpty, let qts = intent.quoteCreatedAt, qts > 0 {
+            control["quote_server_id"] = qid
+            control["quote_created_at"] = qts
         }
         if let original = intent.picture.original {
             guard !syncing, activeScopedSends == 0, diskFileSignal == nil,
@@ -2629,6 +2634,10 @@ extension NativeWorkspace {
             control["image_group_id"] = gid
             control["image_group_count"] = count
         }
+        if let qid = intent.quoteServerID, !qid.isEmpty, let qts = intent.quoteCreatedAt, qts > 0 {
+            control["quote_server_id"] = qid
+            control["quote_created_at"] = qts
+        }
         if let original = intent.video.original {
             guard !syncing, activeScopedSends == 0, diskFileSignal == nil,
                   original.staging.ready, let signal = try? FileTransferSignal() else { return .notSubmitted }
@@ -2717,11 +2726,18 @@ extension NativeWorkspace {
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
         do {
-            let receipt = try await owner.call([
-                "operation": intent.delivery.operation, "client_id": intent.delivery.clientID,
-                "created_at": intent.delivery.createdAt, "account": account,
-                "recipient": intent.delivery.recipient, "confirmed_recipient": intent.confirmedRecipient
-            ], binary: .voice(intent.voice))
+            let receipt = try await owner.call({ () -> [String: Any] in
+                var control: [String: Any] = [
+                    "operation": intent.delivery.operation, "client_id": intent.delivery.clientID,
+                    "created_at": intent.delivery.createdAt, "account": account,
+                    "recipient": intent.delivery.recipient, "confirmed_recipient": intent.confirmedRecipient
+                ]
+                if let qid = intent.quoteServerID, !qid.isEmpty, let qts = intent.quoteCreatedAt, qts > 0 {
+                    control["quote_server_id"] = qid
+                    control["quote_created_at"] = qts
+                }
+                return control
+            }(), binary: .voice(intent.voice))
             switch receipt.kind {
             case "accepted": return receipt.serverID.map(TextSubmissionOutcome.accepted) ?? .needsReview
             case "rejected": return .rejected
@@ -3048,11 +3064,18 @@ extension NativeWorkspace {
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
         do {
-            let receipt = try await owner.call([
-                "operation": intent.delivery.operation, "client_id": intent.delivery.clientID,
-                "created_at": intent.delivery.createdAt, "account": account,
-                "recipient": intent.delivery.recipient, "confirmed_recipient": intent.confirmedRecipient
-            ], binary: .sticker(intent.sticker))
+            let receipt = try await owner.call({ () -> [String: Any] in
+                var control: [String: Any] = [
+                    "operation": intent.delivery.operation, "client_id": intent.delivery.clientID,
+                    "created_at": intent.delivery.createdAt, "account": account,
+                    "recipient": intent.delivery.recipient, "confirmed_recipient": intent.confirmedRecipient
+                ]
+                if let qid = intent.quoteServerID, !qid.isEmpty, let qts = intent.quoteCreatedAt, qts > 0 {
+                    control["quote_server_id"] = qid
+                    control["quote_created_at"] = qts
+                }
+                return control
+            }(), binary: .sticker(intent.sticker))
             switch receipt.kind {
             case "accepted": return receipt.serverID.map(TextSubmissionOutcome.accepted) ?? .needsReview
             case "rejected": return .rejected

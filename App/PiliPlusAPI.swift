@@ -11,9 +11,42 @@ struct PiliCredentials: Codable, Equatable, Sendable {
     var dedeUserID: String = ""
     var buvid3: String = ""
     var buvid4: String = ""
+    var accessKey: String = ""
+    var refreshToken: String = ""
 
     var isLoggedIn: Bool {
         !sessdata.isEmpty && !biliJct.isEmpty
+    }
+
+    init() {}
+
+    init(
+        sessdata: String = "",
+        biliJct: String = "",
+        dedeUserID: String = "",
+        buvid3: String = "",
+        buvid4: String = "",
+        accessKey: String = "",
+        refreshToken: String = ""
+    ) {
+        self.sessdata = sessdata
+        self.biliJct = biliJct
+        self.dedeUserID = dedeUserID
+        self.buvid3 = buvid3
+        self.buvid4 = buvid4
+        self.accessKey = accessKey
+        self.refreshToken = refreshToken
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessdata = try c.decodeIfPresent(String.self, forKey: .sessdata) ?? ""
+        biliJct = try c.decodeIfPresent(String.self, forKey: .biliJct) ?? ""
+        dedeUserID = try c.decodeIfPresent(String.self, forKey: .dedeUserID) ?? ""
+        buvid3 = try c.decodeIfPresent(String.self, forKey: .buvid3) ?? ""
+        buvid4 = try c.decodeIfPresent(String.self, forKey: .buvid4) ?? ""
+        accessKey = try c.decodeIfPresent(String.self, forKey: .accessKey) ?? ""
+        refreshToken = try c.decodeIfPresent(String.self, forKey: .refreshToken) ?? ""
     }
 
     func cookieHeader(includeAuth: Bool) -> String {
@@ -40,6 +73,8 @@ final class PiliPlusCredentialStore: @unchecked Sendable {
     private let incognitoKey = "litetalk.piliplus.incognitoPlay"
     private let preferredQnKey = "litetalk.piliplus.preferredQn"
     private let danmakuEnabledKey = "litetalk.piliplus.danmakuEnabled"
+    private let scopeBindingPrefix = "litetalk.piliplus.scopeBinding."
+    private let savedAccountsKey = "litetalk.piliplus.accounts.v1"
 
     private init() {}
 
@@ -83,6 +118,8 @@ final class PiliPlusCredentialStore: @unchecked Sendable {
         creds.sessdata = ""
         creds.biliJct = ""
         creds.dedeUserID = ""
+        creds.accessKey = ""
+        creds.refreshToken = ""
         saveCredentials(creds)
     }
 
@@ -110,6 +147,39 @@ final class PiliPlusCredentialStore: @unchecked Sendable {
             return defaults.bool(forKey: danmakuEnabledKey)
         }
         set { defaults.set(newValue, forKey: danmakuEnabledKey) }
+    }
+
+    func scopeBindingRaw(for scope: PiliAccountScope) -> String {
+        defaults.string(forKey: scopeBindingPrefix + scope.rawValue) ?? ""
+    }
+
+    func setScopeBindingRaw(_ value: String, for scope: PiliAccountScope) {
+        if value.isEmpty {
+            defaults.removeObject(forKey: scopeBindingPrefix + scope.rawValue)
+        } else {
+            defaults.set(value, forKey: scopeBindingPrefix + scope.rawValue)
+        }
+    }
+
+    func scopedCredentials(for scope: PiliAccountScope, main: PiliCredentials) -> (creds: PiliCredentials, allowAuth: Bool) {
+        guard scope != .main else { return (main, true) }
+        let binding = scopeBindingRaw(for: scope)
+        if binding == "anonymous" {
+            var anon = main
+            anon.sessdata = ""
+            anon.biliJct = ""
+            anon.dedeUserID = ""
+            anon.accessKey = ""
+            anon.refreshToken = ""
+            return (anon, false)
+        }
+        if let mid = Int(binding),
+           let data = defaults.data(forKey: savedAccountsKey),
+           let saved = try? JSONDecoder().decode([PiliSavedAccount].self, from: data),
+           let match = saved.first(where: { $0.mid == mid }) {
+            return (match.credentials, true)
+        }
+        return (main, true)
     }
 }
 
@@ -149,19 +219,43 @@ actor PiliPlusAPIClient {
         27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
     ]
 
-    let session: URLSession
+    var session: URLSession
     var credentials: PiliCredentials
     private var cachedMixinKey: String?
     private var mixinKeyDay: Int = -1
     private var buvidFetched = false
 
     private init() {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 18
-        cfg.timeoutIntervalForResource = 35
-        cfg.httpShouldSetCookies = false
-        self.session = URLSession(configuration: cfg)
+        self.session = Self.makeConfiguredSession()
         self.credentials = PiliPlusCredentialStore.shared.loadCredentials()
+    }
+
+    private static func makeConfiguredSession() -> URLSession {
+        let cfg = URLSessionConfiguration.default
+        let timeout = TimeInterval(max(5, PiliRuntimeConfigCache.shared.networkTimeoutSeconds))
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = max(30, timeout * 2)
+        cfg.httpShouldSetCookies = false
+        let proxyRaw = PiliRuntimeConfigCache.shared.customProxyHostPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !proxyRaw.isEmpty {
+            let parts = proxyRaw.split(separator: ":", maxSplits: 1)
+            if parts.count == 2, let port = Int(parts[1]) {
+                let host = String(parts[0])
+                cfg.connectionProxyDictionary = [
+                    "HTTPEnable": 1,
+                    "HTTPProxy": host,
+                    "HTTPPort": port,
+                    "HTTPSEnable": 1,
+                    "HTTPSProxy": host,
+                    "HTTPSPort": port,
+                ]
+            }
+        }
+        return URLSession(configuration: cfg)
+    }
+
+    func reloadNetworkSession() {
+        session = Self.makeConfiguredSession()
     }
 
     func currentCredentials() -> PiliCredentials {
@@ -173,10 +267,41 @@ actor PiliPlusAPIClient {
     }
 
     func logout() {
+        let jct = credentials.biliJct
+        let cookie = credentials.cookieHeader(includeAuth: true)
+        if !jct.isEmpty && !cookie.isEmpty {
+            Task {
+                await Self.sendRemoteLogout(csrf: jct, cookie: cookie, session: session)
+            }
+        }
         PiliPlusCredentialStore.shared.clearAuth()
         credentials = PiliPlusCredentialStore.shared.loadCredentials()
         cachedMixinKey = nil
         mixinKeyDay = -1
+    }
+
+    func logoutRemoteAndClear() async {
+        let jct = credentials.biliJct
+        let cookie = credentials.cookieHeader(includeAuth: true)
+        if !jct.isEmpty && !cookie.isEmpty {
+            await Self.sendRemoteLogout(csrf: jct, cookie: cookie, session: session)
+        }
+        PiliPlusCredentialStore.shared.clearAuth()
+        credentials = PiliPlusCredentialStore.shared.loadCredentials()
+        cachedMixinKey = nil
+        mixinKeyDay = -1
+    }
+
+    private static func sendRemoteLogout(csrf: String, cookie: String, session: URLSession) async {
+        guard let url = URL(string: "https://passport.bilibili.com/login/exit/v2") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        req.httpBody = Data("biliCSRF=\(Self.wbiEncodeComponent(csrf))".utf8)
+        _ = try? await session.data(for: req)
     }
 
     func switchCredentials(_ next: PiliCredentials) async throws -> PiliAccountSession {
@@ -217,6 +342,17 @@ actor PiliPlusAPIClient {
     // MARK: - SPI / WBI
 
     func ensureBuvidIfNeeded() async {
+        let overrideBuvid = PiliRuntimeConfigCache.shared.customBuvid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !overrideBuvid.isEmpty {
+            if credentials.buvid3 != overrideBuvid {
+                var updated = credentials
+                updated.buvid3 = overrideBuvid
+                credentials = updated
+                PiliPlusCredentialStore.shared.saveCredentials(updated)
+            }
+            buvidFetched = true
+            return
+        }
         if buvidFetched, !credentials.buvid3.isEmpty { return }
         buvidFetched = true
         guard credentials.buvid3.isEmpty else { return }
@@ -291,6 +427,19 @@ actor PiliPlusAPIClient {
 
     // MARK: - HTTP Core
 
+    private func resolvedScope(for baseURL: String) -> PiliAccountScope {
+        if baseURL.contains("/feed/rcmd") || baseURL.contains("/x/v2/feed/index") {
+            return .recommend
+        }
+        if baseURL.contains("/x/player/wbi/playurl") || baseURL.contains("/x/player/playurl") || baseURL.contains("/x/web-interface/view/detail") {
+            return .video
+        }
+        if baseURL.contains("/x/polymer/web-dynamic/") {
+            return .dynamics
+        }
+        return .main
+    }
+
     func rawGetJSON(
         _ baseURL: String,
         query: [String: String] = [:],
@@ -307,12 +456,52 @@ actor PiliPlusAPIClient {
         req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(Self.referer, forHTTPHeaderField: "Referer")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let effectiveAuth = includeAuth && !PiliPlusCredentialStore.shared.guestMode
-        let cookie = credentials.cookieHeader(includeAuth: effectiveAuth)
+        let scope = resolvedScope(for: baseURL)
+        let scoped = PiliPlusCredentialStore.shared.scopedCredentials(for: scope, main: credentials)
+        let anonRcmd = PiliRuntimeConfigCache.shared.anonymousForRecommend && scope == .recommend
+        let effectiveAuth = includeAuth && scoped.allowAuth && !PiliPlusCredentialStore.shared.guestMode && !anonRcmd
+        var activeCreds = scoped.creds
+        let customBuvid = PiliRuntimeConfigCache.shared.customBuvid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !customBuvid.isEmpty { activeCreds.buvid3 = customBuvid }
+        let cookie = activeCreds.cookieHeader(includeAuth: effectiveAuth)
         if !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
-        let (data, _) = try await session.data(for: req)
+        if PiliRuntimeConfigCache.shared.freeFlowSupport {
+            req.setValue("1", forHTTPHeaderField: "X-Free-Flow")
+        }
+
+        let maxRetries = max(0, min(5, PiliRuntimeConfigCache.shared.networkRetryCount))
+        let retryDelay = max(0.2, PiliRuntimeConfigCache.shared.networkRetryDelaySeconds)
+        var lastError: Error?
+        var responseData: Data?
+        for attempt in 0...maxRetries {
+            do {
+                let (data, _) = try await session.data(for: req)
+                responseData = data
+                break
+            } catch {
+                lastError = error
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || attempt == maxRetries {
+                    throw error
+                }
+                if PiliRuntimeConfigCache.shared.enableRuntimeLog {
+                    let msg = "GET 重试(\(attempt + 1)/\(maxRetries)) \(url.path): \(error.localizedDescription)"
+                    await MainActor.run { PiliLogStore.shared.log(.warn, category: "Network", msg) }
+                }
+                try? await Task.sleep(for: .seconds(retryDelay))
+            }
+        }
+        guard let data = responseData else { throw lastError ?? PiliAPIError.decodeFailed }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw PiliAPIError.decodeFailed
+        }
+        let code = obj["code"] as? Int ?? 0
+        if code == -352, let voucher = (obj["data"] as? [String: Any])?["v_voucher"] as? String, !voucher.isEmpty {
+            await MainActor.run { PiliGaiaVgateCoordinator.shared.present(vVoucher: voucher) }
+        }
+        if PiliRuntimeConfigCache.shared.enableRuntimeLog && code != 0 {
+            let errText = (obj["message"] as? String) ?? ""
+            let msg = "GET \(url.path) code=\(code) \(errText)"
+            await MainActor.run { PiliLogStore.shared.log(.warn, category: "API", msg) }
         }
         return obj
     }
@@ -582,9 +771,10 @@ actor PiliPlusAPIClient {
               let streams = playurl["stream"] as? [[String: Any]] else {
             throw PiliAPIError.noPlayableStream
         }
-        // Prefer http_hls / m3u8 for native AVPlayer live playback
+        let preferFlv = PiliRuntimeConfigCache.shared.liveStreamFormatRaw == "flv"
         let ordered = streams.sorted { a, _ in
-            (a["protocol_name"] as? String) == "http_hls"
+            let proto = (a["protocol_name"] as? String) ?? ""
+            return preferFlv ? (proto == "http_stream") : (proto == "http_hls")
         }
         for s in ordered {
             guard let formats = s["format"] as? [[String: Any]] else { continue }
@@ -638,35 +828,6 @@ actor PiliPlusAPIClient {
                 firstCid: firstEp?["cid"] as? Int ?? 0
             )
         }
-    }
-
-    func fetchSeasonFirstEpisode(seasonId: Int) async throws -> PiliVideoItem {
-        let data = try await getData(
-            "https://api.bilibili.com/pgc/view/web/season",
-            query: ["season_id": String(seasonId)]
-        )
-        guard let dict = data as? [String: Any],
-              let episodes = dict["episodes"] as? [[String: Any]],
-              let ep = episodes.first else {
-            throw PiliAPIError.decodeFailed
-        }
-        let pages = episodes.enumerated().compactMap { idx, row -> PiliVideoPage? in
-            guard let cid = row["cid"] as? Int else { return nil }
-            let title = (row["long_title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? (row["title"] as? String) ?? "第\(idx + 1)集"
-            return PiliVideoPage(cid: cid, page: idx + 1, part: title, duration: (row["duration"] as? Int ?? 0) / 1000)
-        }
-        return PiliVideoItem(
-            aid: ep["aid"] as? Int ?? 0,
-            bvid: (ep["bvid"] as? String) ?? "",
-            cid: ep["cid"] as? Int ?? 0,
-            title: (dict["season_title"] as? String) ?? (dict["title"] as? String) ?? "",
-            desc: (dict["evaluate"] as? String) ?? "",
-            coverURL: PiliFormat.httpsURL((dict["cover"] as? String) ?? ""),
-            authorName: "番剧正片",
-            durationSeconds: (ep["duration"] as? Int ?? 0) / 1000,
-            pages: pages
-        )
     }
 
     // MARK: - Search
@@ -814,6 +975,7 @@ actor PiliPlusAPIClient {
         let tags = tagsRaw.compactMap { $0["tag_name"] as? String }
         let relatedRaw = (root["Related"] as? [[String: Any]]) ?? []
         let related = relatedRaw.compactMap(Self.parseArchiveVideo)
+        let argueMsg = ((view["argue_info"] as? [String: Any])?["argue_msg"] as? String) ?? ""
 
         var liked = false
         var coined = false
@@ -835,19 +997,24 @@ actor PiliPlusAPIClient {
             liked: liked,
             coined: coined,
             favored: favored,
-            following: following
+            following: following,
+            argueMsg: argueMsg
         )
     }
 
     func fetchVideoPlayStream(bvid: String, aid: Int, cid: Int, qn: Int = 80) async throws -> PiliPlayStream {
         let incognito = PiliPlusCredentialStore.shared.incognitoPlay
+        let noLogin1080 = !credentials.isLoggedIn && PiliRuntimeConfigCache.shared.noLogin1080P
+        let effectiveQn = noLogin1080 ? max(qn, 80) : qn
         var query: [String: String] = [
             "cid": String(cid),
-            "qn": String(qn),
+            "qn": String(effectiveQn),
             "fnval": "1",
             "fnver": "0",
             "fourk": "1",
         ]
+        if noLogin1080 { query["try_look"] = "1" }
+        if PiliRuntimeConfigCache.shared.freeFlowSupport { query["platform"] = "pc" }
         if !bvid.isEmpty { query["bvid"] = bvid }
         else { query["aid"] = String(aid) }
 
@@ -857,7 +1024,7 @@ actor PiliPlusAPIClient {
             wbi: true,
             includeAuth: !incognito
         ),
-           let parsed = parsePlayURLResponse(data, requestedQn: qn) {
+           let parsed = parsePlayURLResponse(data, requestedQn: effectiveQn) {
             return parsed
         }
 
@@ -985,25 +1152,6 @@ actor PiliPlusAPIClient {
         )
     }
 
-    func fetchReplies(oid: Int64, sort: Int = 1, page: Int = 1) async throws -> [PiliReplyItem] {
-        // sort: 1 = time, 2 = hot
-        let data = try await getData(
-            "https://api.bilibili.com/x/v2/reply/wbi/main",
-            query: [
-                "type": "1",
-                "oid": String(oid),
-                "mode": sort == 1 ? "2" : "3",
-                "pn": String(max(1, page)),
-                "ps": "20",
-            ],
-            wbi: true
-        )
-        guard let dict = data as? [String: Any], let replies = dict["replies"] as? [[String: Any]] else {
-            return []
-        }
-        return replies.compactMap(Self.parseReply)
-    }
-
     func fetchSubReplies(oid: Int64, root: Int64, page: Int = 1) async throws -> [PiliReplyItem] {
         let data = try await getData(
             "https://api.bilibili.com/x/v2/reply/reply",
@@ -1127,19 +1275,6 @@ actor PiliPlusAPIClient {
         _ = try await postForm("https://api.bilibili.com/x/v2/history/toview/add", form: ["aid": String(aid)])
     }
 
-    func removeFromWatchLater(aid: Int) async throws {
-        _ = try await postForm("https://api.bilibili.com/x/v2/history/toview/del", form: ["aid": String(aid)])
-    }
-
-    func fetchWatchLater() async throws -> [PiliVideoItem] {
-        guard credentials.isLoggedIn else { throw PiliAPIError.loginRequired }
-        let data = try await getData("https://api.bilibili.com/x/v2/history/toview")
-        guard let dict = data as? [String: Any], let list = dict["list"] as? [[String: Any]] else {
-            return []
-        }
-        return list.compactMap(Self.parseArchiveVideo)
-    }
-
     func fetchHistory() async throws -> [PiliHistoryItem] {
         guard credentials.isLoggedIn else { throw PiliAPIError.loginRequired }
         let data = try await getData(
@@ -1168,7 +1303,8 @@ actor PiliPlusAPIClient {
             return PiliHistoryItem(
                 video: video,
                 progressSeconds: item["progress"] as? Int ?? 0,
-                viewAt: item["view_at"] as? TimeInterval ?? 0
+                viewAt: item["view_at"] as? TimeInterval ?? 0,
+                deviceType: hist?["dt"] as? Int ?? 2
             )
         }
     }
@@ -1214,37 +1350,6 @@ actor PiliPlusAPIClient {
             followingCount: stat["following"] as? Int ?? 0,
             isFollowing: info["is_followed"] as? Bool ?? false
         )
-    }
-
-    func fetchUserVideos(mid: Int, page: Int = 1) async throws -> [PiliVideoItem] {
-        let data = try await getData(
-            "https://api.bilibili.com/x/space/wbi/arc/search",
-            query: ["mid": String(mid), "pn": String(max(1, page)), "ps": "20", "order": "pubdate"],
-            wbi: true
-        )
-        guard let dict = data as? [String: Any],
-              let list = dict["list"] as? [String: Any],
-              let vlist = list["vlist"] as? [[String: Any]] else {
-            return []
-        }
-        return vlist.compactMap { item in
-            let aid = item["aid"] as? Int ?? 0
-            let bvid = (item["bvid"] as? String) ?? ""
-            guard aid > 0 || !bvid.isEmpty else { return nil }
-            return PiliVideoItem(
-                aid: aid,
-                bvid: bvid,
-                title: (item["title"] as? String) ?? "",
-                desc: (item["description"] as? String) ?? "",
-                coverURL: PiliFormat.httpsURL((item["pic"] as? String) ?? ""),
-                authorName: (item["author"] as? String) ?? "",
-                authorMid: item["mid"] as? Int ?? mid,
-                durationSeconds: Self.parseDurationString((item["length"] as? String) ?? ""),
-                viewCount: item["play"] as? Int ?? 0,
-                danmakuCount: item["video_review"] as? Int ?? 0,
-                pubDate: item["created"] as? TimeInterval ?? 0
-            )
-        }
     }
 
     // MARK: - Parsers
@@ -1334,6 +1439,19 @@ actor PiliPlusAPIClient {
         }
         let jumpURL = content?["jump_url"] as? [String: Any] ?? [:]
         let isGoods = jumpURL.keys.contains { $0.contains("mall.bilibili") || $0.contains("taobao") || $0.contains("jd.com") }
+        let upLiked = (item["up_action"] as? [String: Any])?["like"] as? Bool ?? false
+        let memberLevel = ((member?["level_info"] as? [String: Any])?["current_level"] as? Int) ?? 0
+        let fansDetail = member?["fans_detail"] as? [String: Any]
+        let medalName = (fansDetail?["medal_name"] as? String) ?? ""
+        let medalLevel = (fansDetail?["level"] as? Int) ?? 0
+        var emoteMap: [String: String] = [:]
+        if let rawEmotes = content?["emote"] as? [String: [String: Any]] {
+            for (k, v) in rawEmotes {
+                if let url = v["url"] as? String, !url.isEmpty {
+                    emoteMap[k] = PiliFormat.httpsURL(url)
+                }
+            }
+        }
         return PiliReplyItem(
             rpid: rpid,
             oid: oid,
@@ -1348,7 +1466,12 @@ actor PiliPlusAPIClient {
             subReplyCount: item["rcount"] as? Int ?? subs.count,
             subReplies: subs,
             pictures: pics,
-            isGoods: isGoods
+            isGoods: isGoods,
+            upLiked: upLiked,
+            memberLevel: memberLevel,
+            medalName: medalName,
+            medalLevel: medalLevel,
+            emoteMap: emoteMap
         )
     }
 
