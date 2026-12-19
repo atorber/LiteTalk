@@ -1,0 +1,167 @@
+package dev.agentwechat.litetalk.native
+
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+
+/** One native owner. Calls serialize, cancellation can interrupt an in-flight call. */
+class RustSession private constructor(private var handle: Long) : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+    private val calls = java.util.concurrent.locks.ReentrantLock()
+    // Cancellation and calls may coexist. Free requires the exclusive lock.
+    private val lifetime = ReentrantReadWriteLock()
+
+    suspend fun call(request: JSONObject): JSONObject {
+        val bytes = request.toString().toByteArray(Charsets.UTF_8)
+        require(bytes.size <= 2 * 1024 * 1024) { "Request too large" }
+        return withContext(Dispatchers.IO) {
+            calls.lock()
+            try {
+                lifetime.read {
+                    check(!closed.get()) { "Session closed" }
+                    val reply = XmNative.sessionCall(handle, bytes)
+                        ?: error("Native session returned no reply")
+                    JSONObject(String(reply, Charsets.UTF_8))
+                }
+            } finally {
+                calls.unlock()
+            }
+        }
+    }
+
+    class TimedOut : Exception("Native call timed out")
+
+    fun setForeground(active: Boolean): Long = lifetime.read {
+        check(!closed.get()) { "Session closed" }
+        XmNative.sessionForeground(handle, active)
+    }
+
+    /** Borrow the pointer only while native work holds the lifetime lock. */
+    internal suspend fun fetchMediaInto(
+        control: ByteArray, fd: Int, transfer: MediaNative.Transfer, kind: Int
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            MediaNative.fetchInto(handle, control, fd, transfer.id, kind)
+        }
+    }
+
+    internal suspend fun fetchFileIntoBounded(
+        control: ByteArray, fd: Int, transfer: MediaNative.Transfer, maximum: Long
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        require(maximum in 1..32L * 1024 * 1024)
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            MediaNative.fetchFileBounded(handle, control, fd, transfer.id, maximum)
+        }
+    }
+
+    internal suspend fun fetchMediaPreview(
+        control: ByteArray, transfer: MediaNative.Transfer, kind: Int, maximum: Int
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            MediaNative.fetchPreview(handle, control, transfer.id, kind, maximum)
+        }
+    }
+
+    /**
+     * A blocking JNI call cannot be interrupted by coroutine cancellation, so
+     * the deadline closes the session, which revokes the in-flight native call.
+     * The session is unusable afterwards.
+     */
+    suspend fun call(request: JSONObject, timeoutMillis: Long): JSONObject = coroutineScope {
+        require(timeoutMillis > 0) { "Timeout must be positive" }
+        val timedOut = AtomicBoolean(false)
+        val watchdog = launch(Dispatchers.IO) {
+            delay(timeoutMillis)
+            timedOut.set(true)
+            close()
+        }
+        try {
+            val reply = call(request)
+            if (timedOut.get()) throw TimedOut()
+            reply
+        } catch (failure: Exception) {
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+            throw if (timedOut.get()) TimedOut() else failure
+        } finally {
+            watchdog.cancel()
+        }
+    }
+
+    /** Revoke promptly, then release off the UI thread after the last call drains. */
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        lifetime.read { XmNative.sessionCancel(handle) }
+        cleanup.execute {
+            lifetime.write {
+                XmNative.sessionFree(handle)
+                handle = 0
+            }
+        }
+    }
+
+    companion object {
+        private val cleanup = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "litetalk-session-cleanup").apply { isDaemon = true }
+        }
+
+        /** DNS preparation creates a transient device; it does not request a QR or log in. */
+        suspend fun discover(installation: ByteArray): RustSession {
+            require(installation.size == 16)
+            // Return through withContext can be cancelled after allocating the handle.
+            // Retain it here so that cancellation cannot leak native ownership.
+            var created: RustSession? = null
+            try {
+                return withContext(Dispatchers.IO) {
+                    val bytes = XmNative.prepareDiscovery()
+                        ?: error("Direct route preparation unavailable")
+                    val envelope = JSONObject(String(bytes, Charsets.UTF_8))
+                    check(envelope.optString("kind") == "direct_profile") {
+                        "Direct route preparation failed"
+                    }
+                    val profile = Base64.decode(envelope.getString("profile"), Base64.DEFAULT)
+                    val handle = XmNative.sessionNewDiscovery(profile, installation)
+                    check(handle != 0L) { "Invalid discovery profile" }
+                    RustSession(handle).also { created = it }
+                }
+            } catch (failure: Throwable) {
+                created?.close()
+                throw failure
+            }
+        }
+
+        /**
+         * Reopen an accepted account from its saved route. [route] may be
+         * refreshed later; [vault] must stay the bytes that located the slot
+         * `accept_discovered` wrote. Neither the network nor Keystore is
+         * touched here.
+         */
+        suspend fun reopen(route: ByteArray, vault: ByteArray, installation: ByteArray): RustSession {
+            require(installation.size == 16)
+            require(route.isNotEmpty() && route.size <= 16 * 1024)
+            require(vault.isNotEmpty() && vault.size <= 16 * 1024)
+            var created: RustSession? = null
+            try {
+                return withContext(Dispatchers.IO) {
+                    val handle = XmNative.sessionNewDirectRoute(route, vault, installation)
+                    check(handle != 0L) { "Saved route was rejected" }
+                    RustSession(handle).also { created = it }
+                }
+            } catch (failure: Throwable) {
+                created?.close()
+                throw failure
+            }
+        }
+    }
+}

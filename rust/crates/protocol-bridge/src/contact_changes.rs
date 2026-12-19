@@ -133,7 +133,7 @@ mod tests {
         ];
         let batch = |key, commands| ContactSyncBatch {
             cursor: key,
-            continuation: vec![0, contact_sync::CONTACT_SELECTOR],
+            continuation: vec![0, 0x20004],
             commands,
             raw: vec![],
         };

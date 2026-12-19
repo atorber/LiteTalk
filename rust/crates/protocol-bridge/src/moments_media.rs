@@ -429,8 +429,7 @@ async fn fetch_comment_emoji(
         return Err(SessionError::Terminal.into());
     }
 
-    let valid_md5 =
-        emoji.md5.len() == 32 && emoji.md5.bytes().all(|b| b.is_ascii_hexdigit());
+    let valid_md5 = emoji.md5.len() == 32 && emoji.md5.bytes().all(|b| b.is_ascii_hexdigit());
     if valid_md5 {
         if let Ok(req) = wechat_protocol::custom_stickers::custom_sticker_metadata_request(
             std::slice::from_ref(&emoji.md5),
@@ -701,7 +700,9 @@ mod tests {
 
     #[test]
     fn comment_emoji_aes_decrypt_supports_zero_iv_and_ecb() {
-        use aes::cipher::{block_padding::Pkcs7, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit};
+        use aes::cipher::{
+            block_padding::Pkcs7, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
+        };
 
         let img = image::DynamicImage::new_rgb8(16, 16);
         let mut png = Cursor::new(Vec::new());

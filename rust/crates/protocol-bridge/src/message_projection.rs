@@ -1317,8 +1317,7 @@ fn web_link_view(
         let lyric = card_text(app, "songlyric", 8192);
         let mv_object_id = music_item.and_then(|n| card_text(n, "mvObjectId", 256));
         let mv_nonce_id = music_item.and_then(|n| card_text(n, "mvNonceId", 256));
-        let mv_maker_nickname =
-            music_item.and_then(|n| card_text(n, "mvMakerFinderNickname", 256));
+        let mv_maker_nickname = music_item.and_then(|n| card_text(n, "mvMakerFinderNickname", 256));
         let mv_operation_url = music_item
             .and_then(|n| card_text(n, "mvOperationUrl", 8192))
             .and_then(|v| canonical_web(&v));
@@ -1381,7 +1380,13 @@ pub(crate) fn link_card(message: &AddMessage, account: &str) -> Option<serde_jso
     let app = link_app(root)?;
     let subtype = field(app, "type")?.trim().parse::<u8>().ok()?;
     if matches!(subtype, 3..=5 | 76) {
-        return web_link_view(app, Some(root), subtype, false, message.content_text.as_deref());
+        return web_link_view(
+            app,
+            Some(root),
+            subtype,
+            false,
+            message.content_text.as_deref(),
+        );
     }
     let text = card_text;
     let (kind, node, title, url, duration, description_field, source_field) = match subtype {
@@ -1701,10 +1706,7 @@ pub(crate) fn media_group_from_doc(doc: &Document<'_>) -> Option<MediaGroupInfo>
     let group = child(ext, "groupinfo")?;
     let raw_id = field(group, "id")?;
     let id = raw_id.trim();
-    if id.is_empty()
-        || id.len() > 256
-        || id.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if id.is_empty() || id.len() > 256 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
     let group_type = field(group, "type")
@@ -1727,9 +1729,9 @@ pub(crate) fn format_ext_common_info_group_xml(
     anyhow::ensure!(
         !group_id.is_empty()
             && group_id.len() <= 256
-            && !group_id
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '&' | '"' | '\'')),
+            && !group_id.chars().any(|c| c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '<' | '>' | '&' | '"' | '\'')),
         "Invalid media group id"
     );
     anyhow::ensure!((2..=10_000).contains(&count), "Invalid media group count");
@@ -2194,8 +2196,7 @@ mod tests {
         assert_eq!(vid_info, img_info);
 
         let room_body = format!("member1:\n{img_xml}");
-        let room_pkt =
-            crate::fixture_message_kind("room@chatroom", "self", &room_body, 33, 3, 3);
+        let room_pkt = crate::fixture_message_kind("room@chatroom", "self", &room_body, 33, 3, 3);
         let room_info = media_group_from_packet(&room_pkt, "self").expect("room groupinfo");
         assert_eq!(room_info, img_info);
 

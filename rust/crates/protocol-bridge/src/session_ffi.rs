@@ -1117,6 +1117,13 @@ enum Request {
     ResumeCompletedFile {
         intent: DiskFileSubmissionInput,
     },
+    SendTyping {
+        generation: u64,
+        thread: String,
+        active: bool,
+        #[serde(default)]
+        mode: Option<String>,
+    },
 }
 
 enum SessionState {
@@ -1783,6 +1790,16 @@ impl XMNativeSession {
         file: std::fs::File,
         allowed: Arc<AtomicBool>,
     ) -> Value {
+        self.fetch_file_into_with_cap(input, file, allowed, None)
+    }
+
+    fn fetch_file_into_with_cap(
+        &self,
+        input: FileLookupInput,
+        file: std::fs::File,
+        allowed: Arc<AtomicBool>,
+        maximum: Option<u64>,
+    ) -> Value {
         if tokio::runtime::Handle::try_current().is_ok()
             || !self.is_allowed()
             || !allowed.load(Ordering::Acquire)
@@ -1807,14 +1824,35 @@ impl XMNativeSession {
                 Err(error) => return session_problem(error),
             }
         };
-        let outcome = self.runtime.block_on(media_session.download_file_into(
-            &input.thread,
-            &input.server_id,
-            &packet,
-            file,
-            self.allowed.clone(),
-            allowed.clone(),
-        ));
+        let outcome = self.runtime.block_on(async {
+            match maximum {
+                Some(cap) => {
+                    media_session
+                        .download_file_into_bounded(
+                            &input.thread,
+                            &input.server_id,
+                            &packet,
+                            file,
+                            self.allowed.clone(),
+                            allowed.clone(),
+                            cap,
+                        )
+                        .await
+                }
+                None => {
+                    media_session
+                        .download_file_into(
+                            &input.thread,
+                            &input.server_id,
+                            &packet,
+                            file,
+                            self.allowed.clone(),
+                            allowed.clone(),
+                        )
+                        .await
+                }
+            }
+        });
         if !self.is_allowed() || !allowed.load(Ordering::Acquire) {
             return problem("cancelled");
         }
@@ -3553,7 +3591,9 @@ impl XMNativeSession {
                         let restored = session
                             .restore_moments_record(&id, &plain)
                             .map_err(|_| anyhow::anyhow!("Invalid archive record"))?;
-                        Ok(json!({"kind":"moments_restored","account":session.moments_account(),"momentPost":restored}))
+                        Ok(
+                            json!({"kind":"moments_restored","account":session.moments_account(),"momentPost":restored}),
+                        )
                     } else {
                         let plain = zeroize::Zeroizing::new(
                             session
@@ -4221,9 +4261,8 @@ impl XMNativeSession {
                 let SessionState::Active(session) = &*state else {
                     return problem("invalid_state");
                 };
-                let mut req = wechat_ext_compat::webview_a8key::WebA8KeyRequest::new(
-                    url, scene, reason,
-                );
+                let mut req =
+                    wechat_ext_compat::webview_a8key::WebA8KeyRequest::new(url, scene, reason);
                 req.friend_username = friend_username.filter(|v| !v.is_empty());
                 req.referer = referer.filter(|v| !v.is_empty());
                 if let Some(encoded) = cookie_base64.filter(|v| !v.is_empty()) {
@@ -4774,6 +4813,55 @@ impl XMNativeSession {
                 // A correlated receipt must be returned even if cancellation
                 // came after transport handoff. The outbox can still record it.
                 delivery_result(result)
+            }
+            Request::SendTyping {
+                generation,
+                thread,
+                active,
+                mode,
+            } => {
+                use wechat_protocol::typing::TypingStatus;
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return json!({"kind":"typing","typing":{"status":"not_connected"}});
+                };
+                let status = match (mode.as_deref(), active) {
+                    (None | Some("typing"), true) => TypingStatus::Typing,
+                    (None | Some("typing"), false) => TypingStatus::StopTyping,
+                    (Some("recording"), true) => TypingStatus::Recording,
+                    (Some("recording"), false) => TypingStatus::StopRecording,
+                    _ => return problem("invalid_request"),
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return json!({"kind":"typing","typing":{"status":"not_connected"}});
+                };
+                let own = session.expected_account().to_owned();
+                if thread.is_empty()
+                    || thread == own
+                    || thread.contains('@')
+                    || thread.starts_with("gh_")
+                    || wechat_ext_compat::peer_identity::is_builtin_peer(&thread)
+                    || wechat_protocol::ordinary_identity(&thread).is_err()
+                {
+                    return json!({"kind":"typing","typing":{"status":"unsupported"}});
+                }
+                let dirty = self.foreground.take_typing_tickets_dirty(generation);
+                let ticket = match self.runtime.block_on(session.ensure_typing_ticket(
+                    &thread,
+                    dirty,
+                    self.allowed.clone(),
+                )) {
+                    Ok(Some(ticket)) if scope.load(Ordering::Acquire) => ticket,
+                    Ok(None) => return json!({"kind":"typing","typing":{"status":"no_ticket"}}),
+                    _ => return json!({"kind":"typing","typing":{"status":"not_connected"}}),
+                };
+                let sent = self
+                    .runtime
+                    .block_on(
+                        self.foreground
+                            .send_typing(generation, status, thread, ticket),
+                    )
+                    .is_ok();
+                json!({"kind":"typing","typing":{"status": if sent { "sent" } else { "not_connected" }}})
             }
         }
     }
@@ -5720,6 +5808,51 @@ pub unsafe extern "C" fn xm_session_fetch_file_into(
     envelope(crate::native_transport::with_media_downlink(
         &transfer.1,
         || handle.fetch_file_into(request, std::fs::File::from(owned), transfer.0.clone()),
+    ))
+}
+
+/// Bounded explicit Android file read; existing file ABI remains unchanged.
+/// # Safety
+/// Same live-pointer/private-FD contract as xm_session_fetch_file_into.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_fetch_file_into_bounded(
+    handle: *const XMNativeSession,
+    control: *const u8,
+    len: usize,
+    fd: i32,
+    transfer: *const XMFileTransfer,
+    maximum: u64,
+) -> XMNativeReply {
+    if maximum == 0 || maximum > 32 * 1024 * 1024 || fd < 0 {
+        return envelope(problem("invalid_request"));
+    }
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return envelope(problem("invalid_handle"));
+    };
+    let Some(transfer) = (unsafe { transfer.as_ref() }) else {
+        return envelope(problem("invalid_request"));
+    };
+    let Some(request) = (unsafe { checked_bytes(control, len, MAX_REQUEST) })
+        .and_then(|bytes| serde_json::from_slice::<FileLookupInput>(bytes).ok())
+    else {
+        return envelope(problem("invalid_request"));
+    };
+    if !transfer.0.load(Ordering::Acquire) {
+        return envelope(problem("cancelled"));
+    }
+    let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
+        return envelope(problem("invalid_request"));
+    };
+    envelope(crate::native_transport::with_media_downlink(
+        &transfer.1,
+        || {
+            handle.fetch_file_into_with_cap(
+                request,
+                owned.into(),
+                transfer.0.clone(),
+                Some(maximum),
+            )
+        },
     ))
 }
 

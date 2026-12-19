@@ -14,6 +14,21 @@ object XmNative {
         System.loadLibrary("xiaomei")
     }
 
+    @JvmStatic external fun prepareDiscovery(): ByteArray?
+    @JvmStatic external fun sessionNewDiscovery(profile: ByteArray, installation: ByteArray): Long
+
+    /** Saved-route session: refreshable [route], original [vault] slot binding. */
+    @JvmStatic
+    external fun sessionNewDirectRoute(route: ByteArray, vault: ByteArray, installation: ByteArray): Long
+
+    @JvmStatic external fun sessionCall(handle: Long, request: ByteArray): ByteArray?
+    @JvmStatic external fun sessionCancel(handle: Long)
+    @JvmStatic external fun sessionFree(handle: Long)
+    @JvmStatic external fun sessionForeground(handle: Long, active: Boolean): Long
+
+    /** Correlation ID from the same canonical UUID algorithm used by iOS. */
+    @JvmStatic external fun textClientId(operation: ByteArray): Long
+
     /** 1 when the bounded loopback transport check passes, 0 otherwise. */
     @JvmStatic
     external fun loopbackCheck(): Int

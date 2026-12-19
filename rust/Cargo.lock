@@ -299,6 +299,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "des"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -368,7 +377,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1246,7 +1255,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1423,7 +1432,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1677,7 +1686,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1884,6 +1893,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
+name = "uuid"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1990,8 +2005,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-calls"
-version = "4.0.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=90baeb1002cf9ec213f9c27367e248b13fab45de#90baeb1002cf9ec213f9c27367e248b13fab45de"
+version = "4.12.0"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=2b705fa845b7f42f24e66da044a63b9058e6a425#2b705fa845b7f42f24e66da044a63b9058e6a425"
 dependencies = [
  "anyhow",
  "opusic-c",
@@ -2099,8 +2114,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-media"
-version = "4.0.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=90baeb1002cf9ec213f9c27367e248b13fab45de#90baeb1002cf9ec213f9c27367e248b13fab45de"
+version = "4.12.0"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=2b705fa845b7f42f24e66da044a63b9058e6a425#2b705fa845b7f42f24e66da044a63b9058e6a425"
 dependencies = [
  "anyhow",
  "gif",
@@ -2118,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "wechat-platform"
-version = "4.0.0"
+version = "4.12.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -2126,8 +2141,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-protocol"
-version = "4.0.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=90baeb1002cf9ec213f9c27367e248b13fab45de#90baeb1002cf9ec213f9c27367e248b13fab45de"
+version = "4.12.0"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=2b705fa845b7f42f24e66da044a63b9058e6a425#2b705fa845b7f42f24e66da044a63b9058e6a425"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2136,6 +2151,7 @@ dependencies = [
  "cbc",
  "cc",
  "chacha20 0.9.1",
+ "des",
  "digest",
  "flate2",
  "getrandom 0.4.3",
@@ -2152,12 +2168,16 @@ dependencies = [
  "reqwest",
  "roxmltree",
  "rsa",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "url",
+ "uuid",
+ "webpki-roots",
  "wechat-media",
  "wechat-platform",
  "zeroize",

@@ -1,0 +1,1139 @@
+package dev.agentwechat.litetalk.workspace
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import dev.agentwechat.litetalk.chat.ChatRow
+import dev.agentwechat.litetalk.chat.ChatRequests
+import dev.agentwechat.litetalk.chat.QuoteTarget
+import dev.agentwechat.litetalk.chat.hasFileAttachment
+import dev.agentwechat.litetalk.chat.hasPreviewAttachment
+import dev.agentwechat.litetalk.chat.isCanonicalServerID
+import dev.agentwechat.litetalk.chat.MediaViewerItems
+import dev.agentwechat.litetalk.login.installationID
+import dev.agentwechat.litetalk.native.RustSession
+import dev.agentwechat.litetalk.native.XmNative
+import dev.agentwechat.litetalk.native.MediaReader
+import dev.agentwechat.litetalk.native.MediaNative
+import dev.agentwechat.litetalk.native.MessageFileReader
+import dev.agentwechat.litetalk.storage.MessageStore
+import dev.agentwechat.litetalk.contacts.ContactDirectoryStore
+import dev.agentwechat.litetalk.settings.AppPreferences
+import dev.agentwechat.litetalk.settings.AutoDownloadPolicy
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+internal sealed interface InboxState {
+    data object Idle : InboxState
+    data class Restoring(val account: String) : InboxState
+    data class Connected(val account: String, val threads: List<Conversation>, val loading: Boolean, val transport: String?) : InboxState
+    data class Paused(val account: String) : InboxState
+    data class Failed(val account: String, val message: String, val retryable: Boolean) : InboxState
+}
+
+internal class Conversation(
+    val id: String,
+    val preview: String,
+    val timestamp: Long,
+    val outgoing: Boolean,
+    val title: String = id,
+    /** 本机未读数（[MessageStore.conversations] 已算好）；0 表示没有未读。 */
+    val unreadCount: Int = 0,
+)
+
+/** One foreground connection; page data and its cursor commit together before publication. */
+internal class InboxController(context: Context, private val saved: SavedAccount) {
+    private val app = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val store = MessageStore(app, saved.account)
+    private val wire = Mutex()
+    private var operation: Job? = null
+    private var owner: RustSession? = null
+    private var generation = 0L
+    private var foreground = false
+    private var nativeGeneration = 0L
+    var connectionLease by mutableStateOf(0L)
+        private set
+    private var olderBoundary: MessageStore.MessagePosition? = null
+    private var selectionRevision = 0L
+    private val draftWrites = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private val draftCache = mutableMapOf<String, String>()
+    // The signal is conflated, but snapshots are merged per thread so one chat cannot erase another.
+    private val pendingDrafts = linkedMapOf<String, String>()
+    private var disposed = false
+    private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    var hasOlder by mutableStateOf(false)
+        private set
+    var draft by mutableStateOf("")
+        private set
+    private var messagesRevision = 0L
+    var state: InboxState by mutableStateOf(InboxState.Idle)
+        private set
+    var threads: List<Conversation> by mutableStateOf(emptyList())
+        private set
+    var selectedThread: String? by mutableStateOf(null)
+        private set
+    var targetMessageID: String? by mutableStateOf(null)
+        private set
+    var messages: List<ChatRow> by mutableStateOf(emptyList())
+        private set
+    var sending by mutableStateOf(false)
+        private set
+    var canSend by mutableStateOf(false)
+        private set
+    var notice: String? by mutableStateOf(null)
+        private set
+    /** 分类筛选（空 = 全部）；持久化在 [WorkspacePreferences]，只过滤显示，不改任何数据。 */
+    var filter by mutableStateOf(emptySet<ConversationCategory>())
+        private set
+    /** 置顶优先 + 分类筛选后的可见列表；界面只读它，不自己排序或过滤。 */
+    var visibleThreads by mutableStateOf(emptyList<Conversation>())
+        private set
+    /** 下拉刷新进行中：复用 [restore] 的同步循环，不新建任何网络请求。 */
+    var refreshing by mutableStateOf(false)
+        private set
+    /** 最近一次刷新失败的原因；列表不清空，界面显示可重试的错误行。 */
+    var refreshNotice by mutableStateOf<String?>(null)
+        private set
+    /** 最近一次置顶/免打扰操作的可读结果（失败原因或 stale 提示），成功后自动清空。 */
+    var preferenceNotice by mutableStateOf<String?>(null)
+        private set
+    private val workspacePreferences = WorkspacePreferences(app, saved.account)
+    private val preferenceEntries = mutableStateMapOf<String, ThreadPreferenceEntry>()
+    // open_thread_preferences 会占用服务端唯一的 proof 槽（thread_preferences.rs:162-215），
+    // 所以「open → edit」必须整体串行，读取偏好也要排在它后面。
+    private val preferenceWire = Mutex()
+    private var preferenceLoad: Job? = null
+    private var preferencesLoaded = false
+    private val refreshRequests = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private var refreshRequested = false
+    private var keepListOnFailure = false
+    private var businessKinds: Map<String, String> = emptyMap()
+    // 批量会话元数据（directory_names）与有界预取的在途任务；切换会话 / retire / dispose 时取消。
+    private var directoryLoad: Job? = null
+    // 一轮恢复（retire → restore 的一个 generation）只跑一次批量目录；-1 表示从未跑过。
+    private var directoryRound = -1L
+    private var prefetchJob: Job? = null
+    // 已尝试过预取的消息，键为「会话:消息」（消息 id 只在自己的会话里唯一）；只在同一个控制器
+    // 生命周期内去重，最多 [PREFETCH_SEEN_LIMIT] 条，超出就整体清空（宁可重试一次，也不无限涨）。
+    private val prefetchSeen = mutableSetOf<String>()
+    private val readReceipts = ReadReceiptLedger()
+
+    init {
+        preferenceEntries.putAll(workspacePreferences.readPreferences())
+        filter = workspacePreferences.readFilter()
+        persistenceScope.launch {
+            try {
+                for (signal in draftWrites) persistDraftSnapshots()
+            } finally {
+                withContext(NonCancellable) {
+                    scope.coroutineContext[Job]?.join()
+                    // Cancelled controller jobs may finish an already-started IO operation first.
+                    // Drain their final draft snapshots before releasing the shared store.
+                    persistDraftSnapshots()
+                    store.close()
+                }
+                persistenceScope.cancel()
+            }
+        }
+        scope.launch {
+            withContext(Dispatchers.IO) { store.recoverOutbox() }
+            publishLocal()
+        }
+    }
+
+    private suspend fun persistDraftSnapshots() {
+        val snapshot = synchronized(pendingDrafts) { pendingDrafts.toMap() }
+        for ((thread, text) in snapshot) {
+            try {
+                store.saveDraft(thread, text)
+                synchronized(pendingDrafts) {
+                    if (pendingDrafts[thread] == text) pendingDrafts.remove(thread)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Keep this thread pending for the next edit/wakeup or the final drain.
+                // A failed thread must not terminate persistence for the other chats.
+                withContext(Dispatchers.Main.immediate) {
+                    if (!disposed) notice = "草稿暂未保存到本机，请保留当前输入；后续编辑时会重试。"
+                }
+            }
+        }
+    }
+
+    fun setForeground(value: Boolean) {
+        if (foreground == value) return
+        foreground = value
+        if (!value) pause() else restore()
+    }
+
+    fun restore() {
+        val keepList = keepListOnFailure
+        keepListOnFailure = false
+        if (!foreground) return
+        if (owner != null && state is InboxState.Connected) return
+        if (operation?.isActive == true) return
+        retire()
+        val ticket = generation
+        state = InboxState.Restoring(saved.account)
+        operation = scope.launch {
+            var session: RustSession? = null
+            try {
+                publishLocal()
+                val installation = withContext(Dispatchers.IO) { installationID(app) }
+                session = RustSession.reopen(saved.profile, saved.vault, installation)
+                ensureActive()
+                if (generation != ticket) return@launch
+                owner = session
+                val cursor = withContext(Dispatchers.IO) { store.cursor() }
+                val resumed = checked(session, request("resume").put("cursor", cursor), 45_000)
+                require(resumed.optString("kind") == "connected" && resumed.optString("account") == saved.account)
+                nativeGeneration = session.setForeground(true)
+                check(nativeGeneration != 0L) { "Foreground permission unavailable" }
+                connectionLease++
+                var transport: String? = null
+                while (isActive && foreground && generation == ticket) {
+                    var more = true
+                    var pages = 0
+                    while (more && pages++ < 50) {
+                        wire.withLock {
+                            val before = withContext(Dispatchers.IO) { store.cursor() }
+                            val reply = checked(session, request("sync").put("cursor", before), 30_000)
+                            require(reply.optString("kind") == "page")
+                            val page = reply.getJSONObject("page")
+                            withContext(Dispatchers.IO) { store.applyPage(page, before) }
+                            transport = reply.optString("syncTransport").ifEmpty { null }
+                            more = page.optBoolean("hasMore")
+                        }
+                        ensureActive()
+                        if (generation != ticket) return@launch
+                        state = InboxState.Connected(saved.account, threads, more, transport)
+                        publishLocal()
+                        if (!preferencesLoaded) {
+                            preferencesLoaded = true
+                            loadThreadPreferences(onlyUnknown = false)
+                        }
+                    }
+                    if (more) {
+                        notice = "仍有消息待同步，正在继续追平…"
+                        delay(250)
+                    } else {
+                        state = InboxState.Connected(saved.account, threads, false, transport)
+                        val pulled = refreshRequested
+                        refreshRequested = false
+                        refreshing = false
+                        // 进入列表时一轮、下拉刷新后再一轮；同一轮恢复的静默同步
+                        // （约每 3 秒一次）不重复批量，避免重试风暴。
+                        loadDirectoryMetadata(force = pulled)
+                        if (pulled) loadThreadPreferences(onlyUnknown = true)
+                        if (withTimeoutOrNull(SYNC_INTERVAL_MS) { refreshRequests.receive() } != null) {
+                            refreshing = true
+                            refreshRequested = true
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (generation == ticket) {
+                    canSend = false
+                    refreshing = false
+                    val text = failureText(failure)
+                    if (keepList && threads.isNotEmpty()) {
+                        // 下拉刷新失败：保留旧列表，只给出可重试的错误行。
+                        refreshNotice = text
+                        state = InboxState.Connected(saved.account, threads, false, null)
+                    } else {
+                        state = InboxState.Failed(saved.account, text, failure !is InboxFailure || failure.retryable)
+                    }
+                }
+            } finally {
+                refreshing = false
+                if (owner === session) { owner = null; canSend = false }
+                withContext(NonCancellable + Dispatchers.IO) { session?.close() }
+            }
+        }
+    }
+
+    /**
+     * 下拉刷新入口：唤醒已有的同步循环立刻再跑一轮（保留旧列表），没有活动连接时退回
+     * [resumeNow] 的重连路径。任何情况下都不清空已发布的列表。
+     */
+    fun refresh() {
+        if (disposed || refreshing) return
+        refreshing = true
+        refreshNotice = null
+        if (owner != null && state is InboxState.Connected) {
+            refreshRequests.trySend(Unit)
+        } else {
+            keepListOnFailure = true
+            resumeNow()
+        }
+    }
+
+    fun threadPreference(thread: String): ThreadPreferenceEntry? = preferenceEntries[thread]
+
+    fun toggleFilter(category: ConversationCategory) {
+        filter = toggleConversationCategory(filter, category)
+        workspacePreferences.writeFilter(filter)
+        republishVisible()
+    }
+
+    /** 「全部」胶囊：一键清空所有分类选择。 */
+    fun clearFilter() {
+        filter = emptySet()
+        workspacePreferences.writeFilter(filter)
+        republishVisible()
+    }
+
+    fun clearPreferenceNotice() { preferenceNotice = null }
+
+    /**
+     * 置顶 / 免打扰：先在本地乐观预览（图标立刻出现并重排），再 open → edit，
+     * 回执确认后落定，失败或回执含糊则回滚到确认值并给出可读原因。
+     */
+    fun setThreadPreference(thread: String, kind: ThreadPreferenceKind, value: Boolean) {
+        if (disposed) return
+        val base = preferenceEntries[thread] ?: ThreadPreferenceEntry()
+        if (base.pending != null) return
+        if (base.version != null && base.value(kind) == value) return
+        preferenceNotice = null
+        val attempt = ThreadPreferenceAttempt(thread, newPreferenceOperation(), base.version ?: "", kind, value,
+            base.requiresUnfold(kind, value))
+        preferenceEntries[thread] = base.preview(attempt)
+        republishVisible()
+        scope.launch { submitThreadPreference(base, attempt) }
+    }
+
+    private suspend fun submitThreadPreference(base: ThreadPreferenceEntry, attempt: ThreadPreferenceAttempt) {
+        var confirmed = base
+        try {
+            preferenceWire.withLock {
+                val snapshot = readThreadPreference(attempt.thread)
+                    ?: throw InboxFailure("读取会话偏好失败，请稍后重试。", true)
+                confirmed = base.withSnapshot(snapshot)
+                if (!confirmed.supports(attempt.kind)) {
+                    preferenceNotice = UNSUPPORTED_NOTICE
+                    return@withLock
+                }
+                if (confirmed.value(attempt.kind) == attempt.value) return@withLock
+                val bound = attempt.copy(
+                    expectedVersion = snapshot.version,
+                    requireUnfold = confirmed.requiresUnfold(attempt.kind, attempt.value),
+                )
+                val reply = featureCall(request("edit_thread_preference").put("intent", bound.toIntent(saved.account)))
+                val outcome = parseThreadPreferenceOutcome(reply)
+                    ?: throw InboxFailure("修改结果无法识别，请勿重复操作。", false)
+                val settlement = settleThreadPreference(confirmed, bound, outcome)
+                confirmed = settlement.entry
+                preferenceNotice = settlement.notice
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            preferenceNotice = failureText(failure)
+        } finally {
+            preferenceEntries[attempt.thread] = confirmed.rollback()
+            persistPreferences()
+            republishVisible()
+        }
+    }
+
+    /** 读一次偏好；调用方必须持有 [preferenceWire]（open 会占用服务端唯一的 proof 槽）。 */
+    private suspend fun readThreadPreference(thread: String): ThreadPreferenceSnapshot? {
+        val reply = featureCall(request("open_thread_preferences").put("thread", thread))
+        return reply.optJSONObject("threadPreferences")?.let(::parseThreadPreferenceSnapshot)
+    }
+
+    /**
+     * 进入列表（以及每次下拉刷新后）拉取偏好；一次失败就停，列表保持现状，不重试风暴。
+     * 不可编辑的会话（内置号、gh_ 商业号、畸形 id）直接跳过，不发注定失败的请求。
+     */
+    private fun loadThreadPreferences(onlyUnknown: Boolean) {
+        if (preferenceLoad?.isActive == true) return
+        preferenceLoad = scope.launch {
+            try {
+                for (thread in threads.map { it.id }.take(PREFERENCE_LOAD_LIMIT)) {
+                    if (owner == null || state !is InboxState.Connected) break
+                    if (!isThreadPreferenceTarget(thread, saved.account)) continue
+                    if (preferenceEntries[thread]?.pending != null) continue
+                    if (onlyUnknown && preferenceEntries[thread]?.version != null) continue
+                    val read = try {
+                        preferenceWire.withLock { readThreadPreference(thread) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        break
+                    } ?: continue
+                    val current = preferenceEntries[thread] ?: ThreadPreferenceEntry()
+                    if (current.pending == null) preferenceEntries[thread] = current.mergeRead(read)
+                    delay(PREFERENCE_LOAD_INTERVAL_MS)
+                }
+            } finally {
+                persistPreferences()
+                republishVisible()
+            }
+        }
+    }
+
+    private fun persistPreferences() {
+        workspacePreferences.writePreferences(preferenceEntries.toMap())
+    }
+
+    /**
+     * 批量补齐会话元数据（标题 / businessKind / 置顶 / 免打扰）。
+     *
+     * `directory_names` 一次最多两个 peer（Rust `valid_name_peers` 现为 1..=2，与 iOS
+     * `WorkspaceDirectory.swift` 的 `min(index + 2, …)` 一致），所以这里两两一批；任何一批失败就
+     * 停止本轮批量，不重试风暴，列表保持现状。批量读到的 pinned / muted 只是展示值，真正编辑前
+     * 仍由 [submitThreadPreference] 里的 `open_thread_preferences` 取权威 version 与 canPin/canMute。
+     */
+    private fun loadDirectoryMetadata(force: Boolean = false) {
+        if (directoryLoad?.isActive == true) return
+        val ticket = generation
+        if (!force && directoryRound == ticket) return
+        directoryRound = ticket
+        val targets = threads.map { it.id }
+        if (targets.isEmpty()) return
+        directoryLoad = scope.launch {
+            try {
+                loadDirectoryBatches(
+                    threads = targets,
+                    own = saved.account,
+                    call = { peers -> featureCall(request("directory_names").put("peers", JSONArray(peers))) },
+                    merge = { profiles -> mergeDirectoryProfiles(profiles) },
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // 一批失败即停：列表保持现状，不重试。
+            }
+        }
+    }
+
+    /** 合并一批 profile：先落目录缓存（标题 / businessKind 立刻可用），再合并展示用的偏好值。 */
+    private suspend fun mergeDirectoryProfiles(profiles: List<JSONObject>) {
+        if (profiles.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            ContactDirectoryStore(app, saved.account).use { it.mergeProfiles(profiles, "directory_names") }
+        }
+        mergeDirectoryPreferences(preferenceEntries, profiles, saved.account)
+        publishLocal()
+        persistPreferences()
+        republishVisible()
+    }
+
+    /** 置顶优先（组内稳定）+ 分类筛选；只影响显示，不改任何本机或服务端数据。 */
+    private fun republishVisible() {
+        val pinned = preferenceEntries.filterValues { it.effectivePinned }.keys
+        visibleThreads = orderThreads(threads, pinned)
+            .filteredBy(filter) { conversationCategory(it.id, businessKinds[it.id]) }
+    }
+
+    /**
+     * 用户主动点「立即恢复」：这一下点击本身就证明界面在前台，因此不依赖生命周期事件
+     * 把 foreground 补齐——否则亮屏但没收到 USER_PRESENT 时按钮会静默无反应。
+     */
+    fun resumeNow() {
+        foreground = true
+        restore()
+    }
+
+    fun openThread(id: String, target: String? = null) {
+        val selection = ++selectionRevision
+        prefetchJob?.cancel(); prefetchJob = null
+        scope.launch {
+            if (!withContext(Dispatchers.IO) { store.canMessage(id) } && threads.none { it.id == id }) return@launch
+            val savedDraft = withContext(Dispatchers.IO) { store.draft(id) }
+            if (selection != selectionRevision) return@launch
+            olderBoundary = null
+            hasOlder = false
+            messages = emptyList()
+            canSend = false
+            targetMessageID = null
+            draft = draftCache[id] ?: savedDraft
+            selectedThread = id
+            notice = null
+            if (target != null) {
+                val found = withContext(Dispatchers.IO) {
+                    var before: MessageStore.MessagePosition? = null
+                    var result: MessageStore.MessagePosition? = null
+                    for (pageIndex in 0 until 20) {
+                        ensureActive()
+                        val page = store.messages(id, before)
+                        val hit = page.rows.firstOrNull { it.optString("id") == target }
+                        if (hit != null) {
+                            result = MessageStore.MessagePosition(hit.optLong("timestamp"), target)
+                            break
+                        }
+                        if (!page.hasOlder) break
+                        val last = page.rows.lastOrNull() ?: break
+                        before = MessageStore.MessagePosition(last.optLong("timestamp"), last.getString("id"))
+                    }
+                    result
+                }
+                if (selection != selectionRevision) return@launch
+                if (found != null) {
+                    olderBoundary = found
+                    hasOlder = withContext(Dispatchers.IO) { store.messages(id, found, 1).rows.isNotEmpty() }
+                    if (selection != selectionRevision) return@launch
+                    targetMessageID = target
+                } else notice = "目标消息已不在本机，或超出最近 1000 条定位范围。"
+            }
+            publishLocal()
+            if (selection == selectionRevision && selectedThread == id) {
+                acknowledgeRead(id, messages)
+                startPrefetch(id, messages)
+            }
+        }
+    }
+
+    fun closeThread() {
+        selectionRevision++; selectedThread = null; targetMessageID = null; messages = emptyList(); canSend = false
+        prefetchJob?.cancel(); prefetchJob = null
+    }
+    fun restoreDraft(row: ChatRow) {
+        val thread = selectedThread ?: return
+        if (!row.id.startsWith("outbox:")) return
+        val selection = selectionRevision
+        scope.launch {
+            val entry = withContext(Dispatchers.IO) {
+                store.outbox(thread).firstOrNull { "outbox:${it.operationID}" == row.id }
+            } ?: return@launch
+            if (selection != selectionRevision || selectedThread != thread) return@launch
+            if (entry.phase !in setOf("not_submitted", "rejected")) return@launch
+            if (draft.isNotEmpty()) { notice = "请先保存或清空当前草稿，再恢复这条文字。"; return@launch }
+            updateDraft(entry.payload.optString("body"))
+            notice = "文字已恢复为草稿；发送前请确认接收方和内容。"
+        }
+    }
+    fun loadOlder() {
+        val thread = selectedThread ?: return
+        val boundary = olderBoundary ?: return
+        if (messages.size >= MESSAGE_WINDOW_LIMIT) {
+            hasOlder = false
+            notice = HISTORY_WINDOW_NOTICE
+            return
+        }
+        val selection = selectionRevision
+        scope.launch {
+            val page = withContext(Dispatchers.IO) { store.messages(thread, before = boundary) }
+            if (selection != selectionRevision || selectedThread != thread || olderBoundary != boundary) return@launch
+            page.rows.lastOrNull()?.let { olderBoundary = MessageStore.MessagePosition(it.optLong("timestamp"), it.getString("id")) }
+            hasOlder = page.hasOlder
+            publishLocal()
+        }
+    }
+
+    fun updateDraft(text: String) {
+        if (disposed) return
+        val thread = selectedThread ?: return
+        draft = text
+        draftCache[thread] = text
+        synchronized(pendingDrafts) { pendingDrafts[thread] = text }
+        draftWrites.trySend(Unit)
+    }
+
+    private fun chatRow(row: JSONObject) = ChatRow(row.getString("id"), row.optString("body"),
+        row.optBoolean("outgoing"), row.optLong("timestamp"), payload = row.toString())
+
+    /**
+     * Bind feature reads to this exact account and foreground connection.
+     *
+     * The Rust request enum is `#[serde(tag = "action", deny_unknown_fields)]`, so a key the
+     * target variant does not declare makes the whole call `invalid_request`. Only the variants
+     * listed in [ACTIONS_WITH_ACCOUNT] accept `account`, and only the ones outside
+     * [ACTIONS_WITHOUT_GENERATION] accept `generation`; both sets mirror
+     * `enum Request` in rust/crates/protocol-bridge/src/session_ffi.rs.
+     */
+    suspend fun featureCall(input: JSONObject): JSONObject {
+        val ticket = generation
+        val session = owner ?: error("连接尚未就绪")
+        val lease = nativeGeneration
+        check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
+        return wire.withLock {
+            check(ticket == generation && foreground && owner === session) { "连接已切换" }
+            val bound = bindFeatureRequest(input, saved.account, lease)
+            val reply = checked(session, bound, 30_000)
+            check(ticket == generation && foreground && owner === session) { "连接已切换" }
+            if (input.optString("action") == "directory" && reply.optString("kind") == "directory") {
+                val ids = reply.getJSONObject("directory").getJSONArray("identities")
+                val peers = List(ids.length()) { ids.getString(it) }
+                withContext(Dispatchers.IO) { store.rememberPeers(peers) }
+            }
+            reply
+        }
+    }
+
+    suspend fun readMedia(row: ChatRow): MediaReader.Result {
+        val ticket = generation
+        val session = owner ?: error("连接尚未就绪")
+        val thread = selectedThread ?: error("会话已关闭")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        return wire.withLock {
+            check(ticket == generation && owner === session && foreground && selectedThread == thread)
+            // Resolve the current stored row: never trust a stale UI attachment after a recall.
+            val stored = withContext(Dispatchers.IO) {
+                store.message(thread, row.id)
+            } ?: error("消息已不在本机")
+            currentCoroutineContext().ensureActive()
+            check(ticket == generation && owner === session && foreground && selectedThread == thread)
+            val kind = mediaKindOf(stored)
+            // 视频要先落成本机临时文件（[MediaReader.Video] 的 close 会删掉它），所以这里也要给缓存目录。
+            val result = MediaReader.read(session, stored, saved.account, kind, app.cacheDir)
+            try {
+                currentCoroutineContext().ensureActive()
+                check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                result
+            } catch (failure: Throwable) { result.close(); throw failure }
+        }
+    }
+
+    /**
+     * 缩略图（图片降采样 / 视频封面）：失败只返回 null，界面自己回退到图标占位；
+     * 取不到缩略图不是错误，不值得把整条消息标红。取消仍然照常向上抛。
+     */
+    suspend fun readThumbnail(row: ChatRow): Bitmap? {
+        val ticket = generation
+        val session = owner ?: return null
+        val thread = selectedThread ?: return null
+        if (!foreground || state !is InboxState.Connected) return null
+        return wire.withLock {
+            check(ticket == generation && owner === session && foreground && selectedThread == thread)
+            val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) } ?: return@withLock null
+            currentCoroutineContext().ensureActive()
+            try {
+                MediaReader.readThumbnail(session, stored, saved.account)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w(TAG, "缩略图读取失败：${row.id}", failure)
+                null
+            }
+        }
+    }
+
+    /**
+     * 已读：先本地清零未读（[MessageStore.markRead] + 重新发布），再**尽力**发一次
+     * `notify_conversation_read`。发送失败只记日志，不影响界面。
+     */
+    private fun acknowledgeRead(thread: String, rows: List<ChatRow>) {
+        if (disposed || !foreground) return
+        val boundary = selectReadBoundary(thread, rows) ?: return
+        if (!readReceipts.claim(boundary)) return
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { store.markRead(thread, boundary.throughTime) }
+                publishLocal()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w(TAG, "本地已读清零失败：$thread", failure)
+            }
+            try {
+                featureCall(
+                    request("notify_conversation_read").put(
+                        "intent",
+                        readReceiptIntent(saved.account, boundary, UUID.randomUUID().toString()),
+                    ),
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w(TAG, "已读回执发送失败：$thread/${boundary.serverId}", failure)
+            }
+        }
+    }
+
+    /**
+     * 有界自动下载预取：阈值按账号存在本机；候选由 [AutoDownloadPrefetch] 纯逻辑选出，真正的
+     * 下载仍走既有 [readMedia] / [readFile]（先 [MediaNative.offer] 准入）。任何失败静默忽略，
+     * 绝不影响正常读取路径与界面；切换会话 / [retire] / [dispose] 时取消。
+     */
+    private fun startPrefetch(thread: String, rows: List<ChatRow>) {
+        // 没有本机媒体缓存时，预取只会把字节下载下来再立刻释放/删除：白耗流量、没有任何收益。
+        // 在缓存层落地之前这里不做任何网络读取；设置页也暂不提供这个开关。
+        if (disposed || !foreground || !PREFETCH_ENABLED) return
+        val maxBytes = AppPreferences(app).autoDownloadMaxBytes(saved.account)
+        if (!AutoDownloadPolicy.isEnabled(maxBytes)) return
+        val prefix = "$thread:"
+        val seen = prefetchSeen.filter { it.startsWith(prefix) }.mapTo(mutableSetOf()) { it.removePrefix(prefix) }
+        val candidates = AutoDownloadPrefetch.selectCandidates(rows, maxBytes, seen)
+        if (candidates.isEmpty()) return
+        if (prefetchSeen.size > PREFETCH_SEEN_LIMIT) prefetchSeen.clear()
+        prefetchSeen += candidates.map { prefix + it.id }
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch {
+            for (row in candidates) {
+                ensureActive()
+                try {
+                    prefetchOne(thread, row)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // 预取失败一律静默：不影响正常读取路径与界面。
+                }
+            }
+        }
+    }
+
+    private suspend fun prefetchOne(thread: String, row: ChatRow) {
+        val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) } ?: return
+        if (hasFileAttachment(row)) {
+            // 文件没有 offer ABI（见 MessageFileReader 头注释），本地元数据准入即可；
+            // 结果必须立刻关闭：close 删除暂存文件并释放全局 busy，否则会堵住手动下载。
+            MessageFileReader.prepare(stored, saved.account)
+            readFile(row).close()
+            return
+        }
+        if (!hasPreviewAttachment(row)) return
+        val kind = if (stored.optJSONObject("attachedImage") != null) MediaReader.Kind.IMAGE else MediaReader.Kind.VOICE
+        val prepared = MediaReader.prepare(stored, saved.account, kind)
+        if (MediaNative.offer(prepared.preflight, false).toULong() == 0uL) return
+        readMedia(row).close()
+    }
+
+    suspend fun readFile(row: ChatRow): MessageFileReader.Result {
+        return readFileInternal(row, null)
+    }
+
+    /** 同 [readFile]，额外把已写入字节比反馈给下载进度条（[MessageFileReader.read] 的 onProgress）。 */
+    suspend fun readFileWithProgress(row: ChatRow, onProgress: (Float) -> Unit): MessageFileReader.Result =
+        readFileInternal(row, onProgress)
+
+    private suspend fun readFileInternal(
+        row: ChatRow,
+        onProgress: ((Float) -> Unit)?,
+    ): MessageFileReader.Result {
+        val ticket = generation
+        val session = owner ?: error("连接尚未就绪")
+        val thread = selectedThread ?: error("会话已关闭")
+        check(foreground && state is InboxState.Connected)
+        return wire.withLock {
+            check(ticket == generation && owner === session && foreground && selectedThread == thread)
+            val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) }
+                ?: error("消息已不在本机")
+            currentCoroutineContext().ensureActive()
+            check(ticket == generation && owner === session && foreground && selectedThread == thread)
+            val result = MessageFileReader.read(session, stored, saved.account, app.cacheDir, onProgress)
+            try {
+                currentCoroutineContext().ensureActive()
+                check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                result
+            } catch (failure: Throwable) { result.close(); throw failure }
+        }
+    }
+
+    fun sendText(body: String) = submitText(body, null)
+
+    /**
+     * 引用回复：与 [sendText] 共用同一条出站队列与回执规则（不重放、不猜回执），
+     * 只在 `send_text` 请求体上多一个 `quote` 对象（`session_ffi.rs` 的 `QuoteInput`）。
+     */
+    fun sendQuote(body: String, quote: QuoteTarget) = submitText(body, quote)
+
+    /**
+     * 1:1「正在输入」指示（`send_typing`，见 session_ffi.rs）：best-effort，绝不阻塞输入与发送。
+     * Rust 只接受普通个人会话，返回 unsupported / no_ticket 时静默；失败只影响指示本身。
+     */
+    fun sendTyping(thread: String, active: Boolean) {
+        if (disposed || !foreground || state !is InboxState.Connected) return
+        scope.launch {
+            try {
+                featureCall(request("send_typing").put("thread", thread).put("active", active).put("mode", "typing"))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // 指示失败不应打断正常输入
+            }
+        }
+    }
+
+    private fun submitText(body: String, quote: QuoteTarget?) {
+        val thread = selectedThread ?: return
+        val session = owner ?: return
+        if (!foreground || !canSend || sending) return
+        if (quote != null && quote.threadID != thread) {
+            notice = "引用的消息不属于当前会话。"
+            return
+        }
+        if (body.isBlank() || body.toByteArray(Charsets.UTF_8).size > 4096 || '\u0000' in body) {
+            notice = "文字不能为空，且 UTF-8 长度不能超过 4096 字节。"
+            return
+        }
+        val ticket = generation
+        val operationID = UUID.randomUUID().toString()
+        val clientID = XmNative.textClientId(operationID.toByteArray(Charsets.UTF_8))
+        if (clientID == 0L) { notice = "无法生成消息标识。"; return }
+        val createdAt = System.currentTimeMillis() / 1000
+        val command = request("send_text").put("operation", operationID).put("account", saved.account)
+            .put("recipient", thread).put("confirmed_recipient", thread).put("body", body)
+            .put("client_id", clientID).put("created_at", createdAt)
+            .put("mentions", JSONArray()).put("mention_everyone", false)
+        if (quote != null) command.put("quote", ChatRequests.quoteObject(quote))
+        sending = true
+        notice = null
+        scope.launch {
+            var persisted = false
+            var submitted = false
+            try {
+                withContext(Dispatchers.IO) { store.enqueue(operationID, thread, clientID, createdAt, command) }
+                persisted = true
+                if (selectedThread == thread && draft == body) updateDraft("")
+                publishLocal()
+                wire.withLock {
+                    if (ticket != generation || !foreground || owner !== session || !withContext(Dispatchers.IO) { store.canMessage(thread) }) {
+                        withContext(Dispatchers.IO) { store.settle(operationID, "not_submitted") }
+                        return@withLock
+                    }
+                    if (!withContext(Dispatchers.IO) { store.begin(operationID) }) return@withLock
+                    if (ticket != generation || !foreground || owner !== session) {
+                        withContext(NonCancellable + Dispatchers.IO) { store.settle(operationID, "not_submitted") }
+                        return@withLock
+                    }
+                    submitted = true
+                    // Never retry this call: a missing receipt may still mean delivery succeeded.
+                    val reply = session.call(command, 30_000)
+                    val kind = reply.optString("kind")
+                    val phase = if (kind in setOf("accepted", "rejected", "not_submitted")) kind else "needs_review"
+                    withContext(NonCancellable + Dispatchers.IO) { store.settle(operationID, phase, reply) }
+                    if (phase == "needs_review" && ticket == generation) notice = "发送结果待确认，请勿重复发送。"
+                }
+            } catch (failure: Exception) {
+                if (persisted) withContext(NonCancellable + Dispatchers.IO) {
+                    store.settle(operationID, if (submitted) "needs_review" else "not_submitted")
+                }
+                if (ticket == generation) notice = if (submitted) "发送结果待确认，请勿重复发送。" else "消息尚未发送。"
+                if (failure is CancellationException) throw failure
+            } finally {
+                sending = false
+                if (ticket == generation) publishLocal()
+            }
+        }
+    }
+
+    private suspend fun publishLocal() {
+        val thread = selectedThread
+        val revision = ++messagesRevision
+        val selection = selectionRevision
+        val boundary = olderBoundary
+        val more = hasOlder
+        var kinds: Map<String, String> = emptyMap()
+        val local = withContext(Dispatchers.IO) {
+            var windowFull = false
+            var oldest: MessageStore.MessagePosition? = null
+            val summaries = ContactDirectoryStore(app, saved.account).use { directory ->
+                // 公众号 / 服务号只能靠已缓存联系人资料里的 businessKind 推导，不新增网络请求。
+                kinds = directory.snapshot().rows.mapNotNull { row ->
+                    row.profile?.optString("businessKind")?.takeIf { it.isNotEmpty() }?.let { row.id to it }
+                }.toMap()
+                store.conversations().map {
+                Conversation(it.threadID, it.latest.optString("body").replace('\n', ' ').take(80), it.latest.optLong("timestamp"), it.latest.optBoolean("outgoing"),
+                    runCatching { directory.name(it.threadID) }.getOrNull() ?: it.threadID, it.unreadCount)
+            }
+            }
+            val rows = if (thread == null) emptyList() else {
+                val page = store.messages(thread)
+                val stored = if (boundary == null) page.rows else store.messagesThrough(thread, boundary, MESSAGE_WINDOW_LIMIT)
+                oldest = stored.lastOrNull()?.let { MessageStore.MessagePosition(it.optLong("timestamp"), it.getString("id")) }
+                val outbox = store.outbox(thread)
+                val acceptedByServerId = outbox.mapNotNull { entry ->
+                    val serverID = entry.receipt?.optString("serverID")?.takeIf { it.isNotEmpty() }
+                    if (entry.phase == "accepted" && serverID != null) serverID to entry else null
+                }.toMap()
+                val history = stored.map { row ->
+                    val matched = acceptedByServerId[row.getString("id")]
+                    if (matched != null && row.optBoolean("outgoing") && !row.has("operation")) {
+                        val enriched = JSONObject(row.toString())
+                            .put("operation", matched.operationID)
+                            .put("client_id", matched.clientID)
+                        chatRow(enriched)
+                    } else {
+                        chatRow(row)
+                    }
+                }
+                val ids = history.map { it.id }.toSet()
+                val pending = outbox.filter { it.receipt?.optString("serverID") !in ids }.map { entry ->
+                    val serverID = entry.receipt?.optString("serverID")?.takeIf { it.isNotEmpty() }
+                    val payload = if (entry.phase == "accepted" && serverID != null && !entry.payload.has("serverMessageID")) {
+                        JSONObject(entry.payload.toString()).put("serverMessageID", serverID)
+                    } else {
+                        entry.payload
+                    }
+                    ChatRow("outbox:${entry.operationID}", entry.payload.optString("body"), true, entry.createdAt, entry.phase, payload.toString())
+                }
+                val combined = (history + pending).sortedWith(compareBy<ChatRow> { it.timestamp }.thenBy { it.id })
+                windowFull = combined.size >= MESSAGE_WINDOW_LIMIT
+                combined.takeLast(MESSAGE_WINDOW_LIMIT)
+            }
+            val page = thread?.let { store.messages(it) }
+            LocalSnapshot(summaries, rows, thread != null && store.canMessage(thread), oldest,
+                !windowFull && (if (boundary == null) page?.hasOlder == true else more), windowFull, kinds)
+        }
+        if (revision == messagesRevision && selection == selectionRevision && selectedThread == thread) {
+            threads = local.threads
+            messages = local.rows
+            olderBoundary = local.oldest
+            hasOlder = local.more
+            if (local.windowFull) notice = HISTORY_WINDOW_NOTICE
+            canSend = local.allowed && foreground && owner != null && state is InboxState.Connected
+            val connected = state as? InboxState.Connected
+            if (connected != null) state = connected.copy(threads = local.threads)
+            businessKinds = local.kinds
+            republishVisible()
+            // 打开会话 / 前台收到新消息都走这里：本地清零未读 + 尽力发已读回执 + 有界预取。
+            if (thread != null && foreground) {
+                acknowledgeRead(thread, local.rows)
+                startPrefetch(thread, local.rows)
+            }
+        }
+    }
+
+    private data class LocalSnapshot(val threads: List<Conversation>, val rows: List<ChatRow>, val allowed: Boolean,
+        val oldest: MessageStore.MessagePosition?, val more: Boolean, val windowFull: Boolean,
+        val kinds: Map<String, String>)
+
+    fun pause() {
+        retire()
+        if (state is InboxState.Connected || state is InboxState.Restoring) state = InboxState.Paused(saved.account)
+    }
+    fun dispose() {
+        if (disposed) return
+        disposed = true
+        retire()
+        scope.cancel()
+        draftWrites.close()
+    }
+    private fun retire() {
+        generation++
+        nativeGeneration = 0L
+        canSend = false
+        refreshing = false
+        refreshRequested = false
+        preferencesLoaded = false
+        preferenceLoad?.cancel(); preferenceLoad = null
+        directoryLoad?.cancel(); directoryLoad = null
+        prefetchJob?.cancel(); prefetchJob = null
+        operation?.cancel(); operation = null
+        val previous = owner; owner = null
+        if (previous != null) scope.launch(NonCancellable + Dispatchers.IO) { previous.close() }
+    }
+    private class InboxFailure(val detail: String, val retryable: Boolean) : Exception(detail)
+    private fun request(action: String) = JSONObject().put("action", action)
+    private suspend fun checked(session: RustSession, input: JSONObject, milliseconds: Long): JSONObject {
+        val reply = session.call(input, milliseconds)
+        if (reply.optString("kind") != "error") return reply
+        val code = reply.optString("error")
+        throw when (code) {
+            "approval_required", "saved_device_approval_required" -> InboxFailure("微信要求重新确认此设备。", false)
+            "vault_missing", "vault_invalid", "saved_device_trust_rejected", "account_mismatch" -> InboxFailure("本机授权不可用（$code）。", false)
+            "vault_unavailable" -> InboxFailure("请解锁设备后重试访问安全存储。", true)
+            else -> InboxFailure("连接暂时不可用（$code）。", true)
+        }
+    }
+    private fun failureText(failure: Exception) = when (failure) {
+        is RustSession.TimedOut -> "连接超时，请稍后重试。"
+        is InboxFailure -> failure.detail
+        else -> "连接或本机消息存储暂时不可用，请重试。"
+    }
+}
+
+private const val MESSAGE_WINDOW_LIMIT = 1000
+private const val HISTORY_WINDOW_NOTICE = "当前最多显示最近 1000 条消息；更早记录请使用本机搜索查找。"
+private const val SYNC_INTERVAL_MS = 3_000L
+private const val PREFERENCE_LOAD_LIMIT = 60
+private const val PREFERENCE_LOAD_INTERVAL_MS = 150L
+private const val PREFETCH_SEEN_LIMIT = 512
+/**
+ * 读取媒体时要选哪种 [MediaReader.Kind]：与查看器 [MediaViewerItems.itemOf] 同一套判定，
+ * 视频必须真的可播放（有 protectedPacket 与正字节数的 copies）。
+ */
+private fun mediaKindOf(stored: JSONObject): MediaReader.Kind {
+    val video = stored.optJSONObject("attachedVideo")
+    return when {
+        stored.optJSONObject("attachedImage") != null -> MediaReader.Kind.IMAGE
+        stored.optJSONObject("attachedVoice") != null -> MediaReader.Kind.VOICE
+        video != null && MediaViewerItems.playableVideo(video) -> MediaReader.Kind.VIDEO
+        else -> error("消息不含可预览的媒体")
+    }
+}
+/**
+ * 自动下载预取暂不启用：安卓侧目前没有账号隔离的媒体磁盘缓存，[prefetchOne] 下载完的字节会
+ * 立刻被 close() 释放（图片在内存 Bitmap 上，文件直接删除），预取只有流量成本、没有收益。
+ * 等缓存层落地（读路径改为「先查缓存、命中就免下载」）再打开这个开关与设置页选项。
+ */
+private const val PREFETCH_ENABLED = false
+private const val TAG = "InboxController"
+
+/** Rust `valid_name_peers` 现为 1..=2（与 iOS `WorkspaceDirectory.swift` 两两一批一致）。 */
+internal const val DIRECTORY_NAME_BATCH_MAX = 2
+/** 每轮最多 50 批（两两一批，即最多 100 个会话）；超出部分留给下一轮。 */
+internal const val DIRECTORY_NAME_BATCH_LIMIT = 50
+
+/**
+ * 批量会话元数据的分批驱动（纯逻辑，便于单测）。
+ *
+ * - 只发合法会话 id（[isThreadPreferenceTarget]）：内置号、`gh_` 商业号、畸形 id 直接跳过；
+ * - 每批 [batchSize] 个（上限 [DIRECTORY_NAME_BATCH_MAX]），最多 [batchLimit] 批；
+ * - 任何一批调用失败或回执缺 `directoryNames` 就停止本轮（返回已应用批次数），不重试；
+ * - 一批成功但部分 peer 不在回执里时，像 iOS 一样对这些 peer 各补查一次，失败不再重试。
+ *
+ * @return 成功应用的批次数。
+ */
+internal suspend fun loadDirectoryBatches(
+    threads: List<String>,
+    own: String,
+    call: suspend (List<String>) -> JSONObject,
+    merge: suspend (List<JSONObject>) -> Unit,
+    batchSize: Int = DIRECTORY_NAME_BATCH_MAX,
+    batchLimit: Int = DIRECTORY_NAME_BATCH_LIMIT,
+): Int {
+    require(batchSize in 1..DIRECTORY_NAME_BATCH_MAX) { "directory_names 每批最多 $DIRECTORY_NAME_BATCH_MAX 个 peer" }
+    require(batchLimit >= 0)
+    val targets = threads.filter { isThreadPreferenceTarget(it, own) }.distinct()
+    var applied = 0
+    for (batch in targets.chunked(batchSize).take(batchLimit)) {
+        val profiles = readDirectoryNames(call, batch) ?: break
+        merge(profiles)
+        applied++
+        val returned = profiles.mapNotNull { it.optString("id").takeIf { id -> id.isNotEmpty() } }.toSet()
+        for (peer in batch.filter { it !in returned }) {
+            val extra = readDirectoryNames(call, listOf(peer)) ?: continue
+            merge(extra)
+        }
+    }
+    return applied
+}
+
+private suspend fun readDirectoryNames(
+    call: suspend (List<String>) -> JSONObject,
+    peers: List<String>,
+): List<JSONObject>? = try {
+    val reply = call(peers)
+    val names = reply.optJSONArray("directoryNames") ?: return null
+    (0 until names.length()).mapNotNull { names.optJSONObject(it) }
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    null
+}
+
+/**
+ * 把批量读到的 pinned / muted 合并进偏好表（纯逻辑，便于单测）。
+ *
+ * - 在途 `pending` 的行整条不动（那次尝试持有这一行，回执到达后由 settle 落定）；
+ * - 已有的 `version` / `canPin` / `canMute` / `groupFolded` 一律保留：批量值只是展示值；
+ * - 回执里缺失的布尔（Rust `contact_view` 只在有值时写 pinned / muted）保持原值，不猜。
+ *
+ * @return 实际更新的行数。
+ */
+internal fun mergeDirectoryPreferences(
+    entries: MutableMap<String, ThreadPreferenceEntry>,
+    profiles: List<JSONObject>,
+    own: String,
+): Int {
+    var updated = 0
+    for (profile in profiles) {
+        val thread = profile.optString("id")
+        if (thread.isEmpty() || !isThreadPreferenceTarget(thread, own)) continue
+        val pinned = profile.opt("pinned") as? Boolean
+        val muted = profile.opt("muted") as? Boolean
+        if (pinned == null && muted == null) continue
+        val current = entries[thread] ?: ThreadPreferenceEntry()
+        if (current.pending != null) continue
+        entries[thread] = current.copy(
+            pinned = pinned ?: current.pinned,
+            muted = muted ?: current.muted,
+        )
+        updated++
+    }
+    return updated
+}
+
+/** 已读边界：会话 + 服务端消息编号 + 边界时间（u32 秒，与 `read_sync::Boundary` 一致）。 */
+internal data class ReadReceiptBoundary(val thread: String, val serverId: String, val throughTime: Long)
+
+/** 边界消息的服务端编号：与 `recallTokens` 同一组候选键，必须是规范十进制 u64。 */
+internal fun readReceiptServerID(row: ChatRow, payload: JSONObject): String? =
+    listOf(payload.optString("serverMessageID"), payload.optString("serverMessageId"), row.id)
+        .firstOrNull { isCanonicalServerID(it) }
+
+/**
+ * 取该会话最新一条「未撤回 + 对方发出 + 服务端编号规范 + 时间戳落在 u32 秒内」的消息作为已读边界。
+ * 入参与 [InboxController.publishLocal] 一致：按时间升序，因此倒序取第一条命中。
+ */
+internal fun selectReadBoundary(thread: String, rows: List<ChatRow>): ReadReceiptBoundary? {
+    for (row in rows.asReversed()) {
+        if (row.outgoing || row.timestamp !in 1L..0xffff_ffffL) continue
+        val payload = runCatching { JSONObject(row.payload) }.getOrNull() ?: continue
+        if (payload.optBoolean("recalled", false)) continue
+        val serverId = readReceiptServerID(row, payload) ?: continue
+        return ReadReceiptBoundary(thread, serverId, row.timestamp)
+    }
+    return null
+}
+
+/** `read_sync::Intent`：`boundary` 内是 camelCase，外层是 snake_case，且 `deny_unknown_fields`。 */
+internal fun readReceiptIntent(account: String, boundary: ReadReceiptBoundary, operation: String): JSONObject =
+    JSONObject()
+        .put("account", account)
+        .put("confirmed_thread", boundary.thread)
+        .put("operation", operation)
+        .put("boundary", JSONObject()
+            .put("thread", boundary.thread)
+            .put("serverId", boundary.serverId)
+            .put("throughTime", boundary.throughTime))
+
+/** 按 (thread, serverId) 去重：同一边界不重复发送已读回执。 */
+internal class ReadReceiptLedger {
+    private val sent = mutableSetOf<Pair<String, String>>()
+    fun claim(boundary: ReadReceiptBoundary): Boolean = sent.add(boundary.thread to boundary.serverId)
+}
+
+/**
+ * Actions whose Rust `Request` variant declares an `account` field; every other variant rejects it
+ * (`deny_unknown_fields`). Generated from the 97 variants of `enum Request` in
+ * rust/crates/protocol-bridge/src/session_ffi.rs, using the `serde(rename)` name where present
+ * (`SyncOpenImContacts` → `sync_openim_contacts`, `SubmitFriend` → `send_friend_request`).
+ * Regenerate whenever a variant gains or loses `account`/`generation`.
+ */
+private val ACTIONS_WITH_ACCOUNT = setOf(
+    "cloud_favorite_detail", "cloud_favorite_tag_index", "cloud_favorite_write", "cloud_favorites_page",
+    "accept_discovered", "logout", "decline_call", "answer_call", "join_conference", "create_conference",
+    "invite_conference_members", "dial_voice_call", "send_share", "send_music_card", "send_text",
+)
+
+/** Actions whose Rust `Request` variant has no `generation` field; injecting one is rejected. */
+private val ACTIONS_WITHOUT_GENERATION = setOf(
+    "begin", "begin_saved_device", "poll", "finish", "accept_discovered", "saved_status", "remember",
+    "forget", "resume", "logout", "sync", "create_chatroom", "notify_conversation_read",
+    "open_thread_preferences", "edit_thread_preference", "open_group_management", "edit_group",
+    "open_contact_removal", "submit_contact_removal", "open_contact_privacy", "submit_contact_privacy",
+    "open_remark", "submit_remark", "contact", "image", "discover_friend", "send_friend_request",
+    "accept_incoming_friend", "forwarded", "recall", "send_share", "send_music_card", "send_text",
+    "resume_completed_file",
+)
+
+/**
+ * Copy [input] and bind it to this session, adding only the keys the target Rust variant declares.
+ *
+ * A variant that does not declare a key rejects the whole request (`deny_unknown_fields`), so
+ * injecting `account`/`generation` unconditionally broke every directory, contact and moments call.
+ * The caller's `account` is never trusted: when the variant takes one it is replaced by [account].
+ */
+internal fun bindFeatureRequest(input: JSONObject, account: String, lease: Long): JSONObject {
+    val action = input.optString("action")
+    val bound = JSONObject(input.toString())
+    if (action !in ACTIONS_WITHOUT_GENERATION) bound.put("generation", lease)
+    if (action in ACTIONS_WITH_ACCOUNT) bound.put("account", account)
+    return bound
+}

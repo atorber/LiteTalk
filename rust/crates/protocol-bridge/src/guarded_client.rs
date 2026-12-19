@@ -395,9 +395,18 @@ impl NativeClientGuardedExt for NativeClient {
         continuation: bool,
         before_submit: F,
     ) -> Result<ContactSyncBatch> {
+        let state = self.export_account_state().map_err(tag_not_submitted)?;
+        let scene = if continuation {
+            wechat_protocol::openim::ContactSyncScene::Continuation
+        } else {
+            wechat_protocol::openim::ContactSyncScene::Notified
+        };
+        let rpc =
+            wechat_protocol::contact_sync::sync_request(&state, scene, 0, cursor, message_cursor)
+                .map_err(tag_not_submitted)?;
         check_guard(self, before_submit)?;
-        self.contact_sync(cursor, message_cursor, continuation)
-            .await
+        let raw = self.contact_rpc_raw(&rpc).await?;
+        wechat_protocol::contact_sync::decode(&raw)
     }
 
     async fn cdn_config_guarded<F: FnOnce() -> Result<()>>(

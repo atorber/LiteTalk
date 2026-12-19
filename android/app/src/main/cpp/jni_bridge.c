@@ -19,6 +19,7 @@
 #include <string.h>
 
 extern uint8_t xm_loopback_check(void);
+extern uint32_t xm_text_client_id(const uint8_t *, size_t);
 extern size_t xm_demo_picture(uint8_t *output, size_t capacity);
 extern size_t xm_demo_file(uint8_t *output, size_t capacity);
 extern size_t xm_demo_video(uint8_t *output, size_t capacity);
@@ -27,8 +28,130 @@ extern size_t xm_builtin_sticker(uint8_t index, uint8_t *output, size_t capacity
 extern size_t xm_preview_picture(const uint8_t *input, size_t input_len,
                                  uint8_t *output, size_t capacity);
 
+typedef struct XMNativeSession XMNativeSession;
+typedef struct { const uint8_t *bytes; size_t len; } XMNativeReply;
+extern XMNativeReply xm_session_prepare_direct_discovery(void);
+extern XMNativeSession *xm_session_new_for_direct_discovery(
+    const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeSession *xm_session_new_with_direct_route(
+    const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_session_call(const XMNativeSession *, const uint8_t *, size_t);
+extern void xm_session_reply_free(XMNativeReply);
+extern void xm_session_cancel(XMNativeSession *);
+extern void xm_session_free(XMNativeSession *);
+extern uint64_t xm_session_push_foreground(const XMNativeSession *, uint8_t);
+
 #define XM_JNI(ret, name) \
   JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_XmNative_##name
+
+XM_JNI(jlong, sessionForeground)(JNIEnv *env, jclass clazz, jlong handle, jboolean active) {
+  (void)env;
+  (void)clazz;
+  return (jlong)xm_session_push_foreground((const XMNativeSession *)(intptr_t)handle, active ? 1 : 0);
+}
+
+XM_JNI(jlong, textClientId)(JNIEnv *env, jclass clazz, jbyteArray operation) {
+  (void)clazz;
+  if (operation == NULL || (*env)->GetArrayLength(env, operation) != 36) return 0;
+  uint8_t bytes[36];
+  (*env)->GetByteArrayRegion(env, operation, 0, 36, (jbyte *)bytes);
+  if ((*env)->ExceptionCheck(env)) return 0;
+  return (jlong)xm_text_client_id(bytes, sizeof(bytes));
+}
+
+// Every Rust reply is released even if allocation or the Java copy fails.
+static jbyteArray session_reply(JNIEnv *env, XMNativeReply reply) {
+  jbyteArray result = NULL;
+  if (reply.bytes != NULL && reply.len > 0 && reply.len <= 2 * 1024 * 1024) {
+    result = (*env)->NewByteArray(env, (jsize)reply.len);
+    if (result != NULL) {
+      (*env)->SetByteArrayRegion(env, result, 0, (jsize)reply.len,
+                                 (const jbyte *)reply.bytes);
+    }
+  }
+  xm_session_reply_free(reply);
+  return result;
+}
+
+XM_JNI(jbyteArray, prepareDiscovery)(JNIEnv *env, jclass clazz) {
+  (void)clazz;
+  return session_reply(env, xm_session_prepare_direct_discovery());
+}
+
+XM_JNI(jlong, sessionNewDiscovery)(JNIEnv *env, jclass clazz,
+                                  jbyteArray profile, jbyteArray installation) {
+  (void)clazz;
+  if (profile == NULL || installation == NULL ||
+      (*env)->GetArrayLength(env, installation) != 16) return 0;
+  jsize count = (*env)->GetArrayLength(env, profile);
+  if (count <= 0 || count > 16384) return 0;
+  uint8_t *bytes = malloc((size_t)count);
+  if (bytes == NULL) return 0;
+  uint8_t id[16];
+  (*env)->GetByteArrayRegion(env, profile, 0, count, (jbyte *)bytes);
+  (*env)->GetByteArrayRegion(env, installation, 0, 16, (jbyte *)id);
+  XMNativeSession *session = NULL;
+  if (!(*env)->ExceptionCheck(env))
+    session = xm_session_new_for_direct_discovery(bytes, (size_t)count, id, 16);
+  free(bytes);
+  return (jlong)(intptr_t)session;
+}
+
+// Saved-route session: the route may be refreshed, but the vault binding must
+// keep pointing at the slot the accepted credentials were written to.
+XM_JNI(jlong, sessionNewDirectRoute)(JNIEnv *env, jclass clazz, jbyteArray route,
+                                     jbyteArray vault, jbyteArray installation) {
+  (void)clazz;
+  if (route == NULL || vault == NULL || installation == NULL ||
+      (*env)->GetArrayLength(env, installation) != 16) return 0;
+  jsize route_len = (*env)->GetArrayLength(env, route);
+  jsize vault_len = (*env)->GetArrayLength(env, vault);
+  if (route_len <= 0 || route_len > 16384 || vault_len <= 0 || vault_len > 16384) return 0;
+  uint8_t *route_bytes = malloc((size_t)route_len);
+  uint8_t *vault_bytes = malloc((size_t)vault_len);
+  if (route_bytes == NULL || vault_bytes == NULL) {
+    free(route_bytes);
+    free(vault_bytes);
+    return 0;
+  }
+  uint8_t id[16];
+  (*env)->GetByteArrayRegion(env, route, 0, route_len, (jbyte *)route_bytes);
+  (*env)->GetByteArrayRegion(env, vault, 0, vault_len, (jbyte *)vault_bytes);
+  (*env)->GetByteArrayRegion(env, installation, 0, 16, (jbyte *)id);
+  XMNativeSession *session = NULL;
+  if (!(*env)->ExceptionCheck(env))
+    session = xm_session_new_with_direct_route(route_bytes, (size_t)route_len,
+                                               vault_bytes, (size_t)vault_len, id, 16);
+  free(route_bytes);
+  free(vault_bytes);
+  return (jlong)(intptr_t)session;
+}
+
+XM_JNI(jbyteArray, sessionCall)(JNIEnv *env, jclass clazz, jlong handle,
+                               jbyteArray request) {
+  (void)clazz;
+  if (handle == 0 || request == NULL) return NULL;
+  jsize count = (*env)->GetArrayLength(env, request);
+  if (count <= 0 || count > 2 * 1024 * 1024) return NULL;
+  uint8_t *bytes = malloc((size_t)count);
+  if (bytes == NULL) return NULL;
+  (*env)->GetByteArrayRegion(env, request, 0, count, (jbyte *)bytes);
+  if ((*env)->ExceptionCheck(env)) { free(bytes); return NULL; }
+  XMNativeReply reply = xm_session_call((const XMNativeSession *)(intptr_t)handle,
+                                       bytes, (size_t)count);
+  free(bytes);
+  return session_reply(env, reply);
+}
+
+XM_JNI(void, sessionCancel)(JNIEnv *env, jclass clazz, jlong handle) {
+  (void)env; (void)clazz;
+  if (handle != 0) xm_session_cancel((XMNativeSession *)(intptr_t)handle);
+}
+
+XM_JNI(void, sessionFree)(JNIEnv *env, jclass clazz, jlong handle) {
+  (void)env; (void)clazz;
+  if (handle != 0) xm_session_free((XMNativeSession *)(intptr_t)handle);
+}
 
 // ---------------------------------------------------------------- platform hooks
 

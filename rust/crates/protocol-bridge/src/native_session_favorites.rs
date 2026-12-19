@@ -5,6 +5,12 @@ use wechat_ext_favorites::{
     Change, Detail, FavoriteTagBatchStatus, NoteRegistration, Write, BATCH_DELETE_LIMIT,
     BATCH_LIMIT, BATCH_TAG_LIMIT,
 };
+use wechat_protocol::favorites::{
+    favorite_data_id, favorite_file_key, is_group, FavoriteAddRequest, FavoriteCdnFile,
+    FavoriteChatItem, FavoriteFastUploadCheck, FavoriteFileDigest, FavoriteFileType,
+    FavoriteLocationContent, FavoriteMediaContent, FavoriteMessageContent, FavoriteMessageSource,
+    PreparedFavoriteSource, NOTE_FILE_SIZE_LIMIT,
+};
 
 #[path = "native_session_favorite_content.rs"]
 mod content;
@@ -46,6 +52,24 @@ pub(crate) struct CloudFavoriteWrite {
     pub(crate) tags: Option<Vec<String>>,
     pub(crate) title: Option<String>,
     pub(crate) address: Option<String>,
+    // A location pin (`save_location`).
+    pub(crate) lat: Option<f64>,
+    pub(crate) lng: Option<f64>,
+    pub(crate) scale: Option<i32>,
+    pub(crate) label: Option<String>,
+    pub(crate) poiname: Option<String>,
+    pub(crate) poiid: Option<String>,
+    // The chat message a location, picture or video favorite is made from.
+    pub(crate) thread: Option<String>,
+    pub(crate) server_id: Option<String>,
+    pub(crate) sender: Option<String>,
+    pub(crate) outgoing: Option<bool>,
+    pub(crate) created_at: Option<u32>,
+    // A picture or video (`save_chat_media`): the message's `protectedPacket`
+    // in base64 and a video's length in seconds.
+    pub(crate) media_kind: Option<String>,
+    pub(crate) packet: Option<String>,
+    pub(crate) seconds: Option<u32>,
     targets: Option<Vec<CloudFavoriteMutationTarget>>,
 }
 
@@ -353,6 +377,7 @@ impl NativeSession {
             serde_json::json!({"kind":"cloud_favorite_write","account":expected,
                 "cloudFavoriteWrite":{"outcome":outcome,"id":id}})
         };
+        let authorized = allowed.clone();
         let current = self.favorite_current(expected, allowed, scope, scene)?;
         if !current()
             || command.operation.len() != 32
@@ -463,6 +488,17 @@ impl NativeSession {
         }
         if command.targets.is_some() {
             return Ok(reply("not_submitted", None));
+        }
+        if matches!(command.kind.as_str(), "save_location" | "save_chat_media") {
+            let outcome = self
+                .favorite_chat_write(expected, &command, &authorized, current)
+                .await?;
+            return Ok(match outcome {
+                ChatSubmit::Accepted(id) => reply("accepted", Some(id)),
+                ChatSubmit::Rejected => reply("rejected", None),
+                ChatSubmit::NotSubmitted => reply("not_submitted", None),
+                ChatSubmit::NeedsReview => reply("needs_review", None),
+            });
         }
         let operation = match (
             command.kind.as_str(),
@@ -609,6 +645,261 @@ impl NativeSession {
         Ok(response)
     }
 
+    /// Add one chat message to cloud Favorites: a location pin, or a picture or
+    /// video whose files go to the Favorites CDN first. The item is built and
+    /// its files uploaded entirely before the one add call, so a failure before
+    /// that call leaves nothing submitted.
+    async fn favorite_chat_write(
+        &mut self,
+        expected: &str,
+        command: &CloudFavoriteWrite,
+        authorized: &Arc<AtomicBool>,
+        current: impl Fn() -> bool + Clone,
+    ) -> Result<ChatSubmit, SessionError> {
+        let (client_id, _) = source_id(&command.operation)?;
+        let item = if command.kind == "save_location" {
+            match chat_location_item(expected, command) {
+                Some(item) => item,
+                None => return Ok(ChatSubmit::NotSubmitted),
+            }
+        } else {
+            match self
+                .chat_media_item(expected, command, authorized, current.clone())
+                .await
+            {
+                Some(item) => item,
+                None => return Ok(ChatSubmit::NotSubmitted),
+            }
+        };
+        let Ok(xml) = item.xml() else {
+            return Ok(ChatSubmit::NotSubmitted);
+        };
+        if !current() {
+            return Ok(ChatSubmit::NotSubmitted);
+        }
+        self.favorites_writes.insert(command.operation.clone());
+        let request = FavoriteAddRequest {
+            client_id,
+            item_type: item.item_type(),
+            source_type: item.source.source_type().code(),
+            source_id: item.source.source_id(),
+            xml,
+        };
+        let outcome = self.client.favorites_add(&request).await;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        Ok(match outcome {
+            Ok(reply) if reply.ret == 0 => ChatSubmit::Accepted(reply.id),
+            Ok(_) => ChatSubmit::Rejected,
+            Err(error) if error.is::<NativeRequestNotSubmitted>() => ChatSubmit::NotSubmitted,
+            Err(_) => ChatSubmit::NeedsReview,
+        })
+    }
+
+    /// Build a picture or video favorite from its chat message: decode the
+    /// message, fetch the advertised plaintext, put both files on the Favorites
+    /// CDN (the fast-upload check first), then return the item. `None` means
+    /// nothing was submitted.
+    async fn chat_media_item(
+        &self,
+        expected: &str,
+        command: &CloudFavoriteWrite,
+        authorized: &Arc<AtomicBool>,
+        current: impl Fn() -> bool + Clone,
+    ) -> Option<FavoriteChatItem> {
+        let image = match command.media_kind.as_deref() {
+            Some("image") => true,
+            Some("video") => false,
+            _ => return None,
+        };
+        let thread = command.thread.as_deref()?;
+        let server_id = command.server_id.as_deref()?;
+        let (source, created_at) = chat_message_source(expected, command, thread, server_id)?;
+        let packet = chat_packet(command.packet.as_deref()?, expected, thread, server_id)?;
+        let (main, thumb) = chat_media_plans(&packet, expected, thread, server_id, image)?;
+        if !current() {
+            return None;
+        }
+        let main_limit = if image {
+            pictures::MAX_SOURCE as u64
+        } else {
+            NOTE_FILE_SIZE_LIMIT
+        };
+        let bytes = self
+            .favorite_media_bytes(&main, main_limit, !image, authorized)
+            .await?;
+        if !current() {
+            return None;
+        }
+        // The item's `datafmt`: the picture's real format, left out for a video.
+        // `favorite_media_bytes` already rejected anything `saved_format` does
+        // not recognise, so labelling a PNG or WebP as "jpg" here would only
+        // misdescribe the stored file.
+        let format = if image {
+            pictures::saved_format(&bytes).ok()?.to_owned()
+        } else {
+            String::new()
+        };
+        // A thumbnail is optional: the official client sends the item without
+        // one when it has none.
+        let thumb = match thumb {
+            Some(plan) => {
+                self.favorite_media_bytes(&plan, CHAT_MEDIA_THUMB_LIMIT, false, authorized)
+                    .await
+            }
+            None => None,
+        };
+        if !current() {
+            return None;
+        }
+        let data_id = favorite_data_id(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis() as u64,
+            u32::from_be_bytes(wechat_protocol::crypto::random::<4>().ok()?) & 0x7fff_ffff,
+        );
+        let file_type = if image {
+            FavoriteFileType::Image
+        } else {
+            FavoriteFileType::Video
+        };
+        let mut files = vec![favorite_upload_file(bytes, &data_id, false)?];
+        if let Some(thumb) = thumb {
+            files.push(favorite_upload_file(thumb, &data_id, true)?);
+        }
+        let source_type = source.source_type().code();
+        let source_ref = source.source_id();
+        let checks: Vec<_> = files
+            .iter()
+            .map(|file| FavoriteFastUploadCheck {
+                data_id: format!("{data_id}{}", u8::from(file.thumb)),
+                digest: file.digest.clone(),
+                source_type,
+                source_id: source_ref.clone(),
+            })
+            .collect();
+        // A check that fails for any other reason than authorization is treated
+        // as "nothing found" and every file is uploaded; an ended session stops
+        // the add before anything is uploaded.
+        let found = match self.client.favorites_check_fast_upload(&checks).await {
+            Ok(found) => found,
+            Err(error) if is_session_rejected(&error) => return None,
+            Err(_) => Vec::new(),
+        };
+        if !current() {
+            return None;
+        }
+        let mut cdn_files = Vec::with_capacity(files.len());
+        for (file, check) in files.iter().zip(checks.iter()) {
+            if let Some(hit) = found
+                .iter()
+                .find(|result| result.data_id == check.data_id && result.found())
+            {
+                cdn_files.push(Some(FavoriteCdnFile {
+                    url: hit.file_id.clone(),
+                    key: hit.aes_key.clone(),
+                    digest: file.digest.clone(),
+                }));
+                continue;
+            }
+            let uploaded = self
+                .upload_favorite_file(file, file_type, current.clone())
+                .await?;
+            if !current() {
+                return None;
+            }
+            cdn_files.push(Some(uploaded));
+        }
+        let mut cdn_files = cdn_files.into_iter();
+        let data = cdn_files.next().flatten()?;
+        let thumb = cdn_files.next().flatten();
+        let media = FavoriteMediaContent {
+            data_id,
+            format,
+            duration: if image {
+                0
+            } else {
+                command.seconds.unwrap_or(0)
+            },
+            data: Some(data),
+            thumb,
+        };
+        let content = if image {
+            FavoriteMessageContent::Image(media)
+        } else {
+            FavoriteMessageContent::Video(media)
+        };
+        Some(FavoriteChatItem {
+            source,
+            content,
+            created_at,
+        })
+    }
+
+    /// Download one advertised favorite file and verify its plaintext.
+    async fn favorite_media_bytes(
+        &self,
+        plan: &crate::attachments::DownloadPlan,
+        limit: u64,
+        video: bool,
+        authorized: &Arc<AtomicBool>,
+    ) -> Option<Vec<u8>> {
+        use std::time::Duration;
+        let download = match plan {
+            crate::attachments::DownloadPlan::Cdn(descriptor) => self
+                .read_cdn_media(descriptor, authorized.clone())
+                .await
+                .ok()?,
+            crate::attachments::DownloadPlan::Tp(descriptor) => tokio::time::timeout(
+                Duration::from_secs(60),
+                wechat_protocol::media::fetch_tp_media_async(
+                    descriptor,
+                    self.transport.http.as_ref(),
+                    &*self.transport.clock,
+                    |_, _| Ok(()),
+                ),
+            )
+            .await
+            .ok()?
+            .ok()?,
+        };
+        let (bytes, receipt) = download.into_parts();
+        if !favorite_receipt_ok(&receipt, plan, limit) {
+            return None;
+        }
+        let container = if video {
+            wechat_media::inspect_video_container(&bytes).ok() == Some("video/mp4")
+        } else {
+            pictures::saved_format(&bytes).is_ok()
+        };
+        container.then_some(bytes)
+    }
+
+    /// Upload one plaintext file to the Favorites CDN.
+    async fn upload_favorite_file(
+        &self,
+        file: &FavoriteUploadFile,
+        file_type: FavoriteFileType,
+        current: impl Fn() -> bool,
+    ) -> Option<FavoriteCdnFile> {
+        use std::time::Duration;
+        let config = tokio::time::timeout(Duration::from_secs(15), self.client.cdn_config())
+            .await
+            .ok()?
+            .ok()?;
+        if !current() {
+            return None;
+        }
+        let cdn = self.bind_cdn(config, Duration::from_secs(25)).ok()?;
+        let prepared =
+            PreparedFavoriteSource::from_bytes(&file.bytes, file_type, &file.key).ok()?;
+        cdn.upload_favorite_source_async(&prepared, cdn.http.as_ref(), &*self.transport.clock)
+            .await
+            .ok()
+    }
+
     /// Stage a single cloud page; no local checkpoint is advanced in this layer.
     pub(crate) async fn favorites_cloud_page(
         &self,
@@ -692,6 +983,200 @@ fn source_id(operation: &str) -> Result<(String, u32), SessionError> {
         .and_then(|v| u32::try_from(v.as_secs()).ok())
         .ok_or(SessionError::InvalidPage)?;
     Ok((format!("{nonce}{created}"), created))
+}
+
+// The largest thumbnail a picture or video favorite carries.
+const CHAT_MEDIA_THUMB_LIMIT: u64 = 512 * 1024;
+
+/// How one chat favorite add ended, before it is turned into a reply.
+enum ChatSubmit {
+    Accepted(u32),
+    Rejected,
+    NotSubmitted,
+    NeedsReview,
+}
+
+/// One plaintext file of a chat favorite, ready to upload or to name an
+/// already-uploaded one.
+struct FavoriteUploadFile {
+    thumb: bool,
+    bytes: Vec<u8>,
+    key: String,
+    digest: FavoriteFileDigest,
+}
+
+fn favorite_upload_file(bytes: Vec<u8>, data_id: &str, thumb: bool) -> Option<FavoriteUploadFile> {
+    let digest = FavoriteFileDigest::of(&bytes).ok()?;
+    let key = favorite_file_key(data_id, &digest.full_md5, thumb);
+    Some(FavoriteUploadFile {
+        thumb,
+        bytes,
+        key,
+        digest,
+    })
+}
+
+/// The message's server ID as the favorite records it: a canonical positive
+/// decimal number, with a usable chat ID beside it.
+fn chat_server_id(thread: &str, server_id: &str) -> Option<u64> {
+    if thread.is_empty() || thread.len() > 4096 || thread.chars().any(char::is_control) {
+        return None;
+    }
+    let id = server_id.parse::<u64>().ok()?;
+    (id != 0 && id.to_string() == server_id).then_some(id)
+}
+
+/// Where a chat message came from and when, as a favorite records it.
+fn chat_message_source(
+    expected: &str,
+    command: &CloudFavoriteWrite,
+    thread: &str,
+    server_id: &str,
+) -> Option<(FavoriteMessageSource, u32)> {
+    let server_id = chat_server_id(thread, server_id)?;
+    let sender = command.sender.as_deref().unwrap_or_default();
+    if sender.len() > 4096 || sender.chars().any(char::is_control) {
+        return None;
+    }
+    let (from_user, to_user) = if command.outgoing.unwrap_or(false) {
+        (expected.to_owned(), thread.to_owned())
+    } else {
+        (thread.to_owned(), expected.to_owned())
+    };
+    let real_sender = if is_group(thread) {
+        sender.to_owned()
+    } else {
+        String::new()
+    };
+    let created_at = match command.created_at {
+        Some(value) => value,
+        None => wire::unix_time().ok()?,
+    };
+    Some((
+        FavoriteMessageSource {
+            from_user,
+            to_user,
+            real_sender,
+            server_id,
+            own_username: expected.to_owned(),
+        },
+        created_at,
+    ))
+}
+
+/// A location pin favorite, once its place is valid.
+fn chat_location_item(expected: &str, command: &CloudFavoriteWrite) -> Option<FavoriteChatItem> {
+    let latitude = command.lat?;
+    let longitude = command.lng?;
+    if !latitude.is_finite()
+        || !longitude.is_finite()
+        || !(-90.0..=90.0).contains(&latitude)
+        || !(-180.0..=180.0).contains(&longitude)
+    {
+        return None;
+    }
+    let thread = command.thread.as_deref()?;
+    let server_id = command.server_id.as_deref()?;
+    let (source, created_at) = chat_message_source(expected, command, thread, server_id)?;
+    for text in [
+        command.label.as_deref(),
+        command.poiname.as_deref(),
+        command.poiid.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if text.len() > 4096 {
+            return None;
+        }
+    }
+    Some(FavoriteChatItem {
+        source,
+        content: FavoriteMessageContent::Location(FavoriteLocationContent {
+            latitude,
+            longitude,
+            scale: command.scale.unwrap_or(0),
+            label: command.label.clone().unwrap_or_default(),
+            poi_name: command.poiname.clone().unwrap_or_default(),
+            poi_id: command.poiid.clone().unwrap_or_default(),
+        }),
+        created_at,
+    })
+}
+
+/// The message bytes of a picture or video favorite, once they decode and
+/// belong to the named chat and message.
+fn chat_packet(packet: &str, expected: &str, thread: &str, server_id: &str) -> Option<Vec<u8>> {
+    chat_server_id(thread, server_id)?;
+    let packet = STANDARD.decode(packet).ok()?;
+    if packet.is_empty() || packet.len() > pictures::MAX_PACKET {
+        return None;
+    }
+    let message = wire::decode_add_message(&packet, expected).ok()?;
+    (message.peer == thread && message.server_message_id.as_deref() == Some(server_id))
+        .then_some(packet)
+}
+
+/// The main file and, when the message advertises one, the thumbnail of a
+/// picture or video favorite. No main file means the message cannot be saved.
+fn chat_media_plans(
+    packet: &[u8],
+    expected: &str,
+    thread: &str,
+    server_id: &str,
+    image: bool,
+) -> Option<(
+    crate::attachments::DownloadPlan,
+    Option<crate::attachments::DownloadPlan>,
+)> {
+    if image {
+        let variant = |which| pictures::plan_for(packet, expected, thread, server_id, which);
+        let main = variant(pictures::Variant::Standard)
+            .or_else(|| variant(pictures::Variant::Original))?;
+        Some((main, variant(pictures::Variant::Thumbnail)))
+    } else {
+        let main = videos::plan_for(
+            packet,
+            expected,
+            thread,
+            server_id,
+            videos::CopyKind::Standard,
+        )?;
+        Some((
+            main,
+            videos::poster_for(packet, expected, thread, server_id),
+        ))
+    }
+}
+
+/// Whether a finished download is the plaintext the plan advertised.
+fn favorite_receipt_ok(
+    receipt: &wechat_protocol::media::DownloadReceipt,
+    plan: &crate::attachments::DownloadPlan,
+    limit: u64,
+) -> bool {
+    let (quality, expected, md5) = match plan {
+        crate::attachments::DownloadPlan::Cdn(descriptor) => (
+            descriptor.quality,
+            descriptor.expected_bytes,
+            descriptor.expected_md5.as_deref(),
+        ),
+        crate::attachments::DownloadPlan::Tp(descriptor) => (
+            descriptor.quality,
+            descriptor.expected_bytes,
+            descriptor.expected_md5.as_deref(),
+        ),
+    };
+    receipt.requested_quality == quality
+        && receipt
+            .substituted_filetype
+            .is_none_or(|kind| kind == quality.filetype())
+        && receipt.advertised_size_matches != Some(false)
+        && expected.is_none_or(|bytes| bytes == receipt.byte_length)
+        && (1..=limit).contains(&receipt.byte_length)
+        && !receipt.md5.is_empty()
+        && receipt.sha256.len() == 64
+        && md5.is_none_or(|value| value.eq_ignore_ascii_case(&receipt.md5))
 }
 
 fn tag_index_ids(targets: &[CloudFavoriteTagIndexTarget]) -> Option<Vec<u32>> {
@@ -1872,5 +2357,355 @@ mod tests {
             .map(|id| CloudFavoriteTagIndexTarget { id, sequence: 7 })
             .collect();
         assert!(tag_index_ids(&excessive).is_none());
+    }
+
+    fn chat_write_request(fields: serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let mut base =
+            json!({"operation":"00112233445566778899aabbccddeeff","kind":"save_location"});
+        base.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        base
+    }
+
+    #[test]
+    fn favorites_chat_write_fields_parse_beside_the_existing_ones() {
+        use serde_json::json;
+        let location: CloudFavoriteWrite = serde_json::from_value(chat_write_request(json!({
+            "lat": 31.2304, "lng": 121.4737, "scale": 16, "label": "上海",
+            "poiname": "人民广场", "poiid": "poi-1", "thread": "peer",
+            "server_id": "17", "sender": "", "outgoing": false, "created_at": 50,
+        })))
+        .unwrap();
+        assert_eq!(location.kind, "save_location");
+        assert_eq!(location.lat, Some(31.2304));
+        assert_eq!(location.poiname.as_deref(), Some("人民广场"));
+        assert_eq!(location.created_at, Some(50));
+        assert!(location.media_kind.is_none() && location.packet.is_none());
+
+        let media: CloudFavoriteWrite = serde_json::from_value(chat_write_request(json!({
+            "kind": "save_chat_media", "media_kind": "video", "thread": "peer",
+            "server_id": "31", "packet": "AA==", "seconds": 8,
+        })))
+        .unwrap();
+        assert_eq!(media.media_kind.as_deref(), Some("video"));
+        assert_eq!(media.seconds, Some(8));
+
+        // The existing shapes still parse unchanged.
+        let text: CloudFavoriteWrite = serde_json::from_value(json!({
+            "operation":"00112233445566778899aabbccddeeff","kind":"save_text","text":"hi",
+        }))
+        .unwrap();
+        assert_eq!(text.text.as_deref(), Some("hi"));
+        assert!(text.lat.is_none() && text.thread.is_none());
+        // An unknown field is still refused.
+        assert!(
+            serde_json::from_value::<CloudFavoriteWrite>(chat_write_request(json!({
+                "lat": 1.0, "extra": 1,
+            })))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn favorites_save_location_validates_place_and_message_identity() {
+        use serde_json::json;
+        let command = |fields: serde_json::Value| -> CloudFavoriteWrite {
+            serde_json::from_value(chat_write_request(fields)).unwrap()
+        };
+        let valid = command(json!({
+            "lat": 31.2304, "lng": 121.4737, "scale": 16, "label": "上海",
+            "poiname": "人民广场", "poiid": "poi-1", "thread": "peer",
+            "server_id": "17", "created_at": 50,
+        }));
+        let item = chat_location_item("self", &valid).unwrap();
+        assert_eq!(item.source.from_user, "peer");
+        assert_eq!(item.source.to_user, "self");
+        assert_eq!(item.source.real_sender, "");
+        assert_eq!(item.source.server_id, 17);
+        assert_eq!(item.created_at, 50);
+        // Received in a one-to-one chat: the recipient is the account, so the
+        // source ID is the bare server ID.
+        assert_eq!(item.source.source_id(), "17");
+        assert_eq!(item.item_type(), 6);
+
+        // Sent by the account itself, and in a group, where the member is sent.
+        let outgoing = command(json!({
+            "lat": 0.0, "lng": 0.0, "thread": "peer", "server_id": "17",
+            "outgoing": true, "created_at": 50,
+        }));
+        let item = chat_location_item("self", &outgoing).unwrap();
+        assert_eq!(item.source.from_user, "self");
+        assert_eq!(item.source.to_user, "peer");
+        assert_eq!(item.source.chat_names(), ("peer", "self"));
+        let group = command(json!({
+            "lat": 0.0, "lng": 0.0, "thread": "123@chatroom", "server_id": "17",
+            "sender": "member", "created_at": 50,
+        }));
+        let item = chat_location_item("self", &group).unwrap();
+        assert_eq!(item.source.real_sender, "member");
+        assert_eq!(item.source.source_type().code(), 22);
+        assert_eq!(item.source.source_id(), "17");
+
+        for fields in [
+            json!({"lat": 91.0, "lng": 0.0, "thread": "peer", "server_id": "17"}),
+            json!({"lat": 0.0, "lng": -181.0, "thread": "peer", "server_id": "17"}),
+            json!({"lat": 0.0, "lng": 0.0, "thread": "peer", "server_id": "0"}),
+            json!({"lat": 0.0, "lng": 0.0, "thread": "peer", "server_id": "017"}),
+            json!({"lat": 0.0, "lng": 0.0, "thread": "peer", "server_id": "-1"}),
+            json!({"lat": 0.0, "lng": 0.0, "thread": "", "server_id": "17"}),
+            json!({"lat": 0.0, "lng": 0.0, "server_id": "17"}),
+            json!({"lng": 0.0, "thread": "peer", "server_id": "17"}),
+            json!({"lat": 0.0, "lng": 0.0, "thread": "peer", "server_id": "17",
+                "label": "x".repeat(4097)}),
+        ] {
+            assert!(
+                chat_location_item("self", &command(fields.clone())).is_none(),
+                "{fields}"
+            );
+        }
+        // A non-finite coordinate never becomes a place.
+        let infinite = command(json!({
+            "lat": 0.0, "lng": 0.0, "thread": "peer", "server_id": "17",
+        }));
+        let mut infinite = infinite;
+        infinite.lat = Some(f64::NAN);
+        assert!(chat_location_item("self", &infinite).is_none());
+    }
+
+    #[test]
+    fn favorites_save_location_xml_is_a_location_favorite() {
+        use serde_json::json;
+        let command: CloudFavoriteWrite = serde_json::from_value(chat_write_request(json!({
+            "lat": 31.2304, "lng": 121.4737, "scale": 16, "label": "上海",
+            "poiname": "人民广场", "poiid": "poi-1", "thread": "peer",
+            "server_id": "17", "created_at": 50,
+        })))
+        .unwrap();
+        let item = chat_location_item("self", &command).unwrap();
+        let xml = item.xml().unwrap();
+        assert!(xml.starts_with("<favitem type=\"6\">"), "{xml}");
+        assert!(
+            xml.contains("<source sourcetype=\"21\" sourceid=\"17\">"),
+            "{xml}"
+        );
+        assert!(xml.contains("<fromusr>peer</fromusr>"), "{xml}");
+        assert!(xml.contains("<msgid>17</msgid>"), "{xml}");
+        assert!(xml.contains("<createtime>50</createtime>"), "{xml}");
+        // The official writer prints coordinates at full precision.
+        assert!(xml.contains("<locitem><lng>121.4736"), "{xml}");
+        assert!(xml.contains("<lat>31.2303"), "{xml}");
+        assert!(xml.contains("<scale>16</scale>"), "{xml}");
+        assert!(xml.contains("<poiname>人民广场</poiname>"), "{xml}");
+        assert!(!xml.contains("<dataitem"), "{xml}");
+    }
+
+    #[test]
+    fn favorites_save_chat_media_requires_packet_bound_to_named_message() {
+        let image = crate::fixture_message_kind(
+            "peer",
+            "self",
+            "<msg><img cdnmidimgurl=\"opaque-image-id\" aeskey=\"000102030405060708090a0b0c0d0e0f\" length=\"1200\"/></msg>",
+            17,
+            50,
+            3,
+        );
+        let encoded = STANDARD.encode(&image);
+        assert!(chat_packet(&encoded, "self", "peer", "17").is_some());
+        for (packet, account, thread, id) in [
+            (encoded.clone(), "self", "other", "17"),
+            (encoded.clone(), "self", "peer", "18"),
+            (encoded.clone(), "other", "peer", "17"),
+            ("not-base64".to_owned(), "self", "peer", "17"),
+            (String::new(), "self", "peer", "17"),
+            (
+                STANDARD.encode(vec![0x08; pictures::MAX_PACKET + 1]),
+                "self",
+                "peer",
+                "17",
+            ),
+            (encoded.clone(), "self", "peer", "017"),
+        ] {
+            assert!(
+                chat_packet(&packet, account, thread, id).is_none(),
+                "{account} {thread} {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn favorites_save_chat_media_picks_main_file_and_optional_thumbnail() {
+        let image = crate::fixture_message_kind(
+            "peer",
+            "self",
+            "<msg><img cdnmidimgurl=\"opaque-image-id\" aeskey=\"000102030405060708090a0b0c0d0e0f\" length=\"1200\" cdnthumburl=\"thumb-id\" cdnthumbaeskey=\"000102030405060708090a0b0c0d0e0f\" cdnthumblength=\"300\"/></msg>",
+            17,
+            50,
+            3,
+        );
+        let (main, thumb) = chat_media_plans(&image, "self", "peer", "17", true).unwrap();
+        assert!(matches!(main, crate::attachments::DownloadPlan::Cdn(ref d)
+                if d.quality == wechat_protocol::media::MediaQuality::Standard && d.expected_bytes == Some(1200)));
+        assert!(matches!(
+            thumb,
+            Some(crate::attachments::DownloadPlan::Cdn(ref d))
+                if d.quality == wechat_protocol::media::MediaQuality::Thumbnail && d.expected_bytes == Some(300)
+        ));
+        // No advertised thumbnail: the item is still saved.
+        let bare = crate::fixture_message_kind(
+            "peer",
+            "self",
+            "<msg><img cdnmidimgurl=\"opaque-image-id\" aeskey=\"000102030405060708090a0b0c0d0e0f\" length=\"1200\"/></msg>",
+            17,
+            50,
+            3,
+        );
+        assert!(chat_media_plans(&bare, "self", "peer", "17", true)
+            .unwrap()
+            .1
+            .is_none());
+
+        let video = crate::fixture_message_kind(
+            "peer",
+            "self",
+            "<msg><videomsg playlength='8' cdnvideourl='standard-1' length='200' aeskey='01010101010101010101010101010101' cdnthumburl='thumb-1' cdnthumbaeskey='02020202020202020202020202020202' cdnthumblength='120'/></msg>",
+            31,
+            100,
+            43,
+        );
+        let (main, thumb) = chat_media_plans(&video, "self", "peer", "31", false).unwrap();
+        assert!(matches!(
+            main,
+            crate::attachments::DownloadPlan::Cdn(ref d)
+                if d.quality == wechat_protocol::media::MediaQuality::Video
+        ));
+        assert!(matches!(
+            thumb,
+            Some(crate::attachments::DownloadPlan::Cdn(ref d))
+                if d.quality == wechat_protocol::media::MediaQuality::Thumbnail
+        ));
+        // Another chat or message has no main file, so nothing is saved.
+        assert!(chat_media_plans(&image, "self", "other", "17", true).is_none());
+        assert!(chat_media_plans(&image, "self", "peer", "18", true).is_none());
+        assert!(chat_media_plans(&video, "self", "peer", "17", false).is_none());
+    }
+
+    #[test]
+    fn favorites_media_receipt_requires_the_advertised_plaintext() {
+        use wechat_protocol::media::{DownloadReceipt, MediaDescriptor, MediaQuality};
+        let plan = crate::attachments::DownloadPlan::Cdn(MediaDescriptor {
+            file_id: "opaque".into(),
+            aes_key: vec![0; 16],
+            quality: MediaQuality::Thumbnail,
+            expected_bytes: Some(300),
+            expected_md5: Some("d41d8cd98f00b204e9800998ecf8427e".into()),
+            strict_size: false,
+            expires_at: None,
+        });
+        let receipt = |quality, bytes, md5: &str| DownloadReceipt {
+            byte_length: bytes,
+            requested_quality: quality,
+            substituted_filetype: None,
+            picture_format: None,
+            md5: md5.into(),
+            sha256: "a".repeat(64),
+            advertised_size_matches: Some(true),
+        };
+        assert!(favorite_receipt_ok(
+            &receipt(
+                MediaQuality::Thumbnail,
+                300,
+                "d41d8cd98f00b204e9800998ecf8427e"
+            ),
+            &plan,
+            CHAT_MEDIA_THUMB_LIMIT
+        ));
+        for (quality, bytes, md5) in [
+            (
+                MediaQuality::Standard,
+                300,
+                "d41d8cd98f00b204e9800998ecf8427e",
+            ),
+            (
+                MediaQuality::Thumbnail,
+                299,
+                "d41d8cd98f00b204e9800998ecf8427e",
+            ),
+            (
+                MediaQuality::Thumbnail,
+                300,
+                "00000000000000000000000000000000",
+            ),
+            (MediaQuality::Thumbnail, 300, ""),
+        ] {
+            assert!(!favorite_receipt_ok(
+                &receipt(quality, bytes, md5),
+                &plan,
+                CHAT_MEDIA_THUMB_LIMIT
+            ));
+        }
+        // A plan with no advertised size accepts what the receipt reports.
+        let free =
+            crate::attachments::DownloadPlan::Tp(wechat_protocol::media::TpMediaDescriptor {
+                url: "https://example.invalid/thumb".into(),
+                auth_key: "token".into(),
+                aes_key: vec![0; 16],
+                quality: MediaQuality::Thumbnail,
+                expected_bytes: None,
+                expected_md5: None,
+                strict_size: false,
+                expires_at: None,
+            });
+        assert!(favorite_receipt_ok(
+            &receipt(
+                MediaQuality::Thumbnail,
+                12,
+                "d41d8cd98f00b204e9800998ecf8427e"
+            ),
+            &free,
+            CHAT_MEDIA_THUMB_LIMIT
+        ));
+        assert!(!favorite_receipt_ok(
+            &receipt(
+                MediaQuality::Thumbnail,
+                CHAT_MEDIA_THUMB_LIMIT + 1,
+                "d41d8cd98f00b204e9800998ecf8427e"
+            ),
+            &free,
+            CHAT_MEDIA_THUMB_LIMIT
+        ));
+        assert!(!favorite_receipt_ok(
+            &receipt(
+                MediaQuality::Thumbnail,
+                0,
+                "d41d8cd98f00b204e9800998ecf8427e"
+            ),
+            &free,
+            CHAT_MEDIA_THUMB_LIMIT
+        ));
+    }
+
+    #[test]
+    fn favorites_media_file_keys_separate_data_and_thumbnail() {
+        let bytes = b"favorite plaintext".to_vec();
+        let data = favorite_upload_file(bytes.clone(), "data-id", false).unwrap();
+        let thumb = favorite_upload_file(bytes.clone(), "data-id", true).unwrap();
+        assert_ne!(data.key, thumb.key);
+        assert_eq!(data.digest, thumb.digest);
+        assert_eq!(
+            data.digest.full_md5,
+            hex::encode(wechat_protocol::crypto::md5(&bytes))
+        );
+        assert_eq!(data.digest.size, bytes.len() as u32);
+        assert_eq!(
+            data.key,
+            favorite_file_key("data-id", &data.digest.full_md5, false)
+        );
+        assert_eq!(
+            thumb.key,
+            favorite_file_key("data-id", &thumb.digest.full_md5, true)
+        );
+        assert!(favorite_upload_file(Vec::new(), "data-id", false).is_none());
     }
 }

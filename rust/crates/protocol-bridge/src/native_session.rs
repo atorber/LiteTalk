@@ -1165,6 +1165,31 @@ impl RecallOutcome {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TypingTicketCache {
+    synckey: u64,
+    synced: bool,
+    last_miss_refresh: Option<std::time::Instant>,
+    tickets: std::collections::HashMap<String, Vec<u8>>,
+}
+
+impl TypingTicketCache {
+    fn apply_page(&mut self, reply: wechat_protocol::typing::TypingTicketSyncReply) {
+        if reply.reset {
+            self.tickets.clear();
+        }
+        self.synckey = reply.synckey;
+        for item in reply.items {
+            if item.ticket.is_empty() {
+                self.tickets.remove(&item.username);
+            } else if self.tickets.contains_key(&item.username) || self.tickets.len() < 20_000 {
+                self.tickets.insert(item.username, item.ticket);
+            }
+        }
+        self.synced = true;
+    }
+}
+
 /// One account owner. The caller owns the projected inbox and its cursor.
 /// The caller also owns the durable outbox; this session admits a client ID at
 /// most once, even if a submitted operation has an ambiguous result.
@@ -1191,6 +1216,7 @@ pub struct NativeSession {
     group_management: crate::group_management::State,
     thread_preferences: crate::thread_preferences::State,
     read_notifications: crate::read_sync::State,
+    typing_cache: TypingTicketCache,
     call_notice_nonce: Option<[u8; 32]>,
     call_actions: Option<call_notifications::Offers>,
     voice_call: Option<crate::call_voice::VoiceCall>,
@@ -1316,6 +1342,7 @@ impl NativeSession {
             group_management: crate::group_management::State::default(),
             thread_preferences: crate::thread_preferences::State::default(),
             read_notifications: crate::read_sync::State::default(),
+            typing_cache: TypingTicketCache::default(),
             call_notice_nonce: wechat_protocol::crypto::random().ok(),
             call_actions: None,
             voice_call: None,
@@ -1354,6 +1381,7 @@ impl NativeSession {
             group_management: crate::group_management::State::default(),
             thread_preferences: crate::thread_preferences::State::default(),
             read_notifications: crate::read_sync::State::default(),
+            typing_cache: TypingTicketCache::default(),
             call_notice_nonce: None,
             call_actions: None,
             voice_call: None,
@@ -1367,6 +1395,62 @@ impl NativeSession {
 
     pub(crate) fn enable_direct_cdn(&mut self, allowed: Arc<AtomicBool>) {
         self.direct_cdn = Some(allowed);
+    }
+
+    pub(crate) fn expected_account(&self) -> &str {
+        &self.expected_account
+    }
+
+    pub(crate) async fn ensure_typing_ticket(
+        &mut self,
+        peer: &str,
+        force_refresh: bool,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<Option<Vec<u8>>, SessionError> {
+        use std::time::{Duration, Instant};
+        use wechat_protocol::typing::{TICKET_SYNC_SCENE_DEFAULT, TICKET_SYNC_SCENE_NOTIFIED};
+        self.ensure_identity()?;
+        if !allowed.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let cached = self.typing_cache.tickets.get(peer).cloned();
+        let needs_sync = !self.typing_cache.synced
+            || force_refresh
+            || (cached.is_none()
+                && self
+                    .typing_cache
+                    .last_miss_refresh
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(15)));
+        if !needs_sync {
+            return Ok(cached);
+        }
+        if self.typing_cache.synced && !force_refresh && cached.is_none() {
+            self.typing_cache.last_miss_refresh = Some(Instant::now());
+        }
+        let scene = if force_refresh {
+            TICKET_SYNC_SCENE_NOTIFIED
+        } else {
+            TICKET_SYNC_SCENE_DEFAULT
+        };
+        for _ in 0..16 {
+            if !allowed.load(Ordering::Acquire) {
+                return Err(SessionError::Terminal);
+            }
+            let reply = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.client
+                    .sync_typing_tickets(self.typing_cache.synckey, scene),
+            )
+            .await
+            .map_err(|_| SessionError::TransportUnavailable)?
+            .map_err(classify)?;
+            let more = reply.continue_flag != 0;
+            self.typing_cache.apply_page(reply);
+            if !more {
+                break;
+            }
+        }
+        Ok(self.typing_cache.tickets.get(peer).cloned())
     }
 
     fn bind_cdn(
@@ -2442,6 +2526,35 @@ impl NativeSession {
         self.ensure_identity()?;
         let plan = attachments::plan_for(packet, &self.expected_account, thread, id)
             .ok_or(SessionError::InvalidPage)?;
+        self.receive_media_into(
+            &plan,
+            file,
+            authorized,
+            transfer_allowed,
+            ReceivedMedia::File,
+        )
+        .await
+        .map(|(receipt, _)| receipt)
+    }
+
+    /// Android explicit file admission. Authenticate the stored packet and cap
+    /// its announced plaintext length before receive_media_into can bootstrap.
+    pub(crate) async fn download_file_into_bounded(
+        &self,
+        thread: &str,
+        id: &str,
+        packet: &[u8],
+        file: std::fs::File,
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+        maximum: u64,
+    ) -> Result<wechat_protocol::media::DownloadReceipt, SessionError> {
+        self.ensure_identity()?;
+        let plan =
+            attachments::bounded_plan_for(packet, &self.expected_account, thread, id, maximum)
+                .ok_or(SessionError::InvalidPage)?;
+        // ReceivedMedia::File uses plan.expected_bytes as AttachmentSink's
+        // checked plaintext write limit; transport progress also bounds padding.
         self.receive_media_into(
             &plan,
             file,
@@ -4465,10 +4578,9 @@ impl NativeSession {
             Ok(())
         };
         if let Some((group_id, group_count)) = media_group {
-            let Ok(ext_xml) = crate::message_projection::format_ext_common_info_group_xml(
-                group_id,
-                group_count,
-            ) else {
+            let Ok(ext_xml) =
+                crate::message_projection::format_ext_common_info_group_xml(group_id, group_count)
+            else {
                 return TextOutcome::NotSubmitted;
             };
             let recipient = intent.recipient.to_owned();
@@ -4802,10 +4914,9 @@ impl NativeSession {
         }
         let client_id = intent.client_id.to_string();
         if let Some((group_id, group_count)) = media_group {
-            let Ok(ext_xml) = crate::message_projection::format_ext_common_info_group_xml(
-                group_id,
-                group_count,
-            ) else {
+            let Ok(ext_xml) =
+                crate::message_projection::format_ext_common_info_group_xml(group_id, group_count)
+            else {
                 return TextOutcome::NotSubmitted;
             };
             let recipient = intent.recipient.to_owned();
@@ -4848,8 +4959,12 @@ impl NativeSession {
         } else {
             match tokio::time::timeout(
                 Duration::from_secs(20),
-                self.client
-                    .send_image_guarded(intent.recipient, &client_id, &upload, check(active)),
+                self.client.send_image_guarded(
+                    intent.recipient,
+                    &client_id,
+                    &upload,
+                    check(active),
+                ),
             )
             .await
             {
@@ -4869,9 +4984,10 @@ impl NativeSession {
                 let Ok(raw) = STANDARD.decode(encoded.as_bytes()) else {
                     return serde_json::Value::Null;
                 };
-                let Some(info) =
-                    crate::message_projection::media_group_from_packet(&raw, &self.expected_account)
-                else {
+                let Some(info) = crate::message_projection::media_group_from_packet(
+                    &raw,
+                    &self.expected_account,
+                ) else {
                     return serde_json::Value::Null;
                 };
                 serde_json::json!({
