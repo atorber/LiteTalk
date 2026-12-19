@@ -12,41 +12,86 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M0 — the bridge is wired end to end
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring
 
-What is verified today:
+Updated 2026-12-19. Android independently connects through the shared Rust core.
+It now has a SQLite message timeline and cursor, text outbox and controlled durable
+drafts, local message search, read-only contacts/cloud favorites/Moments (including
+author pages), settings and account selection, inert rich-card text, explicit
+static-image/voice previews, and a bounded ordinary-file download/SAF export path.
+These are partial implementations; full iOS parity remains open. See the detailed
+[source and acceptance matrix](../docs/android/PARITY.md).
 
-- `./gradlew clean assembleDebug` produces `app/build/outputs/apk/debug/app-debug.apk`
-  (arm64-v8a, ~41 MB) whose `lib/arm64-v8a/libxiaomei.so` carries the JNI
-  entry points `Java_dev_agentwechat_litetalk_native_XmNative_loopbackCheck`,
-  `…_demoPicture` and `…_buildTarget`, and resolves `xm_loopback_check` from
-  the shared Rust archive.
-- `python3 ios/Tests/BuildToolchainChecks.py` still passes, so the iOS side
-  kept its pinned toolchain after the restructure.
-- The two host callbacks the Rust core asks the app for also compile and link
-  on Android: `xm_decode_wxgf_still` (MediaCodec) and the four `xm_vault_*`
-  functions (Android Keystore), plus the new `xm_preview_picture` C ABI entry.
-- **On hardware** (Samsung SM-F9460, Android 16, arm64-v8a, Snapdragon
-  SM8550): after `adb install`, the Compose screen's native self-check reports
-  `xm_loopback_check = 1`, `xm_demo_picture = 9018 bytes`, `ABI = aarch64`.
-- **`./gradlew connectedDebugAndroidTest`** passes 8 instrumented tests
-  (`android/app/src/androidTest/.../HostCallbackTest.kt`, fixtures come from the
-  shared `Fixtures/` directory): loopback, demo picture, a real WXGF still
-  (`Fixtures/static.wxgf`, a 32×24 HEVC picture) decoded to a JPEG/PNG preview
-  through `xm_preview_picture`, unknown bytes producing no preview, and the
-  Keystore vault round trip, per-slot isolation, ciphertext at rest and
-  agreement between the Kotlin and JNI views.
-- The hardware HEVC decoders on that phone (`c2.qti.hevc.decoder`,
-  `OMX.qcom.video.decoder.hevc`) reject the 32×24 still at `configure` with
-  `BAD_VALUE` in every colour format, so `WxgfStillDecoder` orders candidates by
-  `CodecCapabilities.isFormatSupported` (API 29+) and hardware acceleration,
-  and falls back to the software `c2.android.hevc.decoder` for small pictures.
-  Larger stills take the hardware path.
+`assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
+current `androidTest` source tree (33 suites, 348 tests) has a device pass on
+Samsung RFCW70RX3VA:
 
-What is **not** verified yet: nothing beyond the M0 surface is implemented — no
-login, no message list, no session. The device run covers one arm64 phone; no
-emulator or x86 image has been exercised, and no large (≥ 1000 px) WXGF still
-has been decoded on hardware yet.
+| Instrumented suite | Device-passed tests |
+| --- | ---: |
+| MessageStoreTest | 15 |
+| CloudFavoritesModelTest (includes 6 text-create journal tests) | 15 |
+| MomentsModelTest (includes 6 author-page tests) | 14 |
+| ContactsModelTest | 9 |
+| ContactDirectoryStoreTest | 6 |
+| MessageSearchTest | 5 |
+| AppPreferencesTest | 5 |
+| MessageFileReaderTest | 5 |
+| MediaBridgeTest | 4 |
+| MediaReaderTest | 4 |
+| MediaReaderVideoTest | 7 |
+| MessageContentTest | 7 |
+| InboxControllerTest | 3 |
+| FeatureRequestBindingTest | 9 |
+| HostCallbackTest | 8 |
+| SessionBridgeTest | 2 |
+| chat/ChatActionRequestsTest | 25 |
+| chat/ChatActionRequestsBatch2Test | 14 |
+| chat/MessageActionStateTest | 30 |
+| chat/TypingIndicatorControllerTest | 8 |
+| chat/MediaDownloadStateTest | 12 |
+| chat/MediaViewerLogicTest | 14 |
+| favorites/FavoritesAutoLoadTest | 16 |
+| moments/MomentsAutoLoadTest | 12 |
+| settings/AppPreferencesAutoDownloadTest | 6 |
+| settings/AutoDownloadPolicyTest | 9 |
+| workspace/AutoDownloadPrefetchTest | 8 |
+| workspace/ConversationFilterTest | 11 |
+| workspace/DirectoryMetadataBatchTest | 12 |
+| workspace/ReadReceiptTest | 9 |
+| workspace/ThreadPreferencesTest | 18 |
+| workspace/WorkspacePreferencesTest | 7 |
+| pyui/PyPrimitivesTest (Compose) | 19 |
+| **Total** | **348** |
+
+How the 348 were run, and what that evidence does not cover:
+
+- The 32 non-Compose suites (329 tests) passed in one uninterrupted
+  `am instrument` run.
+- `PyPrimitivesTest` uses `createComposeRule`, which needs the app in the
+  foreground. Its 19 tests passed in three segments (5 + 1 + 13) because two
+  whole-package runs were interrupted when another app took the foreground and
+  the app had to be released. No test failed; the split is foreground
+  contention, not a product result.
+- `cargo test --workspace` in `rust/` passes 536 tests (370 protocol bridge,
+  60 favorites, 52 compat, 48 moments, 4 payments, 2 rpc), 0 failed.
+- One test source was corrected in this round: `ReadReceiptTest` passed
+  positional arguments that landed in `ChatRow.delivery` after that field was
+  added, so it now uses named arguments. No production code was changed for it.
+
+Compilation is not a device pass, and no acceptance checkbox is marked complete
+on that basis. These suites exercise local state, request construction and
+boundary rejection; they do not prove any online send, forward, favorite write
+or typing delivery.
+
+Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
+native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
+enrollment, and resume with an empty sync response. It did not prove a populated
+inbox. A malformed synthetic route only exercised rejection UI and was removed.
+No new real message sending, network media download, cloud mutation, populated
+Moments content, or online process-restart recovery is claimed here. The current
+scope still lacks media sending, stickers, calls, private conversations, complete
+notifications/background push, and most contact/group/favorites/Moments/payment
+writes. Large WXGF, other vendors/API levels and emulator ABIs need device evidence.
 
 ## Prerequisites
 
@@ -146,24 +191,149 @@ names, implemented in `jni_bridge.c` on top of Kotlin:
 
 Everything above runs on hardware — see Status for what is and is not verified.
 
-## Compose surface (M0)
+## Session and QR enrollment (M1)
 
-`MainActivity` shows a single screen: ABI/library identification, a "run native
-self-check" action that calls `xm_loopback_check` plus the demo picture decoder
-on `Dispatchers.IO`, a result panel, and the compliance notice. It exists to
-prove the JNI path, not to be the product UI.
+`dev.agentwechat.litetalk.native.RustSession` owns one `xm_session` handle.
+Calls serialize on a lock, run on `Dispatchers.IO`, and are capped at the 2 MiB
+reply limit the Rust side enforces. `close()` is idempotent: it revokes the
+session through `xm_session_cancel` at once (which unblocks an in-flight call)
+and frees the handle on a single daemon thread after the last call drains, so
+the UI thread never waits on native teardown. `RustSession.discover` prepares a
+DNS-only direct profile (`xm_session_prepare_direct_discovery`) and creates a
+discovery session from a 16-byte installation id kept in
+`SharedPreferences` (`installation.uuid`).
+
+`login/LoginController` drives enrollment: `begin` with `qr_refreshes = 0`,
+one `poll` per second while the QR is live, then `finish` after approval, which
+in discovery mode returns the verified account and its paired route without
+writing credentials. Nothing is accepted automatically: only the explicit
+"确认保存此账号" button sends `accept_discovered`, and the account may not
+overwrite an existing local record. Because JNI calls are blocking, a call
+deadline is enforced by an IO watchdog that closes the session rather than
+relying on `withTimeout` alone. The screen cancels enrollment when the activity
+leaves `RESUMED`, when the keyguard is up, or on `ACTION_SCREEN_OFF`, and never
+logs replies or credentials.
+
+## Compose surface and signed-in workspace (M2)
+
+`MainActivity` offers saved-account selection and per-device aliases, appearance
+(system/light/dark), text-size preferences, permission status/system-settings
+links, and the QR entry. Native diagnostics remain available. Malformed preference
+types fall back through `AppPreferences`; the new regression suite is compiled
+but not device-run.
+
+`InboxController` reopens the accepted route/vault binding, resumes from its
+persisted SQLite cursor, then atomically commits each sync page and cursor before
+publishing it. It retains the foreground session, catches up in batches of 50
+pages and syncs every three seconds when caught up. Leaving the foreground closes
+the connection. This is polling, not a completed long-lived push/background design.
+
+`MessageStore` scopes records by account/thread, retains opaque projections and
+read/deferred/recall metadata, and records outbox attempts before submission.
+Uncertain submissions recover as `needs_review`, never automatic resend. Queued
+startup work becomes not submitted; safe terminal rows can restore text to a draft
+without overwriting newer input. A per-thread draft persistence actor drains on
+dispose. Chat history uses keyset reads with a 1000-message window and a separate
+100-row per-thread outbox window. Search pages 50 results up to 1000 and can open,
+scroll to and highlight a target in the latest 1000-message range.
+
+`ChatScreen` renders selectable safe card metadata and explicit unsupported states.
+Static image and finalized voice reads are bound to current stored messages and
+the active account/session. `MediaReader` admits bounded static previews and PCM
+WAVE; the dialog exposes explicit preview/play actions. Recall/payload or lease
+changes invalidate previews; these UI/network transitions still need end-to-end
+verification. Text-send wiring exists, but actual online sending is unverified.
+Device approval, route refresh and full authorization-removal flows remain open.
+
+## M3 — read features and guarded text favorite creation
+
+Contacts support directory paging, classification/search, names/details, labels,
+OpenIM and partial roster reads. `ContactDirectoryStore` is an account-isolated
+SQLite presentation cache with allowlisted profile fields and timestamps: a
+complete ordinary-directory snapshot may remove absent ordinary IDs; partial
+OpenIM reads only merge. Cached data never grants send authority or proves current
+membership. Its six cache tests passed on device.
+
+Cloud favorites support read paging/details and filtering of loaded records.
+Pure-text create is wired through `CloudFavoriteCreate`: account-scoped durable
+journal, persist-before-call, one in-flight operation and uncertainty lockout.
+Its six journal/state tests are part of the 70 device-passed tests, but no actual
+cloud mutation was performed for acceptance. Other favorite edits/deletes and
+structured notes remain open.
+
+Moments support feed/refresh/more/details and separate author pages with exact
+unsigned cursors, account/author validation and stale-response cancellation.
+Fourteen model/state tests passed on device; real online content and media remain
+unverified. Posting, likes/comments mutations and durable Moments archives are
+not complete.
+
+## M4 — bounded ordinary-file reads and explicit export
+
+`MessageFileReader` admits only current stored ordinary-file projections up to
+32 MiB. `xm_session_fetch_file_into_bounded` authenticates the message-bound plan
+and enforces the admitted byte bound at the plaintext sink. A private staging file,
+exact verified receipt, length and independently recomputed SHA-256 must agree
+before the result can be offered. There is no independent file-offer/preflight ABI;
+local metadata admission alone is not authenticated authority.
+
+`MessageFileDialog` wires explicit download and Storage Access Framework
+`CreateDocument` export. Choosing a destination does not start a copy; export is
+explicit and lifecycle/cancellation cleanup removes incomplete artifacts. The
+five-test MessageFileReader suite covers admission/name/receipt/JNI boundaries and
+passed on device. Real network download, SAF provider behavior,
+cancellation/recall/lease transitions and end-to-end export remain open.
+Video/original-image FD plumbing is not a complete product download flow. Media
+sending, sticker pipelines and a full cache/task center are still missing.
+
+For subsequent device checks, use `adb install -r` for both APKs and run
+`adb shell am instrument -w dev.agentwechat.litetalk.test/androidx.test.runner.AndroidJUnitRunner`.
+This updates the app without the uninstall performed by the connected-test
+task. Do not run a test reinstall against a valuable enrollment without a
+separate test device or application id.
+
+## M5 — forward, favorite writes and typing indicator (request level)
+
+`ChatRequests.forwardPlan` classifies every selected row (text, photo, video,
+file, sticker, rich card, record, contact, location, web link) and picks the
+request the Rust core accepts: single text uses `send_forward_text` (16 KiB cap),
+a single contact/location/web card uses `send_saved_card_forward`, a single
+record uses `send_saved_record_forward`, a single `separate` rich card uses
+`send_saved_rich_forward`, and media or any multi-row selection uses
+`send_combined_forward`. Contacts cannot be combined and a kind-87 rich card
+without url/title/des cannot be combined, so those selections are refused
+instead of being sent in a shape the core would reject. Media rows must pass
+`MediaNative.forwardSourceEligible` on the source lookup; an expired or
+unsupported source is blocked with a reason. The target picker is host-provided
+(`InboxScreen`).
+
+`runFavorite` dispatches on `favoriteDecision` to the text, link, location,
+chat-image and chat-video `cloud_favorite_write` constructors. Delete,
+edit-text, edit-link, set-tags, batch-delete and batch-add-tags constructors
+exist in `ChatRequests` but have no UI entry yet.
+
+`TypingIndicatorController` (5 s refresh, 6 s idle stop) drives
+`InboxController.sendTyping` → `send_typing` as best effort; a failure never
+blocks input or sending.
+
+All three are covered by request-construction and state tests only. No online
+forward, favorite mutation or typing delivery has been observed on a device.
 
 ## Roadmap
 
-1. **M1 — session**: port login/QR, lease, and inbox read paths onto a
-   Repository layer with `viewModelScope`, keeping all session state inside the
-   Rust core (`NativeWorkspace` equivalent, not re-implemented in Kotlin).
-2. **M2 — inbox + messaging**: message timeline over SQLite (the Rust core's
-   schema), text outbox, media fetch/cache, plus Android-side background
-   handling (foreground service + FCM as a *hint* channel, mirroring the iOS
-   limits described in `docs/DEVELOPMENT.md`).
-3. **M3 — features**: rich content, calls, stickers, contacts — the desktop-free
-   feature set the iOS app already proves the protocol for.
+1. **M1 — session foundation:** QR/Keystore/native session paths have historical
+   hardware evidence; complete recovery and account-management edge cases remain.
+2. **M2 — messaging foundation (partial):** SQLite timeline, cursor/outbox/drafts,
+   text-send wiring and local search exist; online populated-message and send/
+   restart acceptance, unread behavior and full receive scheduling remain open.
+3. **M3 — features (partial):** contacts/favorites/Moments reads, author pages,
+   settings and guarded text-favorite creation are wired; full content/media and
+   mutation acceptance and all remaining iOS feature groups are tracked in PARITY.
+4. **M4 — files/media (partial):** bounded ordinary-file staging/SAF export plus
+   explicit image/voice readers exist and their regression suites now have
+   device passes; network/lifecycle/export acceptance is still required.
+5. **M5 — forward/favorite/typing (request level):** classification, request
+   construction and host wiring exist with device-passed tests; no online
+   forward, favorite mutation or typing delivery is verified.
 
 ## Feasibility background
 
