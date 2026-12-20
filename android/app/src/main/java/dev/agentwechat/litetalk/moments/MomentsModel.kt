@@ -12,6 +12,12 @@ internal data class MomentComment(
     val replyUsername: String,
     val imageCount: Int,
     val emojiDescriptions: List<String>,
+    /** Signed server comment id; null for legacy comments and for the wide-only form. */
+    val id: Int?,
+    /** Wide comment id (decimal u64 string) used when the signed id is absent. */
+    val id2: String?,
+    val replyCommentId: Int?,
+    val replyCommentId2: String?,
 )
 
 internal data class MomentPost(
@@ -29,6 +35,10 @@ internal data class MomentPost(
     val likes: List<String>,
     val comments: List<MomentComment>,
     val deleted: Boolean,
+    /** Content hash the write intents must echo; changing it invalidates every pending intent. */
+    val version: String,
+    /** null means the service has not reported this account's like state for the post. */
+    val liked: Boolean?,
 )
 
 internal data class MomentsSnapshot(val posts: List<MomentPost>, val more: Boolean, val limited: Boolean) {
@@ -66,6 +76,9 @@ internal fun parseMoment(value: JSONObject): MomentPost {
             comment.text("content", 16384), comment.seconds("created_at"),
             comment.optionalText("reply_username", 256), images?.length() ?: 0,
             emojis?.objects(16)?.map { it.optionalText("desc", 512).ifBlank { "表情" } } ?: emptyList(),
+            comment.optionalInt("id"), comment.optionalText("id2", 32).takeIf(String::isNotEmpty),
+            comment.optionalInt("reply_comment_id"),
+            comment.optionalText("reply_comment_id2", 32).takeIf(String::isNotEmpty),
         )
     }
     require(likes.size + comments.size <= 4096)
@@ -82,6 +95,8 @@ internal fun parseMoment(value: JSONObject): MomentPost {
         share?.optionalText("source", 1024).orEmpty(),
         value.count("like_count"), value.count("comment_count"), likes, comments,
         value.optBoolean("remote_deleted", false) || value.optBoolean("delete_accepted", false),
+        version,
+        if (value.has("liked") && !value.isNull("liked")) value.getBoolean("liked") else null,
     )
 }
 
@@ -121,5 +136,7 @@ private fun JSONObject.optionalText(key: String, maxBytes: Int): String =
     if (!has(key) || isNull(key)) "" else text(key, maxBytes)
 
 private fun JSONObject.seconds(key: String): Long = getLong(key).also { require(it in 0..4294967295L) }
+private fun JSONObject.optionalInt(key: String): Int? =
+    if (!has(key) || isNull(key)) null else getInt(key)
 private fun JSONObject.count(key: String): Long? =
     if (!has(key) || isNull(key)) null else getLong(key).also { require(it in 0..4294967295L) }

@@ -131,6 +131,37 @@ class MomentsModelTest {
     }
 
     @Test fun deletedPostFlagsAndReadErrorsHaveDifferentWireShapes() {
+    @Test fun writeFieldsCarryCommentIdentifiersVersionAndLikeState() {
+        val comment = JSONObject("""{"id":-123,"id2":"18446744073709551615","username":"wxid_commenter","nickname":"小明","content":"回复正文","created_at":1700000001,"reply_username":"wxid_author","reply_comment_id":7,"reply_comment_id2":"9"}""")
+        val parsed = parseMoment(post("1").put("liked", true).put("comments", JSONArray().put(comment)))
+        assertEquals("a".repeat(64), parsed.version)
+        assertEquals(true, parsed.liked)
+        val only = parsed.comments.single()
+        assertEquals(-123, only.id)
+        assertEquals("18446744073709551615", only.id2)
+        assertEquals(7, only.replyCommentId)
+        assertEquals("9", only.replyCommentId2)
+    }
+
+    @Test fun legacyCommentsCarryNoWriteIdentifiersAndUnknownLikeStateStaysNull() {
+        val legacy = JSONObject("""{"id":null,"username":"wxid_friend","nickname":"","content":"普通评论","created_at":0}""")
+        val only = parseMoment(post("1").put("comments", JSONArray().put(legacy))).comments.single()
+        assertNull(only.id)
+        assertNull(only.id2)
+        assertNull(only.replyCommentId)
+        assertNull(only.replyCommentId2)
+        assertNull(parseMoment(post("1")).liked)
+        assertNull(parseMoment(post("1").put("liked", JSONObject.NULL)).liked)
+        assertFalse(parseMoment(post("1").put("liked", false)).liked!!)
+    }
+
+    @Test fun versionMustBeALowercaseHexDigestOfSixtyFourCharacters() {
+        rejects { parseMoment(post("1").put("version", "z".repeat(64))) }
+        rejects { parseMoment(post("1").put("version", "A".repeat(64))) }
+        rejects { parseMoment(post("1").put("version", "a".repeat(63))) }
+        rejects { parseMoment(post("1").also { it.remove("version") }) }
+    }
+
         val cachedDeleted = detail(post("7").put("remote_deleted", true)).put("momentDeleted", true)
         checkMomentsReply(cachedDeleted, account, "moments_detail")
         assertTrue(parseMoment(cachedDeleted.getJSONObject("momentPost")).deleted)

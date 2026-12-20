@@ -21,11 +21,13 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -128,6 +130,11 @@ internal fun MomentsScreen(
     val colors = PyTheme.colors
     val type = PyTheme.type
     val selected = state.selected
+    var replyTo by remember { mutableStateOf<MomentComment?>(null) }
+    var confirmDeletePost by remember { mutableStateOf(false) }
+    var confirmDeleteComment by remember { mutableStateOf<MomentComment?>(null) }
+    // 详情换了动态或换了版本后，旧的回复目标不再可信。
+    LaunchedEffect(state.selected?.id, state.detail?.version) { replyTo = null }
     Column(modifier.fillMaxSize()) {
         if (selected == null) {
             PyLargeTitle(
@@ -192,6 +199,7 @@ internal fun MomentsScreen(
         }
         if (selected != null) {
             val post = state.detail ?: selected
+            val canWrite = state.detail != null && !state.busy && !state.writing && !state.writeLocked
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().weight(1f),
                 contentPadding = PaddingValues(bottom = 16.dp),
@@ -217,6 +225,24 @@ internal fun MomentsScreen(
                             MomentActionRow(title = "停止读取", onClick = state::cancel, icon = PyIcons.close, chevron = false)
                         }
                     }
+                }
+                item {
+                    MomentsWritePanel(
+                        account = account,
+                        post = post,
+                        canWrite = canWrite,
+                        writing = state.writing,
+                        locked = state.writeLocked,
+                        message = state.writeMessage,
+                        replyTo = replyTo,
+                        onReplyTo = { replyTo = it },
+                        onSubmit = { operation, request, onAccepted ->
+                            state.submit(scope, { latestCall(it) }, post, operation, request, onAccepted)
+                        },
+                        onReload = { state.loadDetail(scope, { latestCall(it) }, selected) },
+                        onDeletePost = { confirmDeletePost = true },
+                        modifier = Modifier.padding(horizontal = PyDim.pagePadding),
+                    )
                 }
                 item {
                     Text(
@@ -266,7 +292,14 @@ internal fun MomentsScreen(
                         isLast = index == post.comments.lastIndex,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding),
                     ) {
-                        CommentRow(comment, post)
+                        CommentRow(
+                            comment = comment,
+                            post = post,
+                            canReply = canWrite && MomentsWrites.replyProblem(post, comment) == null,
+                            canDelete = canWrite && MomentsWrites.deleteCommentProblem(post, comment, account) == null,
+                            onReply = { replyTo = comment },
+                            onDelete = { confirmDeleteComment = comment },
+                        )
                     }
                 }
                 item {
@@ -451,6 +484,39 @@ internal fun MomentsScreen(
             }
         }
     }
+    val pendingComment = confirmDeleteComment
+    if (selected != null && (confirmDeletePost || pendingComment != null)) {
+        val post = state.detail ?: selected
+        if (pendingComment != null) {
+            AlertDialog(
+                onDismissRequest = { confirmDeleteComment = null },
+                title = { Text("删除这条评论？") },
+                text = { Text("删除后无法恢复。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmDeleteComment = null
+                        val operation = MomentsWrites.newOperation()
+                        state.submit(scope, { latestCall(it) }, post, operation, MomentsWrites.deleteComment(account, operation, post, pendingComment))
+                    }) { Text("删除") }
+                },
+                dismissButton = { TextButton(onClick = { confirmDeleteComment = null }) { Text("取消") } },
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = { confirmDeletePost = false },
+                title = { Text("删除这条动态？") },
+                text = { Text("删除后无法恢复，列表中也会移除这条动态。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmDeletePost = false
+                        val operation = MomentsWrites.newOperation()
+                        state.submit(scope, { latestCall(it) }, post, operation, MomentsWrites.deletePost(account, operation, post))
+                    }) { Text("删除") }
+                },
+                dismissButton = { TextButton(onClick = { confirmDeletePost = false }) { Text("取消") } },
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -560,7 +626,7 @@ private fun MomentsAuthorPanel(
 
 /** 分组卡片里的一行操作：accent 文字 + 可选图标 + 右侧 chevron；禁用时变灰。 */
 @Composable
-private fun MomentActionRow(
+internal fun MomentActionRow(
     title: String,
     onClick: () -> Unit,
     enabled: Boolean = true,
@@ -594,7 +660,7 @@ private fun MomentActionRow(
 
 /** 卡片容器：cardBackground 底 + 15dp 圆角；[isFirst] / [isLast] 为 false 时该侧不裁圆角（连续卡片）。 */
 @Composable
-private fun MomentCard(
+internal fun MomentCard(
     modifier: Modifier = Modifier,
     isFirst: Boolean = true,
     isLast: Boolean = true,
@@ -631,7 +697,14 @@ private fun MomentBody(post: MomentPost, expanded: Boolean) {
 }
 
 @Composable
-private fun CommentRow(comment: MomentComment, post: MomentPost) {
+private fun CommentRow(
+    comment: MomentComment,
+    post: MomentPost,
+    canReply: Boolean = false,
+    canDelete: Boolean = false,
+    onReply: () -> Unit = {},
+    onDelete: () -> Unit = {},
+) {
     val target = comment.replyUsername.takeIf(String::isNotBlank)?.let { username ->
         post.comments.firstOrNull { it.username == username }?.author
             ?: if (post.publisher == username) post.author else username
@@ -647,6 +720,16 @@ private fun CommentRow(comment: MomentComment, post: MomentPost) {
         if (comment.imageCount > 0) Text("${comment.imageCount} 张评论图片（暂不可查看）", style = type.footnote, color = colors.secondaryText)
         if (comment.emojiDescriptions.isNotEmpty()) Text("表情：${comment.emojiDescriptions.joinToString("、")}（暂不可查看）", style = type.footnote, color = colors.secondaryText)
         Text(momentDate(comment.createdAt), style = type.caption, color = colors.tertiaryText)
+        if (canReply || canDelete) {
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                if (canReply) {
+                    Text("回复", style = type.footnote, color = colors.accent, modifier = Modifier.clickable(onClick = onReply))
+                }
+                if (canDelete) {
+                    Text("删除", style = type.footnote, color = colors.destructive, modifier = Modifier.clickable(onClick = onDelete))
+                }
+            }
+        }
     }
 }
 
@@ -711,8 +794,15 @@ internal class MomentsReadState(private val account: String) {
     /** 最近一次失败的读取类型："refresh"（含 force_refresh）、"more" 或 "detail"。 */
     var failedMode by mutableStateOf<String?>(null); private set
     var lastAutoCursor by mutableStateOf<String?>(null); private set
+    /** 互动写入进行中；写入期间禁止读取与第二次写入。 */
+    var writing by mutableStateOf(false); private set
+    /** 上一次写入未确认生效：编辑入口锁定，直到重新读取详情成功。 */
+    var writeLocked by mutableStateOf(false); private set
+    var writeMessage by mutableStateOf<String?>(null); private set
     private var job: Job? = null
     private var token = 0L
+    private var writeJob: Job? = null
+    private var writeToken = 0L
 
     /**
      * 下一次续页游标的身份：当前窗口里最旧的一条动态。
@@ -725,12 +815,27 @@ internal class MomentsReadState(private val account: String) {
         job?.cancel(); job = null
         if (busy) { notice = "已停止读取，未完成响应不会应用。"; needsRefresh = true }
         busy = false; refreshing = false; loadingMore = false
+        if (writing) {
+            // 写入可能已在服务端生效；结果未知时只能锁定编辑，等待重新读取详情，绝不自动重试。
+            writeToken++
+            writeJob?.cancel(); writeJob = null
+            writing = false
+            writeLocked = true
+            writeMessage = "写入已中断，结果未知；请重新读取详情确认，勿重复发送。"
+        }
     }
 
-    fun closeDetail() { selected = null; detail = null; error = null; notice = null }
+    fun closeDetail() {
+        selected = null; detail = null; error = null; notice = null
+        // 在途写入的回执不再应用到任何详情；它可能已在服务端生效，下次打开会重新读取详情。
+        writeToken++
+        writing = false
+        writeLocked = false
+        writeMessage = null
+    }
 
     private fun read(scope: CoroutineScope, mode: String, block: suspend (Long) -> Unit): Boolean {
-        if (busy || account.isBlank()) return false
+        if (busy || writing || account.isBlank()) return false
         val request = ++token
         busy = true; error = null; notice = null; failedMode = null
         refreshing = mode != "more" && mode != "detail" && snapshot != null
@@ -794,7 +899,7 @@ internal class MomentsReadState(private val account: String) {
     }
 
     fun loadDetail(scope: CoroutineScope, call: suspend (JSONObject) -> JSONObject, post: MomentPost) {
-        if (busy) return
+        if (busy || writing) return
         selected = post; detail = null
         read(scope, "detail") { request ->
             val reply = call(JSONObject().put("action", "moments_detail").put("post", post.id))
@@ -810,12 +915,94 @@ internal class MomentsReadState(private val account: String) {
                 if (incomingFeed != null) snapshot = incomingFeed
                 detail = incomingPost
                 notice = "服务端已将此动态标记为删除。"
+                writeLocked = false
+                writeMessage = null
                 return@read
             }
             checkMomentsReply(reply, account, "moments_detail")
             val incomingPost = parseMoment(reply.getJSONObject("momentPost")).also { require(it.id == post.id) { "朋友圈详情编号不匹配。" } }
             if (incomingFeed != null) snapshot = incomingFeed
             detail = incomingPost
+            // 重新读取成功即解除写入锁定：这份详情就是后续写入的 version 来源。
+            writeLocked = false
+            writeMessage = null
+        }
+    }
+
+    /**
+     * 提交一次互动写入。只有刚读取成功的详情才能作为 version 来源；写入期间与锁定期间都拒绝。
+     * [onAccepted] 只在服务端回读确认后调用，用于清理草稿等本地状态。
+     */
+    fun submit(
+        scope: CoroutineScope,
+        call: suspend (JSONObject) -> JSONObject,
+        post: MomentPost,
+        operation: String,
+        request: JSONObject,
+        onAccepted: () -> Unit = {},
+    ): Boolean {
+        val fresh = detail ?: return false
+        if (busy || writing || writeLocked || account.isBlank()) return false
+        if (fresh.id != post.id || fresh.version != post.version) return false
+        val ticket = ++writeToken
+        writing = true; writeMessage = null
+        writeJob = scope.launch {
+            try {
+                val reply = call(request)
+                coroutineContext.ensureActive()
+                if (writeToken != ticket || selected?.id != post.id) return@launch
+                applyWriteReply(reply, post, operation, onAccepted)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (writeToken == ticket) {
+                    writeLocked = true
+                    writeMessage = failure.message ?: "朋友圈写入失败，请重新读取详情确认，勿重复发送。"
+                }
+            } finally {
+                if (writeToken == ticket) { writing = false; writeJob = null }
+            }
+        }
+        return true
+    }
+
+    private fun applyWriteReply(
+        reply: JSONObject,
+        post: MomentPost,
+        operation: String,
+        onAccepted: () -> Unit,
+    ) {
+        MomentsWrites.problemCode(reply)?.let { code ->
+            writeLocked = true
+            writeMessage = MomentsWrites.problemLabel(code)
+            return
+        }
+        val outcome = MomentsWrites.outcome(reply, account, operation, post.id)
+            ?: throw IllegalStateException("未取得有效的写入回执，请重新读取详情确认。")
+        val incomingFeed = outcome.moments?.let { MomentsSnapshot.parse(it, account) }
+        val incomingPost = outcome.momentPost?.let { value ->
+            parseMoment(value).also { require(it.id == post.id) { "朋友圈详情编号不匹配。" } }
+        }
+        if (incomingFeed != null) snapshot = incomingFeed
+        if (outcome.deleted) {
+            if (incomingFeed == null) {
+                snapshot = snapshot?.let { current -> current.copy(posts = current.posts.filterNot { it.id == post.id }) }
+            }
+            selected = null; detail = null; error = null
+            writeLocked = false
+            writeMessage = null
+            notice = "已删除这条动态。"
+            onAccepted()
+            return
+        }
+        if (incomingPost != null) detail = incomingPost
+        writeMessage = MomentsWrites.statusLabel(outcome)
+        if (outcome.accepted) {
+            writeLocked = false
+            onAccepted()
+        } else {
+            // 未确认的写入一律锁定编辑：结果可能已生效，也可能没有，只能重新读取详情。
+            writeLocked = true
         }
     }
 }
