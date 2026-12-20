@@ -101,4 +101,26 @@ object XmNative {
     /** 发送一条表情消息：原始 GIF 字节（Rust 校验 xm_sticker_can_send 同一规则）。 */
     @JvmStatic
     external fun sendSticker(handle: Long, request: ByteArray, gif: ByteArray): ByteArray?
+
+    // —— 表情库 / 表情制作：全部阻塞，勿在主线程调用 ——
+
+    /** 与发送同一套校验（xm_sticker_can_send）：这份字节能否作为表情发送。无需会话。 */
+    @JvmStatic
+    external fun stickerCanSend(input: ByteArray): Boolean
+
+    /** 从已校验的表情字节解出有界静帧，只用于显示，绝不能替代原图发送。 */
+    @JvmStatic
+    external fun stickerStillPreview(input: ByteArray): ByteArray?
+
+    /** 读取收藏表情或已添加表情包条目的原图；status 写入 1 字节 ReadError 码（0 = 成功）。 */
+    @JvmStatic
+    external fun librarySticker(handle: Long, control: ByteArray, status: ByteArray?): ByteArray?
+
+    /** 本地把静帧 / GIF 变成表情（无会话、无网络）；control 是 MakerOptions JSON。 */
+    @JvmStatic
+    external fun makeSticker(control: ByteArray, source: ByteArray): ByteArray?
+
+    /** 把制作好的 GIF 存进微信收藏（绝不发送到会话）；回执是 library 或 error。 */
+    @JvmStatic
+    external fun savePreparedSticker(handle: Long, control: ByteArray, gif: ByteArray): ByteArray?
 }

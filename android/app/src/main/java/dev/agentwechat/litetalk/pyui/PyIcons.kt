@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Image
@@ -171,4 +172,7 @@ internal object PyIcons {
 
     /** 全部已读 */
     val doneAll: ImageVector = Icons.Filled.DoneAll
+
+    /** 表情 */
+    val sticker: ImageVector = Icons.Filled.EmojiEmotions
 }

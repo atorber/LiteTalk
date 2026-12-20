@@ -91,6 +91,9 @@ import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.accentContentColor
 import dev.agentwechat.litetalk.pyui.tokenWhite
 import dev.agentwechat.litetalk.workspace.conversationPeerFamily
+import dev.agentwechat.litetalk.stickers.StickerHost
+import dev.agentwechat.litetalk.stickers.StickerLibraryJournal
+import dev.agentwechat.litetalk.stickers.StickerPanel
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -145,6 +148,8 @@ internal fun ChatScreen(
     onSendVideo: ((Uri) -> Unit)? = null,
     onSendFile: ((Uri) -> Unit)? = null,
     onSendVoice: ((ByteArray) -> Unit)? = null,
+    stickerHost: StickerHost? = null,
+    stickerJournal: StickerLibraryJournal? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -246,6 +251,7 @@ internal fun ChatScreen(
     var shareLinkOpen by remember(threadId) { mutableStateOf(false) }
     var musicCardOpen by remember(threadId) { mutableStateOf(false) }
     var groupManagementOpen by remember(threadId) { mutableStateOf(false) }
+    var stickerOpen by remember(threadId) { mutableStateOf(false) }
     LaunchedEffect(notice) {
         val text = notice ?: return@LaunchedEffect
         if (text.contains("待确认") || text.contains("结果未知")) return@LaunchedEffect
@@ -432,6 +438,19 @@ internal fun ChatScreen(
                 .getOrDefault(ChatSendOutcome.Unknown)
             notice = outcome.notice(if (rows.size == 1) "转发" else "合并转发")
         }
+    }
+
+    // 表情面板独占整页；宿主未注入时入口与面板都不存在。
+    val sticker = stickerHost
+    val journal = stickerJournal
+    if (stickerOpen && sticker != null && journal != null) {
+        StickerPanel(
+            host = sticker,
+            journal = journal,
+            onClose = { stickerOpen = false },
+            modifier = modifier,
+        )
+        return
     }
 
     Column(modifier.fillMaxSize().background(colors.chatCanvas).imePadding()) {
@@ -767,6 +786,7 @@ internal fun ChatScreen(
                         },
                         onFile = onSendFile?.let { { filePicker.launch(arrayOf("*/*")) } },
                         onVoice = onSendVoice?.let { { voicePermission.launch(android.Manifest.permission.RECORD_AUDIO) } },
+                        onSticker = stickerHost?.let { { stickerOpen = true } },
                     )
                 }
                 ChatComposer(
@@ -1547,6 +1567,7 @@ private fun AttachmentEntryRow(
     onVideo: (() -> Unit)?,
     onFile: (() -> Unit)?,
     onVoice: (() -> Unit)?,
+    onSticker: (() -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     Row(
@@ -1557,6 +1578,7 @@ private fun AttachmentEntryRow(
         onVideo?.let { AttachmentEntry("视频", PyIcons.video, it) }
         onFile?.let { AttachmentEntry("文件", PyIcons.file, it) }
         onVoice?.let { AttachmentEntry("语音", PyIcons.voice, it) }
+        onSticker?.let { AttachmentEntry("表情", PyIcons.sticker, it) }
     }
 }
 

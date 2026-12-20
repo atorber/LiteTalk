@@ -43,6 +43,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import dev.agentwechat.litetalk.stickers.StickerHost
+import dev.agentwechat.litetalk.stickers.StickerLibrary
+import dev.agentwechat.litetalk.stickers.StickerLibraryReplies
+import dev.agentwechat.litetalk.stickers.StickerLibraryReply
+import dev.agentwechat.litetalk.stickers.StickerLibraryJournal
+import dev.agentwechat.litetalk.stickers.StickerMedia
+import dev.agentwechat.litetalk.stickers.PreferencesStickerJournal
 
 internal sealed interface AvatarWireOutcome {
     class Pixels(val bytes: ByteArray) : AvatarWireOutcome
@@ -736,6 +743,110 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 ?: throw IllegalStateException("发表未取得回执")
         } ?: return null
         return JSONObject(String(reply, Charsets.UTF_8))
+    }
+
+    /** 表情库写操作台账：每账号一份，随控制器存活；面板打开时复用这一份（已在首次创建时 load）。 */
+    private val stickerLedger: StickerLibraryJournal by lazy {
+        StickerLibraryJournal(saved.account, PreferencesStickerJournal(app, saved.account))
+            .also { it.load() }
+    }
+
+    internal fun stickerJournal(): StickerLibraryJournal = stickerLedger
+
+    /**
+     * 表情面板宿主。控制面走 [withNativeLease] + RustSession.call：sticker_library 不在
+     * featureCall 白名单里，generation 只能由这里按命令决定（仅 reconcile 带当前前台租约，
+     * 其余命令带 generation 会被 Rust 判 invalid_request）。
+     *
+     * 写操作从不重试；结果未知（超时 / 回执无法解析）一律交回面板，由面板按 needs_review 锁定。
+     */
+    internal fun stickerHost(): StickerHost = object : StickerHost {
+        override val account: String get() = saved.account
+
+        override val connected: Boolean
+            get() = foreground && state is InboxState.Connected && nativeGeneration != 0L
+
+        override suspend fun library(query: JSONObject, reconcile: Boolean): StickerLibraryReply {
+            val reply = runCatching {
+                withNativeLease { session, lease ->
+                    session.call(StickerLibrary.request(query, if (reconcile) lease else null), 60_000)
+                }
+            }.getOrElse { failure ->
+                if (failure is CancellationException) throw failure
+                return StickerLibraryReply.Failed(
+                    if (failure is RustSession.TimedOut) "timeout" else "unavailable",
+                )
+            } ?: return StickerLibraryReply.Failed("cancelled")
+            return StickerLibraryReplies.parse(reply)
+        }
+
+        override suspend fun asset(id: String, pack: String?): ByteArray? {
+            if (!StickerLibrary.validDigest(id)) return null
+            if (pack != null && !StickerLibrary.validPack(pack)) return null
+            val control = StickerLibrary.asset(id, pack).toString().toByteArray(Charsets.UTF_8)
+            if (control.size > StickerLibrary.MAX_CONTROL_BYTES) return null
+            val result = runCatching {
+                withNativeLease { session, _ -> session.librarySticker(control) }
+            }.getOrElse { failure ->
+                if (failure is CancellationException) throw failure
+                return null
+            } ?: return null
+            val bytes = result.bytes ?: return null
+            return if (StickerMedia.sizeReason(bytes) == null) bytes else null
+        }
+
+        override suspend fun canSend(bytes: ByteArray): Boolean =
+            withContext(Dispatchers.IO) { StickerMedia.canSend(bytes) }
+
+        override suspend fun send(bytes: ByteArray): Boolean {
+            val thread = selectedThread ?: return false
+            if (disposed || !foreground || !this@InboxController.canSend || mediaSending) return false
+            val reason = MediaSendRequests.stickerBytesReason(bytes) ?: StickerMedia.sizeReason(bytes)
+            if (reason != null) {
+                notice = reason
+                return false
+            }
+            val ticket = generation
+            mediaSending = true
+            notice = null
+            return try {
+                submitMediaOperation(
+                    thread = thread,
+                    body = "[表情]",
+                    build = { operation, clientId, createdAt ->
+                        MediaSendRequests.stickerControl(operation, saved.account, thread, clientId, createdAt)
+                    },
+                    submit = { session, control -> session.sendSticker(control, bytes) },
+                ) == MediaSendOutcome.ACCEPTED
+            } finally {
+                mediaSending = false
+                if (ticket == generation) publishLocal()
+            }
+        }
+
+        override suspend fun make(source: ByteArray, edge: Int): ByteArray? =
+            withContext(Dispatchers.IO) { StickerMedia.make(source, edge) }
+
+        override suspend fun savePrepared(operation: String, id: String, gif: ByteArray): StickerLibraryReply {
+            if (!StickerLibrary.validOperation(operation) || !StickerLibrary.validDigest(id)) {
+                return StickerLibraryReply.Failed("invalid_request")
+            }
+            if (StickerMedia.sizeReason(gif) != null || gif.size > StickerMedia.MAX_GIF_BYTES) {
+                return StickerLibraryReply.Failed("invalid_request")
+            }
+            if (StickerMedia.digest(gif) != id) return StickerLibraryReply.Failed("invalid_request")
+            val control = StickerLibrary.preparedSave(operation, id).toString().toByteArray(Charsets.UTF_8)
+            val reply = runCatching {
+                withNativeLease { session, _ -> session.savePreparedSticker(control, gif) }
+            }.getOrElse { failure ->
+                if (failure is CancellationException) throw failure
+                return StickerLibraryReply.Failed(
+                    if (failure is RustSession.TimedOut) "timeout" else "unavailable",
+                )
+            } ?: return StickerLibraryReply.Failed("cancelled")
+            return runCatching { StickerLibraryReplies.parse(JSONObject(String(reply, Charsets.UTF_8))) }
+                .getOrElse { StickerLibraryReply.Failed("invalid_reply") }
+        }
     }
 
     /**

@@ -137,6 +137,21 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         request: ByteArray, gif: ByteArray, timeoutMillis: Long = 60_000
     ): ByteArray? = native(timeoutMillis) { XmNative.sendSticker(handle, request, gif) }
 
+    /** 表情原图读取结果：bytes 为 null 表示失败，status 是 Rust 的 ReadError 码（0 = 成功）。 */
+    internal class StickerAsset(val bytes: ByteArray?, val status: Int)
+
+    /** 读取收藏表情或已添加表情包条目的原图（Asset control JSON）。 */
+    internal suspend fun librarySticker(control: ByteArray, timeoutMillis: Long = 60_000): StickerAsset =
+        native(timeoutMillis) {
+            val status = ByteArray(1)
+            StickerAsset(XmNative.librarySticker(handle, control, status), status[0].toInt() and 0xFF)
+        } ?: StickerAsset(null, 0)
+
+    /** 把制作好的 GIF 存进微信收藏；回执是 library 或 error 的 JSON。 */
+    internal suspend fun savePreparedSticker(
+        control: ByteArray, gif: ByteArray, timeoutMillis: Long = 120_000
+    ): ByteArray? = native(timeoutMillis) { XmNative.savePreparedSticker(handle, control, gif) }
+
     /**
      * A blocking JNI call cannot be interrupted by coroutine cancellation, so
      * the deadline closes the session, which revokes the in-flight native call.

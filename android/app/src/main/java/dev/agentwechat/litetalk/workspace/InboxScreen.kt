@@ -137,6 +137,9 @@ internal fun InboxScreen(
         )
     }
 
+    // 表情面板宿主与台账：随账号与控制器存活，写操作复用同一份台账。
+    val stickerHost = remember(saved.account, controller) { controller.stickerHost() }
+
     if (searching) {
         MessageSearchScreen(
             account = saved.account,
@@ -212,6 +215,8 @@ internal fun InboxScreen(
                 onSendVideo = controller::sendVideo,
                 onSendFile = controller::sendFile,
                 onSendVoice = controller::sendVoice,
+                stickerHost = stickerHost,
+                stickerJournal = controller.stickerJournal(),
             )
         }
         forwardRequest?.let { request ->

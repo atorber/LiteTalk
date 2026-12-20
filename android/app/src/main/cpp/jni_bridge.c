@@ -60,6 +60,13 @@ extern XMNativeReply xm_session_send_voice(
     const XMNativeSession *, const uint8_t *, size_t, const uint8_t *, size_t);
 extern XMNativeReply xm_session_send_sticker(
     const XMNativeSession *, const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_session_library_sticker(
+    const XMNativeSession *, const uint8_t *, size_t, uint8_t *, uint8_t *, size_t);
+extern XMNativeReply xm_session_save_prepared_sticker(
+    const XMNativeSession *, const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_make_sticker(const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_sticker_still_preview(const uint8_t *, size_t);
+extern uint8_t xm_sticker_can_send(const uint8_t *, size_t);
 
 #define XM_JNI(ret, name) \
   JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_XmNative_##name
@@ -381,6 +388,111 @@ XM_JNI(jbyteArray, sendSticker)(JNIEnv *env, jclass clazz, jlong handle,
 XM_JNI(jlong, transferNew)(JNIEnv *env, jclass clazz) {
   (void)env; (void)clazz;
   return (jlong)(intptr_t)xm_file_transfer_new();
+}
+
+// ---- sticker library / sticker maker ----
+
+// Sticker originals, stills and prepared GIFs are raw media replies that can
+// exceed the 2 MiB control-reply ceiling; copy up to the declared limit and
+// always release the Rust reply.
+static jbyteArray bytes_reply(JNIEnv *env, XMNativeReply reply, size_t limit) {
+  jbyteArray result = NULL;
+  if (reply.bytes != NULL && reply.len > 0 && reply.len <= limit) {
+    result = (*env)->NewByteArray(env, (jsize)reply.len);
+    if (result != NULL) {
+      (*env)->SetByteArrayRegion(env, result, 0, (jsize)reply.len,
+                                 (const jbyte *)reply.bytes);
+    }
+  }
+  xm_session_reply_free(reply);
+  return result;
+}
+
+#define XM_STICKER_MAX_DOWNLOAD ((size_t)16 * 1024 * 1024)
+#define XM_STICKER_MAX_GIF ((size_t)1024 * 1024)
+
+// Local draft check with the same limits as chat send and Saved; no session.
+XM_JNI(jboolean, stickerCanSend)(JNIEnv *env, jclass clazz, jbyteArray input) {
+  (void)clazz;
+  jsize len = 0;
+  uint8_t *bytes = take_bytes(env, input, &len);
+  if (bytes == NULL) return JNI_FALSE;
+  uint8_t allowed = xm_sticker_can_send(bytes, (size_t)len);
+  free(bytes);
+  return allowed ? JNI_TRUE : JNI_FALSE;
+}
+
+// Bounded still for display only; never substitute it for the original.
+XM_JNI(jbyteArray, stickerStillPreview)(JNIEnv *env, jclass clazz, jbyteArray input) {
+  (void)clazz;
+  jsize len = 0;
+  uint8_t *bytes = take_bytes(env, input, &len);
+  if (bytes == NULL) return NULL;
+  XMNativeReply reply = xm_sticker_still_preview(bytes, (size_t)len);
+  free(bytes);
+  return bytes_reply(env, reply, XM_STICKER_MAX_DOWNLOAD);
+}
+
+// Verified original of a known Saved item or added-pack entry. status_out
+// receives one ReadError byte (0 means success); trace is not requested.
+XM_JNI(jbyteArray, librarySticker)(JNIEnv *env, jclass clazz, jlong handle,
+                                  jbyteArray control, jbyteArray status_out) {
+  (void)clazz;
+  if (handle == 0 || control == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *bytes = take_bytes(env, control, &control_len);
+  if (bytes == NULL) return NULL;
+  uint8_t status = 0;
+  XMNativeReply reply = xm_session_library_sticker(
+      (const XMNativeSession *)(intptr_t)handle, bytes, (size_t)control_len,
+      &status, NULL, 0);
+  free(bytes);
+  jbyteArray out = bytes_reply(env, reply, XM_STICKER_MAX_DOWNLOAD);
+  if (status_out != NULL && (*env)->GetArrayLength(env, status_out) >= 1) {
+    (*env)->SetByteArrayRegion(env, status_out, 0, 1, (const jbyte *)&status);
+  }
+  return out;
+}
+
+// Local still/GIF to sticker transform; no session and no I/O.
+XM_JNI(jbyteArray, makeSticker)(JNIEnv *env, jclass clazz, jbyteArray control,
+                               jbyteArray source) {
+  (void)clazz;
+  if (control == NULL || source == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *options = take_bytes(env, control, &control_len);
+  jsize source_len = 0;
+  uint8_t *bytes = take_bytes(env, source, &source_len);
+  jbyteArray out = NULL;
+  if (options != NULL && bytes != NULL) {
+    out = bytes_reply(env,
+                        xm_make_sticker(options, (size_t)control_len, bytes,
+                                        (size_t)source_len),
+                        XM_STICKER_MAX_GIF);
+  }
+  free(options);
+  free(bytes);
+  return out;
+}
+
+// Upload an explicit prepared GIF for Saved; this never sends it to a chat.
+XM_JNI(jbyteArray, savePreparedSticker)(JNIEnv *env, jclass clazz, jlong handle,
+                                       jbyteArray control, jbyteArray gif) {
+  (void)clazz;
+  if (handle == 0 || control == NULL || gif == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *bytes = take_bytes(env, control, &control_len);
+  jsize gif_len = 0;
+  uint8_t *gif_bytes = take_bytes(env, gif, &gif_len);
+  jbyteArray out = NULL;
+  if (bytes != NULL && gif_bytes != NULL) {
+    out = session_reply(env, xm_session_save_prepared_sticker(
+                            (const XMNativeSession *)(intptr_t)handle, bytes,
+                            (size_t)control_len, gif_bytes, (size_t)gif_len));
+  }
+  free(bytes);
+  free(gif_bytes);
+  return out;
 }
 
 XM_JNI(void, transferCancel)(JNIEnv *env, jclass clazz, jlong transfer) {
