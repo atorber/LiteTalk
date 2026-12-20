@@ -92,6 +92,11 @@ import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.accentContentColor
 import dev.agentwechat.litetalk.pyui.tokenWhite
+import dev.agentwechat.litetalk.payments.PaymentCards
+import dev.agentwechat.litetalk.payments.PaymentCaller
+import dev.agentwechat.litetalk.payments.PaymentDetailDialog
+import dev.agentwechat.litetalk.payments.PaymentHost
+import dev.agentwechat.litetalk.payments.PaymentJournal
 import dev.agentwechat.litetalk.workspace.conversationPeerFamily
 import dev.agentwechat.litetalk.stickers.StickerHost
 import dev.agentwechat.litetalk.stickers.StickerLibraryJournal
@@ -155,6 +160,9 @@ internal fun ChatScreen(
     stickerHost: StickerHost? = null,
     stickerJournal: StickerLibraryJournal? = null,
     onStartCall: ((video: Boolean) -> Unit)? = null,
+    /** 支付卡片详情的宿主与「只拆一次」台账；两者都注入后，红包/转账/群收款行才可点开。 */
+    paymentHost: PaymentHost? = null,
+    paymentJournal: PaymentJournal? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -258,6 +266,7 @@ internal fun ChatScreen(
     var groupManagementOpen by remember(threadId) { mutableStateOf(false) }
     var privateModeConfirm by remember(threadId) { mutableStateOf(false) }
     var stickerOpen by remember(threadId) { mutableStateOf(false) }
+    var paymentRowID by remember(threadId) { mutableStateOf<String?>(null) }
     LaunchedEffect(notice) {
         val text = notice ?: return@LaunchedEffect
         if (text.contains("待确认") || text.contains("结果未知")) return@LaunchedEffect
@@ -551,6 +560,7 @@ internal fun ChatScreen(
                     val noticeRow = remember(message.body, message.payload) { isCenteredNotice(message) }
                     val isMedia = remember(message.payload) { hasPreviewAttachment(message) }
                     val isFile = remember(message.payload) { hasFileAttachment(message) }
+                    val paymentTarget = remember(message.payload) { PaymentCards.target(message.payload) }
                     val canQuickQuote = !selecting && !noticeRow && canSwipeQuote &&
                         MessageActionRules.canReply(message, threadId, actionHost?.account).enabled
                     val highlighted = message.id == highlightedID || (highlightedID == null && message.id == locateID)
@@ -676,6 +686,13 @@ internal fun ChatScreen(
                                                 !selecting && isFile && readFile != null && mediaLease != 0L -> {
                                                     previewID = null
                                                     fileID = message.id
+                                                }
+                                                // 支付卡片（红包/转账/群收款）只读 Rust 投影，详情面板里再发起查询与操作。
+                                                !selecting && paymentTarget != null && paymentHost != null &&
+                                                    paymentJournal != null && actionHost != null -> {
+                                                    previewID = null
+                                                    fileID = null
+                                                    paymentRowID = message.id
                                                 }
                                             }
                                         },
@@ -1017,6 +1034,22 @@ internal fun ChatScreen(
                 onBack()
             },
         )
+    }
+    if (paymentRowID != null && paymentHost != null && paymentJournal != null && actionHost != null) {
+        val target = messages.firstOrNull { it.id == paymentRowID }?.let { PaymentCards.target(it.payload) }
+        if (target == null) {
+            LaunchedEffect(paymentRowID) { paymentRowID = null }
+        } else {
+            androidx.compose.runtime.key(threadId, target.messageID) {
+                PaymentDetailDialog(
+                    target = target,
+                    journal = paymentJournal,
+                    caller = PaymentCaller { request -> actionHost.call(request) },
+                    host = paymentHost,
+                    onDismiss = { paymentRowID = null },
+                )
+            }
+        }
     }
     if (privateModeConfirm && onPrivateMode != null) {
         AlertDialog(

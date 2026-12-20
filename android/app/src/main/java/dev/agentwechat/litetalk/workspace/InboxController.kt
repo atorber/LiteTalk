@@ -60,6 +60,8 @@ import dev.agentwechat.litetalk.calls.CallActionLedger
 import dev.agentwechat.litetalk.calls.CallController
 import dev.agentwechat.litetalk.calls.CallHost
 import dev.agentwechat.litetalk.calls.PreferencesCallActionJournal
+import dev.agentwechat.litetalk.payments.PaymentHost
+import dev.agentwechat.litetalk.payments.PaymentJournal
 import dev.agentwechat.litetalk.moments.MomentsInteractionsModel
 import dev.agentwechat.litetalk.moments.interactionSummary
 import dev.agentwechat.litetalk.notify.AlertDecision
@@ -859,6 +861,16 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         } ?: return null
         return JSONObject(String(reply, Charsets.UTF_8))
     }
+
+    /** 支付卡片详情面板的宿主；红包/转账/群收款 RPC 一律经 featureCall（宿主注入 account/generation）。 */
+    internal fun paymentHost(): PaymentHost = object : PaymentHost {
+        override val account: String get() = saved.account
+        override val connected: Boolean get() = state is InboxState.Connected
+        override fun isReading(threadID: String): Boolean = selectedThread == threadID
+    }
+
+    /** 红包「只拆一次」台账，按账号保存。 */
+    internal fun paymentJournal(): PaymentJournal = PaymentJournal(app, saved.account)
 
     /**
      * 云笔记提交（F05/F08）：control = {generation, account, operation, plan}；纯文字笔记没有附件，fds 传 null。

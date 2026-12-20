@@ -118,6 +118,7 @@ internal fun InboxScreen(
     // 长按消息的「转发」需要一个目标会话：弹宿主自己的选择框，用一次性 Deferred 把结果交回
     // ChatScreen 的协程（取消/离开页面时协程被取消，finally 里把弹框状态一起清掉）。
     var forwardRequest by remember(saved.account) { mutableStateOf<ForwardRequest?>(null) }
+    val paymentJournal = remember(saved.account) { controller.paymentJournal() }
     val actionHost = remember(saved.account, controller) {
         ChatActionHost(
             account = saved.account,
@@ -237,6 +238,8 @@ internal fun InboxScreen(
                 onSendVoice = controller::sendVoice,
                 stickerHost = stickerHost,
                 stickerJournal = controller.stickerJournal(),
+                paymentHost = controller.paymentHost(),
+                paymentJournal = paymentJournal,
                 onStartCall = { video ->
                     val peer = if (selected.endsWith("@chatroom") || selected.contains("@openim")) null else selected
                     if (peer != null) {
