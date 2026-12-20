@@ -91,10 +91,13 @@ internal fun ContactsScreen(
     call: suspend (JSONObject) -> JSONObject,
     onBack: (() -> Unit)? = null,
     onOpenThread: (String) -> Unit,
+    friendRows: suspend () -> List<JSONObject> = { emptyList() },
+    forgetFriendRequest: suspend (String) -> Boolean = { false },
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val directoryStore = remember(account) { ContactDirectoryStore(context, account) }
+    val friendLedger = remember(account) { FriendRequestLedger(PreferencesFriendRequestJournal(context, account)) }
     DisposableEffect(directoryStore) { onDispose { directoryStore.close() } }
     val model = remember(account) { ContactsModel(directoryStore, call) }
     val scope = rememberCoroutineScope()
@@ -103,6 +106,9 @@ internal fun ContactsScreen(
     var selected by remember { mutableStateOf<String?>(null) }
     var showingLabels by remember { mutableStateOf(false) }
     var syncExpanded by remember { mutableStateOf(false) }
+    var friendAddOpen by remember { mutableStateOf(false) }
+    var incomingFriendsOpen by remember { mutableStateOf(false) }
+    var groupCreationOpen by remember { mutableStateOf(false) }
     var visibleLimit by remember { mutableStateOf(100) }
     val collator = remember { Collator.getInstance(Locale.CHINA) }
     val alphabeticIndex = remember {
@@ -116,13 +122,58 @@ internal fun ContactsScreen(
         if (model.notice == null) model.readNames(model.rows.filter { it.profile == null }.map { it.id })
     }
     LaunchedEffect(query, category) { visibleLimit = 100 }
-    val leave: () -> Unit = { if (selected != null) selected = null else if (showingLabels) showingLabels = false else onBack?.invoke() }
-    // 标签根页面（列表）不拦截系统返回；只有推入的二级页面（联系人资料 / 标签页）才返回上一层。
-    if (onBack != null || selected != null || showingLabels) BackHandler(onBack = leave)
+    LaunchedEffect(account) { friendLedger.load() }
+    val leave: () -> Unit = {
+        when {
+            selected != null -> selected = null
+            showingLabels -> showingLabels = false
+            friendAddOpen -> friendAddOpen = false
+            incomingFriendsOpen -> incomingFriendsOpen = false
+            groupCreationOpen -> groupCreationOpen = false
+            else -> onBack?.invoke()
+        }
+    }
+    // 标签根页面（列表）不拦截系统返回；只有推入的二级页面（联系人资料 / 标签页 / 好友面板）才返回上一层。
+    if (onBack != null || selected != null || showingLabels || friendAddOpen || incomingFriendsOpen || groupCreationOpen) BackHandler(onBack = leave)
 
     val colors = PyTheme.colors
     val type = PyTheme.type
     Column(modifier.fillMaxSize()) {
+        if (friendAddOpen) {
+            FriendAddPanel(
+                account = account,
+                ledger = friendLedger,
+                call = call,
+                onClose = { friendAddOpen = false },
+                modifier = Modifier.fillMaxSize(),
+            )
+            return@Column
+        }
+        if (incomingFriendsOpen) {
+            IncomingFriendsPanel(
+                account = account,
+                call = call,
+                rows = friendRows,
+                forget = forgetFriendRequest,
+                onClose = { incomingFriendsOpen = false },
+                modifier = Modifier.fillMaxSize(),
+            )
+            return@Column
+        }
+        if (groupCreationOpen) {
+            GroupCreationDialog(
+                account = account,
+                rows = model.rows,
+                call = call,
+                onClose = { groupCreationOpen = false },
+                onCreated = { roomID ->
+                    groupCreationOpen = false
+                    onOpenThread(roomID)
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            return@Column
+        }
         val id = selected
         if (id == null && !showingLabels) {
             PyLargeTitle(
@@ -250,6 +301,12 @@ internal fun ContactsScreen(
                                 }
                             }
                             PyGroupedCard {
+                                ContactActionRow("添加朋友", onClick = { friendAddOpen = true }, icon = PyIcons.add)
+                                PyRowDivider()
+                                ContactActionRow("新的朋友", onClick = { incomingFriendsOpen = true }, icon = PyIcons.contacts)
+                                PyRowDivider()
+                                ContactActionRow("发起群聊", onClick = { groupCreationOpen = true }, icon = PyIcons.compose)
+                                PyRowDivider()
                                 ContactActionRow("联系人标签", onClick = { showingLabels = true }, icon = PyIcons.tag)
                                 PyRowDivider()
                                 ContactActionRow(

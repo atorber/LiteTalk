@@ -788,6 +788,17 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         }
     }
 
+    /** 「新的朋友」：本机由 sync 页落的 friendRequests 投影（最新在前，最多 200 条）。 */
+    internal suspend fun friendRequestRows(limit: Int = 200): List<JSONObject> = withContext(Dispatchers.IO) {
+        store.friendRequests(limit)
+    }
+
+    /** 删除本机一条申请记录（不改微信上的好友关系）。 */
+    internal suspend fun forgetFriendRequest(serverID: String): Boolean = withContext(Dispatchers.IO) {
+        store.removeFriendRequest(serverID)
+        true
+    }
+
     private fun shouldYieldAvatar(): Boolean =
         sending ||
             refreshing ||

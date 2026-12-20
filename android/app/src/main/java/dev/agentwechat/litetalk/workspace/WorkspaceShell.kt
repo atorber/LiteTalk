@@ -210,6 +210,8 @@ internal fun WorkspaceShell(
                             controller.openThread(id)
                             tab = WorkspaceTab.Messages
                         },
+                        friendRows = { controller.friendRequestRows() },
+                        forgetFriendRequest = { serverID -> controller.forgetFriendRequest(serverID) },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
