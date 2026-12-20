@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,7 +46,7 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M14 and M16 tests are only compiled so far: no device run and no
+aligned, the M7-M14, M16 and M17 tests are only compiled so far: no device run and no
 online Moments, media, friend/group, sticker, favorite or notification delivery is
 claimed. M15 and M16 have host evidence: the M15 codec opens the Swift test
 vectors in 「:app:testDebugUnitTest」 and the Swift side opens what Android sealed,
@@ -153,6 +153,7 @@ Compiled-only suites added since (not counted in the 397):
 | privatechat/PrivateKeyBlobTest | 1 |
 | privatechat/PrivateEnvelopeAndWavTest | 3 |
 | PrivateThreadDestructionTest | 2 |
+| payments/PaymentRequestsTest | 20 |
 
 Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests.
 
@@ -755,6 +756,46 @@ tap PendingIntent.
 Tests: host-run MessageAlertsTest 12; notification posting, the service and the wiring are
 compile-only.
 
+## M17 — Payment cards, red-packet claims, transfers and group collection detail (request/UI level)
+
+**No device run yet**: the wiring below only compiles.
+
+- **Entry:** tapping a transfer, red-packet or group-collection card in a chat opens
+  `PaymentDetailDialog` (the card was text-only before). The target is parsed from the row
+  payload's `applicationMessage.paymentCard` plus `paymentKey` / `paymentRole`; a row without a
+  valid 64-hex key, a recalled row or an empty payload has no entry.
+- **Red packet:** the dialog first runs `red_packet` `check`. The cover decides the action:
+  「拆红包」 only while `outcome == available`, 「查看领取明细」 while `canViewDetail`, and the iOS
+  wording for refused / real-name / intercepted / phone / not-submitted / unknown. Opening is a
+  one-shot write: `PaymentJournal` reserves the key per account before the request, so the same
+  red packet is never opened twice; opened / settled / refused and the other definite outcomes
+  resolve it, while an unknown or interrupted reply stays pending and is shown as 「领取结果待核实」.
+  `detail` loads more claims with `page.offset` / `beforeTimestamp`; a detail receipt only promotes
+  the cover (`receiveStatus == 2` → opened, `hbStatus` 4–6 → settled).
+- **Transfer:** `transfer_query` reads `status_desc` / `trans_status` (2000 pending, 2001 accepted,
+  2002 refunded, 2003 expired, 2004 delayed, 2005 closed), the fee in cents and both parties.
+  「确认收款」 and 「退还」 are offered only to the receiving side with a valid packet and
+  `retcode == 0 && transStatus == 2000`; the refund asks for confirmation, and after either action
+  the dialog re-queries instead of trusting the click.
+- **Group collection:** `mobile_feature` `group_aa_detail` (peer, msg_id, packet_base64) returns the
+  bill, progress, role amounts and the payer list (the own row shows 「我」); a non-zero `retcode`
+  shows `retmsg`.
+- **Signing key:** the WCPaySign key lives in the AndroidKeyStore (`WcPaySignKey`, AES-256-GCM,
+  never logged). When the service answers `signing_key_not_configured` / `invalid_signing_key` the
+  dialog asks for a 32-hex key, validates and saves it before re-querying; the value is trimmed,
+  blank removes it and the default key is written on first read, as on iOS.
+- **Service errors:** a `kind: error` reply is shown as 「服务返回错误：<reason>」; a malformed reply,
+  a key mismatch or a missing body is `invalid_reply` and never counts as success.
+
+Files: [PaymentRequests.kt](app/src/main/java/dev/agentwechat/litetalk/payments/PaymentRequests.kt), [PaymentCards.kt](app/src/main/java/dev/agentwechat/litetalk/payments/PaymentCards.kt), [PaymentDetailDialog.kt](app/src/main/java/dev/agentwechat/litetalk/payments/PaymentDetailDialog.kt), [PaymentJournal.kt](app/src/main/java/dev/agentwechat/litetalk/payments/PaymentJournal.kt), [WcPaySignKey.kt](app/src/main/java/dev/agentwechat/litetalk/payments/WcPaySignKey.kt), [ChatScreen.kt](app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) (card tap), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (paymentHost / paymentJournal) and [InboxScreen.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt).
+
+Not covered: sending red packets, initiating transfers or a wallet; the sync `payment` state updates
+and local payment observations; cards synced by older versions without a protected packet; WCPay
+payment-password flows; and any online verification.
+
+Tests: compile-only [PaymentRequestsTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/payments/PaymentRequestsTest.kt) 20.
+
+
 
 ## Roadmap
 
@@ -816,6 +857,10 @@ compile-only.
     while background receive is on, and a `specialUse` foreground service that keeps the
     existing sync loop alive with a 「停止接收」 action; the Rust passive-push entry
     points and any device run remain open.
+17. **M17 - Payment cards (request/UI level):** red-packet check / one-shot
+    open / detail, transfer query, accept and refund, group-collection detail and
+    the Keychain-backed WCPaySign key behind a per-account journal; compile-only
+    tests so far, sending red packets / transfers and any online payment remain open.
 
 ## Feasibility background
 

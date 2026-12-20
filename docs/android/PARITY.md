@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -214,10 +214,10 @@
 
 | ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
 | --- | --- | --- | --- |
-| W01 | 红包卡片、领取前检查、拆开、详情/刷新；[PaymentPanels.swift](../../ios/App/PaymentPanels.swift)、NativeWorkspace、Rust payments 扩展 | 部分：红包安全文字卡片已有；领取/拆开/详情业务动作未接入 | [ ] 已领取/过期/他人红包/群红包；真实授权账号一次操作与回读，明确待核对结果 |
-| W02 | 转账卡片、查询、收款、退还确认、事件驱动只读状态；PaymentPanels | 部分：转账安全文字卡片已有；在线查询/收款/退还未接入 | [ ] 接收方、金额和状态准确；已收款/过期/退还；不得把 UI 点击当服务端成功 |
-| W03 | 本机 WCPaySign 密钥设置/校验/恢复默认；PaymentPanels `WCPaySignKeySettingsRow` | 未接入 | [ ] 32位十六进制输入、安全存储、账号作用域核对、不出日志 |
-| W04 | 群收款说明和未知支付内容降级；PaymentPanels | 部分：支付类型文字降级已有；完整群收款说明/业务动作未齐 | [ ] 支持动作与只读说明明确；不外推“发红包/主动转账/完整钱包”能力 |
+| W01 | 红包卡片、领取前检查、拆开、详情/刷新；[PaymentPanels.swift](../../ios/App/PaymentPanels.swift)、NativeWorkspace、Rust payments 扩展 | 部分：卡片可点开，红包检查 / 一次性拆开 / 明细翻页已接到请求层与 journal；只编译未在线 | [ ] 已领取/过期/他人红包/群红包；真实授权账号一次操作与回读，明确待核对结果 |
+| W02 | 转账卡片、查询、收款、退还确认、事件驱动只读状态；PaymentPanels | 部分：转账查询 / 确认收款 / 退还（二次确认）已接到请求层；只编译未在线 | [ ] 接收方、金额和状态准确；已收款/过期/退还；不得把 UI 点击当服务端成功 |
+| W03 | 本机 WCPaySign 密钥设置/校验/恢复默认；PaymentPanels `WCPaySignKeySettingsRow` | 部分：AndroidKeyStore 保存的 32 位十六进制密钥输入 / 校验 / 留空删除 / 默认值；只编译未在线 | [ ] 32位十六进制输入、安全存储、账号作用域核对、不出日志 |
+| W04 | 群收款说明和未知支付内容降级；PaymentPanels | 部分：群收款详情查询与付款人列表已接到请求层；发红包 / 主动转账不在范围；只编译未在线 | [ ] 支持动作与只读说明明确；不外推“发红包/主动转账/完整钱包”能力 |
 | W05 | GetA8Key 五路由、鉴权 WebView、UA/重定向 headers/WeixinJSBridge；[WeChatWebViewerCore.swift](../../ios/CoreModules/Sources/ChatCore/WeChatWebViewerCore.swift) | 未接入 | [ ] minor/mp/pay/general/3rd 分别核验；Android WebView 登录态、跳转、TLS 与 cookie 范围 |
 | W06 | 聊天/朋友圈/本机收藏/云收藏/合并转发统一网页入口；LinkPanels、MomentsPanel、FavoritesPanel、CloudFavoritesPanel、ForwardedPanels | 未接入 | [ ] 默认站内打开；公众号阅读/点赞/评论真机验证；不支持链接有明确降级 |
 
@@ -506,3 +506,22 @@ Q01–Q03 的验收框保持未勾选，待真机总验收阶段复验。
 **未覆盖**：Rust 被动推送入口（enter/resume passive push、set_push_wake 回调、take_push_events 事件位）；Doze 与厂商省电策略；锁屏通知可见性、渠道关闭、DND、声音、角标、快捷回复；前台应用内横幅与节流；通知点按未按账号隔离（PendingIntent 只带会话，切到别的账号时打开的是当前账号的同名会话）。
 
 N01–N03 的验收框保持未勾选，待真机总验收阶段复验。
+
+
+
+## 28. 2026-12-21 红包 / 转账 / 群收款卡片动作（请求/UI 层）
+
+本批对齐 W01–W04。按用户要求本阶段不跑真机：支付卡片点开后的检查、拆开、查询、收款、退还与群收款详情只经过编译与请求构造测试。
+
+- **入口**：聊天里的转账 / 红包 / 群收款卡片从纯文字卡片改为可点开（`PaymentDetailDialog`）。目标从行载荷的 `applicationMessage.paymentCard` 与 `paymentKey` / `paymentRole` 解析，只接受 64 位十六进制 key；已撤回、空载荷或没有 key 的行没有入口，旧版本同步且没有 `protectedPacket` 的卡片提示「缺少原始报文」。
+- **红包**：先 `red_packet` `check`，封面回执决定动作——`outcome == available` 才显示「拆红包」，`canViewDetail` 显示「查看领取明细」，refused / realName / intercepted / phone / notSubmitted / unknown 用 iOS 原文案。拆开是一次性写入：按账号的 `PaymentJournal` 在请求前 `reserve(key)`，同一红包不拆第二次；opened / settled / refused 等确定结果 `resolve`，unknown 或中断保留为待核实（「领取结果待核实，请刷新状态，不要重复领取」）。`detail` 用 `page.offset` / `beforeTimestamp` 翻页，明细回执只提升封面（`receiveStatus == 2` → opened，`hbStatus` 4–6 → settled）。
+- **转账**：`transfer_query` 读 `status_desc` / `trans_status`（2000 待收款、2001 已收款、2002 已退还、2003 已过期、2004 延迟到账、2005 已关闭）、分单位手续费与付款 / 收款方。「确认收款」与「退还」只对收款方、报文合法且 `retcode == 0 && transStatus == 2000` 开放，退还需二次确认；动作后重新查询而不把点击当作服务端成功。
+- **群收款**：`mobile_feature` `group_aa_detail`（peer、msg_id、packet_base64）返回账单、进度、角色金额与付款人列表（自己显示「我」）；`retcode` 非零显示 `retmsg`。
+- **签名密钥**：WCPaySign 密钥保存在 AndroidKeyStore（`WcPaySignKey`，AES-256-GCM，不写日志）。服务返回 `signing_key_not_configured` / `invalid_signing_key` 时弹出 32 位十六进制输入框，校验并保存后重新查询；值先 trim，留空即删除，首次读取写入默认值，与 iOS 一致。
+- **服务错误**：`kind: error` 回执显示「服务返回错误：<reason>」；回执畸形、key 不符或缺体按 `invalid_reply` 处理，一律不当作成功。
+
+**实现**：[PaymentRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/payments/PaymentRequests.kt)、[PaymentCards.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/payments/PaymentCards.kt)、[PaymentDetailDialog.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/payments/PaymentDetailDialog.kt)、[PaymentJournal.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/payments/PaymentJournal.kt)、[WcPaySignKey.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/payments/WcPaySignKey.kt)；接线在 [ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt)（卡片点按）、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)（`paymentHost` / `paymentJournal`）与 [InboxScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt)。请求构造不自带 `account`（`red_packet` 由宿主注入 account + generation；`transfer_query` / `transfer_action` / `mobile_feature` 只补 generation），`check_feature_action_bindings.py` 结果不变。
+
+**测试与证据**：新增 [PaymentRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/payments/PaymentRequestsTest.kt) 20 项（key 与报文校验、三类目标解析、红包三类请求字段、转账省略空签名密钥、群收款信封、封面 / 明细 / 转账 / 群收款解析、回执 key 不符被拒、签名错误与服务错误区分、`applyReceipt` 升级、journal 只拆一次、密钥校验）。2026-12-21 本机 `:app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL。**这些测试尚未在设备上运行**，没有任何在线支付动作验收。
+
+**未覆盖**：发红包、主动转账、完整钱包；sync 页的 `payment` 状态更新与本地支付观测记录（iOS PaymentUpdate）；无 `protectedPacket` 的历史卡片；WCPay 支付密码流程；红包 / 转账真实授权账号的一次操作与回读。W01–W04 的验收框保持未勾选，待真机总验收阶段复验。
