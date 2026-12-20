@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -218,8 +218,8 @@
 | W02 | 转账卡片、查询、收款、退还确认、事件驱动只读状态；PaymentPanels | 部分：转账查询 / 确认收款 / 退还（二次确认）已接到请求层；只编译未在线 | [ ] 接收方、金额和状态准确；已收款/过期/退还；不得把 UI 点击当服务端成功 |
 | W03 | 本机 WCPaySign 密钥设置/校验/恢复默认；PaymentPanels `WCPaySignKeySettingsRow` | 部分：AndroidKeyStore 保存的 32 位十六进制密钥输入 / 校验 / 留空删除 / 默认值；只编译未在线 | [ ] 32位十六进制输入、安全存储、账号作用域核对、不出日志 |
 | W04 | 群收款说明和未知支付内容降级；PaymentPanels | 部分：群收款详情查询与付款人列表已接到请求层；发红包 / 主动转账不在范围；只编译未在线 | [ ] 支持动作与只读说明明确；不外推“发红包/主动转账/完整钱包”能力 |
-| W05 | GetA8Key 五路由、鉴权 WebView、UA/重定向 headers/WeixinJSBridge；[WeChatWebViewerCore.swift](../../ios/CoreModules/Sources/ChatCore/WeChatWebViewerCore.swift) | 未接入 | [ ] minor/mp/pay/general/3rd 分别核验；Android WebView 登录态、跳转、TLS 与 cookie 范围 |
-| W06 | 聊天/朋友圈/本机收藏/云收藏/合并转发统一网页入口；LinkPanels、MomentsPanel、FavoritesPanel、CloudFavoritesPanel、ForwardedPanels | 未接入 | [ ] 默认站内打开；公众号阅读/点赞/评论真机验证；不支持链接有明确降级 |
+| W05 | GetA8Key 五路由、鉴权 WebView、UA/重定向 headers/WeixinJSBridge；[WeChatWebViewerCore.swift](../../ios/CoreModules/Sources/ChatCore/WeChatWebViewerCore.swift) | 部分：`web_a8key`（platform=android）解析、MicroMessenger UA、httpHeaders 主帧注入/同主机重载、换账号清空 cookie/存储/HTTP 认证、weixin110 与 actionCode 4 横幅；只编译与宿主单测，WeixinJSBridge 未接 | [ ] minor/mp/pay/general/3rd 分别核验；Android WebView 登录态、跳转、TLS 与 cookie 范围 |
+| W06 | 聊天/朋友圈/本机收藏/云收藏/合并转发统一网页入口；LinkPanels、MomentsPanel、FavoritesPanel、CloudFavoritesPanel、ForwardedPanels | 部分：聊天消息（attachedLink / forwardRich.fields.url）与云收藏详情链接在站内 `WeChatWebScreen` 打开；朋友圈、本机收藏、合并转发记录内链接未接 | [ ] 默认站内打开；公众号阅读/点赞/评论真机验证；不支持链接有明确降级 |
 
 ## 12. Rust / 平台桥接交付边界
 
@@ -525,3 +525,20 @@ N01–N03 的验收框保持未勾选，待真机总验收阶段复验。
 **测试与证据**：新增 [PaymentRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/payments/PaymentRequestsTest.kt) 20 项（key 与报文校验、三类目标解析、红包三类请求字段、转账省略空签名密钥、群收款信封、封面 / 明细 / 转账 / 群收款解析、回执 key 不符被拒、签名错误与服务错误区分、`applyReceipt` 升级、journal 只拆一次、密钥校验）。2026-12-21 本机 `:app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL。**这些测试尚未在设备上运行**，没有任何在线支付动作验收。
 
 **未覆盖**：发红包、主动转账、完整钱包；sync 页的 `payment` 状态更新与本地支付观测记录（iOS PaymentUpdate）；无 `protectedPacket` 的历史卡片；WCPay 支付密码流程；红包 / 转账真实授权账号的一次操作与回读。W01–W04 的验收框保持未勾选，待真机总验收阶段复验。
+
+
+## 29. 2026-12-21 微信网页查看器（GetA8Key + WebView，请求/UI 层）
+
+本批对齐 W05 与 W06 的聊天 / 云收藏入口。按用户要求本阶段不跑真机：网页解析与 WebView 行为只经过宿主单元测试与编译。
+
+- **解析**：`WebA8Key.request(url, scene, reason, peerID, referer, cookieBase64)` 只接受 http/https（≤8192 字节），固定 `platform: android`、`language: zh_CN`，场景 1 单聊 / 2 群聊 / 14 云收藏；宿主 `bindFeatureRequest` 补 `generation`（`web_a8key` 不在带 account 的动作表里）。回执 `webA8Key` 由 `WebA8Key.resolve` 严格校验：≤32 个 header、名称正则、value / UA ≤8192，畸形回执抛出而不是当作成功。
+- **WebView**：`WeChatWebController` 按 `WebPolicy.needsA8KeyUpgrade`（mp.weixin / open.weixin / mp.weixinbridge 与 *.weixin.qq.com / *.qq.com / *.wechat.com，`pass_ticket` / `exportkey` 链接除外）决定是否先解析；解析结果设 UA、`activeAuthHosts` 与 headers，只对主帧解析主机注入。`WebNavigation.decide` 处理跨主机升级（重新解析）与同主机缺 header（带 header 重载），非 http/https/about/blob/data 的 scheme 一律阻断，`tel:` / `mailto:` / `sms:` 弹确认，`weixin://` 公众号 / 小程序给「尚待接入」提示。
+- **横幅与降级**：weixin110 页显示「微信客户端安全拦截了当前跳转」与「直接加载」（默认 UA 直接加载初始 URL）；`actionCode 4` 显示「微信建议在外部浏览器打开此页面」与「直接加载」/「浏览器打开」；`actionCode 3` 且带 `username` 显示「关联公众号」。主帧错误显示「网页没有载入 / 重试」，重试强制重新解析。JS 存储打开、文件与内容访问关闭、定位一律拒绝，`onJsAlert` 用系统对话框。
+- **账号分区**：`WebSession.ensureAccount` 记录上次账号，换账号时清空 cookie、WebStorage 与 HTTP 认证。
+- **入口**：`ChatScreen` 点按带链接的消息（`WebLinks.of(payload)`：attachedLink.url 或 forwardRich.fields.url，已撤回不开）→ `InboxScreen` 以单聊 / 群聊场景打开；`CloudFavoritesScreen` 详情的链接下增加「在应用内打开网页」，场景为云收藏。
+
+**实现**：[WebPolicy.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/web/WebPolicy.kt)、[WebA8KeyRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/web/WebA8KeyRequests.kt)、[WebNavigation.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/web/WebNavigation.kt)、[WebSession.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/web/WebSession.kt)、[WeChatWebScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/web/WeChatWebScreen.kt)；接线在 [ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt)（`onOpenLink`）、[InboxScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt) 与 [CloudFavoritesScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoritesScreen.kt)。
+
+**测试与证据**：宿主 [WebPolicyTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/web/WebPolicyTest.kt) 5、[WebA8KeyRequestsTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest.kt) 6、[WebNavigationTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/web/WebNavigationTest.kt) 6，`:app:testDebugUnitTest` 5 个文件 31 项通过；2026-12-21 `:app:compileDebugKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。**没有任何设备运行或在线页面加载**。
+
+**未覆盖**：朋友圈、本机收藏、合并转发记录内的链接入口；WeixinJSBridge、阅读模式、iOS 的五路由（minor/mp/pay/general/3rd）逐一核验、分享地址选择与公众号主页跳转；小程序与 `weixin://` 打开。W05 / W06 的验收框保持未勾选，待真机总验收阶段复验。

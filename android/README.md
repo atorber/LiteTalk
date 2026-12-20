@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,7 +46,7 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M14, M16 and M17 tests are only compiled so far: no device run and no
+aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 is checked by host tests only: no device run and no
 online Moments, media, friend/group, sticker, favorite or notification delivery is
 claimed. M15 and M16 have host evidence: the M15 codec opens the Swift test
 vectors in 「:app:testDebugUnitTest」 and the Swift side opens what Android sealed,
@@ -155,7 +155,7 @@ Compiled-only suites added since (not counted in the 397):
 | PrivateThreadDestructionTest | 2 |
 | payments/PaymentRequestsTest | 20 |
 
-Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests.
+Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -796,6 +796,35 @@ payment-password flows; and any online verification.
 Tests: compile-only [PaymentRequestsTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/payments/PaymentRequestsTest.kt) 20.
 
 
+## M18 — In-app WeChat web viewer (GetA8Key + WebView, request/UI level)
+
+Tapping a chat message that carries a web link (attached link cards and the
+`url` of a forwarded rich record) and the 「在应用内打开网页」 button under a cloud
+favorite's link now open `WeChatWebScreen` instead of leaving the app. The viewer
+resolves the URL through the shared `web_a8key` request (`platform: android`,
+scene 1 direct chat / 2 group chat / 14 favorites, optional `friend_username`,
+`referer`, `cookie_base64`, `language`); the host injects `generation`. The reply
+is strictly validated (`WebA8KeyRequests`): up to 32 headers, bounded values, an
+explicit `actionCode`. The WebView then loads the resolved URL with the returned
+`userAgent` and `httpHeaders` only on the resolving main-frame host; navigation
+to another host that needs an upgrade is resolved again (`WebNavigation`), and a
+same-host request that arrives without the headers is reloaded with them. Cookie,
+DOM storage and HTTP auth are partitioned per account (`WebSession` clears them on
+account switch). 「weixin110」 interception and `actionCode 4` show the iOS banners
+with 「直接加载」 / 「浏览器打开」; a failed load shows 「重试」 that re-resolves with
+`force`. Non-web schemes are blocked, `tel:` / `mailto:` / `sms:` ask before leaving
+the app, `weixin://` profiles and mini programs show a notice instead of a dead
+page. Moments, local favorites and merged-forward records do not open links yet.
+
+Tests: host-only `:app:testDebugUnitTest` [WebPolicyTest.kt](app/src/test/java/dev/agentwechat/litetalk/web/WebPolicyTest.kt) 5,
+[WebA8KeyRequestsTest.kt](app/src/test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest.kt) 6,
+[WebNavigationTest.kt](app/src/test/java/dev/agentwechat/litetalk/web/WebNavigationTest.kt) 6 (passed 2026-12-21).
+`:app:compileDebugKotlin` and `:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL;
+`check_feature_action_bindings.py` unchanged (21 with account, 37 without generation).
+Nothing here was run on a device and no online page load is claimed.
+
+
+
 
 ## Roadmap
 
@@ -861,6 +890,10 @@ Tests: compile-only [PaymentRequestsTest.kt](app/src/androidTest/java/dev/agentw
     open / detail, transfer query, accept and refund, group-collection detail and
     the Keychain-backed WCPaySign key behind a per-account journal; compile-only
     tests so far, sending red packets / transfers and any online payment remain open.
+18. **M18 - In-app web viewer (request/UI level):** `web_a8key` resolution with
+    MicroMessenger UA, header injection and per-account WebView storage; chat
+    links and cloud-favorite links only, Moments / merged-forward link entries,
+    WeixinJSBridge, reader mode and any online page load remain open.
 
 ## Feasibility background
 
