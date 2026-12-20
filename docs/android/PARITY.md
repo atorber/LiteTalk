@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -204,9 +204,9 @@
 | N01 | 前台横幅、声音开关、阅读中/静音会话/已读抑制、节流；[WorkspaceNotifications.swift](../../ios/App/WorkspaceNotifications.swift)、[MessageAlertPolicy.swift](../../ios/CoreModules/Sources/ChatCore/MessageAlertPolicy.swift)、SyncActivity | 未接入 | [ ] 已提交消息驱动提醒；不重复通知历史；Android channel/DND/音量策略实际验证 |
 | N02 | 系统权限面板/测试通知、角标、通知点击定位与快捷回复；[MessageNotificationsUI.swift](../../ios/App/MessageNotificationsUI.swift)、XiaoeMeiApp | 部分：设置页有通知权限状态/系统设置跳转；channel/测试通知/角标/点击定位/快捷回复未接入 | [ ] 权限拒绝/关闭 channel、锁屏隐藏内容、PendingIntent 账号隔离、回复再次确认目标 |
 | N03 | 后台现有连接 passive push/heartbeat、低电量/锁屏受保护数据处理；WorkspaceNotifications、WorkspaceReception、NativeWorkspace | 未接入：当前离开 RESUMED 关闭 session；Manifest 未注册 service | [ ] 前台服务类型/常驻通知与用户控制、Doze/省电/厂商限制/断网；不承诺无限后台收信 |
-| Q01 | 普通/私密模式、一对一公钥配对卡/QR/指纹、导入核验；[PrivateConversationUI.swift](../../ios/App/PrivateConversationUI.swift)、[PrivateMessageCodec.swift](../../ios/App/PrivateMessageCodec.swift) | 未接入；账号 Keystore 不等同私密聊天 | [ ] Android↔iOS 双向协议互通；错误对端、重置与旧卡拒绝 |
-| Q02 | 私密文字/图/视频/语音/表情/文件封装 `.xmepriv`；PrivateMessageCodec、[PrivateMessageVault.swift](../../ios/App/PrivateMessageVault.swift) | 未接入 | [ ] P256/封装/序列化精确兼容；maxEnvelope 16MiB、maxPayload 15MiB、256KiB chunk 边界；损坏/错误配对拒绝 |
-| Q03 | 私密本机密封、解锁/重锁、撤回/重试、生物识别销毁本机记录与配对；PrivateConversationUI、PrivateMessageVault | 未接入 | [ ] BiometricPrompt/Keystore；后台锁定；销毁失败一致性；不能删除对方副本 |
+| Q01 | 普通/私密模式、一对一公钥配对卡/QR/指纹、导入核验；[PrivateConversationUI.swift](../../ios/App/PrivateConversationUI.swift)、[PrivateMessageCodec.swift](../../ios/App/PrivateMessageCodec.swift) | 部分：单聊顶栏「私密模式」本机开关、公钥名片文本导入/导出与指纹核对、重置配对、Keystore + 生物识别解锁；名片二维码未做，只编译 | [ ] Android↔iOS 双向协议互通；错误对端、重置与旧卡拒绝 |
+| Q02 | 私密文字/图/视频/语音/表情/文件封装 `.xmepriv`；PrivateMessageCodec、[PrivateMessageVault.swift](../../ios/App/PrivateMessageVault.swift) | 部分：Kotlin 实现同一信封格式（P-256 HPKE 双封装 + AES-GCM 256KiB 分块），宿主单测打开 Swift 向量、Swift 复核脚本打开 Android 密文；文字/图片/视频/文件/语音入口已接，表情未接；未真机 | [ ] P256/封装/序列化精确兼容；maxEnvelope 16MiB、maxPayload 15MiB、256KiB chunk 边界；损坏/错误配对拒绝 |
+| Q03 | 私密本机密封、解锁/重锁、撤回/重试、生物识别销毁本机记录与配对；PrivateConversationUI、PrivateMessageVault | 部分：每会话保险库目录、后台即锁、FLAG_SECURE、生物识别销毁本机密文与配对并删除本地消息；撤回/重试未做，只编译 | [ ] BiometricPrompt/Keystore；后台锁定；销毁失败一致性；不能删除对方副本 |
 | Q04 | App switcher 隐私遮罩、受保护数据不可用时暂停、账号隔离；[AppSwitcherPrivacy.swift](../../ios/App/AppSwitcherPrivacy.swift)、NativeWorkspace | 部分：登录与 inbox 锁屏暂停；无完整遮罩 | [ ] 最近任务缩略图/截屏策略；密钥/通知/临时预览与明文日志检查 |
 | Q05 | 网络目标、原件来源、句柄/取消与会话 lease 生命周期；[NativeLink.swift](../../ios/App/NativeLink.swift)、[RustSession.swift](../../ios/CoreModules/Sources/WeChatTransport/RustSession.swift)、[SpecializedOperations.swift](../../ios/CoreModules/Sources/WeChatTransport/SpecializedOperations.swift) | 部分：RustSession生命周期锁、generation/featureCall lease、MediaNative受控transfer与当前消息回查已有；推送/实时端口及长期并发仍待验 | [ ] 取消/close/回调并发压力；过期会话不能写入新账号；media 队列不阻塞控制链路 |
 
@@ -456,3 +456,33 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 - 实现：[CallRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/calls/CallRequests.kt)、[CallActionJournal.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/calls/CallActionJournal.kt)、[CallAudioEngine.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/calls/CallAudioEngine.kt)、[CallNotices.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/calls/CallNotices.kt)、[CallController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/calls/CallController.kt)、[CallUi.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/calls/CallUi.kt)、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)（`callController` 与同步页 `callEvents`）、[InboxScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt)（横幅与通话页）、[ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt)（`onStartCall`）以及 JNI 通话端口段 [jni_bridge.c](../../android/app/src/main/cpp/jni_bridge.c)、[XmNative.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/XmNative.kt) 与 [RustSession.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/RustSession.kt)。
 - 测试与证据：新增 [CallRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/calls/CallRequestsTest.kt) 14 项、[CallNoticesTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/calls/CallNoticesTest.kt) 7 项、[CallActionLedgerTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/calls/CallActionLedgerTest.kt) 5 项，共 26 项，全部仅编译。2026-12-21 本机 `:app:externalNativeBuildDebug`、`:app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` 均 BUILD SUCCESSFUL。**这些测试尚未在设备上运行**。
 - 边界：视频解码显示与摄像头采集编码（V03）、应用内悬浮/系统画中画与通话前台服务（V05）、群视频端口、蓝牙与耳机路由、音频焦点与回声处理均未做；没有任何在线通话验收。V01–V05 的验收框保持未勾选。
+
+
+
+## 26. 2026-12-21 私密会话（协议 + 界面层）
+
+本批对齐 Q01–Q03。按用户要求本阶段不跑真机：协议部分有宿主证据（见下），Keystore、生物识别与界面部分只经过编译。
+
+**已实现**
+
+- 模式开关：普通单聊顶栏「私密模式」→ 确认后开启；开关只存本机（SharedPreferences），群聊不显示入口，开启后聊天页被私密会话页替换，可返回普通模式。
+- 配对：本机生成 P-256 身份（AndroidKeyStore AES-256-GCM 包裹私钥，强生物识别、每次使用都要认证、无设备凭据回退）；公钥名片以「XME1:」文本导出/导入，要求名片 account/peer 与本会话完全一致；显示指纹，勾选核对后确认；可重置配对。
+- 信封：".xmepriv" 与 iOS 逐字节同构——magic "XMEP"、JSON 头（pair digest、fromFirst、id、length、两个 HPKE 封装、两个封装后的内容密钥）、256 KiB 分块 AES-GCM，AAD 为前缀的 SHA-256；上限 16 MiB / 载荷 15 MiB。
+- 收发：文字（≤64 KiB）、图片、视频、文件、16 kHz 单声道语音先在本机封装，再按普通文件消息发送；来信封留存进每会话保险库，解锁后解密预览，语音/视频从保险库临时目录播放（离开页面即清）。
+- 闸门：消息搜索排除私密会话；私密信封不能从普通聊天页读出、导出或转发；"FLAG_SECURE"；退到后台或断线即锁定并丢弃明文身份与预览。
+- 销毁：生物识别通过后记录销毁水位 → 删除本机密文记录、配对与包裹私钥 → 删除该会话截至水位的本地消息；不触碰对方副本与服务端文件。
+
+**互操作证据（宿主，非真机）**
+
+- [generate_private_kat.swift](../../android/scripts/xme-interop/generate_private_kat.swift)（CryptoKit 复刻 iOS seal）生成 3 条 Swift 向量，冻结为 [private-message-kat.json](../../android/app/src/androidTest/assets/private-message-kat.json)。
+- JVM 单测 [PrivateMessageCodecInteropTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest.kt)（":app:testDebugUnitTest"，2 项通过）用 Android 实现以双方身份打开全部 3 条向量，并把 Android 封装的密文写到 "build/outputs/xme-android-sealed.json"。
+- [verify_android_sealed.swift](../../android/scripts/xme-interop/verify_android_sealed.swift) 用 CryptoKit 以双方身份打开 Android 密文 → "ALL ANDROID-SEALED ENVELOPES OPEN"。
+- 局限：Swift 侧是复刻脚本而非编译的生产代码；向量使用软件 P-256 密钥，未覆盖 Keystore 硬件密钥与生物识别。
+
+**实现**：privatechat/PrivateMessageCodec.kt、PrivateKeyStore.kt（含 PrivateKeyBlob、PrivateBiometrics）、PrivateVault.kt（含 PreferencesPrivatePrefs）、PrivateConversationController.kt、PrivateConversationScreen.kt；workspace/InboxController.kt（privateHost、setPrivateMode、privateEnvelopes、readChecked）、workspace/InboxScreen.kt、chat/ChatScreen.kt（onPrivateMode）、search/MessageSearchScreen.kt、storage/MessageStore.kt（destroyThreadMessages）、MainActivity.kt（改 FragmentActivity 以使用 BiometricPrompt）；新增依赖 androidx.biometric:biometric:1.1.0 与 JVM 单测依赖 junit 4.13.2 / org.json。
+
+**测试与证据**：androidTest 仅编译——PrivateMessageCodecTest 9、PrivateVaultTest 7、PrivateKeyBlobTest 1、PrivateEnvelopeAndWavTest 3、PrivateThreadDestructionTest 2；宿主单测 PrivateMessageCodecInteropTest 2 项通过；":app:compileDebugKotlin"、":app:compileDebugAndroidTestKotlin" 通过。未做任何真机或在线发送。
+
+**未覆盖**：名片二维码、私密会话内的表情、私密消息撤回/重试、缩略图、模式开关在控制器层的群聊校验（目前只在入口层隐藏）、真机上的 Keystore/生物识别流程、与 iOS 真机互通。
+
+Q01–Q03 的验收框保持未勾选，待真机总验收阶段复验。

@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,8 +46,11 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M13 tests are only compiled so far: no device run and no
+aligned, the M7-M14 tests are only compiled so far: no device run and no
 online Moments, media, friend/group, sticker or favorite delivery is claimed.
+M15 (private conversations) is the one part with host evidence: its codec opens
+the Swift test vectors in «:app:testDebugUnitTest« and the Swift side opens what
+Android sealed; the Keystore, biometric and UI paths are compile-only.
 
 `assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
 `androidTest` source tree as of the last device run (37 suites, 397 tests) has
@@ -143,6 +146,13 @@ Compiled-only suites added since (not counted in the 397):
 | calls/CallRequestsTest | 14 |
 | calls/CallNoticesTest | 7 |
 | calls/CallActionLedgerTest | 5 |
+| privatechat/PrivateMessageCodecTest | 9 |
+| privatechat/PrivateVaultTest | 7 |
+| privatechat/PrivateKeyBlobTest | 1 |
+| privatechat/PrivateEnvelopeAndWavTest | 3 |
+| PrivateThreadDestructionTest | 2 |
+
+Host-only suite (runs without a device): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests, passed 2026-12-21.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -658,6 +668,48 @@ service (V05), conference video ports, Bluetooth / audio-focus / echo handling, 
 online run.
 
 Tests: compile-only [CallRequestsTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/calls/CallRequestsTest.kt) 14, [CallNoticesTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/calls/CallNoticesTest.kt) 7 and [CallActionLedgerTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/calls/CallActionLedgerTest.kt) 5.
+## M15 — Private conversations (protocol + UI level)
+
+A direct chat with an ordinary contact can be switched to private mode from the chat
+header (「私密模式」). The switch is stored on this device only and replaces the chat page
+with the private-conversation page. **No device run yet**: the protocol is verified on the
+host; the Keystore, biometric and UI paths only compile.
+
+- **Pairing:** each side creates a P-256 identity in AndroidKeyStore behind a strong
+  biometric gate (no device-credential fallback), exchanges public-key cards as text
+  (「XME1:」 cards), confirms the peer card after checking the fingerprint, and can reset
+  pairing. A card that was not issued for this exact account pair is rejected.
+- **Envelope:** ".xmepriv" files follow the iOS format byte for byte: magic "XMEP", a JSON
+  header (pair digest, fromFirst, id, length, two HPKE encapsulations and two wrapped
+  content keys), then AES-GCM chunks of 256 KiB bound to the SHA-256 of the prefix.
+  Envelope ≤16 MiB, payload ≤15 MiB.
+- **Sending and reading:** text (≤64 KiB), pictures, video, files and 16 kHz mono voice are
+  sealed locally and sent as ordinary file messages. Incoming envelopes are retained in the
+  per-thread vault, opened after unlock and previewed: text inline, images decoded, voice and
+  video played from the vault's temporary directory, which is cleared when leaving.
+- **Gates:** private threads are hidden from message search; envelopes cannot be exported,
+  forwarded or opened from the normal chat page; the private page sets "FLAG_SECURE" and
+  locks whenever it leaves the foreground.
+- **Destruction:** a biometric-gated destroy deletes the local ciphertext records, the
+  pairing and the wrapped key, and removes the thread's messages up to the cutoff from the
+  local store. It never deletes the peer's copy or the server-side file.
+
+Interop evidence (host, 2026-12-21): [PrivateMessageCodecInteropTest.kt](app/src/test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest.kt)
+runs with ":app:testDebugUnitTest" (2 tests, both pass) against
+[private-message-kat.json](app/src/androidTest/assets/private-message-kat.json), which
+[generate_private_kat.swift](scripts/xme-interop/generate_private_kat.swift) produces with
+CryptoKit. Android opens all three Swift vectors for both parties (602 / 594 / 600 641
+bytes; the last one spans three chunks). The test also writes the envelopes Android seals to
+"build/outputs/xme-android-sealed.json", and [verify_android_sealed.swift](scripts/xme-interop/verify_android_sealed.swift)
+opens them for both parties: "ALL ANDROID-SEALED ENVELOPES OPEN".
+
+Files: [PrivateMessageCodec.kt](app/src/main/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodec.kt), [PrivateKeyStore.kt](app/src/main/java/dev/agentwechat/litetalk/privatechat/PrivateKeyStore.kt), [PrivateVault.kt](app/src/main/java/dev/agentwechat/litetalk/privatechat/PrivateVault.kt), [PrivateConversationController.kt](app/src/main/java/dev/agentwechat/litetalk/privatechat/PrivateConversationController.kt), [PrivateConversationScreen.kt](app/src/main/java/dev/agentwechat/litetalk/privatechat/PrivateConversationScreen.kt), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (privateHost, setPrivateMode), [InboxScreen.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt), [ChatScreen.kt](app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) (onPrivateMode), [MessageSearchScreen.kt](app/src/main/java/dev/agentwechat/litetalk/search/MessageSearchScreen.kt), [MessageStore.kt](app/src/main/java/dev/agentwechat/litetalk/storage/MessageStore.kt) (destroyThreadMessages) and [MainActivity.kt](app/src/main/java/dev/agentwechat/litetalk/MainActivity.kt) (FragmentActivity for BiometricPrompt).
+
+Not covered: card QR codes, stickers inside private chats, recall or retry of a private send,
+thumbnails, group or OpenIM chats, and any device or online run.
+
+Tests: compile-only [PrivateMessageCodecTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecTest.kt) 9, [PrivateVaultTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/privatechat/PrivateVaultTest.kt) 7, [PrivateKeyBlobTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/privatechat/PrivateKeyBlobTest.kt) 1, [PrivateEnvelopeAndWavTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/privatechat/PrivateEnvelopeAndWavTest.kt) 3 and [PrivateThreadDestructionTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/PrivateThreadDestructionTest.kt) 2; host-run PrivateMessageCodecInteropTest 2.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -707,6 +759,11 @@ Tests: compile-only [CallRequestsTest.kt](app/src/androidTest/java/dev/agentwech
     engine, mute / speaker, group conference creation and member invites behind a
     per-account journal; compile-only tests so far, video, PiP, audio routing and
     online calls remain open.
+15. **M15 - Private conversations (protocol + UI level):** mode switch, P-256 card
+    pairing, the iOS-compatible ".xmepriv" envelope, per-thread vault, search and
+    export gates, biometric unlock and local destroy; the codec has host interop
+    evidence in both directions, the Keystore, biometric and UI paths are
+    compile-only, and stickers, card QR codes and private recall remain open.
 
 ## Feasibility background
 
