@@ -1,6 +1,8 @@
 package dev.agentwechat.litetalk.workspace
 
 import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Base64
@@ -53,6 +55,10 @@ import dev.agentwechat.litetalk.stickers.StickerLibraryReply
 import dev.agentwechat.litetalk.stickers.StickerLibraryJournal
 import dev.agentwechat.litetalk.stickers.StickerMedia
 import dev.agentwechat.litetalk.stickers.PreferencesStickerJournal
+import dev.agentwechat.litetalk.calls.CallActionLedger
+import dev.agentwechat.litetalk.calls.CallController
+import dev.agentwechat.litetalk.calls.CallHost
+import dev.agentwechat.litetalk.calls.PreferencesCallActionJournal
 
 internal sealed interface AvatarWireOutcome {
     class Pixels(val bytes: ByteArray) : AvatarWireOutcome
@@ -143,6 +149,45 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         private set
     var notice: String? by mutableStateOf(null)
         private set
+
+    /** 通话台账（每账号一份 SharedPreferences）：提交前预约，回执不明一律记未确认。 */
+    private val callLedger: CallActionLedger by lazy {
+        CallActionLedger(PreferencesCallActionJournal(app, saved.account))
+    }
+    private var callControllerRef: CallController? = null
+
+    /** 通话控制器：首个读取它的界面创建，pause/dispose 时释放音频端口与在途轮询。 */
+    internal val callController: CallController
+        get() = callControllerRef ?: CallController(
+            host = object : CallHost {
+                override val account: String get() = saved.account
+                override val connected: Boolean
+                    get() = foreground && state is InboxState.Connected && nativeGeneration != 0L
+                override val recordPermissionGranted: Boolean
+                    get() = app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+
+                override suspend fun call(input: JSONObject): JSONObject? = runCatching {
+                    featureCall(input)
+                }.getOrElse { failure ->
+                    if (failure is CancellationException) throw failure
+                    null
+                }
+
+                override suspend fun takeAudio(id: String): Long = runCatching {
+                    withNativeLease { session, lease -> session.takeCallAudio(lease, id) }
+                }.getOrElse { failure ->
+                    if (failure is CancellationException) throw failure
+                    0L
+                } ?: 0L
+            },
+            ledger = callLedger,
+            scope = scope,
+            audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager,
+        ).also {
+            callControllerRef = it
+            it.acknowledgeInterrupted()
+        }
     /** 各会话未发送草稿快照（供会话列表展示 `[草稿]` 前缀）。 */
     var draftPreviews: Map<String, String> by mutableStateOf(emptyMap())
         private set
@@ -263,17 +308,21 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                     var more = true
                     var pages = 0
                     while (more && pages++ < 50) {
+                        var callEvents: JSONArray? = null
                         wire.withLock {
                             val before = withContext(Dispatchers.IO) { store.cursor() }
                             val reply = checked(session, request("sync").put("cursor", before), 30_000)
                             require(reply.optString("kind") == "page")
                             val page = reply.getJSONObject("page")
                             withContext(Dispatchers.IO) { store.applyPage(page, before) }
+                            callEvents = page.optJSONArray("callEvents")
                             transport = reply.optString("syncTransport").ifEmpty { null }
                             more = page.optBoolean("hasMore")
                         }
                         ensureActive()
                         if (generation != ticket) return@launch
+                        // 来电横幅只在页面游标提交之后才对界面可见（与 iOS 同一顺序）。
+                        callEvents?.let { callController.applyCallEvents(it) }
                         state = InboxState.Connected(saved.account, threads, more, transport)
                         publishLocal()
                         if (!preferencesLoaded) {
@@ -1672,6 +1721,8 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     private fun retire() {
         generation++
         nativeGeneration = 0L
+        // 通话依赖前台租约与音频端口：租约一失效就不再继续（不发网络请求）。
+        callControllerRef?.cancel()
         canSend = false
         refreshing = false
         refreshRequested = false

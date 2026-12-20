@@ -47,6 +47,8 @@ import dev.agentwechat.litetalk.chat.ChatActionHost
 import dev.agentwechat.litetalk.chat.ActionNotice
 import dev.agentwechat.litetalk.chat.ChatScreen
 import dev.agentwechat.litetalk.chat.ChatRow
+import dev.agentwechat.litetalk.calls.CallScreen
+import dev.agentwechat.litetalk.calls.IncomingCallBanner
 import dev.agentwechat.litetalk.native.MediaNative
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDialog
@@ -217,6 +219,12 @@ internal fun InboxScreen(
                 onSendVoice = controller::sendVoice,
                 stickerHost = stickerHost,
                 stickerJournal = controller.stickerJournal(),
+                onStartCall = { video ->
+                    val peer = if (selected.endsWith("@chatroom") || selected.contains("@openim")) null else selected
+                    if (peer != null) {
+                        controller.callController.dial(peer, peer, controller.threads.firstOrNull { it.id == selected }?.title ?: peer, video)
+                    }
+                },
             )
         }
         forwardRequest?.let { request ->
@@ -239,6 +247,53 @@ internal fun InboxScreen(
     }
 
     Column(modifier.fillMaxSize()) {
+        // 通话中：整屏通话界面盖住会话列表；挂断由控制器结束通话后才收起。
+        val calls = controller.callController
+        val call = calls.call
+        val nameOf: (String) -> String = { id -> controller.threads.firstOrNull { it.id == id }?.title ?: id }
+        if (call != null) {
+            CallScreen(
+                display = call,
+                candidates = emptyList(),
+                onHangup = { calls.end() },
+                onToggleMute = { calls.toggleMute() },
+                onToggleSpeaker = { calls.toggleSpeaker() },
+                onInvite = { list -> calls.inviteMembers(list) },
+                modifier = Modifier.fillMaxSize(),
+            )
+            return
+        }
+        val notices = calls.noticeState
+        if (notices.active != null) {
+            val notice = notices.active!!
+            IncomingCallBanner(
+                notice = notice,
+                conference = null,
+                canAnswer = calls.canAnswer(notice),
+                canDecline = notice.canDecline && calls.declining == null,
+                onDecline = { calls.decline(notice) },
+                onAnswer = { calls.answer(notice, nameOf(notice.caller)) },
+                canJoin = false,
+                declining = calls.declining == notice.id,
+                onJoin = {},
+                modifier = Modifier.padding(horizontal = PyDim.pagePadding),
+            )
+        } else if (notices.conferences.isNotEmpty()) {
+            val conference = notices.conferences.first()
+            IncomingCallBanner(
+                notice = null,
+                conference = conference,
+                canAnswer = false,
+                canDecline = false,
+                onDecline = {},
+                onAnswer = {},
+                canJoin = calls.canJoin(conference),
+                declining = false,
+                onJoin = { calls.joinConference(conference, nameOf(conference.groupId)) },
+                modifier = Modifier.padding(horizontal = PyDim.pagePadding),
+            )
+        }
+        calls.actionNotice?.let { ActionNotice(text = it) }
         PyLargeTitle(
             title = "消息",
             subtitle = headerSubtitle,

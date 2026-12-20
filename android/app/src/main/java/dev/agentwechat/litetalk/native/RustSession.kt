@@ -168,6 +168,25 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
     ): ByteArray? = native(timeoutMillis) { XmNative.favoriteUpload(handle, request, fds, transfer) }
 
     /**
+     * 取当前前台通话的 PCM 端口；返回 0 表示这次通话没有可取端口（未接通、已结束或租约失效）。
+     * Rust 侧只用 try_lock 取会话状态，所以这里不持有调用锁；失败一律以 0 表达，调用方按未接通处理。
+     */
+    internal suspend fun takeCallAudio(generation: Long, id: String): Long = withContext(Dispatchers.IO) {
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            XmNative.takeCallAudio(handle, generation, id.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    /** 同一次通话的视频端口；0 表示不可用。语义与 [takeCallAudio] 相同。 */
+    internal suspend fun takeCallVideo(generation: Long, id: String): Long = withContext(Dispatchers.IO) {
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            XmNative.takeCallVideo(handle, generation, id.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    /**
     * A blocking JNI call cannot be interrupted by coroutine cancellation, so
      * the deadline closes the session, which revokes the in-flight native call.
      * The session is unusable afterwards.

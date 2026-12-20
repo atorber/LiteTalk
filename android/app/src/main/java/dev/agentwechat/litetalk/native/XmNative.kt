@@ -131,4 +131,59 @@ object XmNative {
      */
     @JvmStatic
     external fun favoriteUpload(handle: Long, request: ByteArray, fds: IntArray?, transfer: Long): ByteArray?
+
+    // —— 通话端口：一次成交通话只取一份，取到即由 Kotlin 持有并负责释放 ——
+
+    /**
+     * 从当前前台通话取 PCM 端口，返回 0 表示这一版通话没有可用的端口。
+     * [id] 是 64 位小写十六进制的 call id；该调用由会话锁保护，会阻塞。
+     */
+    @JvmStatic
+    external fun takeCallAudio(handle: Long, generation: Long, id: ByteArray): Long
+
+    /** 同一次通话的视频端口（接收 + 摄像头编码上行）。返回 0 表示不可用。 */
+    @JvmStatic
+    external fun takeCallVideo(handle: Long, generation: Long, id: ByteArray): Long
+
+    /** 每个端口帧固定 320 个样本（16 kHz mono s16le，20 ms）；长度不符一律失败。 */
+    const val CALL_FRAME_SAMPLES = 320
+
+    /** 垫音渲染：成功时把 320 个播放样本写回 [pcm]。 */
+    @JvmStatic
+    external fun callAudioRender(port: Long, pcm: ShortArray): Boolean
+
+    /** 上行采集：只有 generation 匹配当前采集绑定时才被接收。 */
+    @JvmStatic
+    external fun callAudioCapture(port: Long, generation: Int, pcm: ShortArray): Boolean
+
+    @JvmStatic external fun callAudioActive(port: Long): Boolean
+    @JvmStatic external fun callAudioCaptureGeneration(port: Long): Int
+    @JvmStatic external fun callAudioSetMuted(port: Long, muted: Boolean): Boolean
+    @JvmStatic external fun callAudioStop(port: Long)
+    @JvmStatic external fun callAudioFree(port: Long)
+
+    /**
+     * 取一帧对端视频（Annex-B access unit，≤512 KiB）。
+     * [meta] 至少 4 个元素，写入 [timestampMs, codec, orientation, flags]；
+     * codec 9 = H.264、15 = HEVC；flags bit0 = 关键帧、bit1 = 带编码参数、bit2 = 需要重置解码器。
+     */
+    @JvmStatic
+    external fun callVideoPop(port: Long, meta: LongArray): ByteArray?
+
+    @JvmStatic external fun callVideoActive(port: Long): Boolean
+    @JvmStatic external fun callVideoSetWatching(port: Long, watching: Boolean): Boolean
+    @JvmStatic external fun callVideoRequestKeyframe(port: Long)
+    @JvmStatic external fun callVideoResync(port: Long)
+    @JvmStatic external fun callVideoFree(port: Long)
+
+    @JvmStatic external fun callVideoCameraCodec(port: Long): Int
+    @JvmStatic external fun callVideoCameraRequest(port: Long, enabled: Boolean, mic: Boolean, micOnly: Boolean): Boolean
+    @JvmStatic external fun callVideoCameraStatus(port: Long): Int
+    @JvmStatic external fun callVideoCameraGeneration(port: Long): Int
+    @JvmStatic external fun callVideoCameraNeedKeyframe(port: Long, generation: Int): Boolean
+    @JvmStatic external fun callVideoCameraSentPackets(port: Long): Long
+
+    /** 送一份已由 MediaCodec 编好的 access unit；timestamp 用摄像头采集时刻的毫秒数。 */
+    @JvmStatic
+    external fun callVideoCameraFrame(port: Long, generation: Int, captureMs: Int, bytes: ByteArray): Boolean
 }

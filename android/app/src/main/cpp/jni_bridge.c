@@ -71,6 +71,47 @@ extern XMNativeReply xm_session_favorite_upload(const XMNativeSession *, const u
                                             size_t, const int32_t *, size_t,
                                             const XMFileTransfer *);
 
+// Call ports. The device half of audio/video is owned by Kotlin: every port is
+// taken once from the exact foreground call and freed by the same handle.
+typedef struct XMCallAudioPort XMCallAudioPort;
+typedef struct XMCallVideoPort XMCallVideoPort;
+typedef struct {
+  uint8_t *bytes;
+  size_t len;
+  uint32_t timestamp_ms;
+  uint8_t codec;
+  uint8_t orientation;
+  uint8_t flags;
+} XMCallVideoFrame;
+extern XMCallAudioPort *xm_session_take_call_audio(
+    const XMNativeSession *, uint64_t, const uint8_t *, size_t);
+extern uint8_t xm_call_audio_render(const XMCallAudioPort *, int16_t *, size_t);
+extern uint8_t xm_call_audio_capture(const XMCallAudioPort *, uint32_t,
+                                     const int16_t *, size_t);
+extern uint8_t xm_call_audio_active(const XMCallAudioPort *);
+extern uint32_t xm_call_audio_capture_generation(const XMCallAudioPort *);
+extern uint8_t xm_call_audio_set_muted(const XMCallAudioPort *, uint8_t);
+extern void xm_call_audio_stop(const XMCallAudioPort *);
+extern void xm_call_audio_free(XMCallAudioPort *);
+extern XMCallVideoPort *xm_session_take_call_video(
+    const XMNativeSession *, uint64_t, const uint8_t *, size_t);
+extern XMCallVideoFrame xm_call_video_pop(const XMCallVideoPort *);
+extern void xm_call_video_frame_free(XMCallVideoFrame);
+extern uint8_t xm_call_video_active(const XMCallVideoPort *);
+extern uint8_t xm_call_video_set_watching(const XMCallVideoPort *, uint8_t);
+extern void xm_call_video_request_keyframe(const XMCallVideoPort *);
+extern void xm_call_video_resync(const XMCallVideoPort *);
+extern void xm_call_video_free(XMCallVideoPort *);
+extern uint8_t xm_call_video_camera_codec(const XMCallVideoPort *);
+extern uint8_t xm_call_video_camera_request(const XMCallVideoPort *, uint8_t,
+                                            uint8_t, uint8_t);
+extern uint8_t xm_call_video_camera_status(const XMCallVideoPort *);
+extern uint32_t xm_call_video_camera_generation(const XMCallVideoPort *);
+extern uint8_t xm_call_video_camera_keyframe(const XMCallVideoPort *, uint32_t);
+extern uint64_t xm_call_video_camera_sent_packets(const XMCallVideoPort *);
+extern uint8_t xm_call_video_camera_frame(const XMCallVideoPort *, uint32_t,
+                                           uint32_t, const uint8_t *, size_t);
+
 #define XM_JNI(ret, name) \
   JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_XmNative_##name
 
@@ -555,6 +596,244 @@ XM_JNI(jbyteArray, favoriteUpload)(JNIEnv *env, jclass clazz, jlong handle,
   free(descriptors);
   free(bytes);
   return session_reply(env, reply);
+}
+
+// ---------------------------------------------------------------- call ports
+
+#define XM_CALL_FRAME_SAMPLES 320
+#define XM_CALL_VIDEO_MAX_BYTES ((size_t)512 * 1024)
+
+// A call id is 64 lowercase hex characters; anything else can never open a port.
+static uint8_t *call_id_copy(JNIEnv *env, jbyteArray id, size_t *out_len) {
+  if (id == NULL) return NULL;
+  jsize len = (*env)->GetArrayLength(env, id);
+  if (len <= 0 || (size_t)len > 64) return NULL;
+  uint8_t *bytes = (uint8_t *)malloc((size_t)len);
+  if (bytes == NULL) return NULL;
+  (*env)->GetByteArrayRegion(env, id, 0, len, (jbyte *)bytes);
+  if ((*env)->ExceptionCheck(env)) {
+    free(bytes);
+    return NULL;
+  }
+  *out_len = (size_t)len;
+  return bytes;
+}
+
+XM_JNI(jlong, takeCallAudio)(JNIEnv *env, jclass clazz, jlong handle,
+                             jlong generation, jbyteArray id) {
+  (void)clazz;
+  if (handle == 0) return 0;
+  size_t len = 0;
+  uint8_t *bytes = call_id_copy(env, id, &len);
+  if (bytes == NULL) return 0;
+  XMCallAudioPort *port = xm_session_take_call_audio(
+      (const XMNativeSession *)(intptr_t)handle, (uint64_t)generation, bytes, len);
+  free(bytes);
+  return (jlong)(intptr_t)port;
+}
+
+XM_JNI(jlong, takeCallVideo)(JNIEnv *env, jclass clazz, jlong handle,
+                             jlong generation, jbyteArray id) {
+  (void)clazz;
+  if (handle == 0) return 0;
+  size_t len = 0;
+  uint8_t *bytes = call_id_copy(env, id, &len);
+  if (bytes == NULL) return 0;
+  XMCallVideoPort *port = xm_session_take_call_video(
+      (const XMNativeSession *)(intptr_t)handle, (uint64_t)generation, bytes, len);
+  free(bytes);
+  return (jlong)(intptr_t)port;
+}
+
+// The device renders exactly one 20 ms frame; a partial buffer is a caller bug.
+XM_JNI(jboolean, callAudioRender)(JNIEnv *env, jclass clazz, jlong port,
+                                  jshortArray pcm) {
+  (void)clazz;
+  if (port == 0 || pcm == NULL) return JNI_FALSE;
+  if ((*env)->GetArrayLength(env, pcm) != XM_CALL_FRAME_SAMPLES) return JNI_FALSE;
+  int16_t frame[XM_CALL_FRAME_SAMPLES];
+  if (!xm_call_audio_render((const XMCallAudioPort *)(intptr_t)port, frame,
+                            XM_CALL_FRAME_SAMPLES)) {
+    return JNI_FALSE;
+  }
+  (*env)->SetShortArrayRegion(env, pcm, 0, XM_CALL_FRAME_SAMPLES,
+                              (const jshort *)frame);
+  return (*env)->ExceptionCheck(env) ? JNI_FALSE : JNI_TRUE;
+}
+
+XM_JNI(jboolean, callAudioCapture)(JNIEnv *env, jclass clazz, jlong port,
+                                   jint generation, jshortArray pcm) {
+  (void)clazz;
+  if (port == 0 || pcm == NULL || generation <= 0) return JNI_FALSE;
+  if ((*env)->GetArrayLength(env, pcm) != XM_CALL_FRAME_SAMPLES) return JNI_FALSE;
+  int16_t frame[XM_CALL_FRAME_SAMPLES];
+  (*env)->GetShortArrayRegion(env, pcm, 0, XM_CALL_FRAME_SAMPLES,
+                              (jshort *)frame);
+  if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+  return xm_call_audio_capture((const XMCallAudioPort *)(intptr_t)port,
+                               (uint32_t)generation, frame,
+                               XM_CALL_FRAME_SAMPLES)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(jboolean, callAudioActive)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  return port != 0 && xm_call_audio_active((const XMCallAudioPort *)(intptr_t)port);
+}
+
+XM_JNI(jint, callAudioCaptureGeneration)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jint)xm_call_audio_capture_generation(
+      (const XMCallAudioPort *)(intptr_t)port);
+}
+
+XM_JNI(jboolean, callAudioSetMuted)(JNIEnv *env, jclass clazz, jlong port,
+                                    jboolean muted) {
+  (void)env; (void)clazz;
+  if (port == 0) return JNI_FALSE;
+  return xm_call_audio_set_muted((const XMCallAudioPort *)(intptr_t)port,
+                                 muted ? 1 : 0)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(void, callAudioStop)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_audio_stop((const XMCallAudioPort *)(intptr_t)port);
+}
+
+XM_JNI(void, callAudioFree)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_audio_free((XMCallAudioPort *)(intptr_t)port);
+}
+
+// meta = [timestampMs, codec, orientation, flags]; the frame bytes are copied
+// before the Rust frame is released, so a slow reader never leaks a frame.
+XM_JNI(jbyteArray, callVideoPop)(JNIEnv *env, jclass clazz, jlong port,
+                                 jlongArray meta) {
+  (void)clazz;
+  if (port == 0) return NULL;
+  XMCallVideoFrame frame = xm_call_video_pop((const XMCallVideoPort *)(intptr_t)port);
+  jbyteArray out = NULL;
+  if (frame.bytes != NULL && frame.len > 0 && frame.len <= XM_CALL_VIDEO_MAX_BYTES) {
+    out = (*env)->NewByteArray(env, (jsize)frame.len);
+    if (out != NULL) {
+      (*env)->SetByteArrayRegion(env, out, 0, (jsize)frame.len,
+                                 (const jbyte *)frame.bytes);
+    }
+  }
+  if (meta != NULL && (*env)->GetArrayLength(env, meta) >= 4) {
+    jlong values[4];
+    values[0] = (jlong)frame.timestamp_ms;
+    values[1] = (jlong)frame.codec;
+    values[2] = (jlong)frame.orientation;
+    values[3] = (jlong)frame.flags;
+    (*env)->SetLongArrayRegion(env, meta, 0, 4, (const jlong *)values);
+  }
+  xm_call_video_frame_free(frame);
+  return out;
+}
+
+XM_JNI(jboolean, callVideoActive)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  return port != 0 && xm_call_video_active((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jboolean, callVideoSetWatching)(JNIEnv *env, jclass clazz, jlong port,
+                                       jboolean watching) {
+  (void)env; (void)clazz;
+  if (port == 0) return JNI_FALSE;
+  return xm_call_video_set_watching((const XMCallVideoPort *)(intptr_t)port,
+                                    watching ? 1 : 0)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(void, callVideoRequestKeyframe)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_video_request_keyframe((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(void, callVideoResync)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_video_resync((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(void, callVideoFree)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_video_free((XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jint, callVideoCameraCodec)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jint)xm_call_video_camera_codec((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jboolean, callVideoCameraRequest)(JNIEnv *env, jclass clazz, jlong port,
+                                         jboolean enabled, jboolean mic,
+                                         jboolean micOnly) {
+  (void)env; (void)clazz;
+  if (port == 0) return JNI_FALSE;
+  return xm_call_video_camera_request((const XMCallVideoPort *)(intptr_t)port,
+                                      enabled ? 1 : 0, mic ? 1 : 0,
+                                      micOnly ? 1 : 0)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(jint, callVideoCameraStatus)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jint)xm_call_video_camera_status((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jint, callVideoCameraGeneration)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jint)xm_call_video_camera_generation(
+      (const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jboolean, callVideoCameraNeedKeyframe)(JNIEnv *env, jclass clazz,
+                                              jlong port, jint generation) {
+  (void)env; (void)clazz;
+  if (port == 0 || generation <= 0) return JNI_FALSE;
+  return xm_call_video_camera_keyframe((const XMCallVideoPort *)(intptr_t)port,
+                                       (uint32_t)generation)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(jlong, callVideoCameraSentPackets)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jlong)xm_call_video_camera_sent_packets(
+      (const XMCallVideoPort *)(intptr_t)port);
+}
+
+// One encoded camera access unit. The encoder runs in Kotlin; Rust only packetizes.
+XM_JNI(jboolean, callVideoCameraFrame)(JNIEnv *env, jclass clazz, jlong port,
+                                       jint generation, jint captureMs,
+                                       jbyteArray bytes) {
+  (void)clazz;
+  if (port == 0 || bytes == NULL || generation <= 0) return JNI_FALSE;
+  jsize len = (*env)->GetArrayLength(env, bytes);
+  if (len <= 0 || (size_t)len > XM_CALL_VIDEO_MAX_BYTES) return JNI_FALSE;
+  uint8_t *copy = (uint8_t *)malloc((size_t)len);
+  if (copy == NULL) return JNI_FALSE;
+  (*env)->GetByteArrayRegion(env, bytes, 0, len, (jbyte *)copy);
+  if ((*env)->ExceptionCheck(env)) {
+    free(copy);
+    return JNI_FALSE;
+  }
+  uint8_t sent = xm_call_video_camera_frame(
+      (const XMCallVideoPort *)(intptr_t)port, (uint32_t)generation,
+      (uint32_t)captureMs, copy, (size_t)len);
+  free(copy);
+  return sent ? JNI_TRUE : JNI_FALSE;
 }
 
 // Kept alive by the VM; NULL means the Kotlin class could not be bound and the

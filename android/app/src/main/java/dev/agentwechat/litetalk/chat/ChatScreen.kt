@@ -150,6 +150,7 @@ internal fun ChatScreen(
     onSendVoice: ((ByteArray) -> Unit)? = null,
     stickerHost: StickerHost? = null,
     stickerJournal: StickerLibraryJournal? = null,
+    onStartCall: ((video: Boolean) -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -787,6 +788,7 @@ internal fun ChatScreen(
                         onFile = onSendFile?.let { { filePicker.launch(arrayOf("*/*")) } },
                         onVoice = onSendVoice?.let { { voicePermission.launch(android.Manifest.permission.RECORD_AUDIO) } },
                         onSticker = stickerHost?.let { { stickerOpen = true } },
+                        onCall = onStartCall?.let { start -> { start(false) } },
                     )
                 }
                 ChatComposer(
@@ -1568,6 +1570,7 @@ private fun AttachmentEntryRow(
     onFile: (() -> Unit)?,
     onVoice: (() -> Unit)?,
     onSticker: (() -> Unit)? = null,
+    onCall: (() -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     Row(
@@ -1579,6 +1582,7 @@ private fun AttachmentEntryRow(
         onFile?.let { AttachmentEntry("文件", PyIcons.file, it) }
         onVoice?.let { AttachmentEntry("语音", PyIcons.voice, it) }
         onSticker?.let { AttachmentEntry("表情", PyIcons.sticker, it) }
+        onCall?.let { AttachmentEntry("通话", PyIcons.call, it) }
     }
 }
 
