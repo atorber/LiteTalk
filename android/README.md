@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,7 +46,7 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 / M19 are checked by host tests only: no device run and no
+aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 / M19 / M20 are checked by host tests only: no device run and no
 online Moments, media, friend/group, sticker, favorite or notification delivery is
 claimed. M15 and M16 have host evidence: the M15 codec opens the Swift test
 vectors in 「:app:testDebugUnitTest」 and the Swift side opens what Android sealed,
@@ -155,7 +155,7 @@ Compiled-only suites added since (not counted in the 397):
 | PrivateThreadDestructionTest | 2 |
 | payments/PaymentRequestsTest | 20 |
 
-Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests.
+Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests; M20 (2026-12-21): "test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest" — 9 tests.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -859,6 +859,43 @@ Tests: host-only `:app:testDebugUnitTest` [RouteBindingsTest.kt](app/src/test/ja
 device and no online logout, route refresh or probe is claimed.
 
 
+## M20 — Interface language (system / Simplified Chinese / English, host tests only)
+
+Every user-visible string under `app/src/main/java` now goes through `tr()` — 2200 call
+sites in 81 files covering 1809 distinct keys, keyed by the Chinese source text. `tr`
+returns the Chinese source text when the language is Chinese and otherwise looks the key
+up in the generated English table, falling back to the Chinese text when a key is missing;
+`{0}`-style placeholders are substituted by argument index in both languages. The language
+is chosen in Settings → 「语言」 (跟随系统 / 简体中文 / English), stored by `AppPreferences`
+under the `language` key and applied in `MainActivity.onCreate` before `setContent`; `tr`
+reads a snapshot state, so switching recomposes the whole tree. `values-en/strings.xml`
+gives the launcher name `LiteTalk` while the Chinese resources keep 小而美.
+
+Display text that used to be frozen at class-initialisation time was made lazy: the
+`const val` notices became getters, and the seven enums that carried a display label in
+their constructor (`MediaFileAction`, `ContactCategory`, `FriendRequestOutcome`,
+`PrivateKind`, `AutoDownloadLimit`, `ConversationCategory`, `AppLanguage`) now keep the
+raw Chinese text and translate it in a `title` / `label` getter.
+
+`android/i18n/english.json` (1826 entries) is the translation table; its keys are the
+Kotlin literal bodies, so the generated map has exactly the runtime keys.
+`android/scripts/i18n_translations.py` regenerates `i18n/EnglishStrings.kt` and refuses to
+write when a source key has no translation, a translation is blank or its placeholders
+differ (`--check` verifies the committed file). 234 entries are the iOS
+`Localizable.xcstrings` English strings verbatim; 17 entries are reached only through the
+enum raw labels, which a source scan cannot see.
+
+Tests: host-only `:app:testDebugUnitTest`
+[AppLanguageTest.kt](app/src/test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest.kt) 9 —
+default Chinese, `AppLanguage.of`, table lookup with fallback, placeholder order including
+`{10}`, malformed placeholders, table hygiene, no Chinese left in enum labels under
+English, and a source scan asserting that every `tr()` literal in `src/main/java` has an
+English entry (9 files / 64 tests in the task, passed 2026-12-21). `:app:compileDebugKotlin`,
+`:app:compileDebugUnitTestKotlin` and `:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL;
+`i18n_translations.py --check` passes; `check_feature_action_bindings.py` unchanged (21 with
+account, 37 without generation). Nothing here was run on a device: no locale switch on
+hardware, no screenshot and no English notification or background title is claimed.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -933,6 +970,11 @@ device and no online logout, route refresh or probe is claimed.
     `refresh_direct_profile` gated by `direct_profiles_match` and coverage / probe
     diagnostics; automatic route refresh on network change, `begin_saved_device`
     re-confirmation UI and any online logout remain open.
+
+20. **M20 - Interface language (host tests only):** `tr()` on every user-visible string
+    with a generated English table (1826 entries) and a Settings language switch
+    (跟随系统 / 简体中文 / English); device verification of the switch, a per-page review
+    of the English wording and locale-aware formatting remain open.
 
 ## Feasibility background
 

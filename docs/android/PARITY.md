@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」，界面语言见「31. 界面语言（跟随系统 / 简体中文 / English，宿主单测）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -83,7 +83,7 @@
 | ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
 | --- | --- | --- | --- |
 | A01 | 五个主标签：消息、通讯录、朋友圈、收藏、设置；[XiaoeMeiApp.swift](../../ios/App/XiaoeMeiApp.swift) `RootView` | 部分：消息、通讯录、云收藏/朋友圈读取、有限文字收藏新建与设置入口均已集成；采用页面导航，模块尚未全齐 | [ ] 五入口可达；各页状态保留、返回/深链/账号切换正确 |
-| A02 | 简中 / English / 跟随系统；主屏幕应用名称；同上与 [AppAppearance.swift](../../ios/App/AppAppearance.swift) | 未接入：界面大量硬编码中文 | [ ] 全页面、错误、通知、本机标题语言一致；重启保留 |
+| A02 | 简中 / English / 跟随系统；主屏幕应用名称；同上与 [AppAppearance.swift](../../ios/App/AppAppearance.swift) | 部分：`tr()` 覆盖 81 个文件 2200 处 / 1809 个键，生成英文表 1826 条，设置页语言切换（M20，宿主单测） | [ ] 全页面、错误、通知、本机标题语言一致；重启保留 |
 | A03 | 跟随系统、浅色/深色及外观面板；AppAppearance | 部分：SettingsScreen/AppPreferences已接主题/字号及错误存储类型回退；5项偏好测试已真机通过，真实多设备回归待验 | [ ] 外观即时应用；文字缩放、读屏、横竖屏与折叠屏可用 |
 | A04 | 直连发现、配对码刷新次数、可选 LAN 确认；[DirectPhoneSetup.swift](../../ios/App/DirectPhoneSetup.swift)、[NativePairingWindow.swift](../../ios/App/NativePairingWindow.swift)、[ConnectionSettingsUI.swift](../../ios/App/ConnectionSettingsUI.swift) | 部分：基本扫码 | [ ] 新码到期/刷新、扫描/批准/拒绝、LAN 开关、离开页面与锁屏取消 |
 | A05 | 本机授权状态读取、记住/删除、已保存设备重新确认；[AccountConnection.swift](../../ios/App/AccountConnection.swift)、ConnectionSettingsUI | 部分：saved_status / remember / forget 请求构造器已有，退出 / 移除时先 best-effort forget；Keystore 保存/恢复；设备确认错误只有提示，`begin_saved_device` 重新确认 UI 尚缺 | [ ] saved_status / remember / forget / begin_saved_device 完整 UI 与状态；失败不丢原授权 |
@@ -558,3 +558,19 @@ N01–N03 的验收框保持未勾选，待真机总验收阶段复验。
 **测试与证据**：宿主 [RouteBindingsTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest.kt) 7、[AccountLogoutJournalTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest.kt) 9、[AccountOperationsTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest.kt) 8，`:app:testDebugUnitTest` 8 个文件 55 项通过；2026-12-21 `:app:compileDebugKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。
 
 **未覆盖**：网络切换后的自动路由刷新、`saved_status` 状态展示与 `begin_saved_device` 重新确认 UI、`remember` 的显式入口、折叠群与通知策略联动；A05 / A06 / A07 / A08 / M05 / G06 的验收框保持未勾选，待真机总验收阶段复验。
+
+
+## 31. 2026-12-21 界面语言（跟随系统 / 简体中文 / English，宿主单测）
+
+本批对齐 A02。按用户要求本阶段不跑真机：语言切换只经过宿主单元测试与编译，没有在设备上切换语言或截图。
+
+- **取词**：`app/src/main/java` 下 81 个文件 2200 处展示文案改为 `tr()`（键为中文源文，1809 个不同键）；中文直接返回源文，英文查生成表，缺键回退中文；`{0}` 占位按参数下标替换，与语言无关，支持多位下标。
+- **入口与持久化**：设置页新增「语言」分段控件（跟随系统 / 简体中文 / English），`AppPreferences` 写 `language` 键，`MainActivity.onCreate` 在 `setContent` 前 `AppLocale.select(...)`；`tr` 读快照状态，切换后整树重组。`values-en/strings.xml` 的 `app_name` 为 LiteTalk，中文资源仍为 小而美。
+- **惰性化**：原先在类初始化时定死语言的 `const val` 提示改为 getter；7 个把展示文案放在构造参数里的枚举（`MediaFileAction`、`ContactCategory`、`FriendRequestOutcome`、`PrivateKind`、`AutoDownloadLimit`、`ConversationCategory`、`AppLanguage`）改为保存中文原文、在 `title` / `label` getter 里翻译。
+- **翻译表**：`android/i18n/english.json` 1826 条（键即 Kotlin 字面量原文，其中 234 条与 iOS `Localizable.xcstrings` 的英文一致，17 条只经枚举原文取用）；`android/scripts/i18n_translations.py` 生成 `EnglishStrings.kt`，缺译、空白译文或占位不一致时拒绝生成（`--check` 只校验）。
+
+**实现**：[AppLanguage.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/i18n/AppLanguage.kt)、[EnglishStrings.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/i18n/EnglishStrings.kt)（生成）、[AppPreferences.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/settings/AppPreferences.kt)、[SettingsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/settings/SettingsScreen.kt)、[MainActivity.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/MainActivity.kt)、[values-en/strings.xml](../../android/app/src/main/res/values-en/strings.xml)。
+
+**测试与证据**：宿主 [AppLanguageTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest.kt) 9 项（默认中文、`AppLanguage.of`、查表与回退、占位顺序含 `{10}`、畸形占位、译文表自检、英文下枚举文案无中文、扫描源码断言每个 `tr()` 键都有英文），`:app:testDebugUnitTest` 9 个文件 64 项通过；2026-12-21 `:app:compileDebugKotlin`、`:app:compileDebugUnitTestKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；`i18n_translations.py --check` 通过；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。**没有任何设备运行或在线验收**。
+
+**未覆盖**：设备上切换语言与截图核对、英文措辞逐页人工校对、系统通知与后台标题的英文、日期与数字等区域格式；A02 的验收框保持未勾选，待真机总验收阶段复验。
