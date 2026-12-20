@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTION" />
     <!-- 语音消息本地采集（AudioRecord）需要运行时授予；拒绝时仅禁用语音入口。 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- "离开后继续接收消息"的前台服务：仅用户在设置里显式开启后才启动；WAKE_LOCK 让轮询在熄屏后继续。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:name=".LiteTalkApplication"
@@ -27,6 +31,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".notify.ReceiveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the messaging session receiving after the user leaves the app, only when they turn the setting on" />
+        </service>
     </application>
 
 </manifest>

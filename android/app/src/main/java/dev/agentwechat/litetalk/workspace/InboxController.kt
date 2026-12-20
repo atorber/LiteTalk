@@ -60,6 +60,15 @@ import dev.agentwechat.litetalk.calls.CallActionLedger
 import dev.agentwechat.litetalk.calls.CallController
 import dev.agentwechat.litetalk.calls.CallHost
 import dev.agentwechat.litetalk.calls.PreferencesCallActionJournal
+import dev.agentwechat.litetalk.moments.MomentsInteractionsModel
+import dev.agentwechat.litetalk.moments.interactionSummary
+import dev.agentwechat.litetalk.notify.AlertDecision
+import dev.agentwechat.litetalk.notify.AlertEntry
+import dev.agentwechat.litetalk.notify.AlertKey
+import dev.agentwechat.litetalk.notify.AlertSkip
+import dev.agentwechat.litetalk.notify.MessageAlerts
+import dev.agentwechat.litetalk.notify.MessageNotifier
+import dev.agentwechat.litetalk.notify.ReceiveService
 import dev.agentwechat.litetalk.privatechat.PrivateConversationHost
 import dev.agentwechat.litetalk.privatechat.PrivateEnvelopeRow
 import dev.agentwechat.litetalk.privatechat.PrivateVault
@@ -150,6 +159,15 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     /** 媒体发送独立于文字发送的忙碌位：附件大文件耗时，不该锁住文字通道。 */
     var mediaSending by mutableStateOf(false)
         private set
+    /** 界面是否可见；不可见时（后台收信开启）新消息改发系统通知。随可见的壳层一起创建，默认可见。 */
+    var appVisible by mutableStateOf(true)
+        private set
+    // 本轮接收（自 restore 起）可提醒的入站行：追平后才判定一次，判过的键不再提醒。
+    private val alertCandidates = ArrayList<AlertEntry>()
+    private val alertedKeys = HashSet<AlertKey>()
+    private var alertStartMillis = 0L
+    private var lastMomentsSyncMillis = 0L
+    private var interactionsRef: MomentsInteractionsController? = null
 
     /** 当前会话处于私密模式（本机标记）时为 true；私密会话页替代普通聊天页，信封只能在那里解密。 */
     var privateMode by mutableStateOf(false)
@@ -288,6 +306,29 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (!value) pause() else restore()
     }
 
+    /**
+     * 界面可见性，独立于前后台，返回此刻是否保持前台同步。后台收信开启且已连接时，界面不可见
+     * 就请求前台服务并保持同步，新消息改发系统通知；回到界面时停掉服务，恢复应用内提醒。
+     * 用户在常驻通知上停止过之后，这次离开界面不再自动重启；回到界面即解除。
+     */
+    fun onAppVisibilityChanged(value: Boolean): Boolean {
+        if (disposed) return false
+        appVisible = value
+        if (value) {
+            ReceiveService.resumeStopped()
+            ReceiveService.stop(app)
+        }
+        val keep = !value && wantsBackgroundReceive()
+        if (keep) ReceiveService.start(app, saved.account)
+        val active = value || keep || ReceiveService.running
+        setForeground(active)
+        return active
+    }
+
+    private fun wantsBackgroundReceive(): Boolean =
+        AppPreferences(app).backgroundReceive(saved.account) && MessageNotifier.allowed(app) &&
+            !ReceiveService.stoppedByUser && state is InboxState.Connected
+
     fun restore() {
         val keepList = keepListOnFailure
         keepListOnFailure = false
@@ -296,6 +337,9 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (operation?.isActive == true) return
         retire()
         val ticket = generation
+        alertCandidates.clear()
+        alertedKeys.clear()
+        alertStartMillis = System.currentTimeMillis()
         state = InboxState.Restoring(saved.account)
         operation = scope.launch {
             var session: RustSession? = null
@@ -324,6 +368,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                             require(reply.optString("kind") == "page")
                             val page = reply.getJSONObject("page")
                             withContext(Dispatchers.IO) { store.applyPage(page, before) }
+                            collectAlertCandidates(page)
                             callEvents = page.optJSONArray("callEvents")
                             transport = reply.optString("syncTransport").ifEmpty { null }
                             more = page.optBoolean("hasMore")
@@ -334,6 +379,11 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                         callEvents?.let { callController.applyCallEvents(it) }
                         state = InboxState.Connected(saved.account, threads, more, transport)
                         publishLocal()
+                        if (!more) {
+                            // 追平后才提醒（与 iOS 相同）：仍在追历史消息时这一批静默。
+                            deliverAlerts()
+                            syncMomentsInBackground()
+                        }
                         if (!preferencesLoaded) {
                             preferencesLoaded = true
                             loadThreadPreferences(onlyUnknown = false)
@@ -351,7 +401,9 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                         // （约每 3 秒一次）不重复批量，避免重试风暴。
                         loadDirectoryMetadata(force = pulled)
                         if (pulled) loadThreadPreferences(onlyUnknown = true)
-                        if (withTimeoutOrNull(SYNC_INTERVAL_MS) { refreshRequests.receive() } != null) {
+                        // 界面可见时约 3 秒一轮；后台收信时放慢到 15 秒，靠前台服务与唤醒锁持续运行。
+                        val interval = if (appVisible) SYNC_INTERVAL_MS else BACKGROUND_SYNC_INTERVAL_MS
+                        if (withTimeoutOrNull(interval) { refreshRequests.receive() } != null) {
                             refreshing = true
                             refreshRequested = true
                         }
@@ -363,6 +415,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 if (generation == ticket) {
                     canSend = false
                     refreshing = false
+                    ReceiveService.stop(app)
                     val text = failureText(failure)
                     if (keepList && threads.isNotEmpty()) {
                         // 下拉刷新失败：保留旧列表，只给出可重试的错误行。
@@ -566,6 +619,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
 
     fun openThread(id: String, target: String? = null) {
         val selection = ++selectionRevision
+        MessageNotifier.cancelMessage(app, id)
         prefetchJob?.cancel(); prefetchJob = null
         scope.launch {
             if (!withContext(Dispatchers.IO) { store.canMessage(id) } && threads.none { it.id == id }) return@launch
@@ -1042,7 +1096,8 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                     withContext(Dispatchers.IO) { runCatching { block(store) }.getOrNull() }
             },
             scope = scope,
-        )
+            onFresh = ::deliverMomentsNotice,
+        ).also { interactionsRef = it }
 
     /**
      * 「分享名片」的本地候选：只列协议允许作为名片目标的 ordinary 联系人。
@@ -1813,10 +1868,90 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     fun dispose() {
         if (disposed) return
         disposed = true
+        ReceiveService.stop(app)
         retire()
         scope.cancel()
         draftWrites.close()
     }
+    /** 收集本轮接收里可提醒的入站行；判过一次的键不再提醒（与 iOS 的 known 集合一致）。 */
+    private fun collectAlertCandidates(page: JSONObject) {
+        val rows = page.optJSONArray("messages") ?: return
+        for (index in 0 until rows.length()) {
+            val row = rows.optJSONObject(index) ?: continue
+            val entry = MessageAlerts.candidate(row) ?: continue
+            if (entry.key in alertedKeys) continue
+            alertCandidates.add(entry)
+        }
+    }
+
+    /**
+     * 追平后判定一次（对应 iOS newestForegroundChatAlert）：界面可见时由应用内提示负责，
+     * 这里只在后台收信时发系统通知；被跳过的键不再重试，避免迟到的提醒。
+     */
+    private suspend fun deliverAlerts() {
+        val candidates = ArrayList(alertCandidates)
+        alertCandidates.clear()
+        if (candidates.isEmpty()) return
+        candidates.forEach { alertedKeys.add(it.key) }
+        while (alertedKeys.size > 512) alertedKeys.remove(alertedKeys.first())
+        if (appVisible || !MessageNotifier.allowed(app) || !AppPreferences(app).backgroundReceive(saved.account)) return
+        // 已读水位与会话可达性都是本机数据库读取，放到 IO 线程后再判定。
+        val (unread, unreachable) = withContext(Dispatchers.IO) {
+            val unread = HashSet<AlertKey>()
+            val unreachable = HashSet<AlertKey>()
+            for (entry in candidates) {
+                if (entry.timestampMillis > store.readCutoff(entry.key.threadID) * 1000L) unread.add(entry.key)
+                if (entry.key.threadID == saved.account || !store.canMessage(entry.key.threadID)) unreachable.add(entry.key)
+            }
+            unread to unreachable
+        }
+        val decision = MessageAlerts.decide(candidates, alertStartMillis, System.currentTimeMillis(), unread) { key ->
+            when {
+                preferenceEntries[key.threadID]?.muted == true -> AlertSkip.MUTED
+                selectedThread == key.threadID -> AlertSkip.READING
+                key in unreachable -> AlertSkip.UNAVAILABLE
+                else -> null
+            }
+        }
+        val key = (decision as? AlertDecision.Show)?.key ?: return
+        val (title, body) = MessageAlerts.messageText(
+            threads.firstOrNull { it.id == key.threadID }?.title, key.threadID, appName(),
+        )
+        MessageNotifier.notifyMessage(app, key.threadID, title, body)
+    }
+
+    private fun appName(): String = app.applicationInfo.loadLabel(app.packageManager).toString()
+
+    /** 后台期间每分钟同步一次朋友圈互动；新到的互动由 [deliverMomentsNotice] 提醒。 */
+    private fun syncMomentsInBackground() {
+        val now = System.currentTimeMillis()
+        if (appVisible || now - lastMomentsSyncMillis < 60_000L) return
+        lastMomentsSyncMillis = now
+        interactionsRef?.sync()
+    }
+
+    private fun deliverMomentsNotice(items: List<MomentsInteractionsModel.Interaction>) {
+        if (items.isEmpty() || appVisible || !MessageNotifier.allowed(app) ||
+            !AppPreferences(app).backgroundReceive(saved.account)
+        ) {
+            return
+        }
+        val first = items.first()
+        val author = threads.firstOrNull { it.id == first.fromUsername }?.title?.takeIf { it != first.fromUsername }
+            ?: first.fromNickname.ifBlank { first.fromUsername }
+        val summary = interactionSummary(first)
+        val title: String
+        val body: String
+        if (items.size == 1) {
+            title = author
+            body = if (first.kind == 2 && first.content.isNotEmpty()) summary + first.content else summary
+        } else {
+            title = "朋友圈新互动"
+            body = author + " 等 " + items.size + " 条新互动消息"
+        }
+        MessageNotifier.notifyMoments(app, title, body)
+    }
+
     private fun retire() {
         generation++
         nativeGeneration = 0L
@@ -1856,6 +1991,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
 private const val MESSAGE_WINDOW_LIMIT = 1000
 private const val HISTORY_WINDOW_NOTICE = "当前最多显示最近 1000 条消息；更早记录请使用本机搜索查找。"
 private const val SYNC_INTERVAL_MS = 3_000L
+private const val BACKGROUND_SYNC_INTERVAL_MS = 15_000L
 private const val PREFERENCE_LOAD_LIMIT = 60
 private const val PREFERENCE_LOAD_INTERVAL_MS = 150L
 private const val PREFETCH_SEEN_LIMIT = 512

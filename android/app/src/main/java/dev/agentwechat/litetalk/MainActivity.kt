@@ -1,6 +1,9 @@
 package dev.agentwechat.litetalk
 
+import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
@@ -22,6 +25,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,11 +39,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.agentwechat.litetalk.login.LoginScreen
+import dev.agentwechat.litetalk.notify.MessageNotifier
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.settings.AccountsScreen
+import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.SettingsScreen
 import dev.agentwechat.litetalk.workspace.DeveloperSelfCheck
 import dev.agentwechat.litetalk.workspace.RouteStore
@@ -52,19 +61,31 @@ import kotlinx.coroutines.withContext
 
 /** 登录入口；有已保存账号时直接进入五栏 [WorkspaceShell]（原生的开发者自检已移到设置标签）。 */
 class MainActivity : FragmentActivity() {
+    /** 从通知点进来时要打开的会话；壳层取走后清空，避免旋转或返回后重复打开。 */
+    private var pendingThread by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consumeThread(intent)
+        addOnNewIntentListener { incoming -> consumeThread(incoming) }
         enableEdgeToEdge()
         setContent {
             PyTheme {
-                HomeScreen()
+                HomeScreen(pendingThread = pendingThread, onThreadHandled = { pendingThread = null })
             }
         }
+    }
+
+    private fun consumeThread(incoming: Intent?) {
+        val source = incoming ?: return
+        val thread = source.getStringExtra(MessageNotifier.EXTRA_THREAD)?.takeIf { it.isNotBlank() } ?: return
+        source.removeExtra(MessageNotifier.EXTRA_THREAD)
+        pendingThread = thread
     }
 }
 
 @Composable
-private fun HomeScreen() {
+private fun HomeScreen(pendingThread: String?, onThreadHandled: () -> Unit) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var selected by remember { mutableStateOf<SavedAccount?>(null) }
@@ -76,12 +97,30 @@ private fun HomeScreen() {
     }
 
     val current = selected
+    // 开启了后台收信的账号：「返回」离开工作区时退到后台而不是销毁会话，
+    // 否则返回键会连同控制器一起停掉后台接收。
+    val activity = context as? Activity
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val shellPreferences = remember { AppPreferences(context) }
+    var keepAfterBack by remember(current) { mutableStateOf(false) }
+    DisposableEffect(current, lifecycle) {
+        fun refreshKeep() {
+            keepAfterBack = current != null && shellPreferences.backgroundReceive(current.account)
+        }
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) refreshKeep() }
+        lifecycle.addObserver(observer)
+        refreshKeep()
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    BackHandler(enabled = keepAfterBack) { activity?.moveTaskToBack(true) }
     if (current != null && !chooser && !settings && !accounts) {
         // 壳层自带 Scaffold / 系统栏处理，这里不再套一层 Scaffold 的 insets。
         WorkspaceShell(
             saved = current,
             modifier = Modifier.fillMaxSize(),
             onSwitchAccount = { chooser = true },
+            pendingThread = pendingThread,
+            onThreadHandled = onThreadHandled,
         )
         return
     }

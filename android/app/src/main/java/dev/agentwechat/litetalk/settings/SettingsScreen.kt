@@ -5,8 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -46,6 +49,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.agentwechat.litetalk.BuildConfig
+import dev.agentwechat.litetalk.notify.MessageNotifier
+import dev.agentwechat.litetalk.notify.ReceiveService
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyGroupedCard
 import dev.agentwechat.litetalk.pyui.PyIcons
@@ -54,6 +59,7 @@ import dev.agentwechat.litetalk.pyui.PyLargeTitle
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySectionHeader
 import dev.agentwechat.litetalk.pyui.PySegmentedControl
+import dev.agentwechat.litetalk.pyui.PySwitch
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.workspace.RouteStore
 import dev.agentwechat.litetalk.workspace.SavedAccount
@@ -84,6 +90,7 @@ internal fun SettingsScreen(
     var microphone by remember { mutableStateOf("") }
     var camera by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf<String?>(null) }
+    var backgroundReceive by remember { mutableStateOf(false) }
     RefreshOnResume {
         val accounts = runCatching { RouteStore.accepted(context) }.getOrNull()
         savedCount = accounts?.size
@@ -92,6 +99,7 @@ internal fun SettingsScreen(
         autoDownloadAccount = resolved
         autoDownloadBytes = if (resolved != null) preferences.autoDownloadMaxBytes(resolved) else 0L
         notifications = NotificationManagerCompat.from(context).areNotificationsEnabled()
+        backgroundReceive = resolved != null && preferences.backgroundReceive(resolved)
         microphone = permissionTitle(context, Manifest.permission.RECORD_AUDIO)
         camera = permissionTitle(context, Manifest.permission.CAMERA)
     }
@@ -207,6 +215,34 @@ internal fun SettingsScreen(
                     }
                 }
             }
+            SettingsSection(
+                "后台收信",
+                footer = "开启后离开界面仍保持连接并收取新消息，耗电会增加；常驻通知里可随时「停止接收」。",
+            ) {
+                val notificationRequest = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+                PySwitch(
+                    checked = account != null && backgroundReceive,
+                    onCheckedChange = { value ->
+                        val target = account ?: return@PySwitch
+                        if (value && !MessageNotifier.allowed(context)) {
+                            notificationRequest.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            notice = "请先允许通知，再开启后台收信。"
+                            return@PySwitch
+                        }
+                        preferences.setBackgroundReceive(target, value)
+                        backgroundReceive = preferences.backgroundReceive(target)
+                        if (!value) ReceiveService.stop(context)
+                        if (value) requestIgnoringBatteryOptimizations(context)
+                    },
+                    label = "离开后继续接收消息",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                )
+                if (account != null && backgroundReceive) {
+                    StatusRow("前台服务", if (ReceiveService.running) "正在接收" else "离开界面后启动")
+                }
+            }
             SettingsSection("系统权限", footer = "权限允许后，仍需相应功能支持才能使用。") {
                 StatusRow("通知", if (notifications) "系统已允许" else "系统未允许")
                 PyRowDivider()
@@ -289,6 +325,17 @@ private fun ChoiceRow(title: String, selected: Boolean, onClick: () -> Unit) {
         Text(title, style = PyTheme.type.body, color = colors.primaryText, modifier = Modifier.weight(1f))
         if (selected) Icon(PyIcons.check, contentDescription = "已选择", tint = colors.accent, modifier = Modifier.size(18.dp))
     }
+}
+
+/** 直接请求把本应用加入电池优化白名单；失败则静默（系统可能禁止该跳转）。 */
+private fun requestIgnoringBatteryOptimizations(context: Context) {
+    val power = context.getSystemService(PowerManager::class.java) ?: return
+    if (power.isIgnoringBatteryOptimizations(context.packageName)) return
+    val intent = Intent(
+        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+        Uri.parse("package:" + context.packageName),
+    )
+    runCatching { context.startActivity(intent) }
 }
 
 @Composable

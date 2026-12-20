@@ -68,6 +68,15 @@ internal class AppPreferences(context: Context) {
         storage.edit().putLong("auto_download_max_bytes.$account", AutoDownloadPolicy.clamp(bytes)).apply()
     }
 
+    /** "离开后继续接收消息"：按账号保存，默认关闭。 */
+    fun backgroundReceive(account: String): Boolean =
+        validAccount(account) && storage.getBoolean("background_receive.$account", false)
+
+    fun setBackgroundReceive(account: String, enabled: Boolean) {
+        if (!validAccount(account)) return
+        storage.edit().putBoolean("background_receive.$account", enabled).apply()
+    }
+
     // 账号来自 RouteStore 的 [A-Za-z0-9_.-]{1,128}；越界输入不写、只读默认值。
     private fun validAccount(account: String): Boolean =
         account.isNotEmpty() && account.length <= 128 && account.none { it == '\n' || it == '\u0000' }

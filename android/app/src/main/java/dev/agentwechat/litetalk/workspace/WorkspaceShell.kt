@@ -61,6 +61,7 @@ import dev.agentwechat.litetalk.favorites.CloudFavoritesScreen
 import dev.agentwechat.litetalk.moments.MomentsPublishTransport
 import dev.agentwechat.litetalk.moments.MomentsScreen
 import dev.agentwechat.litetalk.native.XmNative
+import dev.agentwechat.litetalk.notify.ReceiveService
 import dev.agentwechat.litetalk.pyui.LocalPyAvatarLoader
 import dev.agentwechat.litetalk.pyui.PyEmptyState
 import dev.agentwechat.litetalk.pyui.PyGroupedCard
@@ -94,6 +95,9 @@ internal fun WorkspaceShell(
     saved: SavedAccount,
     modifier: Modifier = Modifier,
     onSwitchAccount: () -> Unit = {},
+    /** 从通知点进来要打开的会话；打开后由 [onThreadHandled] 清掉，避免重复打开。 */
+    pendingThread: String? = null,
+    onThreadHandled: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val controller = remember(saved.account) { InboxController(context, saved) }
@@ -105,20 +109,19 @@ internal fun WorkspaceShell(
     LaunchedEffect(interactions) { interactions.start() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var active by remember { mutableStateOf(false) }
+    val keyguard = context.getSystemService(KeyguardManager::class.java)
+    // 界面可见性与前后台收信分开：后台收信开启且前台服务在跑时，离开界面仍保持同步，
+    // 新消息改由系统通知提醒；服务被停掉时立即回到普通前后台行为。
+    fun updateForeground() {
+        val visible = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !keyguard.isKeyguardLocked
+        // 前台与否由控制器统一决定：可见、或后台收信请求已发出、或前台服务仍在运行，都保持同步。
+        active = controller.onAppVisibilityChanged(visible)
+    }
+    LaunchedEffect(ReceiveService.running, ReceiveService.stoppedByUser, controller) { updateForeground() }
     DisposableEffect(controller, lifecycle) {
-        val keyguard = context.getSystemService(KeyguardManager::class.java)
-        fun updateForeground() {
-            active = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !keyguard.isKeyguardLocked
-            controller.setForeground(active)
-        }
         val observer = LifecycleEventObserver { _, _ -> updateForeground() }
         val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                    active = false
-                    controller.setForeground(false)
-                } else updateForeground()
-            }
+            override fun onReceive(context: Context?, intent: Intent?) = updateForeground()
         }
         ContextCompat.registerReceiver(
             context, receiver,
@@ -140,6 +143,12 @@ internal fun WorkspaceShell(
     }
 
     var tab by remember(saved.account) { mutableStateOf(WorkspaceTab.Messages) }
+    LaunchedEffect(pendingThread) {
+        val thread = pendingThread?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        controller.openThread(thread)
+        tab = WorkspaceTab.Messages
+        onThreadHandled()
+    }
     var unreadJumpTick by remember(saved.account) { mutableStateOf(0) }
     val state = controller.state
     val colors = PyTheme.colors

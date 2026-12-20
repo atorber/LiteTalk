@@ -28,6 +28,8 @@ internal class MomentsInteractionsController(
     private val host: MomentsInteractionsHost,
     private val scope: CoroutineScope,
     private val nowSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
+    /** 本次同步新到、且计入未读的互动（不含自己产生的），提交台账成功后才回调。 */
+    private val onFresh: (List<MomentsInteractionsModel.Interaction>) -> Unit = {},
 ) {
     internal var state by mutableStateOf(MomentsInteractionsModel.State(null, emptyList(), emptySet(), 0, emptySet()))
         private set
@@ -92,6 +94,11 @@ internal class MomentsInteractionsController(
                 if (!commit(merged)) { message = "朋友圈互动及同步进度未保存，稍后重试。"; return@launch }
                 state = merged
                 message = null
+                val priorIds = prior.interactions.mapTo(HashSet()) { it.id }
+                val fresh = parsed.interactions.filter {
+                    it.id !in priorIds && it.fromUsername != host.account && it.id in merged.unreadIds
+                }
+                if (fresh.isNotEmpty()) onFresh(fresh)
             } finally {
                 syncing = false
             }
