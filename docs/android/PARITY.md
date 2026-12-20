@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -174,7 +174,7 @@
 | P02 | SQLite + 密封本机留存、500 活跃窗口、本机删除/核验；MomentsPanel、MomentsModel、SQLiteInbox | 未接入 | [ ] 账号隔离、重启/离线查看；本机删除不触发云端删除 |
 | P03 | 九宫格/展开全部、大图/视频/相册保存、WXGF/GIF/WebP/ISAAC64；[MomentsMedia.swift](../../ios/App/MomentsMedia.swift) | 未接入；通用 WXGF still 基础可复用 | [ ] 原件解密/校验、并发取消；解码失败不显示假成功 |
 | P04 | 网页/文章、视频号视频/直播、音乐/听一听、小程序/LiteApp 多类型解析与发布卡片；MomentsModel、MomentsPanel、[MomentsComposer.swift](../../ios/App/MomentsComposer.swift) | 部分：Moments分享/位置等元数据文字已有，离线模型测试覆盖部分类型；打开/播放/发布及全contentStyle未齐 | [ ] 每种 contentStyle 分别对照 fixture/真机；可解析卡片不等于可运行所有目标 |
-| P05 | 点赞/取消赞、评论/回复、删本人评论、删本人动态并保留标注副本；MomentsPanel、NativeWorkspace、Rust moments | 未接入 | [ ] 权属/状态回读、部分失败、提交后离线与重复点击；与官方客户端对照 |
+| P05 | 点赞/取消赞、评论/回复、删本人评论、删本人动态并保留标注副本；MomentsPanel、NativeWorkspace、Rust moments | 部分：详情页已接 version 门控的点赞/取消赞、评论/回复、删本人评论、删本人动态；未确认结果锁定编辑并要求重读详情，不自动重试；新增 16+3 项请求/状态测试，但按当前指示只编译未真机，在线投递未验 | [ ] 权属/状态回读、部分失败、提交后离线与重复点击；与官方客户端对照 |
 | P06 | 纯文、1–9 图、单视频发表、朋友/仅自己可见；MomentsComposer | 未接入 | [ ] 图片顺序/视频封面/文本编码/可见性正确；取消与发布待核对锁不误解锁 |
 | P07 | 互动收件箱、未读与全部已读/清空；MomentsPanel `MomentsInteractionsPanel`、NativeWorkspace | 未接入 | [ ] 点赞/评论事件增量不重复提醒；可定位详情，清空只按本机语义 |
 
@@ -340,3 +340,15 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 - 实现：[GroupManagementRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/GroupManagementRequests.kt)、[GroupManagementDialog.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/GroupManagementDialog.kt)、[ContactWriteRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactWriteRequests.kt)、[ContactWriteDialogs.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactWriteDialogs.kt)、[ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt)、[ContactsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactsScreen.kt)。
 - 测试与证据：2026-12-20 在 Samsung RFCW70RX3VA / Android 16 上实际执行 `assembleDebug`、`assembleDebugAndroidTest` 成功；35 套非 Compose 376 项一次 `am instrument` 通过；`ContactWriteDialogsTest` 2 项另有前台单独通过记录。设备重新连接后，`PyPrimitivesTest` 19 项也完成了本轮复跑并全部通过，但证据是**按方法分段**而非一次连续运行：5 项组前 4 项通过后第 5 项挂起，该第 5 项单独通过；其余 14 项单方法运行中 11 项直接通过，3 项因 30 s 息屏超时，`svc power stayon usb` 后重跑通过。合并的 Compose 分组运行在本机会挂起。新增 [GroupManagementRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/contacts/GroupManagementRequestsTest.kt) 16 项、[ContactWriteRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/contacts/ContactWriteRequestsTest.kt) 12 项、[ContactWriteDialogsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/contacts/ContactWriteDialogsTest.kt) 2 项，[FeatureRequestBindingTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/FeatureRequestBindingTest.kt) 15 项（+3）。`check_feature_action_bindings.py` 输出 21 个带 account 动作、37 个不带 generation 动作。
 - 边界：没有在线群或联系人写验收；没有验证权限变更、服务端读回、退群投递、朋友圈权限组合、二维码过期/保存、标签浏览/成员归属补全或删除好友后的本机历史语义。请求构造与 UI 锁态测试不能视为端到端完成；相关验收框保持未勾选。
+
+## 18. 2026-12-20 朋友圈互动写入（请求/UI 层）
+
+本轮在合并后的 `main` 上接入朋友圈详情页的互动写入，仍复用共享 Rust 的 `moments_submit` / `moments_forget`，**没有新增 Rust 协议实现，也没有在线投递或服务端回读验收**。按用户当前指示，全部功能对齐前不做真机测试，本节只有编译证据。
+
+- 协议形状：intent 逐键对齐 [moments.rs](../../rust/crates/protocol-bridge/src/moments.rs) 的 `Intent`（`account`/`operation`/`post`/`version`/`kind`/`content`/`comment`/`reply_comment_id`/`reply_comment_id2`/`reply_username`），可选键一律显式写 `null`；`generation` 仍由 `InboxController.bindFeatureRequest` 注入，`account` 只写在 intent 里。
+- 版本门控：每次写入使用刚读取详情的 `version`（64 位小写十六进制）和新的小写 UUID operation；详情重读成功后才解除锁定，写入期间禁止读取与第二次写入。
+- 交互约束：仅在服务端报告 `liked=false` 时提供点赞、`liked=true` 时提供取消赞，`liked=null` 时两者都拒绝并提示重读详情；评论正文按 UTF-8 字节校验 2000 上限；回复目标必须按 (`username`,`id`,`id2`) 在当前详情里唯一定位，缺编号或无 id2 规范串时禁用；删除评论限本人评论或本人动态下的评论，删除动态限本人。
+- 结果语义：只有回执 `status=accepted` 才应用返回的快照/单条并解锁；`not_submitted` / `needs_review` / `rejected` / `approval_required` / 回执不匹配/畸形/异常一律锁定编辑并提示重新读取详情，不自动重试。后台或关闭详情打断写入时同样锁定并提示结果未知，绝不重发。`delete_post` 接受后从本地列表移除该动态并关闭详情。
+- 实现：[MomentsWriteRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsWriteRequests.kt)、[MomentsWritePanel.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsWritePanel.kt)、[MomentsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsScreen.kt)、[MomentsModel.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsModel.kt)。
+- 测试与证据：新增 [MomentsWriteRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/moments/MomentsWriteRequestsTest.kt) 16 项、[MomentsModelTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MomentsModelTest.kt) 17 项（+3）。2026-12-20 本机实际执行 `./gradlew :app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` 均 BUILD SUCCESSFUL，`check_feature_action_bindings.py` 仍输出 21 个带 account 动作、37 个不带 generation 动作。**这些测试尚未在设备上运行**，不能替代 instrument 记录。
+- 边界：未做发布（纯文/1–9 图/单视频、可见性、位置、媒体上传）与互动收件箱（通知增量、未读、全部已读/清空）；`moments_forget` 只有构造器、没有 UI 入口。P06、P07 仍为未接入，P05 的验收框保持未勾选。

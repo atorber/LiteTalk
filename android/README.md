@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes
 
 Updated 2026-12-20. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -29,6 +29,15 @@ announcement / remark, invite or remove members, saved-to-contacts, QR view, lea
 and contact-detail dialogs for remark, Moments privacy and contact removal. These
 cover request construction and UI state machines only; online delivery is not
 verified (see PARITY section 17).
+
+M7 adds versioned Moments interaction writes: like/unlike, comment and reply,
+delete own comment and delete own post, each gated on the version of a freshly
+read detail and locked for a fresh read after any unconfirmed outcome (see
+PARITY section 18). Publishing a post and the interaction inbox are still open.
+
+Per the current instruction to defer hardware testing until every feature is
+aligned, M7's tests are only compiled so far: no device run and no online
+Moments delivery is claimed.
 
 `assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
 current `androidTest` source tree (37 suites, 397 tests) has at least one
@@ -358,6 +367,36 @@ change, server readback, group leave delivery, privacy-setting combination, QR
 expiry/save, contact label browse/completion or contact-delete local-history
 semantics is claimed. All acceptance boxes remain unchecked.
 
+## M7 — Moments interaction writes (request/UI level)
+
+The Moments detail now carries a write panel next to the read actions. Every
+write echoes the `version` of the detail that was just read, plus a fresh
+lowercase UUID operation, into a `moments_submit` intent
+(`like` / `unlike` / `comment` / `delete_comment` / `delete_post`). The panel
+only offers like when `liked` is `false`, unlike when it is `true`, and refuses
+both when the service did not report a like state, because the core rejects a
+mismatched like state instead of guessing.
+
+Replies carry the target's `username`, `id` and `id2` verbatim and are only
+offered when that triple still identifies exactly one comment in the loaded
+detail; a comment without any id cannot be replied to. Deletion is limited to
+own comments (or any comment under an own post) and own posts.
+
+`accepted` applies the returned snapshot/post and unlocks editing. Anything
+else - `not_submitted`, `needs_review`, `rejected`, an `approval_required`
+envelope, a mismatched or malformed reply, or an exception - locks the panel
+and asks for a fresh detail read; the app never retries on its own. A write
+interrupted by backgrounding or closing the detail also locks and reports an
+unknown result instead of resubmitting.
+
+Files: [MomentsWriteRequests.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsWriteRequests.kt), [MomentsWritePanel.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsWritePanel.kt), plus [MomentsScreen.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsScreen.kt) and [MomentsModel.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsModel.kt) for the new comment/post fields and the state lock.
+New tests: moments/MomentsWriteRequestsTest (16) and MomentsModelTest (17, +3).
+They compile; they have not been run on a device yet.
+
+Not implemented in this batch: publishing (text/images/video, visibility,
+location and media upload) and the interaction inbox with unread/read
+marking. `moments_forget` has a constructor but no UI entry.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -377,6 +416,10 @@ semantics is claimed. All acceptance boxes remain unchecked.
 6. **M6 — group management and contact writes (request level):** bounded
    group-management and contact-write dialogs exist with device-passed request
    and UI-guard tests; no online group or contact mutation is verified.
+7. **M7 - Moments interaction writes (request level):** versioned like/unlike,
+   comment/reply, delete-comment and delete-post writes with a lock-on-uncertain
+   state machine; compile-only tests so far. Publishing and the interaction
+   inbox remain open.
 
 ## Feasibility background
 
