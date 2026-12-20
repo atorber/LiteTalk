@@ -49,6 +49,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import dev.agentwechat.litetalk.chat.FavoriteTarget
+import dev.agentwechat.litetalk.native.FavoriteAssetReader
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -74,6 +78,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
@@ -92,13 +98,15 @@ internal fun CloudFavoritesScreen(
     account: String,
     call: suspend (JSONObject) -> JSONObject,
     onBack: (() -> Unit)? = null,
+    uploadNote: (suspend (JSONObject) -> JSONObject?)? = null,
+    readAsset: (suspend (JSONObject, FavoriteAsset, (Float) -> Unit) -> FavoriteAssetReader.Result)? = null,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
     val latestCall by rememberUpdatedState(call)
     val state = remember(account) { FavoritesReadState(account) }
     val context = LocalContext.current
-    val creator = remember(account) { FavoriteTextCreator(account, PreferencesFavoriteCreateJournal(context, account)) }
+    val creator = remember(account) { FavoriteCreator(account, PreferencesFavoriteCreateJournal(context, account)) }
     var creating by remember(account) { mutableStateOf(false) }
     var draft by remember(account) { mutableStateOf(if (creator.phase == "accepted") "" else creator.entry?.optJSONObject("payload")?.optString("text").orEmpty()) }
     var query by remember(account) { mutableStateOf("") }
@@ -111,6 +119,20 @@ internal fun CloudFavoritesScreen(
     var confirmingDelete by remember(account, state.selectedId) { mutableStateOf(false) }
     var editText by remember(account, state.selectedId) { mutableStateOf("") }
     var editTags by remember(account, state.selectedId) { mutableStateOf("") }
+    // 二级面板与管理动作的附加状态；随收藏编号切换重置。
+    var catalogOpen by remember(account) { mutableStateOf(false) }
+    var batchOpen by remember(account) { mutableStateOf(false) }
+    var linkOpen by remember(account) { mutableStateOf(false) }
+    var noteDraft by remember(account, state.selectedId) { mutableStateOf<FavoriteNoteDraft?>(null) }
+    var noteLoading by remember(account, state.selectedId) { mutableStateOf(false) }
+    var noteReadError by remember(account, state.selectedId) { mutableStateOf<String?>(null) }
+    var editingLink by remember(account, state.selectedId) { mutableStateOf(false) }
+    var editLinkTitle by remember(account, state.selectedId) { mutableStateOf("") }
+    var editLinkAddress by remember(account, state.selectedId) { mutableStateOf("") }
+    var pendingExport by remember(account, state.selectedId) { mutableStateOf<FavoriteAsset?>(null) }
+    var exporting by remember(account, state.selectedId) { mutableStateOf(false) }
+    var exportNotice by remember(account, state.selectedId) { mutableStateOf<String?>(null) }
+    var tagIndex by remember(account) { mutableStateOf<Map<Long, List<String>>>(emptyMap()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(state, creator, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -127,13 +149,100 @@ internal fun CloudFavoritesScreen(
         onDispose { lifecycle.removeObserver(observer); state.cancel(); creator.setForeground(false) }
     }
     LaunchedEffect(state) { state.loadPage(scope, { latestCall(it) }, reset = true) }
+    val resolver = context.contentResolver
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { destination ->
+        val asset = pendingExport
+        val reader = readAsset
+        val record = state.detail?.record
+        pendingExport = null
+        if (destination == null || asset == null || reader == null || record == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            exporting = true
+            exportNotice = null
+            var downloaded: FavoriteAssetReader.Result? = null
+            try {
+                val ready = reader(record, asset) { }
+                downloaded = ready
+                withContext(Dispatchers.IO) {
+                    val output = resolver.openOutputStream(destination, "w") ?: throw IllegalStateException("无法写入所选位置")
+                    output.use { stream -> ready.file.inputStream().use { input -> input.copyTo(stream, 64 * 1024) } }
+                }
+                exportNotice = "已导出 " + asset.suggestedName + "（" + ready.bytes + " 字节）。"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                runCatching { android.provider.DocumentsContract.deleteDocument(resolver, destination) }
+                exportNotice = "导出失败：" + (error.message ?: "未知错误")
+            } finally {
+                downloaded?.close()
+                exporting = false
+            }
+        }
+    }
+    // 标签索引补全：只为尚未带标签的未删行请求，每批最多 20 条；命中后参与筛选与搜索。
+    LaunchedEffect(state.rows.size, state.pages.size) {
+        val pendingRows = state.rows.values.filter { it.tags == null && !it.deleted }
+        for (chunk in pendingRows.chunked(FavoriteTagIndex.MAX_TARGETS)) {
+            try {
+                val reply = latestCall(FavoriteTagIndex.request(account, chunk.map { FavoriteTarget(it.id, it.sequence) }))
+                val parsed = FavoriteTagIndex.parse(reply, account)
+                val merged = tagIndex.toMutableMap()
+                parsed.forEach { (id, tags) -> if (tags != null) merged[id] = tags }
+                tagIndex = merged
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                break
+            }
+        }
+    }
+    fun startNoteEdit() {
+        val detail = state.detail ?: return
+        val reader = readAsset ?: run { noteReadError = "当前宿主未提供附件读取通道，无法编辑笔记。"; return }
+        val assets = runCatching { FavoriteAsset.parse(detail.record.optJSONObject("rich")) }.getOrDefault(emptyList())
+        val body = assets.firstOrNull { it.kind == "body" }
+        if (body == null) { noteReadError = "这条收藏没有可编辑的笔记正文。"; return }
+        val anchors = assets.filter { it.kind != "body" }.mapNotNull { it.anchor }.toSet()
+        noteLoading = true
+        noteReadError = null
+        scope.launch {
+            try {
+                val ready = reader(detail.record, body) { }
+                val html = try {
+                    withContext(Dispatchers.IO) { String(ready.file.readBytes(), Charsets.UTF_8) }
+                } finally {
+                    ready.close()
+                }
+                val blocks = FavoriteNoteReader.read(html, anchors)
+                if (blocks == null) {
+                    noteReadError = "笔记正文格式无法识别，只能只读查看。"
+                } else {
+                    noteDraft = FavoriteNoteDraft(
+                        FavoriteNoteRules.plainText(blocks),
+                        FavoriteNoteVersion.of(detail.record),
+                        FavoriteNoteRules.anchors(blocks),
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                noteReadError = "读取笔记正文失败：" + (error.message ?: "未知错误")
+            } finally {
+                noteLoading = false
+            }
+        }
+    }
     fun back() {
+        if (noteDraft != null) { noteDraft = null; return }
+        if (linkOpen) { linkOpen = false; return }
+        if (catalogOpen) { catalogOpen = false; return }
+        if (batchOpen) { batchOpen = false; return }
         if (creating) { creator.cancel(); creating = false; return }
         state.cancel()
         if (state.selectedId != null) state.closeDetail() else onBack?.invoke()
     }
     // 标签根页面（列表）不拦截系统返回；只有推入的二级状态（详情 / 新建表单）才返回上一层。
-    if (onBack != null || creating || state.selectedId != null) BackHandler(onBack = ::back)
+    if (onBack != null || creating || state.selectedId != null || noteDraft != null || linkOpen || catalogOpen || batchOpen) BackHandler(onBack = ::back)
     if (confirmingDelete) {
         PyDialog(
             onDismiss = { if (!state.busy) confirmingDelete = false },
@@ -165,6 +274,48 @@ internal fun CloudFavoritesScreen(
         }
     }
 
+    // 二级面板优先于列表与详情：任一面板打开时整页替换。
+    val activeNote = noteDraft
+    if (activeNote != null && uploadNote != null) {
+        FavoriteNoteScreen(
+            creator = creator,
+            draft = activeNote,
+            online = favoritesOnline(context),
+            sessionReady = state.sessionReady,
+            upload = { request -> uploadNote(request) },
+            onClose = { noteDraft = null },
+            onSaved = { noteDraft = null; state.loadPage(scope, { latestCall(it) }, reset = true) },
+            modifier = modifier,
+        )
+        return
+    }
+    if (linkOpen) {
+        FavoriteLinkScreen(
+            creator = creator,
+            online = favoritesOnline(context),
+            sessionReady = state.sessionReady,
+            send = { payload -> latestCall(JSONObject().put("action", "cloud_favorite_write").put("command", payload)) },
+            onClose = { linkOpen = false },
+            onSaved = { linkOpen = false; state.loadPage(scope, { latestCall(it) }, reset = true) },
+            modifier = modifier,
+        )
+        return
+    }
+    if (catalogOpen) {
+        FavoriteCatalogScreen(account = account, call = { latestCall(it) }, onClose = { catalogOpen = false }, modifier = modifier)
+        return
+    }
+    if (batchOpen) {
+        FavoriteBatchScreen(
+            account = account,
+            call = { latestCall(it) },
+            rows = state.rows.values.toList(),
+            onClose = { batchOpen = false },
+            onDone = { batchOpen = false; state.loadPage(scope, { latestCall(it) }, reset = true) },
+            modifier = modifier,
+        )
+        return
+    }
     val colors = PyTheme.colors
     val type = PyTheme.type
     val selectedId = state.selectedId
@@ -290,6 +441,29 @@ internal fun CloudFavoritesScreen(
                                 icon = PyIcons.delete,
                                 chevron = false,
                             )
+                            PyRowDivider()
+                            FavoriteActionRow(
+                                title = if (editingLink) "收起编辑链接" else "编辑链接",
+                                onClick = {
+                                    val link = detail?.record?.optJSONObject("rich")?.optString("link").orEmpty()
+                                    editLinkTitle = detail?.title.orEmpty()
+                                    editLinkAddress = if (link == "null") "" else link
+                                    editingLink = !editingLink
+                                    editingText = false
+                                    editingTags = false
+                                },
+                                enabled = detail != null && !detail.deleted && detail.record.optBoolean("editableLink") && !state.busy,
+                                icon = if (editingLink) PyIcons.close else PyIcons.link,
+                            )
+                            if (detail != null && !detail.deleted && detail.record.optJSONObject("rich")?.optBoolean("editableNote") == true && uploadNote != null) {
+                                PyRowDivider()
+                                FavoriteActionRow(
+                                    title = if (noteLoading) "正在读取笔记正文…" else "编辑笔记",
+                                    onClick = { startNoteEdit() },
+                                    enabled = !state.busy && !noteLoading,
+                                    icon = PyIcons.compose,
+                                )
+                            }
                         }
                         if (state.busy) {
                             PyRowDivider()
@@ -424,11 +598,95 @@ internal fun CloudFavoritesScreen(
                                 }
                             }
                         }
+                    noteReadError?.let { message ->
+                        item {
+                            Text(message, style = type.footnote, color = colors.destructive, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                        }
+                    }
+                    if (editingLink && !detail.deleted) {
+                        item {
+                            Column(
+                                Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = editLinkTitle,
+                                    onValueChange = { editLinkTitle = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("标题") },
+                                    enabled = !state.busy,
+                                )
+                                OutlinedTextField(
+                                    value = editLinkAddress,
+                                    onValueChange = { editLinkAddress = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("链接地址（需含 ://）") },
+                                    enabled = !state.busy,
+                                )
+                                PyPrimaryButton(
+                                    text = "保存链接",
+                                    enabled = !state.busy && FavoriteWrites.linkProblem(editLinkTitle, editLinkAddress) == null,
+                                    onClick = {
+                                        val command = FavoriteWrites.editLink(
+                                            account,
+                                            newFavoriteOperation(),
+                                            detail.id,
+                                            detail.record.getLong("sequence"),
+                                            editLinkTitle.trim(),
+                                            editLinkAddress.trim(),
+                                        ).getJSONObject("command")
+                                        state.mutate(scope, command, { latestCall(it) }) { editingLink = false }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Text("链接会整体替换云端标题与地址。", style = type.footnote, color = colors.secondaryText)
+                            }
+                        }
+                    }
+                    val assets = runCatching { FavoriteAsset.parse(detail.record.optJSONObject("rich")) }.getOrDefault(emptyList())
+                        .filter { it.exportable }
+                    if (assets.isNotEmpty() || exportNotice != null || exporting) {
+                        item {
+                            Column(Modifier.padding(horizontal = PyDim.pagePadding)) {
+                                if (assets.isNotEmpty()) {
+                                    PyGroupedCard {
+                                        assets.forEachIndexed { index, asset ->
+                                            if (index > 0) PyRowDivider()
+                                            FavoriteActionRow(
+                                                title = asset.title.ifBlank { "附件" } + " · " + asset.bytes + " 字节",
+                                                onClick = {
+                                                    if (readAsset == null) {
+                                                        exportNotice = "当前宿主未提供附件读取通道。"
+                                                    } else if (!exporting) {
+                                                        pendingExport = asset
+                                                        exportLauncher.launch(asset.suggestedName)
+                                                    }
+                                                },
+                                                enabled = !exporting,
+                                                icon = PyIcons.download,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (exporting) Text("正在下载并导出…", style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 4.dp))
+                                exportNotice?.let { Text(it, style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 4.dp)) }
+                            }
+                        }
+                    }
                     }
                 }
             }
         } else {
-            val visible = state.rows.values.filter { it.matches(query, selectedType, tag) }
+            val indexed = state.rows.values.map { row ->
+                val tags = row.tags ?: tagIndex[row.id]
+                if (row.tags == null && tags != null) {
+                    val raw = JSONObject(row.raw.toString()).put("tagIndexed", true).put("tags", JSONArray(tags))
+                    runCatching { CloudFavorite(raw) }.getOrDefault(row)
+                } else {
+                    row
+                }
+            }
+            val visible = indexed.filter { it.matches(query, selectedType, tag) }
                 .sortedWith(compareByDescending<CloudFavorite> { it.date ?: it.updated }.thenByDescending { it.id })
             PullToRefreshBox(
                 isRefreshing = state.refreshing,
@@ -484,7 +742,13 @@ internal fun CloudFavoritesScreen(
                                             connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
                                                 ?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) } == true
                                         } catch (_: SecurityException) { false }
-                                        creator.submit(scope, draft, online, state.sessionReady, { latestCall(it) }) {
+                                        creator.submit(
+                                            scope,
+                                            FavoriteTextDraft(draft),
+                                            favoritesOnline(context),
+                                            state.sessionReady,
+                                            { payload -> latestCall(JSONObject().put("action", "cloud_favorite_write").put("command", payload)) },
+                                        ) {
                                             creating = false; draft = ""
                                             state.loadPage(scope, { latestCall(it) }, reset = true)
                                         }
@@ -492,6 +756,19 @@ internal fun CloudFavoritesScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                                 Text("只有点击保存才会提交；中断或无法确认的请求保留日志，不会重发。", style = type.footnote, color = colors.secondaryText)
+                            }
+                        }
+                    }
+                    item {
+                        PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
+                            FavoriteActionRow(title = "标签目录", onClick = { catalogOpen = true }, enabled = !state.busy, icon = PyIcons.tag)
+                            PyRowDivider()
+                            FavoriteActionRow(title = "批量管理（删除 / 追加标签）", onClick = { batchOpen = true }, enabled = !state.busy && state.rows.isNotEmpty(), icon = PyIcons.select)
+                            PyRowDivider()
+                            FavoriteActionRow(title = "新建链接收藏", onClick = { linkOpen = true }, enabled = creator.canCreate, icon = PyIcons.link)
+                            if (uploadNote != null) {
+                                PyRowDivider()
+                                FavoriteActionRow(title = "新建云笔记", onClick = { noteDraft = FavoriteNoteDraft("", null) }, enabled = creator.canCreate, icon = PyIcons.compose)
                             }
                         }
                     }

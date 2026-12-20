@@ -152,8 +152,23 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         control: ByteArray, gif: ByteArray, timeoutMillis: Long = 120_000
     ): ByteArray? = native(timeoutMillis) { XmNative.savePreparedSticker(handle, control, gif) }
 
+    /** 收藏附件下载：control = {generation, account, selection}；回执是 verifiedFile 或 problem。 */
+    internal suspend fun fetchFavoriteInto(
+        control: ByteArray, fd: Int, transfer: MediaNative.Transfer
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            MediaNative.fetchFavoriteInto(handle, control, fd, transfer.id)
+        }
+    }
+
+    /** 云笔记新建/编辑（favorite_notes::Request）；fds 为空表示纯文字笔记。 */
+    internal suspend fun favoriteUpload(
+        request: ByteArray, fds: IntArray?, transfer: Long, timeoutMillis: Long = 180_000
+    ): ByteArray? = native(timeoutMillis) { XmNative.favoriteUpload(handle, request, fds, transfer) }
+
     /**
-     * A blocking JNI call cannot be interrupted by coroutine cancellation, so
+    * A blocking JNI call cannot be interrupted by coroutine cancellation, so
      * the deadline closes the session, which revokes the in-flight native call.
      * The session is unusable afterwards.
      */

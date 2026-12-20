@@ -67,6 +67,9 @@ extern XMNativeReply xm_session_save_prepared_sticker(
 extern XMNativeReply xm_make_sticker(const uint8_t *, size_t, const uint8_t *, size_t);
 extern XMNativeReply xm_sticker_still_preview(const uint8_t *, size_t);
 extern uint8_t xm_sticker_can_send(const uint8_t *, size_t);
+extern XMNativeReply xm_session_favorite_upload(const XMNativeSession *, const uint8_t *,
+                                            size_t, const int32_t *, size_t,
+                                            const XMFileTransfer *);
 
 #define XM_JNI(ret, name) \
   JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_XmNative_##name
@@ -512,6 +515,47 @@ XM_JNI(void, transferFree)(JNIEnv *env, jclass clazz, jlong transfer) {
 }
 
 // ---------------------------------------------------------------- platform hooks
+
+// Cloud note create/edit: control is favorite_notes::Request JSON (Rust caps it at
+// 1 MiB) and fds carry note media (none in this revision). A live transfer is
+// mandatory; Rust answers not_submitted when the request or lease is unusable.
+#define XM_FAVORITE_UPLOAD_MAX ((size_t)1024 * 1024)
+#define XM_FAVORITE_UPLOAD_FILES 60
+
+XM_JNI(jbyteArray, favoriteUpload)(JNIEnv *env, jclass clazz, jlong handle,
+                                   jbyteArray request, jintArray fds,
+                                   jlong transfer) {
+  (void)clazz;
+  if (handle == 0 || request == NULL || transfer == 0) return NULL;
+  jsize request_len = 0;
+  uint8_t *bytes = take_bytes(env, request, &request_len);
+  if (bytes == NULL) return NULL;
+  if ((size_t)request_len > XM_FAVORITE_UPLOAD_MAX) {
+    free(bytes);
+    return NULL;
+  }
+  jsize count = fds == NULL ? 0 : (*env)->GetArrayLength(env, fds);
+  if (count < 0 || count > XM_FAVORITE_UPLOAD_FILES) {
+    free(bytes);
+    return NULL;
+  }
+  int32_t *descriptors = NULL;
+  if (count > 0) {
+    descriptors = (int32_t *)malloc(sizeof(int32_t) * (size_t)count);
+    if (descriptors == NULL) {
+      free(bytes);
+      return NULL;
+    }
+    (*env)->GetIntArrayRegion(env, fds, 0, count, (jint *)descriptors);
+  }
+  XMNativeReply reply = xm_session_favorite_upload(
+      (const XMNativeSession *)(intptr_t)handle, bytes, (size_t)request_len,
+      descriptors, (size_t)count,
+      (const XMFileTransfer *)(intptr_t)transfer);
+  free(descriptors);
+  free(bytes);
+  return session_reply(env, reply);
+}
 
 // Kept alive by the VM; NULL means the Kotlin class could not be bound and the
 // hook reports "unsupported" instead of crashing.

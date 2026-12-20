@@ -243,6 +243,8 @@ internal fun WorkspaceShell(
                             account = saved.account,
                             call = controller::featureCall,
                             onBack = null, // 标签根页面：不显示返回、不注册返回
+                            uploadNote = { request -> controller.uploadFavoriteNote(request) },
+                            readAsset = { record, asset, onProgress -> controller.readFavoriteAsset(record, asset, onProgress) },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }

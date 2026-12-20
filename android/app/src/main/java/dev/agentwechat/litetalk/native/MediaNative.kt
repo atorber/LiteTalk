@@ -87,6 +87,15 @@ internal object MediaNative {
     ): ByteArray?
 
     /** Pure local admission. Preserve return bits with .toULong(). */
+
+    /**
+     * Cloud favorite asset into the caller's private empty file. control is
+     * {generation, account, selection}; the reply is a verifiedFile receipt or a
+     * problem envelope (favorite_expired / favorite_temporary / media_unavailable).
+     */
+    @JvmStatic external fun fetchFavoriteInto(
+        session: Long, control: ByteArray, fd: Int, transfer: Long
+    ): ByteArray?
     @JvmStatic external fun offer(control: ByteArray, original: Boolean): Long
 
     /** Pure local eligibility check for forwarding a saved media record. */

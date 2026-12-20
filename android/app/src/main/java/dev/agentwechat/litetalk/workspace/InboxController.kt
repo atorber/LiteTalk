@@ -31,6 +31,9 @@ import dev.agentwechat.litetalk.native.XmNative
 import dev.agentwechat.litetalk.native.MediaReader
 import dev.agentwechat.litetalk.native.MediaNative
 import dev.agentwechat.litetalk.native.MessageFileReader
+import dev.agentwechat.litetalk.native.FavoriteAssetReader
+import dev.agentwechat.litetalk.favorites.FavoriteAsset
+import dev.agentwechat.litetalk.favorites.FavoriteNoteRequests
 import dev.agentwechat.litetalk.storage.MessageStore
 import dev.agentwechat.litetalk.contacts.ContactDirectoryStore
 import dev.agentwechat.litetalk.contacts.ContactCategory
@@ -743,6 +746,35 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 ?: throw IllegalStateException("发表未取得回执")
         } ?: return null
         return JSONObject(String(reply, Charsets.UTF_8))
+    }
+
+    /**
+     * 云笔记提交（F05/F08）：control = {generation, account, operation, plan}；纯文字笔记没有附件，fds 传 null。
+     * 返回 null = 根本没有提交（会话/租约不可用）；拿不到回执一律抛异常，由调用方按「结果未知」锁定入口，绝不重试。
+     */
+    internal suspend fun uploadFavoriteNote(request: JSONObject): JSONObject? {
+        val reply = withNativeLease { session, lease ->
+            val control = FavoriteNoteRequests.bind(request, lease).toString().toByteArray(Charsets.UTF_8)
+            val transfer = XmNative.transferNew()
+            try {
+                session.favoriteUpload(control, null, transfer) ?: throw IllegalStateException("笔记提交未取得回执")
+            } finally {
+                XmNative.transferFree(transfer)
+            }
+        } ?: return null
+        return JSONObject(String(reply, Charsets.UTF_8))
+    }
+
+    /**
+     * 收藏附件读取（F04）：按当前租约构造 selection，下载到应用缓存目录并校验长度与摘要。
+     * 失败一律抛异常；调用方负责关闭返回的 Result（关闭时删除缓存文件）。
+     */
+    suspend fun readFavoriteAsset(record: JSONObject, asset: FavoriteAsset, onProgress: (Float) -> Unit): FavoriteAssetReader.Result {
+        val result = withNativeLease { session, lease ->
+            val control = FavoriteAsset.fetchControl(saved.account, lease, record, asset).toString().toByteArray(Charsets.UTF_8)
+            FavoriteAssetReader.read(session, control, saved.account, app.cacheDir, asset.suggestedName, asset.bytes, onProgress)
+        } ?: throw IllegalStateException("当前无法读取收藏附件")
+        return result
     }
 
     /** 表情库写操作台账：每账号一份，随控制器存活；面板打开时复用这一份（已在首次创建时 load）。 */

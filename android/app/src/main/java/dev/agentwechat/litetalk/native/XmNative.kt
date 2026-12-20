@@ -123,4 +123,12 @@ object XmNative {
     /** 把制作好的 GIF 存进微信收藏（绝不发送到会话）；回执是 library 或 error。 */
     @JvmStatic
     external fun savePreparedSticker(handle: Long, control: ByteArray, gif: ByteArray): ByteArray?
+
+    /**
+     * 云笔记新建/编辑：request 是 favorite_notes::Request JSON（generation 由宿主注入），
+     * fds 为笔记媒体描述符（本版本为空），transfer 必须来自 [transferNew]。回执形状与
+     * cloud_favorite_write 相同。阻塞调用，勿在主线程使用。
+     */
+    @JvmStatic
+    external fun favoriteUpload(handle: Long, request: ByteArray, fds: IntArray?, transfer: Long): ByteArray?
 }
