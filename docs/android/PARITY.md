@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -184,13 +184,13 @@
 | --- | --- | --- | --- |
 | F01 | 云收藏全量分页同步、停止/续传/防循环；[CloudFavoritesPanel.swift](../../ios/App/CloudFavoritesPanel.swift)、[FavoritesModel.swift](../../ios/App/FavoritesModel.swift) | 部分：CloudFavorites只读分页/详情已集成；持久续传未齐；纯文字create有journal接线和6项新增状态测试，在线内容/写入未验 | [ ] opaque cursor、断线重启续传、删除同步、重复页与全量核对 |
 | F02 | 类型/日期/标签/关键词筛选、摘要搜索、正文按需搜索最多12条且不持久化；同上 | 部分：已读取收藏的关键词/类型/标签筛选已有；日期筛选/正文按需搜索未齐 | [ ] 筛选组合与日期边界；正文读取数量/取消；未同步内容不冒充全量搜索 |
-| F03 | 缺失日期/标签/摘要批量补全；同上 | 未接入 | [ ] 批量边界与进度、停止/恢复、失败单项提示 |
-| F04 | 文字/网页/图片/视频/短视频/文件/SILK 原件校验下载与播放导出；CloudFavoritesPanel、FavoritesModel、WorkspaceMedia | 未接入 | [ ] 每类型源权限/摘要/长度、过期原件、流式大文件、正确 MIME |
-| F05 | 收藏聊天记录、原顺序/外链确认/直属媒体；CloudFavoritesPanel、ForwardedPanels | 未接入 | [ ] 嵌套记录与原件路径不串项；只下载用户选择项目 |
-| F06 | 新建/编辑文字网页收藏；聊天另存文字/网页/单聊原图原视频；[FavoritesPanel.swift](../../ios/App/FavoritesPanel.swift)、CloudFavoritesPanel | 部分：[CloudFavoriteCreate.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoriteCreate.kt) 已接纯文字新建、按账号持久journal、单次提交与不确定锁定；6项新增模型状态测试通过；聊天另存文字/网页/位置/单聊图片视频已由 [ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) 的 runFavorite 按 favoriteDecision 分发到对应 cloud_favorite_write 构造器（batch2 构造测试真机通过）；编辑与网页新建仍缺，且全部未做在线 mutation | [ ] 预览确认与 read-back；云端写入一次提交、未知结果锁定核对 |
-| F07 | 单条删除、批量 2–10 删除/追加标签；CloudFavoritesPanel、FavoritesModel | 部分：deleteFavorite / editFavoriteText / editFavoriteLink / setFavoriteTags / deleteFavorites / addFavoriteTagsBatch 构造器已实现并有真机构造测试，但没有 UI 入口，也没有在线写入验收 | [ ] 数量边界、每项回读、部分成功、不重复写入 |
-| F08 | 云笔记结构化编辑：段落、链接、待办、分隔线、PDF、同账号位置卡；云收藏原件适配 | 未接入 | [ ] 读取→编辑→预览→发布→回读；原结构和附件关系保留；HEIC/MOV→JPEG/MP4 |
-| F09 | 按账号本机收藏、笔记草稿；发布配置预检/预览确认；[FavoritesPanel.swift](../../ios/App/FavoritesPanel.swift)、FavoritesModel | 未接入 | [ ] 本机新增/编辑/删除/重启恢复；未点发布不写云端；切账号不串草稿 |
+| F03 | 缺失日期/标签/摘要批量补全；同上 | 部分：只为 `tags == null` 且未删除的行按每批 ≤20 条调用 `cloud_favorite_tag_index`，命中后并入标签筛选、搜索与行展示（[CloudFavoritesScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoritesScreen.kt)）；整批失败即停止、不反复重试；日期与摘要补全仍缺；仅编译未真机 | [ ] 批量边界与进度、停止/恢复、失败单项提示 |
+| F04 | 文字/网页/图片/视频/短视频/文件/SILK 原件校验下载与播放导出；CloudFavoritesPanel、FavoritesModel、WorkspaceMedia | 部分：详情 `rich.assets` 中的 image / video / file 可逐项经 `xm_session_fetch_favorite_into` 下载到私有缓存并流式写入 SAF 目标，回执必须是 `verifiedFile` 且字节数与 SHA-256 与本地文件一致（[FavoriteAssetReader.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/FavoriteAssetReader.kt)）；`kind = body` 的笔记正文只用于编辑；缩略图显示、视频播放、过期原件与 >200 MiB 流式下载未做；仅编译未真机 | [ ] 每类型源权限/摘要/长度、过期原件、流式大文件、正确 MIME |
+| F05 | 收藏聊天记录、原顺序/外链确认/直属媒体；CloudFavoritesPanel、ForwardedPanels | 未接入：单条聊天文字/网页/位置/图片视频另存已由 [ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) 的 runFavorite 分发（见 F06），但整段聊天记录收藏、原顺序与外链确认、直属媒体均未接入 | [ ] 嵌套记录与原件路径不串项；只下载用户选择项目 |
+| F06 | 新建/编辑文字网页收藏；聊天另存文字/网页/单聊原图原视频；[FavoritesPanel.swift](../../ios/App/FavoritesPanel.swift)、CloudFavoritesPanel | 部分：文字新建、链接新建（`save_link`）与链接编辑（`edit_link`，带 id + sequence）统一走 [CloudFavoriteCreate.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoriteCreate.kt) 的 `FavoriteCreator`（按账号持久 journal、单次提交、不确定结果锁定）；聊天另存文字/网页/位置/单聊图片视频已由 [ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) 的 runFavorite 按 favoriteDecision 分发（batch2 构造测试真机通过）；全部未做在线 mutation | [ ] 预览确认与 read-back；云端写入一次提交、未知结果锁定核对 |
+| F07 | 单条删除、批量 2–10 删除/追加标签；CloudFavoritesPanel、FavoritesModel | 部分：单条删除/改文字/改标签已有入口；新增标签目录面板（`cloud_favorite_catalog` 的 rename / delete / bind / unbind / create，带 revision，异常或 `needs_review` 即锁定需重读）与批量面板（`delete_batch` 2–10、`add_tags_batch` 2–20、每条 1–12 个标签），回执 `deleteResults` / `tagResults` 逐项展示（[FavoriteManagePanels.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/FavoriteManagePanels.kt)）；没有在线写入验收，仅编译未真机 | [ ] 数量边界、每项回读、部分成功、不重复写入 |
+| F08 | 云笔记结构化编辑：段落、链接、待办、分隔线、PDF、同账号位置卡；云收藏原件适配 | 部分：云笔记新建与编辑已接（`favorite_notes::Request` 的 `create` / `edit`，经 `xm_session_favorite_upload`）；编辑前先取回 `body` 原件并用严格解析器还原段落与媒体锚点，识别不了的标记一律只读，保留的附件按锚点原样送回（[FavoriteNotes.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/FavoriteNotes.kt)）；笔记内媒体上传、链接/待办/分隔线/PDF/位置卡未做；仅编译未真机 | [ ] 读取→编辑→预览→发布→回读；原结构和附件关系保留；HEIC/MOV→JPEG/MP4 |
+| F09 | 按账号本机收藏、笔记草稿；发布配置预检/预览确认；[FavoritesPanel.swift](../../ios/App/FavoritesPanel.swift)、FavoritesModel | 未接入：提交台账已按账号隔离（`favorite-create-` + 账号摘要，≤64 KiB），但本机收藏、笔记草稿与发布前预览确认均未接入 | [ ] 本机新增/编辑/删除/重启恢复；未点发布不写云端；切账号不串草稿 |
 
 ## 10. 通话、通知、后台与安全
 
@@ -417,3 +417,32 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 - 实现：[StickerLibrary.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/stickers/StickerLibrary.kt)、[StickerLibraryJournal.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/stickers/StickerLibraryJournal.kt)、[StickerHost.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/stickers/StickerHost.kt)、[StickerPanels.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/stickers/StickerPanels.kt)、[ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt)（入口）、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)（`stickerHost` / `stickerJournal`）、[InboxScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt)（接线）以及 JNI 侧的 `jni_bridge.c` / `XmNative.kt` / `RustSession.kt` 新增包装。
 - 测试与证据：新增 [StickerLibraryTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/stickers/StickerLibraryTest.kt) 21 项（标识与请求构造、回执严格解析、编辑兑现判定、错误文案、媒体上限与摘要）与 [StickerLibraryJournalTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/stickers/StickerLibraryJournalTest.kt) 15 项（登记/结算/核销、互斥、落盘回滚、不可信台账整体忽略）。2026-12-21 本机 `:app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` 均 BUILD SUCCESSFUL，`check_feature_action_bindings.py` 输出不变。**这些测试尚未在设备上运行。**
 - 边界：表情包归档下载/解包（`xm_session_download_sticker_pack`）、从收到消息收藏表情（`save_received` 只有构造器，消息菜单无入口）、动图预览、在线读取与发送均未验证。S08、M09、M10 的验收框保持未勾选。
+
+## 24. 2026-12-21 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）
+
+收藏页从只读分页 + 单条编辑扩到标签目录、批量写入、链接收藏、云笔记与附件导出。全部复用共享 Rust 已有的
+`cloud_favorite_catalog` / `cloud_favorite_tag_index` / `cloud_favorite_write` 与 `xm_session_favorite_upload` /
+`xm_session_fetch_favorite_into`，**没有新增 Rust 协议实现，也没有在线写入或服务端回读验收**。本节只有编译证据。
+
+- 标签目录：读取回执给 (revision, rows)，rename / delete / bind / unbind / create 都带上读取到的 revision；
+  `needs_review`、畸形回执或异常都锁定面板（只能重新读取目录再继续），不自动重试。标签名沿用 Rust 规则：非空、
+  ≤80 字节、已 trim、不含逗号与控制字符。
+- 批量写入：多选 2–10 条走 `delete_batch`，2–20 条走 `add_tags_batch`（每条 1–12 个标签、每个 ≤80 字节），目标
+  按 id 严格递增排序后一次提交；回执 `deleteResults` / `tagResults` 逐项展示，不做拆分重试。
+- 链接收藏：`save_link` 新建、`edit_link`（id + sequence）整体替换标题与地址；标题 ≤256 字节，地址 ≤8192 字节、
+  不含空白或控制字符、必须带 `://`。
+- 云笔记：新建走 `favorite_notes::Request` 的 `create`、编辑走 `edit`（id/sequence/revision 乐观并发）。编辑前先经
+  `xm_session_fetch_favorite_into` 取回 `kind = body` 的原件，用严格 HTML 解析器还原段落与媒体锚点
+  （`<p>` / `<br/>` / `<object id>`，其余标记一律判为只读），保留的非正文附件按锚点原样送回，因此编辑不会丢附件。
+  正文上限沿用 Rust：≤61 块、≤100000 字、单行 ≤10000 字。
+- 附件导出：详情列出 `rich.assets` 里可导出的 image / video / file，逐项按 (id, sequence, revision, index, thumbnail)
+  下载到私有缓存（≤200 MiB）再流式写入 SAF 目标；回执必须是 `verifiedFile`，字节数与 SHA-256 都要与本地文件一致，
+  失败会删掉半成品文档。
+- 标签索引补全：只为 `tags == null` 且未删除的行按每批 ≤20 条调用 `cloud_favorite_tag_index`，命中后并入筛选、
+  搜索与行展示；整批失败即停止，不反复重试。
+- 台账：新建/编辑沿用按账号的提交 journal（`favorite-create-` + 账号摘要，≤64 KiB）。同一草稿指纹只提交一次，
+  `submitting` 中断或回执不明一律落 `needs_review` 并锁定，必须人工核对后才能解锁。
+- 实现：[FavoriteManagement.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/FavoriteManagement.kt)、[FavoriteNotes.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/FavoriteNotes.kt)、[FavoriteManagePanels.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/FavoriteManagePanels.kt)、[CloudFavoriteCreate.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoriteCreate.kt)、[CloudFavoritesScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoritesScreen.kt)、[FavoriteAssetReader.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/FavoriteAssetReader.kt)、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)（`uploadFavoriteNote` / `readFavoriteAsset`）、[WorkspaceShell.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/WorkspaceShell.kt) 以及 JNI 侧 [jni_bridge.c](../../android/app/src/main/cpp/jni_bridge.c)（`favoriteUpload`）、[media_bridge.c](../../android/app/src/main/cpp/media_bridge.c)（`fetchFavoriteInto`）、[XmNative.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/XmNative.kt)、[MediaNative.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/MediaNative.kt) 与 [RustSession.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/RustSession.kt) 的新增包装。
+- 测试与证据：新增 [FavoriteManagementTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/favorites/FavoriteManagementTest.kt)、[FavoriteNotesTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/favorites/FavoriteNotesTest.kt)、[FavoriteCreatorTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/favorites/FavoriteCreatorTest.kt)、[FavoriteAssetReaderTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/native/FavoriteAssetReaderTest.kt) 共 94 项（目录/目录请求/标签索引/批量结果回执/链接编辑/附件控制与 MIME、笔记块往返/严格 HTML 解析/锚点摘要、创建器各 draft 的请求形状与指纹、JSON 档案校验/提交一次/锁定、读取器的控制与文件校验），全部仅编译。2026-12-21 本机 `:app:externalNativeBuildDebug`、`:app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` 均 BUILD SUCCESSFUL。**这些测试尚未在设备上运行**。
+- 边界：笔记内媒体上传（`upload` 块）只发文本并按锚点保留既有附件；链接预览卡、笔记里的位置卡、收藏聊天记录、
+  本机收藏与发布前预览确认未做；过期原件、>200 MiB 流式下载、视频播放未验证。F03–F09 的验收框保持未勾选。

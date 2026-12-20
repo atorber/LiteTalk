@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,8 +46,8 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M11 tests are only compiled so far: no device run and no
-online Moments, media or friend/group delivery is claimed.
+aligned, the M7-M13 tests are only compiled so far: no device run and no
+online Moments, media, friend/group, sticker or favorite delivery is claimed.
 
 `assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
 `androidTest` source tree as of the last device run (37 suites, 397 tests) has
@@ -136,6 +136,10 @@ Compiled-only suites added since (not counted in the 397):
 | contacts/FriendRequestLedgerTest | 8 |
 | stickers/StickerLibraryTest | 21 |
 | stickers/StickerLibraryJournalTest | 15 |
+| favorites/FavoriteManagementTest | 40 |
+| favorites/FavoriteNotesTest | 26 |
+| favorites/FavoriteCreatorTest | 20 |
+| native/FavoriteAssetReaderTest | 8 |
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -593,6 +597,35 @@ and any device or online run.
 
 Tests: compile-only [StickerLibraryTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/stickers/StickerLibraryTest.kt) 21 and [StickerLibraryJournalTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/stickers/StickerLibraryJournalTest.kt) 15.
 
+## M13 — Cloud favorite management, assets and cloud notes (request/UI level)
+
+收藏页从只读分页加单条编辑，扩到标签目录、批量写入、链接收藏、云笔记与附件导出。全部复用共享 Rust 的
+`cloud_favorite_catalog` / `cloud_favorite_tag_index` / `cloud_favorite_write` 与
+`xm_session_favorite_upload` / `xm_session_fetch_favorite_into`，**没有新增协议实现，也没有在线验收**。
+
+- **标签目录：** `cloud_favorite_catalog` 读取 (revision, rows) 后按 `rename` / `delete` / `bind` / `unbind` / `create`
+  编辑；每次编辑带读取到的 revision，任何 `needs_review`、畸形回执或异常都锁定面板，只能重新读取目录再继续，
+  不自动重试。标签名沿用 Rust 规则（非空、≤80 字节、已 trim、不含逗号与控制字符）。
+- **批量写入：** 多选 2–10 条走 `delete_batch`，2–20 条走 `add_tags_batch`（每条 1–12 个标签，每个 ≤80 字节）。
+  目标按 id 严格递增排序后提交，回执里的 `deleteResults` / `tagResults` 逐项展示。
+- **链接收藏：** `save_link` 新建、`edit_link`（id + sequence）整体替换标题与地址；标题 ≤256 字节，地址 ≤8192
+  字节、不含空白或控制字符、必须带 `://`。
+- **云笔记：** 新建（`favorite_notes::Request` 的 `create`）与编辑（`edit` 带 id/sequence/revision）。编辑前先经
+  `xm_session_fetch_favorite_into` 取回 kind 为 `body` 的原件，用严格 HTML 解析器还原段落与媒体锚点
+  （`<p>` / `<br/>` / `<object id>`，其余标记一律判为只读），保留的非正文附件以锚点原样送回，所以编辑不会丢附件。
+- **附件导出：** 详情里列出 `rich.assets` 中可导出的 image / video / file，逐项按 (id, sequence, revision, index,
+  thumbnail) 下载到私有缓存再流式写入 SAF 目标；回执必须是 `verifiedFile`，字节数与 SHA-256 都要与本地文件一致。
+- **标签索引补全：** 只为 `tags == null` 且未删除的行按每批 ≤20 条调用 `cloud_favorite_tag_index`，命中后并进
+  筛选与搜索；整批失败即停止，不反复重试。
+- **台账：** 新建/编辑沿用按账号的提交 journal（`favorite-create-` + 账号摘要，≤64 KiB）。同一草稿指纹只提交一次，
+  `submitting` 中断或回执不明一律落 `needs_review` 并锁定，必须人工核对后才能解锁。
+
+Files: [FavoriteManagement.kt](app/src/main/java/dev/agentwechat/litetalk/favorites/FavoriteManagement.kt), [FavoriteNotes.kt](app/src/main/java/dev/agentwechat/litetalk/favorites/FavoriteNotes.kt), [FavoriteManagePanels.kt](app/src/main/java/dev/agentwechat/litetalk/favorites/FavoriteManagePanels.kt), [CloudFavoriteCreate.kt](app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoriteCreate.kt), [CloudFavoritesScreen.kt](app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoritesScreen.kt), [FavoriteAssetReader.kt](app/src/main/java/dev/agentwechat/litetalk/native/FavoriteAssetReader.kt), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (`uploadFavoriteNote` / `readFavoriteAsset`), [WorkspaceShell.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/WorkspaceShell.kt) and the JNI additions in [jni_bridge.c](app/src/main/cpp/jni_bridge.c), [media_bridge.c](app/src/main/cpp/media_bridge.c), [XmNative.kt](app/src/main/java/dev/agentwechat/litetalk/native/XmNative.kt), [MediaNative.kt](app/src/main/java/dev/agentwechat/litetalk/native/MediaNative.kt) and [RustSession.kt](app/src/main/java/dev/agentwechat/litetalk/native/RustSession.kt).
+
+Not covered: note media upload (`upload` blocks; this revision only sends text and keeps existing media by anchor),
+link preview cards, location cards inside notes, collection of a chat record into a favorite, local per-account
+favorites, and any device or online run.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -632,6 +665,11 @@ Tests: compile-only [StickerLibraryTest.kt](app/src/androidTest/java/dev/agentwe
     and discoverable packs, ordering / removal / pack membership writes and the
     local sticker maker behind a per-account journal; compile-only tests so far,
     pack archive download and online reads / sends remain open.
+13. **M13 - Cloud favorite management and notes (request/UI level):** tag
+    catalog, batch delete / append tags, link creation and editing, cloud note
+    create and edit behind a per-account journal, verified attachment export and
+    tag-index completion; compile-only tests so far, note media upload, local
+    favorites and online mutation remain open.
 
 ## Feasibility background
 
