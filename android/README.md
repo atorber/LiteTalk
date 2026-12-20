@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -140,6 +140,9 @@ Compiled-only suites added since (not counted in the 397):
 | favorites/FavoriteNotesTest | 26 |
 | favorites/FavoriteCreatorTest | 20 |
 | native/FavoriteAssetReaderTest | 8 |
+| calls/CallRequestsTest | 14 |
+| calls/CallNoticesTest | 7 |
+| calls/CallActionLedgerTest | 5 |
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -626,6 +629,35 @@ Not covered: note media upload (`upload` blocks; this revision only sends text a
 link preview cards, location cards inside notes, collection of a chat record into a favorite, local per-account
 favorites, and any device or online run.
 
+## M14 — Voice calls, incoming banners and group calls (request/UI level)
+
+聊天附件行的「通话」入口、列表顶部的来电横幅与全屏通话页都已接入共享 Rust 的
+dial_voice_call / answer_call / decline_call / voice_call_state / end_voice_call /
+create_conference / join_conference / invite_conference_members 与 xm_session_take_call_audio，
+**没有新增协议实现，也没有在线验收**。
+
+- **呼出与接听：** 直聊（非群、非文件传输、非自己）才允许呼出；dial_voice_call 带
+  peer / confirmed_peer / created_at。前台同步页的 callEvents 驱动来电横幅
+  （voice / video / cancelled / conference / conference_cancelled），横幅可接听、拒接或加入群通话；
+  事件按 id 去重、过期丢弃、consumed 不回放。
+- **轮询与终态：** 每次通话每 320 ms 调 voice_call_state（busy 时 160 ms 后重试），最长 65 分钟；
+  终态（ended / not_submitted / relay_unavailable / peer_busy / peer_declined / declined / no_answer /
+  unconfirmed）时按 peerOutcome、phase、terminalReceipt、diagnostic 与邀请摘要拼接文案。
+- **实时音频：** ready 时经 xm_session_take_call_audio 取得端口，由本机
+  AudioRecord / AudioTrack（16 kHz 单声道 PCM16、320 样本帧）收发；麦克风默认静音，解除静音后
+  采集 generation 随每次 unmute 变化。通话中可静音、切换扬声器、邀请群成员。
+- **群通话：** 群会话可 create_conference（成员 ≤40），通话中 invite_conference_members
+  （45 秒内未回执即视为未确认，不再重发）；名册与邀请摘要按回执展示。
+- **台账：** 每通电话先在按账号的 journal 里 reserve(id)，同一 id 不重复提交；拒接也先落台账再发
+  decline_call。中断或结果不明的操作保留到人工确认（acknowledgeInterrupted）。
+
+Files: [CallRequests.kt](app/src/main/java/dev/agentwechat/litetalk/calls/CallRequests.kt), [CallActionJournal.kt](app/src/main/java/dev/agentwechat/litetalk/calls/CallActionJournal.kt), [CallAudioEngine.kt](app/src/main/java/dev/agentwechat/litetalk/calls/CallAudioEngine.kt), [CallNotices.kt](app/src/main/java/dev/agentwechat/litetalk/calls/CallNotices.kt), [CallController.kt](app/src/main/java/dev/agentwechat/litetalk/calls/CallController.kt), [CallUi.kt](app/src/main/java/dev/agentwechat/litetalk/calls/CallUi.kt), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (callController, callEvents), [InboxScreen.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt) (banner + call screen), [ChatScreen.kt](app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) (onStartCall) and the JNI call-port additions in [jni_bridge.c](app/src/main/cpp/jni_bridge.c), [XmNative.kt](app/src/main/java/dev/agentwechat/litetalk/native/XmNative.kt) and [RustSession.kt](app/src/main/java/dev/agentwechat/litetalk/native/RustSession.kt).
+
+Not covered: video decoding / camera capture (V03), picture-in-picture and the in-call foreground
+service (V05), conference video ports, Bluetooth / audio-focus / echo handling, and any device or
+online run.
+
+Tests: compile-only [CallRequestsTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/calls/CallRequestsTest.kt) 14, [CallNoticesTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/calls/CallNoticesTest.kt) 7 and [CallActionLedgerTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/calls/CallActionLedgerTest.kt) 5.
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -670,6 +702,11 @@ favorites, and any device or online run.
     create and edit behind a per-account journal, verified attachment export and
     tag-index completion; compile-only tests so far, note media upload, local
     favorites and online mutation remain open.
+14. **M14 - Voice and group calls (request/UI level):** outgoing and incoming
+    voice calls with banners, 320 ms state polling, the local 16 kHz duplex audio
+    engine, mute / speaker, group conference creation and member invites behind a
+    per-account journal; compile-only tests so far, video, PiP, audio routing and
+    online calls remain open.
 
 ## Feasibility background
 
