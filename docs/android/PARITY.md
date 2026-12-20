@@ -176,7 +176,7 @@
 | P04 | 网页/文章、视频号视频/直播、音乐/听一听、小程序/LiteApp 多类型解析与发布卡片；MomentsModel、MomentsPanel、[MomentsComposer.swift](../../ios/App/MomentsComposer.swift) | 部分：Moments分享/位置等元数据文字已有，离线模型测试覆盖部分类型；打开/播放/发布及全contentStyle未齐 | [ ] 每种 contentStyle 分别对照 fixture/真机；可解析卡片不等于可运行所有目标 |
 | P05 | 点赞/取消赞、评论/回复、删本人评论、删本人动态并保留标注副本；MomentsPanel、NativeWorkspace、Rust moments | 部分：详情页已接 version 门控的点赞/取消赞、评论/回复、删本人评论、删本人动态；未确认结果锁定编辑并要求重读详情，不自动重试；新增 16+3 项请求/状态测试，但按当前指示只编译未真机，在线投递未验 | [ ] 权属/状态回读、部分失败、提交后离线与重复点击；与官方客户端对照 |
 | P06 | 纯文、1–9 图、单视频发表、朋友/仅自己可见；MomentsComposer | 未接入 | [ ] 图片顺序/视频封面/文本编码/可见性正确；取消与发布待核对锁不误解锁 |
-| P07 | 互动收件箱、未读与全部已读/清空；MomentsPanel `MomentsInteractionsPanel`、NativeWorkspace | 未接入 | [ ] 点赞/评论事件增量不重复提醒；可定位详情，清空只按本机语义 |
+| P07 | 互动收件箱、未读与全部已读/清空；MomentsPanel `MomentsInteractionsPanel`、NativeWorkspace | 部分：朋友圈顶栏已接入互动收件箱（未读徽标、全部已读、清空、点条目跳详情），列表由 `moments_sync` 回包增量累积进本机台账；随消息页下发的远端已读水位未消费、无后台触发、标签页无徽标；新增 9+11 项模型/控制器测试，仅编译未真机 | [ ] 点赞/评论事件增量不重复提醒；可定位详情，清空只按本机语义 |
 
 ## 9. 云端收藏、本机收藏与笔记
 
@@ -351,4 +351,18 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 - 结果语义：只有回执 `status=accepted` 才应用返回的快照/单条并解锁；`not_submitted` / `needs_review` / `rejected` / `approval_required` / 回执不匹配/畸形/异常一律锁定编辑并提示重新读取详情，不自动重试。后台或关闭详情打断写入时同样锁定并提示结果未知，绝不重发。`delete_post` 接受后从本地列表移除该动态并关闭详情。
 - 实现：[MomentsWriteRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsWriteRequests.kt)、[MomentsWritePanel.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsWritePanel.kt)、[MomentsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsScreen.kt)、[MomentsModel.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsModel.kt)。
 - 测试与证据：新增 [MomentsWriteRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/moments/MomentsWriteRequestsTest.kt) 16 项、[MomentsModelTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MomentsModelTest.kt) 17 项（+3）。2026-12-20 本机实际执行 `./gradlew :app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` 均 BUILD SUCCESSFUL，`check_feature_action_bindings.py` 仍输出 21 个带 account 动作、37 个不带 generation 动作。**这些测试尚未在设备上运行**，不能替代 instrument 记录。
-- 边界：未做发布（纯文/1–9 图/单视频、可见性、位置、媒体上传）与互动收件箱（通知增量、未读、全部已读/清空）；`moments_forget` 只有构造器、没有 UI 入口。P06、P07 仍为未接入，P05 的验收框保持未勾选。
+- 边界：未做发布（纯文/1–9 图/单视频、可见性、位置、媒体上传）；互动收件箱见第 19 节；`moments_forget` 只有构造器、没有 UI 入口。P06 仍为未接入，P05 的验收框保持未勾选。
+
+## 19. 2026-12-21 朋友圈互动收件箱（本机台账 + moments_sync）
+
+本轮接入朋友圈互动收件箱。共享 Rust 没有「读取互动通知列表」的动作，列表由客户端累积每次 `moments_sync` 回包的 `interactions` 得到，因此这是**本机台账语义**而非服务端通知列表；本节只有编译证据，没有真机或在线验收。
+
+- 协议形状：`moments_sync` 只带宿主注入的 `generation` 与可选的 base64 游标，不带 `account`；`moment_notices_read` 由宿主注入 `account`+`generation`，只带 `through`。
+- 台账：MessageStore 升级到 v3，新增 `moments_interactions(account TEXT PRIMARY KEY, value BLOB NOT NULL)`；提交为乐观并发（先比对库中旧 blob，再整块替换），单块上限 2 MiB。台账含游标、互动列表（≤300，按时间降序）、未读集合、已读水位与远端清零去重集合。
+- 同步：一次触发只发一次 `moments_sync`，不追 `has_more`；回执 `kind`/`account` 不符、缺 `momentsSync`、游标 base64 非法或超过 4096 字节，以及「游标回退」（回执游标为空而台账已有游标）都判为回执无效，内存与台账都不动；落库失败同样不动内存。
+- 未读：只有他人发起、且 `created_at` 大于已读水位的互动才计入未读，自己给自己的互动不计；按 id 去重。
+- 已读（本地优先）：先把新状态落库，成功后才改内存并放行；落库失败保留未读且不发协议。水位只有真正前进、且不超过 `now + 300 s` 时才发 `moment_notices_read`；回执未确认或失败时保留本机已读并提示其他设备尚未确认。「清空」只清本机列表，保留游标与水位，不发协议。
+- 定位详情：点条目先本机标已读，再按 `post_id` 打开详情；编号不是规范非 0 u64 时提示编号无效，不加载占位动态。
+- 实现：[MomentsInteractionsModel.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsInteractionsModel.kt)、[MomentsInteractionsController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsInteractionsController.kt)、[MomentsInteractionsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsInteractionsScreen.kt)，以及 [MessageStore.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/storage/MessageStore.kt) 的 v3 台账、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) 的宿主、[WorkspaceShell.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/WorkspaceShell.kt) 的控制器提升、[MomentsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsScreen.kt) 的顶栏入口与面板分支、`MomentsReadState.openPostById`。
+- 测试与证据：新增 [MomentsInteractionsModelTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/moments/MomentsInteractionsModelTest.kt) 9 项、[MomentsInteractionsControllerTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/moments/MomentsInteractionsControllerTest.kt) 11 项。2026-12-21 本机执行 `./gradlew :app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` 均 BUILD SUCCESSFUL，`check_feature_action_bindings.py` 仍输出 21 个带 account 动作、37 个不带 generation 动作。**这些测试尚未在设备上运行**，不能替代 instrument 记录。
+- 边界：随消息页下发的远端已读水位（`momentNoticesRead`、`readControls` op 7）未消费；没有后台或消息页触发的同步宿主；只有朋友圈顶栏有未读徽标，标签页没有；`moments_sync` 回包内的 `moments` 快照与 `moments_feed` 回包是否同构未确认；P07 验收框保持未勾选。

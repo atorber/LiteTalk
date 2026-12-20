@@ -34,14 +34,19 @@ M7 adds versioned Moments interaction writes: like/unlike, comment and reply,
 delete own comment and delete own post, each gated on the version of a freshly
 read detail and locked for a fresh read after any unconfirmed outcome (see
 PARITY section 18). Publishing a post and the interaction inbox are still open.
+PARITY section 18). M8 adds the interaction inbox on top of a local ledger
+(see PARITY section 19). Publishing a post is still open.
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, M7's tests are only compiled so far: no device run and no online
-Moments delivery is claimed.
+aligned, the M7 and M8 tests are only compiled so far: no device run and no
+online Moments delivery is claimed.
 
 `assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
-current `androidTest` source tree (37 suites, 397 tests) has at least one
-recorded device pass on Samsung RFCW70RX3VA (see the rerun note below):
+`androidTest` source tree as of the last device run (37 suites, 397 tests) has
+at least one recorded device pass on Samsung RFCW70RX3VA (see the rerun note
+below); the suites added afterwards (MomentsWriteRequestsTest,
+MomentsInteractionsModelTest, MomentsInteractionsControllerTest) compile but
+have no device pass:
 
 | Instrumented suite | Device-passed tests |
 | --- | ---: |
@@ -394,8 +399,45 @@ New tests: moments/MomentsWriteRequestsTest (16) and MomentsModelTest (17, +3).
 They compile; they have not been run on a device yet.
 
 Not implemented in this batch: publishing (text/images/video, visibility,
-location and media upload) and the interaction inbox with unread/read
-marking. `moments_forget` has a constructor but no UI entry.
+location and media upload). The interaction inbox with unread/read marking
+landed in M8. `moments_forget` has a constructor but no UI entry.
+
+## M8 — Moments interaction inbox (local ledger)
+
+The Moments tab header now carries an inbox entry with an unread badge. The
+inbox is built from a local ledger, not from a server-side notification list:
+the shared Rust core has no action that reads that list, so the client
+accumulates the `interactions` of every `moments_sync` reply into a SQLite
+blob (`moments_interactions`, MessageStore schema v3) together with the sync
+cursor.
+
+- One `moments_sync` per trigger; `has_more` is not chased. The request carries
+  only the host-injected `generation` plus the base64 cursor when one exists,
+  never an account. A reply whose cursor decodes to nothing while the ledger
+  holds a cursor, a foreign `kind` or account, a missing body, or a base64
+  cursor above 4096 bytes is rejected and leaves memory and ledger untouched.
+  A failed ledger commit does the same.
+- Merging de-duplicates by interaction id, keeps the newest 300 and counts as
+  unread only entries from other people that are newer than the stored
+  read-through watermark; own interactions never raise the badge.
+- Local-first marking: the ledger is committed before memory changes, so a
+  failed commit keeps the unread state and sends no protocol. `moment_notices_read`
+  is sent only when the watermark actually advances and stays within
+  `now + 300 s`; an unconfirmed or failed reply keeps the local read and says
+  other devices have not confirmed. Clear only empties the local list and
+  keeps cursor and watermark.
+- Opening an entry marks it read locally first, then opens the post detail by
+  id; an id that is not a canonical non-zero u64 reports an invalid target
+  instead of loading a placeholder post.
+
+Files: [MomentsInteractionsModel.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsInteractionsModel.kt), [MomentsInteractionsController.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsInteractionsController.kt), [MomentsInteractionsScreen.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsInteractionsScreen.kt), plus [MessageStore.kt](app/src/main/java/dev/agentwechat/litetalk/storage/MessageStore.kt) (v3 ledger with an optimistic prior-blob check), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (host), [WorkspaceShell.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/WorkspaceShell.kt) and [MomentsScreen.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsScreen.kt) wiring.
+New tests: moments/MomentsInteractionsModelTest (9) and moments/MomentsInteractionsControllerTest (11). They compile; they have not been run on a device yet.
+
+Not covered: the remote read watermark that arrives with message pages
+(`momentNoticesRead`, `readControls` op 7) is not consumed, nothing triggers a
+background sync, the tab itself has no badge (only the Moments header), and
+whether the `moments` snapshot inside a sync reply is identical to a feed
+reply was not confirmed. Publishing is still open.
 
 ## Roadmap
 
@@ -418,8 +460,11 @@ marking. `moments_forget` has a constructor but no UI entry.
    and UI-guard tests; no online group or contact mutation is verified.
 7. **M7 - Moments interaction writes (request level):** versioned like/unlike,
    comment/reply, delete-comment and delete-post writes with a lock-on-uncertain
-   state machine; compile-only tests so far. Publishing and the interaction
-   inbox remain open.
+   state machine; compile-only tests so far. Publishing remains open.
+8. **M8 - Moments interaction inbox (local ledger):** sync-accumulated
+   interaction list with an unread badge, local-first read marking and a
+   remote watermark write; compile-only tests so far. Remote watermark
+   consumption, background sync and a tab-level badge remain open.
 
 ## Feasibility background
 
