@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -58,6 +59,7 @@ import dev.agentwechat.litetalk.pyui.PyLargeTitle
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.pyui.PyUnreadBadge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -82,6 +84,7 @@ internal fun MomentsScreen(
     account: String,
     call: suspend (JSONObject) -> JSONObject,
     onBack: (() -> Unit)? = null,
+    interactions: MomentsInteractionsController? = null,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -90,16 +93,40 @@ internal fun MomentsScreen(
     var author by remember(account) { mutableStateOf<MomentsAuthorState?>(null) }
     val latestAuthor by rememberUpdatedState(author)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(state, lifecycle) {
+    DisposableEffect(state, lifecycle, interactions) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) state.cancel()
+            if (event == Lifecycle.Event.ON_STOP) interactions?.cancel()
             if (event == Lifecycle.Event.ON_STOP) latestAuthor?.setActive(false)
             if (event == Lifecycle.Event.ON_START) latestAuthor?.setActive(true)
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer); state.cancel(); latestAuthor?.setActive(false) }
+        onDispose { lifecycle.removeObserver(observer); state.cancel(); interactions?.cancel(); latestAuthor?.setActive(false) }
     }
     LaunchedEffect(state) { state.loadFeed(scope, { latestCall(it) }, "refresh") }
+    var inboxOpen by remember(account) { mutableStateOf(false) }
+    if (inboxOpen && interactions != null) {
+        BackHandler(onBack = { inboxOpen = false })
+        MomentsInteractionsScreen(
+            state = interactions.state,
+            markingRead = interactions.markingRead,
+            message = interactions.message,
+            onBack = { inboxOpen = false },
+            onMarkAllRead = interactions::markAllRead,
+            onClear = interactions::clearLocal,
+            onOpen = { interaction ->
+                scope.launch {
+                    // 先把已读写回台账，失败就不跳转。
+                    if (interactions.markRead(interaction.id)) {
+                        inboxOpen = false
+                        state.openPostById(scope, { latestCall(it) }, interaction.postID)
+                    }
+                }
+            },
+            modifier = modifier,
+        )
+        return
+    }
     fun openAuthor(post: MomentPost) {
         state.cancel()
         author?.setActive(false)
@@ -140,6 +167,17 @@ internal fun MomentsScreen(
             PyLargeTitle(
                 title = "朋友圈",
                 actions = {
+                    if (interactions != null) {
+                        BadgedBox(badge = { PyUnreadBadge(count = interactions.unreadCount) }) {
+                            IconButton(onClick = { inboxOpen = true; interactions.sync() }) {
+                                Icon(
+                                    imageVector = PyIcons.messages,
+                                    contentDescription = "互动消息",
+                                    tint = colors.accent,
+                                )
+                            }
+                        }
+                    }
                     if (state.busy) {
                         IconButton(onClick = state::cancel) {
                             Icon(
@@ -215,9 +253,9 @@ internal fun MomentsScreen(
                         )
                         PyRowDivider()
                         MomentActionRow(
-                            title = "查看 ${post.author} 的朋友圈",
+                            title = if (post.author.isBlank()) "查看作者朋友圈" else "查看 ${post.author} 的朋友圈",
                             onClick = { openAuthor(post) },
-                            enabled = !state.busy,
+                            enabled = !state.busy && post.publisher.isNotBlank(),
                             icon = PyIcons.moments,
                         )
                         if (state.busy) {
@@ -832,6 +870,22 @@ internal class MomentsReadState(private val account: String) {
         writing = false
         writeLocked = false
         writeMessage = null
+    }
+
+    /**
+     * 从互动收件箱跳到详情：此时只知道动态编号，其余字段等详情回包后再渲染。
+     * 编号不是规范非 0 u64 时直接放弃（服务端一定拒绝）。
+     */
+    fun openPostById(scope: CoroutineScope, call: suspend (JSONObject) -> JSONObject, postID: String): Boolean {
+        val canonical = postID.toULongOrNull()?.let { it != 0uL && it.toString() == postID } == true
+        if (!canonical) { notice = "该互动指向的动态编号无效，无法打开。"; return false }
+        cancel()
+        loadDetail(scope, call, MomentPost(
+            id = postID, publisher = "", author = "", createdAt = 0, content = "", location = "",
+            mediaCount = 0, shareTitle = "", shareSource = "", likeCount = null, commentCount = null,
+            likes = emptyList(), comments = emptyList(), deleted = false, version = "", liked = null,
+        ))
+        return true
     }
 
     private fun read(scope: CoroutineScope, mode: String, block: suspend (Long) -> Unit): Boolean {

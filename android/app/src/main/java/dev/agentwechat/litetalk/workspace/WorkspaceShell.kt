@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -94,6 +95,12 @@ internal fun WorkspaceShell(
 ) {
     val context = LocalContext.current
     val controller = remember(saved.account) { InboxController(context, saved) }
+    val shellScope = rememberCoroutineScope()
+    // 互动收件箱提到壳层：台账在进入工作区时就解码，朋友圈页顶栏与标签都能直接读未读数。
+    val interactions = remember(saved.account, controller, shellScope) {
+        controller.momentsInteractions(shellScope)
+    }
+    LaunchedEffect(interactions) { interactions.start() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var active by remember { mutableStateOf(false) }
     DisposableEffect(controller, lifecycle) {
@@ -210,6 +217,7 @@ internal fun WorkspaceShell(
                             account = saved.account,
                             call = controller::featureCall,
                             onBack = null, // 标签根页面：不显示返回、不注册返回
+                            interactions = interactions,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }

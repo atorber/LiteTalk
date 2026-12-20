@@ -18,6 +18,8 @@ import dev.agentwechat.litetalk.chat.isCanonicalServerID
 import dev.agentwechat.litetalk.chat.isMemberIdentity
 import dev.agentwechat.litetalk.chat.MediaViewerItems
 import dev.agentwechat.litetalk.login.installationID
+import dev.agentwechat.litetalk.moments.MomentsInteractionsController
+import dev.agentwechat.litetalk.moments.MomentsInteractionsHost
 import dev.agentwechat.litetalk.native.RustSession
 import dev.agentwechat.litetalk.native.XmNative
 import dev.agentwechat.litetalk.native.MediaReader
@@ -673,6 +675,60 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             priorityCalls.decrementAndGet()
         }
     }
+
+    /**
+    * Native-only submissions (media sends, Moments publish) bypass [featureCall]: they carry
+    * their own control JSON, so they need the live session plus the foreground lease instead.
+    *
+    * Returns null when there is no foreground connection or it changed while waiting for the
+    * wire; callers must treat null as "not submitted" and never retry blindly. [block] runs
+    * while the wire is held, so it must not call back into [featureCall] or this function.
+    */
+    internal suspend fun <T> withNativeLease(block: suspend (RustSession, Long) -> T): T? {
+        if (disposed) return null
+        val ticket = generation
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (!foreground || lease == 0L || state !is InboxState.Connected) return null
+        return wire.withLock {
+            if (ticket != generation || !foreground || owner !== session || nativeGeneration != lease) {
+                return@withLock null
+            }
+            block(session, lease)
+        }
+    }
+
+    /**
+     * 朋友圈互动收件箱的宿主桥接。
+     *
+     * moments_sync 的 Rust 变体没有 account 字段（只有 generation），moment_notices_read 两者都有；
+     * 这里一律走 featureCall，由它按白名单注入，避免 deny_unknown_fields 整包拒绝。
+     * 台账读写另走 store（同一 SQLite 连接、串行）。
+     */
+    internal fun momentsInteractions(scope: CoroutineScope): MomentsInteractionsController =
+        MomentsInteractionsController(
+            host = object : MomentsInteractionsHost {
+                override val account: String get() = saved.account
+                override val connected: Boolean
+                    get() = foreground && state is InboxState.Connected && nativeGeneration != 0L
+
+                override suspend fun momentsSync(key: ByteArray?): JSONObject? = runCatching {
+                    val command = JSONObject().put("action", "moments_sync")
+                    if (key != null && key.isNotEmpty()) {
+                        command.put("key", android.util.Base64.encodeToString(key, android.util.Base64.NO_WRAP))
+                    }
+                    featureCall(command)
+                }.getOrNull()
+
+                override suspend fun markNoticesRead(through: Long): JSONObject? = runCatching {
+                    featureCall(JSONObject().put("action", "moment_notices_read").put("through", through))
+                }.getOrNull()
+
+                override suspend fun <T> store(block: suspend (MessageStore) -> T): T? =
+                    withContext(Dispatchers.IO) { runCatching { block(store) }.getOrNull() }
+            },
+            scope = scope,
+        )
 
     /**
      * 「分享名片」的本地候选：只列协议允许作为名片目标的 ordinary 联系人。
