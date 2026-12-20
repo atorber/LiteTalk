@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 private enum class GroupEditorKind { NAME, MY_NAME, ANNOUNCEMENT, REMARK, ADD, REMOVE, LEAVE, QR }
 
@@ -69,7 +70,7 @@ internal fun GroupManagementDialog(
             if (result?.departedRoom != null) { onLeft(); return }
             val value = result?.snapshot
             if (value == null) {
-                failure = replyProblem(reply) ?: "无法读取群管理信息"
+                failure = replyProblem(reply) ?: tr("无法读取群管理信息")
             } else {
                 snapshot = value
                 blocked = false
@@ -77,7 +78,7 @@ internal fun GroupManagementDialog(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            failure = error.message ?: "无法读取群管理信息"
+            failure = error.message ?: tr("无法读取群管理信息")
         } finally {
             loading = false
         }
@@ -94,7 +95,7 @@ internal fun GroupManagementDialog(
                 val reply = call(GroupRequests.edit(account, GroupRequests.newOperation(), current.version, change))
                 val result = GroupRequests.parseEdit(reply)
                 if (result == null) {
-                    failure = replyProblem(reply) ?: "服务端返回了无法识别的群管理结果"
+                    failure = replyProblem(reply) ?: tr("服务端返回了无法识别的群管理结果")
                     blocked = true
                 } else if (result.departedRoom != null) {
                     editor = null
@@ -105,9 +106,9 @@ internal fun GroupManagementDialog(
                     if (result.approvalRequired || result.status == "needs_review" || !conclusive) {
                         blocked = true
                         notice = when {
-                            result.approvalRequired -> "此操作需要确认，结果尚未确认；请重新读取群资料核对。"
+                            result.approvalRequired -> tr("此操作需要确认，结果尚未确认；请重新读取群资料核对。")
                             result.status == "needs_review" -> GroupRequests.statusLabel(result.status)
-                            else -> "操作结果未确认；请重新读取群资料核对，不要直接重复提交。"
+                            else -> tr("操作结果未确认；请重新读取群资料核对，不要直接重复提交。")
                         }
                     } else {
                         notice = if (result.confirmed) success else GroupRequests.statusLabel(result.status)
@@ -117,7 +118,7 @@ internal fun GroupManagementDialog(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                failure = error.message ?: "群管理操作失败"
+                failure = error.message ?: tr("群管理操作失败")
                 blocked = true
             } finally {
                 busy = false
@@ -137,13 +138,13 @@ internal fun GroupManagementDialog(
                     notice = success
                     load()
                 } else {
-                    failure = replyProblem(reply) ?: "群管理操作未完成"
+                    failure = replyProblem(reply) ?: tr("群管理操作未完成")
                     blocked = true
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                failure = error.message ?: "群管理操作失败"
+                failure = error.message ?: tr("群管理操作失败")
                 blocked = true
             } finally {
                 busy = false
@@ -157,7 +158,7 @@ internal fun GroupManagementDialog(
     if (editor == null) {
         AlertDialog(
             onDismissRequest = { if (!busy) onDismiss() },
-            title = { Text("群聊管理") },
+            title = { Text(tr("群聊管理")) },
             text = {
                 Column(
                     Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
@@ -165,13 +166,13 @@ internal fun GroupManagementDialog(
                 ) {
                     if (loading) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Text("正在读取群管理信息…", style = PyTheme.type.footnote)
+                        Text(tr("正在读取群管理信息…"), style = PyTheme.type.footnote)
                     }
                     failure?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.destructive) }
                     notice?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.accent) }
                     if (blocked) {
-                        Text("结果未确认：请先重新读取群资料核对，不要直接重复提交。", style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
-                        TextButton(onClick = { editor = null; scope.launch { load() } }, enabled = !busy) { Text("重新读取群资料") }
+                        Text(tr("结果未确认：请先重新读取群资料核对，不要直接重复提交。"), style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
+                        TextButton(onClick = { editor = null; scope.launch { load() } }, enabled = !busy) { Text(tr("重新读取群资料")) }
                     }
                     if (value != null) GroupSnapshotContent(
                         snapshot = value,
@@ -179,59 +180,59 @@ internal fun GroupManagementDialog(
                         busy = busy || blocked || loading,
                         canInvite = loadContactChoices != null,
                         onEdit = { editor = it },
-                        onClearAnnouncement = { submit(GroupRequests.changeClearAnnouncement(room), "群公告已清空") },
+                        onClearAnnouncement = { submit(GroupRequests.changeClearAnnouncement(room), tr("群公告已清空")) },
                         onSetSaved = { saved ->
                             submitSimple(
                                 GroupRequests.setSavedToContacts(room, saved),
                                 "group_saved_set",
-                                if (saved) "已保存到通讯录" else "已从通讯录移除",
+                                if (saved) tr("已保存到通讯录") else tr("已从通讯录移除"),
                             )
                         },
                     )
                 }
             },
-            confirmButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("关闭") } },
+            confirmButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text(tr("关闭")) } },
         )
     }
 
     val snap = value ?: return
     when (editor) {
         GroupEditorKind.NAME -> GroupTextDialog(
-            title = "修改群聊名称",
+            title = tr("修改群聊名称"),
             initial = snap.title.orEmpty(),
-            label = "群聊名称",
+            label = tr("群聊名称"),
             validate = { GroupRequests.displayProblem(it) },
             onDismiss = { editor = null },
-            onSubmit = { editor = null; submit(GroupRequests.changeRename(room, it), "群聊名称已修改") },
+            onSubmit = { editor = null; submit(GroupRequests.changeRename(room, it), tr("群聊名称已修改")) },
         )
         GroupEditorKind.MY_NAME -> GroupTextDialog(
-            title = "修改我在本群的昵称",
+            title = tr("修改我在本群的昵称"),
             initial = snap.myName.orEmpty(),
-            label = "群内昵称（留空表示清除）",
+            label = tr("群内昵称（留空表示清除）"),
             validate = { GroupRequests.displayProblem(it, allowEmpty = true) },
             onDismiss = { editor = null },
-            onSubmit = { editor = null; submit(GroupRequests.changeMyName(room, it), "群内昵称已修改") },
+            onSubmit = { editor = null; submit(GroupRequests.changeMyName(room, it), tr("群内昵称已修改")) },
         )
         GroupEditorKind.ANNOUNCEMENT -> GroupTextDialog(
-            title = "修改群公告",
+            title = tr("修改群公告"),
             initial = snap.announcement.orEmpty(),
-            label = "群公告",
-            helper = "最多 2000 字；首尾不能有空格或换行。",
+            label = tr("群公告"),
+            helper = tr("最多 2000 字；首尾不能有空格或换行。"),
             multiline = true,
             validate = { GroupRequests.announcementProblem(it) },
             onDismiss = { editor = null },
-            onSubmit = { editor = null; submit(GroupRequests.changeSetAnnouncement(room, it), "群公告已更新") },
+            onSubmit = { editor = null; submit(GroupRequests.changeSetAnnouncement(room, it), tr("群公告已更新")) },
         )
         GroupEditorKind.REMARK -> GroupTextDialog(
-            title = "修改群备注",
+            title = tr("修改群备注"),
             initial = snap.remark.orEmpty(),
-            label = "群备注（留空表示清除）",
-            helper = "备注只保存在你这边，不会通知群成员。",
+            label = tr("群备注（留空表示清除）"),
+            helper = tr("备注只保存在你这边，不会通知群成员。"),
             validate = { GroupRequests.remarkProblem(it) },
             onDismiss = { editor = null },
             onSubmit = {
                 editor = null
-                submitSimple(GroupRequests.setRemark(room, it), "group_remark_set", "群备注已更新")
+                submitSimple(GroupRequests.setRemark(room, it), "group_remark_set", tr("群备注已更新"))
             },
         )
         GroupEditorKind.ADD -> loadContactChoices?.let { loader ->
@@ -240,23 +241,23 @@ internal fun GroupManagementDialog(
                 account = account,
                 load = loader,
                 onDismiss = { editor = null },
-                onSubmit = { editor = null; submit(GroupRequests.changeAddMembers(room, it), "已邀请所选成员") },
+                onSubmit = { editor = null; submit(GroupRequests.changeAddMembers(room, it), tr("已邀请所选成员")) },
             )
         }
         GroupEditorKind.REMOVE -> GroupRemoveMembersDialog(
             snapshot = snap,
             account = account,
             onDismiss = { editor = null },
-            onSubmit = { editor = null; submit(GroupRequests.changeRemoveMembers(room, it), "已移出所选成员") },
+            onSubmit = { editor = null; submit(GroupRequests.changeRemoveMembers(room, it), tr("已移出所选成员")) },
         )
         GroupEditorKind.LEAVE -> AlertDialog(
             onDismissRequest = { editor = null },
-            title = { Text("退出群聊") },
-            text = { Text("确定退出「${snap.displayTitle}」？退出后你将不再收到该群消息，想要回来需由其他成员重新邀请。") },
+            title = { Text(tr("退出群聊")) },
+            text = { Text(tr("确定退出「{0}」？退出后你将不再收到该群消息，想要回来需由其他成员重新邀请。", snap.displayTitle)) },
             confirmButton = {
-                TextButton(onClick = { editor = null; submit(GroupRequests.changeLeave(room), "已退出群聊") }) { Text("退出") }
+                TextButton(onClick = { editor = null; submit(GroupRequests.changeLeave(room), tr("已退出群聊")) }) { Text(tr("退出")) }
             },
-            dismissButton = { TextButton(onClick = { editor = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { editor = null }) { Text(tr("取消")) } },
         )
         GroupEditorKind.QR -> GroupQrCodeDialog(room = room, call = call, onDismiss = { editor = null })
         null -> Unit
@@ -276,44 +277,44 @@ private fun GroupSnapshotContent(
     val text = PyTheme.type
     val colors = PyTheme.colors
     Text(snapshot.displayTitle, style = text.headline, color = colors.primaryText)
-    Text("群聊 ID：${snapshot.room}", style = text.footnote, color = colors.secondaryText)
-    Text("群聊名称：${snapshot.title ?: "未读取到"}", style = text.body)
-    Text("我在本群的昵称：${snapshot.myName?.ifEmpty { "（空）" } ?: "未读取到"}", style = text.body)
-    Text("群备注：${snapshot.remark ?: "（未设置）"}", style = text.body)
+    Text(tr("群聊 ID：{0}", snapshot.room), style = text.footnote, color = colors.secondaryText)
+    Text(tr("群聊名称：{0}", snapshot.title ?: "未读取到"), style = text.body)
+    Text(tr("我在本群的昵称：{0}", snapshot.myName?.ifEmpty { "（空）" } ?: "未读取到"), style = text.body)
+    Text(tr("群备注：{0}", snapshot.remark ?: "（未设置）"), style = text.body)
     snapshot.savedToContacts?.let { saved ->
-        Text("保存到通讯录：${if (saved) "已保存" else "未保存"}", style = text.body)
+        Text(tr("保存到通讯录：{0}", if (saved) "已保存" else "未保存"), style = text.body)
     }
-    Text("群公告：${snapshot.announcement ?: "（无，或未读取到）"}", style = text.body)
-    if (!snapshot.rosterComplete) Text("群成员名单不完整，以下成员可能缺少部分信息。", style = text.footnote, color = colors.secondaryText)
+    Text(tr("群公告：{0}", snapshot.announcement ?: "（无，或未读取到）"), style = text.body)
+    if (!snapshot.rosterComplete) Text(tr("群成员名单不完整，以下成员可能缺少部分信息。"), style = text.footnote, color = colors.secondaryText)
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TextButton(onClick = { onEdit(GroupEditorKind.NAME) }, enabled = !busy) { Text("改群名") }
-        TextButton(onClick = { onEdit(GroupEditorKind.MY_NAME) }, enabled = !busy) { Text("改我的昵称") }
+        TextButton(onClick = { onEdit(GroupEditorKind.NAME) }, enabled = !busy) { Text(tr("改群名")) }
+        TextButton(onClick = { onEdit(GroupEditorKind.MY_NAME) }, enabled = !busy) { Text(tr("改我的昵称")) }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TextButton(onClick = { onEdit(GroupEditorKind.REMARK) }, enabled = !busy) { Text("改群备注") }
-        TextButton(onClick = { onEdit(GroupEditorKind.ADD) }, enabled = !busy && canInvite) { Text("邀请成员") }
+        TextButton(onClick = { onEdit(GroupEditorKind.REMARK) }, enabled = !busy) { Text(tr("改群备注")) }
+        TextButton(onClick = { onEdit(GroupEditorKind.ADD) }, enabled = !busy && canInvite) { Text(tr("邀请成员")) }
     }
     if (snapshot.canRemove && snapshot.announcement != null) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(onClick = { onEdit(GroupEditorKind.ANNOUNCEMENT) }, enabled = !busy) { Text(if (snapshot.announcement.isEmpty()) "发布群公告" else "改群公告") }
-            if (snapshot.announcement.isNotEmpty()) TextButton(onClick = onClearAnnouncement, enabled = !busy) { Text("清空群公告") }
+            TextButton(onClick = { onEdit(GroupEditorKind.ANNOUNCEMENT) }, enabled = !busy) { Text(if (snapshot.announcement.isEmpty()) tr("发布群公告") else tr("改群公告")) }
+            if (snapshot.announcement.isNotEmpty()) TextButton(onClick = onClearAnnouncement, enabled = !busy) { Text(tr("清空群公告")) }
         }
     } else if (snapshot.announcement != null && snapshot.announcement.isNotEmpty()) {
-        Text("只有群主或管理员可以修改群公告。", style = text.footnote, color = colors.secondaryText)
+        Text(tr("只有群主或管理员可以修改群公告。"), style = text.footnote, color = colors.secondaryText)
     }
     snapshot.savedToContacts?.let { saved ->
-        TextButton(onClick = { onSetSaved(!saved) }, enabled = !busy) { Text(if (saved) "从通讯录移除" else "保存到通讯录") }
+        TextButton(onClick = { onSetSaved(!saved) }, enabled = !busy) { Text(if (saved) tr("从通讯录移除") else tr("保存到通讯录")) }
     }
     if (snapshot.canRemove && snapshot.removableMembers(account).isNotEmpty()) {
-        TextButton(onClick = { onEdit(GroupEditorKind.REMOVE) }, enabled = !busy) { Text("移出成员") }
+        TextButton(onClick = { onEdit(GroupEditorKind.REMOVE) }, enabled = !busy) { Text(tr("移出成员")) }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TextButton(onClick = { onEdit(GroupEditorKind.QR) }, enabled = !busy) { Text("群二维码") }
-        TextButton(onClick = { onEdit(GroupEditorKind.LEAVE) }, enabled = !busy) { Text("退出群聊") }
+        TextButton(onClick = { onEdit(GroupEditorKind.QR) }, enabled = !busy) { Text(tr("群二维码")) }
+        TextButton(onClick = { onEdit(GroupEditorKind.LEAVE) }, enabled = !busy) { Text(tr("退出群聊")) }
     }
-    Text("群成员（${snapshot.members.size}）", style = text.headline, color = colors.primaryText)
+    Text(tr("群成员（{0}）", snapshot.members.size), style = text.headline, color = colors.primaryText)
     snapshot.members.forEach { member ->
-        val suffix = when { member.isOwner -> " · 群主"; member.isAdmin -> " · 管理员"; else -> "" }
+        val suffix = when { member.isOwner -> tr(" · 群主"); member.isAdmin -> tr(" · 管理员"); else -> "" }
         Text("${member.displayName}${suffix}  ${member.id}", style = text.footnote, color = colors.primaryText)
     }
 }
@@ -353,9 +354,9 @@ private fun GroupTextDialog(
             TextButton(onClick = {
                 val problem = validate(value)
                 if (problem != null) error = problem else onSubmit(value)
-            }) { Text("保存") }
+            }) { Text(tr("保存")) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消")) } },
     )
 }
 
@@ -376,7 +377,7 @@ private fun GroupAddMembersDialog(
         try {
             all = snapshot.addableChoices(load(), account)
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (e: Exception) { failure = e.message ?: "无法读取联系人" }
+        catch (e: Exception) { failure = e.message ?: tr("无法读取联系人") }
     }
     val candidates = remember(all, query) {
         val q = query.trim()
@@ -384,19 +385,19 @@ private fun GroupAddMembersDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("邀请成员 · 已选 ${chosen.size}") },
+        title = { Text(tr("邀请成员 · 已选 {0}", chosen.size)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.heightIn(max = 420.dp)) {
                 OutlinedTextField(
                     value = query, onValueChange = { if (it.length <= 128) query = it },
-                    label = { Text("搜索联系人") }, modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text(tr("搜索联系人")) }, modifier = Modifier.fillMaxWidth(), singleLine = true,
                 )
                 failure?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.destructive) }
                 if (all == null && failure == null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Text("正在读取联系人…", style = PyTheme.type.footnote)
+                    Text(tr("正在读取联系人…"), style = PyTheme.type.footnote)
                 }
-                if (all != null && candidates.isEmpty()) Text("没有可邀请的联系人", style = PyTheme.type.footnote)
+                if (all != null && candidates.isEmpty()) Text(tr("没有可邀请的联系人"), style = PyTheme.type.footnote)
                 LazyColumn(Modifier.heightIn(max = 260.dp)) {
                     items(candidates, key = { it.username }) { choice ->
                         val checked = choice.username in chosen
@@ -423,9 +424,9 @@ private fun GroupAddMembersDialog(
                 val members = chosen.toList()
                 val problem = GroupRequests.membersProblem(members, account)
                 if (problem != null) error = problem else onSubmit(members)
-            }) { Text("邀请") }
+            }) { Text(tr("邀请")) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消")) } },
     )
 }
 
@@ -441,7 +442,7 @@ private fun GroupRemoveMembersDialog(
     var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("移出成员 · 已选 ${chosen.size}") },
+        title = { Text(tr("移出成员 · 已选 {0}", chosen.size)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.heightIn(max = 420.dp)) {
                 LazyColumn(Modifier.heightIn(max = 300.dp)) {
@@ -470,9 +471,9 @@ private fun GroupRemoveMembersDialog(
                 val members = chosen.toList()
                 val problem = GroupRequests.membersProblem(members, account)
                 if (problem != null) error = problem else onSubmit(members)
-            }) { Text("移出") }
+            }) { Text(tr("移出")) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消")) } },
     )
 }
 
@@ -486,35 +487,35 @@ private fun GroupQrCodeDialog(room: String, call: suspend (JSONObject) -> JSONOb
             val reply = call(GroupRequests.qrCode(room))
             val value = GroupRequests.parseQrCode(reply)
             if (value == null) {
-                failure = replyProblem(reply) ?: "暂时无法获取群二维码"
+                failure = replyProblem(reply) ?: tr("暂时无法获取群二维码")
             } else {
                 code = value
                 val encoded = value.imageBase64
-                if (encoded.length > 8_000_000) failure = "二维码图片过大"
+                if (encoded.length > 8_000_000) failure = tr("二维码图片过大")
                 else bitmap = withContext(Dispatchers.Default) {
                     runCatching {
                         val bytes = Base64.decode(encoded, Base64.DEFAULT)
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     }.getOrNull()
                 }
-                if (bitmap == null && failure == null) failure = "无法解码群二维码"
+                if (bitmap == null && failure == null) failure = tr("无法解码群二维码")
             }
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (e: Exception) { failure = e.message ?: "暂时无法获取群二维码" }
+        catch (e: Exception) { failure = e.message ?: tr("暂时无法获取群二维码") }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("群二维码") },
+        title = { Text(tr("群二维码")) },
         text = {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (bitmap == null && failure == null) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                 failure?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.destructive) }
-                bitmap?.let { Image(bitmap = it.asImageBitmap(), contentDescription = "群二维码", modifier = Modifier.size(240.dp)) }
+                bitmap?.let { Image(bitmap = it.asImageBitmap(), contentDescription = tr("群二维码"), modifier = Modifier.size(240.dp)) }
                 code?.footerWording?.let { Text(it, style = PyTheme.type.footnote) }
                 code?.revokeWording?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText) }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(tr("关闭")) } },
     )
 }
 
@@ -522,6 +523,6 @@ private fun replyProblem(reply: JSONObject): String? {
     val kind = reply.optString("kind")
     val code = reply.optString("error").takeIf { it.isNotBlank() && it != "null" }
     if (code != null) return readError(code)
-    if (kind.isNotBlank()) return "操作未完成：$kind"
+    if (kind.isNotBlank()) return tr("操作未完成：{0}", kind)
     return null
 }

@@ -4,20 +4,21 @@ import dev.agentwechat.litetalk.chat.FavoriteTarget
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import dev.agentwechat.litetalk.i18n.tr
 
 internal const val FAVORITE_U32_MAX = 0xffff_ffffL
 
 /** Every cloud favorites envelope names its kind and our account; anything else is a failure. */
 internal fun requireFavoriteReply(reply: JSONObject, kind: String, account: String) {
     check(reply.optString("kind") == kind) {
-        "收藏请求失败：${reply.optString("error").ifBlank { reply.optString("kind", "unknown") }}"
+        tr("收藏请求失败：{0}", reply.optString("error").ifBlank { reply.optString("kind", "unknown") })
     }
-    check(reply.getString("account") == account) { "收藏响应账号不一致" }
+    check(reply.getString("account") == account) { tr("收藏响应账号不一致") }
 }
 
 internal fun JSONObject.favoriteLong(name: String): Long {
     val raw = get(name)
-    require(raw is Int || raw is Long) { "收藏字段 $name 不是整数" }
+    require(raw is Int || raw is Long) { tr("收藏字段 {0} 不是整数", name) }
     return (raw as Number).toLong()
 }
 
@@ -42,23 +43,23 @@ internal class FavoriteCatalog(val revision: String, val item: FavoriteTarget?, 
             requireFavoriteReply(reply, "cloud_favorite_catalog", account)
             val payload = reply.getJSONObject("cloudFavoriteCatalog")
             val revision = payload.getString("revision")
-            require(validSha256(revision)) { "标签目录版本号无效" }
+            require(validSha256(revision)) { tr("标签目录版本号无效") }
             val item = if (!payload.has("item") || payload.isNull("item")) null else {
                 val source = payload.getJSONObject("item")
                 val id = source.favoriteLong("id")
                 val sequence = source.favoriteLong("sequence")
-                require(id in 1..FAVORITE_U32_MAX && sequence in 1..FAVORITE_U32_MAX) { "标签目录条目无效" }
+                require(id in 1..FAVORITE_U32_MAX && sequence in 1..FAVORITE_U32_MAX) { tr("标签目录条目无效") }
                 FavoriteTarget(id, sequence)
             }
             val array = payload.getJSONArray("rows")
-            require(array.length() <= 1000) { "标签目录超出限制" }
+            require(array.length() <= 1000) { tr("标签目录超出限制") }
             val seen = HashSet<Long>()
             val rows = ArrayList<FavoriteCatalogRow>(array.length())
             for (index in 0 until array.length()) {
                 val row = array.getJSONObject(index)
                 val id = row.favoriteLong("id")
                 val name = row.getString("name")
-                require(id in 1..FAVORITE_U32_MAX && seen.add(id) && catalogNameProblem(name) == null) { "标签目录行无效" }
+                require(id in 1..FAVORITE_U32_MAX && seen.add(id) && catalogNameProblem(name) == null) { tr("标签目录行无效") }
                 rows.add(FavoriteCatalogRow(id, name, row.getBoolean("bound")))
             }
             return FavoriteCatalog(revision, item, rows)
@@ -68,10 +69,10 @@ internal class FavoriteCatalog(val revision: String, val item: FavoriteTarget?, 
 
 /** Catalog tag names share the 80 byte limit of item tags. */
 internal fun catalogNameProblem(name: String): String? = when {
-    name.isBlank() -> "标签名不能为空"
-    name.toByteArray().size > 80 -> "标签名最多 80 字节"
-    name.trim() != name -> "标签名首尾不能有空白"
-    name.any { it.isISOControl() || it == ',' || it == '，' } -> "标签名不能含逗号或控制字符"
+    name.isBlank() -> tr("标签名不能为空")
+    name.toByteArray().size > 80 -> tr("标签名最多 80 字节")
+    name.trim() != name -> tr("标签名首尾不能有空白")
+    name.any { it.isISOControl() || it == ',' || it == '，' } -> tr("标签名不能含逗号或控制字符")
     else -> null
 }
 
@@ -99,7 +100,7 @@ internal object FavoriteCatalogRequests {
         edit(account, operation, revision, JSONObject().put("kind", "create").put("name", catalogName(name)))
 
     private fun edit(account: String, operation: String, revision: String, change: JSONObject): JSONObject {
-        require(validFavoriteOperation(operation) && validSha256(revision)) { "标签目录编辑参数无效" }
+        require(validFavoriteOperation(operation) && validSha256(revision)) { tr("标签目录编辑参数无效") }
         val request = JSONObject().put("edit", JSONObject().put("operation", operation).put("revision", revision).put("change", change))
         return JSONObject().put("action", "cloud_favorite_catalog").put("account", account).put("request", request)
     }
@@ -134,17 +135,17 @@ internal class FavoriteWriteReceipt private constructor(
             requireFavoriteReply(reply, "cloud_favorite_write", account)
             val result = reply.getJSONObject("cloudFavoriteWrite")
             val outcome = result.getString("outcome")
-            require(outcome in OUTCOMES) { "收藏写入结果无效" }
+            require(outcome in OUTCOMES) { tr("收藏写入结果无效") }
             val id = if (!result.has("id") || result.isNull("id")) null else result.favoriteLong("id")
-                .also { require(it in 1..FAVORITE_U32_MAX) { "收藏写入编号无效" } }
-            require(id == null || outcome == "accepted" || outcome == "needs_review") { "收藏写入回执编号无效" }
+                .also { require(it in 1..FAVORITE_U32_MAX) { tr("收藏写入编号无效") } }
+            require(id == null || outcome == "accepted" || outcome == "needs_review") { tr("收藏写入回执编号无效") }
             val deletes = result.optJSONArray("deleteResults")
             val tags = result.optJSONArray("tagResults")
-            require(deletes == null || tags == null) { "收藏写入回执同时含删除与标签结果" }
+            require(deletes == null || tags == null) { tr("收藏写入回执同时含删除与标签结果") }
             val issue = result.optStringOrNull("inlineSaveIssue")
             val code = result.optStringOrNull("saveRejectionCode")
             val noteIssue = result.optStringOrNull("noteSaveIssue")
-            require(deletes == null && tags == null || issue == null && code == null) { "批量写入回执含内联保存结果" }
+            require(deletes == null && tags == null || issue == null && code == null) { tr("批量写入回执含内联保存结果") }
             return FavoriteWriteReceipt(
                 outcome, id,
                 deletes?.let { parseBatch(it, "deleted", { value -> value is Boolean }) { id, value -> BatchDeleteResult(id, value as Boolean) } } ?: emptyList(),
@@ -154,13 +155,13 @@ internal class FavoriteWriteReceipt private constructor(
         }
 
         private fun <T> parseBatch(array: JSONArray, field: String, valid: (Any?) -> Boolean, build: (Long, Any) -> T): List<T> {
-            require(array.length() in 1..20) { "批量结果数量无效" }
+            require(array.length() in 1..20) { tr("批量结果数量无效") }
             val seen = HashSet<Long>()
             return List(array.length()) { index ->
                 val row = array.getJSONObject(index)
                 val id = row.favoriteLong("id")
                 val value = row.get(field)
-                require(id in 1..FAVORITE_U32_MAX && seen.add(id) && valid(value)) { "批量结果行无效" }
+                require(id in 1..FAVORITE_U32_MAX && seen.add(id) && valid(value)) { tr("批量结果行无效") }
                 build(id, value)
             }
         }
@@ -181,13 +182,13 @@ internal object FavoriteWrites {
     fun linkProblem(title: String, address: String): String? {
         val trimmedTitle = title.trim()
         val trimmedAddress = address.trim()
-        if (trimmedTitle.isEmpty()) return "标题不能为空"
-        if (trimmedTitle.toByteArray().size > MAX_TITLE_BYTES) return "标题最多 256 字节"
-        if (trimmedTitle.any { it.isISOControl() }) return "标题不能含控制字符"
-        if (trimmedAddress.isEmpty()) return "网址不能为空"
-        if (trimmedAddress.toByteArray().size > MAX_ADDRESS_BYTES) return "网址最多 8192 字节"
-        if (trimmedAddress.any { it.isISOControl() || it.isWhitespace() }) return "网址不能含空白或控制字符"
-        if (!trimmedAddress.contains("://")) return "网址需带协议头，如 https://"
+        if (trimmedTitle.isEmpty()) return tr("标题不能为空")
+        if (trimmedTitle.toByteArray().size > MAX_TITLE_BYTES) return tr("标题最多 256 字节")
+        if (trimmedTitle.any { it.isISOControl() }) return tr("标题不能含控制字符")
+        if (trimmedAddress.isEmpty()) return tr("网址不能为空")
+        if (trimmedAddress.toByteArray().size > MAX_ADDRESS_BYTES) return tr("网址最多 8192 字节")
+        if (trimmedAddress.any { it.isISOControl() || it.isWhitespace() }) return tr("网址不能含空白或控制字符")
+        if (!trimmedAddress.contains("://")) return tr("网址需带协议头，如 https://")
         return null
     }
 
@@ -205,12 +206,12 @@ internal object FavoriteWrites {
 
     /** Targets are validated after sorting: Rust requires strictly increasing ids, 2..limit items. */
     fun batchProblem(targets: List<FavoriteTarget>, limit: Int): String? {
-        if (targets.size < 2) return "至少选择 2 条收藏"
-        if (targets.size > limit) return "一次最多操作 $limit 条收藏"
+        if (targets.size < 2) return tr("至少选择 2 条收藏")
+        if (targets.size > limit) return tr("一次最多操作 {0} 条收藏", limit)
         var previous = 0L
         for (target in targets.sortedBy { it.id }) {
-            if (target.id !in 1..FAVORITE_U32_MAX || target.sequence !in 1..FAVORITE_U32_MAX) return "所选收藏编号无效"
-            if (target.id <= previous) return "所选收藏必须按编号严格递增"
+            if (target.id !in 1..FAVORITE_U32_MAX || target.sequence !in 1..FAVORITE_U32_MAX) return tr("所选收藏编号无效")
+            if (target.id <= previous) return tr("所选收藏必须按编号严格递增")
             previous = target.id
         }
         return null
@@ -223,17 +224,17 @@ internal object FavoriteWrites {
 
     /** One shared tag list is appended to every target; Rust rejects comma or control characters. */
     fun tagsProblem(tags: List<String>): String? {
-        if (tags.isEmpty() || tags.size > MAX_TAGS_PER_ITEM) return "每条追加 1–12 个标签"
+        if (tags.isEmpty() || tags.size > MAX_TAGS_PER_ITEM) return tr("每条追加 1–12 个标签")
         tags.forEach { tag ->
-            if (tag.isEmpty() || tag.toByteArray().size > MAX_TAG_BYTES) return "每个标签 1–80 字节"
-            if (tag.trim() != tag || tag.any { it.isISOControl() || it == ',' || it == '，' }) return "标签首尾不能有空白，也不能含逗号或控制字符"
+            if (tag.isEmpty() || tag.toByteArray().size > MAX_TAG_BYTES) return tr("每个标签 1–80 字节")
+            if (tag.trim() != tag || tag.any { it.isISOControl() || it == ',' || it == '，' }) return tr("标签首尾不能有空白，也不能含逗号或控制字符")
         }
-        if (tags.distinct().size != tags.size) return "标签不能重复"
+        if (tags.distinct().size != tags.size) return tr("标签不能重复")
         return null
     }
 
     fun addTagsBatch(account: String, operation: String, targets: List<FavoriteTarget>, tags: List<String>): JSONObject {
-        require(tagsProblem(tags) == null) { "批量标签无效" }
+        require(tagsProblem(tags) == null) { tr("批量标签无效") }
         return write(
             account,
             JSONObject().put("kind", "add_tags_batch").put("operation", operation)
@@ -243,7 +244,7 @@ internal object FavoriteWrites {
 
     private fun targetsJson(targets: List<FavoriteTarget>, limit: Int): JSONArray {
         val sorted = targets.sortedBy { it.id }
-        require(batchProblem(sorted, limit) == null) { "批量目标无效" }
+        require(batchProblem(sorted, limit) == null) { tr("批量目标无效") }
         return JSONArray().apply { sorted.forEach { put(JSONObject().put("id", it.id).put("sequence", it.sequence)) } }
     }
 
@@ -251,10 +252,10 @@ internal object FavoriteWrites {
         JSONObject().put("action", "cloud_favorite_write").put("account", account).put("command", command)
 
     fun outcomeLabel(receipt: FavoriteWriteReceipt): String = when (receipt.outcome) {
-        "accepted" -> "云端已确认本次操作。"
-        "rejected" -> "微信明确拒绝了本次操作，请刷新后核对。"
-        "not_submitted" -> "已知尚未提交（内容未变化、版本过期或参数无效），请刷新后核对。"
-        else -> "结果待核对：请在微信检查，禁止重发此操作."
+        "accepted" -> tr("云端已确认本次操作。")
+        "rejected" -> tr("微信明确拒绝了本次操作，请刷新后核对。")
+        "not_submitted" -> tr("已知尚未提交（内容未变化、版本过期或参数无效），请刷新后核对。")
+        else -> tr("结果待核对：请在微信检查，禁止重发此操作.")
     }
 }
 
@@ -263,8 +264,8 @@ internal object FavoriteTagIndex {
     const val MAX_TARGETS = 20
 
     fun request(account: String, targets: List<FavoriteTarget>): JSONObject {
-        require(targets.size in 1..MAX_TARGETS) { "标签索引一次 1–20 条" }
-        require(targets.all { it.id in 1..FAVORITE_U32_MAX && it.sequence in 1..FAVORITE_U32_MAX }) { "标签索引目标无效" }
+        require(targets.size in 1..MAX_TARGETS) { tr("标签索引一次 1–20 条") }
+        require(targets.all { it.id in 1..FAVORITE_U32_MAX && it.sequence in 1..FAVORITE_U32_MAX }) { tr("标签索引目标无效") }
         return JSONObject().put("action", "cloud_favorite_tag_index").put("account", account)
             .put("targets", JSONArray().apply { targets.forEach { put(JSONObject().put("id", it.id).put("sequence", it.sequence)) } })
     }
@@ -273,16 +274,16 @@ internal object FavoriteTagIndex {
     fun parse(reply: JSONObject, account: String): Map<Long, List<String>?> {
         requireFavoriteReply(reply, "cloud_favorite_tag_index", account)
         val entries = reply.getJSONObject("cloudFavoriteTagIndex").getJSONArray("entries")
-        require(entries.length() <= MAX_TARGETS) { "标签索引回执超出限制" }
+        require(entries.length() <= MAX_TARGETS) { tr("标签索引回执超出限制") }
         val result = HashMap<Long, List<String>?>()
         for (index in 0 until entries.length()) {
             val entry = entries.getJSONObject(index)
             val id = entry.favoriteLong("id")
             val tags = entry.optJSONArray("tags")?.let { array ->
-                require(array.length() <= 12) { "标签索引标签数量无效" }
-                List(array.length()) { array.getString(it) }.also { list -> require(list.all { it.toByteArray().size <= 80 }) { "标签索引标签无效" } }
+                require(array.length() <= 12) { tr("标签索引标签数量无效") }
+                List(array.length()) { array.getString(it) }.also { list -> require(list.all { it.toByteArray().size <= 80 }) { tr("标签索引标签无效") } }
             }
-            require(id in 1..FAVORITE_U32_MAX && result.put(id, tags) == null) { "标签索引条目无效" }
+            require(id in 1..FAVORITE_U32_MAX && result.put(id, tags) == null) { tr("标签索引条目无效") }
         }
         return result
     }
@@ -323,12 +324,12 @@ internal data class FavoriteAsset(
         fun parse(rich: JSONObject?): List<FavoriteAsset> {
             if (rich == null) return emptyList()
             val array = rich.optJSONArray("assets") ?: return emptyList()
-            require(array.length() <= 256) { "收藏附件数量超出限制" }
+            require(array.length() <= 256) { tr("收藏附件数量超出限制") }
             return List(array.length()) { position ->
                 val item = array.getJSONObject(position)
                 val index = item.favoriteLong("index")
                 val anchor = item.optStringOrNull("anchor")
-                require(index in 0..255 && anchor?.let(::validSha256) != false) { "收藏附件无效" }
+                require(index in 0..255 && anchor?.let(::validSha256) != false) { tr("收藏附件无效") }
                 FavoriteAsset(
                     index.toInt(), item.getString("kind"), item.optString("title"), item.optString("format"),
                     item.favoriteLong("size").coerceAtLeast(0), item.optBoolean("thumbnail"), anchor,

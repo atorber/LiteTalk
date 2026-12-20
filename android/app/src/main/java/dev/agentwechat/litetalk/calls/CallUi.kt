@@ -44,6 +44,7 @@ import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
 import kotlinx.coroutines.delay
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 来电横幅：直聊来电（接听 / 拒接）与群通话邀请（加入）。 */
 @Composable
@@ -74,9 +75,9 @@ internal fun IncomingCallBanner(
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = if (notice != null) {
-                                if (notice.video) "视频通话来电" else "语音通话来电"
+                                if (notice.video) tr("视频通话来电") else tr("语音通话来电")
                             } else {
-                                "群通话邀请"
+                                tr("群通话邀请")
                             },
                             style = type.headline,
                             color = colors.primaryText,
@@ -102,20 +103,20 @@ internal fun IncomingCallBanner(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (notice != null) {
                         PyPrimaryButton(
-                            text = if (canAnswer) "接听" else "暂不可接听",
+                            text = if (canAnswer) tr("接听") else tr("暂不可接听"),
                             onClick = onAnswer,
                             enabled = canAnswer,
                             modifier = Modifier.weight(1f),
                         )
                         PySecondaryButton(
-                            text = if (declining) "正在拒接…" else if (canDecline) "拒接" else "暂不可拒接",
+                            text = if (declining) tr("正在拒接…") else if (canDecline) tr("拒接") else tr("暂不可拒接"),
                             onClick = onDecline,
                             enabled = canDecline && !declining,
                             modifier = Modifier.weight(1f),
                         )
                     } else if (conference != null) {
                         PyPrimaryButton(
-                            text = if (canJoin) "加入" else "暂不可加入",
+                            text = if (canJoin) tr("加入") else tr("暂不可加入"),
                             onClick = onJoin,
                             enabled = canJoin,
                             modifier = Modifier.fillMaxWidth(),
@@ -161,7 +162,7 @@ internal fun CallScreen(
             symbol = if (display.video) PyIcons.video else PyIcons.call,
         )
         Text(
-            text = display.name.ifBlank { display.directPeer ?: display.conferenceGroup ?: "通话" },
+            text = display.name.ifBlank { display.directPeer ?: display.conferenceGroup ?: tr("通话") },
             style = type.largeTitle,
             color = colors.primaryText,
             maxLines = 1,
@@ -185,7 +186,7 @@ internal fun CallScreen(
         }
         if (display.invitedMembers.isNotEmpty()) {
             Text(
-                text = "已邀请 " + display.invitedMembers.size + " 位成员",
+                text = tr("已邀请 ") + display.invitedMembers.size + tr(" 位成员"),
                 style = type.footnote,
                 color = colors.tertiaryText,
             )
@@ -193,7 +194,7 @@ internal fun CallScreen(
         Spacer(Modifier.weight(1f))
         if (display.conference && display.phase == CallPhase.READY) {
             PySecondaryButton(
-                text = if (display.invitationsHeld || display.pendingInvite != null) "邀请成员（暂不可再发）" else "邀请成员",
+                text = if (display.invitationsHeld || display.pendingInvite != null) tr("邀请成员（暂不可再发）") else tr("邀请成员"),
                 onClick = { inviteOpen = true },
                 enabled = !display.invitationsHeld && display.pendingInvite == null,
                 modifier = Modifier.fillMaxWidth(),
@@ -203,21 +204,21 @@ internal fun CallScreen(
             IconButton(onClick = onToggleMute, enabled = display.phase == CallPhase.READY) {
                 Icon(
                     imageVector = if (display.muted) PyIcons.muted else PyIcons.voice,
-                    contentDescription = if (display.muted) "取消静音" else "静音",
+                    contentDescription = if (display.muted) tr("取消静音") else tr("静音"),
                     tint = if (display.phase == CallPhase.READY) colors.accent else colors.tertiaryText,
                 )
             }
             IconButton(onClick = onToggleSpeaker, enabled = display.phase == CallPhase.READY) {
                 Icon(
                     imageVector = PyIcons.video,
-                    contentDescription = if (display.speakerEnabled) "关闭免提" else "打开免提",
+                    contentDescription = if (display.speakerEnabled) tr("关闭免提") else tr("打开免提"),
                     tint = if (display.speakerEnabled) colors.accent else colors.tertiaryText,
                 )
             }
             IconButton(onClick = onHangup) {
                 Icon(
                     imageVector = PyIcons.close,
-                    contentDescription = "挂断",
+                    contentDescription = tr("挂断"),
                     tint = colors.destructive,
                 )
             }
@@ -248,10 +249,10 @@ private fun CallInviteDialog(
     var selected by remember { mutableStateOf(setOf<String>()) }
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("邀请成员", style = type.headline) },
+        title = { Text(tr("邀请成员"), style = type.headline) },
         text = {
             if (candidates.isEmpty()) {
-                Text("本机通讯录缓存里没有可邀请的联系人。", style = type.footnote, color = colors.secondaryText)
+                Text(tr("本机通讯录缓存里没有可邀请的联系人。"), style = type.footnote, color = colors.secondaryText)
             } else {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
                     items(candidates, key = { it.username }) { choice ->
@@ -288,11 +289,11 @@ private fun CallInviteDialog(
         },
         confirmButton = {
             TextButton(onClick = { onPick(selected.toList()) }, enabled = selected.isNotEmpty()) {
-                Text("邀请 ", color = colors.accent)
+                Text(tr("邀请 "), color = colors.accent)
             }
         },
         dismissButton = {
-            TextButton(onClick = onClose) { Text("取消", color = colors.secondaryText) }
+            TextButton(onClick = onClose) { Text(tr("取消"), color = colors.secondaryText) }
         },
     )
 }

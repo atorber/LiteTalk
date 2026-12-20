@@ -40,6 +40,7 @@ import java.util.Date
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 一次支付卡片操作，交给宿主异步执行并返回结果或失败原因。 */
 internal fun interface PaymentCaller {
@@ -90,9 +91,9 @@ internal fun PaymentDetailDialog(
     val packet: String = target.packet ?: ""
     val packetProblemInitial = Payments.packetProblem(packet)
     val title = when {
-        target.isRedPacket -> "微信红包";
-        target.isGroupAA -> "群收款详情";
-        else -> "微信转账";
+        target.isRedPacket -> tr("微信红包");
+        target.isGroupAA -> tr("群收款详情");
+        else -> tr("微信转账");
     }
 
     fun dismiss() {
@@ -105,12 +106,12 @@ internal fun PaymentDetailDialog(
 
     suspend fun loadLiveStatus() {
         if (packetProblemInitial != null) {
-            error = "该历史消息同步于旧版本，缺少原始报文，暂无法查询或操作；新收发的转账/红包/群收款可直接查询。"
+            error = tr("该历史消息同步于旧版本，缺少原始报文，暂无法查询或操作；新收发的转账/红包/群收款可直接查询。")
             return
         }
         if (!host.connected) {
-            if (target.isRedPacket) showPacketProblem("账号已断开，请重新连接后刷新红包状态。")
-            else error = "当前账户未连接，暂无法查询状态。"
+            if (target.isRedPacket) showPacketProblem(tr("账号已断开，请重新连接后刷新红包状态。"))
+            else error = tr("当前账户未连接，暂无法查询状态。")
             return
         }
         if (loading || acting) return
@@ -129,7 +130,7 @@ internal fun PaymentDetailDialog(
                             if (result.reply.showDetail) {
                                 val claims = paymentResult(caller, PaymentRequests.redPacketDetail(target.threadID, target.messageID, packet, target.key, null), target.key) { PaymentReplies.redPacket(it, target.key) }
                                 if (claims is PaymentReply.RedPacket && claims.reply.outcome == "detail") { detail = claims.reply; cover = applyReceipt(cover, claims.reply) }
-                                else error = "暂时无法加载领取明细。"
+                                else error = tr("暂时无法加载领取明细。")
                             }
                         }
                     }
@@ -148,15 +149,15 @@ internal fun PaymentDetailDialog(
                         if (queried.reply.retcode != null && queried.reply.retcode != 0 && !queried.reply.retmsg.isNullOrEmpty()) error = queried.reply.retmsg
                     } else if (queried is PaymentReply.SigningKeyInvalid) {
                         needsSigningKey = true
-                        error = "尚未配置本机 WCPaySign 签名密钥，无法发起转账查询或收款。"
+                        error = tr("尚未配置本机 WCPaySign 签名密钥，无法发起转账查询或收款。")
                     }
                 }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            if (target.isRedPacket) showPacketProblem("暂时无法获取最新状态，请稍后重试。")
-            else error = "暂时无法获取最新状态，请稍后重试。"
+            if (target.isRedPacket) showPacketProblem(tr("暂时无法获取最新状态，请稍后重试。"))
+            else error = tr("暂时无法获取最新状态，请稍后重试。")
         } finally {
             loading = false
         }
@@ -187,17 +188,17 @@ internal fun PaymentDetailDialog(
             }
             target.invalidTime?.let {
                 Text(
-                    "过期时间：" + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(it * 1000)),
+                    tr("过期时间：") + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(it * 1000)),
                     style = type.caption, color = colors.tertiaryText,
                 )
             }
             error?.let { Text(it, style = type.footnote, color = colors.warning) }
             packetProblem?.let { Text(it, style = type.footnote, color = colors.destructive) }
             if (host.connected && (acting || loading) && packetProblem == null && error == null) {
-                Text(if (target.isRedPacket) "正在核验红包状态…" else if (target.isGroupAA) "正在查询群收款状态…" else "正在查询转账状态…", style = type.footnote, color = colors.secondaryText)
+                Text(if (target.isRedPacket) tr("正在核验红包状态…") else if (target.isGroupAA) tr("正在查询群收款状态…") else tr("正在查询转账状态…"), style = type.footnote, color = colors.secondaryText)
             }
             if (!host.connected) {
-                Text("账号已断开，请重新连接后刷新状态。", style = type.footnote, color = colors.secondaryText)
+                Text(tr("账号已断开，请重新连接后刷新状态。"), style = type.footnote, color = colors.secondaryText)
             }
 
             // —— 红包区
@@ -209,11 +210,11 @@ internal fun PaymentDetailDialog(
                     if (current.outcome == "available") {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             PyPrimaryButton(
-                                text = if (acting) "正在拆红包…" else "拆红包",
+                                text = if (acting) tr("正在拆红包…") else tr("拆红包"),
                                 onClick = {
                                     if (acting || loading || packetProblem != null) return@PyPrimaryButton;
                                     if (!journal.reserve(target.key ?: return@PyPrimaryButton)) {
-                                        error = "这个红包已经提交过一次领取请求；请刷新状态，不要重复拆。"
+                                        error = tr("这个红包已经提交过一次领取请求；请刷新状态，不要重复拆。")
                                         return@PyPrimaryButton;
                                     }
                                     acting = true
@@ -224,18 +225,18 @@ internal fun PaymentDetailDialog(
                                                 cover = result.reply
                                                 detail = null
                                                 if (result.reply.outcome in setOf("opened", "settled", "refused", "realName", "intercepted", "phone", "notSubmitted", "unavailable")) journal.resolve(target.key)
-                                                if (result.reply.outcome == "unknown") error = "领取结果待核实，请刷新状态，不要重复领取。"
+                                                if (result.reply.outcome == "unknown") error = tr("领取结果待核实，请刷新状态，不要重复领取。")
                                             } else if (result is PaymentReply.ServiceError) {
                                                 journal.resolve(target.key)
-                                                error = "服务返回错误：" + result.reason
+                                                error = tr("服务返回错误：") + result.reason
                                             } else {
                                                 journal.resolve(target.key)
-                                                error = "领取结果待核实，请刷新状态，不要重复领取。"
+                                                error = tr("领取结果待核实，请刷新状态，不要重复领取。")
                                         }
                                         } catch (cancelled: CancellationException) {
                                             throw cancelled
                                         } catch (_: Exception) {
-                                            error = "领取结果待核实，请刷新状态，不要重复领取。"
+                                            error = tr("领取结果待核实，请刷新状态，不要重复领取。")
                                         } finally {
                                             acting = false
                                         }
@@ -246,7 +247,7 @@ internal fun PaymentDetailDialog(
                         }
                     }
                     if (current.outcome == "opened" && (current.amount ?: 0L) > 0L) {
-                        Text("已领取金额 ¥" + centsLabel(current.amount!!), style = type.body, color = colors.primaryText)
+                        Text(tr("已领取金额 ¥") + centsLabel(current.amount!!), style = type.body, color = colors.primaryText)
                     }
                     current.status?.takeIf { it != current.outcome }?.let { Text(it, style = type.caption, color = colors.secondaryText) }
                 }
@@ -255,14 +256,14 @@ internal fun PaymentDetailDialog(
                         d.headTitle?.let { Text(it, style = type.subheadline.copy(fontWeight = FontWeight.Medium), color = colors.primaryText) }
                         d.changeWording?.let { Text(it, style = type.footnote, color = colors.secondaryText) }
                     }
-                    if (d.received != null && d.total != null) Text("领取份数 ${d.received}/${d.total}", style = type.caption, color = colors.secondaryText)
-                    if (d.receivedAmount != null && d.totalAmount != null) Text("已领金额 ¥${centsLabel(d.receivedAmount)}/¥${centsLabel(d.totalAmount)}", style = type.caption, color = colors.secondaryText)
+                    if (d.received != null && d.total != null) Text(tr("领取份数 {0}/{1}", d.received, d.total), style = type.caption, color = colors.secondaryText)
+                    if (d.receivedAmount != null && d.totalAmount != null) Text(tr("已领金额 ¥{0}/¥{1}", centsLabel(d.receivedAmount), centsLabel(d.totalAmount)), style = type.caption, color = colors.secondaryText)
                     if (d.records.isEmpty() && d.received == 0 && d.page == null && d.outcome != "opened" && d.hbStatus != 4) {
-                        Text("还没有人领取这个红包。", style = type.caption, color = colors.tertiaryText)
+                        Text(tr("还没有人领取这个红包。"), style = type.caption, color = colors.tertiaryText)
                     }
                     d.records.forEach { claim ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(claim.name ?: claim.username ?: "微信用户", style = type.subheadline, color = colors.primaryText, modifier = Modifier.weight(1f))
+                            Text(claim.name ?: claim.username ?: tr("微信用户"), style = type.subheadline, color = colors.primaryText, modifier = Modifier.weight(1f))
                             Text(centsLabel(claim.amount ?: 0L), style = type.subheadline, color = colors.primaryText)
                         }
                         claim.time?.let { Text(it, style = type.caption2, color = colors.tertiaryText) }
@@ -276,19 +277,19 @@ internal fun PaymentDetailDialog(
                                     val more = paymentResult(caller, PaymentRequests.redPacketDetail(target.threadID, target.messageID, packet, target.key, d.page), target.key) { PaymentReplies.redPacket(it, target.key) }
                                     if (more is PaymentReply.RedPacket && more.reply.outcome == "detail") {
                                         detail = more.reply.copy(records = d.records + more.reply.records, page = more.reply.page)
-                                    } else error = "暂时无法加载领取明细。"
+                                    } else error = tr("暂时无法加载领取明细。")
                                 } finally {
                                     acting = false
                                 }
                             }
-                        }) { Text("加载更多领取记录") }
+                        }) { Text(tr("加载更多领取记录")) }
                     }
                 }
                 if (!host.connected || current == null) {
-                    TextButton(onClick = { scope.launch { loadLiveStatus() } }, enabled = !acting && !loading) { Text("刷新红包状态") }
+                    TextButton(onClick = { scope.launch { loadLiveStatus() } }, enabled = !acting && !loading) { Text(tr("刷新红包状态")) }
                 }
                 if (current != null && current.outcome != "available") {
-                    TextButton(onClick = { scope.launch { loadLiveStatus() } }, enabled = !acting && !loading) { Text("刷新红包状态") }
+                    TextButton(onClick = { scope.launch { loadLiveStatus() } }, enabled = !acting && !loading) { Text(tr("刷新红包状态")) }
                 }
             }
 
@@ -297,37 +298,37 @@ internal fun PaymentDetailDialog(
                 val fetched = groupDetail
                 if (fetched != null) {
                     Text(groupAaStateLabel(fetched.state), style = type.subheadline.copy(fontWeight = FontWeight.Medium), color = colors.primaryText)
-                    Text("${fetched.paidNum}/${fetched.planNum} 人 · ¥${centsLabel(fetched.paidAmount)} / ¥${centsLabel(fetched.planAmount)}", style = type.caption, color = colors.secondaryText)
+                    Text(tr("{0}/{1} 人 · ¥{2} / ¥{3}", fetched.paidNum, fetched.planNum, centsLabel(fetched.paidAmount), centsLabel(fetched.planAmount)), style = type.caption, color = colors.secondaryText)
                     if (fetched.roleTotalAmount > 0L) {
-                        Text(if (fetched.role == 1) "我发起总金额" else "我需付款" + " ¥" + centsLabel(fetched.roleTotalAmount), style = type.caption, color = colors.secondaryText)
+                        Text(if (fetched.role == 1) tr("我发起总金额") else tr("我需付款") + " ¥" + centsLabel(fetched.roleTotalAmount), style = type.caption, color = colors.secondaryText)
                     }
                     fetched.payers.forEach { payer ->
                         val label = when {
-                            payer.payerUsername == host.account -> "我"
+                            payer.payerUsername == host.account -> tr("我")
                             else -> payer.payerUsername;
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(label, style = type.subheadline, color = colors.primaryText, modifier = Modifier.weight(1f))
-                            Text(when (payer.payState) { 2 -> "已付款"; 3 -> "已退款"; else -> "待付款" } + " ¥" + centsLabel(payer.totalPayAmount), style = type.caption, color = colors.secondaryText)
+                            Text(when (payer.payState) { 2 -> tr("已付款"); 3 -> tr("已退款"); else -> tr("待付款") } + " ¥" + centsLabel(payer.totalPayAmount), style = type.caption, color = colors.secondaryText)
                         }
                         payer.payReason?.let { Text(it, style = type.caption2, color = colors.tertiaryText) }
                     }
-                    Text("群收款付款需在官方微信客户端使用支付密码/面容确认。", style = type.caption, color = colors.tertiaryText)
+                    Text(tr("群收款付款需在官方微信客户端使用支付密码/面容确认。"), style = type.caption, color = colors.tertiaryText)
                 }
                 if (fetched == null) {
                     val role = target.role ?: "notInvolved"
                     Text(
                         when (role) {
-                            "creator" -> "我发起的群收款（成员付款后将自动入账）"
-                            "payer" -> "我列为本笔群收款的付款人"
-                            else -> "原消息未将本账号列为付款人"
+                            "creator" -> tr("我发起的群收款（成员付款后将自动入账）")
+                            "payer" -> tr("我列为本笔群收款的付款人")
+                            else -> tr("原消息未将本账号列为付款人")
                         },
                         style = type.footnote,
                         color = colors.secondaryText,
                     )
-                    Text("参与人数：${target.payerCount} 人", style = type.caption, color = colors.tertiaryText)
+                    Text(tr("参与人数：{0} 人", target.payerCount), style = type.caption, color = colors.tertiaryText)
                 }
-                TextButton(onClick = { scope.launch { loadLiveStatus() } }, enabled = !acting && !loading) { Text(if (fetched == null) "查询群收款状态" else "刷新群收款状态") }
+                TextButton(onClick = { scope.launch { loadLiveStatus() } }, enabled = !acting && !loading) { Text(if (fetched == null) tr("查询群收款状态") else tr("刷新群收款状态")) }
             }
 
             // —— 转账区
@@ -337,14 +338,14 @@ internal fun PaymentDetailDialog(
                     (current.statusDesc ?: transferStatusLabel(current.transStatus, target.outgoing))?.let {
                         Text(it, style = type.subheadline.copy(fontWeight = FontWeight.Medium), color = colors.primaryText)
                     }
-                    current.fee?.takeIf { it > 0L }?.let { Text("核验金额 ¥" + centsLabel(it), style = type.caption, color = colors.secondaryText) }
-                    current.payerName?.let { Text("付款方：" + it, style = type.caption, color = colors.secondaryText) }
-                    current.receiverName?.let { Text("收款方：" + it, style = type.caption, color = colors.secondaryText) }
+                    current.fee?.takeIf { it > 0L }?.let { Text(tr("核验金额 ¥") + centsLabel(it), style = type.caption, color = colors.secondaryText) }
+                    current.payerName?.let { Text(tr("付款方：") + it, style = type.caption, color = colors.secondaryText) }
+                    current.receiverName?.let { Text(tr("收款方：") + it, style = type.caption, color = colors.secondaryText) }
                 }
                 if (current != null && !target.outgoing && target.key != null && current.retcode == 0 && current.transStatus == 2000 && target.initialStatus in listOf(0, 1, 7)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PyPrimaryButton(
-                            text = if (acting) "正在确认收款…" else "确认收款",
+                            text = if (acting) tr("正在确认收款…") else tr("确认收款"),
                             onClick = {
                                 if (acting || loading) return@PyPrimaryButton;
                                 acting = true
@@ -353,9 +354,9 @@ internal fun PaymentDetailDialog(
                                     try {
                                         val result = paymentResult(caller, PaymentRequests.transferAction(target.threadID, target.messageID, packet, "confirm", WcPaySignKey.readOrInitialize(context)), target.key) { PaymentReplies.transfer(it, target.key) }
                                         if (result is PaymentReply.Transfer && result.reply.retcode == 0) loadLiveStatus()
-                                        else if (result is PaymentReply.Transfer) error = result.reply.retmsg ?: "转账操作返回错误 (${result.reply.retcode})"
-                                        else if (result is PaymentReply.ServiceError) error = "服务返回错误：" + result.reason
-                                        else error = "操作结果待确认，请刷新转账状态。"
+                                        else if (result is PaymentReply.Transfer) error = result.reply.retmsg ?: tr("转账操作返回错误 ({0})", result.reply.retcode)
+                                        else if (result is PaymentReply.ServiceError) error = tr("服务返回错误：") + result.reason
+                                        else error = tr("操作结果待确认，请刷新转账状态。")
                                     } finally {
                                         acting = false
                                     }
@@ -366,24 +367,24 @@ internal fun PaymentDetailDialog(
                         TextButton(
                             onClick = { confirmRefuse = true },
                             enabled = !acting && !loading,
-                        ) { Text("退还", color = colors.destructive) }
+                        ) { Text(tr("退还"), color = colors.destructive) }
                     }
                 }
                 TextButton(
                     onClick = { scope.launch { loadLiveStatus() } },
                     enabled = !acting && !loading && !needsSigningKey,
-                ) { Text(if (current == null) "查询转账状态" else "刷新转账状态") }
+                ) { Text(if (current == null) tr("查询转账状态") else tr("刷新转账状态")) }
             }
 
             // —— 签名密钥配置（转账查询报 signing_key 相关错误时出现）
             if (needsSigningKey) {
                 Spacer(Modifier.height(4.dp))
                 HorizontalDivider(color = colors.separator)
-                Text("配置转账签名密钥（本机 Keystore）", style = type.footnote.copy(fontWeight = FontWeight.Medium), color = colors.primaryText)
+                Text(tr("配置转账签名密钥（本机 Keystore）"), style = type.footnote.copy(fontWeight = FontWeight.Medium), color = colors.primaryText)
                 androidx.compose.material3.OutlinedTextField(
                     value = signingKeyInput,
                     onValueChange = { signingKeyInput = it; error = null },
-                    label = { Text("32 位十六进制密钥") },
+                    label = { Text(tr("32 位十六进制密钥")) },
                     singleLine = true,
                     isError = signingKeyInput.isNotEmpty() && !WcPaySignKey.valid(signingKeyInput),
                     modifier = Modifier.fillMaxWidth(),
@@ -391,17 +392,17 @@ internal fun PaymentDetailDialog(
                 TextButton(
                     onClick = {
                         if (!WcPaySignKey.valid(signingKeyInput)) {
-                            error = "密钥格式无效：需要 32 位十六进制字符。"
+                            error = tr("密钥格式无效：需要 32 位十六进制字符。")
                         } else if (WcPaySignKey.save(context, signingKeyInput)) {
                             needsSigningKey = false;
                             error = null;
                             scope.launch { loadLiveStatus() }
                         } else {
-                            error = "密钥未能写入本机存储，请稍后重试。"
+                            error = tr("密钥未能写入本机存储，请稍后重试。")
                         }
                     },
                     enabled = !acting && !loading,
-                ) { Text("保存密钥并查询") }
+                ) { Text(tr("保存密钥并查询")) }
             }
         }
     }
@@ -409,8 +410,8 @@ internal fun PaymentDetailDialog(
     if (confirmRefuse) {
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { confirmRefuse = false },
-            title = { Text("退还转账？") },
-            text = { Text("退还后资金将原路退回给对方。") },
+            title = { Text(tr("退还转账？")) },
+            text = { Text(tr("退还后资金将原路退回给对方。")) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -427,20 +428,20 @@ internal fun PaymentDetailDialog(
                                 if (result is PaymentReply.Transfer && result.reply.retcode == 0) {
                                     loadLiveStatus()
                                 } else if (result is PaymentReply.Transfer) {
-                                    error = result.reply.retmsg ?: "转账操作返回错误 (${result.reply.retcode})"
+                                    error = result.reply.retmsg ?: tr("转账操作返回错误 ({0})", result.reply.retcode)
                                 } else if (result is PaymentReply.ServiceError) {
-                                    error = "服务返回错误：" + result.reason
+                                    error = tr("服务返回错误：") + result.reason
                                 } else {
-                                    error = "操作结果待确认，请刷新转账状态。"
+                                    error = tr("操作结果待确认，请刷新转账状态。")
                                 }
                             } finally {
                                 acting = false
                             }
                         }
                     },
-                ) { Text("确认退还", color = colors.destructive) }
+                ) { Text(tr("确认退还"), color = colors.destructive) }
             },
-            dismissButton = { TextButton(onClick = { confirmRefuse = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirmRefuse = false }) { Text(tr("取消")) } },
         )
     }
 }

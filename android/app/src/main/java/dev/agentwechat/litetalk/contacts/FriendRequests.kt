@@ -3,6 +3,7 @@ package dev.agentwechat.litetalk.contacts
 import dev.agentwechat.litetalk.chat.ChatRequests
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 好友申请隐私选项；Rust friends::Privacy 的字段是 snake_case。 */
 internal data class FriendPrivacy(
@@ -115,18 +116,18 @@ internal data class IncomingFriendRequest(val raw: JSONObject) {
     /** 来源说明（iOS FriendRequests.swift sourceDescription 的中文文案）。 */
     val sourceDescription: String get() {
         val sceneText = when (scene) {
-            3 -> "搜索微信号"
-            6 -> "对方添加你为朋友"
-            8, 14 -> "群聊" + (sourceNickname?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: "")
-            10, 11, 13 -> "手机通讯录"
-            15 -> "搜索手机号"
-            17 -> "名片分享" + (sourceNickname?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: "")
-            18 -> "附近的人"
-            25 -> "漂流瓶"
-            30 -> "扫一扫"
-            else -> "其他来源"
+            3 -> tr("搜索微信号")
+            6 -> tr("对方添加你为朋友")
+            8, 14 -> tr("群聊") + (sourceNickname?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: "")
+            10, 11, 13 -> tr("手机通讯录")
+            15 -> tr("搜索手机号")
+            17 -> tr("名片分享") + (sourceNickname?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: "")
+            18 -> tr("附近的人")
+            25 -> tr("漂流瓶")
+            30 -> tr("扫一扫")
+            else -> tr("其他来源")
         }
-        return if (effectiveIncoming) "对方 · $sceneText" else sceneText
+        return if (effectiveIncoming) tr("对方 · {0}", sceneText) else sceneText
     }
 
     companion object {
@@ -134,7 +135,7 @@ internal data class IncomingFriendRequest(val raw: JSONObject) {
     }
 }
 
-internal enum class FriendRequestOutcome(val wire: String, val blocks: Boolean, val title: String) {
+internal enum class FriendRequestOutcome(val wire: String, val blocks: Boolean, private val rawTitle: String) {
     SUBMITTING("submitting", true, "申请结果待确认"),
     ACCEPTED("accepted", true, "微信已接受申请，等待对方处理"),
     ADDED("added", true, "微信已确认添加，联系人资料以通讯录同步为准。"),
@@ -143,6 +144,8 @@ internal enum class FriendRequestOutcome(val wire: String, val blocks: Boolean, 
     NOT_SUBMITTED("not_submitted", false, "申请未提交"),
     NEEDS_REVIEW("needs_review", true, "申请结果待确认"),
     ;
+
+    val title: String get() = tr(rawTitle)
 
     companion object {
         fun fromWire(kind: String): FriendRequestOutcome? = when (kind) {
@@ -192,17 +195,17 @@ internal object FriendRequests {
     fun forbiddenChar(value: Char): Boolean = value.isISOControl() || value in FORBIDDEN_CHARS
 
     fun greetingProblem(value: String): String? {
-        if (value.toByteArray().size > MAX_GREETING_BYTES) return "验证消息最多 $MAX_GREETING_BYTES 字节"
-        if (value.any(::forbiddenChar)) return "验证消息不能包含控制字符"
+        if (value.toByteArray().size > MAX_GREETING_BYTES) return tr("验证消息最多 {0} 字节", MAX_GREETING_BYTES)
+        if (value.any(::forbiddenChar)) return tr("验证消息不能包含控制字符")
         return null
     }
 
     /** Rust 先剔除控制字符再 trim；含控制字符的回复会被悄悄改写，因此这里直接拒绝。 */
     fun replyProblem(value: String): String? {
-        if (value.any(::forbiddenChar)) return "回复不能包含控制字符"
+        if (value.any(::forbiddenChar)) return tr("回复不能包含控制字符")
         val trimmed = value.trim()
-        if (trimmed.isEmpty()) return "回复内容不能为空"
-        if (trimmed.toByteArray().size > MAX_REPLY_BYTES) return "回复最多 $MAX_REPLY_BYTES 字节"
+        if (trimmed.isEmpty()) return tr("回复内容不能为空")
+        if (trimmed.toByteArray().size > MAX_REPLY_BYTES) return tr("回复最多 {0} 字节", MAX_REPLY_BYTES)
         return null
     }
 
@@ -327,9 +330,9 @@ internal object FriendRequests {
         val kind = reply.optString("kind")
         val error = reply.optString("error")
         return when {
-            kind == "error" && error == "approval_required" -> "需要重新验证身份；结果待确认。"
-            kind == "error" && error.isNotBlank() -> "请求未完成：$error"
-            else -> "服务端返回了无法识别的结果。"
+            kind == "error" && error == "approval_required" -> tr("需要重新验证身份；结果待确认。")
+            kind == "error" && error.isNotBlank() -> tr("请求未完成：{0}", error)
+            else -> tr("服务端返回了无法识别的结果。")
         }
     }
 }
@@ -374,10 +377,10 @@ internal object GroupCreation {
     }
 
     fun nameProblem(value: String): String? {
-        if (value.toByteArray().size > FriendRequests.MAX_NAME_BYTES) return "群聊名称最多 512 字节"
-        if (value.trim() != value) return "群聊名称首尾不能有空白"
-        if (value.isEmpty()) return "群聊名称不能为空"
-        if (value.any { it.isISOControl() || it in GROUP_FORBIDDEN_CHARS }) return "群聊名称不能包含控制字符"
+        if (value.toByteArray().size > FriendRequests.MAX_NAME_BYTES) return tr("群聊名称最多 512 字节")
+        if (value.trim() != value) return tr("群聊名称首尾不能有空白")
+        if (value.isEmpty()) return tr("群聊名称不能为空")
+        if (value.any { it.isISOControl() || it in GROUP_FORBIDDEN_CHARS }) return tr("群聊名称不能包含控制字符")
         return null
     }
 
@@ -385,11 +388,11 @@ internal object GroupCreation {
     private val GROUP_FORBIDDEN_CHARS: Set<Char> = (('\u202a'..'\u202e') + ('\u2066'..'\u2069')).toSet()
 
     fun statusLabel(result: GroupCreationResult): String = when {
-        result.created -> "群聊已创建" + (result.roomID?.let { "：$it" } ?: "")
-        result.rejected -> "建群未被接受"
+        result.created -> tr("群聊已创建") + (result.roomID?.let { "：$it" } ?: "")
+        result.rejected -> tr("建群未被接受")
         // Rust 在需要重新验证身份时会同时给出 not_submitted 与 approvalRequired。
-        result.approvalRequired -> "建群需要重新验证身份；结果待确认"
-        result.notSubmitted -> "建群未提交"
-        else -> "建群结果待确认，请核对后再试"
+        result.approvalRequired -> tr("建群需要重新验证身份；结果待确认")
+        result.notSubmitted -> tr("建群未提交")
+        else -> tr("建群结果待确认，请核对后再试")
     }
 }

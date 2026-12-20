@@ -37,6 +37,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 消息文件对话框：复用统一下载状态机（[MediaDownloadState] / [MediaDownloadButton]），
@@ -98,7 +99,7 @@ internal fun MessageFileDialog(
             picker.launch(result.safeName)
         } catch (_: Exception) {
             resources.waitingPicker = false
-            resources.notice = "无法打开保存位置选择器，请稍后重试。"
+            resources.notice = tr("无法打开保存位置选择器，请稍后重试。")
         }
     }
 
@@ -128,43 +129,43 @@ internal fun MessageFileDialog(
 
     AlertDialog(
         onDismissRequest = ::dismiss,
-        title = { Text("消息文件") },
+        title = { Text(tr("消息文件")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val result = resources.result
                 when {
                     resources.download.phase == MediaDownloadPhase.UNAVAILABLE ->
-                        Text("这条文件当前不能下载，原因见下方。")
+                        Text(tr("这条文件当前不能下载，原因见下方。"))
                     resources.download.busy -> Text(
                         if (resources.download.phase == MediaDownloadPhase.SAVING) {
-                            "正在写入所选位置，关闭可取消。"
+                            tr("正在写入所选位置，关闭可取消。")
                         } else {
                             val percent = resources.download.progress?.let { "${(it * 100).toInt()}%" }
                             if (percent == null) {
-                                "正在下载并校验，关闭可取消。"
+                                tr("正在下载并校验，关闭可取消。")
                             } else {
-                                "正在下载并校验（$percent），关闭可取消。"
+                                tr("正在下载并校验（{0}），关闭可取消。", percent)
                             }
                         },
                     )
                     result != null -> {
                         Text(result.safeName, style = type.headline)
-                        Text("已校验 ${result.bytes} 字节", style = type.body)
+                        Text(tr("已校验 {0} 字节", result.bytes), style = type.body)
                         SelectionContainer {
                             Text("SHA-256\n${result.sha256}", style = type.footnote, color = colors.secondaryText)
                         }
                         Text(
                             when {
-                                resources.pending != null -> "已选择保存位置。点击「导出到所选位置」后开始写入。"
-                                resources.exported -> "文件已保存到所选位置。关闭后仅删除本机临时副本。"
-                                else -> "文件暂存于应用私有目录。点击「另存为」选择保存位置。"
+                                resources.pending != null -> tr("已选择保存位置。点击「导出到所选位置」后开始写入。")
+                                resources.exported -> tr("文件已保存到所选位置。关闭后仅删除本机临时副本。")
+                                else -> tr("文件暂存于应用私有目录。点击「另存为」选择保存位置。")
                             },
                             style = type.footnote,
                             color = colors.secondaryText,
                         )
                     }
                     else -> Text(
-                        "下载可能使用网络，完成后可校验并另存为。",
+                        tr("下载可能使用网络，完成后可校验并另存为。"),
                         style = type.body,
                         color = colors.secondaryText,
                     )
@@ -197,7 +198,7 @@ internal fun MessageFileDialog(
                 resources.notice?.let { Text(it, style = type.footnote, color = colors.destructive) }
             }
         },
-        confirmButton = { TextButton(onClick = ::dismiss) { Text("关闭") } },
+        confirmButton = { TextButton(onClick = ::dismiss) { Text(tr("关闭")) } },
     )
 }
 
@@ -243,9 +244,9 @@ private fun startDownload(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: MessageFileReader.Rejected) {
-            resources.send(MediaDownloadEvent.Fail("文件暂不可用：可能已过期或连接已切换。"))
+            resources.send(MediaDownloadEvent.Fail(tr("文件暂不可用：可能已过期或连接已切换。")))
         } catch (_: Exception) {
-            resources.send(MediaDownloadEvent.Fail("文件下载或校验失败，请稍后重试。"))
+            resources.send(MediaDownloadEvent.Fail(tr("文件下载或校验失败，请稍后重试。")))
         } finally {
             fractions.close()
             pump.cancel()
@@ -299,7 +300,7 @@ private fun startExport(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            resources.send(MediaDownloadEvent.Fail("导出失败，已尝试清理未完成的文件。"))
+            resources.send(MediaDownloadEvent.Fail(tr("导出失败，已尝试清理未完成的文件。")))
         } finally {
             if (!completed) withContext(NonCancellable + Dispatchers.IO) {
                 FileDocumentCleanup.removeNow(resolver, destination)

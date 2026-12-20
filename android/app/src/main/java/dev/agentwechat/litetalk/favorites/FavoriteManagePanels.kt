@@ -43,6 +43,7 @@ import dev.agentwechat.litetalk.pyui.PyTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 internal fun favoritesOnline(context: Context): Boolean {
     val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
@@ -85,7 +86,7 @@ internal fun FavoriteCatalogScreen(
         scope.launch {
             try { reload(); locked = false }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { error = "标签目录读取失败，请稍后重试。" }
+            catch (_: Exception) { error = tr("标签目录读取失败，请稍后重试。") }
             finally { busy = false }
         }
     }
@@ -101,26 +102,26 @@ internal fun FavoriteCatalogScreen(
                 val receipt = FavoriteWriteReceipt.parse(latestCall(build(newFavoriteOperation(), current.revision)), account)
                 if (receipt.outcome == "needs_review") {
                     locked = true
-                    notice = "标签目录操作结果待核对；请重新读取目录后再操作，禁止重发。"
+                    notice = tr("标签目录操作结果待核对；请重新读取目录后再操作，禁止重发。")
                 } else {
-                    notice = if (receipt.accepted) "标签目录已更新。" else FavoriteWrites.outcomeLabel(receipt)
+                    notice = if (receipt.accepted) tr("标签目录已更新。") else FavoriteWrites.outcomeLabel(receipt)
                     reload()
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
                 locked = true
-                notice = "未取得可确认回执；请重新读取目录核对，禁止重发。"
+                notice = tr("未取得可确认回执；请重新读取目录核对，禁止重发。")
             } finally { busy = false }
         }
     }
 
     Column(modifier.fillMaxSize()) {
         PyInlineTopBar(
-            title = "标签目录",
+            title = tr("标签目录"),
             onBack = onClose,
             actions = {
                 IconButton(onClick = { refresh() }, enabled = !busy) {
-                    Icon(imageVector = PyIcons.refresh, contentDescription = "重新读取", tint = PyTheme.colors.accent)
+                    Icon(imageVector = PyIcons.refresh, contentDescription = tr("重新读取"), tint = PyTheme.colors.accent)
                 }
             },
         )
@@ -128,7 +129,7 @@ internal fun FavoriteCatalogScreen(
         notice?.let { Text(text = it, style = type.footnote, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp)) }
         if (locked) {
             Text(
-                text = "目录已锁定：重新读取后才能继续编辑。",
+                text = tr("目录已锁定：重新读取后才能继续编辑。"),
                 style = type.footnote,
                 modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
             )
@@ -141,19 +142,19 @@ internal fun FavoriteCatalogScreen(
             OutlinedTextField(
                 value = newName,
                 onValueChange = { newName = it },
-                label = { Text("新标签名") },
+                label = { Text(tr("新标签名")) },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
             PySecondaryButton(
-                text = "新建",
+                text = tr("新建"),
                 onClick = { edit { operation, revision -> FavoriteCatalogRequests.create(account, operation, revision, newName.trim()) } },
                 enabled = !busy && !locked && catalogNameProblem(newName.trim()) == null,
             )
         }
         val rows = catalog?.rows.orEmpty()
         if (rows.isEmpty()) {
-            PyEmptyState(icon = PyIcons.tag, title = "还没有标签")
+            PyEmptyState(icon = PyIcons.tag, title = tr("还没有标签"))
         } else {
             LazyColumn(modifier = Modifier.weight(1f)) {
                 items(rows, key = { it.id }) { row ->
@@ -161,12 +162,12 @@ internal fun FavoriteCatalogScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(text = row.name, style = type.body)
-                                Text(text = if (row.bound) "已绑定到本账号" else "未绑定", style = type.footnote)
+                                Text(text = if (row.bound) tr("已绑定到本账号") else tr("未绑定"), style = type.footnote)
                             }
                             TextButton(
                                 onClick = { renamingId = if (renamingId == row.id) null else row.id; renameText = row.name },
                                 enabled = !busy && !locked,
-                            ) { Text("改名") }
+                            ) { Text(tr("改名")) }
                             TextButton(
                                 onClick = {
                                     edit { operation, revision ->
@@ -175,11 +176,11 @@ internal fun FavoriteCatalogScreen(
                                     }
                                 },
                                 enabled = !busy && !locked,
-                            ) { Text(if (row.bound) "解绑" else "绑定") }
+                            ) { Text(if (row.bound) tr("解绑") else tr("绑定")) }
                             TextButton(
                                 onClick = { confirmingDelete = row },
                                 enabled = !busy && !locked,
-                            ) { Text("删除") }
+                            ) { Text(tr("删除")) }
                         }
                         if (renamingId == row.id) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -190,7 +191,7 @@ internal fun FavoriteCatalogScreen(
                                     modifier = Modifier.weight(1f),
                                 )
                                 PySecondaryButton(
-                                    text = "保存",
+                                    text = tr("保存"),
                                     onClick = {
                                         edit { operation, revision ->
                                             FavoriteCatalogRequests.rename(account, operation, revision, row.id, renameText.trim())
@@ -212,15 +213,15 @@ internal fun FavoriteCatalogScreen(
     if (pendingDelete != null) {
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { confirmingDelete = null },
-            title = { Text("删除标签") },
-            text = { Text("从微信标签目录中删除「${pendingDelete.name}」？已使用该标签的收藏不受影响。") },
+            title = { Text(tr("删除标签")) },
+            text = { Text(tr("从微信标签目录中删除「{0}」？已使用该标签的收藏不受影响。", pendingDelete.name)) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmingDelete = null
                     edit { operation, revision -> FavoriteCatalogRequests.delete(account, operation, revision, pendingDelete.id) }
-                }) { Text("删除") }
+                }) { Text(tr("删除")) }
             },
-            dismissButton = { TextButton(onClick = { confirmingDelete = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirmingDelete = null }) { Text(tr("取消")) } },
         )
     }
 }
@@ -252,19 +253,19 @@ internal fun FavoriteBatchScreen(
         ?: if (deleting) null else FavoriteWrites.tagsProblem(tags)
 
     Column(modifier.fillMaxSize()) {
-        PyInlineTopBar(title = "批量管理", onBack = onClose)
+        PyInlineTopBar(title = tr("批量管理"), onBack = onClose)
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            PySecondaryButton(text = "批量删除", onClick = { deleting = true }, enabled = !busy, modifier = Modifier.weight(1f))
-            PySecondaryButton(text = "追加标签", onClick = { deleting = false }, enabled = !busy, modifier = Modifier.weight(1f))
+            PySecondaryButton(text = tr("批量删除"), onClick = { deleting = true }, enabled = !busy, modifier = Modifier.weight(1f))
+            PySecondaryButton(text = tr("追加标签"), onClick = { deleting = false }, enabled = !busy, modifier = Modifier.weight(1f))
         }
         if (!deleting) {
             OutlinedTextField(
                 value = tagText,
                 onValueChange = { tagText = it },
-                label = { Text("要追加的标签（逗号分隔）") },
+                label = { Text(tr("要追加的标签（逗号分隔）")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
             )
@@ -272,7 +273,7 @@ internal fun FavoriteBatchScreen(
         error?.let { Text(text = it, style = type.footnote, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp)) }
         notice?.let { Text(text = it, style = type.footnote, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp)) }
         if (candidates.isEmpty()) {
-            PyEmptyState(icon = PyIcons.favorites, title = "没有可批量管理的收藏")
+            PyEmptyState(icon = PyIcons.favorites, title = tr("没有可批量管理的收藏"))
         } else {
             LazyColumn(modifier = Modifier.weight(1f)) {
                 items(candidates, key = { it.id }) { row ->
@@ -297,7 +298,7 @@ internal fun FavoriteBatchScreen(
             }
         }
         PyPrimaryButton(
-            text = if (busy) "正在提交…" else if (deleting) "删除所选 ${targets.size} 条" else "为所选 ${targets.size} 条追加标签",
+            text = if (busy) tr("正在提交…") else if (deleting) tr("删除所选 {0} 条", targets.size) else tr("为所选 {0} 条追加标签", targets.size),
             onClick = {
                 if (busy || problem != null) return@PyPrimaryButton
                 val operation = newFavoriteOperation()
@@ -309,7 +310,7 @@ internal fun FavoriteBatchScreen(
                         val receipt = FavoriteWriteReceipt.parse(latestCall(request), account)
                         notice = when (receipt.outcome) {
                             "accepted" -> if (deleting) {
-                                receipt.deleteResults.joinToString("，") { "${it.id}:" + if (it.deleted) "已删除" else "未删除" }
+                                receipt.deleteResults.joinToString("，") { "${it.id}:" + if (it.deleted) tr("已删除") else tr("未删除") }
                             } else {
                                 receipt.tagResults.joinToString("，") { "${it.id}:${it.status}" }
                             }
@@ -317,7 +318,7 @@ internal fun FavoriteBatchScreen(
                         }
                         if (receipt.accepted) onDone()
                     } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { error = "批量操作未取得可确认回执；请刷新后核对，禁止重发。" }
+                    catch (_: Exception) { error = tr("批量操作未取得可确认回执；请刷新后核对，禁止重发。") }
                     finally { busy = false }
                 }
             },
@@ -345,28 +346,28 @@ internal fun FavoriteNoteScreen(
     var text by remember(draft) { mutableStateOf(draft.text) }
     val problem = FavoriteNoteRules.blocksProblem(FavoriteNoteRules.blocks(text, draft.keptAnchors))
     Column(modifier.fillMaxSize()) {
-        PyInlineTopBar(title = if (draft.version == null) "新建云笔记" else "编辑云笔记", onBack = onClose)
+        PyInlineTopBar(title = if (draft.version == null) tr("新建云笔记") else tr("编辑云笔记"), onBack = onClose)
         Column(
             modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = if (draft.version == null) "纯文字笔记：每行一段。"
-                else "编辑会保留原有媒体（${draft.keptAnchors.size} 项），正文每行一段。",
+                text = if (draft.version == null) tr("纯文字笔记：每行一段。")
+                else tr("编辑会保留原有媒体（{0} 项），正文每行一段。", draft.keptAnchors.size),
                 style = type.footnote,
             )
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it },
-                label = { Text("笔记正文") },
+                label = { Text(tr("笔记正文")) },
                 minLines = 6,
                 modifier = Modifier.fillMaxWidth(),
             )
             problem?.let { Text(text = it, style = type.footnote) }
             creator.error?.let { Text(text = it, style = type.footnote) }
-            creator.phase?.let { Text(text = "提交状态：$it", style = type.footnote) }
+            creator.phase?.let { Text(text = tr("提交状态：{0}", it), style = type.footnote) }
             PyPrimaryButton(
-                text = if (creator.busy) "正在提交…" else "保存到云端",
+                text = if (creator.busy) tr("正在提交…") else tr("保存到云端"),
                 onClick = { creator.submit(scope, draft.copy(text = text), online, sessionReady, upload, onSaved) },
                 enabled = !creator.busy && problem == null,
             )
@@ -391,7 +392,7 @@ internal fun FavoriteLinkScreen(
     var address by remember { mutableStateOf("") }
     val problem = FavoriteWrites.linkProblem(title, address)
     Column(modifier.fillMaxSize()) {
-        PyInlineTopBar(title = "新建链接收藏", onBack = onClose)
+        PyInlineTopBar(title = tr("新建链接收藏"), onBack = onClose)
         Column(
             modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -399,22 +400,22 @@ internal fun FavoriteLinkScreen(
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it },
-                label = { Text("标题") },
+                label = { Text(tr("标题")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = address,
                 onValueChange = { address = it },
-                label = { Text("网址") },
+                label = { Text(tr("网址")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             problem?.let { Text(text = it, style = type.footnote) }
             creator.error?.let { Text(text = it, style = type.footnote) }
-            creator.phase?.let { Text(text = "提交状态：$it", style = type.footnote) }
+            creator.phase?.let { Text(text = tr("提交状态：{0}", it), style = type.footnote) }
             PyPrimaryButton(
-                text = if (creator.busy) "正在提交…" else "保存到云端",
+                text = if (creator.busy) tr("正在提交…") else tr("保存到云端"),
                 onClick = {
                     creator.submit(scope, FavoriteLinkDraft(title, address), online, sessionReady, send, onSaved)
                 },

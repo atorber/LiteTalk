@@ -48,6 +48,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.i18n.tr
 
 /** One pending destructive action, confirmed by the user before anything is written. */
 private sealed interface AccountPrompt {
@@ -102,7 +103,7 @@ internal fun AccountsScreen(
                 journalTitles = buildMap {
                     list.forEach { saved ->
                         runCatching { AccountLogoutJournal.open(context, saved.account).load()?.title }
-                            .fold({ title -> title?.let { put(saved.account, it) } }, { put(saved.account, "本机退出记录无法读取。") })
+                            .fold({ title -> title?.let { put(saved.account, it) } }, { put(saved.account, tr("本机退出记录无法读取。")) })
                     }
                 }
             }
@@ -127,7 +128,7 @@ internal fun AccountsScreen(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                notes = notes + (account to (failure.message?.takeIf { it.isNotBlank() } ?: "操作未完成，请稍后重试。"))
+                notes = notes + (account to (failure.message?.takeIf { it.isNotBlank() } ?: tr("操作未完成，请稍后重试。")))
             } finally {
                 busy = null
                 reread()
@@ -138,7 +139,7 @@ internal fun AccountsScreen(
     val colors = PyTheme.colors
     val type = PyTheme.type
     Column(modifier.fillMaxSize()) {
-        PyInlineTopBar(title = "本机账号", onBack = onBack)
+        PyInlineTopBar(title = tr("本机账号"), onBack = onBack)
         LazyColumn(
             modifier = Modifier.fillMaxWidth().weight(1f),
             contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 8.dp),
@@ -146,14 +147,14 @@ internal fun AccountsScreen(
         ) {
             item {
                 Text(
-                    "仅显示已在这台设备确认保存的账号。保存的授权是否仍可使用，需要连接时确认。",
+                    tr("仅显示已在这台设备确认保存的账号。保存的授权是否仍可使用，需要连接时确认。"),
                     style = type.footnote,
                     color = colors.secondaryText,
                 )
             }
             if (error) {
                 item {
-                    PyEmptyState(icon = PyIcons.warning, title = "暂时无法读取本机账号，请返回后重试。")
+                    PyEmptyState(icon = PyIcons.warning, title = tr("暂时无法读取本机账号，请返回后重试。"))
                 }
             } else if (!loaded) {
                 item {
@@ -164,12 +165,12 @@ internal fun AccountsScreen(
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
-                        Text("正在读取本机账号…", style = type.footnote, color = colors.secondaryText)
+                        Text(tr("正在读取本机账号…"), style = type.footnote, color = colors.secondaryText)
                     }
                 }
             } else if (accounts.isEmpty()) {
                 item {
-                    PyEmptyState(icon = PyIcons.contacts, title = "尚未保存账号，请返回登录页面扫码添加。")
+                    PyEmptyState(icon = PyIcons.contacts, title = tr("尚未保存账号，请返回登录页面扫码添加。"))
                 }
             } else {
                 item {
@@ -196,14 +197,14 @@ internal fun AccountsScreen(
                                 onRefreshRoute = {
                                     perform(saved.account) {
                                         val fresh = RustSession.refreshRoute(saved.profile)
-                                            ?: return@perform "路由刷新未完成（当前网络不可用或路由无效），已保留原路由。"
+                                            ?: return@perform tr("路由刷新未完成（当前网络不可用或路由无效），已保留原路由。")
                                         if (!RustSession.routesMatch(fresh, saved.vault)) {
-                                            return@perform "刷新的路由与本机授权不匹配，已保留原路由。"
+                                            return@perform tr("刷新的路由与本机授权不匹配，已保留原路由。")
                                         }
                                         val updated = RouteStore.updateRoute(context, saved.account, fresh)
-                                            ?: return@perform "路由已刷新，但本机授权记录无法更新。"
+                                            ?: return@perform tr("路由已刷新，但本机授权记录无法更新。")
                                         onRouteRefreshed?.invoke(updated)
-                                        "路由已刷新，下次连接使用新路由。"
+                                        tr("路由已刷新，下次连接使用新路由。")
                                     }
                                 },
                                 onDiagnose = {
@@ -222,7 +223,7 @@ internal fun AccountsScreen(
             }
             item {
                 Text(
-                    "备注仅在这台设备显示，不会修改微信昵称。",
+                    tr("备注仅在这台设备显示，不会修改微信昵称。"),
                     style = type.footnote,
                     color = colors.secondaryText,
                     modifier = Modifier.padding(bottom = 24.dp),
@@ -235,18 +236,18 @@ internal fun AccountsScreen(
     if (account != null) {
         PyDialog(
             onDismiss = { editing = null },
-            title = "账号备注",
+            title = tr("账号备注"),
             subtitle = account,
             size = PyDialogSize.Sm,
             actions = {
-                TextButton(onClick = { editing = null }) { Text("取消") }
+                TextButton(onClick = { editing = null }) { Text(tr("取消")) }
                 TextButton(
                     onClick = {
                         preferences.setAlias(account, alias)
                         revision++
                         editing = null
                     },
-                ) { Text("保存") }
+                ) { Text(tr("保存")) }
             },
         ) {
             OutlinedTextField(
@@ -254,8 +255,8 @@ internal fun AccountsScreen(
                 onValueChange = { alias = it.take(40) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("本机备注") },
-                supportingText = { Text("最多 40 字；留空恢复账号标识") },
+                label = { Text(tr("本机备注")) },
+                supportingText = { Text(tr("最多 40 字；留空恢复账号标识")) },
             )
         }
     }
@@ -264,23 +265,23 @@ internal fun AccountsScreen(
     if (choices != null) {
         PyDialog(
             onDismiss = { logoutChoices = null },
-            title = "退出登录",
+            title = tr("退出登录"),
             subtitle = choices,
             size = PyDialogSize.Sm,
-            actions = { TextButton(onClick = { logoutChoices = null }) { Text("取消") } },
+            actions = { TextButton(onClick = { logoutChoices = null }) { Text(tr("取消")) } },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    "向微信提交退出会让这台设备的登录在服务器上失效；仅断开本机则保留服务器上的登录状态，" +
-                        "但这台设备都不会再自动恢复，需重新扫码确认授权。两种方式都会先写入本机退出记录。",
+                    tr("向微信提交退出会让这台设备的登录在服务器上失效；仅断开本机则保留服务器上的登录状态，") +
+                        tr("但这台设备都不会再自动恢复，需重新扫码确认授权。两种方式都会先写入本机退出记录。"),
                     style = type.footnote,
                     color = colors.secondaryText,
                 )
                 TextButton(onClick = { logoutChoices = null; prompt = AccountPrompt.Logout(choices, true) }) {
-                    Text("向微信提交退出并断开本机")
+                    Text(tr("向微信提交退出并断开本机"))
                 }
                 TextButton(onClick = { logoutChoices = null; prompt = AccountPrompt.Logout(choices, false) }) {
-                    Text("仅断开本机")
+                    Text(tr("仅断开本机"))
                 }
             }
         }
@@ -292,14 +293,14 @@ internal fun AccountsScreen(
         if (target != null) {
             val (title, body, confirm) = when (pending) {
                 is AccountPrompt.Logout -> if (pending.submit) {
-                    Triple("向微信提交退出", "将向微信提交退出请求并断开本机。退出结果会记录在这台设备上；之后需重新扫码才能再次使用。", "提交退出")
+                    Triple(tr("向微信提交退出"), tr("将向微信提交退出请求并断开本机。退出结果会记录在这台设备上；之后需重新扫码才能再次使用。"), tr("提交退出"))
                 } else {
-                    Triple("仅断开本机", "此账号当前没有前台连接，只能在本机断开：微信服务器上的登录状态保持不变。之后需重新扫码确认授权才能再次使用。", "断开本机")
+                    Triple(tr("仅断开本机"), tr("此账号当前没有前台连接，只能在本机断开：微信服务器上的登录状态保持不变。之后需重新扫码确认授权才能再次使用。"), tr("断开本机"))
                 }
                 is AccountPrompt.Remove -> Triple(
-                    "移除本机授权",
-                    "删除这台设备上的授权记录与退出记录，不会向微信提交退出。之后需重新扫码才能再次使用。",
-                    "移除",
+                    tr("移除本机授权"),
+                    tr("删除这台设备上的授权记录与退出记录，不会向微信提交退出。之后需重新扫码才能再次使用。"),
+                    tr("移除"),
                 )
             }
             PyDialog(
@@ -308,7 +309,7 @@ internal fun AccountsScreen(
                 subtitle = target.account,
                 size = PyDialogSize.Sm,
                 actions = {
-                    TextButton(onClick = { prompt = null }) { Text("取消") }
+                    TextButton(onClick = { prompt = null }) { Text(tr("取消")) }
                     TextButton(
                         enabled = busy == null,
                         onClick = {
@@ -324,7 +325,7 @@ internal fun AccountsScreen(
                                         RouteStore.forget(context, target.account)
                                         AccountLogoutJournal.open(context, target.account).clearAfterReapproval()
                                         if (controller?.account == target.account) onLoggedOut?.invoke()
-                                        "已移除本机授权。"
+                                        tr("已移除本机授权。")
                                     }
                                     submit && liveNow != null -> {
                                         val journal = withContext(Dispatchers.IO) { AccountLogoutJournal.open(context, target.account) }
@@ -339,7 +340,7 @@ internal fun AccountsScreen(
                                         }
                                         val settled = withContext(Dispatchers.IO) { journal.settle(intent, receipt) }
                                         if (controller?.account == target.account) onLoggedOut?.invoke()
-                                        settled?.title ?: "退出结果未记录，请返回后重试。"
+                                        settled?.title ?: tr("退出结果未记录，请返回后重试。")
                                     }
                                     else -> {
                                         // 仅本机断开：不向微信发请求；有连接时先清除已记住的登录。
@@ -389,7 +390,7 @@ private fun AccountRow(
                 Text(title, style = type.body, color = colors.primaryText)
                 if (title != saved.account) Text(saved.account, style = type.footnote, color = colors.secondaryText)
                 Text(
-                    journalTitle ?: if (live) "已保存本机授权，当前已连接" else "已保存本机授权",
+                    journalTitle ?: if (live) tr("已保存本机授权，当前已连接") else tr("已保存本机授权"),
                     style = type.caption,
                     color = colors.secondaryText,
                 )
@@ -397,16 +398,16 @@ private fun AccountRow(
             if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PySecondaryButton(text = "编辑备注", onClick = onEdit, enabled = !busy, modifier = Modifier.weight(1f))
+            PySecondaryButton(text = tr("编辑备注"), onClick = onEdit, enabled = !busy, modifier = Modifier.weight(1f))
             if (onSelect != null) {
-                PyPrimaryButton(text = "使用此账号", onClick = onSelect, enabled = !busy, modifier = Modifier.weight(1f))
+                PyPrimaryButton(text = tr("使用此账号"), onClick = onSelect, enabled = !busy, modifier = Modifier.weight(1f))
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-            TextButton(onClick = onRefreshRoute, enabled = !busy, modifier = Modifier.weight(1f)) { Text("刷新路由") }
-            TextButton(onClick = onDiagnose, enabled = !busy, modifier = Modifier.weight(1f)) { Text("诊断") }
-            TextButton(onClick = onLogout, enabled = !busy, modifier = Modifier.weight(1f)) { Text("退出登录") }
-            TextButton(onClick = onRemove, enabled = !busy, modifier = Modifier.weight(1f)) { Text("移除") }
+            TextButton(onClick = onRefreshRoute, enabled = !busy, modifier = Modifier.weight(1f)) { Text(tr("刷新路由")) }
+            TextButton(onClick = onDiagnose, enabled = !busy, modifier = Modifier.weight(1f)) { Text(tr("诊断")) }
+            TextButton(onClick = onLogout, enabled = !busy, modifier = Modifier.weight(1f)) { Text(tr("退出登录")) }
+            TextButton(onClick = onRemove, enabled = !busy, modifier = Modifier.weight(1f)) { Text(tr("移除")) }
         }
         if (note != null) {
             Text(note, style = type.footnote, color = colors.secondaryText)

@@ -61,6 +61,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.i18n.tr
 
 private const val SEARCH_PAGE_SIZE = 50
 private const val SEARCH_WINDOW_SIZE = 1000
@@ -195,7 +196,7 @@ private fun AccountMessageSearch(
                         throw cancelled
                     } catch (_: Exception) {
                         // Database exceptions may embed SQL, paths or body text; keep them out of UI.
-                        failure = "无法读取本机消息，请重试。"
+                        failure = tr("无法读取本机消息，请重试。")
                     } finally {
                         loading = false
                     }
@@ -214,11 +215,11 @@ private fun AccountMessageSearch(
     }
 
     Column(modifier.fillMaxSize()) {
-        PyInlineTopBar(title = "搜索", onBack = onBack)
+        PyInlineTopBar(title = tr("搜索"), onBack = onBack)
         FocusableSearchField(
             value = query,
             onValueChange = { query = it; page = 0 },
-            placeholder = "搜索联系人、群聊或消息正文",
+            placeholder = tr("搜索联系人、群聊或消息正文"),
             modifier = Modifier.padding(horizontal = PyDim.pagePadding),
             focusRequester = queryFocus,
         )
@@ -234,7 +235,7 @@ private fun AccountMessageSearch(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "仅搜索：${titleById[criteria.thread] ?: criteria.thread}",
+                    text = tr("仅搜索：{0}", titleById[criteria.thread] ?: criteria.thread),
                     style = type.footnote,
                     color = colors.accent,
                     maxLines = 1,
@@ -242,7 +243,7 @@ private fun AccountMessageSearch(
                 )
                 Icon(
                     imageVector = PyIcons.close,
-                    contentDescription = "清除会话筛选",
+                    contentDescription = tr("清除会话筛选"),
                     tint = colors.accent,
                     modifier = Modifier.size(14.dp),
                 )
@@ -257,7 +258,7 @@ private fun AccountMessageSearch(
             if (matchingConversations.isNotEmpty() && criteria.thread == null && onOpenThread != null) {
                 item(key = "conversations") {
                     Column(Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding)) {
-                        PySectionHeader("会话")
+                        PySectionHeader(tr("会话"))
                         PyGroupedCard {
                             matchingConversations.forEachIndexed { index, (id, name) ->
                                 if (index > 0) PyRowDivider(Modifier.padding(start = PyDim.pagePadding + 36.dp + PyDim.rowSpacing))
@@ -290,12 +291,12 @@ private fun AccountMessageSearch(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        "本机已保存消息 · 不区分英文大小写 · 最多 $SEARCH_WINDOW_SIZE 条",
+                        tr("本机已保存消息 · 不区分英文大小写 · 最多 {0} 条", SEARCH_WINDOW_SIZE),
                         style = type.caption,
                         color = colors.tertiaryText,
                     )
                     if (currentResults && query.isNotBlank()) {
-                        PySectionHeader("聊天记录（已加载 ${visibleHits.size} 条）")
+                        PySectionHeader(tr("聊天记录（已加载 {0} 条）", visibleHits.size))
                     }
                 }
             }
@@ -325,28 +326,28 @@ private fun AccountMessageSearch(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(failure!!, style = type.footnote, color = colors.destructive)
-                        PySecondaryButton(text = "重试", onClick = { retry++ }, modifier = Modifier.fillMaxWidth())
+                        PySecondaryButton(text = tr("重试"), onClick = { retry++ }, modifier = Modifier.fillMaxWidth())
                     }
                 } else if (query.isBlank()) {
-                    PyEmptyState(icon = PyIcons.search, title = "输入正文关键词开始搜索。")
+                    PyEmptyState(icon = PyIcons.search, title = tr("输入正文关键词开始搜索。"))
                 } else if (visibleHits.isEmpty()) {
-                    PyEmptyState(icon = PyIcons.search, title = "没有匹配的本机消息，可修改关键词或会话范围。")
+                    PyEmptyState(icon = PyIcons.search, title = tr("没有匹配的本机消息，可修改关键词或会话范围。"))
                 } else if (hasOlder && visibleHits.size < SEARCH_WINDOW_SIZE) {
                     PySecondaryButton(
-                        text = "加载更早的匹配",
+                        text = tr("加载更早的匹配"),
                         onClick = { page++ },
                         modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
                     )
                 } else if (hasOlder) {
                     Text(
-                        "已达到 $SEARCH_WINDOW_SIZE 条窗口上限，仍有更早的匹配。请细化关键词或限定会话后继续搜索。",
+                        tr("已达到 {0} 条窗口上限，仍有更早的匹配。请细化关键词或限定会话后继续搜索。", SEARCH_WINDOW_SIZE),
                         style = type.footnote,
                         color = colors.secondaryText,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding),
                     )
                 } else {
                     Text(
-                        "当前范围的本机匹配已全部加载。",
+                        tr("当前范围的本机匹配已全部加载。"),
                         style = type.footnote,
                         color = colors.secondaryText,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -403,7 +404,7 @@ private fun SearchHitCard(
                     )
                     if (!scoped) {
                         Text(
-                            text = "仅看此会话",
+                            text = tr("仅看此会话"),
                             style = type.caption2,
                             color = colors.accent,
                             maxLines = 1,

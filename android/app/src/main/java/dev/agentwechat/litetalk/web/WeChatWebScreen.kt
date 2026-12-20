@@ -61,6 +61,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** Snapshot of one open page, published to Compose by the controller. */
 internal data class WebUiState(
@@ -124,15 +125,15 @@ internal fun WeChatWebScreen(
         Column(Modifier.fillMaxWidth().background(colors.cardBackground)) {
             when {
                 ui.recommendedExternalURL != null -> WebBanner(
-                    text = "微信建议在外部浏览器打开此页面",
-                    actionLabel = "直接加载",
+                    text = tr("微信建议在外部浏览器打开此页面"),
+                    actionLabel = tr("直接加载"),
                     onAction = controller::loadDirect,
-                    secondaryLabel = "浏览器打开",
+                    secondaryLabel = tr("浏览器打开"),
                     onSecondary = { controller.openExternal(ui.recommendedExternalURL ?: initialURL) },
                 )
                 ui.weixin110 -> WebBanner(
-                    text = "微信客户端安全拦截了当前跳转",
-                    actionLabel = "直接加载",
+                    text = tr("微信客户端安全拦截了当前跳转"),
+                    actionLabel = tr("直接加载"),
                     onAction = controller::loadDirect,
                 )
             }
@@ -146,7 +147,7 @@ internal fun WeChatWebScreen(
             }
             ui.officialAccount?.let { biz ->
                 Text(
-                    text = "关联公众号：$biz（查看主页尚待接入）",
+                    text = tr("关联公众号：{0}（查看主页尚待接入）", biz),
                     fontSize = 12.sp,
                     color = colors.secondaryText,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
@@ -165,11 +166,11 @@ internal fun WeChatWebScreen(
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Text("网页没有载入", fontWeight = FontWeight.SemiBold, color = colors.primaryText, fontSize = 16.sp)
+                    Text(tr("网页没有载入"), fontWeight = FontWeight.SemiBold, color = colors.primaryText, fontSize = 16.sp)
                     Spacer(Modifier.height(8.dp))
                     Text(ui.error ?: "", fontSize = 12.sp, color = colors.secondaryText, modifier = Modifier.padding(horizontal = 16.dp))
                     Spacer(Modifier.height(PyDim.pagePadding))
-                    TextButton(onClick = controller::retry) { Text("重试") }
+                    TextButton(onClick = controller::retry) { Text(tr("重试")) }
                 }
             }
         }
@@ -181,7 +182,7 @@ internal fun WeChatWebScreen(
             onReload = controller::reload,
             onCopy = {
                 clipboard.setText(AnnotatedString(currentURL))
-                controller.notice = "链接已复制"
+                controller.notice = tr("链接已复制")
             },
             onExternal = { controller.openExternal(currentURL) },
         )
@@ -189,12 +190,12 @@ internal fun WeChatWebScreen(
     controller.externalRequest?.let { url ->
         AlertDialog(
             onDismissRequest = { controller.externalRequest = null },
-            title = { Text("在系统应用中打开？") },
+            title = { Text(tr("在系统应用中打开？")) },
             text = { Text(url.take(512)) },
             confirmButton = {
-                TextButton(onClick = { controller.externalRequest = null; controller.openExternal(url) }) { Text("打开") }
+                TextButton(onClick = { controller.externalRequest = null; controller.openExternal(url) }) { Text(tr("打开")) }
             },
-            dismissButton = { TextButton(onClick = { controller.externalRequest = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { controller.externalRequest = null }) { Text(tr("取消")) } },
         )
     }
     controller.notice?.let { message ->
@@ -250,11 +251,11 @@ private fun WebBottomBar(
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TextButton(onClick = onBack, enabled = canGoBack) { Text("后退") }
-        TextButton(onClick = onForward, enabled = canGoForward) { Text("前进") }
-        TextButton(onClick = onReload) { Text("刷新") }
-        TextButton(onClick = onCopy) { Text("复制链接") }
-        TextButton(onClick = onExternal) { Text("浏览器打开") }
+        TextButton(onClick = onBack, enabled = canGoBack) { Text(tr("后退")) }
+        TextButton(onClick = onForward, enabled = canGoForward) { Text(tr("前进")) }
+        TextButton(onClick = onReload) { Text(tr("刷新")) }
+        TextButton(onClick = onCopy) { Text(tr("复制链接")) }
+        TextButton(onClick = onExternal) { Text(tr("浏览器打开")) }
     }
 }
 
@@ -336,9 +337,9 @@ internal class WeChatWebController(
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
         } catch (_: ActivityNotFoundException) {
-            notice = "没有可打开此链接的应用"
+            notice = tr("没有可打开此链接的应用")
         } catch (_: SecurityException) {
-            notice = "系统拒绝了这次打开"
+            notice = tr("系统拒绝了这次打开")
         }
     }
 
@@ -370,7 +371,7 @@ internal class WeChatWebController(
             view.settings.userAgentString = resolution?.userAgent ?: WebPolicy.defaultUserAgent(defaultUA)
             resolution?.cookieBase64?.let { lastCookieBase64 = it }
             ui = ui.copy(
-                authStatusText = if (wantsResolution) resolution?.authStatusText ?: "未获得微信身份" else null,
+                authStatusText = if (wantsResolution) resolution?.authStatusText ?: tr("未获得微信身份") else null,
                 recommendedExternalURL = if (resolution?.recommendsExternalBrowser == true) target else null,
                 officialAccount = resolution?.officialAccount,
             )
@@ -392,7 +393,7 @@ internal class WeChatWebController(
         when (val custom = classifyCustomScheme(url)) {
             is WebCustomScheme.AskExternal -> externalRequest = custom.url
             is WebCustomScheme.Notice -> notice = custom.text
-            null -> notice = "已阻止不支持的跳转（${WebPolicy.schemeOf(url) ?: "未知"}）"
+            null -> notice = tr("已阻止不支持的跳转（{0}）", WebPolicy.schemeOf(url) ?: "未知")
         }
     }
 
@@ -432,7 +433,7 @@ internal class WeChatWebController(
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
             if (request.isForMainFrame) {
-                ui = ui.copy(error = error.description?.toString() ?: "加载失败", isLoading = false)
+                ui = ui.copy(error = error.description?.toString() ?: tr("加载失败"), isLoading = false)
             }
         }
     }
@@ -441,7 +442,7 @@ internal class WeChatWebController(
         override fun onJsAlert(view: WebView, url: String, message: String, result: JsResult): Boolean {
             AlertDialog.Builder(context)
                 .setMessage(message)
-                .setPositiveButton("好") { _, _ -> result.confirm() }
+                .setPositiveButton(tr("好")) { _, _ -> result.confirm() }
                 .setOnCancelListener { result.cancel() }
                 .show()
             return true

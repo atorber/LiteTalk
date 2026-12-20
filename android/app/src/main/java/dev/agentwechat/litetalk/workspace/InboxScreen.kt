@@ -70,6 +70,7 @@ import dev.agentwechat.litetalk.search.MessageSearchScreen
 import dev.agentwechat.litetalk.web.WeChatWebScreen
 import dev.agentwechat.litetalk.web.WebScene
 import kotlinx.coroutines.CompletableDeferred
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * "消息"标签的内容：会话列表 → 消息搜索 → 聊天详情。
@@ -201,7 +202,7 @@ internal fun InboxScreen(
                     IconButton(onClick = controller::dismissNotice) {
                         Icon(
                             imageVector = PyIcons.close,
-                            contentDescription = "关闭提示",
+                            contentDescription = tr("关闭提示"),
                             tint = colors.destructive,
                             modifier = Modifier.size(16.dp),
                         )
@@ -287,11 +288,11 @@ internal fun InboxScreen(
     }
 
     val headerSubtitle = when (state) {
-        is InboxState.Connected -> if (state.loading) "同步中…" else null
-        is InboxState.Restoring -> "连接中…"
-        is InboxState.Paused -> "已暂停"
-        is InboxState.Failed -> "连接失败"
-        InboxState.Idle -> "准备中…"
+        is InboxState.Connected -> if (state.loading) tr("同步中…") else null
+        is InboxState.Restoring -> tr("连接中…")
+        is InboxState.Paused -> tr("已暂停")
+        is InboxState.Failed -> tr("连接失败")
+        InboxState.Idle -> tr("准备中…")
     }
 
     Column(modifier.fillMaxSize()) {
@@ -343,14 +344,14 @@ internal fun InboxScreen(
         }
         calls.actionNotice?.let { ActionNotice(text = it) }
         PyLargeTitle(
-            title = "消息",
+            title = tr("消息"),
             subtitle = headerSubtitle,
             actions = {
                 if (totalUnread > 0) {
                     IconButton(onClick = controller::markAllVisibleRead) {
                         Icon(
                             imageVector = PyIcons.doneAll,
-                            contentDescription = "全部标为已读",
+                            contentDescription = tr("全部标为已读"),
                             tint = colors.accent,
                         )
                     }
@@ -358,7 +359,7 @@ internal fun InboxScreen(
                 IconButton(onClick = { searching = true }) {
                     Icon(
                         imageVector = PyIcons.search,
-                        contentDescription = "搜索",
+                        contentDescription = tr("搜索"),
                         tint = colors.accent,
                     )
                 }
@@ -366,7 +367,7 @@ internal fun InboxScreen(
                     IconButton(onClick = { controller.restore() }) {
                         Icon(
                             imageVector = PyIcons.refresh,
-                            contentDescription = "刷新",
+                            contentDescription = tr("刷新"),
                             tint = colors.accent,
                         )
                     }
@@ -385,7 +386,7 @@ internal fun InboxScreen(
                 .clickable { searching = true }
                 .semantics {
                     role = Role.Button
-                    contentDescription = "搜索联系人、群聊、消息"
+                    contentDescription = tr("搜索联系人、群聊、消息")
                 }
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -398,7 +399,7 @@ internal fun InboxScreen(
                 modifier = Modifier.size(18.dp),
             )
             Text(
-                text = "搜索联系人、群聊、消息",
+                text = tr("搜索联系人、群聊、消息"),
                 style = type.body,
                 color = colors.secondaryText,
                 maxLines = 1,
@@ -417,7 +418,7 @@ internal fun InboxScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             PyFilterPill(
-                label = "全部",
+                label = tr("全部"),
                 selected = filter.isEmpty() && !unreadOnly,
                 onClick = {
                     unreadOnly = false
@@ -425,7 +426,7 @@ internal fun InboxScreen(
                 },
             )
             PyFilterPill(
-                label = "未读",
+                label = tr("未读"),
                 selected = unreadOnly,
                 badgeCount = totalUnread,
                 onClick = { unreadOnly = !unreadOnly },
@@ -452,12 +453,12 @@ internal fun InboxScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        "已暂停：切到后台时连接被关闭，返回应用后自动恢复。",
+                        tr("已暂停：切到后台时连接被关闭，返回应用后自动恢复。"),
                         style = type.body,
                         color = colors.secondaryText,
                     )
                     PySecondaryButton(
-                        text = "立即恢复",
+                        text = tr("立即恢复"),
                         onClick = { controller.resumeNow() },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -469,7 +470,7 @@ internal fun InboxScreen(
                     Text(state.message, style = type.body, color = colors.destructive)
                     if (state.retryable) {
                         PySecondaryButton(
-                            text = "重试",
+                            text = tr("重试"),
                             onClick = { controller.restore() },
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -485,7 +486,7 @@ internal fun InboxScreen(
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 PyEmptyState(
                                     icon = PyIcons.messages,
-                                    title = "暂无可显示的消息。",
+                                    title = tr("暂无可显示的消息。"),
                                 )
                             }
                         }
@@ -493,7 +494,7 @@ internal fun InboxScreen(
                         threads.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             PyEmptyState(
                                 icon = PyIcons.messages,
-                                title = if (unreadOnly) "暂无未读会话。" else "该分类下暂无会话。",
+                                title = if (unreadOnly) tr("暂无未读会话。") else tr("该分类下暂无会话。"),
                             )
                         }
                         else -> {
@@ -625,7 +626,7 @@ private fun ForwardTargetDialog(
     }
 
     PyDialog(
-        title = if (confirming == null) "转发到" else "确认转发",
+        title = if (confirming == null) tr("转发到") else tr("确认转发"),
         onDismiss = onCancel,
         size = PyDialogSize.Md,
         padded = false,
@@ -645,7 +646,7 @@ private fun ForwardTargetDialog(
                     PyAvatar(id = target.id, label = target.title, size = 40.dp)
                     Column(Modifier.weight(1f)) {
                         Text(target.title, style = type.headline, color = colors.primaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("发送给此会话", style = type.caption, color = colors.secondaryText)
+                        Text(tr("发送给此会话"), style = type.caption, color = colors.secondaryText)
                     }
                 }
                 Box(
@@ -668,12 +669,12 @@ private fun ForwardTargetDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     PySecondaryButton(
-                        text = "重选",
+                        text = tr("重选"),
                         onClick = { confirming = null },
                         modifier = Modifier.weight(1f),
                     )
                     PyPrimaryButton(
-                        text = "发送",
+                        text = tr("发送"),
                         onClick = { onPick(target.id) },
                         modifier = Modifier.weight(1f),
                     )
@@ -692,12 +693,12 @@ private fun ForwardTargetDialog(
                 PySearchField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = "搜索会话",
+                    placeholder = tr("搜索会话"),
                     modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
                 )
                 if (filtered.isEmpty()) {
                     Text(
-                        text = if (threads.isEmpty()) "暂无可转发的会话。" else "没有匹配的会话。",
+                        text = if (threads.isEmpty()) tr("暂无可转发的会话。") else tr("没有匹配的会话。"),
                         style = type.body,
                         color = colors.secondaryText,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 16.dp),
@@ -739,7 +740,7 @@ private fun ForwardTargetDialog(
                 }
                 Spacer(Modifier.height(4.dp))
                 PySecondaryButton(
-                    text = "取消",
+                    text = tr("取消"),
                     onClick = onCancel,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -791,7 +792,7 @@ private fun RefreshFailureRow(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = "重试",
+                text = tr("重试"),
                 style = type.footnote,
                 color = colors.accent,
             )

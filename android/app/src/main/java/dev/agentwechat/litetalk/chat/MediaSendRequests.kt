@@ -1,6 +1,7 @@
 package dev.agentwechat.litetalk.chat
 
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 媒体 control 的构造结果：[Invalid] 携带可直接展示给用户的原因。 */
 internal sealed interface MediaSendControl {
@@ -109,7 +110,7 @@ internal object MediaSendRequests {
         createdAt: Long,
         name: String,
     ): MediaSendControl {
-        if (!validName(name)) return MediaSendControl.Invalid("文件名不受支持。")
+        if (!validName(name)) return MediaSendControl.Invalid(tr("文件名不受支持。"))
         val base = baseControl(operation, account, recipient, clientId, createdAt, null, null, null, null)
         if (base !is MediaSendControl.Ok) return base
         return MediaSendControl.Ok(base.json.put("name", name))
@@ -129,7 +130,7 @@ internal object MediaSendRequests {
         quoteCreatedAt: Long? = null,
     ): MediaSendControl {
         if (seconds !in 1..MAX_VIDEO_SECONDS) {
-            return MediaSendControl.Invalid("视频时长需在 1..120 秒。")
+            return MediaSendControl.Invalid(tr("视频时长需在 1..120 秒。"))
         }
         val base = baseControl(
             operation, account, recipient, clientId, createdAt,
@@ -151,10 +152,10 @@ internal object MediaSendRequests {
         quoteServerId: String?,
         quoteCreatedAt: Long?,
     ): MediaSendControl {
-        if (operation.isBlank()) return MediaSendControl.Invalid("缺少操作标识。")
-        if (account.isBlank() || recipient.isBlank()) return MediaSendControl.Invalid("缺少会话参数。")
-        if (clientId !in 1..0xFFFF_FFFFL) return MediaSendControl.Invalid("消息编号无效。")
-        if (createdAt !in 1..0xFFFF_FFFFL) return MediaSendControl.Invalid("时间戳无效。")
+        if (operation.isBlank()) return MediaSendControl.Invalid(tr("缺少操作标识。"))
+        if (account.isBlank() || recipient.isBlank()) return MediaSendControl.Invalid(tr("缺少会话参数。"))
+        if (clientId !in 1..0xFFFF_FFFFL) return MediaSendControl.Invalid(tr("消息编号无效。"))
+        if (createdAt !in 1..0xFFFF_FFFFL) return MediaSendControl.Invalid(tr("时间戳无效。"))
         val json = JSONObject()
             .put("operation", operation)
             .put("account", account)
@@ -164,23 +165,23 @@ internal object MediaSendRequests {
             .put("created_at", createdAt)
         if (imageGroupId != null || imageGroupCount != null) {
             if (imageGroupId == null || imageGroupCount == null) {
-                return MediaSendControl.Invalid("图片分组字段必须成对出现。")
+                return MediaSendControl.Invalid(tr("图片分组字段必须成对出现。"))
             }
             if (imageGroupId.isBlank() || imageGroupCount < 2) {
-                return MediaSendControl.Invalid("图片分组参数无效。")
+                return MediaSendControl.Invalid(tr("图片分组参数无效。"))
             }
             json.put("image_group_id", imageGroupId)
             json.put("image_group_count", imageGroupCount)
         }
         if (quoteServerId != null || quoteCreatedAt != null) {
             if (quoteServerId == null || quoteCreatedAt == null) {
-                return MediaSendControl.Invalid("引用字段必须成对出现。")
+                return MediaSendControl.Invalid(tr("引用字段必须成对出现。"))
             }
             if (quoteServerId.isBlank() || quoteServerId.toULongOrNull() == null) {
-                return MediaSendControl.Invalid("引用消息编号无效。")
+                return MediaSendControl.Invalid(tr("引用消息编号无效。"))
             }
             if (quoteCreatedAt !in 1..0xFFFF_FFFFL) {
-                return MediaSendControl.Invalid("引用时间戳无效。")
+                return MediaSendControl.Invalid(tr("引用时间戳无效。"))
             }
             json.put("quote_server_id", quoteServerId)
             json.put("quote_created_at", quoteCreatedAt)
@@ -192,40 +193,40 @@ internal object MediaSendRequests {
 
     fun pictureBytesReason(jpeg: ByteArray): String? {
         if (jpeg.size < 3 || jpeg[0] != 0xFF.toByte() || jpeg[1] != 0xD8.toByte() || jpeg[2] != 0xFF.toByte()) {
-            return "图片需为 JPEG 格式。"
+            return tr("图片需为 JPEG 格式。")
         }
-        if (jpeg.size > MAX_PICTURE_BYTES) return "图片超过 4 MiB 上限。"
+        if (jpeg.size > MAX_PICTURE_BYTES) return tr("图片超过 4 MiB 上限。")
         return null
     }
 
     fun fileBytesReason(bytes: ByteArray, name: String): String? {
-        if (!validName(name)) return "文件名不受支持。"
-        if (bytes.isEmpty()) return "文件为空。"
-        if (bytes.size > MAX_FILE_BYTES) return "文件超过 16 MiB 上限。"
+        if (!validName(name)) return tr("文件名不受支持。")
+        if (bytes.isEmpty()) return tr("文件为空。")
+        if (bytes.size > MAX_FILE_BYTES) return tr("文件超过 16 MiB 上限。")
         return null
     }
 
     fun videoBytesReason(movie: ByteArray, poster: ByteArray, seconds: Int): String? {
-        if (movie.size < 12 || String(movie, 4, 4, Charsets.UTF_8) != "ftyp") return "视频需为 MP4 格式。"
-        if (movie.size > MAX_VIDEO_BYTES) return "视频超过 16 MiB 上限。"
-        if (seconds !in 1..MAX_VIDEO_SECONDS) return "视频时长需在 1..120 秒。"
-        if (poster.isEmpty() || poster[0] != 0xFF.toByte() || poster[1] != 0xD8.toByte()) return "视频封面需为 JPEG。"
-        if (poster.size > MAX_POSTER_BYTES) return "视频封面过大。"
+        if (movie.size < 12 || String(movie, 4, 4, Charsets.UTF_8) != "ftyp") return tr("视频需为 MP4 格式。")
+        if (movie.size > MAX_VIDEO_BYTES) return tr("视频超过 16 MiB 上限。")
+        if (seconds !in 1..MAX_VIDEO_SECONDS) return tr("视频时长需在 1..120 秒。")
+        if (poster.isEmpty() || poster[0] != 0xFF.toByte() || poster[1] != 0xD8.toByte()) return tr("视频封面需为 JPEG。")
+        if (poster.size > MAX_POSTER_BYTES) return tr("视频封面过大。")
         return null
     }
 
     fun voiceBytesReason(pcm: ByteArray): String? {
-        if (pcm.isEmpty()) return "录音为空。"
-        if (pcm.size % 2 != 0) return "录音数据损坏。"
+        if (pcm.isEmpty()) return tr("录音为空。")
+        if (pcm.size % 2 != 0) return tr("录音数据损坏。")
         // 16 kHz mono s16le：1 ms = 32 字节。
-        if (pcm.size < MIN_VOICE_MS * 32) return "语音太短，至少 0.2 秒。"
-        if (pcm.size > MAX_VOICE_BYTES) return "语音超过 60 秒上限。"
+        if (pcm.size < MIN_VOICE_MS * 32) return tr("语音太短，至少 0.2 秒。")
+        if (pcm.size > MAX_VOICE_BYTES) return tr("语音超过 60 秒上限。")
         return null
     }
 
     fun stickerBytesReason(gif: ByteArray): String? {
-        if (gif.size < 6 || String(gif, 0, 4, Charsets.UTF_8) != "GIF8") return "表情需为 GIF 格式。"
-        if (gif.size > MAX_STICKER_BYTES) return "表情超过 16 MiB 上限。"
+        if (gif.size < 6 || String(gif, 0, 4, Charsets.UTF_8) != "GIF8") return tr("表情需为 GIF 格式。")
+        if (gif.size > MAX_STICKER_BYTES) return tr("表情超过 16 MiB 上限。")
         return null
     }
 

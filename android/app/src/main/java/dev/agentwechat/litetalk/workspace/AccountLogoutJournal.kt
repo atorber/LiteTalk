@@ -3,6 +3,7 @@ package dev.agentwechat.litetalk.workspace
 import android.content.Context
 import java.util.UUID
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** Terminal states of a logout, named exactly like the Rust `LogoutOutcome` wire names. */
 internal enum class LogoutOutcome(val wire: String) {
@@ -43,11 +44,11 @@ internal class AccountLogoutJournal(val account: String, private val disk: Store
         /** User-facing status, identical to the iOS journal titles. */
         val title: String
             get() = when (outcome) {
-                LogoutOutcome.LOCAL_ONLY -> "已在本机退出，未向微信发送退出请求。"
-                LogoutOutcome.SUBMITTING, LogoutOutcome.UNKNOWN -> "已断开本机，服务器退出结果未确认。"
-                LogoutOutcome.CONFIRMED -> "微信已确认退出。"
-                LogoutOutcome.REJECTED -> "微信未接受退出请求。本机已断开。"
-                LogoutOutcome.NOT_SUBMITTED -> "未向微信提交退出。本机已断开。"
+                LogoutOutcome.LOCAL_ONLY -> tr("已在本机退出，未向微信发送退出请求。")
+                LogoutOutcome.SUBMITTING, LogoutOutcome.UNKNOWN -> tr("已断开本机，服务器退出结果未确认。")
+                LogoutOutcome.CONFIRMED -> tr("微信已确认退出。")
+                LogoutOutcome.REJECTED -> tr("微信未接受退出请求。本机已断开。")
+                LogoutOutcome.NOT_SUBMITTED -> tr("未向微信提交退出。本机已断开。")
             }
 
         /** True once the record is terminal; a `submitting` record means the app died mid-flight. */

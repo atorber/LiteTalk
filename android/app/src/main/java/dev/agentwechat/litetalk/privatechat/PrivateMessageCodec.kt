@@ -29,18 +29,21 @@ import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 私密信封或名片的解析 / 校验失败。调用方一律按「不可用」处理，绝不降级为明文。 */
 internal class PrivateCodecException(message: String) : Exception(message)
 
 /** 与 iOS `PrivateMessageCodec.Kind` 一一对应（wire 值即 metadata.kind）。 */
-internal enum class PrivateKind(val wire: String, val title: String) {
+internal enum class PrivateKind(val wire: String, private val rawTitle: String) {
     TEXT("text", "文字"),
     PICTURE("picture", "图片"),
     VIDEO("video", "视频"),
     VOICE("voice", "语音"),
     STICKER("sticker", "表情"),
     FILE("file", "文件");
+
+    val title: String get() = tr(rawTitle)
 
     companion object {
         fun of(wire: String): PrivateKind? = values().firstOrNull { it.wire == wire }
@@ -85,10 +88,10 @@ internal class PrivateCard(
          */
         fun parse(value: String, from: String, to: String): PrivateCard {
             if (value.toByteArray(UTF_8).size > PrivateMessageCodec.MAX_CARD_BYTES) {
-                throw PrivateCodecException("名片过长。")
+                throw PrivateCodecException(tr("名片过长。"))
             }
             if (!value.startsWith(PrivateMessageCodec.CARD_PREFIX)) {
-                throw PrivateCodecException("名片前缀无效。")
+                throw PrivateCodecException(tr("名片前缀无效。"))
             }
             val json = try {
                 String(
@@ -96,26 +99,26 @@ internal class PrivateCard(
                     UTF_8,
                 )
             } catch (failure: IllegalArgumentException) {
-                throw PrivateCodecException("名片编码无效。")
+                throw PrivateCodecException(tr("名片编码无效。"))
             }
             val fields = try {
                 JSONObject(json)
             } catch (failure: Exception) {
-                throw PrivateCodecException("名片内容无效。")
+                throw PrivateCodecException(tr("名片内容无效。"))
             }
             PrivateMessageCodec.requireKeys(fields, setOf("account", "peer", "publicKey", "version"))
             if (PrivateMessageCodec.integral(fields, "version") != 1) {
-                throw PrivateCodecException("名片版本不受支持。")
+                throw PrivateCodecException(tr("名片版本不受支持。"))
             }
             val account = PrivateMessageCodec.textField(fields, "account")
             val peer = PrivateMessageCodec.textField(fields, "peer")
             if (account != from || peer != to || from == to) {
-                throw PrivateCodecException("名片不属于此会话。")
+                throw PrivateCodecException(tr("名片不属于此会话。"))
             }
             val key = PrivateMessageCodec.base64Decode(
                 PrivateMessageCodec.textField(fields, "publicKey"),
             )
-            if (key.size != 33) throw PrivateCodecException("名片公钥长度无效。")
+            if (key.size != 33) throw PrivateCodecException(tr("名片公钥长度无效。"))
             PrivateMessageCodec.decompressPoint(key)
             return PrivateCard(account, peer, key, 1)
         }
@@ -139,12 +142,12 @@ internal class PrivatePair(val local: PrivateCard, val remote: PrivateCard) {
         digest.take(16).joinToString(" ") { String.format(Locale.ROOT, "%02X", it) }
 
     init {
-        if (local.account == remote.account) throw PrivateCodecException("配对双方账号相同。")
+        if (local.account == remote.account) throw PrivateCodecException(tr("配对双方账号相同。"))
         if (local.peer != remote.account || remote.peer != local.account) {
-            throw PrivateCodecException("配对名片不匹配。")
+            throw PrivateCodecException(tr("配对名片不匹配。"))
         }
         if (local.publicKey.size != 33 || remote.publicKey.size != 33) {
-            throw PrivateCodecException("配对公钥长度无效。")
+            throw PrivateCodecException(tr("配对公钥长度无效。"))
         }
         PrivateMessageCodec.decompressPoint(local.publicKey)
         PrivateMessageCodec.decompressPoint(remote.publicKey)
@@ -319,16 +322,16 @@ internal object PrivateMessageCodec {
         pair: PrivatePair,
         identity: PrivateIdentity,
     ): ByteArray {
-        if (content.size > MAX_PAYLOAD) throw PrivateCodecException("内容超过上限。")
-        if (!validName(name)) throw PrivateCodecException("文件名不受支持。")
+        if (content.size > MAX_PAYLOAD) throw PrivateCodecException(tr("内容超过上限。"))
+        if (!validName(name)) throw PrivateCodecException(tr("文件名不受支持。"))
         if (!compressedPoint(identity.publicKey.w).contentEquals(pair.local.publicKey)) {
-            throw PrivateCodecException("本机密钥与配对名片不一致。")
+            throw PrivateCodecException(tr("本机密钥与配对名片不一致。"))
         }
         val meta = ("{" +
             jsonMember("kind", jsonQuote(kind.wire)) + "," +
             jsonMember("name", jsonQuote(name)) +
             "}").toByteArray(UTF_8)
-        if (meta.size !in 1..MAX_METADATA_BYTES) throw PrivateCodecException("内容描述过长。")
+        if (meta.size !in 1..MAX_METADATA_BYTES) throw PrivateCodecException(tr("内容描述过长。"))
         val plain = i2osp(meta.size, 4) + meta + content
         val length = plain.size
         val contentKey = ByteArray(32).also { random.nextBytes(it) }
@@ -358,7 +361,7 @@ internal object PrivateMessageCodec {
             jsonMember("remoteEncapsulation", jsonQuote(base64(remoteEncap.enc))) + "," +
             jsonMember("remoteKey", jsonQuote(base64(remoteKey))) +
             "}").toByteArray(UTF_8)
-        if (header.size !in 1..MAX_HEADER_BYTES) throw PrivateCodecException("信封头过长。")
+        if (header.size !in 1..MAX_HEADER_BYTES) throw PrivateCodecException(tr("信封头过长。"))
 
         val prefix = MAGIC + i2osp(header.size, 4) + header
         val aad = sha256(prefix)
@@ -375,7 +378,7 @@ internal object PrivateMessageCodec {
             index++
         }
         val envelope = out.toByteArray()
-        if (envelope.size > MAX_ENVELOPE) throw PrivateCodecException("信封超过上限。")
+        if (envelope.size > MAX_ENVELOPE) throw PrivateCodecException(tr("信封超过上限。"))
         return envelope
     }
 
@@ -394,28 +397,28 @@ internal object PrivateMessageCodec {
         val header = parseHeader(envelope, id)
         val pairBytes = base64Decode(textField(header, "pair"))
         if (pairBytes.size != 32 || !pairBytes.contentEquals(pair.digest)) {
-            throw PrivateCodecException("密文不属于当前配对。")
+            throw PrivateCodecException(tr("密文不属于当前配对。"))
         }
         val fromFirst = booleanField(header, "fromFirst")
         val own = fromFirst == pair.isFirst
-        if (own != outgoing) throw PrivateCodecException("密文方向与本机记录不一致。")
+        if (own != outgoing) throw PrivateCodecException(tr("密文方向与本机记录不一致。"))
         if (!compressedPoint(identity.publicKey.w).contentEquals(pair.local.publicKey)) {
-            throw PrivateCodecException("本机密钥与配对名片不一致。")
+            throw PrivateCodecException(tr("本机密钥与配对名片不一致。"))
         }
        val length = integral(header, "length")
         val body = requireShape(envelope, header)
        val enc = base64Decode(textField(header, if (own) "ownEncapsulation" else "remoteEncapsulation"))
         val sealedKey = base64Decode(textField(header, if (own) "ownKey" else "remoteKey"))
-        if (enc.size != 65 || sealedKey.size != 48) throw PrivateCodecException("信封密钥封装无效。")
+        if (enc.size != 65 || sealedKey.size != 48) throw PrivateCodecException(tr("信封密钥封装无效。"))
         val sender = if (own) identity.publicKey else publicKeyOf(decompressPoint(pair.remote.publicKey))
         val shared = authDecap(identity.publicKey, identity.privateKey, sender, enc)
         val schedule = keySchedule(shared, info(pair.digest, id, length, fromFirst, own))
         val contentKey = try {
             gcmOpen(schedule[0], schedule[1], ByteArray(0), sealedKey)
         } catch (failure: Exception) {
-            throw PrivateCodecException("内容密钥无法解封。")
+            throw PrivateCodecException(tr("内容密钥无法解封。"))
         }
-        if (contentKey.size != 32) throw PrivateCodecException("内容密钥长度无效。")
+        if (contentKey.size != 32) throw PrivateCodecException(tr("内容密钥长度无效。"))
 
         val aad = sha256(envelope.copyOfRange(0, body))
         val plain = ByteArray(length)
@@ -432,9 +435,9 @@ internal object PrivateMessageCodec {
                     envelope.copyOfRange(offset + 12, offset + size),
                 )
             } catch (failure: Exception) {
-                throw PrivateCodecException("密文块校验失败。")
+                throw PrivateCodecException(tr("密文块校验失败。"))
             }
-            if (part.size != size - 28) throw PrivateCodecException("密文块长度无效。")
+            if (part.size != size - 28) throw PrivateCodecException(tr("密文块长度无效。"))
             System.arraycopy(part, 0, plain, at, part.size)
             at += part.size
             offset += size
@@ -443,22 +446,22 @@ internal object PrivateMessageCodec {
 
         val metaSize = readInt(plain, 0)
         if (metaSize !in 1..MAX_METADATA_BYTES || 4 + metaSize >= plain.size) {
-            throw PrivateCodecException("内容描述无效。")
+            throw PrivateCodecException(tr("内容描述无效。"))
         }
-        if (plain.size - 4 - metaSize > MAX_PAYLOAD) throw PrivateCodecException("内容超过上限。")
+        if (plain.size - 4 - metaSize > MAX_PAYLOAD) throw PrivateCodecException(tr("内容超过上限。"))
         val meta = try {
             JSONObject(String(plain, 4, metaSize, UTF_8))
         } catch (failure: Exception) {
-            throw PrivateCodecException("内容描述无法解析。")
+            throw PrivateCodecException(tr("内容描述无法解析。"))
         }
         requireKeys(meta, setOf("kind", "name"))
         val kind = PrivateKind.of(textField(meta, "kind"))
-            ?: throw PrivateCodecException("内容类型不受支持。")
+            ?: throw PrivateCodecException(tr("内容类型不受支持。"))
         val name = textField(meta, "name")
-        if (!validName(name)) throw PrivateCodecException("内容文件名不受支持。")
+        if (!validName(name)) throw PrivateCodecException(tr("内容文件名不受支持。"))
         val payload = plain.copyOfRange(4 + metaSize, plain.size)
         if (kind == PrivateKind.TEXT && !isValidUtf8(payload)) {
-            throw PrivateCodecException("文字内容不是合法 UTF-8。")
+            throw PrivateCodecException(tr("文字内容不是合法 UTF-8。"))
         }
         return PrivateContent(kind, name, payload)
     }
@@ -467,26 +470,26 @@ internal object PrivateMessageCodec {
 
     private fun parseHeader(envelope: ByteArray, id: UUID): JSONObject {
         if (envelope.size < HEADER_PREFIX + 1 || envelope.size > MAX_ENVELOPE) {
-            throw PrivateCodecException("信封长度无效。")
+            throw PrivateCodecException(tr("信封长度无效。"))
         }
         for (at in MAGIC.indices) {
-            if (envelope[at] != MAGIC[at]) throw PrivateCodecException("信封标识无效。")
+            if (envelope[at] != MAGIC[at]) throw PrivateCodecException(tr("信封标识无效。"))
         }
         val headerSize = readInt(envelope, 5)
-        if (headerSize !in 1..MAX_HEADER_BYTES) throw PrivateCodecException("信封头长度无效。")
-        if (HEADER_PREFIX + headerSize > envelope.size) throw PrivateCodecException("信封头越界。")
+        if (headerSize !in 1..MAX_HEADER_BYTES) throw PrivateCodecException(tr("信封头长度无效。"))
+        if (HEADER_PREFIX + headerSize > envelope.size) throw PrivateCodecException(tr("信封头越界。"))
         val header = try {
             JSONObject(String(envelope, HEADER_PREFIX, headerSize, UTF_8))
         } catch (failure: Exception) {
-            throw PrivateCodecException("信封头无法解析。")
+            throw PrivateCodecException(tr("信封头无法解析。"))
         }
         requireKeys(header, HEADER_KEYS)
         val headerID = try {
             UUID.fromString(textField(header, "id"))
         } catch (failure: Exception) {
-            throw PrivateCodecException("信封标识符无效。")
+            throw PrivateCodecException(tr("信封标识符无效。"))
         }
-        if (headerID != id) throw PrivateCodecException("信封标识符与记录不一致。")
+        if (headerID != id) throw PrivateCodecException(tr("信封标识符与记录不一致。"))
         return header
     }
 
@@ -498,50 +501,50 @@ internal object PrivateMessageCodec {
     private fun requireShape(envelope: ByteArray, header: JSONObject): Int {
         val length = integral(header, "length")
         if (length < 6 || length > MAX_PAYLOAD + MAX_METADATA_BYTES + 4) {
-            throw PrivateCodecException("信封长度无效。")
+            throw PrivateCodecException(tr("信封长度无效。"))
         }
         val ownEncap = base64Decode(textField(header, "ownEncapsulation"))
         val remoteEncap = base64Decode(textField(header, "remoteEncapsulation"))
         if (ownEncap.size != 65 || remoteEncap.size != 65) {
-            throw PrivateCodecException("信封密钥封装无效。")
+            throw PrivateCodecException(tr("信封密钥封装无效。"))
         }
         val ownKey = base64Decode(textField(header, "ownKey"))
         val remoteKey = base64Decode(textField(header, "remoteKey"))
         if (ownKey.size != 48 || remoteKey.size != 48) {
-            throw PrivateCodecException("信封密钥封装无效。")
+            throw PrivateCodecException(tr("信封密钥封装无效。"))
         }
         val body = HEADER_PREFIX + readInt(envelope, 5)
         if (envelope.size != body + length + 28 * chunks(length)) {
-            throw PrivateCodecException("信封长度与分块不一致。")
+            throw PrivateCodecException(tr("信封长度与分块不一致。"))
         }
         return body
     }
 
    internal fun requireKeys(fields: JSONObject, keys: Set<String>) {
        for (key in keys) {
-            if (!fields.has(key)) throw PrivateCodecException("缺少字段 " + key)
+            if (!fields.has(key)) throw PrivateCodecException(tr("缺少字段 ") + key)
         }
     }
 
     internal fun textField(fields: JSONObject, key: String): String {
-        val raw = fields.opt(key) ?: throw PrivateCodecException("缺少字段 " + key)
-        if (raw !is String) throw PrivateCodecException("字段类型无效：" + key)
+        val raw = fields.opt(key) ?: throw PrivateCodecException(tr("缺少字段 ") + key)
+        if (raw !is String) throw PrivateCodecException(tr("字段类型无效：") + key)
         return raw
     }
 
     internal fun integral(fields: JSONObject, key: String): Int {
-        val raw = fields.opt(key) ?: throw PrivateCodecException("缺少字段 " + key)
-        if (raw !is Number) throw PrivateCodecException("字段类型无效：" + key)
+        val raw = fields.opt(key) ?: throw PrivateCodecException(tr("缺少字段 ") + key)
+        if (raw !is Number) throw PrivateCodecException(tr("字段类型无效：") + key)
         val value = raw.toDouble()
         if (value != Math.floor(value) || value < 0 || value > Int.MAX_VALUE.toDouble()) {
-            throw PrivateCodecException("字段取值无效：" + key)
+            throw PrivateCodecException(tr("字段取值无效：") + key)
         }
         return value.toInt()
     }
 
     private fun booleanField(fields: JSONObject, key: String): Boolean {
-        val raw = fields.opt(key) ?: throw PrivateCodecException("缺少字段 " + key)
-        if (raw !is Boolean) throw PrivateCodecException("字段类型无效：" + key)
+        val raw = fields.opt(key) ?: throw PrivateCodecException(tr("缺少字段 ") + key)
+        if (raw !is Boolean) throw PrivateCodecException(tr("字段类型无效：") + key)
         return raw
     }
 
@@ -574,7 +577,7 @@ internal object PrivateMessageCodec {
     internal fun base64Decode(value: String): ByteArray = try {
         Base64.getDecoder().decode(value)
     } catch (failure: IllegalArgumentException) {
-        throw PrivateCodecException("base64 无效。")
+        throw PrivateCodecException(tr("base64 无效。"))
     }
 
     internal fun compareUtf8(left: String, right: String): Int {
@@ -630,15 +633,15 @@ internal object PrivateMessageCodec {
     /** 33 字节压缩点 → 曲线点；不在 P-256 上或格式不对一律抛异常。 */
     internal fun decompressPoint(value: ByteArray): ECPoint {
         if (value.size != 33 || (value[0] != 0x02.toByte() && value[0] != 0x03.toByte())) {
-            throw PrivateCodecException("公钥格式无效。")
+            throw PrivateCodecException(tr("公钥格式无效。"))
         }
         val curve = PARAMETERS.curve
         val prime = (curve.field as ECFieldFp).p
         val x = BigInteger(1, value.copyOfRange(1, 33))
-        if (x >= prime) throw PrivateCodecException("公钥坐标越界。")
+        if (x >= prime) throw PrivateCodecException(tr("公钥坐标越界。"))
         val rhs = x.multiply(x).add(curve.a).multiply(x).add(curve.b).mod(prime)
         var y = rhs.modPow(prime.add(BigInteger.ONE).shiftRight(2), prime)
-        if (y.multiply(y).mod(prime) != rhs) throw PrivateCodecException("公钥不在曲线上。")
+        if (y.multiply(y).mod(prime) != rhs) throw PrivateCodecException(tr("公钥不在曲线上。"))
         if (y.testBit(0) != (value[0] == 0x03.toByte())) y = prime.subtract(y)
         return ECPoint(x, y)
     }
@@ -683,7 +686,7 @@ internal object PrivateMessageCodec {
         senderPublic: ECPublicKey,
         enc: ByteArray,
     ): ByteArray {
-        if (enc.size != 65 || enc[0] != 0x04.toByte()) throw PrivateCodecException("封装公钥无效。")
+        if (enc.size != 65 || enc[0] != 0x04.toByte()) throw PrivateCodecException(tr("封装公钥无效。"))
         val point = ECPoint(
             BigInteger(1, enc.copyOfRange(1, 33)),
             BigInteger(1, enc.copyOfRange(33, 65)),
@@ -692,9 +695,9 @@ internal object PrivateMessageCodec {
         val prime = (curve.field as ECFieldFp).p
         val x = point.affineX
         val y = point.affineY
-        if (x >= prime || y >= prime) throw PrivateCodecException("封装公钥越界。")
+        if (x >= prime || y >= prime) throw PrivateCodecException(tr("封装公钥越界。"))
         if (y.multiply(y).mod(prime) != x.multiply(x).add(curve.a).multiply(x).add(curve.b).mod(prime)) {
-            throw PrivateCodecException("封装公钥不在曲线上。")
+            throw PrivateCodecException(tr("封装公钥不在曲线上。"))
         }
         val dh = ecdh(recipientPrivate, publicKeyOf(point)) + ecdh(recipientPrivate, senderPublic)
         val context = enc + uncompressedPoint(recipient.w) + uncompressedPoint(senderPublic.w)

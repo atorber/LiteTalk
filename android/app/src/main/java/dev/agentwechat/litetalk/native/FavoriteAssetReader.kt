@@ -11,6 +11,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * Cloud favorite asset download (xm_session_fetch_favorite_into).
@@ -68,10 +69,10 @@ internal object FavoriteAssetReader {
         announced: Long,
         onProgress: ((Float) -> Unit)? = null,
     ): Result {
-        check(control.size in 1..MAX_CONTROL_BYTES) { "收藏附件请求过大" }
-        require(announced in 1..MAX_BYTES) { "收藏附件大小无效" }
-        check(cacheDir.isDirectory) { "缓存目录不可用" }
-        if (!busy.compareAndSet(false, true)) throw Rejected("已有收藏附件正在下载") 
+        check(control.size in 1..MAX_CONTROL_BYTES) { tr("收藏附件请求过大") }
+        require(announced in 1..MAX_BYTES) { tr("收藏附件大小无效") }
+        check(cacheDir.isDirectory) { tr("缓存目录不可用") }
+        if (!busy.compareAndSet(false, true)) throw Rejected(tr("已有收藏附件正在下载"))
         var staged: File? = null
         var transfer: MediaNative.Transfer? = null
         var published = false
@@ -114,19 +115,19 @@ internal object FavoriteAssetReader {
                     }
                 }
             }
-            val payload = reply ?: throw Rejected("收藏附件下载未取得回执")
+            val payload = reply ?: throw Rejected(tr("收藏附件下载未取得回执"))
             val json = JSONObject(String(payload, Charsets.UTF_8))
             check(json.optString("kind") == "verifiedFile") {
-                "收藏附件下载失败：" + json.optString("error").ifBlank { json.optString("kind", "unknown") }
+                tr("收藏附件下载失败：") + json.optString("error").ifBlank { json.optString("kind", "unknown") }
             }
-            check(json.getString("account") == account) { "收藏附件回执账号不一致" }
+            check(json.getString("account") == account) { tr("收藏附件回执账号不一致") }
             val verified = json.getJSONObject("verifiedFile")
             val byteCount = verified.getLong("byteCount")
             val sha256 = verified.getString("sha256")
-            check(byteCount in 1..MAX_BYTES) { "收藏附件回执长度无效" }
-            check(sha256.length == 64 && sha256.all { it in '0'..'9' || it in 'a'..'f' }) { "收藏附件回执校验值无效" }
-            check(file.length() == byteCount) { "收藏附件长度与回执不一致" }
-            check(digest(file) == sha256) { "收藏附件校验失败" }
+            check(byteCount in 1..MAX_BYTES) { tr("收藏附件回执长度无效") }
+            check(sha256.length == 64 && sha256.all { it in '0'..'9' || it in 'a'..'f' }) { tr("收藏附件回执校验值无效") }
+            check(file.length() == byteCount) { tr("收藏附件长度与回执不一致") }
+            check(digest(file) == sha256) { tr("收藏附件校验失败") }
             val result = Result(file, sanitizeName(name), byteCount, sha256)
             published = true
             onProgress?.invoke(1f)

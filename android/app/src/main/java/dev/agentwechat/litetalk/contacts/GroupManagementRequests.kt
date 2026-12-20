@@ -3,6 +3,7 @@ package dev.agentwechat.litetalk.contacts
 import dev.agentwechat.litetalk.chat.ChatRequests
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 群管理快照中的成员。role 为 owner / admin / null，其余字段只在 Rust 确实投影时出现。 */
 internal data class GroupMemberView(
@@ -217,44 +218,44 @@ internal object GroupRequests {
 
     /** 与 group_management.rs valid_input 对齐的本地提示；不是权限判定，Rust 仍会复核。 */
     fun displayProblem(value: String, allowEmpty: Boolean = false): String? {
-        if (value.isEmpty()) return if (allowEmpty) null else "名称不能为空"
-        if (value.toByteArray().size > MAX_DISPLAY_BYTES) return "名称过长"
-        if (value.trim() != value) return "名称首尾不能有空白"
-        if (value.any { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }) return "名称包含不可用字符"
+        if (value.isEmpty()) return if (allowEmpty) null else tr("名称不能为空")
+        if (value.toByteArray().size > MAX_DISPLAY_BYTES) return tr("名称过长")
+        if (value.trim() != value) return tr("名称首尾不能有空白")
+        if (value.any { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }) return tr("名称包含不可用字符")
         return null
     }
 
     fun announcementProblem(value: String): String? {
-        if (value.isEmpty()) return "公告不能为空"
-        if (value.trimEnd(' ', '\n', '\r') != value || value.trimStart(' ', '\n', '\r') != value) return "公告首尾不能有空格或换行"
-        if (value.codePointCount(0, value.length) > MAX_ANNOUNCEMENT_CHARS) return "公告最多 $MAX_ANNOUNCEMENT_CHARS 字"
-        if (value.any { it.isISOControl() && it != '\n' }) return "公告只能包含普通换行"
-        if (value.toByteArray().size > MAX_ANNOUNCEMENT_BYTES) return "公告内容过长"
-        if (value.any { it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }) return "公告包含不可用字符"
+        if (value.isEmpty()) return tr("公告不能为空")
+        if (value.trimEnd(' ', '\n', '\r') != value || value.trimStart(' ', '\n', '\r') != value) return tr("公告首尾不能有空格或换行")
+        if (value.codePointCount(0, value.length) > MAX_ANNOUNCEMENT_CHARS) return tr("公告最多 {0} 字", MAX_ANNOUNCEMENT_CHARS)
+        if (value.any { it.isISOControl() && it != '\n' }) return tr("公告只能包含普通换行")
+        if (value.toByteArray().size > MAX_ANNOUNCEMENT_BYTES) return tr("公告内容过长")
+        if (value.any { it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }) return tr("公告包含不可用字符")
         return null
     }
 
     fun remarkProblem(value: String): String? {
-        if (value.toByteArray().size > MAX_REMARK_BYTES) return "群备注最多 $MAX_REMARK_BYTES 字节"
-        if (value.trim() != value) return "群备注首尾不能有空白"
-        if (value.any { it.isISOControl() }) return "群备注不能包含控制字符"
+        if (value.toByteArray().size > MAX_REMARK_BYTES) return tr("群备注最多 {0} 字节", MAX_REMARK_BYTES)
+        if (value.trim() != value) return tr("群备注首尾不能有空白")
+        if (value.any { it.isISOControl() }) return tr("群备注不能包含控制字符")
         return null
     }
 
     fun membersProblem(members: List<String>, own: String): String? {
-        if (members.isEmpty()) return "请选择成员"
-        if (members.size > MAX_MEMBERS) return "一次最多选择 $MAX_MEMBERS 人"
-        if (members.any { it == own || it.contains("@") || it.isBlank() }) return "成员选择无效"
-        if (members.map { it.lowercase() }.toSet().size != members.size) return "成员不能重复"
+        if (members.isEmpty()) return tr("请选择成员")
+        if (members.size > MAX_MEMBERS) return tr("一次最多选择 {0} 人", MAX_MEMBERS)
+        if (members.any { it == own || it.contains("@") || it.isBlank() }) return tr("成员选择无效")
+        if (members.map { it.lowercase() }.toSet().size != members.size) return tr("成员不能重复")
         return null
     }
 
     fun statusLabel(status: String): String = when (status) {
-        "confirmed" -> "已确认"
-        "stale" -> "资料已变化，已刷新；请确认后重试"
-        "rejected" -> "服务端未接受"
-        "not_submitted" -> "未提交（请先刷新后再试）"
-        "needs_review" -> "结果待确认，请刷新后查看，勿重复发送"
-        else -> status.ifBlank { "未知结果" }
+        "confirmed" -> tr("已确认")
+        "stale" -> tr("资料已变化，已刷新；请确认后重试")
+        "rejected" -> tr("服务端未接受")
+        "not_submitted" -> tr("未提交（请先刷新后再试）")
+        "needs_review" -> tr("结果待确认，请刷新后查看，勿重复发送")
+        else -> status.ifBlank { tr("未知结果") }
     }
 }

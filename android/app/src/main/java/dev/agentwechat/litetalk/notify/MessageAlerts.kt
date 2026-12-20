@@ -1,6 +1,7 @@
 package dev.agentwechat.litetalk.notify
 
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 一条消息的稳定键：消息 id 只在自己的会话里唯一。 */
 internal data class AlertKey(val threadID: String, val id: String)
@@ -80,6 +81,6 @@ internal object MessageAlerts {
 
     /** 与 iOS deliverBackgroundMessageNotice 一致：会话有可用名称时写「发来一条新消息」。 */
     fun messageText(threadTitle: String?, threadID: String, appLabel: String): Pair<String, String> =
-        if (!threadTitle.isNullOrBlank() && threadTitle != threadID) threadTitle to "发来一条新消息"
-        else appLabel to "有一条新消息"
+        if (!threadTitle.isNullOrBlank() && threadTitle != threadID) threadTitle to tr("发来一条新消息")
+        else appLabel to tr("有一条新消息")
 }

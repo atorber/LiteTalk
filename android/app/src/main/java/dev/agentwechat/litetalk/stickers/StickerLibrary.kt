@@ -3,6 +3,7 @@ package dev.agentwechat.litetalk.stickers
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 表情库控制面（Rust sticker_library.rs）的请求构造、回执解析与编辑语义。
@@ -210,22 +211,22 @@ internal object StickerLibraryReplies {
         if (body.has(key) && !body.isNull(key)) body.optBoolean(key) else null
 
     fun mutationLabel(mutation: String?): String? = when (mutation) {
-        "accepted" -> "已同步。"
-        "rejected" -> "服务端拒绝了此操作。"
-        "not_submitted" -> "未提交。请刷新列表后检查。"
-        "needs_review" -> "结果待确认。请刷新列表，勿重复操作。"
+        "accepted" -> tr("已同步。")
+        "rejected" -> tr("服务端拒绝了此操作。")
+        "not_submitted" -> tr("未提交。请刷新列表后检查。")
+        "needs_review" -> tr("结果待确认。请刷新列表，勿重复操作。")
         else -> null
     }
 
     fun message(reply: StickerLibraryReply): String = when (reply) {
-        is StickerLibraryReply.Ok -> mutationLabel(reply.result.mutation) ?: "已读取。"
-        is StickerLibraryReply.Rejected -> "服务端拒绝了此操作（" + reply.code + "）。"
+        is StickerLibraryReply.Ok -> mutationLabel(reply.result.mutation) ?: tr("已读取。")
+        is StickerLibraryReply.Rejected -> tr("服务端拒绝了此操作（") + reply.code + "）。"
         is StickerLibraryReply.Failed -> when (reply.error) {
-            "cancelled" -> "操作已取消。"
-            "invalid_state" -> "连接尚未就绪。"
-            "busy" -> "上一个操作仍在进行，请稍后再试。"
-            "expired" -> "登录已过期，请重新登录。"
-            else -> "未能读取微信表情库，可稍后重试。"
+            "cancelled" -> tr("操作已取消。")
+            "invalid_state" -> tr("连接尚未就绪。")
+            "busy" -> tr("上一个操作仍在进行，请稍后再试。")
+            "expired" -> tr("登录已过期，请重新登录。")
+            else -> tr("未能读取微信表情库，可稍后重试。")
         }
     }
 
@@ -241,16 +242,16 @@ internal object StickerLibraryReplies {
 
     /** stickers.rs ReadError 的可读文案；0 表示成功。 */
     fun readStatusLabel(status: Int): String = when (status) {
-        1 -> "表情源不可用。"
-        2 -> "表情下载失败。"
-        3 -> "表情数据校验失败。"
-        4 -> "表情格式不受支持。"
-        5 -> "读取已取消。"
-        6 -> "表情地址未获授权。"
-        7 -> "表情已过期。"
-        8 -> "表情服务繁忙，请稍后再试。"
-        9 -> "读取超时。"
-        else -> "未能读取表情。"
+        1 -> tr("表情源不可用。")
+        2 -> tr("表情下载失败。")
+        3 -> tr("表情数据校验失败。")
+        4 -> tr("表情格式不受支持。")
+        5 -> tr("读取已取消。")
+        6 -> tr("表情地址未获授权。")
+        7 -> tr("表情已过期。")
+        8 -> tr("表情服务繁忙，请稍后再试。")
+        9 -> tr("读取超时。")
+        else -> tr("未能读取表情。")
     }
 }
 

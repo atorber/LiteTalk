@@ -71,6 +71,7 @@ import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 import kotlin.coroutines.coroutineContext
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * Host injects account/generation, checks the live session lease, and serializes native calls.
@@ -129,7 +130,7 @@ internal fun MomentsScreen(
             publisher = activePublisher,
             onPublished = {
                 composerOpen = false
-                state.notePublished("朋友圈已发布（本机缓存稍后将自动同步）。")
+                state.notePublished(tr("朋友圈已发布（本机缓存稍后将自动同步）。"))
                 state.loadFeed(scope, { latestCall(it) }, "force_refresh")
             },
             onClose = { activePublisher.cancel(); composerOpen = false },
@@ -198,13 +199,13 @@ internal fun MomentsScreen(
     Column(modifier.fillMaxSize()) {
         if (selected == null) {
             PyLargeTitle(
-                title = "朋友圈",
+                title = tr("朋友圈"),
                 actions = {
                     if (publish != null) {
                         IconButton(onClick = { composerOpen = true }) {
                             Icon(
                                 imageVector = PyIcons.compose,
-                                contentDescription = "发表朋友圈",
+                                contentDescription = tr("发表朋友圈"),
                                 tint = colors.accent,
                             )
                         }
@@ -214,7 +215,7 @@ internal fun MomentsScreen(
                             IconButton(onClick = { inboxOpen = true; interactions.sync() }) {
                                 Icon(
                                     imageVector = PyIcons.messages,
-                                    contentDescription = "互动消息",
+                                    contentDescription = tr("互动消息"),
                                     tint = colors.accent,
                                 )
                             }
@@ -224,7 +225,7 @@ internal fun MomentsScreen(
                         IconButton(onClick = state::cancel) {
                             Icon(
                                 imageVector = PyIcons.close,
-                                contentDescription = "停止读取",
+                                contentDescription = tr("停止读取"),
                                 tint = colors.accent,
                             )
                         }
@@ -232,7 +233,7 @@ internal fun MomentsScreen(
                         IconButton(onClick = { state.refresh(scope) { latestCall(it) } }) {
                             Icon(
                                 imageVector = PyIcons.refresh,
-                                contentDescription = "刷新",
+                                contentDescription = tr("刷新"),
                                 tint = colors.accent,
                             )
                         }
@@ -240,10 +241,10 @@ internal fun MomentsScreen(
                 },
             )
         } else {
-            PyInlineTopBar(title = "动态详情", onBack = ::back)
+            PyInlineTopBar(title = tr("动态详情"), onBack = ::back)
         }
         Text(
-            "只读 · 图片、视频与评论媒体尚未接入下载/播放。",
+            tr("只读 · 图片、视频与评论媒体尚未接入下载/播放。"),
             style = type.footnote,
             color = colors.secondaryText,
             modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
@@ -277,7 +278,7 @@ internal fun MomentsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 CircularProgressIndicator(Modifier.size(20.dp))
-                Text("正在读取…", style = type.footnote, color = colors.secondaryText)
+                Text(tr("正在读取…"), style = type.footnote, color = colors.secondaryText)
             }
         }
         if (selected != null) {
@@ -291,21 +292,21 @@ internal fun MomentsScreen(
                 item {
                     PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
                         MomentActionRow(
-                            title = "重新读取详情",
+                            title = tr("重新读取详情"),
                             onClick = { state.loadDetail(scope, { latestCall(it) }, selected) },
                             enabled = !state.busy,
                             icon = PyIcons.refresh,
                         )
                         PyRowDivider()
                         MomentActionRow(
-                            title = if (post.author.isBlank()) "查看作者朋友圈" else "查看 ${post.author} 的朋友圈",
+                            title = if (post.author.isBlank()) tr("查看作者朋友圈") else tr("查看 {0} 的朋友圈", post.author),
                             onClick = { openAuthor(post) },
                             enabled = !state.busy && post.publisher.isNotBlank(),
                             icon = PyIcons.moments,
                         )
                         if (state.busy) {
                             PyRowDivider()
-                            MomentActionRow(title = "停止读取", onClick = state::cancel, icon = PyIcons.close, chevron = false)
+                            MomentActionRow(title = tr("停止读取"), onClick = state::cancel, icon = PyIcons.close, chevron = false)
                         }
                     }
                 }
@@ -329,7 +330,7 @@ internal fun MomentsScreen(
                 }
                 item {
                     Text(
-                        if (state.detail == null) "以下为列表中已读取的内容；详情尚未成功读取。" else "已读取服务端详情。",
+                        if (state.detail == null) tr("以下为列表中已读取的内容；详情尚未成功读取。") else tr("已读取服务端详情。"),
                         style = type.footnote,
                         color = colors.secondaryText,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -351,7 +352,7 @@ internal fun MomentsScreen(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Text("点赞 ${post.likeCount?.toString() ?: "数量未知"}", style = type.subheadline, color = colors.primaryText)
+                            Text(tr("点赞 {0}", post.likeCount?.toString() ?: "数量未知"), style = type.subheadline, color = colors.primaryText)
                             if (post.likes.isNotEmpty()) {
                                 SelectionContainer {
                                     Text(post.likes.joinToString("、"), style = type.footnote, color = colors.secondaryText)
@@ -365,8 +366,8 @@ internal fun MomentsScreen(
                         Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text("评论 ${post.commentCount?.toString() ?: "数量未知"} · 已返回 ${post.comments.size} 条", style = type.subheadline, color = colors.primaryText)
-                        Text("仅展示当前账号可读取、服务端本次返回的互动。", style = type.footnote, color = colors.secondaryText)
+                        Text(tr("评论 {0} · 已返回 {1} 条", post.commentCount?.toString() ?: "数量未知", post.comments.size), style = type.subheadline, color = colors.primaryText)
+                        Text(tr("仅展示当前账号可读取、服务端本次返回的互动。"), style = type.footnote, color = colors.secondaryText)
                     }
                 }
                 itemsIndexed(post.comments) { index, comment ->
@@ -387,7 +388,7 @@ internal fun MomentsScreen(
                 }
                 item {
                     SelectionContainer {
-                        Text("动态编号 ${post.id}", style = type.caption, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                        Text(tr("动态编号 {0}", post.id), style = type.caption, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
                     }
                 }
             }
@@ -417,16 +418,16 @@ internal fun MomentsScreen(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Text("已读 ${snapshot?.posts?.size ?: 0} 条", style = type.footnote, color = colors.secondaryText)
-                            if (snapshot?.limited == true) Text("已达本次显示上限（最多 500 条），可刷新读取最新动态。", style = type.footnote, color = colors.secondaryText)
-                            if (snapshot != null && !snapshot.more && !snapshot.limited) Text("本次未返回更多动态，可刷新重试。", style = type.footnote, color = colors.secondaryText)
-                            if (state.needsRefresh && snapshot != null) Text("读取中断或失败后，请先刷新以重新建立分页。", style = type.footnote, color = colors.secondaryText)
+                            Text(tr("已读 {0} 条", snapshot?.posts?.size ?: 0), style = type.footnote, color = colors.secondaryText)
+                            if (snapshot?.limited == true) Text(tr("已达本次显示上限（最多 500 条），可刷新读取最新动态。"), style = type.footnote, color = colors.secondaryText)
+                            if (snapshot != null && !snapshot.more && !snapshot.limited) Text(tr("本次未返回更多动态，可刷新重试。"), style = type.footnote, color = colors.secondaryText)
+                            if (state.needsRefresh && snapshot != null) Text(tr("读取中断或失败后，请先刷新以重新建立分页。"), style = type.footnote, color = colors.secondaryText)
                         }
                     }
                     if (snapshot?.posts.isNullOrEmpty()) item {
                         PyEmptyState(
                             icon = PyIcons.momentsAperture,
-                            title = if (state.busy) "正在读取动态…" else "本次尚未返回动态。可刷新重试；空结果不代表朋友圈为空。",
+                            title = if (state.busy) tr("正在读取动态…") else tr("本次尚未返回动态。可刷新重试；空结果不代表朋友圈为空。"),
                         )
                     }
                     items(snapshot?.posts.orEmpty(), key = { it.id }) { post ->
@@ -459,7 +460,7 @@ internal fun MomentsScreen(
                                     )
                                     if (post.deleted) {
                                         Text(
-                                            "该动态已被服务端标记删除，以下为已读取的内容。",
+                                            tr("该动态已被服务端标记删除，以下为已读取的内容。"),
                                             style = type.footnote,
                                             color = colors.destructive,
                                         )
@@ -484,7 +485,7 @@ internal fun MomentsScreen(
                                         ) {
                                             if (post.shareTitle.isNotBlank()) {
                                                 Text(
-                                                    text = "分享 · ${post.shareTitle}",
+                                                    text = tr("分享 · {0}", post.shareTitle),
                                                     style = type.subheadline,
                                                     color = colors.primaryText,
                                                     maxLines = 2,
@@ -496,7 +497,7 @@ internal fun MomentsScreen(
                                             }
                                             if (post.mediaCount > 0) {
                                                 Text(
-                                                    "包含 ${post.mediaCount} 项媒体（暂不可查看）",
+                                                    tr("包含 {0} 项媒体（暂不可查看）", post.mediaCount),
                                                     style = type.caption,
                                                     color = colors.secondaryText,
                                                 )
@@ -504,7 +505,7 @@ internal fun MomentsScreen(
                                         }
                                     }
                                     if (post.content.isBlank() && post.shareTitle.isBlank() && post.mediaCount == 0) {
-                                        Text("该动态没有可展示的文字或媒体。", style = type.footnote, color = colors.secondaryText)
+                                        Text(tr("该动态没有可展示的文字或媒体。"), style = type.footnote, color = colors.secondaryText)
                                     }
                                     if (post.location.isNotBlank()) {
                                         Row(
@@ -532,7 +533,7 @@ internal fun MomentsScreen(
                                             modifier = Modifier.weight(1f),
                                         )
                                         Text(
-                                            "${post.likeCount?.toString() ?: "?"} 赞 · ${post.commentCount?.toString() ?: "?"} 评",
+                                            tr("{0} 赞 · {1} 评", post.likeCount?.toString() ?: "?", post.commentCount?.toString() ?: "?"),
                                             style = type.caption2,
                                             color = colors.secondaryText,
                                             modifier = Modifier
@@ -550,13 +551,13 @@ internal fun MomentsScreen(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (state.loadingMore) MomentsLoadingRow("正在加载更多…")
+                            if (state.loadingMore) MomentsLoadingRow(tr("正在加载更多…"))
                             state.error?.takeIf { state.failedMode == "more" && !state.busy && snapshot != null }?.let { message ->
                                 MomentsErrorRow(message, onRetry = { state.retry(scope) { latestCall(it) } })
                             }
                             // 手动按钮保留为兜底：自动加载与它共用 busy 保护，不会重复触发。
                             PySecondaryButton(
-                                text = "加载更多",
+                                text = tr("加载更多"),
                                 onClick = { state.loadFeed(scope, { latestCall(it) }, "more") },
                                 modifier = Modifier.fillMaxWidth(),
                                 enabled = !state.busy && snapshot?.more == true && !state.needsRefresh,
@@ -573,30 +574,30 @@ internal fun MomentsScreen(
         if (pendingComment != null) {
             AlertDialog(
                 onDismissRequest = { confirmDeleteComment = null },
-                title = { Text("删除这条评论？") },
-                text = { Text("删除后无法恢复。") },
+                title = { Text(tr("删除这条评论？")) },
+                text = { Text(tr("删除后无法恢复。")) },
                 confirmButton = {
                     TextButton(onClick = {
                         confirmDeleteComment = null
                         val operation = MomentsWrites.newOperation()
                         state.submit(scope, { latestCall(it) }, post, operation, MomentsWrites.deleteComment(account, operation, post, pendingComment))
-                    }) { Text("删除") }
+                    }) { Text(tr("删除")) }
                 },
-                dismissButton = { TextButton(onClick = { confirmDeleteComment = null }) { Text("取消") } },
+                dismissButton = { TextButton(onClick = { confirmDeleteComment = null }) { Text(tr("取消")) } },
             )
         } else {
             AlertDialog(
                 onDismissRequest = { confirmDeletePost = false },
-                title = { Text("删除这条动态？") },
-                text = { Text("删除后无法恢复，列表中也会移除这条动态。") },
+                title = { Text(tr("删除这条动态？")) },
+                text = { Text(tr("删除后无法恢复，列表中也会移除这条动态。")) },
                 confirmButton = {
                     TextButton(onClick = {
                         confirmDeletePost = false
                         val operation = MomentsWrites.newOperation()
                         state.submit(scope, { latestCall(it) }, post, operation, MomentsWrites.deletePost(account, operation, post))
-                    }) { Text("删除") }
+                    }) { Text(tr("删除")) }
                 },
-                dismissButton = { TextButton(onClick = { confirmDeletePost = false }) { Text("取消") } },
+                dismissButton = { TextButton(onClick = { confirmDeletePost = false }) { Text(tr("取消")) } },
             )
         }
     }
@@ -621,10 +622,10 @@ private fun MomentsAuthorPanel(
             .collect { gate -> if (shouldTriggerAutoLoad(gate)) autoLoad(gate.nearEnd) }
     }
     Column(modifier.fillMaxSize()) {
-        PyInlineTopBar(title = "${state.title} 的朋友圈", onBack = onBack)
+        PyInlineTopBar(title = tr("{0} 的朋友圈", state.title), onBack = onBack)
         Text(state.username, style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
         Text(
-            "只读 · 图片、视频与评论媒体尚未接入下载/播放。",
+            tr("只读 · 图片、视频与评论媒体尚未接入下载/播放。"),
             style = type.footnote,
             color = colors.secondaryText,
             modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
@@ -656,15 +657,15 @@ private fun MomentsAuthorPanel(
             ) {
                 item {
                     PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
-                        MomentActionRow(title = "刷新作者朋友圈", onClick = refresh, enabled = !state.busy, icon = PyIcons.refresh)
+                        MomentActionRow(title = tr("刷新作者朋友圈"), onClick = refresh, enabled = !state.busy, icon = PyIcons.refresh)
                         if (state.busy) {
                             PyRowDivider()
-                            MomentActionRow(title = "停止读取", onClick = state::cancel, icon = PyIcons.close, chevron = false)
+                            MomentActionRow(title = tr("停止读取"), onClick = state::cancel, icon = PyIcons.close, chevron = false)
                         }
                     }
                 }
                 if (state.posts.isEmpty()) item {
-                    PyEmptyState(icon = PyIcons.moments, title = if (state.busy) "正在读取…" else "本次未返回可见动态；不代表该作者没有朋友圈。")
+                    PyEmptyState(icon = PyIcons.moments, title = if (state.busy) tr("正在读取…") else tr("本次未返回可见动态；不代表该作者没有朋友圈。"))
                 }
                 items(state.posts, key = { it.id }) { post ->
                     MomentCard(modifier = Modifier.padding(horizontal = PyDim.pagePadding)) {
@@ -673,8 +674,8 @@ private fun MomentsAuthorPanel(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             MomentBody(post, expanded = true)
-                            if (post.likes.isNotEmpty()) Text("赞：${post.likes.joinToString("、")}", style = type.footnote, color = colors.secondaryText)
-                            Text("${post.likeCount?.toString() ?: "未知"} 赞 · ${post.commentCount?.toString() ?: "未知"} 评论", style = type.footnote, color = colors.secondaryText)
+                            if (post.likes.isNotEmpty()) Text(tr("赞：{0}", post.likes.joinToString("、")), style = type.footnote, color = colors.secondaryText)
+                            Text(tr("{0} 赞 · {1} 评论", post.likeCount?.toString() ?: "未知", post.commentCount?.toString() ?: "未知"), style = type.footnote, color = colors.secondaryText)
                         }
                         post.comments.forEach { comment ->
                             PyRowDivider()
@@ -687,15 +688,15 @@ private fun MomentsAuthorPanel(
                         Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (state.loadingMore) MomentsLoadingRow("正在加载更多…")
+                        if (state.loadingMore) MomentsLoadingRow(tr("正在加载更多…"))
                         state.error?.takeIf { state.failedMode == "more" && !state.busy && state.posts.isNotEmpty() }?.let { message ->
                             MomentsErrorRow(message, onRetry = refresh)
                         }
-                        if (state.limited) Text("已达 500 条显示上限，请刷新查看最新动态。", style = type.footnote, color = colors.secondaryText)
-                        else if (!state.more && state.posts.isNotEmpty()) Text("本次未返回更多可见动态。", style = type.footnote, color = colors.secondaryText)
+                        if (state.limited) Text(tr("已达 500 条显示上限，请刷新查看最新动态。"), style = type.footnote, color = colors.secondaryText)
+                        else if (!state.more && state.posts.isNotEmpty()) Text(tr("本次未返回更多可见动态。"), style = type.footnote, color = colors.secondaryText)
                         // 手动按钮保留为兜底：自动加载与它共用 busy/游标保护，不会重复触发。
                         PySecondaryButton(
-                            text = "加载更多",
+                            text = tr("加载更多"),
                             onClick = more,
                             modifier = Modifier.fillMaxWidth(),
                             enabled = !state.busy && state.more && !state.blocked && !state.limited,
@@ -765,17 +766,17 @@ private fun MomentBody(post: MomentPost, expanded: Boolean) {
     Text(post.author, style = type.headline, color = colors.accent)
     Text(momentDate(post.createdAt), style = type.caption, color = colors.secondaryText)
     if (expanded && post.author != post.publisher) Text(post.publisher, style = type.caption, color = colors.secondaryText)
-    if (post.deleted) Text("该动态已被服务端标记删除，以下为已读取的内容。", style = type.footnote, color = colors.destructive)
+    if (post.deleted) Text(tr("该动态已被服务端标记删除，以下为已读取的内容。"), style = type.footnote, color = colors.destructive)
     if (post.content.isNotBlank()) {
         if (expanded) SelectionContainer { Text(post.content, style = type.body, color = colors.primaryText) }
         else Text(post.content, style = type.body, color = colors.primaryText, maxLines = 6, overflow = TextOverflow.Ellipsis)
     }
     if (post.shareTitle.isNotBlank()) {
-        Text("分享 · ${post.shareTitle}", style = type.subheadline, color = colors.primaryText)
+        Text(tr("分享 · {0}", post.shareTitle), style = type.subheadline, color = colors.primaryText)
         if (post.shareSource.isNotBlank()) Text(post.shareSource, style = type.footnote, color = colors.secondaryText)
     }
-    if (post.mediaCount > 0) Text("包含 ${post.mediaCount} 项媒体（当前版本暂不可查看）", style = type.footnote, color = colors.secondaryText)
-    if (post.content.isBlank() && post.shareTitle.isBlank() && post.mediaCount == 0) Text("该动态没有可展示的文字或媒体。", style = type.footnote, color = colors.secondaryText)
+    if (post.mediaCount > 0) Text(tr("包含 {0} 项媒体（当前版本暂不可查看）", post.mediaCount), style = type.footnote, color = colors.secondaryText)
+    if (post.content.isBlank() && post.shareTitle.isBlank() && post.mediaCount == 0) Text(tr("该动态没有可展示的文字或媒体。"), style = type.footnote, color = colors.secondaryText)
     if (post.location.isNotBlank()) Text(post.location, style = type.footnote, color = colors.secondaryText)
 }
 
@@ -798,25 +799,25 @@ private fun CommentRow(
         Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(comment.author + (target?.let { " 回复 $it" } ?: ""), style = type.subheadline, color = colors.secondaryText)
+        Text(comment.author + (target?.let { tr(" 回复 {0}", it) } ?: ""), style = type.subheadline, color = colors.secondaryText)
         if (comment.content.isNotBlank()) SelectionContainer { Text(comment.content, style = type.body, color = colors.primaryText) }
-        if (comment.imageCount > 0) Text("${comment.imageCount} 张评论图片（暂不可查看）", style = type.footnote, color = colors.secondaryText)
-        if (comment.emojiDescriptions.isNotEmpty()) Text("表情：${comment.emojiDescriptions.joinToString("、")}（暂不可查看）", style = type.footnote, color = colors.secondaryText)
+        if (comment.imageCount > 0) Text(tr("{0} 张评论图片（暂不可查看）", comment.imageCount), style = type.footnote, color = colors.secondaryText)
+        if (comment.emojiDescriptions.isNotEmpty()) Text(tr("表情：{0}（暂不可查看）", comment.emojiDescriptions.joinToString("、")), style = type.footnote, color = colors.secondaryText)
         Text(momentDate(comment.createdAt), style = type.caption, color = colors.tertiaryText)
         if (canReply || canDelete) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 if (canReply) {
-                    Text("回复", style = type.footnote, color = colors.accent, modifier = Modifier.clickable(onClick = onReply))
+                    Text(tr("回复"), style = type.footnote, color = colors.accent, modifier = Modifier.clickable(onClick = onReply))
                 }
                 if (canDelete) {
-                    Text("删除", style = type.footnote, color = colors.destructive, modifier = Modifier.clickable(onClick = onDelete))
+                    Text(tr("删除"), style = type.footnote, color = colors.destructive, modifier = Modifier.clickable(onClick = onDelete))
                 }
             }
         }
     }
 }
 
-private fun momentDate(seconds: Long): String = if (seconds == 0L) "时间未知" else
+private fun momentDate(seconds: Long): String = if (seconds == 0L) tr("时间未知") else
     DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(seconds * 1000))
 
 /** 列表尾部是否进入预取范围；判定本体是纯函数 [isNearListEnd]，这里只负责从 Compose 读出可见项。 */
@@ -838,7 +839,7 @@ private fun MomentsErrorRow(message: String, onRetry: () -> Unit, modifier: Modi
         Icon(PyIcons.warning, contentDescription = null, tint = colors.destructive, modifier = Modifier.size(18.dp))
         Text(message, style = type.footnote, color = colors.destructive, modifier = Modifier.weight(1f))
         Text(
-            text = "重试",
+            text = tr("重试"),
             style = type.footnote,
             color = colors.accent,
             modifier = Modifier
@@ -898,7 +899,7 @@ internal class MomentsReadState(private val account: String) {
     fun cancel() {
         token++
         job?.cancel(); job = null
-        if (busy) { notice = "已停止读取，未完成响应不会应用。"; needsRefresh = true }
+        if (busy) { notice = tr("已停止读取，未完成响应不会应用。"); needsRefresh = true }
         busy = false; refreshing = false; loadingMore = false
         if (writing) {
             // 写入可能已在服务端生效；结果未知时只能锁定编辑，等待重新读取详情，绝不自动重试。
@@ -906,7 +907,7 @@ internal class MomentsReadState(private val account: String) {
             writeJob?.cancel(); writeJob = null
             writing = false
             writeLocked = true
-            writeMessage = "写入已中断，结果未知；请重新读取详情确认，勿重复发送。"
+            writeMessage = tr("写入已中断，结果未知；请重新读取详情确认，勿重复发送。")
         }
     }
 
@@ -931,7 +932,7 @@ internal class MomentsReadState(private val account: String) {
      */
     fun openPostById(scope: CoroutineScope, call: suspend (JSONObject) -> JSONObject, postID: String): Boolean {
         val canonical = postID.toULongOrNull()?.let { it != 0uL && it.toString() == postID } == true
-        if (!canonical) { notice = "该互动指向的动态编号无效，无法打开。"; return false }
+        if (!canonical) { notice = tr("该互动指向的动态编号无效，无法打开。"); return false }
         cancel()
         loadDetail(scope, call, MomentPost(
             id = postID, publisher = "", author = "", createdAt = 0, content = "", location = "",
@@ -952,7 +953,7 @@ internal class MomentsReadState(private val account: String) {
             catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
                 if (token == request) {
-                    error = failure.message ?: "朋友圈读取失败，请重试。"
+                    error = failure.message ?: tr("朋友圈读取失败，请重试。")
                     needsRefresh = true
                     failedMode = mode
                 }
@@ -1012,22 +1013,22 @@ internal class MomentsReadState(private val account: String) {
             val reply = call(JSONObject().put("action", "moments_detail").put("post", post.id))
             coroutineContext.ensureActive()
             if (token != request || selected?.id != post.id) return@read
-            require(reply.getString("account") == account) { "朋友圈响应账号不匹配。" }
+            require(reply.getString("account") == account) { tr("朋友圈响应账号不匹配。") }
             // A deletion reply may also carry a revised feed with the own post removed.
             val incomingFeed = reply.optJSONObject("moments")?.let { MomentsSnapshot.parse(it, account) }
             if (reply.optBoolean("momentDeleted", false)) {
-                require(reply.optString("kind") in listOf("moments_detail", "moments_error")) { "未取得有效的朋友圈详情。" }
+                require(reply.optString("kind") in listOf("moments_detail", "moments_error")) { tr("未取得有效的朋友圈详情。") }
                 val incomingPost = reply.optJSONObject("momentPost")?.let(::parseMoment)?.also { require(it.id == post.id) }?.copy(deleted = true)
                     ?: post.copy(deleted = true)
                 if (incomingFeed != null) snapshot = incomingFeed
                 detail = incomingPost
-                notice = "服务端已将此动态标记为删除。"
+                notice = tr("服务端已将此动态标记为删除。")
                 writeLocked = false
                 writeMessage = null
                 return@read
             }
             checkMomentsReply(reply, account, "moments_detail")
-            val incomingPost = parseMoment(reply.getJSONObject("momentPost")).also { require(it.id == post.id) { "朋友圈详情编号不匹配。" } }
+            val incomingPost = parseMoment(reply.getJSONObject("momentPost")).also { require(it.id == post.id) { tr("朋友圈详情编号不匹配。") } }
             if (incomingFeed != null) snapshot = incomingFeed
             detail = incomingPost
             // 重新读取成功即解除写入锁定：这份详情就是后续写入的 version 来源。
@@ -1064,7 +1065,7 @@ internal class MomentsReadState(private val account: String) {
             } catch (failure: Exception) {
                 if (writeToken == ticket) {
                     writeLocked = true
-                    writeMessage = failure.message ?: "朋友圈写入失败，请重新读取详情确认，勿重复发送。"
+                    writeMessage = failure.message ?: tr("朋友圈写入失败，请重新读取详情确认，勿重复发送。")
                 }
             } finally {
                 if (writeToken == ticket) { writing = false; writeJob = null }
@@ -1085,10 +1086,10 @@ internal class MomentsReadState(private val account: String) {
             return
         }
         val outcome = MomentsWrites.outcome(reply, account, operation, post.id)
-            ?: throw IllegalStateException("未取得有效的写入回执，请重新读取详情确认。")
+            ?: throw IllegalStateException(tr("未取得有效的写入回执，请重新读取详情确认。"))
         val incomingFeed = outcome.moments?.let { MomentsSnapshot.parse(it, account) }
         val incomingPost = outcome.momentPost?.let { value ->
-            parseMoment(value).also { require(it.id == post.id) { "朋友圈详情编号不匹配。" } }
+            parseMoment(value).also { require(it.id == post.id) { tr("朋友圈详情编号不匹配。") } }
         }
         if (incomingFeed != null) snapshot = incomingFeed
         if (outcome.deleted) {
@@ -1098,7 +1099,7 @@ internal class MomentsReadState(private val account: String) {
             selected = null; detail = null; error = null
             writeLocked = false
             writeMessage = null
-            notice = "已删除这条动态。"
+            notice = tr("已删除这条动态。")
             onAccepted()
             return
         }

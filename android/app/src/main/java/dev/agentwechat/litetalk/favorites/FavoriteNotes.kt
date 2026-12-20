@@ -3,6 +3,7 @@ package dev.agentwechat.litetalk.favorites
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import dev.agentwechat.litetalk.i18n.tr
 
 /** A cloud note body: one text block per line, plus media kept by anchor. */
 internal sealed interface FavoriteNoteBlock {
@@ -34,21 +35,21 @@ internal object FavoriteNoteRules {
     const val MAX_BLOCKS = 61
 
     fun blocksProblem(blocks: List<FavoriteNoteBlock>): String? {
-        if (blocks.isEmpty()) return "笔记内容不能为空."
-        if (blocks.size > MAX_BLOCKS) return "笔记最多 $MAX_BLOCKS 段（每行一段，媒体各占一段）."
+        if (blocks.isEmpty()) return tr("笔记内容不能为空.")
+        if (blocks.size > MAX_BLOCKS) return tr("笔记最多 {0} 段（每行一段，媒体各占一段）.", MAX_BLOCKS)
         var chars = 0L
         val anchors = HashSet<String>()
         for (block in blocks) {
             when (block) {
                 is FavoriteNoteBlock.Text -> {
                     chars += block.text.length
-                    if (chars > MAX_TEXT_CHARS) return "笔记正文不能超过 $MAX_TEXT_CHARS 字."
-                    if (block.text.any { it.isISOControl() && it != '\n' && it != '\t' && it != '\r' }) return "笔记不能包含控制字符."
-                    if (block.text.split('\n').any { it.length > MAX_LINE_CHARS }) return "笔记单行不能超过 $MAX_LINE_CHARS 字."
+                    if (chars > MAX_TEXT_CHARS) return tr("笔记正文不能超过 {0} 字.", MAX_TEXT_CHARS)
+                    if (block.text.any { it.isISOControl() && it != '\n' && it != '\t' && it != '\r' }) return tr("笔记不能包含控制字符.")
+                    if (block.text.split('\n').any { it.length > MAX_LINE_CHARS }) return tr("笔记单行不能超过 {0} 字.", MAX_LINE_CHARS)
                 }
                 is FavoriteNoteBlock.Keep -> {
-                    if (!validSha256(block.anchor)) return "笔记媒体锚点无效."
-                    if (!anchors.add(block.anchor)) return "笔记媒体不能重复保留."
+                    if (!validSha256(block.anchor)) return tr("笔记媒体锚点无效.")
+                    if (!anchors.add(block.anchor)) return tr("笔记媒体不能重复保留.")
                 }
             }
         }
@@ -145,9 +146,9 @@ internal object FavoriteNoteRequests {
     fun bind(request: JSONObject, generation: Long): JSONObject = JSONObject(request.toString()).put("generation", generation)
 
     private fun plan(account: String, operation: String, plan: JSONObject): JSONObject {
-        require(validFavoriteOperation(operation)) { "笔记操作号无效" }
+        require(validFavoriteOperation(operation)) { tr("笔记操作号无效") }
         val request = JSONObject().put("account", account).put("operation", operation).put("plan", plan)
-        require(request.toString().toByteArray().size <= MAX_CONTROL_BYTES) { "笔记请求过大" }
+        require(request.toString().toByteArray().size <= MAX_CONTROL_BYTES) { tr("笔记请求过大") }
         return request
     }
 
@@ -168,7 +169,7 @@ internal object FavoriteNoteRequests {
         when (val kind = item.getString("kind")) {
             "text" -> FavoriteNoteBlock.Text(item.getString("text")) as FavoriteNoteBlock
             "keep" -> FavoriteNoteBlock.Keep(item.getString("anchor")) as FavoriteNoteBlock
-            else -> throw IllegalArgumentException("未知笔记段落 $kind")
+            else -> throw IllegalArgumentException(tr("未知笔记段落 {0}", kind))
         }
     }
 }

@@ -53,11 +53,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 private enum class StickerTab(val label: String) {
-    Saved("收藏"),
-    Added("已添加"),
-    Discover("发现"),
+    Saved(tr("收藏")),
+    Added(tr("已添加")),
+    Discover(tr("发现")),
 }
 
 /** 一个表情格子的原图字节与可显示静帧（静帧只用于显示，发送永远用原图）。 */
@@ -131,16 +132,16 @@ internal fun StickerPanel(
     fun mutate(edit: StickerEdit, query: (String) -> JSONObject) {
         if (busy) return
         if (!edit.isValid()) {
-            message = "这个操作无效。"
+            message = tr("这个操作无效。")
             return
         }
         if (journal.hasPending(edit)) {
-            message = "上一个操作仍未确认，请先刷新列表。"
+            message = tr("上一个操作仍未确认，请先刷新列表。")
             return
         }
         val operation = journal.begin(edit)
         if (operation == null) {
-            message = journal.error ?: "无法记录这次操作，未提交。"
+            message = journal.error ?: tr("无法记录这次操作，未提交。")
             return
         }
         scope.launch {
@@ -154,7 +155,7 @@ internal fun StickerPanel(
             message = if (journal.finish(operation, outcome, result)) {
                 StickerLibraryReplies.message(reply)
             } else {
-                "未能保存本机操作记录；请刷新后核对，勿重复操作。"
+                tr("未能保存本机操作记录；请刷新后核对，勿重复操作。")
             }
             manageId = null
             val openPack = detail?.detail?.id
@@ -179,12 +180,12 @@ internal fun StickerPanel(
             sending = true
             if (!host.canSend(asset.bytes)) {
                 sending = false
-                message = "这个表情不能发送（格式或大小不受支持）。"
+                message = tr("这个表情不能发送（格式或大小不受支持）。")
                 return@launch
             }
             val sent = host.send(asset.bytes)
             sending = false
-            if (sent) onClose() else message = "表情未发送。"
+            if (sent) onClose() else message = tr("表情未发送。")
         }
     }
 
@@ -212,26 +213,26 @@ internal fun StickerPanel(
             }
             if (source == null || source.isEmpty()) {
                 making = false
-                message = "无法读取这张图片（或图片超过 12 MiB）。"
+                message = tr("无法读取这张图片（或图片超过 12 MiB）。")
                 return@launch
             }
             val gif = host.make(source, makerEdge)
             if (gif == null) {
                 making = false
-                message = "制作失败：这张图片无法转成表情。"
+                message = tr("制作失败：这张图片无法转成表情。")
                 return@launch
             }
             val id = StickerMedia.digest(gif)
             val edit = StickerEdit.Save(id)
             if (journal.hasPending(edit)) {
                 making = false
-                message = "这个表情的上一次保存仍未确认，请先刷新列表。"
+                message = tr("这个表情的上一次保存仍未确认，请先刷新列表。")
                 return@launch
             }
             val operation = journal.begin(edit)
             if (operation == null) {
                 making = false
-                message = journal.error ?: "无法记录这次保存，未提交。"
+                message = journal.error ?: tr("无法记录这次保存，未提交。")
                 return@launch
             }
             val reply = host.savePrepared(operation, id, gif)
@@ -247,7 +248,7 @@ internal fun StickerPanel(
             message = if (journal.finish(operation, outcome, result)) {
                 StickerLibraryReplies.message(reply)
             } else {
-                "未能保存本机操作记录；请刷新后核对，勿重复操作。"
+                tr("未能保存本机操作记录；请刷新后核对，勿重复操作。")
             }
             making = false
             tab = StickerTab.Saved
@@ -275,7 +276,7 @@ internal fun StickerPanel(
         if (open != null) {
             val pack = open.detail
             PyInlineTopBar(
-                title = pack?.name?.ifEmpty { "表情包" } ?: "表情包",
+                title = pack?.name?.ifEmpty { tr("表情包") } ?: tr("表情包"),
                 onBack = { detail = null },
                 actions = {
                     if (pack != null) {
@@ -286,7 +287,7 @@ internal fun StickerPanel(
                             } },
                             enabled = !busy,
                         ) {
-                            Text(if (added) "移除" else "添加", color = if (added) colors.destructive else colors.accent)
+                            Text(if (added) tr("移除") else tr("添加"), color = if (added) colors.destructive else colors.accent)
                         }
                     }
                 },
@@ -298,7 +299,7 @@ internal fun StickerPanel(
             if (entries.isEmpty()) {
                 PyEmptyState(
                     icon = PyIcons.sticker,
-                    title = if (busy) "正在读取…" else "这个表情包没有可用表情",
+                    title = if (busy) tr("正在读取…") else tr("这个表情包没有可用表情"),
                 )
             } else {
                 LazyColumn(
@@ -329,11 +330,11 @@ internal fun StickerPanel(
             }
         } else {
             PyInlineTopBar(
-                title = "表情",
+                title = tr("表情"),
                 onBack = onClose,
                 actions = {
                     IconButton(onClick = { scope.launch { load(false) } }, enabled = !busy) {
-                        Icon(imageVector = PyIcons.refresh, contentDescription = "刷新", tint = colors.accent)
+                        Icon(imageVector = PyIcons.refresh, contentDescription = tr("刷新"), tint = colors.accent)
                     }
                 },
             )
@@ -361,7 +362,7 @@ internal fun StickerPanel(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Text(if (sending) "正在发送…" else "正在读取…", style = type.footnote, color = colors.secondaryText)
+                    Text(if (sending) tr("正在发送…") else tr("正在读取…"), style = type.footnote, color = colors.secondaryText)
                 }
             }
             when (tab) {
@@ -370,8 +371,8 @@ internal fun StickerPanel(
                     if (saved.isEmpty()) {
                         PyEmptyState(
                             icon = PyIcons.sticker,
-                            title = if (busy) "正在读取…" else "还没有收藏表情",
-                            description = "在微信里收藏的表情会出现在这里。",
+                            title = if (busy) tr("正在读取…") else tr("还没有收藏表情"),
+                            description = tr("在微信里收藏的表情会出现在这里。"),
                         )
                     } else {
                         val managing = manageId
@@ -420,7 +421,7 @@ internal fun StickerPanel(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text("制作", style = type.footnote, color = colors.secondaryText)
+                        Text(tr("制作"), style = type.footnote, color = colors.secondaryText)
                         StickerMedia.EDGES.forEach { edge ->
                             TextButton(onClick = { makerEdge = edge }, enabled = !making) {
                                 Text(
@@ -439,7 +440,7 @@ internal fun StickerPanel(
                             },
                             enabled = !making && !busy,
                         ) {
-                            Text(if (making) "制作中…" else "从相册制作")
+                            Text(if (making) tr("制作中…") else tr("从相册制作"))
                         }
                     }
                 }
@@ -448,7 +449,7 @@ internal fun StickerPanel(
                     if (packs.isEmpty()) {
                         PyEmptyState(
                             icon = PyIcons.sticker,
-                            title = if (busy) "正在读取…" else "没有可显示的表情包",
+                            title = if (busy) tr("正在读取…") else tr("没有可显示的表情包"),
                         )
                     } else {
                         LazyColumn(
@@ -458,7 +459,7 @@ internal fun StickerPanel(
                             items(packs) { row ->
                                 PackRow(
                                     row = row,
-                                    actionLabel = if (tab == StickerTab.Added) "移除" else "添加",
+                                    actionLabel = if (tab == StickerTab.Added) tr("移除") else tr("添加"),
                                     destructive = tab == StickerTab.Added,
                                     enabled = !busy,
                                     onOpen = {
@@ -486,7 +487,7 @@ internal fun StickerPanel(
                                         enabled = !busy,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Text("加载更多")
+                                        Text(tr("加载更多"))
                                     }
                                 }
                             }
@@ -502,8 +503,8 @@ internal fun StickerPanel(
         val order = data?.saved.orEmpty()
         AlertDialog(
             onDismissRequest = { confirmRemoval = null },
-            title = { Text("从微信收藏中移除此表情？") },
-            text = { Text("移除后其他设备也会同步删除。") },
+            title = { Text(tr("从微信收藏中移除此表情？")) },
+            text = { Text(tr("移除后其他设备也会同步删除。")) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmRemoval = null
@@ -511,11 +512,11 @@ internal fun StickerPanel(
                         StickerLibrary.removeSaved(operation, pendingRemoval, order)
                     }
                 }) {
-                    Text("移除", color = colors.destructive)
+                    Text(tr("移除"), color = colors.destructive)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmRemoval = null }) { Text("取消") }
+                TextButton(onClick = { confirmRemoval = null }) { Text(tr("取消")) }
             },
         )
     }
@@ -561,11 +562,11 @@ private fun StickerTile(
         when {
             bitmap != null -> Image(
                 bitmap = bitmap.asImageBitmap(),
-                contentDescription = "表情",
+                contentDescription = tr("表情"),
                 modifier = Modifier.size(56.dp),
             )
             failed.contains(key) || !enabled -> Text(
-                "不可用",
+                tr("不可用"),
                 style = PyTheme.type.caption2,
                 color = colors.tertiaryText,
             )
@@ -591,17 +592,17 @@ private fun SavedManageBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (index > 0) {
-            TextButton(onClick = { onMove(null) }, enabled = enabled) { Text("移至首位") }
+            TextButton(onClick = { onMove(null) }, enabled = enabled) { Text(tr("移至首位")) }
         }
         if (index > 1) {
-            TextButton(onClick = { onMove(order[index - 2]) }, enabled = enabled) { Text("上移") }
+            TextButton(onClick = { onMove(order[index - 2]) }, enabled = enabled) { Text(tr("上移")) }
         }
         if (index >= 0 && index + 1 < order.size) {
-            TextButton(onClick = { onMove(order[index + 1]) }, enabled = enabled) { Text("下移") }
+            TextButton(onClick = { onMove(order[index + 1]) }, enabled = enabled) { Text(tr("下移")) }
         }
-        TextButton(onClick = onRemove, enabled = enabled) { Text("移除", color = colors.destructive) }
+        TextButton(onClick = onRemove, enabled = enabled) { Text(tr("移除"), color = colors.destructive) }
         Spacer(Modifier.weight(1f))
-        TextButton(onClick = onCancel) { Text("取消") }
+        TextButton(onClick = onCancel) { Text(tr("取消")) }
     }
 }
 
@@ -643,7 +644,7 @@ private fun PackRow(
                 )
             }
         }
-        TextButton(onClick = onOpen, enabled = enabled) { Text("查看") }
+        TextButton(onClick = onOpen, enabled = enabled) { Text(tr("查看")) }
         TextButton(onClick = onAction, enabled = enabled) {
             Text(actionLabel, color = if (destructive) colors.destructive else colors.accent)
         }

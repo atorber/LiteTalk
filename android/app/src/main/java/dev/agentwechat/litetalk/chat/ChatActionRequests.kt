@@ -3,6 +3,7 @@ package dev.agentwechat.litetalk.chat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 聊天页动作的协议适配层：把菜单意图翻译成 Rust bridge 的 `Request` 变体。
@@ -432,7 +433,7 @@ internal object ChatRequests {
         if (text.trim().isEmpty() || text.toByteArray(Charsets.UTF_8).size > maxBytes || text.contains('\u0000')) {
             return null
         }
-        val name = if (row.outgoing) "我" else if (group) sender else threadTitle.ifBlank { sourceThread }
+        val name = if (row.outgoing) tr("我") else if (group) sender else threadTitle.ifBlank { sourceThread }
         if (name.isBlank() || name.toByteArray(Charsets.UTF_8).size > 512 || name.any { it.isISOControl() }) return null
         val timeLabel = forwardTimeLabel(row.timestamp)
         if (timeLabel.length != 19) return null
@@ -454,14 +455,14 @@ internal object ChatRequests {
     private fun forwardItemText(row: ChatRow, entry: ForwardEntry, id: String): String? {
         return when (entry) {
             ForwardEntry.Text -> row.body.trim()
-            ForwardEntry.Photo -> "图片 · #" + id
-            ForwardEntry.Video -> "视频 · #" + id
-            ForwardEntry.File -> "文件 · " + (forwardMediaOf(row)?.name ?: return null)
-            ForwardEntry.Sticker -> "表情 · #" + id
-            ForwardEntry.Location -> "位置"
-            ForwardEntry.WebLink -> "链接卡片"
-            ForwardEntry.Contact -> "联系人名片"
-            ForwardEntry.Record -> "合并转发"
+            ForwardEntry.Photo -> tr("图片 · #") + id
+            ForwardEntry.Video -> tr("视频 · #") + id
+            ForwardEntry.File -> tr("文件 · ") + (forwardMediaOf(row)?.name ?: return null)
+            ForwardEntry.Sticker -> tr("表情 · #") + id
+            ForwardEntry.Location -> tr("位置")
+            ForwardEntry.WebLink -> tr("链接卡片")
+            ForwardEntry.Contact -> tr("联系人名片")
+            ForwardEntry.Record -> tr("合并转发")
             ForwardEntry.RichCard -> {
                 val rich = row.payloadObject().optJSONObject("forwardRich") ?: return null
                 val fields = rich.optJSONObject("fields") ?: return null
@@ -476,15 +477,15 @@ internal object ChatRequests {
     }
 
     private fun richLabel(kind: Int): String = when (kind) {
-        1 -> "应用文本"
-        3 -> "音乐分享"
-        4 -> "视频链接"
-        24 -> "笔记"
-        33, 36 -> "小程序"
-        51 -> "视频号"
-        63 -> "视频号直播"
-        87 -> "群公告"
-        else -> "应用卡片"
+        1 -> tr("应用文本")
+        3 -> tr("音乐分享")
+        4 -> tr("视频链接")
+        24 -> tr("笔记")
+        33, 36 -> tr("小程序")
+        51 -> tr("视频号")
+        63 -> tr("视频号直播")
+        87 -> tr("群公告")
+        else -> tr("应用卡片")
     }
 
     /** `forward_media::Media` wire（snake_case 字段，kind 为 photo/video/file/sticker）。 */
@@ -610,19 +611,19 @@ internal object ChatRequests {
                     )
                 }
                 ForwardEntry.Record -> return listOf(
-                    savedRecordForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, "转发", items),
+                    savedRecordForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, tr("转发"), items),
                 )
                 ForwardEntry.RichCard -> {
                     val rich = row.payloadObject().optJSONObject("forwardRich")
                     if (rich != null && rich.optBoolean("separate")) {
                         return listOf(
-                            savedRichForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, "转发", items),
+                            savedRichForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, tr("转发"), items),
                         )
                     }
                     if (rich == null || !richAllowsCombine(rich)) return null
                 }
                 ForwardEntry.Contact, ForwardEntry.Location, ForwardEntry.WebLink -> return listOf(
-                    savedCardForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, "转发", items),
+                    savedCardForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, tr("转发"), items),
                 )
                 ForwardEntry.Photo, ForwardEntry.Video, ForwardEntry.File, ForwardEntry.Sticker -> Unit
             }

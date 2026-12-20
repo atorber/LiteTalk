@@ -9,6 +9,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.Locale
 import java.util.UUID
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 私密会话的本机开关与销毁水位（SharedPreferences 的最小抽象，便于单测）。
@@ -41,21 +42,21 @@ internal class PrivatePairState(
             val fields = try {
                 JSONObject(raw)
             } catch (failure: Exception) {
-                throw PrivateCodecException("配对文件无法解析。")
+                throw PrivateCodecException(tr("配对文件无法解析。"))
             }
             PrivateMessageCodec.requireKeys(fields, setOf("local", "offered", "confirmed"))
             val local = card(fields.getJSONObject("local"))
             if (local.account != account || local.peer != peer) {
-                throw PrivateCodecException("本机配对不属于此会话。")
+                throw PrivateCodecException(tr("本机配对不属于此会话。"))
             }
             val remoteRaw = fields.opt("remote")
             val remote = when {
                 remoteRaw == null || remoteRaw == JSONObject.NULL -> null
                 remoteRaw is JSONObject -> card(remoteRaw)
-                else -> throw PrivateCodecException("对方名片无效。")
+                else -> throw PrivateCodecException(tr("对方名片无效。"))
             }
             if (remote != null && (remote.account != peer || remote.peer != account)) {
-                throw PrivateCodecException("对方名片不属于此会话。")
+                throw PrivateCodecException(tr("对方名片不属于此会话。"))
             }
             return PrivatePairState(
                 local,
@@ -68,10 +69,10 @@ internal class PrivatePairState(
         private fun card(fields: JSONObject): PrivateCard {
             PrivateMessageCodec.requireKeys(fields, setOf("account", "peer", "publicKey", "version"))
             if (PrivateMessageCodec.integral(fields, "version") != 1) {
-                throw PrivateCodecException("名片版本不受支持。")
+                throw PrivateCodecException(tr("名片版本不受支持。"))
             }
             val key = PrivateMessageCodec.base64Decode(PrivateMessageCodec.textField(fields, "publicKey"))
-            if (key.size != 33) throw PrivateCodecException("名片公钥长度无效。")
+            if (key.size != 33) throw PrivateCodecException(tr("名片公钥长度无效。"))
             PrivateMessageCodec.decompressPoint(key)
             return PrivateCard(
                 PrivateMessageCodec.textField(fields, "account"),
@@ -119,25 +120,25 @@ internal class PrivateRecord(
             val fields = try {
                 JSONObject(raw)
             } catch (failure: Exception) {
-                throw PrivateCodecException("记录无法解析。")
+                throw PrivateCodecException(tr("记录无法解析。"))
             }
             PrivateMessageCodec.requireKeys(fields, setOf("id", "date", "outgoing", "digest"))
             val id = try {
                 UUID.fromString(PrivateMessageCodec.textField(fields, "id"))
             } catch (failure: Exception) {
-                throw PrivateCodecException("记录标识无效。")
+                throw PrivateCodecException(tr("记录标识无效。"))
             }
             val digest = PrivateMessageCodec.textField(fields, "digest")
-            if (!DIGEST.matches(digest)) throw PrivateCodecException("记录摘要无效。")
+            if (!DIGEST.matches(digest)) throw PrivateCodecException(tr("记录摘要无效。"))
             val date = (fields.opt("date") as? Number)?.toLong()
-                ?: throw PrivateCodecException("记录时间无效。")
+                ?: throw PrivateCodecException(tr("记录时间无效。"))
             val outgoing = fields.opt("outgoing") as? Boolean
-                ?: throw PrivateCodecException("记录方向无效。")
+                ?: throw PrivateCodecException(tr("记录方向无效。"))
             val bytes = (fields.opt("bytes") as? Number)?.toLong()
             val pairDigest = when (val raw = fields.opt("pairDigest")) {
                 null, JSONObject.NULL -> null
                 is String -> raw
-                else -> throw PrivateCodecException("记录配对摘要无效。")
+                else -> throw PrivateCodecException(tr("记录配对摘要无效。"))
             }
             return PrivateRecord(id, date, outgoing, digest, bytes, pairDigest)
         }
@@ -209,7 +210,7 @@ internal class PrivateVault(
         if (!pairFile.isFile) return null
         val raw = pairFile.readBytes()
         if (raw.isEmpty() || raw.size > MAX_PAIR_BYTES) {
-            throw PrivateCodecException("配对文件长度无效。")
+            throw PrivateCodecException(tr("配对文件长度无效。"))
         }
         return PrivatePairState.parse(String(raw, UTF_8), account, peer)
     }

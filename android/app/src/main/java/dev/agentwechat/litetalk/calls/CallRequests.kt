@@ -2,6 +2,7 @@ package dev.agentwechat.litetalk.calls
 
 import org.json.JSONObject
 import java.util.UUID
+import dev.agentwechat.litetalk.i18n.tr
 
 internal enum class CallPhase(val wire: String) {
     CONNECTING("connecting"),
@@ -24,18 +25,18 @@ internal enum class CallPhase(val wire: String) {
 
     val title: String
         get() = when (this) {
-            CONNECTING -> "正在连接语音…"
-            RINGING -> "等待对方接听…"
-            READY -> "语音已连接"
-            ENDING -> "正在结束…"
-            ENDED -> "通话已结束。"
-            NOT_SUBMITTED -> "未向微信提交本次通话请求。"
-            RELAY_UNAVAILABLE -> "语音连接失败，通话已结束。"
-            PEER_BUSY -> "对方正忙。"
-            PEER_DECLINED -> "对方已拒接。"
-            DECLINED -> "已拒接。"
-            NO_ANSWER -> "对方未接听。"
-            UNCONFIRMED -> "通话结果未确认，不会自动重试。"
+            CONNECTING -> tr("正在连接语音…")
+            RINGING -> tr("等待对方接听…")
+            READY -> tr("语音已连接")
+            ENDING -> tr("正在结束…")
+            ENDED -> tr("通话已结束。")
+            NOT_SUBMITTED -> tr("未向微信提交本次通话请求。")
+            RELAY_UNAVAILABLE -> tr("语音连接失败，通话已结束。")
+            PEER_BUSY -> tr("对方正忙。")
+            PEER_DECLINED -> tr("对方已拒接。")
+            DECLINED -> tr("已拒接。")
+            NO_ANSWER -> tr("对方未接听。")
+            UNCONFIRMED -> tr("通话结果未确认，不会自动重试。")
         }
 
     /** journal outcome：settled / unconfirmed / not_submitted 三态。 */
@@ -62,15 +63,15 @@ internal data class CallTerminalReceipt(val action: String, val evidence: String
 
     val title: String?
         get() = when (action to evidence) {
-            "cancel" to "confirmed" -> "微信已确认取消呼叫。"
-            "exit" to "confirmed" -> "微信已确认退出通话。"
-            "reject" to "confirmed" -> "微信已确认拒接。"
-            "cancel" to "not_submitted" -> "未向微信提交取消呼叫。"
-            "exit" to "not_submitted" -> "未向微信提交退出通话。"
-            "reject" to "not_submitted" -> "未向微信提交拒接。"
-            "cancel" to "unconfirmed" -> "取消呼叫的结果未确认，不会自动重试。"
-            "exit" to "unconfirmed" -> "退出通话的结果未确认，不会自动重试。"
-            "reject" to "unconfirmed" -> "拒接结果未确认，不会自动重试。"
+            "cancel" to "confirmed" -> tr("微信已确认取消呼叫。")
+            "exit" to "confirmed" -> tr("微信已确认退出通话。")
+            "reject" to "confirmed" -> tr("微信已确认拒接。")
+            "cancel" to "not_submitted" -> tr("未向微信提交取消呼叫。")
+            "exit" to "not_submitted" -> tr("未向微信提交退出通话。")
+            "reject" to "not_submitted" -> tr("未向微信提交拒接。")
+            "cancel" to "unconfirmed" -> tr("取消呼叫的结果未确认，不会自动重试。")
+            "exit" to "unconfirmed" -> tr("退出通话的结果未确认，不会自动重试。")
+            "reject" to "unconfirmed" -> tr("拒接结果未确认，不会自动重试。")
             else -> null
         }
 
@@ -96,11 +97,11 @@ internal data class CallTerminalReceipt(val action: String, val evidence: String
 internal data class CallDeclineReceipt(val account: String, val id: String, val caller: String, val outcome: String) {
     val title: String
         get() = when (outcome) {
-            "declined" -> "微信已确认拒接。"
-            "ended" -> "这通邀请已结束。"
-            "not_submitted" -> "未向微信提交拒接。"
-            "unconfirmed" -> "拒接结果未确认，不会自动重试。"
-            else -> "拒接结果未确认，不会自动重试。"
+            "declined" -> tr("微信已确认拒接。")
+            "ended" -> tr("这通邀请已结束。")
+            "not_submitted" -> tr("未向微信提交拒接。")
+            "unconfirmed" -> tr("拒接结果未确认，不会自动重试。")
+            else -> tr("拒接结果未确认，不会自动重试。")
         }
 
     val journalOutcome: String
@@ -240,14 +241,14 @@ internal object CallRequests {
     /** invitationSummary（群邀请统计）→ 展示文案。 */
     fun invitationSummaryText(summary: JSONObject?): String? {
         if (summary == null) return null
-        if (summary.optBoolean("verificationRequired")) return "微信要求验证，本机不会自动重试。"
+        if (summary.optBoolean("verificationRequired")) return tr("微信要求验证，本机不会自动重试。")
         val submitted = summary.optInt("submitted", 0)
         val rejected = summary.optInt("rejected", 0)
         val unknown = summary.optInt("unknown", 0)
         val parts = buildList {
-            add("已受理 $submitted")
-            if (rejected > 0) add("未受理 $rejected")
-            if (unknown > 0) add("未确认 $unknown")
+            add(tr("已受理 {0}", submitted))
+            if (rejected > 0) add(tr("未受理 {0}", rejected))
+            if (unknown > 0) add(tr("未确认 {0}", unknown))
         }
         return parts.joinToString(" · ")
     }
@@ -256,9 +257,9 @@ internal object CallRequests {
     fun inviteResultText(result: JSONObject?): String? {
         if (result == null) return null
         return when (result.optString("status")) {
-            "reported" -> invitationSummaryText(result.optJSONObject("summary"))?.let { "邀请结果：$it" }
-            "not_submitted" -> "邀请未提交，群成员或通话状态已变化。"
-            "unconfirmed" -> "邀请结果未确认，本次通话不会再次发送邀请。"
+            "reported" -> invitationSummaryText(result.optJSONObject("summary"))?.let { tr("邀请结果：{0}", it) }
+            "not_submitted" -> tr("邀请未提交，群成员或通话状态已变化。")
+            "unconfirmed" -> tr("邀请结果未确认，本次通话不会再次发送邀请。")
             else -> null
         }
     }

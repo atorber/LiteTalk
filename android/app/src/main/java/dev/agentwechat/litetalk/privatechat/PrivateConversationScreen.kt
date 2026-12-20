@@ -92,6 +92,7 @@ import java.nio.charset.StandardCharsets
 import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 普通聊天里的一条私密信封：附件名为 `<uuid>.xmepriv` 的文件消息。 */
 internal class PrivateEnvelopeRow(
@@ -219,11 +220,11 @@ internal fun PrivateConversationScreen(
     Column(modifier.fillMaxSize().background(colors.groupedBackground)) {
         PyInlineTopBar(
             title = title,
-            subtitle = "私密会话",
+            subtitle = tr("私密会话"),
             onBack = onBack,
             actions = {
-                if (controller.identity != null) PrivateActionText("锁定") { controller.lock() }
-                if (controller.cutoff == null) PrivateActionText("返回普通模式", onReturnToNormal)
+                if (controller.identity != null) PrivateActionText(tr("锁定")) { controller.lock() }
+                if (controller.cutoff == null) PrivateActionText(tr("返回普通模式"), onReturnToNormal)
             },
         )
         PyRowDivider()
@@ -234,7 +235,7 @@ internal fun PrivateConversationScreen(
                 Row(Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
-                    Text("正在处理…", style = PyTheme.type.footnote, color = colors.secondaryText)
+                    Text(tr("正在处理…"), style = PyTheme.type.footnote, color = colors.secondaryText)
                 }
             }
             val hasKey = keyStore.hasKey()
@@ -268,38 +269,38 @@ private fun LockedStage(
         when {
             disconnected -> PrivateStatusCard(
                 PyIcons.call,
-                "未连接",
-                "私密会话需要已连接的微信账号；连接后才能解锁、收发与销毁。",
+                tr("未连接"),
+                tr("私密会话需要已连接的微信账号；连接后才能解锁、收发与销毁。"),
             )
             hasKey -> PrivateStatusCard(
                 Icons.Filled.Lock,
-                "已锁定",
-                "解锁后才能查看密文、配对与发送。解锁需要强生物识别，不会回退到设备密码。",
+                tr("已锁定"),
+                tr("解锁后才能查看密文、配对与发送。解锁需要强生物识别，不会回退到设备密码。"),
             )
             else -> PrivateStatusCard(
                 Icons.Filled.Lock,
-                "尚未创建私密会话",
-                "创建后，本机会生成一把仅用于此联系人的私钥，用强生物识别包裹保存；私钥不会展示、复制或备份。",
+                tr("尚未创建私密会话"),
+                tr("创建后，本机会生成一把仅用于此联系人的私钥，用强生物识别包裹保存；私钥不会展示、复制或备份。"),
             )
         }
         if (!controller.keySupported) {
             Text(PrivateBiometrics.UNAVAILABLE, color = colors.destructive, style = PyTheme.type.footnote)
         }
         PyPrimaryButton(
-            text = if (hasKey) "解锁" else "创建私密会话凭据",
+            text = if (hasKey) tr("解锁") else tr("创建私密会话凭据"),
             onClick = { controller.unlock(activity) },
             modifier = Modifier.fillMaxWidth(),
             enabled = connected && !controller.busy && controller.keySupported,
         )
         if (hasKey) {
             PySecondaryButton(
-                text = "销毁本机私密会话",
+                text = tr("销毁本机私密会话"),
                 onClick = { controller.destroy(activity) },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = connected && !controller.busy,
             )
             Text(
-                "销毁需要生物识别：只删除本机全部密文与配对凭据（已发出的文件仍留在服务端）；完成后返回普通模式。",
+                tr("销毁需要生物识别：只删除本机全部密文与配对凭据（已发出的文件仍留在服务端）；完成后返回普通模式。"),
                 style = PyTheme.type.footnote,
                 color = colors.secondaryText,
             )
@@ -314,14 +315,14 @@ private fun DestroyingStage(controller: PrivateConversationController, activity:
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(PyDim.pagePadding),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        PrivateStatusCard(PyIcons.warning, "销毁尚未完成", "本机私密内容已锁定。验证生物识别后继续清理本机密文与配对凭据；完成后返回普通模式。")
+        PrivateStatusCard(PyIcons.warning, tr("销毁尚未完成"), tr("本机私密内容已锁定。验证生物识别后继续清理本机密文与配对凭据；完成后返回普通模式。"))
         PyPrimaryButton(
-            text = "继续销毁",
+            text = tr("继续销毁"),
             onClick = { controller.destroy(activity) },
             modifier = Modifier.fillMaxWidth(),
             enabled = connected && !controller.busy,
         )
-        Text("清理完成前，此联系人的私密内容保持锁定；可随时返回普通聊天。", style = PyTheme.type.footnote, color = colors.secondaryText)
+        Text(tr("清理完成前，此联系人的私密内容保持锁定；可随时返回普通聊天。"), style = PyTheme.type.footnote, color = colors.secondaryText)
     }
 }
 
@@ -340,51 +341,51 @@ private fun PairingStage(controller: PrivateConversationController) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(PyDim.pagePadding),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        PrivateStatusCard(PyIcons.favorites, "尚未配对", "私密会话需要双方各持一张公钥名片。把你的名片通过可信渠道发给对方，再把对方的名片粘贴进来。名片只显示一次。")
-        PrivateStepTitle("1", "我的名片")
+        PrivateStatusCard(PyIcons.favorites, tr("尚未配对"), tr("私密会话需要双方各持一张公钥名片。把你的名片通过可信渠道发给对方，再把对方的名片粘贴进来。名片只显示一次。"))
+        PrivateStepTitle("1", tr("我的名片"))
         val card = offered ?: ""
         if (current?.offered != true) {
-            PyPrimaryButton(text = "生成我的名片", onClick = { offered = controller.offerCard() }, modifier = Modifier.fillMaxWidth())
+            PyPrimaryButton(text = tr("生成我的名片"), onClick = { offered = controller.offerCard() }, modifier = Modifier.fillMaxWidth())
         } else if (card.isEmpty()) {
-            Text("名片已领取，不能再次显示；如需重新生成，请重置配对。", style = PyTheme.type.footnote, color = colors.secondaryText)
+            Text(tr("名片已领取，不能再次显示；如需重新生成，请重置配对。"), style = PyTheme.type.footnote, color = colors.secondaryText)
         }
         if (card.isNotEmpty()) {
             SelectionContainer {
                 Text(card, style = PyTheme.type.footnote, color = colors.primaryText, maxLines = 4, overflow = TextOverflow.Ellipsis)
             }
             PySecondaryButton(
-                text = "复制名片",
+                text = tr("复制名片"),
                 onClick = { clipboard.setText(AnnotatedString(card)) },
                 modifier = Modifier.fillMaxWidth(),
             )
-            Text("复制后请只在可信渠道发送；关闭页面后不再显示。", style = PyTheme.type.footnote, color = colors.secondaryText)
+            Text(tr("复制后请只在可信渠道发送；关闭页面后不再显示。"), style = PyTheme.type.footnote, color = colors.secondaryText)
         }
-        PrivateStepTitle("2", "对方的名片")
+        PrivateStepTitle("2", tr("对方的名片"))
         OutlinedTextField(
             value = controller.importing,
             onValueChange = { controller.importing = it.take(PrivateMessageCodec.MAX_CARD_BYTES) },
-            placeholder = { Text("粘贴 XME1: 开头的名片") },
+            placeholder = { Text(tr("粘贴 XME1: 开头的名片")) },
             modifier = Modifier.fillMaxWidth(),
             maxLines = 4,
             enabled = !controller.busy,
         )
-        PyPrimaryButton(text = "导入名片", onClick = { controller.importCard() }, modifier = Modifier.fillMaxWidth(), enabled = !controller.busy && controller.importing.isNotBlank())
+        PyPrimaryButton(text = tr("导入名片"), onClick = { controller.importCard() }, modifier = Modifier.fillMaxWidth(), enabled = !controller.busy && controller.importing.isNotBlank())
         val remoteName = current?.remote?.account
         if (remoteName != null) {
-            Text("已导入 $remoteName 的名片。", style = PyTheme.type.footnote, color = colors.secondaryText)
+            Text(tr("已导入 {0} 的名片。", remoteName), style = PyTheme.type.footnote, color = colors.secondaryText)
         }
-        PrivateStepTitle("3", "核对指纹并启用");
+        PrivateStepTitle("3", tr("核对指纹并启用"));
         if (fingerprint != null) {
             SelectionContainer {
                 Text(fingerprint, style = PyTheme.type.body.copy(fontWeight = FontWeight.Medium), color = colors.primaryText)
             }
-            Text("请与对方当面或经可信渠道逐组核对完整指纹；不一致说明名片被替换，不要启用。", style = PyTheme.type.footnote, color = colors.secondaryText)
+            Text(tr("请与对方当面或经可信渠道逐组核对完整指纹；不一致说明名片被替换，不要启用。"), style = PyTheme.type.footnote, color = colors.secondaryText)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = controller.fingerprintChecked, onCheckedChange = { controller.fingerprintChecked = it })
-                Text("我已核对完整指纹", style = PyTheme.type.body, modifier = Modifier.weight(1f))
+                Text(tr("我已核对完整指纹"), style = PyTheme.type.body, modifier = Modifier.weight(1f))
             }
             PyPrimaryButton(
-                text = "启用私密会话",
+                text = tr("启用私密会话"),
                 onClick = { controller.confirmPair() },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !controller.busy && controller.fingerprintChecked && current?.offered == true,
@@ -414,7 +415,7 @@ private fun ReadyStage(controller: PrivateConversationController, vault: Private
         if (uri != null) send(uri, PrivateKind.VIDEO)
     }
     val voicePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (!granted) controller.report("未获得麦克风权限，无法录音。")
+        if (!granted) controller.report(tr("未获得麦克风权限，无法录音。"))
     }
     val voiceCapture = remember { VoiceCapture() }
     var recording by remember { mutableStateOf(false) }
@@ -434,7 +435,7 @@ private fun ReadyStage(controller: PrivateConversationController, vault: Private
         if (!send) return
         recordingSeconds = 0
         val wav = pcm?.let { if (it.size < 4_600) null else PrivateWav.wrap(it) }
-        if (wav == null) controller.report("录音太短或过长，未发送。") else controller.send(PrivateKind.VOICE, "语音.wav", wav)
+        if (wav == null) controller.report(tr("录音太短或过长，未发送。")) else controller.send(PrivateKind.VOICE, tr("语音.wav"), wav)
     }
     fun startVoice() {
         controller.dismissError()
@@ -447,19 +448,19 @@ private fun ReadyStage(controller: PrivateConversationController, vault: Private
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "已加密 · 指纹 " + (controller.pair?.fingerprint ?: "—").take(23),
+                tr("已加密 · 指纹 ") + (controller.pair?.fingerprint ?: "—").take(23),
                 style = PyTheme.type.footnote,
                 color = colors.secondaryText,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            IconButton(onClick = { controller.resetPairing() }) { Icon(PyIcons.undo, contentDescription = "重置配对", tint = colors.secondaryText) }
+            IconButton(onClick = { controller.resetPairing() }) { Icon(PyIcons.undo, contentDescription = tr("重置配对"), tint = colors.secondaryText) }
         }
         val records = controller.records
         if (records.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                PyEmptyState(PyIcons.favorites, "还没有私密记录", Modifier.align(Alignment.Center), description = "对方发来的密文会在解锁后自动拉取并解密入库；记录只保存在本机。")
+                PyEmptyState(PyIcons.favorites, tr("还没有私密记录"), Modifier.align(Alignment.Center), description = tr("对方发来的密文会在解锁后自动拉取并解密入库；记录只保存在本机。"))
             }
         } else {
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -469,12 +470,12 @@ private fun ReadyStage(controller: PrivateConversationController, vault: Private
             }
         }
         if (!connected) {
-            Text("未连接：可以查看本机记录，但不能发送或拉取新密文。", Modifier.padding(horizontal = PyDim.pagePadding, vertical = 6.dp), style = PyTheme.type.footnote, color = colors.destructive)
+            Text(tr("未连接：可以查看本机记录，但不能发送或拉取新密文。"), Modifier.padding(horizontal = PyDim.pagePadding, vertical = 6.dp), style = PyTheme.type.footnote, color = colors.destructive)
         }
         OutlinedTextField(
             value = controller.draft,
             onValueChange = { controller.draft = it },
-            placeholder = { Text("私密文字（最多 64KB）") },
+            placeholder = { Text(tr("私密文字（最多 64KB）")) },
             modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
             maxLines = 6,
             enabled = connected && !controller.busy && !recording,
@@ -484,19 +485,19 @@ private fun ReadyStage(controller: PrivateConversationController, vault: Private
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = { controller.sendText() }, enabled = connected && !controller.busy && !recording && controller.draft.isNotBlank()) { Text("发送文字") }
-            TextButton(onClick = { filePicker.launch(arrayOf("*/*")) }, enabled = connected && !controller.busy && !recording) { Text("文件") }
-            TextButton(onClick = { picturePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = connected && !controller.busy && !recording) { Text("图片") }
-            TextButton(onClick = { videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }, enabled = connected && !controller.busy && !recording) { Text("视频") }
+            TextButton(onClick = { controller.sendText() }, enabled = connected && !controller.busy && !recording && controller.draft.isNotBlank()) { Text(tr("发送文字")) }
+            TextButton(onClick = { filePicker.launch(arrayOf("*/*")) }, enabled = connected && !controller.busy && !recording) { Text(tr("文件")) }
+            TextButton(onClick = { picturePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = connected && !controller.busy && !recording) { Text(tr("图片")) }
+            TextButton(onClick = { videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }, enabled = connected && !controller.busy && !recording) { Text(tr("视频")) }
             TextButton(
                 onClick = { if (recording) stopVoice(true) else voicePermission.launch(android.Manifest.permission.RECORD_AUDIO) },
                 enabled = (connected && !controller.busy) || recording,
-            ) { Text(if (recording) "结束并发送 ${recordingSeconds}s" else "语音") }
+            ) { Text(if (recording) tr("结束并发送 {0}s", recordingSeconds) else tr("语音")) }
         }
         if (recording) {
             Row(Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("正在录音 ${recordingSeconds}s / 60s", style = PyTheme.type.footnote, color = colors.destructive, modifier = Modifier.weight(1f))
-                TextButton(onClick = { stopVoice(false) }) { Text("取消") }
+                Text(tr("正在录音 {0}s / 60s", recordingSeconds), style = PyTheme.type.footnote, color = colors.destructive, modifier = Modifier.weight(1f))
+                TextButton(onClick = { stopVoice(false) }) { Text(tr("取消")) }
             }
             LaunchedEffect(recordingSeconds) { if (recordingSeconds >= 60) stopVoice(true) }
         }
@@ -505,11 +506,11 @@ private fun ReadyStage(controller: PrivateConversationController, vault: Private
     confirmDelete?.let { record ->
         PyDialog(
             onDismiss = { confirmDelete = null },
-            title = "删除这条私密记录？",
-            subtitle = "只删除本机密文；对方设备上的副本不受影响。",
+            title = tr("删除这条私密记录？"),
+            subtitle = tr("只删除本机密文；对方设备上的副本不受影响。"),
             actions = {
-                TextButton(onClick = { confirmDelete = null }) { Text("取消") }
-                TextButton(onClick = { controller.deleteRecord(record); confirmDelete = null }) { Text("删除", color = colors.destructive) }
+                TextButton(onClick = { confirmDelete = null }) { Text(tr("取消")) }
+                TextButton(onClick = { controller.deleteRecord(record); confirmDelete = null }) { Text(tr("删除"), color = colors.destructive) }
             },
         ) {}
     }
@@ -534,9 +535,9 @@ private suspend fun pickPrivateFile(context: Context, uri: Uri, requested: Priva
         }
     }.getOrNull()
     val fallback = when (kind) {
-        PrivateKind.PICTURE -> "图片.jpg"
-        PrivateKind.VIDEO -> "视频.mp4"
-        else -> "文件.bin"
+        PrivateKind.PICTURE -> tr("图片.jpg")
+        PrivateKind.VIDEO -> tr("视频.mp4")
+        else -> tr("文件.bin")
     }
     val cleaned = (raw ?: fallback).replace('/', '_').replace('\\', '_').trim()
     val name = if (PrivateMessageCodec.validName(cleaned)) cleaned else fallback
@@ -556,8 +557,8 @@ private suspend fun pickPrivateFile(context: Context, uri: Uri, requested: Priva
         }.getOrNull()
     }
     return when {
-        bytes == null -> PrivatePick.Failed("文件超过 15MB 或无法读取，未加密发送。")
-        bytes.isEmpty() -> PrivatePick.Failed("空文件不能加密发送。")
+        bytes == null -> PrivatePick.Failed(tr("文件超过 15MB 或无法读取，未加密发送。"))
+        bytes.isEmpty() -> PrivatePick.Failed(tr("空文件不能加密发送。"))
         else -> PrivatePick.Ready(kind, name, bytes)
     }
 }
@@ -569,31 +570,31 @@ private fun PrivatePreviewDialog(controller: PrivateConversationController, prev
     val colors = PyTheme.colors
     val context = LocalContext.current
     val date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(preview.record.date * 1000))
-    val subtitle = (if (preview.record.outgoing) "我发送" else "对方发送") + " · " + date +
+    val subtitle = (if (preview.record.outgoing) tr("我发送") else tr("对方发送")) + " · " + date +
         " · " + Formatter.formatShortFileSize(context, preview.size.toLong())
     PyDialog(
         onDismiss = { controller.closePreview() },
-        title = preview.name ?: "私密内容",
+        title = preview.name ?: tr("私密内容"),
         subtitle = subtitle,
-        actions = { TextButton(onClick = { controller.closePreview() }) { Text("关闭") } },
+        actions = { TextButton(onClick = { controller.closePreview() }) { Text(tr("关闭")) } },
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             when (preview.kind) {
                 PrivateKind.TEXT -> SelectionContainer {
-                    Text(preview.text ?: "（内容不是有效 UTF-8 文字）", style = PyTheme.type.body, color = colors.primaryText)
+                    Text(preview.text ?: tr("（内容不是有效 UTF-8 文字）"), style = PyTheme.type.body, color = colors.primaryText)
                 }
                 PrivateKind.PICTURE -> {
                     val bitmap = remember(preview.record.storageID) { BitmapFactory.decodeByteArray(preview.bytes, 0, preview.bytes.size) }
                     if (bitmap == null) {
-                        Text("图片无法解码。", color = colors.destructive)
+                        Text(tr("图片无法解码。"), color = colors.destructive)
                     } else {
                         Image(bitmap = bitmap.asImageBitmap(), contentDescription = preview.name, modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp), contentScale = ContentScale.Fit)
                     }
                 }
                 PrivateKind.VIDEO, PrivateKind.VOICE -> PrivatePlayback(preview.kind, preview.bytes, vault.playbackDirectory())
-                else -> Text("内容只在本机解密查看，不提供导出或转发。", style = PyTheme.type.footnote, color = colors.secondaryText)
+                else -> Text(tr("内容只在本机解密查看，不提供导出或转发。"), style = PyTheme.type.footnote, color = colors.secondaryText)
             }
-            Text("关闭后明文立即丢弃。", style = PyTheme.type.footnote, color = colors.secondaryText)
+            Text(tr("关闭后明文立即丢弃。"), style = PyTheme.type.footnote, color = colors.secondaryText)
         }
     }
 }
@@ -602,7 +603,7 @@ private fun PrivatePreviewDialog(controller: PrivateConversationController, prev
 @Composable
 private fun PrivatePlayback(kind: PrivateKind, bytes: ByteArray, directory: File?) {
     if (directory == null) {
-        Text("本机播放目录不可用。", color = PyTheme.colors.destructive)
+        Text(tr("本机播放目录不可用。"), color = PyTheme.colors.destructive)
         return
     }
     val file = remember(directory, bytes.size) {
@@ -612,7 +613,7 @@ private fun PrivatePlayback(kind: PrivateKind, bytes: ByteArray, directory: File
         onDispose { file?.delete() }
     }
     if (file == null) {
-        Text("无法写入播放临时文件。", color = PyTheme.colors.destructive)
+        Text(tr("无法写入播放临时文件。"), color = PyTheme.colors.destructive)
         return
     }
     if (kind == PrivateKind.VIDEO) {
@@ -637,11 +638,11 @@ private fun PrivatePlayback(kind: PrivateKind, bytes: ByteArray, directory: File
         onDispose { created?.release(); player = null }
     }
     if (failed) {
-        Text("无法播放这段语音。", color = PyTheme.colors.destructive)
+        Text(tr("无法播放这段语音。"), color = PyTheme.colors.destructive)
     } else {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("正在播放…", style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText, modifier = Modifier.weight(1f))
-            PySecondaryButton(text = "停止", onClick = { player?.release(); player = null })
+            Text(tr("正在播放…"), style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText, modifier = Modifier.weight(1f))
+            PySecondaryButton(text = tr("停止"), onClick = { player?.release(); player = null })
         }
     }
 }
@@ -661,13 +662,13 @@ private fun PrivateRecordRow(record: PrivateRecord, onClick: () -> Unit, onDelet
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    (if (record.outgoing) "我发送" else "对方发送") + " · " + Formatter.formatShortFileSize(context, record.bytes ?: 0L),
+                    (if (record.outgoing) tr("我发送") else tr("对方发送")) + " · " + Formatter.formatShortFileSize(context, record.bytes ?: 0L),
                     style = PyTheme.type.body,
                     color = colors.primaryText,
                 )
                 Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(record.date * 1000)), style = PyTheme.type.footnote, color = colors.secondaryText)
             }
-            IconButton(onClick = onDelete) { Icon(PyIcons.delete, contentDescription = "删除本机记录", tint = colors.secondaryText) }
+            IconButton(onClick = onDelete) { Icon(PyIcons.delete, contentDescription = tr("删除本机记录"), tint = colors.secondaryText) }
         }
     }
 }
@@ -700,7 +701,7 @@ private fun PrivateBanner(message: String, color: androidx.compose.ui.graphics.C
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(message, style = PyTheme.type.footnote, color = color, modifier = Modifier.weight(1f))
-        IconButton(onClick = onDismiss) { Icon(PyIcons.close, contentDescription = "关闭提示", tint = color) }
+        IconButton(onClick = onDismiss) { Icon(PyIcons.close, contentDescription = tr("关闭提示"), tint = color) }
     }
 }
 

@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.math.BigInteger
 import kotlin.coroutines.coroutineContext
+import dev.agentwechat.litetalk.i18n.tr
 
 internal data class MomentsAuthorPage(
     val posts: List<MomentPost>, val more: Boolean, val next: String,
@@ -19,21 +20,21 @@ internal data class MomentsAuthorPage(
     companion object {
         fun parse(reply: JSONObject, account: String, username: String): MomentsAuthorPage {
             checkMomentsReply(reply, account, "moments_user_page")
-            require(reply.getString("account") == account && reply.getString("username") == username) { "作者朋友圈响应不匹配。" }
+            require(reply.getString("account") == account && reply.getString("username") == username) { tr("作者朋友圈响应不匹配。") }
             val page = reply.getJSONObject("momentsUserPage")
-            require(page.getString("username") == username) { "作者朋友圈响应不匹配。" }
+            require(page.getString("username") == username) { tr("作者朋友圈响应不匹配。") }
             val array = page.getJSONArray("posts")
             require(array.length() <= 500)
             val posts = List(array.length()) { parseMoment(array.getJSONObject(it)) }
-            require(posts.all { it.publisher == username } && posts.map { it.id }.distinct().size == posts.size) { "作者朋友圈包含其他作者或重复动态。" }
+            require(posts.all { it.publisher == username } && posts.map { it.id }.distinct().size == posts.size) { tr("作者朋友圈包含其他作者或重复动态。") }
             val next = page.getString("nextMaxId")
-            require(next.toULongOrNull()?.toString() == next) { "作者朋友圈游标无效。" }
+            require(next.toULongOrNull()?.toString() == next) { tr("作者朋友圈游标无效。") }
             val md5 = page.getString("md5")
             require(md5.toByteArray(Charsets.UTF_8).size <= 4096)
             val tips = if (page.isNull("retTips")) "" else page.getString("retTips")
             require(tips.length <= 16384)
             val unchanged = page.getBoolean("unchanged")
-            require(!unchanged || posts.isEmpty()) { "未变化响应包含意外动态。" }
+            require(!unchanged || posts.isEmpty()) { tr("未变化响应包含意外动态。") }
             return MomentsAuthorPage(posts, page.getBoolean("canLoadMore"), next, md5, tips, unchanged)
         }
     }
@@ -89,12 +90,12 @@ internal class MomentsAuthorState(private val account: String, val username: Str
                 if (!active || token != request) return@launch
                 val page = MomentsAuthorPage.parse(reply, account, username)
                 if (page.unchanged) {
-                    require(!append && loaded) { "尚无作者列表，无法应用未变化响应，请重试刷新。" }
+                    require(!append && loaded) { tr("尚无作者列表，无法应用未变化响应，请重试刷新。") }
                     tips = page.tips
                     return@launch // Keep the older next cursor/more flag, just like Swift.
                 }
                 val advancing = !page.more || (page.next != "0" && page.next != cursor && (!append || page.next !in visited))
-                require(advancing) { "作者分页游标未推进或重复，请刷新。" }
+                require(advancing) { tr("作者分页游标未推进或重复，请刷新。") }
                 if (append) {
                     val merged = posts.associateBy { it.id }.toMutableMap()
                     page.posts.forEach { merged[it.id] = it }
@@ -127,7 +128,7 @@ internal class MomentsAuthorState(private val account: String, val username: Str
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
                 if (token == request && active) {
-                    error = failure.message ?: "作者朋友圈读取失败。"
+                    error = failure.message ?: tr("作者朋友圈读取失败。")
                     blocked = true
                     failedMode = if (append) "more" else "refresh"
                 }

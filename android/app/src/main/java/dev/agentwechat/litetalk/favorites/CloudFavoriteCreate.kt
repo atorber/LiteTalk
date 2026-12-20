@@ -13,6 +13,7 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
+import dev.agentwechat.litetalk.i18n.tr
 
 internal interface FavoriteCreateJournal {
     fun read(): JSONObject?
@@ -29,7 +30,7 @@ internal class PreferencesFavoriteCreateJournal(context: Context, account: Strin
     }
     override fun write(value: JSONObject) {
         require(value.toString().toByteArray().size <= 64 * 1024)
-        check(prefs.edit().putString("journal", value.toString()).commit()) { "无法持久保存提交日志，已禁止提交。" }
+        check(prefs.edit().putString("journal", value.toString()).commit()) { tr("无法持久保存提交日志，已禁止提交。") }
     }
 }
 
@@ -50,7 +51,7 @@ internal sealed interface FavoriteDraft {
 internal data class FavoriteTextDraft(val text: String) : FavoriteDraft {
     override val kind = "save_text"
     override val fingerprint: String get() = text
-    override fun problem(): String? = if (validFavoriteText(text)) null else "请输入 1–8192 字节的有效文字。"
+    override fun problem(): String? = if (validFavoriteText(text)) null else tr("请输入 1–8192 字节的有效文字。")
     override fun payload(account: String, operation: String): JSONObject =
         JSONObject().put("kind", "save_text").put("operation", operation).put("text", text)
 }
@@ -101,7 +102,7 @@ internal class FavoriteCreator(private val account: String, private val journal:
             if (phase == "submitting") persist("needs_review")
         } catch (_: Exception) {
             failedJournal = true
-            error = "提交日志无法读取，已禁止再次保存以避免重复。"
+            error = tr("提交日志无法读取，已禁止再次保存以避免重复。")
         }
     }
 
@@ -127,10 +128,10 @@ internal class FavoriteCreator(private val account: String, private val journal:
                 when (plan.getString("kind")) {
                     "create" -> require(!plan.has("version"))
                     "edit" -> require(FavoriteNoteVersion.parse(plan.getJSONObject("version"))?.valid == true)
-                    else -> throw IllegalArgumentException("未知笔记计划")
+                    else -> throw IllegalArgumentException(tr("未知笔记计划"))
                 }
             }
-            else -> throw IllegalArgumentException("未知收藏草稿类型")
+            else -> throw IllegalArgumentException(tr("未知收藏草稿类型"))
         }
         require(entry.getString("phase") in PHASES)
     }
@@ -156,7 +157,7 @@ internal class FavoriteCreator(private val account: String, private val journal:
         job?.cancel(); job = null
         if (busy) {
             try { persist("needs_review") }
-            catch (_: Exception) { failedJournal = true; error = "提交状态无法保存；请核对云端，禁止重复保存。" }
+            catch (_: Exception) { failedJournal = true; error = tr("提交状态无法保存；请核对云端，禁止重复保存。") }
         }
         busy = false
     }
@@ -170,13 +171,13 @@ internal class FavoriteCreator(private val account: String, private val journal:
         onAccepted: () -> Unit,
     ) {
         if (!foreground || !online || !sessionReady || !canCreate) {
-            error = "当前无法保存：请保持前台、联网并先成功读取云端收藏；待核对操作不能重发。"
+            error = tr("当前无法保存：请保持前台、联网并先成功读取云端收藏；待核对操作不能重发。")
             return
         }
         val problem = draft.problem()
         if (problem != null) { error = problem; return }
         if (phase in listOf("accepted", "rejected") && entry?.optString("fingerprint") == draft.fingerprint) {
-            error = "这份内容已有明确结果，不能重试原操作；请修改内容后再创建新收藏。"
+            error = tr("这份内容已有明确结果，不能重试原操作；请修改内容后再创建新收藏。")
             return
         }
         val requestEpoch = ++epoch
@@ -190,7 +191,7 @@ internal class FavoriteCreator(private val account: String, private val journal:
             persist("submitting") // Must reach durable storage before the host may send anything.
             JSONObject(requireNotNull(entry).getJSONObject("payload").toString())
         } catch (_: Exception) {
-            failedJournal = true; error = "提交日志写入失败，未调用云端；请保留现场检查。"; return
+            failedJournal = true; error = tr("提交日志写入失败，未调用云端；请保留现场检查。"); return
         }
         busy = true; error = null
         job = scope.launch {
@@ -211,7 +212,7 @@ internal class FavoriteCreator(private val account: String, private val journal:
                 persist(receipt.outcome, receipt)
                 if (receipt.accepted) {
                     // Read refresh failure must never downgrade a confirmed write to uncertainty.
-                    try { onAccepted() } catch (_: Exception) { error = "保存已确认；列表刷新失败，请手动刷新。" }
+                    try { onAccepted() } catch (_: Exception) { error = tr("保存已确认；列表刷新失败，请手动刷新。") }
                 }
             } catch (cancelled: CancellationException) {
                 if (epoch == requestEpoch) review()
@@ -227,7 +228,7 @@ internal class FavoriteCreator(private val account: String, private val journal:
     private fun review() {
         try { persist("needs_review") }
         catch (_: Exception) { failedJournal = true }
-        error = "未取得可确认回执，请在云端核对；此操作禁止再次提交。"
+        error = tr("未取得可确认回执，请在云端核对；此操作禁止再次提交。")
     }
 
     private companion object {

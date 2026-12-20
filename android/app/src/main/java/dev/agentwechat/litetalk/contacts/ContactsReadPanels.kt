@@ -32,6 +32,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
+import dev.agentwechat.litetalk.i18n.tr
 
 /** Labels are read from Rust; counts cover only profiles whose labelIds have been fetched. */
 @Composable
@@ -52,10 +53,10 @@ internal fun ContactLabelsBrowser(model: ContactsModel, modifier: Modifier = Mod
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 model.labelsCachedAt?.let {
-                    Text("本机标签缓存 · ${DateFormat.getDateTimeInstance().format(Date(it))}", style = type.footnote, color = colors.secondaryText)
+                    Text(tr("本机标签缓存 · {0}", DateFormat.getDateTimeInstance().format(Date(it))), style = type.footnote, color = colors.secondaryText)
                 }
                 Text(
-                    "标签成员仅统计已读到的归属，尚有 ${pending.size} 位普通联系人未读取标签资料。",
+                    tr("标签成员仅统计已读到的归属，尚有 {0} 位普通联系人未读取标签资料。", pending.size),
                     style = type.footnote,
                     color = colors.secondaryText,
                 )
@@ -66,7 +67,7 @@ internal fun ContactLabelsBrowser(model: ContactsModel, modifier: Modifier = Mod
         item {
             PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
                 ContactActionRow(
-                    title = "刷新标签",
+                    title = tr("刷新标签"),
                     onClick = { scope.launch { model.readLabels() } },
                     enabled = !model.loading,
                     icon = PyIcons.refresh,
@@ -74,7 +75,7 @@ internal fun ContactLabelsBrowser(model: ContactsModel, modifier: Modifier = Mod
                 if (pending.isNotEmpty()) {
                     PyRowDivider()
                     ContactActionRow(
-                        title = "补全一批标签归属（最多12人）",
+                        title = tr("补全一批标签归属（最多12人）"),
                         onClick = { scope.launch { model.readNames(pending) } },
                         enabled = !model.loading,
                         icon = PyIcons.add,
@@ -83,7 +84,7 @@ internal fun ContactLabelsBrowser(model: ContactsModel, modifier: Modifier = Mod
                 if (labelId != null) {
                     PyRowDivider()
                     ContactActionRow(
-                        title = "返回所有标签",
+                        title = tr("返回所有标签"),
                         onClick = { selected = null; query = "" },
                         icon = PyIcons.back,
                     )
@@ -94,21 +95,21 @@ internal fun ContactLabelsBrowser(model: ContactsModel, modifier: Modifier = Mod
             PySearchField(
                 value = query,
                 onValueChange = { if (it.length <= 512) query = it },
-                placeholder = "搜索标签或成员",
+                placeholder = tr("搜索标签或成员"),
                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
             )
         }
         if (labelId == null) {
             val matches = model.labels.filter { it.name.contains(query, ignoreCase = true) }
             if (matches.isEmpty() && !model.loading) item {
-                PyEmptyState(icon = PyIcons.contacts, title = "没有已读取的匹配标签")
+                PyEmptyState(icon = PyIcons.contacts, title = tr("没有已读取的匹配标签"))
             }
             val shown = matches.take(limit)
             itemsIndexed(shown, key = { _, label -> label.id }) { index, label ->
                 ContactCardRow(
                     id = label.id.toString(),
                     title = label.name,
-                    subtitle = "已读 ${model.membersOfLabel(label.id).size} 人",
+                    subtitle = tr("已读 {0} 人", model.membersOfLabel(label.id).size),
                     isFirst = index == 0,
                     isLast = index == shown.lastIndex,
                     modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -117,7 +118,7 @@ internal fun ContactLabelsBrowser(model: ContactsModel, modifier: Modifier = Mod
             }
             if (matches.size > limit) item {
                 PySecondaryButton(
-                    text = "显示更多标签",
+                    text = tr("显示更多标签"),
                     onClick = { limit += 100 },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 12.dp),
                 )
@@ -125,7 +126,7 @@ internal fun ContactLabelsBrowser(model: ContactsModel, modifier: Modifier = Mod
         } else {
             val members = model.membersOfLabel(labelId).filter { it.matches(query) }
             if (members.isEmpty()) item {
-                PyEmptyState(icon = PyIcons.search, title = "暂无已读取的匹配成员，可继续补全标签归属。")
+                PyEmptyState(icon = PyIcons.search, title = tr("暂无已读取的匹配成员，可继续补全标签归属。"))
             }
             val shown = members.take(limit)
             itemsIndexed(shown, key = { _, member -> member.id }) { index, member ->
@@ -141,7 +142,7 @@ internal fun ContactLabelsBrowser(model: ContactsModel, modifier: Modifier = Mod
             }
             if (members.size > limit) item {
                 PySecondaryButton(
-                    text = "显示更多成员",
+                    text = tr("显示更多成员"),
                     onClick = { limit += 100 },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 12.dp),
                 )
@@ -163,26 +164,26 @@ internal fun ContactRosterBrowser(model: ContactsModel, room: String) {
     LaunchedEffect(room) {
         try { model.cachedRoster(room)?.let { roster = it.roster; cachedAt = it.updatedAt } }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { error = "本机群成员缓存无效，请联网刷新。" }
+        catch (_: Exception) { error = tr("本机群成员缓存无效，请联网刷新。") }
     }
     val colors = PyTheme.colors
     val type = PyTheme.type
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        PySectionHeader("群成员")
-        cachedAt?.let { Text("本机群成员缓存 · ${DateFormat.getDateTimeInstance().format(Date(it))}", style = type.footnote, color = colors.secondaryText) }
+        PySectionHeader(tr("群成员"))
+        cachedAt?.let { Text(tr("本机群成员缓存 · {0}", DateFormat.getDateTimeInstance().format(Date(it))), style = type.footnote, color = colors.secondaryText) }
         PyGroupedCard {
             ContactActionRow(
-                title = if (loading) "正在读取群成员…" else "读取／刷新群成员",
+                title = if (loading) tr("正在读取群成员…") else tr("读取／刷新群成员"),
                 onClick = {
                     scope.launch {
                         loading = true; error = null
                         try {
                             val fresh = model.roster(room)
-                            require(roster == null || fresh.version >= roster!!.version) { "群成员版本回退，已保留原资料" }
+                            require(roster == null || fresh.version >= roster!!.version) { tr("群成员版本回退，已保留原资料") }
                             roster = fresh
                             cachedAt = System.currentTimeMillis()
                         } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (failure: Exception) { error = failure.message ?: "群成员读取失败" }
+                        catch (failure: Exception) { error = failure.message ?: tr("群成员读取失败") }
                         finally { loading = false }
                     }
                 },
@@ -193,25 +194,25 @@ internal fun ContactRosterBrowser(model: ContactsModel, room: String) {
         error?.let { Text(it, style = type.footnote, color = colors.destructive) }
         roster?.let { data ->
             Text(
-                "${if (data.complete) "本次名单完整" else "本次名单不完整"} · ${data.members.size} 人 · 版本 ${data.version}",
+                tr("{0} · {1} 人 · 版本 {2}", if (data.complete) "本次名单完整" else "本次名单不完整", data.members.size, data.version),
                 style = type.footnote,
                 color = colors.secondaryText,
             )
             PySearchField(
                 value = query,
                 onValueChange = { if (it.length <= 512) query = it },
-                placeholder = "搜索群内名称、昵称或账号",
+                placeholder = tr("搜索群内名称、昵称或账号"),
             )
             val matches = data.members.filter { member ->
                 query.trim().split(Regex("\\s+")).all { term -> listOfNotNull(member.id, member.displayName, member.nickname).any { it.contains(term, true) } }
             }
             if (matches.isEmpty()) {
-                PyEmptyState(icon = PyIcons.search, title = "没有匹配成员")
+                PyEmptyState(icon = PyIcons.search, title = tr("没有匹配成员"))
             } else {
                 val shown = matches.take(limit)
                 PyGroupedCard {
                     shown.forEachIndexed { index, member ->
-                        val role = when (member.role) { "owner" -> " · 群主"; "admin" -> " · 管理员"; else -> "" }
+                        val role = when (member.role) { "owner" -> tr(" · 群主"); "admin" -> tr(" · 管理员"); else -> "" }
                         ContactRosterRow(
                             title = "${member.displayName}$role",
                             subtitle = "${member.id}${member.nickname?.let { " · $it" } ?: ""}",
@@ -221,7 +222,7 @@ internal fun ContactRosterBrowser(model: ContactsModel, room: String) {
                 }
                 if (matches.size > limit) {
                     PySecondaryButton(
-                        text = "显示更多成员",
+                        text = tr("显示更多成员"),
                         onClick = { limit += 50 },
                         modifier = Modifier.fillMaxWidth(),
                     )

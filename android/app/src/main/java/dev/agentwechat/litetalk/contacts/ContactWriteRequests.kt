@@ -2,6 +2,7 @@ package dev.agentwechat.litetalk.contacts
 
 import dev.agentwechat.litetalk.chat.ChatRequests
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 与 Rust ContactPrivacySettings 对齐的三个“朋友圈和状态”权限开关。 */
 internal data class ContactPrivacySettings(
@@ -173,21 +174,21 @@ internal object ContactWrites {
 
     /** 与 Rust contact_remark::valid_remark 对齐的基本本地提示；空串表示清除备注。 */
     fun remarkProblem(value: String): String? {
-        if (value.toByteArray().size > MAX_REMARK_BYTES) return "备注最多 $MAX_REMARK_BYTES 字节"
-        if (value.trim() != value) return "备注首尾不能有空白"
-        if (value.any { it.isISOControl() }) return "备注不能包含控制字符"
+        if (value.toByteArray().size > MAX_REMARK_BYTES) return tr("备注最多 {0} 字节", MAX_REMARK_BYTES)
+        if (value.trim() != value) return tr("备注首尾不能有空白")
+        if (value.any { it.isISOControl() }) return tr("备注不能包含控制字符")
         return null
     }
 
     fun statusLabel(status: String): String = when (status) {
-        "confirmed" -> "已确认"
-        "stale" -> "资料已变化，已刷新；请确认后重试"
-        "rejected" -> "服务端未接受"
-        "not_submitted" -> "未提交（请先刷新后再试）"
-        "needs_review" -> "结果待确认，请刷新后查看，勿重复发送"
-        "awaiting_readback" -> "已提交，等待复核"
-        "partial" -> "部分设置已生效，请查看当前状态"
-        "partial_pending" -> "部分设置待确认，请稍后重试"
-        else -> status.ifBlank { "未知结果" }
+        "confirmed" -> tr("已确认")
+        "stale" -> tr("资料已变化，已刷新；请确认后重试")
+        "rejected" -> tr("服务端未接受")
+        "not_submitted" -> tr("未提交（请先刷新后再试）")
+        "needs_review" -> tr("结果待确认，请刷新后查看，勿重复发送")
+        "awaiting_readback" -> tr("已提交，等待复核")
+        "partial" -> tr("部分设置已生效，请查看当前状态")
+        "partial_pending" -> tr("部分设置待确认，请稍后重试")
+        else -> status.ifBlank { tr("未知结果") }
     }
 }

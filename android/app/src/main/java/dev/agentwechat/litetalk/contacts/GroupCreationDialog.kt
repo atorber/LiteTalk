@@ -34,6 +34,7 @@ import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 发起群聊：从已同步的联系人（DIRECT 分类）勾选 2..40 人，可选群名，一次性 create_chatroom。
@@ -65,8 +66,8 @@ internal fun GroupCreationDialog(
     }
     val nameProblem = GroupCreation.nameProblem(name)
     val sizeProblem = when {
-        selectedIds.size < 2 -> "至少选择 2 位联系人"
-        selectedIds.size > FriendRequests.MAX_MEMBERS -> "最多选择 " + FriendRequests.MAX_MEMBERS + " 人"
+        selectedIds.size < 2 -> tr("至少选择 2 位联系人")
+        selectedIds.size > FriendRequests.MAX_MEMBERS -> tr("最多选择 ") + FriendRequests.MAX_MEMBERS + tr(" 人")
         else -> null
     }
 
@@ -97,7 +98,7 @@ internal fun GroupCreationDialog(
     }
 
     Column(modifier.fillMaxSize()) {
-        PyInlineTopBar(title = "发起群聊", onBack = onClose)
+        PyInlineTopBar(title = tr("发起群聊"), onBack = onClose)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -106,13 +107,13 @@ internal fun GroupCreationDialog(
         ) {
             outcomeText?.let { text ->
                 Text(text, style = type.body, color = colors.primaryText, modifier = Modifier.padding(vertical = 8.dp))
-                PySecondaryButton(text = "完成", onClick = onClose, modifier = Modifier.fillMaxWidth())
+                PySecondaryButton(text = tr("完成"), onClick = onClose, modifier = Modifier.fillMaxWidth())
                 return@Column
             }
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
-                label = { Text("群聊名称（可选）") },
+                label = { Text(tr("群聊名称（可选）")) },
                 isError = name.isNotEmpty() && nameProblem != null,
                 supportingText = { nameProblem?.let { Text(it) } },
                 modifier = Modifier.fillMaxWidth(),
@@ -121,14 +122,14 @@ internal fun GroupCreationDialog(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = { Text("搜索联系人") },
+                label = { Text(tr("搜索联系人")) },
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.padding(top = 8.dp))
-            Text("已选 " + selectedIds.size + " 人" + (sizeProblem?.let { " · " + it } ?: ""), style = type.footnote, color = sizeProblem?.let { colors.destructive } ?: colors.secondaryText)
+            Text(tr("已选 ") + selectedIds.size + tr(" 人") + (sizeProblem?.let { " · " + it } ?: ""), style = type.footnote, color = sizeProblem?.let { colors.destructive } ?: colors.secondaryText)
             Spacer(Modifier.padding(top = 8.dp))
             if (shown.isEmpty()) {
-                Text("没有可选择的联系人。", style = type.footnote, color = colors.secondaryText)
+                Text(tr("没有可选择的联系人。"), style = type.footnote, color = colors.secondaryText)
             } else {
                 LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
                     items(shown, key = { it.id }) { row ->
@@ -164,7 +165,7 @@ internal fun GroupCreationDialog(
             }
             Spacer(Modifier.padding(top = 8.dp))
             PyPrimaryButton(
-                text = if (submitting) "正在创建…" else "创建群聊",
+                text = if (submitting) tr("正在创建…") else tr("创建群聊"),
                 onClick = { confirm = true },
                 enabled = !submitting && sizeProblem == null && nameProblem == null,
                 modifier = Modifier.fillMaxWidth(),
@@ -174,15 +175,15 @@ internal fun GroupCreationDialog(
     if (confirm) {
         AlertDialog(
             onDismissRequest = { confirm = false },
-            title = { Text("创建群聊（" + selectedIds.size + " 人）？") },
-            text = { Text("提交后不能撤回；结果以微信为准。") },
+            title = { Text(tr("创建群聊（") + selectedIds.size + tr(" 人）？")) },
+            text = { Text(tr("提交后不能撤回；结果以微信为准。")) },
             confirmButton = {
                 TextButton(onClick = {
                     confirm = false
                     submit()
-                }) { Text("创建") }
+                }) { Text(tr("创建")) }
             },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text(tr("取消")) } },
         )
     }
 }

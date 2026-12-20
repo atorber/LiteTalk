@@ -99,6 +99,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 全屏媒体查看器：缩放/平移、左右滑动翻页、底部胶片条、语音内联播放、视频内联播放。
@@ -297,7 +298,7 @@ private fun StagePages(
     when {
         result is MediaReader.Image -> Image(
             bitmap = result.bitmap.asImageBitmap(),
-            contentDescription = "消息图片预览",
+            contentDescription = tr("消息图片预览"),
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Fit,
         )
@@ -310,14 +311,14 @@ private fun StagePages(
             message = state.error.orEmpty(),
             tone = colors.destructive,
             foreground = foreground,
-            action = "重试",
-            secondary = "关闭",
+            action = tr("重试"),
+            secondary = tr("关闭"),
             onAction = onRetry,
             onSecondary = onDismiss,
         )
 
         state.loading -> StageNotice(
-            message = "正在读取，关闭可取消。",
+            message = tr("正在读取，关闭可取消。"),
             tone = muted,
             foreground = foreground,
             progress = true,
@@ -328,11 +329,11 @@ private fun StagePages(
         )
 
         else -> StageNotice(
-            message = "此媒体暂不可用。",
+            message = tr("此媒体暂不可用。"),
             tone = muted,
             foreground = foreground,
             action = null,
-            secondary = "关闭",
+            secondary = tr("关闭"),
             onAction = {},
             onSecondary = onDismiss,
         )
@@ -392,7 +393,7 @@ private fun VoiceStage(state: ViewerState, foreground: Color, muted: Color, colo
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Icon(PyIcons.voice, contentDescription = null, tint = foreground, modifier = Modifier.size(48.dp))
-        Text("语音消息", style = type.headline, color = foreground)
+        Text(tr("语音消息"), style = type.headline, color = foreground)
         val duration = state.durationMillis
         val position = state.positionMillis.coerceAtMost(if (duration > 0) duration else state.positionMillis)
         val fraction = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
@@ -425,10 +426,10 @@ private fun VoiceStage(state: ViewerState, foreground: Color, muted: Color, colo
             )
             Text(
                 text = when {
-                    !state.voiceReady -> "正在准备语音…"
-                    state.preparing -> "正在准备播放…"
-                    state.playing -> "暂停"
-                    else -> "播放"
+                    !state.voiceReady -> tr("正在准备语音…")
+                    state.preparing -> tr("正在准备播放…")
+                    state.playing -> tr("暂停")
+                    else -> tr("播放")
                 },
                 style = type.headline,
                 modifier = Modifier.padding(start = 8.dp),
@@ -456,7 +457,7 @@ private fun VideoStage(state: ViewerState, foreground: Color, muted: Color, colo
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
                         .clip(RoundedCornerShape(12.dp))
-                        .semantics { contentDescription = "消息视频" },
+                        .semantics { contentDescription = tr("消息视频") },
                     factory = { context ->
                         VideoView(context).apply {
                             setVideoPath(videoFile.absolutePath)
@@ -469,8 +470,8 @@ private fun VideoStage(state: ViewerState, foreground: Color, muted: Color, colo
         }
         if (videoFile != null && !state.videoPrepared) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PySpinner(size = PySpinnerSize.Sm, tone = PySpinnerTone.Light, label = "正在准备视频")
-                Text("正在准备视频…", style = type.footnote, color = muted)
+                PySpinner(size = PySpinnerSize.Sm, tone = PySpinnerTone.Light, label = tr("正在准备视频"))
+                Text(tr("正在准备视频…"), style = type.footnote, color = muted)
             }
         }
         LinearProgressIndicator(
@@ -501,7 +502,7 @@ private fun VideoStage(state: ViewerState, foreground: Color, muted: Color, colo
                 modifier = Modifier.size(18.dp),
             )
             Text(
-                text = if (state.videoPlaying) "暂停" else "播放",
+                text = if (state.videoPlaying) tr("暂停") else tr("播放"),
                 style = type.headline,
                 modifier = Modifier.padding(start = 8.dp),
             )
@@ -531,7 +532,7 @@ private fun ViewerTopBar(
             modifier = Modifier
                 .size(PyDim.minTouch)
                 .clickable(onClick = onClose)
-                .semantics { contentDescription = "关闭" },
+                .semantics { contentDescription = tr("关闭") },
             contentAlignment = Alignment.Center,
         ) { Icon(PyIcons.close, contentDescription = null, tint = foreground, modifier = Modifier.size(24.dp)) }
 
@@ -541,7 +542,7 @@ private fun ViewerTopBar(
             }
             // 有界读取可能按设备上限缩小过图片；如实说明，不让用户以为看到了原图。
             if ((state.result as? MediaReader.Image)?.limited == true) {
-                Text("已缩小显示", style = type.caption, color = muted)
+                Text(tr("已缩小显示"), style = type.caption, color = muted)
             }
             if (state.scale > MediaViewerSwipe.MAX_SCALE) {
                 Box(
@@ -550,7 +551,7 @@ private fun ViewerTopBar(
                         .clickable { state.resetTransform() }
                         .border(1.dp, accent, CircleShape)
                         .padding(horizontal = 10.dp, vertical = 4.dp)
-                        .semantics { contentDescription = "重置缩放" },
+                        .semantics { contentDescription = tr("重置缩放") },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text("${"%.1f".format(state.scale)}×", style = type.caption, color = accent)
@@ -640,9 +641,9 @@ private fun ViewerFilmstrip(
                     .clickable { onSelect(position) }
                     .semantics {
                         contentDescription = when (item.kind) {
-                            MediaViewerKind.IMAGE -> "第 ${position + 1} 张图片"
-                            MediaViewerKind.VOICE -> "第 ${position + 1} 条语音"
-                            MediaViewerKind.VIDEO -> "第 ${position + 1} 个视频"
+                            MediaViewerKind.IMAGE -> tr("第 {0} 张图片", position + 1)
+                            MediaViewerKind.VOICE -> tr("第 {0} 条语音", position + 1)
+                            MediaViewerKind.VIDEO -> tr("第 {0} 个视频", position + 1)
                         }
                     },
                 contentAlignment = Alignment.Center,
@@ -916,7 +917,7 @@ private class ViewerState(
 
     private fun playbackFailed() {
         releasePlayer()
-        if (!closed) error = "语音暂时无法播放，请关闭后重试。"
+        if (!closed) error = tr("语音暂时无法播放，请关闭后重试。")
     }
 
     private fun releasePlayer() {
@@ -1000,7 +1001,7 @@ private class ViewerState(
         val previous = result
         result = null
         previous?.close()
-        if (!closed) error = "视频暂时无法播放，请关闭后重试。"
+        if (!closed) error = tr("视频暂时无法播放，请关闭后重试。")
     }
 
     /** 停掉播放并让出 VideoView；[releasePage] 随后关闭 Video（删临时文件）。 */
@@ -1096,11 +1097,11 @@ private suspend fun load(
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: MediaReader.Unsupported) {
-        if (!state.closed) state.error = "当前版本暂不支持此媒体格式。"
+        if (!state.closed) state.error = tr("当前版本暂不支持此媒体格式。")
     } catch (_: MediaReader.Rejected) {
-        if (!state.closed) state.error = "此媒体暂不可用：可能已过期或正在被占用。"
+        if (!state.closed) state.error = tr("此媒体暂不可用：可能已过期或正在被占用。")
     } catch (_: Exception) {
-        if (!state.closed) state.error = "无法读取此媒体，可能当前连接不可用。"
+        if (!state.closed) state.error = tr("无法读取此媒体，可能当前连接不可用。")
     } finally {
         received?.close()
     }

@@ -2,6 +2,7 @@ package dev.agentwechat.litetalk.payments
 
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 支付卡片的安全投影（Rust 的 `message_projection::payment_card`）与三类支付 RPC 的
@@ -20,12 +21,12 @@ internal object Payments {
 
     /** 标准 base64 的 `protectedPacket`，解码后 1..MAX_PACKET_BYTES。 */
     fun packetProblem(value: String?): String? {
-        if (value.isNullOrEmpty()) return "这条消息没有随行原始报文，暂无法查询或操作。"
+        if (value.isNullOrEmpty()) return tr("这条消息没有随行原始报文，暂无法查询或操作。")
         val bytes = runCatching { android.util.Base64.decode(value, android.util.Base64.DEFAULT) }.getOrNull()
-            ?: return "原始报文格式无效，暂无法查询或操作。"
-        if (bytes.isEmpty() || bytes.size > MAX_PACKET_BYTES) return "原始报文长度超出可处理范围。"
+            ?: return tr("原始报文格式无效，暂无法查询或操作。")
+        if (bytes.isEmpty() || bytes.size > MAX_PACKET_BYTES) return tr("原始报文长度超出可处理范围。")
         if (android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP) != value.trim()) {
-            return "原始报文不是标准 base64，暂无法查询或操作。"
+            return tr("原始报文不是标准 base64，暂无法查询或操作。")
         }
         return null
     }
@@ -154,7 +155,7 @@ internal data class RedPacketReply(
 
         fun parse(value: JSONObject): RedPacketReply {
             val outcome = value.string("outcome")
-            require(outcome != null && outcome in OUTCOMES) { "红包回执缺少可识别的结果。" }
+            require(outcome != null && outcome in OUTCOMES) { tr("红包回执缺少可识别的结果。") }
             val records = (0 until (value.optJSONArray("records")?.length() ?: 0)).mapNotNull { index ->
                 value.optJSONArray("records")?.optJSONObject(index)?.let { row ->
                     RedPacketClaim(
@@ -396,36 +397,36 @@ internal object PaymentReplies {
 }
 
 internal fun redPacketOutcomeLabel(outcome: String): String = when (outcome) {
-    "available" -> "等待领取"
-    "unavailable" -> "当前不可领取"
-    "opened" -> "已领取"
-    "settled" -> "已领取（已结算）"
-    "detail" -> "领取明细"
-    "refused" -> "服务端拒绝了红包请求。"
-    "realName" -> "请在微信中完成实名认证。"
-    "intercepted" -> "红包领取受限，请在微信中核实。"
-    "phone" -> "请在手机微信中继续处理。"
-    "notSubmitted" -> "未能核验红包，未提交领取请求。"
-    "unknown" -> "领取结果待核实，请刷新状态，不要重复领取。"
-    else -> "状态未知"
+    "available" -> tr("等待领取")
+    "unavailable" -> tr("当前不可领取")
+    "opened" -> tr("已领取")
+    "settled" -> tr("已领取（已结算）")
+    "detail" -> tr("领取明细")
+    "refused" -> tr("服务端拒绝了红包请求。")
+    "realName" -> tr("请在微信中完成实名认证。")
+    "intercepted" -> tr("红包领取受限，请在微信中核实。")
+    "phone" -> tr("请在手机微信中继续处理。")
+    "notSubmitted" -> tr("未能核验红包，未提交领取请求。")
+    "unknown" -> tr("领取结果待核实，请刷新状态，不要重复领取。")
+    else -> tr("状态未知")
 }
 
 /** 转账状态文案（iOS PaymentPanels.transferStatusText）。 */
 internal fun transferStatusLabel(status: Int?, outgoing: Boolean): String? = when (status) {
-    2000 -> if (outgoing) "待对方收款" else "待你确认收款"
-    2001 -> if (outgoing) "对方已收款" else "已收款"
-    2002 -> "已退还"
-    2003 -> "已过期"
-    2004 -> "已收款（延迟到账）"
-    2005 -> "已关闭"
+    2000 -> if (outgoing) tr("待对方收款") else tr("待你确认收款")
+    2001 -> if (outgoing) tr("对方已收款") else tr("已收款")
+    2002 -> tr("已退还")
+    2003 -> tr("已过期")
+    2004 -> tr("已收款（延迟到账）")
+    2005 -> tr("已关闭")
     else -> null
 }
 
 internal fun groupAaStateLabel(state: Int): String = when (state) {
-    2 -> "已收齐"
-    3 -> "已停止收款"
-    4 -> "已过期"
-    else -> "收款中"
+    2 -> tr("已收齐")
+    3 -> tr("已停止收款")
+    4 -> tr("已过期")
+    else -> tr("收款中")
 }
 
 /** 金额按分显示成两位小数；支付金额一律以整数分传递。 */

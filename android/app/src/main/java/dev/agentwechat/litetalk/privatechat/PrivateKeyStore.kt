@@ -10,6 +10,7 @@ import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 私密会话私钥的硬件包裹层。
@@ -176,7 +177,7 @@ internal object PrivateKeyBlob {
 
 /** 强生物识别提示；不提供设备凭据回退。 */
 internal object PrivateBiometrics {
-    const val UNAVAILABLE = "此设备不支持强生物识别，私密会话不可用。"
+    val UNAVAILABLE: String get() = tr("此设备不支持强生物识别，私密会话不可用。")
 
     fun available(activity: FragmentActivity): Boolean {
         if (!PrivateKeyStore.supported()) return false
@@ -209,7 +210,7 @@ internal object PrivateBiometrics {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     val used = result.cryptoObject?.cipher
                     if (used == null) {
-                        onFailure("未取得可用的密钥句柄。")
+                        onFailure(tr("未取得可用的密钥句柄。"))
                     } else {
                         onSuccess(used)
                     }
@@ -228,7 +229,7 @@ internal object PrivateBiometrics {
             .setTitle(title)
             .setSubtitle(subtitle)
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("取消")
+            .setNegativeButtonText(tr("取消"))
             .setConfirmationRequired(false)
             .build()
         prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))

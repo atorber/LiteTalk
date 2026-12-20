@@ -25,6 +25,7 @@ import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyTheme
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 朋友圈详情里的互动区：点赞 / 取消赞、评论与回复、删除自己的动态。
@@ -60,16 +61,16 @@ internal fun MomentsWritePanel(
             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text("互动", style = type.subheadline, color = colors.primaryText)
+            Text(tr("互动"), style = type.subheadline, color = colors.primaryText)
             if (locked) {
                 Text(
-                    "上一次写入结果未确认，已锁定编辑；请重新读取详情后再操作。",
+                    tr("上一次写入结果未确认，已锁定编辑；请重新读取详情后再操作。"),
                     style = type.footnote,
                     color = colors.destructive,
                 )
-                MomentActionRow(title = "重新读取详情", onClick = onReload, icon = PyIcons.refresh)
+                MomentActionRow(title = tr("重新读取详情"), onClick = onReload, icon = PyIcons.refresh)
             } else if (!canWrite && !writing) {
-                Text("详情读取成功后才能点赞、评论或删除。", style = type.footnote, color = colors.secondaryText)
+                Text(tr("详情读取成功后才能点赞、评论或删除。"), style = type.footnote, color = colors.secondaryText)
             }
             message?.let {
                 Text(it, style = type.footnote, color = if (locked) colors.destructive else colors.secondaryText)
@@ -78,11 +79,11 @@ internal fun MomentsWritePanel(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("正在提交…", style = type.footnote, color = colors.secondaryText)
+                    Text(tr("正在提交…"), style = type.footnote, color = colors.secondaryText)
                 }
             }
             MomentActionRow(
-                title = if (liked) "取消赞" else "点赞",
+                title = if (liked) tr("取消赞") else tr("点赞"),
                 onClick = {
                     val operation = MomentsWrites.newOperation()
                     val request = if (liked) {
@@ -99,7 +100,7 @@ internal fun MomentsWritePanel(
             OutlinedTextField(
                 value = draft,
                 onValueChange = { draft = it },
-                label = { Text(if (replyTo == null) "评论" else "回复 ${replyTo.author}") },
+                label = { Text(if (replyTo == null) tr("评论") else tr("回复 {0}", replyTo.author)) },
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 2,
                 maxLines = 5,
@@ -111,7 +112,7 @@ internal fun MomentsWritePanel(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        "回复 ${target.author}：${target.content.take(24)}",
+                        tr("回复 {0}：{1}", target.author, target.content.take(24)),
                         style = type.caption,
                         color = colors.secondaryText,
                         maxLines = 1,
@@ -119,7 +120,7 @@ internal fun MomentsWritePanel(
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        "取消回复",
+                        tr("取消回复"),
                         style = type.caption,
                         color = colors.accent,
                         modifier = Modifier.clickable { onReplyTo(null) },
@@ -127,7 +128,7 @@ internal fun MomentsWritePanel(
                 }
             }
             MomentActionRow(
-                title = "发送评论",
+                title = tr("发送评论"),
                 onClick = {
                     val operation = MomentsWrites.newOperation()
                     onSubmit(operation, MomentsWrites.comment(account, operation, post, draft, replyTo)) {
@@ -140,7 +141,7 @@ internal fun MomentsWritePanel(
             )
             commentProblem?.let { Text(it, style = type.caption, color = colors.secondaryText) }
             MomentActionRow(
-                title = "删除这条动态",
+                title = tr("删除这条动态"),
                 onClick = onDeletePost,
                 enabled = canWrite && deleteProblem == null,
                 chevron = false,

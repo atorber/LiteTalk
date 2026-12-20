@@ -43,6 +43,7 @@ import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 「新的朋友」面板：只读 MessageStore 里由 sync 页落的 friendRequests 投影（Rust 同时投影
@@ -74,7 +75,7 @@ internal fun IncomingFriendsPanel(
             items = raw.map { IncomingFriendRequest.parse(it) }
             error = null
         } catch (_: Exception) {
-            error = "读取新朋友列表失败，稍后重试。"
+            error = tr("读取新朋友列表失败，稍后重试。")
         } finally {
             loading = false
         }
@@ -136,7 +137,7 @@ internal fun IncomingFriendsPanel(
             } finally {
                 working = false
             }
-            busyNote = if (outcome == FriendRequestOutcome.NOT_SUBMITTED) "拒绝未提交，可重试一次。" else outcome.title
+            busyNote = if (outcome == FriendRequestOutcome.NOT_SUBMITTED) tr("拒绝未提交，可重试一次。") else outcome.title
         }
     }
 
@@ -145,7 +146,7 @@ internal fun IncomingFriendsPanel(
         if (FriendRequests.replyProblem(text) != null) return
         // Rust reply_packet_target 直接拒绝企业微信与没有可操作数据包的请求。
         if (request.isWeCom || !request.actionable) {
-            busyNote = "这条验证消息不支持回复。"
+            busyNote = tr("这条验证消息不支持回复。")
             return
         }
         val operation = FriendRequests.newOperation()
@@ -182,7 +183,7 @@ internal fun IncomingFriendsPanel(
                 items = items.filter { it.serverID != request.serverID }
                 if (selected?.serverID == request.serverID) selected = null
             } catch (_: Exception) {
-                busyNote = "未能删除本机记录，请稍后重试。"
+                busyNote = tr("未能删除本机记录，请稍后重试。")
             }
         }
     }
@@ -190,20 +191,20 @@ internal fun IncomingFriendsPanel(
     BackHandler(onBack = { if (selected != null) selected = null else onClose() })
     Column(modifier.fillMaxSize()) {
         if (selected == null) {
-            PyInlineTopBar(title = "新的朋友", onBack = onClose)
+            PyInlineTopBar(title = tr("新的朋友"), onBack = onClose)
             Column(Modifier.weight(1f)) {
                 busyNote?.let { Text(it, style = type.footnote, color = colors.destructive, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp)) }
                 error?.let { Text(it, style = type.footnote, color = colors.destructive, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp)) }
                 if (loading) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(PyDim.pagePadding)) {
-                        Text("正在读取验证消息…", style = type.footnote, color = colors.secondaryText)
+                        Text(tr("正在读取验证消息…"), style = type.footnote, color = colors.secondaryText)
                     }
                 }
                 if (!loading && items.isEmpty() && error == null) {
                     PyEmptyState(
                         icon = PyIcons.contacts,
-                        title = "暂无新的朋友",
-                        description = "来自通讯录同步的验证消息会出现在这里。",
+                        title = tr("暂无新的朋友"),
+                        description = tr("来自通讯录同步的验证消息会出现在这里。"),
                     )
                 }
                 LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 16.dp)) {
@@ -260,7 +261,7 @@ private fun IncomingFriendRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text("验证消息：" + request.greeting, style = type.caption, color = colors.secondaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(tr("验证消息：") + request.greeting, style = type.caption, color = colors.secondaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(
                     text = request.sourceDescription + " · " + DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(request.timestamp * 1000)),
                     style = type.caption2,
@@ -270,11 +271,11 @@ private fun IncomingFriendRow(
             }
             if (request.effectiveIncoming) {
                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = onAccept, enabled = !working && request.actionable) { Text("接受") }
-                    TextButton(onClick = onReject, enabled = !working && request.actionable) { Text("拒绝") }
+                    TextButton(onClick = onAccept, enabled = !working && request.actionable) { Text(tr("接受")) }
+                    TextButton(onClick = onReject, enabled = !working && request.actionable) { Text(tr("拒绝")) }
                 }
             } else {
-                Text("已处理", style = type.caption, color = colors.secondaryText)
+                Text(tr("已处理"), style = type.caption, color = colors.secondaryText)
             }
         }
     }
@@ -301,7 +302,7 @@ private fun IncomingFriendDetail(
     var confirmAccept by remember { mutableStateOf(false) }
     var confirmReject by remember { mutableStateOf(false) }
     Column(modifier.fillMaxSize()) {
-        PyInlineTopBar(title = "验证消息", onBack = onBack)
+        PyInlineTopBar(title = tr("验证消息"), onBack = onBack)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -315,15 +316,15 @@ private fun IncomingFriendDetail(
                     PyAvatar(id = request.peer, label = request.displayName, size = 60.dp)
                     Column {
                         Text(request.displayName, style = type.headline, color = colors.primaryText)
-                        Text("账号：" + request.peer, style = type.footnote, color = colors.secondaryText)
-                        if (request.isWeCom) Text("企业微信账号", style = type.caption2, color = colors.accent)
+                        Text(tr("账号：") + request.peer, style = type.footnote, color = colors.secondaryText)
+                        if (request.isWeCom) Text(tr("企业微信账号"), style = type.caption2, color = colors.accent)
                     }
                 }
                 Spacer(Modifier.padding(top = 8.dp))
-                Text("来源：" + request.sourceDescription, style = type.footnote, color = colors.secondaryText)
-                Text("时间：" + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(request.timestamp * 1000)), style = type.footnote, color = colors.secondaryText)
-                Text("验证消息：" + request.greeting, style = type.body, color = colors.primaryText)
-                request.suspiciousWarning?.let { Text("提醒：" + it, style = type.footnote, color = colors.destructive) }
+                Text(tr("来源：") + request.sourceDescription, style = type.footnote, color = colors.secondaryText)
+                Text(tr("时间：") + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(request.timestamp * 1000)), style = type.footnote, color = colors.secondaryText)
+                Text(tr("验证消息：") + request.greeting, style = type.body, color = colors.primaryText)
+                request.suspiciousWarning?.let { Text(tr("提醒：") + it, style = type.footnote, color = colors.destructive) }
             }
         }
         busyNote?.let { Text(it, style = type.footnote, color = colors.destructive, modifier = Modifier.padding(vertical = 4.dp)) }
@@ -331,28 +332,28 @@ private fun IncomingFriendDetail(
             if (!request.isWeCom) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
                     androidx.compose.material3.Checkbox(checked = chatsOnly, onCheckedChange = { chatsOnly = it })
-                    Text("仅聊天", style = type.footnote, color = colors.primaryText)
+                    Text(tr("仅聊天"), style = type.footnote, color = colors.primaryText)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
                     androidx.compose.material3.Checkbox(checked = hideMyPosts, onCheckedChange = { hideMyPosts = it })
-                    Text("不让他看我", style = type.footnote, color = colors.primaryText)
+                    Text(tr("不让他看我"), style = type.footnote, color = colors.primaryText)
                 }
             }
             Spacer(Modifier.padding(top = 8.dp))
             PyPrimaryButton(
-                text = if (working) "正在提交…" else "通过验证",
+                text = if (working) tr("正在提交…") else tr("通过验证"),
                 onClick = { confirmAccept = true },
                 enabled = !working,
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.padding(top = 8.dp))
-            PySecondaryButton(text = "拒绝", onClick = { confirmReject = true }, enabled = !working, modifier = Modifier.fillMaxWidth())
+            PySecondaryButton(text = tr("拒绝"), onClick = { confirmReject = true }, enabled = !working, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.padding(top = 16.dp))
             if (!request.isWeCom) {
                 OutlinedTextField(
                     value = replyText,
                     onValueChange = { replyText = it },
-                    label = { Text("回复验证") },
+                    label = { Text(tr("回复验证")) },
                     minLines = 2,
                     enabled = !working,
                     isError = replyText.isNotBlank() && FriendRequests.replyProblem(replyText) != null,
@@ -360,21 +361,21 @@ private fun IncomingFriendDetail(
                 )
                 Spacer(Modifier.padding(top = 4.dp))
                 PySecondaryButton(
-                    text = "回复",
+                    text = tr("回复"),
                     onClick = { onReply(replyText) },
                     enabled = !working && replyText.isNotBlank() && FriendRequests.replyProblem(replyText) == null,
                     modifier = Modifier.fillMaxWidth(),
                 )
             } else {
-                Text("企业微信的验证消息不支持回复。", style = type.footnote, color = colors.secondaryText)
+                Text(tr("企业微信的验证消息不支持回复。"), style = type.footnote, color = colors.secondaryText)
             }
         } else {
-            Text("该消息已处理或不可操作。", style = type.footnote, color = colors.secondaryText)
+            Text(tr("该消息已处理或不可操作。"), style = type.footnote, color = colors.secondaryText)
         }
         Spacer(Modifier.padding(top = 16.dp))
             PyGroupedCard {
                 Row(Modifier.fillMaxWidth().clickable(onClick = onDelete).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("删除本机记录", style = type.body, color = colors.destructive)
+                    Text(tr("删除本机记录"), style = type.body, color = colors.destructive)
                 }
             }
         }
@@ -382,28 +383,28 @@ private fun IncomingFriendDetail(
     if (confirmAccept) {
         AlertDialog(
             onDismissRequest = { confirmAccept = false },
-            title = { Text("通过验证并添加朋友？") },
-            text = { Text("提交后不能撤回；结果以微信为准。") },
+            title = { Text(tr("通过验证并添加朋友？")) },
+            text = { Text(tr("提交后不能撤回；结果以微信为准。")) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmAccept = false
                     onAccept(FriendPrivacy(chatsOnly = chatsOnly, hideMyPosts = hideMyPosts))
-                }) { Text("通过") }
+                }) { Text(tr("通过")) }
             },
-            dismissButton = { TextButton(onClick = { confirmAccept = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirmAccept = false }) { Text(tr("取消")) } },
         )
     }
     if (confirmReject) {
         AlertDialog(
             onDismissRequest = { confirmReject = false },
-            title = { Text("拒绝这条验证消息？") },
+            title = { Text(tr("拒绝这条验证消息？")) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmReject = false
                     onReject()
-                }) { Text("拒绝") }
+                }) { Text(tr("拒绝")) }
             },
-            dismissButton = { TextButton(onClick = { confirmReject = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirmReject = false }) { Text(tr("取消")) } },
         )
     }
 }

@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dev.agentwechat.litetalk.MainActivity
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 通知渠道与投递。提不提醒由 [MessageAlerts] 与界面可见性决定，这里只负责系统能力、
@@ -34,16 +35,16 @@ internal object MessageNotifier {
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_MESSAGES, "新消息", NotificationManager.IMPORTANCE_HIGH).apply {
+            NotificationChannel(CHANNEL_MESSAGES, tr("新消息"), NotificationManager.IMPORTANCE_HIGH).apply {
                 enableVibration(true)
                 setSound(android.provider.Settings.System.DEFAULT_NOTIFICATION_URI, null)
             },
         )
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_MOMENTS, "朋友圈互动", NotificationManager.IMPORTANCE_DEFAULT),
+            NotificationChannel(CHANNEL_MOMENTS, tr("朋友圈互动"), NotificationManager.IMPORTANCE_DEFAULT),
         )
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_STATUS, "后台收信状态", NotificationManager.IMPORTANCE_LOW).apply {
+            NotificationChannel(CHANNEL_STATUS, tr("后台收信状态"), NotificationManager.IMPORTANCE_LOW).apply {
                 setShowBadge(false)
             },
         )
@@ -87,14 +88,14 @@ internal object MessageNotifier {
         val open = openApp(context, null, 0)
         return NotificationCompat.Builder(context, CHANNEL_STATUS)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
-            .setContentTitle("正在接收消息")
-            .setContentText(account + " · 点按打开；停止后将不再后台收信")
+            .setContentTitle(tr("正在接收消息"))
+            .setContentText(account + tr(" · 点按打开；停止后将不再后台收信"))
             .setContentIntent(open)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(0, "停止接收", stopIntent)
+            .addAction(0, tr("停止接收"), stopIntent)
             .build()
     }
 

@@ -43,6 +43,7 @@ import dev.agentwechat.litetalk.pyui.PySpinnerSize
 import dev.agentwechat.litetalk.pyui.PySpinnerTone
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.tokenWhite
+import dev.agentwechat.litetalk.i18n.tr
 
 @Composable
 internal fun LoginScreen(
@@ -97,18 +98,18 @@ internal fun LoginScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text("添加微信账号", style = type.headline, color = colors.primaryText)
+            Text(tr("添加微信账号"), style = type.headline, color = colors.primaryText)
             when (state) {
                 LoginState.Idle -> Text(
-                    "获取二维码后，使用另一台已登录设备的微信扫一扫。",
+                    tr("获取二维码后，使用另一台已登录设备的微信扫一扫。"),
                     style = type.subheadline,
                     color = colors.secondaryText,
                     textAlign = TextAlign.Center,
                 )
-                LoginState.Preparing -> Progress("正在准备连接并获取二维码…")
+                LoginState.Preparing -> Progress(tr("正在准备连接并获取二维码…"))
                 is LoginState.Waiting -> {
                     Image(
-                        state.qr.asImageBitmap(), "微信授权二维码",
+                        state.qr.asImageBitmap(), tr("微信授权二维码"),
                         Modifier
                             .size(240.dp)
                             .clip(RoundedCornerShape(PyDim.smallCorner))
@@ -116,39 +117,39 @@ internal fun LoginScreen(
                             .padding(12.dp),
                         filterQuality = FilterQuality.None,
                     )
-                    Text("等待扫码 · 约 ${state.seconds} 秒", style = type.footnote, color = colors.secondaryText)
+                    Text(tr("等待扫码 · 约 {0} 秒", state.seconds), style = type.footnote, color = colors.secondaryText)
                 }
-                is LoginState.Scanned -> Progress("已扫码，请在微信中确认 · 约 ${state.seconds} 秒")
-                LoginState.Discovering -> Progress("正在核对微信返回的账号…")
+                is LoginState.Scanned -> Progress(tr("已扫码，请在微信中确认 · 约 {0} 秒", state.seconds))
+                LoginState.Discovering -> Progress(tr("正在核对微信返回的账号…"))
                 is LoginState.Discovered -> {
-                    Text("发现账号", style = type.footnote, color = colors.secondaryText)
+                    Text(tr("发现账号"), style = type.footnote, color = colors.secondaryText)
                     Text(state.account, style = type.headline, color = colors.primaryText)
                     Text(
-                        "请核对账号。点击确认后，将在本机安全存储中保存授权，并保存恢复所需的账号与路由信息。",
+                        tr("请核对账号。点击确认后，将在本机安全存储中保存授权，并保存恢复所需的账号与路由信息。"),
                         style = type.footnote,
                         color = colors.secondaryText,
                         textAlign = TextAlign.Center,
                     )
                     PyPrimaryButton(
-                        text = "确认保存此账号",
+                        text = tr("确认保存此账号"),
                         onClick = controller::accept,
                         modifier = Modifier.fillMaxWidth(),
                         enabled = active,
                     )
                 }
-                is LoginState.Accepting -> Progress("正在保存已确认账号…")
+                is LoginState.Accepting -> Progress(tr("正在保存已确认账号…"))
                 is LoginState.Accepted -> {
-                    Text("已确认账号：${state.account}", style = type.headline, color = colors.primaryText)
-                    Text("授权已保存，正在进入会话…", style = type.footnote, color = colors.secondaryText)
+                    Text(tr("已确认账号：{0}", state.account), style = type.headline, color = colors.primaryText)
+                    Text(tr("授权已保存，正在进入会话…"), style = type.footnote, color = colors.secondaryText)
                 }
                 is LoginState.Cancelled -> Text(
-                    if (state.background) "已因切到后台取消，请重新获取二维码。" else "此次登录已取消。",
+                    if (state.background) tr("已因切到后台取消，请重新获取二维码。") else tr("此次登录已取消。"),
                     style = type.subheadline,
                     color = colors.secondaryText,
                     textAlign = TextAlign.Center,
                 )
                 LoginState.Expired -> Text(
-                    "二维码或连接已超时，请重新获取二维码。",
+                    tr("二维码或连接已超时，请重新获取二维码。"),
                     style = type.subheadline,
                     color = colors.secondaryText,
                     textAlign = TextAlign.Center,
@@ -164,13 +165,13 @@ internal fun LoginScreen(
                 state is LoginState.Scanned || state is LoginState.Discovering || state is LoginState.Accepting
             if (busy || state is LoginState.Discovered) {
                 PySecondaryButton(
-                    text = "取消此次登录",
+                    text = tr("取消此次登录"),
                     onClick = { controller.cancel() },
                     modifier = Modifier.fillMaxWidth(),
                 )
             } else {
                 PyPrimaryButton(
-                    text = if (state == LoginState.Idle) "获取登录二维码" else "重新获取二维码",
+                    text = if (state == LoginState.Idle) tr("获取登录二维码") else tr("重新获取二维码"),
                     onClick = controller::start,
                     modifier = Modifier.fillMaxWidth(),
                     enabled = active,

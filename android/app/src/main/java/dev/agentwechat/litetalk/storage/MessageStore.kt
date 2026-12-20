@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * Blocking, app-private SQLite inbox. Call on Dispatchers.IO; returned JSON is detached.
@@ -495,7 +496,7 @@ internal class MessageStore(
         }
         fun redact(row: JSONObject): JSONObject = JSONObject().put("id", row.getString("id"))
             .put("threadID", row.getString("threadID")).put("timestamp", row.getLong("timestamp"))
-            .put("outgoing", row.getBoolean("outgoing")).put("body", "消息已撤回")
+            .put("outgoing", row.getBoolean("outgoing")).put("body", tr("消息已撤回"))
             .also { if (row.has("delivery")) it.put("delivery", row.getJSONObject("delivery")) }
     }
 }

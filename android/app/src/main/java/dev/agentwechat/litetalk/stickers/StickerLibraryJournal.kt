@@ -4,6 +4,7 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import dev.agentwechat.litetalk.i18n.tr
 
 internal interface StickerJournalStore {
     fun read(): String?
@@ -96,7 +97,7 @@ internal class StickerLibraryJournal(
         if (!edit.isValid()) return null
         if (records.containsKey(edit.key)) return null
         if (records.size >= MAX_RECORDS) {
-            error = "未决的表情操作过多，请先刷新列表。"
+            error = tr("未决的表情操作过多，请先刷新列表。")
             return null
         }
         val operation = StickerLibrary.newOperation()
@@ -148,7 +149,7 @@ internal class StickerLibraryJournal(
     private fun reject() {
         records.clear()
         reviewed.clear()
-        error = "本机表情操作记录不可用，已忽略。"
+        error = tr("本机表情操作记录不可用，已忽略。")
     }
 
     private fun persist(): Boolean {
@@ -166,7 +167,7 @@ internal class StickerLibraryJournal(
             .put("reviewed", reviewedArray)
             .toString()
         if (text.toByteArray(Charsets.UTF_8).size > MAX_JOURNAL_BYTES) {
-            error = "本机表情操作记录过大，已停止写入。"
+            error = tr("本机表情操作记录过大，已停止写入。")
             return false
         }
         return runCatching {

@@ -14,6 +14,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 私密会话的宿主回调：发送加密文件、下载某条密文、以及销毁本机私密内容。 */
 internal interface PrivateConversationHost {
@@ -176,14 +177,14 @@ internal class PrivateConversationController(
         }
         val cipher = keyStore.decryptCipher(wrapped)
         if (cipher == null) {
-            error = "本机私钥已失效；请重置配对后重新配对。"
+            error = tr("本机私钥已失效；请重置配对后重新配对。")
             return
         }
         busy = true
         PrivateBiometrics.authenticate(
             activity,
-            title = "解锁此联系人的私密会话",
-            subtitle = "需要强生物识别。不会回退到设备密码。",
+            title = tr("解锁此联系人的私密会话"),
+            subtitle = tr("需要强生物识别。不会回退到设备密码。"),
             cipher = cipher,
             onSuccess = { opened ->
                 try {
@@ -195,12 +196,12 @@ internal class PrivateConversationController(
                         PrivateKeyBlob.unpack(plain, expected)
                     }
                     if (recovered == null) {
-                        error = "本机配对凭据无法解出，请重置配对。"
+                        error = tr("本机配对凭据无法解出，请重置配对。")
                     } else {
                         acceptIdentity(recovered)
                     }
                 } catch (failure: Exception) {
-                    error = "本机私钥解包失败，请重试。"
+                    error = tr("本机私钥解包失败，请重试。")
                 } finally {
                     busy = false
                 }
@@ -220,45 +221,45 @@ internal class PrivateConversationController(
         val created = try {
             PrivateKeys.generate()
         } catch (failure: Exception) {
-            error = "无法创建本机配对凭据：${failure.message ?: "未知错误"}"
+            error = tr("无法创建本机配对凭据：{0}", failure.message ?: "未知错误")
             return
         }
         if (!keyStore.createKey()) {
-            error = "无法创建本机保护密钥，请确认已设置强生物识别。"
+            error = tr("无法创建本机保护密钥，请确认已设置强生物识别。")
             return
         }
         val cipher = keyStore.encryptCipher()
         if (cipher == null) {
             keyStore.deleteKey()
-            error = "无法使用本机保护密钥，请稍后重试。"
+            error = tr("无法使用本机保护密钥，请稍后重试。")
             return
         }
         val plain = PrivateKeyBlob.pack(created)
         busy = true
         PrivateBiometrics.authenticate(
             activity,
-            title = "创建此联系人的私密会话凭据",
-            subtitle = "私钥不会展示、复制或备份。",
+            title = tr("创建此联系人的私密会话凭据"),
+            subtitle = tr("私钥不会展示、复制或备份。"),
             cipher = cipher,
             onSuccess = { opened ->
                 try {
                     val sealed = keyStore.seal(opened, plain)
                     if (sealed == null || !vault.storeWrappedKey(sealed)) {
                         keyStore.deleteKey()
-                        error = "无法保存本机凭据，请稍后重试。"
+                        error = tr("无法保存本机凭据，请稍后重试。")
                         return@authenticate
                     }
                     val local = PrivateCard(account, peer, PrivateKeys.compressed(created))
                     val saved = PrivatePairState(local, state?.remote, state?.offered ?: false, false)
                     if (!vault.save(saved)) {
                         keyStore.deleteKey()
-                        error = "无法保存配对文件，请稍后重试。"
+                        error = tr("无法保存配对文件，请稍后重试。")
                         return@authenticate
                     }
                     acceptIdentity(created)
                 } catch (failure: Exception) {
                     keyStore.deleteKey()
-                    error = "无法创建本机配对凭据：${failure.message ?: "未知错误"}"
+                    error = tr("无法创建本机配对凭据：{0}", failure.message ?: "未知错误")
                 } finally {
                     busy = false
                 }
@@ -275,7 +276,7 @@ internal class PrivateConversationController(
         identity = opened
         state = vault.state()
         if (state == null) {
-            error = "配对文件缺失或无法读取。"
+            error = tr("配对文件缺失或无法读取。")
             identity = null
             return
         }
@@ -289,12 +290,12 @@ internal class PrivateConversationController(
     fun offerCard(): String? {
         val current = state ?: return null
         if (current.offered) {
-            notice = "本机公钥名片已领取，不能再次显示或复制。"
+            notice = tr("本机公钥名片已领取，不能再次显示或复制。")
             return null
         }
         val next = PrivatePairState(current.local, current.remote, true, current.confirmed)
         if (!vault.save(next)) {
-            error = "无法保存公钥名片状态。"
+            error = tr("无法保存公钥名片状态。")
             return null
         }
         state = next
@@ -305,30 +306,30 @@ internal class PrivateConversationController(
         val current = state ?: return
         val raw = importing.trim()
         if (raw.isEmpty()) {
-            error = "请粘贴对方发送的公钥名片。"
+            error = tr("请粘贴对方发送的公钥名片。")
             return
         }
         val card = try {
             PrivateCard.parse(raw, from = peer, to = account)
         } catch (failure: PrivateCodecException) {
-            error = "此名片无效、不是该联系人签发给你的名片，或无法保存。"
+            error = tr("此名片无效、不是该联系人签发给你的名片，或无法保存。")
             return
         }
         try {
             PrivatePair(current.local, card)
         } catch (failure: Exception) {
-            error = "此名片与本机会话不匹配。"
+            error = tr("此名片与本机会话不匹配。")
             return
         }
         val next = PrivatePairState(current.local, card, current.offered, false)
         if (!vault.save(next)) {
-            error = "无法保存对方名片。"
+            error = tr("无法保存对方名片。")
             return
         }
         state = next
         importing = ""
         fingerprintChecked = false
-        notice = "已导入对方名片，请线下核对完整指纹。"
+        notice = tr("已导入对方名片，请线下核对完整指纹。")
     }
 
     /** 启用私密会话：要求名片已领取、对方名片已导入且指纹已核对。 */
@@ -336,32 +337,32 @@ internal class PrivateConversationController(
         val current = state ?: return
         val remote = current.remote
         if (remote == null) {
-            error = "尚未导入对方公钥名片。"
+            error = tr("尚未导入对方公钥名片。")
             return
         }
         if (!current.offered) {
-            error = "本机公钥名片尚未领取，对方无法完成配对。"
+            error = tr("本机公钥名片尚未领取，对方无法完成配对。")
             return
         }
         if (!fingerprintChecked) {
-            error = "请先通过线下渠道核对完整指纹。"
+            error = tr("请先通过线下渠道核对完整指纹。")
             return
         }
         val candidate = try {
             PrivatePair(current.local, remote)
         } catch (failure: Exception) {
-            error = "双方名片无法组成配对。"
+            error = tr("双方名片无法组成配对。")
             return
         }
         val next = PrivatePairState(current.local, remote, true, true)
         if (!vault.save(next)) {
-            error = "无法保存配对状态。"
+            error = tr("无法保存配对状态。")
             return
         }
         state = next
         records = vault.records()
-        notice = "私密会话已启用。"
-        if (candidate.digest.isEmpty()) error = "配对摘要计算失败。"
+        notice = tr("私密会话已启用。")
+        if (candidate.digest.isEmpty()) error = tr("配对摘要计算失败。")
     }
 
     /** 重置本机配对：删除私钥与配对文件，密文记录保留。 */
@@ -369,21 +370,21 @@ internal class PrivateConversationController(
         if (identity == null) return
         keyStore.deleteKey()
         if (!vault.reset()) {
-            error = "本机清理尚未完成，请稍后重试。"
+            error = tr("本机清理尚未完成，请稍后重试。")
             return
         }
         identity = null
         state = null
         records = emptyList()
         preview = null
-        notice = "已重置。下次解锁时生成新凭据。"
+        notice = tr("已重置。下次解锁时生成新凭据。")
     }
 
     // ---------------------------------------------------------------- 记录
 
     fun deleteRecord(record: PrivateRecord) {
         if (!vault.delete(record)) {
-            error = "未能删除本机密文。"
+            error = tr("未能删除本机密文。")
             return
         }
         if (preview?.record?.id == record.id) preview = null
@@ -395,7 +396,7 @@ internal class PrivateConversationController(
         val current = identity ?: return
         val pair = pair ?: return
         val bytes = vault.bytes(record) ?: run {
-            error = "本机密文缺失或校验失败。"
+            error = tr("本机密文缺失或校验失败。")
             return
         }
         val opened = try {
@@ -430,10 +431,10 @@ internal class PrivateConversationController(
         if (text.isBlank()) return
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size > PrivateMessageCodec.MAX_TEXT_BYTES) {
-            error = "文字超过 64KB，请改用文件发送。"
+            error = tr("文字超过 64KB，请改用文件发送。")
             return
         }
-        send(PrivateKind.TEXT, "文字.txt", bytes)
+        send(PrivateKind.TEXT, tr("文字.txt"), bytes)
     }
 
     /** 发送一段二进制内容（文件 / 图片 / 语音等）。 */
@@ -441,7 +442,7 @@ internal class PrivateConversationController(
         val current = identity ?: return
         val pair = pair ?: return
         if (cutoff != null || busy || bytes.isEmpty() || bytes.size > PrivateMessageCodec.MAX_PAYLOAD) {
-            error = "单条内容上限 15MB，或当前不可发送。"
+            error = tr("单条内容上限 15MB，或当前不可发送。")
             return
         }
         val valid = try {
@@ -450,7 +451,7 @@ internal class PrivateConversationController(
             false
         }
         if (!valid) {
-            error = "文件名不受支持。"
+            error = tr("文件名不受支持。")
             return
         }
         val id = UUID.randomUUID()
@@ -464,7 +465,7 @@ internal class PrivateConversationController(
                 }
                 val filename = PrivateMessageCodec.filename(id)
                 if (!vault.retain(envelope, id, true, System.currentTimeMillis() / 1000)) {
-                    error = "未能保存本机密文，未发送。"
+                    error = tr("未能保存本机密文，未发送。")
                     return@launch
                 }
                 records = vault.records()
@@ -476,7 +477,7 @@ internal class PrivateConversationController(
                 } catch (failure: Exception) {
                     false
                 }
-                notice = if (sent) "加密文件已提交。" else "未确认送达。已保留相同密文；可稍后重试。"
+                notice = if (sent) tr("加密文件已提交。") else tr("未确认送达。已保留相同密文；可稍后重试。")
             } finally {
                 withContext(NonCancellable) { busy = false }
             }
@@ -490,19 +491,19 @@ internal class PrivateConversationController(
         if (busy) return
         val wrapped = vault.wrappedKey()
         if (wrapped == null) {
-            error = "本机没有配对凭据，无需销毁；可直接返回普通模式。"
+            error = tr("本机没有配对凭据，无需销毁；可直接返回普通模式。")
             return
         }
         val cipher = keyStore.decryptCipher(wrapped)
         if (cipher == null) {
-            error = "本机私钥已失效；请先重置配对。"
+            error = tr("本机私钥已失效；请先重置配对。")
             return
         }
         busy = true
         PrivateBiometrics.authenticate(
             activity,
-            title = "销毁此联系人的私密会话",
-            subtitle = "需要强生物识别。完成后返回普通模式。",
+            title = tr("销毁此联系人的私密会话"),
+            subtitle = tr("需要强生物识别。完成后返回普通模式。"),
             cipher = cipher,
             onSuccess = { _ ->
                 val cutoff = vault.beginDestruction()
@@ -513,12 +514,12 @@ internal class PrivateConversationController(
                             if (vault.finishDestruction()) {
                                 keyStore.deleteKey()
                                 refresh()
-                                notice = "已销毁本机私密会话，返回普通模式。"
+                                notice = tr("已销毁本机私密会话，返回普通模式。")
                             } else {
-                                error = "本机清理尚未完成，内容保持锁定。请稍后验证生物识别并继续销毁。"
+                                error = tr("本机清理尚未完成，内容保持锁定。请稍后验证生物识别并继续销毁。")
                             }
                         } else {
-                            error = "本机清理尚未完成，内容保持锁定。请稍后验证生物识别并继续销毁。"
+                            error = tr("本机清理尚未完成，内容保持锁定。请稍后验证生物识别并继续销毁。")
                         }
                     } finally {
                         withContext(NonCancellable) { busy = false }

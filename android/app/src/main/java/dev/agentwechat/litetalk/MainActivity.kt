@@ -58,6 +58,8 @@ import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.i18n.tr
+import dev.agentwechat.litetalk.i18n.AppLocale
 
 /** 登录入口；有已保存账号时直接进入五栏 [WorkspaceShell]（原生的开发者自检已移到设置标签）。 */
 class MainActivity : FragmentActivity() {
@@ -69,6 +71,8 @@ class MainActivity : FragmentActivity() {
         consumeThread(intent)
         addOnNewIntentListener { incoming -> consumeThread(incoming) }
         enableEdgeToEdge()
+        // 启动时先应用已保存的语言，首帧就按该语言显示（默认跟随系统语言中的中文）。
+        AppLocale.select(AppPreferences(this).language())
         setContent {
             PyTheme {
                 HomeScreen(pendingThread = pendingThread, onThreadHandled = { pendingThread = null })
@@ -191,13 +195,13 @@ private fun LoginLanding(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = "小而美",
+                text = tr("小而美"),
                 style = type.largeTitle,
                 color = colors.primaryText,
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = "已保存账号",
+                text = tr("已保存账号"),
                 style = type.footnote,
                 color = colors.accent,
                 maxLines = 1,
@@ -209,7 +213,7 @@ private fun LoginLanding(
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             )
             Text(
-                text = "设置",
+                text = tr("设置"),
                 style = type.footnote,
                 color = colors.secondaryText,
                 maxLines = 1,
@@ -222,7 +226,7 @@ private fun LoginLanding(
             )
         }
         Text(
-            "扫码添加账号，使用与 iOS 共享的 Rust 协议核心。",
+            tr("扫码添加账号，使用与 iOS 共享的 Rust 协议核心。"),
             style = type.subheadline,
             color = colors.secondaryText,
         )
@@ -246,7 +250,7 @@ private fun LoginLanding(
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    text = "返回当前账号：${selected.account}",
+                    text = tr("返回当前账号：{0}", selected.account),
                     style = type.subheadline,
                     color = colors.accent,
                     maxLines = 1,
@@ -266,7 +270,7 @@ private fun LoginLanding(
 
         Spacer(Modifier.height(4.dp))
         Text(
-            "合规提示：这是第三方微信客户端，使用非官方协议，存在账号风险；不要公开发布。",
+            tr("合规提示：这是第三方微信客户端，使用非官方协议，存在账号风险；不要公开发布。"),
             style = type.caption,
             color = colors.tertiaryText,
             textAlign = TextAlign.Start,

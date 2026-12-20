@@ -1,6 +1,7 @@
 package dev.agentwechat.litetalk.stickers
 
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 表情面板与宿主（InboxController）之间的唯一通道：面板只发意图，宿主负责
@@ -40,8 +41,8 @@ internal object StickerMedia {
     val EDGES = listOf(160, 240, 320, 512)
 
     fun sizeReason(bytes: ByteArray): String? {
-        if (bytes.isEmpty()) return "表情为空。"
-        if (bytes.size > MAX_SEND_BYTES) return "表情超过 16 MiB 上限。"
+        if (bytes.isEmpty()) return tr("表情为空。")
+        if (bytes.size > MAX_SEND_BYTES) return tr("表情超过 16 MiB 上限。")
         return null
     }
 

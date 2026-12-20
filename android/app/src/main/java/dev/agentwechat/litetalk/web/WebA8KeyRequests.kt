@@ -1,6 +1,7 @@
 package dev.agentwechat.litetalk.web
 
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 internal data class WebHeader(val name: String, val value: String)
 
@@ -22,7 +23,7 @@ internal data class WebResolution(
     val officialAccount: String? get() = username?.takeIf { actionCode == 3 && it.isNotEmpty() }
     val headerMap: Map<String, String> get() = httpHeaders.associate { it.name to it.value }
     val authorizedHosts: Set<String> get() = setOfNotNull(WebPolicy.hostOf(resolvedURL))
-    val authStatusText: String get() = if (authenticated) "已使用当前微信身份" else "未获得微信身份${if (cgiName.isEmpty()) "" else "（$cgiName）"}"
+    val authStatusText: String get() = if (authenticated) tr("已使用当前微信身份") else tr("未获得微信身份{0}", if (cgiName.isEmpty()) "" else "（$cgiName）")
 }
 
 /**

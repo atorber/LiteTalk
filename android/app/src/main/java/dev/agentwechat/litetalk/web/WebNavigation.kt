@@ -1,6 +1,7 @@
 package dev.agentwechat.litetalk.web
 
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** What the host does with a navigation the WebView is about to perform. */
 internal sealed interface WebDecision {
@@ -49,8 +50,8 @@ internal fun classifyCustomScheme(url: String): WebCustomScheme? {
     return when (scheme) {
         "tel", "mailto", "sms" -> WebCustomScheme.AskExternal(url)
         "weixin" -> when {
-            url.startsWith("weixin://profile/") -> WebCustomScheme.Notice("公众号主页入口尚待接入（${url.removePrefix("weixin://profile/").take(64)}）")
-            else -> WebCustomScheme.Notice("小程序/微信跳转尚待接入")
+            url.startsWith("weixin://profile/") -> WebCustomScheme.Notice(tr("公众号主页入口尚待接入（{0}）", url.removePrefix("weixin://profile/").take(64)))
+            else -> WebCustomScheme.Notice(tr("小程序/微信跳转尚待接入"))
         }
         else -> null
     }

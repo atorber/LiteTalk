@@ -2,6 +2,7 @@ package dev.agentwechat.litetalk.moments
 
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 朋友圈发表回执（Rust moments_publish_outcome 信封）：
@@ -66,17 +67,17 @@ internal object MomentsPublish {
 
     /** 正文：≤16 KiB，只允许制表/换行/回车这三个控制字符（Rust 同一规则）。 */
     fun contentProblem(text: String): String? {
-        if (text.toByteArray().size > MAX_CONTENT_BYTES) return "正文超出 16384 字节上限。"
+        if (text.toByteArray().size > MAX_CONTENT_BYTES) return tr("正文超出 16384 字节上限。")
         if (text.any { it.isISOControl() && it.code != 9 && it.code != 10 && it.code != 13 }) {
-            return "正文包含不支持的控制字符。"
+            return tr("正文包含不支持的控制字符。")
         }
         return null
     }
 
     /** 图片：4 B..4 MiB，JPEG（FFD8FF 开头、FFD9 结尾）；Rust 拒绝任何非 JPEG 字节。 */
     fun imageProblem(jpeg: ByteArray): String? {
-        if (jpeg.size !in 4..MAX_IMAGE_BYTES) return "图片大小不在可发表范围（4 字节–4 MiB）。"
-        if (!isJpeg(jpeg)) return "图片必须重新编码为 JPEG 后才能发表。"
+        if (jpeg.size !in 4..MAX_IMAGE_BYTES) return tr("图片大小不在可发表范围（4 字节–4 MiB）。")
+        if (!isJpeg(jpeg)) return tr("图片必须重新编码为 JPEG 后才能发表。")
         return null
     }
 
@@ -86,12 +87,12 @@ internal object MomentsPublish {
 
     /** 视频：movie 为 MP4（ftyp）、>12 字节、≤16 MiB；封面 JPEG 4–192 KiB；时长 1..120 秒。 */
     fun videoProblem(movie: ByteArray, poster: ByteArray, seconds: Long): String? {
-        if (movie.size <= 12) return "视频文件为空或不完整。"
-        if (movie.size > MAX_VIDEO_BYTES) return "视频超出 16 MiB 上限，请剪辑后再发表。"
-        if (!isMp4(movie)) return "只支持 MP4 视频。"
-        if (poster.size !in MIN_POSTER_BYTES..MAX_POSTER_BYTES) return "视频封面不可用，请换一个视频。"
-        if (!isJpeg(poster)) return "视频封面必须是 JPEG。"
-        if (seconds !in 1..MAX_VIDEO_SECONDS.toLong()) return "视频需在 1–120 秒之间。"
+        if (movie.size <= 12) return tr("视频文件为空或不完整。")
+        if (movie.size > MAX_VIDEO_BYTES) return tr("视频超出 16 MiB 上限，请剪辑后再发表。")
+        if (!isMp4(movie)) return tr("只支持 MP4 视频。")
+        if (poster.size !in MIN_POSTER_BYTES..MAX_POSTER_BYTES) return tr("视频封面不可用，请换一个视频。")
+        if (!isJpeg(poster)) return tr("视频封面必须是 JPEG。")
+        if (seconds !in 1..MAX_VIDEO_SECONDS.toLong()) return tr("视频需在 1–120 秒之间。")
         return null
     }
 
@@ -108,14 +109,14 @@ internal object MomentsPublish {
     ): String? {
         when (visibility) {
             "friends", "only_me" -> Unit
-            "visible_to" -> if (visibleUsers.isEmpty()) return "部分可见需要至少选择一位联系人。"
-            "hidden_from" -> if (hiddenUsers.isEmpty()) return "不给谁看需要至少选择一位联系人。"
-            else -> return "未知的可见范围。"
+            "visible_to" -> if (visibleUsers.isEmpty()) return tr("部分可见需要至少选择一位联系人。")
+            "hidden_from" -> if (hiddenUsers.isEmpty()) return tr("不给谁看需要至少选择一位联系人。")
+            else -> return tr("未知的可见范围。")
         }
-        if (visibleUsers.size > MAX_VISIBLE_USERS) return "可见联系人数超出上限。"
-        if (hiddenUsers.size > MAX_HIDDEN_USERS) return "不可见联系人数超出上限。"
-        if (remindUsers.size > MAX_REMIND_USERS) return "提醒人数超出上限。"
-        if (visibility == "only_me" && remindUsers.isNotEmpty()) return "仅自己可见时不能提醒他人。"
+        if (visibleUsers.size > MAX_VISIBLE_USERS) return tr("可见联系人数超出上限。")
+        if (hiddenUsers.size > MAX_HIDDEN_USERS) return tr("不可见联系人数超出上限。")
+        if (remindUsers.size > MAX_REMIND_USERS) return tr("提醒人数超出上限。")
+        if (visibility == "only_me" && remindUsers.isNotEmpty()) return tr("仅自己可见时不能提醒他人。")
         return null
     }
 
@@ -145,12 +146,12 @@ internal object MomentsPublish {
         remindUsers: List<String> = emptyList(),
         platformContext: JSONObject? = null,
     ): JSONObject {
-        require(OPERATION.matches(operation)) { "operation 必须是规范 UUID" }
-        require(createdAt in 1L..0xffff_ffffL) { "createdAt 超出 u32 范围" }
-        require(mediaKind in listOf("none", "images", "video")) { "mediaKind 不在本实现范围" }
-        if (mediaKind == "none") require(content.isNotBlank()) { "纯文字动态需要非空正文" }
-        if (mediaKind == "images") require(imageCount in 1..MAX_IMAGES) { "图片数量必须在 1..9" }
-        if (mediaKind == "video") require(videoSeconds in 1..MAX_VIDEO_SECONDS.toLong()) { "视频时长非法" }
+        require(OPERATION.matches(operation)) { tr("operation 必须是规范 UUID") }
+        require(createdAt in 1L..0xffff_ffffL) { tr("createdAt 超出 u32 范围") }
+        require(mediaKind in listOf("none", "images", "video")) { tr("mediaKind 不在本实现范围") }
+        if (mediaKind == "none") require(content.isNotBlank()) { tr("纯文字动态需要非空正文") }
+        if (mediaKind == "images") require(imageCount in 1..MAX_IMAGES) { tr("图片数量必须在 1..9") }
+        if (mediaKind == "video") require(videoSeconds in 1..MAX_VIDEO_SECONDS.toLong()) { tr("视频时长非法") }
         fun users(values: List<String>) = JSONArray().also { array ->
             values.distinct().sorted().forEach { array.put(it) }
         }
@@ -189,23 +190,23 @@ internal object MomentsPublish {
      * rejected/not_submitted 必须没有 postId。任何不符都抛异常——调用方据此进入「结果未知」。
      */
     fun outcome(reply: JSONObject, account: String, operation: String): MomentsPublishOutcome {
-        require(reply.optString("kind") == "moments_publish_outcome") { "回执 kind 不匹配" }
-        require(reply.optString("account") == account) { "回执账号不匹配" }
+        require(reply.optString("kind") == "moments_publish_outcome") { tr("回执 kind 不匹配") }
+        require(reply.optString("account") == account) { tr("回执账号不匹配") }
         val node = reply.optJSONObject("momentsPublishOutcome")
-            ?: throw IllegalArgumentException("回执缺少 momentsPublishOutcome")
-        require(node.getString("operation") == operation) { "回执 operation 不匹配" }
+            ?: throw IllegalArgumentException(tr("回执缺少 momentsPublishOutcome"))
+        require(node.getString("operation") == operation) { tr("回执 operation 不匹配") }
         val status = node.getString("status")
         require(status in listOf("accepted", "accepted_sync_pending", "rejected", "not_submitted", "needs_review")) {
-            "未知的发表状态：" + status
+            tr("未知的发表状态：") + status
         }
         val postID = if (node.isNull("postId")) null else node.getString("postId")
         val moments = if (node.isNull("moments")) null else node.getJSONObject("moments")
         val momentPost = if (node.isNull("momentPost")) null else node.getJSONObject("momentPost")
         if (status == "accepted" || status == "accepted_sync_pending") {
-            require(canonicalPostID(postID)) { "已发表的回执缺少规范 postId" }
-            require(momentPost != null) { "已发表的回执缺少 momentPost" }
+            require(canonicalPostID(postID)) { tr("已发表的回执缺少规范 postId") }
+            require(momentPost != null) { tr("已发表的回执缺少 momentPost") }
         } else {
-            require(postID == null && momentPost == null) { "未发表的回执不应带 postId" }
+            require(postID == null && momentPost == null) { tr("未发表的回执不应带 postId") }
         }
         return MomentsPublishOutcome(
             operation = operation,
@@ -223,52 +224,52 @@ internal object MomentsPublish {
     fun keepsRecord(outcome: MomentsPublishOutcome): Boolean = !outcome.clearsDraft
 
     fun statusLabel(status: String): String = when (status) {
-        "accepted" -> "已发表"
-        "accepted_sync_pending" -> "已发表，等待同步"
-        "rejected" -> "服务端拒绝"
-        "not_submitted" -> "未提交"
-        else -> "结果未知"
+        "accepted" -> tr("已发表")
+        "accepted_sync_pending" -> tr("已发表，等待同步")
+        "rejected" -> tr("服务端拒绝")
+        "not_submitted" -> tr("未提交")
+        else -> tr("结果未知")
     }
 
     /** 回执 → 面向用户的结果说明（与 iOS MomentsModel 文案同义）。 */
     fun outcomeLabel(outcome: MomentsPublishOutcome): String = when (outcome.status) {
-        "accepted" -> "朋友圈已发布。"
-        "accepted_sync_pending" -> "微信已接受发布，正在同步状态……"
+        "accepted" -> tr("朋友圈已发布。")
+        "accepted_sync_pending" -> tr("微信已接受发布，正在同步状态……")
         "rejected" -> when (outcome.reason) {
-            "media_upload_rejected" -> "微信拒绝了媒体上传，未发送动态发布请求。"
-            "service_rejected" -> "服务端拒绝本次发布" +
-                (outcome.code?.let { "（错误码 " + it + "）" } ?: "") + "；不会自动重发。"
-            else -> "发布被拒绝；不会自动重发。"
+            "media_upload_rejected" -> tr("微信拒绝了媒体上传，未发送动态发布请求。")
+            "service_rejected" -> tr("服务端拒绝本次发布") +
+                (outcome.code?.let { tr("（错误码 ") + it + "）" } ?: "") + tr("；不会自动重发。")
+            else -> tr("发布被拒绝；不会自动重发。")
         }
         "needs_review" -> when (outcome.reason) {
-            "media_upload_uncertain" -> "媒体上传结果未知，未发送动态发布请求。请先核对，避免重复上传。"
-            else -> "未取得明确发布回执，请在官方微信核对。不会自动重发。"
+            "media_upload_uncertain" -> tr("媒体上传结果未知，未发送动态发布请求。请先核对，避免重复上传。")
+            else -> tr("未取得明确发布回执，请在官方微信核对。不会自动重发。")
         }
         else -> notSubmittedLabel(outcome.reason)
     }
 
     fun notSubmittedLabel(reason: String?): String = when (reason) {
-        null, "" -> "未提交；草稿已保留。"
-        "account_mismatch" -> "未提交：当前账号与会话不一致。"
-        "account_ended" -> "未提交：会话已结束，请重新登录。"
-        "scope_ended", "cancelled" -> "未提交：前台会话或操作已取消。"
-        "busy" -> "未提交：上一条发表仍在处理中。"
-        "clock_unavailable" -> "未提交：设备时间异常，请校准时间后再发表。"
-        "stale_or_invalid_intent" -> "未提交：这次发表的记录已失效（可能已提交过），请确认结果后再试。"
-        "invalid_visibility" -> "未提交：可见范围不合法，请重新选择。"
-        "invalid_location" -> "未提交：位置信息不合法。"
-        "invalid_content" -> "未提交：正文超出上限或包含不支持的字符。"
-        "invalid_media_payload" -> "未提交：媒体文件不符合要求，请重新选择。"
-        "unsupported_mixed_media" -> "未提交：不支持同一条动态同时混发图片和视频。"
-        "invalid_share_card" -> "未提交：分享卡片信息不完整或链接格式无效。"
-        "platform_report_unavailable" -> "未提交：当前构建缺少平台报告数据，已阻止发送。"
-        "upload_config_unavailable" -> "未提交：当前构建缺少 SNS 上传公钥配置，已阻止发送。"
-        "invalid_video_config", "video_config_unavailable" -> "未提交：当前构建缺少视频多规格配置，已阻止发送。"
-        "cdn_config_unavailable" -> "未提交：未能取得当前账号的朋友圈上传配置。"
-        "media_upload_failed" -> "未提交：媒体上传未完成，未发送动态发布请求。"
-        "favorite_unavailable", "favorite_changed" -> "未提交：收藏笔记已变更或暂不可读。"
-        "submission_precondition_failed" -> "未提交：会话前置条件不满足。"
-        "authorization_ended" -> "未提交：授权已失效，请重新登录。"
-        else -> "未提交（" + reason + "）；草稿已保留。"
+        null, "" -> tr("未提交；草稿已保留。")
+        "account_mismatch" -> tr("未提交：当前账号与会话不一致。")
+        "account_ended" -> tr("未提交：会话已结束，请重新登录。")
+        "scope_ended", "cancelled" -> tr("未提交：前台会话或操作已取消。")
+        "busy" -> tr("未提交：上一条发表仍在处理中。")
+        "clock_unavailable" -> tr("未提交：设备时间异常，请校准时间后再发表。")
+        "stale_or_invalid_intent" -> tr("未提交：这次发表的记录已失效（可能已提交过），请确认结果后再试。")
+        "invalid_visibility" -> tr("未提交：可见范围不合法，请重新选择。")
+        "invalid_location" -> tr("未提交：位置信息不合法。")
+        "invalid_content" -> tr("未提交：正文超出上限或包含不支持的字符。")
+        "invalid_media_payload" -> tr("未提交：媒体文件不符合要求，请重新选择。")
+        "unsupported_mixed_media" -> tr("未提交：不支持同一条动态同时混发图片和视频。")
+        "invalid_share_card" -> tr("未提交：分享卡片信息不完整或链接格式无效。")
+        "platform_report_unavailable" -> tr("未提交：当前构建缺少平台报告数据，已阻止发送。")
+        "upload_config_unavailable" -> tr("未提交：当前构建缺少 SNS 上传公钥配置，已阻止发送。")
+        "invalid_video_config", "video_config_unavailable" -> tr("未提交：当前构建缺少视频多规格配置，已阻止发送。")
+        "cdn_config_unavailable" -> tr("未提交：未能取得当前账号的朋友圈上传配置。")
+        "media_upload_failed" -> tr("未提交：媒体上传未完成，未发送动态发布请求。")
+        "favorite_unavailable", "favorite_changed" -> tr("未提交：收藏笔记已变更或暂不可读。")
+        "submission_precondition_failed" -> tr("未提交：会话前置条件不满足。")
+        "authorization_ended" -> tr("未提交：授权已失效，请重新登录。")
+        else -> tr("未提交（") + reason + tr("）；草稿已保留。")
     }
 }

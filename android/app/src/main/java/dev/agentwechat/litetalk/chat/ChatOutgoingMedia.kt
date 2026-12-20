@@ -15,6 +15,7 @@ import java.io.InputStream
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 媒体准备结果：Picture/Video/File 携带可直接提交的二进制，Failed 携带用户可读原因。 */
 internal sealed interface MediaReady {
@@ -45,7 +46,7 @@ internal object ChatOutgoingMedia {
             resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            return@withContext MediaReady.Failed("无法读取图片。")
+            return@withContext MediaReady.Failed(tr("无法读取图片。"))
         }
         // 先按 2 的幂降采样，避免为超大原图一次性分配整块位图。
         var sample = 1
@@ -53,7 +54,7 @@ internal object ChatOutgoingMedia {
         val decode = BitmapFactory.Options().apply { inSampleSize = sample }
         val bitmap = runCatching {
             resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decode) }
-        }.getOrNull() ?: return@withContext MediaReady.Failed("无法解码图片。")
+        }.getOrNull() ?: return@withContext MediaReady.Failed(tr("无法解码图片。"))
         var candidate = bitmap
         for ((maxEdge, quality) in pictureLadder) {
             candidate = scaleToLongEdge(candidate, maxEdge)
@@ -62,26 +63,26 @@ internal object ChatOutgoingMedia {
                 return@withContext MediaReady.Picture(jpeg)
             }
         }
-        return@withContext MediaReady.Failed("图片过大，无法压缩到可发送大小。")
+        return@withContext MediaReady.Failed(tr("图片过大，无法压缩到可发送大小。"))
     }
 
     /** 视频：只读不转码——超限/非 MP4 直接给出原因；封面取 0 秒帧。 */
     suspend fun prepareVideo(context: Context, uri: Uri): MediaReady = withContext(Dispatchers.IO) {
         val movie = runCatching {
             context.contentResolver.openInputStream(uri)?.use { readBytesCapped(it, MediaSendRequests.MAX_VIDEO_BYTES) }
-        }.getOrNull() ?: return@withContext MediaReady.Failed("无法读取视频。")
+        }.getOrNull() ?: return@withContext MediaReady.Failed(tr("无法读取视频。"))
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(context, uri)
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
-            if (durationMs <= 0) return@withContext MediaReady.Failed("无法读取视频时长。")
+            if (durationMs <= 0) return@withContext MediaReady.Failed(tr("无法读取视频时长。"))
             val seconds = ((durationMs + 999) / 1000).toInt()
             if (seconds > MediaSendRequests.MAX_VIDEO_SECONDS) {
-                return@withContext MediaReady.Failed("视频最长 ${MediaSendRequests.MAX_VIDEO_SECONDS} 秒，请剪辑后再发送。")
+                return@withContext MediaReady.Failed(tr("视频最长 {0} 秒，请剪辑后再发送。", MediaSendRequests.MAX_VIDEO_SECONDS))
             }
             val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: return@withContext MediaReady.Failed("无法读取视频画面。")
+                ?: return@withContext MediaReady.Failed(tr("无法读取视频画面。"))
             val poster = encodePoster(frame)
             val clamped = seconds.coerceIn(1, MediaSendRequests.MAX_VIDEO_SECONDS)
             when (val reason = MediaSendRequests.videoBytesReason(movie, poster, clamped)) {
@@ -94,10 +95,10 @@ internal object ChatOutgoingMedia {
     }
 
     suspend fun prepareFile(resolver: ContentResolver, uri: Uri): MediaReady = withContext(Dispatchers.IO) {
-        val name = displayName(resolver, uri) ?: return@withContext MediaReady.Failed("无法读取文件信息。")
+        val name = displayName(resolver, uri) ?: return@withContext MediaReady.Failed(tr("无法读取文件信息。"))
         val bytes = runCatching {
             resolver.openInputStream(uri)?.use { readBytesCapped(it, MediaSendRequests.MAX_FILE_BYTES) }
-        }.getOrNull() ?: return@withContext MediaReady.Failed("无法读取文件。")
+        }.getOrNull() ?: return@withContext MediaReady.Failed(tr("无法读取文件。"))
         when (val reason = MediaSendRequests.fileBytesReason(bytes, name)) {
             null -> MediaReady.File(name, bytes)
             else -> MediaReady.Failed(reason)
@@ -184,7 +185,7 @@ internal class VoiceCapture {
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
             )
-            if (minBuffer <= 0) return "无法初始化录音设备。"
+            if (minBuffer <= 0) return tr("无法初始化录音设备。")
             val record = runCatching {
                 AudioRecord(
                     MediaRecorder.AudioSource.MIC,
@@ -193,10 +194,10 @@ internal class VoiceCapture {
                     AudioFormat.ENCODING_PCM_16BIT,
                     minBuffer * 2,
                 )
-            }.getOrNull() ?: return "无法初始化录音设备，请检查麦克风权限。"
+            }.getOrNull() ?: return tr("无法初始化录音设备，请检查麦克风权限。")
             if (record.state != AudioRecord.STATE_INITIALIZED) {
                 record.release()
-                return "无法初始化录音设备，请检查麦克风权限。"
+                return tr("无法初始化录音设备，请检查麦克风权限。")
             }
             recorder = record
             stopping = false

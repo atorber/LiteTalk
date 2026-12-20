@@ -36,6 +36,7 @@ import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PyTheme
 import java.text.DateFormat
 import java.util.Date
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 朋友圈互动收件箱：由本地台账驱动，不在打开时发任何网络请求（除已有的 moments_sync 之外）。
@@ -56,11 +57,11 @@ internal fun MomentsInteractionsScreen(
     val type = PyTheme.type
     Column(modifier.fillMaxSize()) {
         PyInlineTopBar(
-            title = "互动消息",
+            title = tr("互动消息"),
             onBack = onBack,
             actions = {
                 TextButton(onClick = onMarkAllRead, enabled = !markingRead && state.hasUnread) {
-                    Text(if (markingRead) "同步中…" else "全部已读", style = type.body, color = colors.accent)
+                    Text(if (markingRead) tr("同步中…") else tr("全部已读"), style = type.body, color = colors.accent)
                 }
             },
         )
@@ -72,8 +73,8 @@ internal fun MomentsInteractionsScreen(
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 PyEmptyState(
                     icon = PyIcons.moments,
-                    title = "还没有互动消息",
-                    description = "赞、评论和提到你的内容会在同步朋友圈后汇总到这里。",
+                    title = tr("还没有互动消息"),
+                    description = tr("赞、评论和提到你的内容会在同步朋友圈后汇总到这里。"),
                 )
             }
             return@Column
@@ -82,7 +83,7 @@ internal fun MomentsInteractionsScreen(
             item {
                 PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
                     MomentActionRow(
-                        title = "清空本机互动记录",
+                        title = tr("清空本机互动记录"),
                         onClick = onClear,
                         icon = PyIcons.delete,
                         chevron = false,
@@ -146,7 +147,7 @@ private fun InteractionRow(
                     overflow = TextOverflow.Ellipsis)
             }
             if (!interaction.refContent.isNullOrBlank()) {
-                Text("原内容：${interaction.refContent}", style = type.footnote, color = colors.tertiaryText,
+                Text(tr("原内容：{0}", interaction.refContent), style = type.footnote, color = colors.tertiaryText,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -166,15 +167,15 @@ private fun InteractionRow(
 /** 互动类型文案；[MomentsInteractionsModel.Interaction.category] 是服务端给的标准分类。 */
 internal fun interactionSummary(interaction: MomentsInteractionsModel.Interaction): String =
     when (interaction.category) {
-        "like" -> "赞了你的朋友圈"
-        "comment" -> "评论了你的朋友圈"
-        "mention" -> "在朋友圈提到了你"
+        "like" -> tr("赞了你的朋友圈")
+        "comment" -> tr("评论了你的朋友圈")
+        "mention" -> tr("在朋友圈提到了你")
         else -> when (interaction.kind) {
-            1 -> "赞了你的朋友圈"
-            2 -> "评论了你的朋友圈"
-            else -> "与你互动"
+            1 -> tr("赞了你的朋友圈")
+            2 -> tr("评论了你的朋友圈")
+            else -> tr("与你互动")
         }
     }
 
-private fun interactionDate(seconds: Long): String = if (seconds <= 0) "时间未知" else
+private fun interactionDate(seconds: Long): String = if (seconds <= 0) tr("时间未知") else
     DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(seconds * 1000))

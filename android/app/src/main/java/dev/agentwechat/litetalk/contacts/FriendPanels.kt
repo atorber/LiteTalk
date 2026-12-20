@@ -41,6 +41,7 @@ import dev.agentwechat.litetalk.pyui.PyTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 「添加朋友」面板：discover_friend 搜索 + 选中候选 → 填验证消息发送 send_friend_request。
@@ -69,7 +70,7 @@ internal fun FriendAddPanel(
 
     LaunchedEffect(selected?.peer) {
         if (selected != null) {
-            submitGreeting = "你好，请求添加你为朋友"
+            submitGreeting = tr("你好，请求添加你为朋友")
             submitOutcome = null
             busyNote = null
         }
@@ -101,7 +102,7 @@ internal fun FriendAddPanel(
         if (candidate.reference.isNullOrBlank()) return
         if (FriendRequests.greetingProblem(greeting) != null) return
         if (ledger.blocked(candidate.peer)) {
-            busyNote = "这个账号已有待确认的申请记录，不能重复发起。"
+            busyNote = tr("这个账号已有待确认的申请记录，不能重复发起。")
             return
         }
         val operation = FriendRequests.newOperation()
@@ -114,7 +115,7 @@ internal fun FriendAddPanel(
             greeting = greeting.take(200),
         )
         if (!ledger.begin(record)) {
-            busyNote = "无法记录本次申请，已停止提交。"
+            busyNote = tr("无法记录本次申请，已停止提交。")
             return
         }
         submitting = true
@@ -147,11 +148,11 @@ internal fun FriendAddPanel(
     BackHandler(onBack = { if (selected != null) selected = null else onClose() })
     Column(modifier.fillMaxSize()) {
         if (selected == null) {
-            PyInlineTopBar(title = "添加朋友", onBack = onClose)
+            PyInlineTopBar(title = tr("添加朋友"), onBack = onClose)
             PySearchField(
                 value = query,
                 onValueChange = { if (it.length <= 512) query = it },
-                placeholder = "微信号 / 手机号",
+                placeholder = tr("微信号 / 手机号"),
                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
                 onSubmit = ::doSearch,
             )
@@ -165,13 +166,13 @@ internal fun FriendAddPanel(
                 if (searching) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CircularProgressIndicator(Modifier.width(18.dp))
-                        Text("正在查找账号…", style = type.footnote, color = colors.secondaryText)
+                        Text(tr("正在查找账号…"), style = type.footnote, color = colors.secondaryText)
                     }
                 }
-                notFound?.let { Text("未找到：" + it + "，请检查微信号或手机号。", style = type.footnote, color = colors.secondaryText) }
+                notFound?.let { Text(tr("未找到：") + it + tr("，请检查微信号或手机号。"), style = type.footnote, color = colors.secondaryText) }
                 discovery?.let { found ->
                     val items = found.candidates
-                    Text("查找结果（" + items.size + "）", style = type.caption, color = colors.secondaryText, modifier = Modifier.padding(vertical = 8.dp))
+                    Text(tr("查找结果（") + items.size + "）", style = type.caption, color = colors.secondaryText, modifier = Modifier.padding(vertical = 8.dp))
                     PyGroupedCard {
                         items.forEachIndexed { index, item ->
                             if (index > 0) PyRowDivider()
@@ -182,8 +183,8 @@ internal fun FriendAddPanel(
                 if (!searching && discovery == null && notFound == null) {
                     PyEmptyState(
                         icon = PyIcons.contacts,
-                        title = "输入微信号或手机号查找",
-                        description = "只搜索本账号可见的公开信息。",
+                        title = tr("输入微信号或手机号查找"),
+                        description = tr("只搜索本账号可见的公开信息。"),
                     )
                 }
                 Spacer(Modifier.padding(top = 16.dp))
@@ -228,14 +229,14 @@ private fun FriendCandidateRow(candidate: FriendDiscoveryCandidate, onClick: () 
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (candidate.isOpenIM) {
-                    Text("企业微信", style = type.caption2, color = colors.accent, maxLines = 1)
+                    Text(tr("企业微信"), style = type.caption2, color = colors.accent, maxLines = 1)
                 }
             }
             val sub = candidate.signature ?: candidate.region ?: candidate.alias ?: candidate.peer
             Text(sub, style = type.caption, color = colors.secondaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Text(
-            text = if (candidate.canRequest) "可申请" else "暂不支持",
+            text = if (candidate.canRequest) tr("可申请") else tr("暂不支持"),
             style = type.caption,
             color = if (candidate.canRequest) colors.accent else colors.secondaryText,
         )
@@ -259,7 +260,7 @@ private fun FriendCandidateProfile(
     val colors = PyTheme.colors
     val type = PyTheme.type
     Column(modifier.fillMaxSize()) {
-        PyInlineTopBar(title = "详细资料", onBack = onBack)
+        PyInlineTopBar(title = tr("详细资料"), onBack = onBack)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -275,21 +276,21 @@ private fun FriendCandidateProfile(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(candidate.displayName, style = type.headline, color = colors.primaryText)
                             if (candidate.isOpenIM) {
-                                Text("企业微信", style = type.caption2, color = colors.accent)
+                                Text(tr("企业微信"), style = type.caption2, color = colors.accent)
                             }
                         }
-                        candidate.alias?.let { Text("微信号：" + it, style = type.footnote, color = colors.secondaryText) }
-                        candidate.region?.let { Text("地区：" + it, style = type.footnote, color = colors.secondaryText) }
+                        candidate.alias?.let { Text(tr("微信号：") + it, style = type.footnote, color = colors.secondaryText) }
+                        candidate.region?.let { Text(tr("地区：") + it, style = type.footnote, color = colors.secondaryText) }
                     }
                 }
                 Spacer(Modifier.padding(top = 8.dp))
                 candidate.signature?.let {
-                    Text("个性签名：" + it, style = type.footnote, color = colors.secondaryText)
+                    Text(tr("个性签名：") + it, style = type.footnote, color = colors.secondaryText)
                 }
                 candidate.verifyInfo?.let {
-                    Text("认证信息：" + it, style = type.footnote, color = colors.secondaryText)
+                    Text(tr("认证信息：") + it, style = type.footnote, color = colors.secondaryText)
                 }
-                Text("来源：" + candidate.sourceDescription, style = type.footnote, color = colors.secondaryText)
+                Text(tr("来源：") + candidate.sourceDescription, style = type.footnote, color = colors.secondaryText)
             }
         }
         Spacer(Modifier.padding(top = 12.dp))
@@ -297,14 +298,14 @@ private fun FriendCandidateProfile(
         if (outcomeText == null) {
             val greetingProblem = FriendRequests.greetingProblem(greeting)
             if (blocked) {
-                Text("该账号已有待确认的申请记录，请等待结果确认后再试。", style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 8.dp))
+                Text(tr("该账号已有待确认的申请记录，请等待结果确认后再试。"), style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 8.dp))
             } else if (candidate.reference.isNullOrBlank()) {
-                Text("对方隐私设置暂不支持当前方式添加。", style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 8.dp))
+                Text(tr("对方隐私设置暂不支持当前方式添加。"), style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 8.dp))
             } else {
                 OutlinedTextField(
                     value = greeting,
                     onValueChange = onGreetingChange,
-                    label = { Text("验证消息") },
+                    label = { Text(tr("验证消息")) },
                     minLines = 3,
                     enabled = !submitting,
                     isError = greetingProblem != null,
@@ -313,7 +314,7 @@ private fun FriendCandidateProfile(
                 )
                 Spacer(Modifier.padding(top = 8.dp))
                 PyPrimaryButton(
-                    text = if (submitting) "正在发送…" else "发送申请",
+                    text = if (submitting) tr("正在发送…") else tr("发送申请"),
                     onClick = { onSend(greeting) },
                     enabled = !submitting && greetingProblem == null,
                     modifier = Modifier.fillMaxWidth(),
@@ -321,7 +322,7 @@ private fun FriendCandidateProfile(
             }
         } else {
             Text(outcomeText, style = type.body, color = colors.primaryText, modifier = Modifier.padding(vertical = 8.dp))
-            PySecondaryButton(text = "完成", onClick = onBack, modifier = Modifier.fillMaxWidth())
+            PySecondaryButton(text = tr("完成"), onClick = onBack, modifier = Modifier.fillMaxWidth())
         }
         }
     }
@@ -330,8 +331,8 @@ private fun FriendCandidateProfile(
 /** 候选来源描述（与 iOS sourceDescription 的场景文案一致，简单版）。 */
 internal val FriendDiscoveryCandidate.sourceDescription: String
     get() = when (scene) {
-        15 -> "通过搜索手机号"
-        1 -> "通过搜索 QQ 号"
-        17 -> "通过名片分享"
-        else -> "通过搜索微信号"
+        15 -> tr("通过搜索手机号")
+        1 -> tr("通过搜索 QQ 号")
+        17 -> tr("通过名片分享")
+        else -> tr("通过搜索微信号")
     }

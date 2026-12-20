@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 通话宿主：控制面走 featureCall（白名单注入 account/generation），音频端口走 native 租约。 */
 internal interface CallHost {
@@ -154,7 +155,7 @@ internal class CallController(
         if (!canStartConference(group)) return
         val members = normalizeMembers(invitees)
         if (members.isEmpty()) {
-            actionNotice = "请选择要邀请的群成员。"
+            actionNotice = tr("请选择要邀请的群成员。")
             return
         }
         val id = CallRequests.newCallId()
@@ -170,12 +171,12 @@ internal class CallController(
         if (current.phase != CallPhase.READY || current.pendingInvite != null || current.invitationsHeld) return
         val members = normalizeMembers(invitees).filter { it !in current.invitedMembers }
         if (members.isEmpty()) {
-            actionNotice = "这些成员已邀请过，不会重复邀请。"
+            actionNotice = tr("这些成员已邀请过，不会重复邀请。")
             return
         }
         val id = newCallOperationId()
         if (!ledger.reserve(id)) {
-            actionNotice = if (ledger.failedJournal) "无法保存本机确认，未提交邀请。" else "本次邀请暂不可处理，不会重复提交。"
+            actionNotice = if (ledger.failedJournal) tr("无法保存本机确认，未提交邀请。") else tr("本次邀请暂不可处理，不会重复提交。")
             return
         }
         call = current.copy(pendingInvite = id, pendingInviteDeadlineMillis = nowMillis() + INVITE_DEADLINE_MILLIS)
@@ -188,7 +189,7 @@ internal class CallController(
             if (reply?.optString("kind") == "conference_invite_not_submitted") {
                 if (display.pendingInvite == id) {
                     call = display.copy(pendingInvite = null, pendingInviteDeadlineMillis = 0L)
-                    actionNotice = "未提交群通话邀请。"
+                    actionNotice = tr("未提交群通话邀请。")
                 }
             } else {
                 // 即时回执丢失时只有本通通话自己的回执能定案；绝不重发。
@@ -207,16 +208,16 @@ internal class CallController(
         scope.launch {
             try {
                 if (!host.connected) {
-                    actionNotice = "会话正在同步，未提交拒接。"
+                    actionNotice = tr("会话正在同步，未提交拒接。")
                     return@launch
                 }
                 if (!ledger.reserve(notice.id, trackOutcome = true)) {
                     notices.hide(notice.id)
                     noticeState = notices.state()
                     actionNotice = if (ledger.failedJournal) {
-                        "无法保存本机确认，未提交拒接。"
+                        tr("无法保存本机确认，未提交拒接。")
                     } else {
-                        "这通邀请已处理或暂不可处理，不会重复提交。"
+                        tr("这通邀请已处理或暂不可处理，不会重复提交。")
                     }
                     return@launch
                 }
@@ -236,7 +237,7 @@ internal class CallController(
                     actionNotice = receipt.title
                 } else {
                     ledger.record(notice.id, "unconfirmed")
-                    actionNotice = "拒接结果未确认，不会自动重试。"
+                    actionNotice = tr("拒接结果未确认，不会自动重试。")
                 }
             } finally {
                 if (declining == notice.id) declining = null
@@ -348,9 +349,9 @@ internal class CallController(
         }
         if (!ledger.reserve(id, trackOutcome = true)) {
             actionNotice = if (ledger.failedJournal) {
-                "无法保存本机确认，未提交通话请求。"
+                tr("无法保存本机确认，未提交通话请求。")
             } else {
-                "本次通话暂不可处理，不会重复提交。"
+                tr("本次通话暂不可处理，不会重复提交。")
             }
             return
         }
@@ -398,28 +399,28 @@ internal class CallController(
                 var next = call!!.copy(pendingInvite = null, pendingInviteDeadlineMillis = 0L)
                 when (result.optString("status")) {
                     "reported" -> inviteNotice = CallRequests.inviteResultText(result)
-                    "not_submitted" -> inviteNotice = "邀请未提交，群成员或通话状态已变化。"
+                    "not_submitted" -> inviteNotice = tr("邀请未提交，群成员或通话状态已变化。")
                     "unconfirmed" -> {
                         next = next.copy(invitationsHeld = true)
-                        inviteNotice = "邀请结果未确认，本次通话不会再次发送邀请。"
+                        inviteNotice = tr("邀请结果未确认，本次通话不会再次发送邀请。")
                     }
                 }
                 call = next
                 actionNotice = inviteNotice
             } else if (pending != null && (call?.pendingInviteDeadlineMillis ?: 0L) <= nowMillis()) {
                 call = call!!.copy(pendingInvite = null, pendingInviteDeadlineMillis = 0L, invitationsHeld = true)
-                inviteNotice = "邀请结果未确认，本次通话不会再次发送邀请。"
+                inviteNotice = tr("邀请结果未确认，本次通话不会再次发送邀请。")
                 actionNotice = inviteNotice
             }
             if (reply.phase.terminal) {
                 ledger.record(id, reply.phase.journalOutcome)
                 val group = call?.conference == true
                 val status = if (group && reply.phase == CallPhase.NO_ANSWER) {
-                    "没有成员加入，群通话已结束。"
+                    tr("没有成员加入，群通话已结束。")
                 } else {
                     reply.phase.title
                 }
-                if (call?.pendingInvite != null) inviteNotice = "最后一批邀请未确认。"
+                if (call?.pendingInvite != null) inviteNotice = tr("最后一批邀请未确认。")
                 val terminalText = reply.terminalReceipt?.title
                 val primary = if (reply.phase == CallPhase.ENDED || reply.phase == CallPhase.UNCONFIRMED) {
                     terminalText ?: status
@@ -452,7 +453,7 @@ internal class CallController(
                     continue
                 }
                 if (port == 0L) {
-                    actionNotice = "无法开启本机通话音频，正在结束通话。"
+                    actionNotice = tr("无法开启本机通话音频，正在结束通话。")
                     break
                 }
                 val engine = CallAudioEngine(port) { reason -> onAudioEnded(id, reason) }
@@ -464,7 +465,7 @@ internal class CallController(
                 }
                 if (!started) {
                     engine.free()
-                    actionNotice = "无法开启本机通话音频，正在结束通话。"
+                    actionNotice = tr("无法开启本机通话音频，正在结束通话。")
                     break
                 }
                 audio = engine
@@ -509,7 +510,7 @@ internal class CallController(
     private fun onAudioEnded(id: String, reason: String) {
         scope.launch {
             if (call?.id != id) return@launch
-            actionNotice = "通话音频已中断，正在结束通话。"
+            actionNotice = tr("通话音频已中断，正在结束通话。")
             end()
         }
     }

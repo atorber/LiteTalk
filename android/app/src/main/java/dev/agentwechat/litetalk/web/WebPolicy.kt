@@ -1,6 +1,7 @@
 package dev.agentwechat.litetalk.web
 
 import java.util.Locale
+import dev.agentwechat.litetalk.i18n.tr
 
 /** Where a web page was opened from; the wire numbers are the scenes the WeChat client sends. */
 internal enum class WebScene(val wire: Int) {
@@ -78,5 +79,5 @@ internal object WebPolicy {
         return "$trimmed MicroMessenger/8.0.81(0x18005123) NetType/WIFI Language/$language"
     }
 
-    fun displayHost(url: String): String = hostOf(url) ?: "网页"
+    fun displayHost(url: String): String = hostOf(url) ?: tr("网页")
 }

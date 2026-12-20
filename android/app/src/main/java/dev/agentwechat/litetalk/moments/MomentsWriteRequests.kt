@@ -2,6 +2,7 @@ package dev.agentwechat.litetalk.moments
 
 import dev.agentwechat.litetalk.chat.ChatRequests
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * moments_submit 的回执信封（native_session_moments.rs moments_submit）解析后的公共状态。
@@ -113,55 +114,55 @@ internal object MomentsWrites {
 
     /** 本地提示：null 表示可以提交。服务端仍会按 fresh detail 复核。 */
     fun likeProblem(post: MomentPost): String? = when {
-        post.deleted -> "该动态已删除。"
-        post.liked == true -> "已经赞过这条动态。"
-        post.liked == null -> "服务端未返回点赞状态，请重新读取详情后再试。"
+        post.deleted -> tr("该动态已删除。")
+        post.liked == true -> tr("已经赞过这条动态。")
+        post.liked == null -> tr("服务端未返回点赞状态，请重新读取详情后再试。")
         else -> null
     }
 
     fun unlikeProblem(post: MomentPost): String? = when {
-        post.deleted -> "该动态已删除。"
-        post.liked == false -> "当前未点赞。"
-        post.liked == null -> "服务端未返回点赞状态，请重新读取详情后再试。"
+        post.deleted -> tr("该动态已删除。")
+        post.liked == false -> tr("当前未点赞。")
+        post.liked == null -> tr("服务端未返回点赞状态，请重新读取详情后再试。")
         else -> null
     }
 
     fun commentProblem(post: MomentPost, content: String, replyTo: MomentComment?): String? {
-        if (post.deleted) return "该动态已删除。"
-        if (content.trim().isEmpty()) return "评论内容不能为空。"
+        if (post.deleted) return tr("该动态已删除。")
+        if (content.trim().isEmpty()) return tr("评论内容不能为空。")
         if (content.toByteArray(Charsets.UTF_8).size > MAX_COMMENT_BYTES) {
-            return "评论最多 $MAX_COMMENT_BYTES 字节。"
+            return tr("评论最多 {0} 字节。", MAX_COMMENT_BYTES)
         }
         return replyTo?.let { replyProblem(post, it) }
     }
 
     /** 回复目标必须能在当前详情里按 (username, id, id2) 唯一定位。 */
     fun replyProblem(post: MomentPost, target: MomentComment): String? {
-        if (target.username.isBlank()) return "无法回复这条评论（缺少作者）。"
-        if (target.id == 0) return "无法回复这条评论（评论编号无效）。"
-        if (target.id == null && target.id2 == null) return "无法回复这条评论（缺少评论编号）。"
-        if (target.id2 != null && !canonicalWide(target.id2)) return "无法回复这条评论（评论编号无效）。"
+        if (target.username.isBlank()) return tr("无法回复这条评论（缺少作者）。")
+        if (target.id == 0) return tr("无法回复这条评论（评论编号无效）。")
+        if (target.id == null && target.id2 == null) return tr("无法回复这条评论（缺少评论编号）。")
+        if (target.id2 != null && !canonicalWide(target.id2)) return tr("无法回复这条评论（评论编号无效）。")
         val matches = post.comments.count {
             it.username == target.username && it.id == target.id && it.id2 == target.id2
         }
-        if (matches != 1) return "回复的评论已变化，请重新读取详情后再试。"
+        if (matches != 1) return tr("回复的评论已变化，请重新读取详情后再试。")
         return null
     }
 
     fun deleteCommentProblem(post: MomentPost, comment: MomentComment, account: String): String? {
-        if (post.deleted) return "该动态已删除。"
+        if (post.deleted) return tr("该动态已删除。")
         val id = comment.id
-        if (id == null || id == 0) return "这条评论没有可删除的编号。"
+        if (id == null || id == 0) return tr("这条评论没有可删除的编号。")
         if (comment.username != account && post.publisher != account) {
-            return "只能删除自己的评论，或自己动态下的评论。"
+            return tr("只能删除自己的评论，或自己动态下的评论。")
         }
-        if (post.comments.count { it.id == id } != 1) return "这条评论已变化，请重新读取详情后再试。"
+        if (post.comments.count { it.id == id } != 1) return tr("这条评论已变化，请重新读取详情后再试。")
         return null
     }
 
     fun deletePostProblem(post: MomentPost, account: String): String? = when {
-        post.deleted -> "该动态已删除。"
-        post.publisher != account -> "只能删除自己发布的动态。"
+        post.deleted -> tr("该动态已删除。")
+        post.publisher != account -> tr("只能删除自己发布的动态。")
         else -> null
     }
 
@@ -171,11 +172,11 @@ internal object MomentsWrites {
      */
     fun outcome(reply: JSONObject, account: String, operation: String, post: String): MomentsWriteOutcome? {
         if (reply.optString("kind") != "moments_outcome") return null
-        require(reply.getString("account") == account) { "朋友圈响应账号不匹配。" }
+        require(reply.getString("account") == account) { tr("朋友圈响应账号不匹配。") }
         val value = reply.optJSONObject("momentsOutcome")
-            ?: throw IllegalStateException("朋友圈写入回执缺少结果。")
+            ?: throw IllegalStateException(tr("朋友圈写入回执缺少结果。"))
         require(value.optString("operation") == operation && value.optString("post") == post) {
-            "朋友圈写入回执与本次操作不匹配。"
+            tr("朋友圈写入回执与本次操作不匹配。")
         }
         return MomentsWriteOutcome(
             operation = value.optString("operation"),
@@ -193,41 +194,41 @@ internal object MomentsWrites {
         if (reply.optString("kind") == "error") reply.optString("error").takeIf(String::isNotEmpty) else null
 
     fun statusLabel(outcome: MomentsWriteOutcome): String = when (outcome.status) {
-        "accepted" -> if (outcome.deleted) "已删除。" else "已生效。"
-        "accepted_sync_pending" -> "已提交但尚未确认，请重新读取详情核对，勿重复发送。"
-        "rejected" -> "服务端未接受本次操作，请重新读取详情后再试。"
+        "accepted" -> if (outcome.deleted) tr("已删除。") else tr("已生效。")
+        "accepted_sync_pending" -> tr("已提交但尚未确认，请重新读取详情核对，勿重复发送。")
+        "rejected" -> tr("服务端未接受本次操作，请重新读取详情后再试。")
         "needs_review" -> if (outcome.approvalRequired) {
-            "当前账号需要重新授权，请重新连接后再试。"
+            tr("当前账号需要重新授权，请重新连接后再试。")
         } else {
-            "结果待确认，请重新读取详情查看，勿重复发送。"
+            tr("结果待确认，请重新读取详情查看，勿重复发送。")
         }
-        "not_submitted" -> reasonLabel(outcome.reason).ifBlank { "未提交，请重新读取详情后再试。" }
-        else -> outcome.status.ifBlank { "未知结果，请重新读取详情确认。" }
+        "not_submitted" -> reasonLabel(outcome.reason).ifBlank { tr("未提交，请重新读取详情后再试。") }
+        else -> outcome.status.ifBlank { tr("未知结果，请重新读取详情确认。") }
     }
 
     fun problemLabel(code: String): String = when (code) {
-        "cancelled" -> "当前会话已结束，请返回后重试。"
-        "invalid_state", "approval_required" -> "当前账号会话不可用，请重新连接。"
-        else -> "未取得有效的写入回执，请重新读取详情确认。"
+        "cancelled" -> tr("当前会话已结束，请返回后重试。")
+        "invalid_state", "approval_required" -> tr("当前账号会话不可用，请重新连接。")
+        else -> tr("未取得有效的写入回执，请重新读取详情确认。")
     }
 
     fun reasonLabel(reason: String): String = when (reason) {
-        "stale_or_invalid_intent", "target_changed" -> "动态内容已变化，请重新读取详情后再试。"
-        "invalid_target" -> "目标动态无效，请重新读取详情。"
-        "own_post_deleted", "post_deleted" -> "该动态已被删除。"
-        "like_state_changed" -> "点赞状态已变化，请重新读取详情后再试。"
-        "comment_not_owned_or_missing" -> "这条评论已不存在或不属于你，请重新读取详情。"
-        "reply_target_missing" -> "回复的评论已不存在，请重新读取详情。"
-        "post_not_owned" -> "只能删除自己发布的动态。"
-        "invalid_action" -> "该操作不被支持。"
-        "readback_unavailable" -> "未能确认结果，请重新读取详情核对，勿重复发送。"
-        "service_rejected" -> "朋友圈服务拒绝了本次操作，请稍后重试。"
-        "account_ended", "scope_ended" -> "当前账号会话已结束，请重新连接。"
-        "authorization_ended" -> "当前账号需要重新授权，请重新连接。"
+        "stale_or_invalid_intent", "target_changed" -> tr("动态内容已变化，请重新读取详情后再试。")
+        "invalid_target" -> tr("目标动态无效，请重新读取详情。")
+        "own_post_deleted", "post_deleted" -> tr("该动态已被删除。")
+        "like_state_changed" -> tr("点赞状态已变化，请重新读取详情后再试。")
+        "comment_not_owned_or_missing" -> tr("这条评论已不存在或不属于你，请重新读取详情。")
+        "reply_target_missing" -> tr("回复的评论已不存在，请重新读取详情。")
+        "post_not_owned" -> tr("只能删除自己发布的动态。")
+        "invalid_action" -> tr("该操作不被支持。")
+        "readback_unavailable" -> tr("未能确认结果，请重新读取详情核对，勿重复发送。")
+        "service_rejected" -> tr("朋友圈服务拒绝了本次操作，请稍后重试。")
+        "account_ended", "scope_ended" -> tr("当前账号会话已结束，请重新连接。")
+        "authorization_ended" -> tr("当前账号需要重新授权，请重新连接。")
         "sender_display_unavailable", "clock_unavailable", "sequence_unavailable" ->
-            "本地环境暂不可用，本次未提交，可稍后重试。"
-        "submission_result_unavailable" -> "提交结果未知，请重新读取详情确认，勿重复发送。"
-        "deleted" -> "已删除。"
+            tr("本地环境暂不可用，本次未提交，可稍后重试。")
+        "submission_result_unavailable" -> tr("提交结果未知，请重新读取详情确认，勿重复发送。")
+        "deleted" -> tr("已删除。")
         else -> ""
     }
 

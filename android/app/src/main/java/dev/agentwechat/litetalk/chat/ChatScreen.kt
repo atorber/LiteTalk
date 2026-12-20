@@ -108,6 +108,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import dev.agentwechat.litetalk.i18n.tr
 
 internal data class ChatRow(
     val id: String,
@@ -300,13 +301,13 @@ internal fun ChatScreen(
         recordingSeconds = 0
         if (send && onSendVoice != null) {
             // 空采集本地直接拒绝；时长与长度校验在控制器侧（voiceBytesReason）。
-            if (pcm.isEmpty()) notice = "录音太短，未发送。" else onSendVoice(pcm)
+            if (pcm.isEmpty()) notice = tr("录音太短，未发送。") else onSendVoice(pcm)
         }
     }
     val voicePermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) startVoice() else notice = "需要麦克风权限才能发送语音。"
+        if (granted) startVoice() else notice = tr("需要麦克风权限才能发送语音。")
     }
     val picturePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(9),
@@ -448,12 +449,12 @@ internal fun ChatScreen(
                 threadTitle = threadTitle,
             )
             if (plan == null) {
-                notice = "所选消息包含暂不支持转发的内容"
+                notice = tr("所选消息包含暂不支持转发的内容")
                 return@launch
             }
             val outcome = runCatching { ChatRequests.forwardOutcome(host.call(plan.single())) }
                 .getOrDefault(ChatSendOutcome.Unknown)
-            notice = outcome.notice(if (rows.size == 1) "转发" else "合并转发")
+            notice = outcome.notice(if (rows.size == 1) tr("转发") else tr("合并转发"))
         }
     }
 
@@ -474,7 +475,7 @@ internal fun ChatScreen(
         // PyInlineTopBar 自带左右 4dp 与 44dp 返回点击区；多选操作栏移到底部替代输入框。
         if (selecting) {
             PyInlineTopBar(
-                title = "已选择 ${selection?.count ?: 0} 条",
+                title = tr("已选择 {0} 条", selection?.count ?: 0),
                 onBack = { selection = null },
                 actions = {
                     if (selectableIds.isNotEmpty()) {
@@ -493,7 +494,7 @@ internal fun ChatScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = if (allSelected) "清空" else "全选",
+                                text = if (allSelected) tr("清空") else tr("全选"),
                                 style = PyTheme.type.subheadline,
                                 color = colors.accent,
                             )
@@ -504,7 +505,7 @@ internal fun ChatScreen(
         } else {
             PyInlineTopBar(
                 title = threadTitle,
-                subtitle = if (isGroupThread) "群聊" else null,
+                subtitle = if (isGroupThread) tr("群聊") else null,
                 onBack = onBack,
                 onTitleClick = {
                     if (messages.isNotEmpty()) {
@@ -522,7 +523,7 @@ internal fun ChatScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "群管理",
+                                text = tr("群管理"),
                                 style = PyTheme.type.subheadline,
                                 color = colors.accent,
                             )
@@ -538,7 +539,7 @@ internal fun ChatScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "私密模式",
+                                text = tr("私密模式"),
                                 style = PyTheme.type.subheadline,
                                 color = colors.accent,
                             )
@@ -712,10 +713,10 @@ internal fun ChatScreen(
                                     // 多选态下隐藏异常重试提示，保持点选区域干净。
                                     if (!selecting && message.outgoing && message.id.startsWith("outbox:")) {
                                         if (message.delivery == "not_submitted" || message.delivery == "rejected") {
-                                            MessageAction(text = "恢复为草稿", onClick = { onRestoreDraft(message) })
+                                            MessageAction(text = tr("恢复为草稿"), onClick = { onRestoreDraft(message) })
                                         } else if (message.delivery == "needs_review") {
                                             Text(
-                                                text = "发送结果待确认，请先核对聊天记录，不要重试。",
+                                                text = tr("发送结果待确认，请先核对聊天记录，不要重试。"),
                                                 style = PyTheme.type.footnote,
                                                 color = colors.secondaryText,
                                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
@@ -745,7 +746,7 @@ internal fun ChatScreen(
                             // PyEmptyState 自带 pagePadding 与上下 32dp，外层不再加留白。
                             PyEmptyState(
                                 icon = PyIcons.messages,
-                                title = if (hasOlder) "暂无消息，可尝试加载历史记录。" else "暂无消息。",
+                                title = if (hasOlder) tr("暂无消息，可尝试加载历史记录。") else tr("暂无消息。"),
                             )
                         }
                     }
@@ -794,7 +795,7 @@ internal fun ChatScreen(
                     val text = copyableSelected.map { it.body }
                     if (text.isNotEmpty()) {
                         clipboard.setText(AnnotatedString(text.joinToString("\n")))
-                        notice = "已复制 ${text.size} 条消息"
+                        notice = tr("已复制 {0} 条消息", text.size)
                         selection = null
                     }
                 },
@@ -855,10 +856,10 @@ internal fun ChatScreen(
                                     typing.onMessageSent(true)
                                     pendingQuote = null
                                     submitDraftChange("")
-                                    notice = "引用已加入发送队列"
+                                    notice = tr("引用已加入发送队列")
                                 }
                                 quote != null -> {
-                                    notice = "引用发送尚未接入宿主通道，消息未发送"
+                                    notice = tr("引用发送尚未接入宿主通道，消息未发送")
                                     sent = false
                                 }
                                 else -> {
@@ -891,7 +892,7 @@ internal fun ChatScreen(
                     onCopy = {
                         if (MessageActionRules.canCopy(sheetRow).enabled) {
                             clipboard.setText(AnnotatedString(sheetRow.body))
-                            notice = "已复制"
+                            notice = tr("已复制")
                         }
                         sheetRowID = null
                     },
@@ -907,7 +908,7 @@ internal fun ChatScreen(
                     onFavorite = {
                         actionHost?.let { host ->
                             scope.launch {
-                                notice = runFavorite(host, threadId, sheetRow).notice("收藏")
+                                notice = runFavorite(host, threadId, sheetRow).notice(tr("收藏"))
                             }
                         }
                         sheetRowID = null
@@ -915,7 +916,7 @@ internal fun ChatScreen(
                     onRecall = {
                         actionHost?.let { host ->
                             scope.launch {
-                                notice = runRecall(host, threadId, sheetRow).notice("撤回")
+                                notice = runRecall(host, threadId, sheetRow).notice(tr("撤回"))
                             }
                         }
                         sheetRowID = null
@@ -939,7 +940,7 @@ internal fun ChatScreen(
                             scope.launch {
                                 notice = runCatching {
                                     ChatRequests.patOutcome(host.call(ChatRequests.sendPat(threadId, target)))
-                                }.getOrDefault(ChatSendOutcome.Unknown).notice("拍一拍")
+                                }.getOrDefault(ChatSendOutcome.Unknown).notice(tr("拍一拍"))
                             }
                         }
                         sheetRowID = null
@@ -979,7 +980,7 @@ internal fun ChatScreen(
                 scope.launch {
                     notice = runCatching {
                         ChatRequests.groupNoteOutcome(actionHost.call(request))
-                    }.getOrDefault(ChatSendOutcome.Unknown).notice("接龙")
+                    }.getOrDefault(ChatSendOutcome.Unknown).notice(tr("接龙"))
                 }
             },
         )
@@ -999,7 +1000,7 @@ internal fun ChatScreen(
                     )
                     notice = runCatching {
                         ChatRequests.contactCardOutcome(actionHost.call(request))
-                    }.getOrDefault(ChatSendOutcome.Unknown).notice("名片")
+                    }.getOrDefault(ChatSendOutcome.Unknown).notice(tr("名片"))
                 }
             },
         )
@@ -1012,7 +1013,7 @@ internal fun ChatScreen(
                 scope.launch {
                     notice = runCatching {
                         ChatSendOutcome.of(actionHost.call(request).optString("kind"))
-                    }.getOrDefault(ChatSendOutcome.Unknown).notice("分享链接")
+                    }.getOrDefault(ChatSendOutcome.Unknown).notice(tr("分享链接"))
                 }
             },
         )
@@ -1025,7 +1026,7 @@ internal fun ChatScreen(
                 scope.launch {
                     notice = runCatching {
                         ChatSendOutcome.of(actionHost.call(request).optString("kind"))
-                    }.getOrDefault(ChatSendOutcome.Unknown).notice("分享音乐")
+                    }.getOrDefault(ChatSendOutcome.Unknown).notice(tr("分享音乐"))
                 }
             },
         )
@@ -1062,18 +1063,18 @@ internal fun ChatScreen(
     if (privateModeConfirm && onPrivateMode != null) {
         AlertDialog(
             onDismissRequest = { privateModeConfirm = false },
-            title = { Text(text = "开启私密模式？") },
+            title = { Text(text = tr("开启私密模式？")) },
             text = {
                 Text(
-                    text = "开启后本会话改为私密会话页：需要先与对方交换公钥名片并核对指纹，之后才能收发加密内容；" +
-                        "普通聊天入口在本会话隐藏。此开关只保存在本机。",
+                    text = tr("开启后本会话改为私密会话页：需要先与对方交换公钥名片并核对指纹，之后才能收发加密内容；") +
+                        tr("普通聊天入口在本会话隐藏。此开关只保存在本机。"),
                 )
             },
             confirmButton = {
-                TextButton(onClick = { privateModeConfirm = false; onPrivateMode() }) { Text(text = "开启") }
+                TextButton(onClick = { privateModeConfirm = false; onPrivateMode() }) { Text(text = tr("开启")) }
             },
             dismissButton = {
-                TextButton(onClick = { privateModeConfirm = false }) { Text(text = "取消") }
+                TextButton(onClick = { privateModeConfirm = false }) { Text(text = tr("取消")) }
             },
         )
     }
@@ -1103,8 +1104,8 @@ private class ActionSheetCallbacks(
 
 /** 菜单摘要：发送者 + 单行内容预览。 */
 private fun sheetSummary(row: ChatRow, threadTitle: String): String {
-    val who = if (row.outgoing) "我" else threadTitle
-    if (MessageActionRules.isRecalled(row)) return "$who · 已撤回的消息"
+    val who = if (row.outgoing) tr("我") else threadTitle
+    if (MessageActionRules.isRecalled(row)) return tr("{0} · 已撤回的消息", who)
     return "$who：${quoteSummary(row.body, 40)}"
 }
 
@@ -1132,25 +1133,25 @@ private fun buildActionSheetItems(
     val copy = MessageActionRules.canCopy(row)
     val forward = MessageActionRules.canForward(row, threadID, host?.account, host?.forwardEligible).let { rule ->
         if (rule.enabled && host?.canForward != true) {
-            ActionAvailability.unavailable("未接入转发目标选择，暂时无法转发")
+            ActionAvailability.unavailable(tr("未接入转发目标选择，暂时无法转发"))
         } else rule
     }
     val reply = MessageActionRules.canReply(row, threadID, host?.account).let { rule ->
         if (rule.enabled && host?.sendQuote == null) {
-            ActionAvailability.unavailable("未接入引用发送通道，暂时无法引用")
+            ActionAvailability.unavailable(tr("未接入引用发送通道，暂时无法引用"))
         } else rule
     }
     val favorite = MessageActionRules.canFavorite(row, threadID).let { rule ->
-        if (rule.enabled && host == null) ActionAvailability.unavailable("未接入收藏通道，暂时无法收藏") else rule
+        if (rule.enabled && host == null) ActionAvailability.unavailable(tr("未接入收藏通道，暂时无法收藏")) else rule
     }
     val recall = MessageActionRules.canRecall(row, nowSeconds).let { rule ->
-        if (rule.enabled && host == null) ActionAvailability.unavailable("未接入撤回通道，暂时无法撤回") else rule
+        if (rule.enabled && host == null) ActionAvailability.unavailable(tr("未接入撤回通道，暂时无法撤回")) else rule
     }
     val select = MessageActionRules.canSelect(row)
     val patTarget = patTargetID(row, threadID, host)
     val pat = when {
-        host == null -> ActionAvailability.unavailable("未接入拍一拍通道，暂时无法拍一拍")
-        patTarget == null -> ActionAvailability.unavailable("无法确定拍一拍的目标成员")
+        host == null -> ActionAvailability.unavailable(tr("未接入拍一拍通道，暂时无法拍一拍"))
+        patTarget == null -> ActionAvailability.unavailable(tr("无法确定拍一拍的目标成员"))
         else -> ActionAvailability.available
     }
     val inGroup = isGroupThread(threadID)
@@ -1165,52 +1166,52 @@ private fun buildActionSheetItems(
         null
     }
     val groupNoteAvailability = when {
-        host == null -> ActionAvailability.unavailable("未接入群接龙通道，暂时无法发起")
-        MessageActionRules.isRecalled(row) -> ActionAvailability.unavailable("已撤回的消息不能发起接龙")
-        attachedGroupNote != null && noteSeed == null -> ActionAvailability.unavailable("接龙数据不完整，暂时无法续写")
+        host == null -> ActionAvailability.unavailable(tr("未接入群接龙通道，暂时无法发起"))
+        MessageActionRules.isRecalled(row) -> ActionAvailability.unavailable(tr("已撤回的消息不能发起接龙"))
+        attachedGroupNote != null && noteSeed == null -> ActionAvailability.unavailable(tr("接龙数据不完整，暂时无法续写"))
         else -> ActionAvailability.available
     }
     val contactCard = if (host?.canShareContactCard == true) {
         ActionAvailability.available
     } else {
-        ActionAvailability.unavailable("未接入通讯录名片通道，暂时无法分享")
+        ActionAvailability.unavailable(tr("未接入通讯录名片通道，暂时无法分享"))
     }
     val shareCard = if (host == null) {
-        ActionAvailability.unavailable("未接入分享通道，暂时无法分享")
+        ActionAvailability.unavailable(tr("未接入分享通道，暂时无法分享"))
     } else {
         ActionAvailability.available
     }
 
     val items = mutableListOf<MessageActionMenuItem>()
-    items += item("复制", copy, icon = PyIcons.copy, onClick = callbacks.onCopy)
-    items += item("转发", forward, icon = PyIcons.forward, onClick = callbacks.onForward)
-    items += item("引用回复", reply, icon = PyIcons.reply, onClick = callbacks.onReply)
-    items += item("收藏", favorite, icon = PyIcons.favorites, onClick = callbacks.onFavorite)
-    if (row.outgoing) items += item("撤回", recall, icon = PyIcons.undo, onClick = callbacks.onRecall)
+    items += item(tr("复制"), copy, icon = PyIcons.copy, onClick = callbacks.onCopy)
+    items += item(tr("转发"), forward, icon = PyIcons.forward, onClick = callbacks.onForward)
+    items += item(tr("引用回复"), reply, icon = PyIcons.reply, onClick = callbacks.onReply)
+    items += item(tr("收藏"), favorite, icon = PyIcons.favorites, onClick = callbacks.onFavorite)
+    if (row.outgoing) items += item(tr("撤回"), recall, icon = PyIcons.undo, onClick = callbacks.onRecall)
     if (hasPreviewAttachment(row)) {
         val availability = when {
-            !canReadMedia -> ActionAvailability.unavailable("当前版本不支持查看媒体")
-            mediaLease == 0L -> ActionAvailability.unavailable("媒体会话未就绪")
+            !canReadMedia -> ActionAvailability.unavailable(tr("当前版本不支持查看媒体"))
+            mediaLease == 0L -> ActionAvailability.unavailable(tr("媒体会话未就绪"))
             else -> MessageActionRules.canDownload(row)
         }
-        items += item("查看图片 / 语音", availability, icon = PyIcons.image, onClick = callbacks.onOpenMedia)
+        items += item(tr("查看图片 / 语音"), availability, icon = PyIcons.image, onClick = callbacks.onOpenMedia)
     }
     if (hasFileAttachment(row)) {
         val availability = when {
-            !canReadFile -> ActionAvailability.unavailable("当前版本不支持下载文件")
-            mediaLease == 0L -> ActionAvailability.unavailable("媒体会话未就绪")
+            !canReadFile -> ActionAvailability.unavailable(tr("当前版本不支持下载文件"))
+            mediaLease == 0L -> ActionAvailability.unavailable(tr("媒体会话未就绪"))
             else -> MessageActionRules.canDownload(row)
         }
-        items += item("下载文件", availability, icon = PyIcons.download, onClick = callbacks.onOpenFile)
+        items += item(tr("下载文件"), availability, icon = PyIcons.download, onClick = callbacks.onOpenFile)
     }
-    items += item("多选", select, icon = PyIcons.select, onClick = callbacks.onSelect)
-    if (host != null) items += item("拍一拍", pat, onClick = callbacks.onPat)
+    items += item(tr("多选"), select, icon = PyIcons.select, onClick = callbacks.onSelect)
+    if (host != null) items += item(tr("拍一拍"), pat, onClick = callbacks.onPat)
     if (inGroup) {
-        items += item(if (noteSeed != null) "参与接龙" else "发起接龙", groupNoteAvailability, onClick = callbacks.onGroupNote)
+        items += item(if (noteSeed != null) tr("参与接龙") else tr("发起接龙"), groupNoteAvailability, onClick = callbacks.onGroupNote)
     }
-    items += item("分享名片", contactCard, onClick = callbacks.onContactCard)
-    items += item("分享链接", shareCard, onClick = callbacks.onShareLink)
-    items += item("分享音乐", shareCard, onClick = callbacks.onMusicCard)
+    items += item(tr("分享名片"), contactCard, onClick = callbacks.onContactCard)
+    items += item(tr("分享链接"), shareCard, onClick = callbacks.onShareLink)
+    items += item(tr("分享音乐"), shareCard, onClick = callbacks.onMusicCard)
     return items
 }
 
@@ -1270,10 +1271,10 @@ private fun favoriteSummary(outcomes: List<ChatSendOutcome>): String {
     val accepted = outcomes.count { it == ChatSendOutcome.Accepted }
     val uncertain = outcomes.count { it == ChatSendOutcome.NeedsReview || it == ChatSendOutcome.Unknown }
     return when {
-        outcomes.isEmpty() -> "没有可收藏的消息"
-        uncertain > 0 -> "收藏：$accepted 条已受理，$uncertain 条结果待确认，请先核对，不要重试"
-        accepted == outcomes.size -> "已收藏 $accepted 条消息"
-        else -> "收藏：$accepted 条已受理，${outcomes.size - accepted} 条未成功"
+        outcomes.isEmpty() -> tr("没有可收藏的消息")
+        uncertain > 0 -> tr("收藏：{0} 条已受理，{1} 条结果待确认，请先核对，不要重试", accepted, uncertain)
+        accepted == outcomes.size -> tr("已收藏 {0} 条消息", accepted)
+        else -> tr("收藏：{0} 条已受理，{1} 条未成功", accepted, outcomes.size - accepted)
     }
 }
 
@@ -1287,7 +1288,7 @@ private fun SystemNoticePill(
     onLongClick: () -> Unit,
 ) {
     val colors = PyTheme.colors
-    val text = message.body.ifBlank { "系统通知" }
+    val text = message.body.ifBlank { tr("系统通知") }
     Text(
         text = text,
         style = PyTheme.type.caption,
@@ -1336,7 +1337,7 @@ private fun SelectionCheckCircle(
         if (selected) {
             Icon(
                 imageVector = PyIcons.check,
-                contentDescription = "已选中",
+                contentDescription = tr("已选中"),
                 tint = colors.accentContentColor(),
                 modifier = Modifier.size(14.dp),
             )
@@ -1503,7 +1504,7 @@ private fun MessageBubble(
                         if (selected) {
                             Icon(
                                 imageVector = PyIcons.check,
-                                contentDescription = "已选中",
+                                contentDescription = tr("已选中"),
                                 tint = colors.accent,
                                 modifier = Modifier.size(12.dp),
                             )
@@ -1523,7 +1524,7 @@ private fun MessageBubble(
                             )
                         } else if (delivery == "needs_review") {
                             Text(
-                                text = "待确认",
+                                text = tr("待确认"),
                                 style = PyTheme.type.caption2,
                                 color = colors.warning,
                             )
@@ -1601,7 +1602,7 @@ private fun LoadOlderButton(onClick: () -> Unit) {
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = "加载更早的消息", style = PyTheme.type.footnote, color = colors.accent)
+        Text(text = tr("加载更早的消息"), style = PyTheme.type.footnote, color = colors.accent)
     }
 }
 
@@ -1614,7 +1615,7 @@ private fun ReturnToLatestButton(
 ) {
     val colors = PyTheme.colors
     val shape = RoundedCornerShape(percent = 50)
-    val label = if (newCount > 0) "$newCount 条新消息" else "回到最新"
+    val label = if (newCount > 0) tr("{0} 条新消息", newCount) else tr("回到最新")
     val tint = if (newCount > 0) colors.accentContentColor() else colors.tintTeal
     Row(
         modifier = modifier
@@ -1657,12 +1658,12 @@ private fun AttachmentEntryRow(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        onPicture?.let { AttachmentEntry("图片", PyIcons.image, it) }
-        onVideo?.let { AttachmentEntry("视频", PyIcons.video, it) }
-        onFile?.let { AttachmentEntry("文件", PyIcons.file, it) }
-        onVoice?.let { AttachmentEntry("语音", PyIcons.voice, it) }
-        onSticker?.let { AttachmentEntry("表情", PyIcons.sticker, it) }
-        onCall?.let { AttachmentEntry("通话", PyIcons.call, it) }
+        onPicture?.let { AttachmentEntry(tr("图片"), PyIcons.image, it) }
+        onVideo?.let { AttachmentEntry(tr("视频"), PyIcons.video, it) }
+        onFile?.let { AttachmentEntry(tr("文件"), PyIcons.file, it) }
+        onVoice?.let { AttachmentEntry(tr("语音"), PyIcons.voice, it) }
+        onSticker?.let { AttachmentEntry(tr("表情"), PyIcons.sticker, it) }
+        onCall?.let { AttachmentEntry(tr("通话"), PyIcons.call, it) }
     }
 }
 
@@ -1701,7 +1702,7 @@ private fun VoiceRecordingBar(seconds: Int, maxSeconds: Int, onCancel: () -> Uni
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "录音中 " + seconds + "″ / " + maxSeconds + "″",
+            text = tr("录音中 ") + seconds + "″ / " + maxSeconds + "″",
             style = type.footnote,
             color = colors.secondaryText,
             modifier = Modifier.weight(1f),
@@ -1711,13 +1712,13 @@ private fun VoiceRecordingBar(seconds: Int, maxSeconds: Int, onCancel: () -> Uni
                 .background(colors.groupedBackground).clickable(onClick = onCancel)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center,
-        ) { Text("取消", style = type.footnote, color = colors.primaryText) }
+        ) { Text(tr("取消"), style = type.footnote, color = colors.primaryText) }
         Box(
             modifier = Modifier.heightIn(min = 32.dp).clip(RoundedCornerShape(PyDim.composerCorner))
                 .background(colors.accent).clickable(onClick = onSend)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center,
-        ) { Text("发送", style = type.footnote, color = colors.accentContentColor()) }
+        ) { Text(tr("发送"), style = type.footnote, color = colors.accentContentColor()) }
     }
 }
 
@@ -1736,7 +1737,7 @@ private fun ChatComposer(
     Column(Modifier.fillMaxWidth().background(colors.cardBackground)) {
         if (!canSend) {
             Text(
-                text = "当前无法发送，未发送的草稿会保留。",
+                text = tr("当前无法发送，未发送的草稿会保留。"),
                 style = type.footnote,
                 color = colors.secondaryText,
                 modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
@@ -1772,7 +1773,7 @@ private fun ChatComposer(
                         Box(Modifier.fillMaxWidth()) {
                             if (draft.isEmpty()) {
                                 Text(
-                                    text = "输入消息",
+                                    text = tr("输入消息"),
                                     style = type.body,
                                     color = colors.secondaryText,
                                     maxLines = 1,
@@ -1821,7 +1822,7 @@ private fun SendButton(sending: Boolean, enabled: Boolean, onClick: () -> Unit) 
                 )
             }
             Text(
-                text = if (sending) "发送中" else "发送",
+                text = if (sending) tr("发送中") else tr("发送"),
                 style = PyTheme.type.headline,
                 color = ink,
             )
@@ -1830,13 +1831,13 @@ private fun SendButton(sending: Boolean, enabled: Boolean, onClick: () -> Unit) 
 }
 
 private fun deliveryLabel(delivery: String): String = when (delivery) {
-    "queued" -> "排队"
-    "submitting" -> "提交中"
-    "accepted" -> "已受理"
-    "rejected" -> "已拒绝"
-    "not_submitted" -> "未提交"
-    "needs_review" -> "结果待确认"
-    else -> "状态待确认"
+    "queued" -> tr("排队")
+    "submitting" -> tr("提交中")
+    "accepted" -> tr("已受理")
+    "rejected" -> tr("已拒绝")
+    "not_submitted" -> tr("未提交")
+    "needs_review" -> tr("结果待确认")
+    else -> tr("状态待确认")
 }
 
 private fun formatMessageTime(timestamp: Long): String {

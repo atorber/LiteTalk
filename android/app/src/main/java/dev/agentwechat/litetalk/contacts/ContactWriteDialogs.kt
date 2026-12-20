@@ -30,6 +30,7 @@ import dev.agentwechat.litetalk.pyui.PyTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 internal enum class ContactWriteDialogKind { REMARK, PRIVACY, REMOVAL }
 
@@ -63,7 +64,7 @@ internal fun ContactRemarkDialog(
             val reply = call(ContactWrites.openRemark(peer))
             val value = ContactWrites.remarkObservation(reply)
             if (value == null) {
-                failure = contactWriteFailure(reply) ?: "无法读取备注"
+                failure = contactWriteFailure(reply) ?: tr("无法读取备注")
             } else {
                 baseline = value
                 blocked = false
@@ -72,7 +73,7 @@ internal fun ContactRemarkDialog(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            failure = error.message ?: "无法读取备注"
+            failure = error.message ?: tr("无法读取备注")
         } finally {
             loading = false
         }
@@ -96,7 +97,7 @@ internal fun ContactRemarkDialog(
                 )
                 val outcome = ContactWrites.remarkOutcome(reply)
                 if (outcome == null) {
-                    failure = contactWriteFailure(reply) ?: "服务端返回了无法识别的备注结果"
+                    failure = contactWriteFailure(reply) ?: tr("服务端返回了无法识别的备注结果")
                     blocked = true
                     return@launch
                 }
@@ -105,19 +106,19 @@ internal fun ContactRemarkDialog(
                 when {
                     outcome.approvalRequired -> {
                         blocked = true
-                        notice = "需要重新验证身份；请重新连接后再试"
+                        notice = tr("需要重新验证身份；请重新连接后再试")
                     }
                     outcome.status == "needs_review" || outcome.status == "awaiting_readback" -> {
                         blocked = true
-                        notice = ContactWrites.statusLabel(outcome.status) + "；请关闭对话框后重新打开核对"
+                        notice = ContactWrites.statusLabel(outcome.status) + tr("；请关闭对话框后重新打开核对")
                     }
                     outcome.confirmed -> {
                         if (observed == null) {
                             blocked = true
-                            notice = "备注已确认，但未带回最新状态；请关闭后重新打开核对"
+                            notice = tr("备注已确认，但未带回最新状态；请关闭后重新打开核对")
                         } else {
                             draft = observed.remark
-                            notice = "备注已确认"
+                            notice = tr("备注已确认")
                             onSaved()
                         }
                     }
@@ -127,13 +128,13 @@ internal fun ContactRemarkDialog(
                     }
                     else -> {
                         blocked = true
-                        notice = "无法确定备注是否已生效；请关闭对话框后重新打开核对"
+                        notice = tr("无法确定备注是否已生效；请关闭对话框后重新打开核对")
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                failure = error.message ?: "备注提交失败"
+                failure = error.message ?: tr("备注提交失败")
                 blocked = true
             } finally {
                 busy = false
@@ -147,27 +148,27 @@ internal fun ContactRemarkDialog(
     val canSave = editing && current != null && draft != current.remark && problem == null
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("设置备注") },
+        title = { Text(tr("设置备注")) },
         text = {
             Column(
                 Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("联系人：$displayName", style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
+                Text(tr("联系人：{0}", displayName), style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
                 if (loading) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Text("正在读取当前备注…", style = PyTheme.type.footnote)
+                    Text(tr("正在读取当前备注…"), style = PyTheme.type.footnote)
                 }
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { if (it.length <= 512) draft = it },
                     enabled = editing,
                     singleLine = true,
-                    label = { Text("备注") },
-                    placeholder = { Text("留空表示清除备注") },
+                    label = { Text(tr("备注")) },
+                    placeholder = { Text(tr("留空表示清除备注")) },
                     isError = problem != null && !loading,
                     supportingText = {
-                        Text(if (problem != null && !loading) problem else "${draft.toByteArray().size} / ${ContactWrites.MAX_REMARK_BYTES} 字节，首尾不要留空格")
+                        Text(if (problem != null && !loading) problem else tr("{0} / {1} 字节，首尾不要留空格", draft.toByteArray().size, ContactWrites.MAX_REMARK_BYTES))
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -175,8 +176,8 @@ internal fun ContactRemarkDialog(
                 notice?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.accent) }
             }
         },
-        confirmButton = { TextButton(onClick = { submit() }, enabled = canSave) { Text("保存") } },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") } },
+        confirmButton = { TextButton(onClick = { submit() }, enabled = canSave) { Text(tr("保存")) } },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text(tr("取消")) } },
     )
 }
 
@@ -205,7 +206,7 @@ internal fun ContactPrivacyDialog(
             val reply = call(ContactWrites.openPrivacy(peer))
             val value = ContactWrites.privacyObservation(reply)
             if (value == null) {
-                failure = contactWriteFailure(reply) ?: "无法读取朋友圈权限"
+                failure = contactWriteFailure(reply) ?: tr("无法读取朋友圈权限")
             } else {
                 baseline = value
                 blocked = false
@@ -214,7 +215,7 @@ internal fun ContactPrivacyDialog(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            failure = error.message ?: "无法读取朋友圈权限"
+            failure = error.message ?: tr("无法读取朋友圈权限")
         } finally {
             loading = false
         }
@@ -235,7 +236,7 @@ internal fun ContactPrivacyDialog(
                 )
                 val outcome = ContactWrites.privacyOutcome(reply)
                 if (outcome == null) {
-                    failure = contactWriteFailure(reply) ?: "服务端返回了无法识别的权限结果"
+                    failure = contactWriteFailure(reply) ?: tr("服务端返回了无法识别的权限结果")
                     blocked = true
                     return@launch
                 }
@@ -244,29 +245,29 @@ internal fun ContactPrivacyDialog(
                 when {
                     outcome.approvalRequired -> {
                         blocked = true
-                        notice = "需要重新验证身份；请重新连接后再试"
+                        notice = tr("需要重新验证身份；请重新连接后再试")
                     }
                     outcome.status == "needs_review" || outcome.status == "awaiting_readback" || outcome.status == "partial_pending" -> {
                         blocked = true
-                        notice = ContactWrites.statusLabel(outcome.status) + "；请关闭对话框后重新打开核对"
+                        notice = ContactWrites.statusLabel(outcome.status) + tr("；请关闭对话框后重新打开核对")
                     }
                     outcome.confirmed -> {
                         if (observed == null) {
                             blocked = true
-                            notice = "朋友圈权限已确认，但未带回最新状态；请关闭后重新打开核对"
+                            notice = tr("朋友圈权限已确认，但未带回最新状态；请关闭后重新打开核对")
                         } else {
                             desired = observed.settings
-                            notice = "朋友圈权限已确认"
+                            notice = tr("朋友圈权限已确认")
                             onSaved()
                         }
                     }
                     outcome.status == "partial" -> {
                         if (observed == null) {
                             blocked = true
-                            notice = "部分设置的结果未确认；请关闭对话框后重新打开核对"
+                            notice = tr("部分设置的结果未确认；请关闭对话框后重新打开核对")
                         } else {
                             desired = observed.settings
-                            notice = "部分设置已生效，请核对后继续设置"
+                            notice = tr("部分设置已生效，请核对后继续设置")
                         }
                     }
                     outcome.status == "stale" -> {
@@ -275,7 +276,7 @@ internal fun ContactPrivacyDialog(
                             desired = observed.settings
                         } else {
                             blocked = true
-                            notice = "资料已变化，但未带回最新状态；请关闭对话框后重新打开核对"
+                            notice = tr("资料已变化，但未带回最新状态；请关闭对话框后重新打开核对")
                         }
                     }
                     outcome.status in setOf("rejected", "not_submitted") -> {
@@ -284,13 +285,13 @@ internal fun ContactPrivacyDialog(
                     }
                     else -> {
                         blocked = true
-                        notice = "无法确定朋友圈权限是否已生效；请关闭后重新打开核对"
+                        notice = tr("无法确定朋友圈权限是否已生效；请关闭后重新打开核对")
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                failure = error.message ?: "朋友圈权限提交失败"
+                failure = error.message ?: tr("朋友圈权限提交失败")
                 blocked = true
             } finally {
                 busy = false
@@ -303,27 +304,27 @@ internal fun ContactPrivacyDialog(
     val canSave = editing && currentSettings != null && desired != currentSettings
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("朋友圈权限") },
+        title = { Text(tr("朋友圈权限")) },
         text = {
             Column(
                 Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("联系人：$displayName", style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
+                Text(tr("联系人：{0}", displayName), style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
                 if (loading) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Text("正在读取当前权限…", style = PyTheme.type.footnote)
+                    Text(tr("正在读取当前权限…"), style = PyTheme.type.footnote)
                 }
-                PrivacyToggle("仅聊天", "不让对方查看我的朋友圈和状态", desired.chatsOnly, editing) { desired = desired.copy(chatsOnly = it) }
-                PrivacyToggle("不让他看我", "不让他看我的朋友圈", desired.hideMyPosts, editing) { desired = desired.copy(hideMyPosts = it) }
-                PrivacyToggle("不看他", "不看他（她）的朋友圈", desired.hideTheirPosts, editing) { desired = desired.copy(hideTheirPosts = it) }
+                PrivacyToggle(tr("仅聊天"), tr("不让对方查看我的朋友圈和状态"), desired.chatsOnly, editing) { desired = desired.copy(chatsOnly = it) }
+                PrivacyToggle(tr("不让他看我"), tr("不让他看我的朋友圈"), desired.hideMyPosts, editing) { desired = desired.copy(hideMyPosts = it) }
+                PrivacyToggle(tr("不看他"), tr("不看他（她）的朋友圈"), desired.hideTheirPosts, editing) { desired = desired.copy(hideTheirPosts = it) }
                 failure?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.destructive) }
                 notice?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.accent) }
-                Text("提交后会回读服务端当前设置；只有回读一致才显示已确认。", style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
+                Text(tr("提交后会回读服务端当前设置；只有回读一致才显示已确认。"), style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
             }
         },
-        confirmButton = { TextButton(onClick = { submit() }, enabled = canSave) { Text("保存") } },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") } },
+        confirmButton = { TextButton(onClick = { submit() }, enabled = canSave) { Text(tr("保存")) } },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text(tr("取消")) } },
     )
 }
 
@@ -372,7 +373,7 @@ internal fun ContactRemovalDialog(
             val reply = call(ContactWrites.openRemoval(peer))
             val value = ContactWrites.removalObservation(reply)
             if (value == null) {
-                failure = contactWriteFailure(reply) ?: "无法读取联系人关系"
+                failure = contactWriteFailure(reply) ?: tr("无法读取联系人关系")
             } else {
                 observation = value
                 blocked = false
@@ -380,7 +381,7 @@ internal fun ContactRemovalDialog(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            failure = error.message ?: "无法读取联系人关系"
+            failure = error.message ?: tr("无法读取联系人关系")
         } finally {
             loading = false
         }
@@ -401,7 +402,7 @@ internal fun ContactRemovalDialog(
                 )
                 val outcome = ContactWrites.removalOutcome(reply)
                 if (outcome == null) {
-                    failure = contactWriteFailure(reply) ?: "服务端返回了无法识别的删除结果"
+                    failure = contactWriteFailure(reply) ?: tr("服务端返回了无法识别的删除结果")
                     blocked = true
                     return@launch
                 }
@@ -410,12 +411,12 @@ internal fun ContactRemovalDialog(
                 when {
                     outcome.approvalRequired -> {
                         blocked = true
-                        notice = "需要重新验证身份；请重新连接后再试"
+                        notice = tr("需要重新验证身份；请重新连接后再试")
                     }
                     outcome.confirmed -> {
                         if (observed == null) {
                             blocked = true
-                            notice = "删除已确认，但未带回最新状态；请关闭后重新打开核对"
+                            notice = tr("删除已确认，但未带回最新状态；请关闭后重新打开核对")
                         } else {
                             onRemoved()
                             return@launch
@@ -423,7 +424,7 @@ internal fun ContactRemovalDialog(
                     }
                     outcome.status == "needs_review" || outcome.status == "awaiting_readback" -> {
                         blocked = true
-                        notice = ContactWrites.statusLabel(outcome.status) + "；请关闭对话框后重新打开核对"
+                        notice = ContactWrites.statusLabel(outcome.status) + tr("；请关闭对话框后重新打开核对")
                     }
                     outcome.status in setOf("stale", "rejected", "not_submitted") -> {
                         notice = ContactWrites.statusLabel(outcome.status)
@@ -431,13 +432,13 @@ internal fun ContactRemovalDialog(
                     }
                     else -> {
                         blocked = true
-                        notice = "无法确定删除是否已生效；请关闭对话框后重新打开核对"
+                        notice = tr("无法确定删除是否已生效；请关闭对话框后重新打开核对")
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                failure = error.message ?: "删除联系人失败"
+                failure = error.message ?: tr("删除联系人失败")
                 blocked = true
             } finally {
                 busy = false
@@ -449,7 +450,7 @@ internal fun ContactRemovalDialog(
     val canSave = current?.member == true && !loading && !busy && !blocked
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("删除好友") },
+        title = { Text(tr("删除好友")) },
         text = {
             Column(
                 Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
@@ -457,19 +458,19 @@ internal fun ContactRemovalDialog(
             ) {
                 if (loading) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Text("正在核对好友关系…", style = PyTheme.type.footnote)
+                    Text(tr("正在核对好友关系…"), style = PyTheme.type.footnote)
                 }
-                Text("确定从通讯录中删除「$displayName」？", style = PyTheme.type.body)
-                Text("删除会提交到服务端；提交后需要回读服务端确认，结果待确认时请不要重复操作。", style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
+                Text(tr("确定从通讯录中删除「{0}」？", displayName), style = PyTheme.type.body)
+                Text(tr("删除会提交到服务端；提交后需要回读服务端确认，结果待确认时请不要重复操作。"), style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
                 if (!loading && current != null && !current.member) {
-                    Text("当前不是有效好友关系，无需删除。", style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
+                    Text(tr("当前不是有效好友关系，无需删除。"), style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
                 }
                 failure?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.destructive) }
                 notice?.let { Text(it, style = PyTheme.type.footnote, color = PyTheme.colors.accent) }
             }
         },
-        confirmButton = { TextButton(onClick = { submit() }, enabled = canSave) { Text("删除") } },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") } },
+        confirmButton = { TextButton(onClick = { submit() }, enabled = canSave) { Text(tr("删除")) } },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text(tr("取消")) } },
     )
 }
 
@@ -478,6 +479,6 @@ private fun contactWriteFailure(reply: JSONObject): String? {
     val code = reply.optString("error").takeIf { it.isNotBlank() && it != "null" }
     if (code != null) return readError(code)
     val kind = reply.optString("kind")
-    if (kind.isNotBlank()) return "操作未完成：$kind"
+    if (kind.isNotBlank()) return tr("操作未完成：{0}", kind)
     return null
 }

@@ -55,6 +55,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 发表通道：由 InboxController 注入（内部换前台租约、写 generation、走 publishMoment ABI）。 */
 internal interface MomentsPublishTransport {
@@ -109,7 +110,7 @@ internal class MomentsPublisher(
         if (busy) {
             busy = false
             ledger.finish("needs_review", null)
-            error = "发布等待已中断；结果未知，请在官方微信核对后再解除锁定。"
+            error = tr("发布等待已中断；结果未知，请在官方微信核对后再解除锁定。")
         }
     }
 
@@ -118,9 +119,9 @@ internal class MomentsPublisher(
         if (busy) return
         if (ledger.unlockConfirmed()) {
             error = null
-            notice = "已解除发表锁定。"
+            notice = tr("已解除发表锁定。")
         } else {
-            error = ledger.error ?: "无法更新发表记录。"
+            error = ledger.error ?: tr("无法更新发表记录。")
         }
     }
 
@@ -139,15 +140,15 @@ internal class MomentsPublisher(
         notice = null
         val mediaKind = MomentsPublish.mediaKindOf(images.size, video != null)
         if (mediaKind == null) {
-            error = if (video != null) "不支持同一条动态同时带图片和视频。" else "一条动态最多 9 张图片。"
+            error = if (video != null) tr("不支持同一条动态同时带图片和视频。") else tr("一条动态最多 9 张图片。")
             return
         }
         if (!ledger.usable) {
-            error = ledger.error ?: "发表入口不可用。"
+            error = ledger.error ?: tr("发表入口不可用。")
             return
         }
         if (ledger.hasPending) {
-            error = "当前账号有一条发表结果尚待核对，已暂停新的发表。"
+            error = tr("当前账号有一条发表结果尚待核对，已暂停新的发表。")
             return
         }
         val contentProblem = MomentsPublish.contentProblem(text)
@@ -156,7 +157,7 @@ internal class MomentsPublisher(
             return
         }
         if (mediaKind == "none" && text.isBlank()) {
-            error = "请输入正文，或选择图片/视频后再发表。"
+            error = tr("请输入正文，或选择图片/视频后再发表。")
             return
         }
         if (mediaKind == "images") {
@@ -180,7 +181,7 @@ internal class MomentsPublisher(
         }
         val createdAt = ledger.reserveTime(now())
         if (createdAt == null) {
-            error = ledger.error ?: "无法预约发表时间，未提交。"
+            error = ledger.error ?: tr("无法预约发表时间，未提交。")
             return
         }
         val operation = UUID.randomUUID().toString()
@@ -200,7 +201,7 @@ internal class MomentsPublisher(
                 platformContext = platformContext(),
             )
         } catch (failure: Exception) {
-            error = "发表参数不合法：" + (failure.message ?: "")
+            error = tr("发表参数不合法：") + (failure.message ?: "")
             return
         }
         val media = when (mediaKind) {
@@ -209,7 +210,7 @@ internal class MomentsPublisher(
             else -> emptyList()
         }
         if (!ledger.reserve(operation, intent, media.size)) {
-            error = ledger.error ?: "无法保存发表记录，未提交。"
+            error = ledger.error ?: tr("无法保存发表记录，未提交。")
             return
         }
         busy = true
@@ -220,7 +221,7 @@ internal class MomentsPublisher(
             try {
                 if (!ledger.markSubmitting()) {
                     ledger.clear()
-                    error = "无法保存发表记录，未提交。"
+                    error = tr("无法保存发表记录，未提交。")
                     return@launch
                 }
                 val reply = transport.publish(intent, media)
@@ -230,7 +231,7 @@ internal class MomentsPublisher(
                     MomentsPublish.outcome(reply, account, operation)
                 }
                 if (!ledger.finish(outcome.status, outcome.postID)) {
-                    throw IllegalStateException("发表记录无法写入")
+                    throw IllegalStateException(tr("发表记录无法写入"))
                 }
                 if (outcome.clearsDraft) {
                     ledger.clear()
@@ -242,12 +243,12 @@ internal class MomentsPublisher(
             } catch (cancelled: CancellationException) {
                 if (ticket === job) {
                     ledger.finish("needs_review", null)
-                    error = "发布等待已中断；结果未知，请在官方微信核对后再解除锁定。"
+                    error = tr("发布等待已中断；结果未知，请在官方微信核对后再解除锁定。")
                 }
                 throw cancelled
             } catch (failure: Exception) {
                 ledger.finish("needs_review", null)
-                error = "连接或结果读取失败，暂未能联系微信核对；已锁定发表入口，不会自动重发。"
+                error = tr("连接或结果读取失败，暂未能联系微信核对；已锁定发表入口，不会自动重发。")
             } finally {
                 if (ticket === job) {
                     busy = false
@@ -262,7 +263,7 @@ internal class MomentsPublisher(
                 ledger.clear()
                 busy = false
                 job = null
-                error = "发表页面已关闭，本次尚未提交。"
+                error = tr("发表页面已关闭，本次尚未提交。")
             }
         }
         pendingJob.start()
@@ -303,11 +304,11 @@ internal fun MomentsComposerScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             if (video != null) {
-                importMessage = "请先移除视频，一条动态不能同时带图片和视频。"
+                importMessage = tr("请先移除视频，一条动态不能同时带图片和视频。")
             } else {
                 val remaining = MomentsPublish.MAX_IMAGES - images.size
                 if (remaining <= 0) {
-                    importMessage = "最多只能选择 9 张图片。"
+                    importMessage = tr("最多只能选择 9 张图片。")
                 } else {
                     importing = true
                     importMessage = null
@@ -323,7 +324,7 @@ internal fun MomentsComposerScreen(
                         }
                         images = images + added
                         importing = false
-                        importMessage = if (failure == null) null else "部分图片未能加入：" + failure
+                        importMessage = if (failure == null) null else tr("部分图片未能加入：") + failure
                     }
                 }
             }
@@ -332,7 +333,7 @@ internal fun MomentsComposerScreen(
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             if (images.isNotEmpty()) {
-                importMessage = "请先移除图片，一条动态不能同时带图片和视频。"
+                importMessage = tr("请先移除图片，一条动态不能同时带图片和视频。")
             } else {
                 importing = true
                 importMessage = null
@@ -340,7 +341,7 @@ internal fun MomentsComposerScreen(
                     when (val ready = MomentsOutgoingMedia.video(context, uri)) {
                         is MomentsMediaReady.Video -> video = ready.draft
                         is MomentsMediaReady.Rejected -> importMessage = ready.reason
-                        else -> importMessage = "视频不可用。"
+                        else -> importMessage = tr("视频不可用。")
                     }
                     importing = false
                 }
@@ -350,14 +351,14 @@ internal fun MomentsComposerScreen(
 
     Column(modifier.fillMaxSize()) {
         PyInlineTopBar(
-            title = "发表朋友圈",
+            title = tr("发表朋友圈"),
             onBack = { if (!publisher.busy) onClose() },
             actions = {
                 TextButton(
                     onClick = { confirming = true },
                     enabled = !publisher.busy && !importing && !publisher.locked,
                 ) {
-                    Text("发表", style = type.headline, color = if (publisher.locked) colors.tertiaryText else colors.accent)
+                    Text(tr("发表"), style = type.headline, color = if (publisher.locked) colors.tertiaryText else colors.accent)
                 }
             },
         )
@@ -366,12 +367,12 @@ internal fun MomentsComposerScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!ledger.usable) {
-                PyWarningCard(ledger.error ?: "发表操作记录不可用，已停用发表。")
+                PyWarningCard(ledger.error ?: tr("发表操作记录不可用，已停用发表。"))
             } else if (ledger.hasPending) {
-                PyWarningCard("当前账号有一条发表结果尚待核对，已暂停新的发表。请先在官方微信确认结果。")
+                PyWarningCard(tr("当前账号有一条发表结果尚待核对，已暂停新的发表。请先在官方微信确认结果。"))
                 PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
                     MomentActionRow(
-                        title = "已核对，解除发表锁定",
+                        title = tr("已核对，解除发表锁定"),
                         onClick = publisher::unlockConfirmed,
                         enabled = !publisher.busy,
                         icon = PyIcons.check,
@@ -383,13 +384,13 @@ internal fun MomentsComposerScreen(
                 value = text,
                 onValueChange = { text = it },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
-                label = { Text("这一刻的想法……") },
+                label = { Text(tr("这一刻的想法……")) },
                 minLines = 5,
                 enabled = !publisher.busy,
                 isError = MomentsPublish.contentProblem(text) != null,
                 supportingText = {
                     Text(
-                        text.toByteArray().size.toString() + " / " + MomentsPublish.MAX_CONTENT_BYTES + " 字节",
+                        text.toByteArray().size.toString() + " / " + MomentsPublish.MAX_CONTENT_BYTES + tr(" 字节"),
                         style = type.footnote,
                     )
                 },
@@ -408,7 +409,7 @@ internal fun MomentsComposerScreen(
                 }
                 if (images.size > 3) {
                     Text(
-                        "已选 " + images.size + " 张图片（" + MomentsPublish.MAX_IMAGES + " 张以内）",
+                        tr("已选 ") + images.size + tr(" 张图片（") + MomentsPublish.MAX_IMAGES + tr(" 张以内）"),
                         style = type.footnote,
                         color = colors.secondaryText,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -416,7 +417,7 @@ internal fun MomentsComposerScreen(
                 }
                 video?.let {
                     Text(
-                        "视频 " + it.seconds + " 秒（MP4，不转码）",
+                        tr("视频 ") + it.seconds + tr(" 秒（MP4，不转码）"),
                         style = type.footnote,
                         color = colors.secondaryText,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -426,7 +427,7 @@ internal fun MomentsComposerScreen(
             PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
                 if (video == null && images.size < MomentsPublish.MAX_IMAGES) {
                     MomentActionRow(
-                        title = if (images.isEmpty()) "添加图片" else "继续添加图片",
+                        title = if (images.isEmpty()) tr("添加图片") else tr("继续添加图片"),
                         onClick = {
                             importMessage = null
                             imagePicker.launch(
@@ -440,7 +441,7 @@ internal fun MomentsComposerScreen(
                 }
                 if (images.isEmpty()) {
                     MomentActionRow(
-                        title = if (video == null) "添加视频" else "替换视频",
+                        title = if (video == null) tr("添加视频") else tr("替换视频"),
                         onClick = {
                             importMessage = null
                             videoPicker.launch(
@@ -453,7 +454,7 @@ internal fun MomentsComposerScreen(
                     PyRowDivider()
                 }
                 MomentActionRow(
-                    title = "谁可以看：" + visibilityLabel(visibility),
+                    title = tr("谁可以看：") + visibilityLabel(visibility),
                     onClick = { visibilityOpen = true },
                     enabled = !publisher.busy,
                     icon = PyIcons.contacts,
@@ -474,7 +475,7 @@ internal fun MomentsComposerScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     CircularProgressIndicator(Modifier.size(20.dp))
-                    Text("正在整备媒体（本机压缩，不上传）……", style = type.footnote, color = colors.secondaryText)
+                    Text(tr("正在整备媒体（本机压缩，不上传）……"), style = type.footnote, color = colors.secondaryText)
                 }
             }
             publisher.error?.let {
@@ -500,7 +501,7 @@ internal fun MomentsComposerScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     CircularProgressIndicator(Modifier.size(20.dp))
-                    Text("正在发表……结果确认前请勿重发。", style = type.footnote, color = colors.secondaryText)
+                    Text(tr("正在发表……结果确认前请勿重发。"), style = type.footnote, color = colors.secondaryText)
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -510,46 +511,46 @@ internal fun MomentsComposerScreen(
     if (visibilityOpen) {
         AlertDialog(
             onDismissRequest = { visibilityOpen = false },
-            title = { Text("谁可以看") },
+            title = { Text(tr("谁可以看")) },
             text = {
                 Column {
-                    VisibilityChoice("所有朋友可见", visibility == "friends") {
+                    VisibilityChoice(tr("所有朋友可见"), visibility == "friends") {
                         visibility = "friends"
                         visibilityOpen = false
                     }
-                    VisibilityChoice("仅自己可见", visibility == "only_me") {
+                    VisibilityChoice(tr("仅自己可见"), visibility == "only_me") {
                         visibility = "only_me"
                         visibilityOpen = false
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { visibilityOpen = false }) { Text("关闭") } },
+            confirmButton = { TextButton(onClick = { visibilityOpen = false }) { Text(tr("关闭")) } },
         )
     }
 
     if (confirming) {
         AlertDialog(
             onDismissRequest = { confirming = false },
-            title = { Text("只发表一次这条朋友圈？") },
-            text = { Text("发表不会自动重发；若结果未知，入口会被锁定，需要你在官方微信核对后手动解锁。") },
+            title = { Text(tr("只发表一次这条朋友圈？")) },
+            text = { Text(tr("发表不会自动重发；若结果未知，入口会被锁定，需要你在官方微信核对后手动解锁。")) },
             confirmButton = {
                 TextButton(
                     onClick = {
                         confirming = false
                         publisher.submit(scope, text, images, video, visibility)
                     },
-                ) { Text("确认发表") }
+                ) { Text(tr("确认发表")) }
             },
-            dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text(tr("取消")) } },
         )
     }
 }
 
 internal fun visibilityLabel(value: String): String = when (value) {
-    "only_me" -> "仅自己"
-    "visible_to" -> "部分可见"
-    "hidden_from" -> "不给谁看"
-    else -> "所有朋友"
+    "only_me" -> tr("仅自己")
+    "visible_to" -> tr("部分可见")
+    "hidden_from" -> tr("不给谁看")
+    else -> tr("所有朋友")
 }
 
 @Composable

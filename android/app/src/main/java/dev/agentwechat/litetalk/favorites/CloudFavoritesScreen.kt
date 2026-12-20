@@ -88,6 +88,7 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * The injected caller owns the live session, its generation and serialized native access.
@@ -169,15 +170,15 @@ internal fun CloudFavoritesScreen(
                 val ready = reader(record, asset) { }
                 downloaded = ready
                 withContext(Dispatchers.IO) {
-                    val output = resolver.openOutputStream(destination, "w") ?: throw IllegalStateException("无法写入所选位置")
+                    val output = resolver.openOutputStream(destination, "w") ?: throw IllegalStateException(tr("无法写入所选位置"))
                     output.use { stream -> ready.file.inputStream().use { input -> input.copyTo(stream, 64 * 1024) } }
                 }
-                exportNotice = "已导出 " + asset.suggestedName + "（" + ready.bytes + " 字节）。"
+                exportNotice = tr("已导出 ") + asset.suggestedName + "（" + ready.bytes + tr(" 字节）。")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 runCatching { android.provider.DocumentsContract.deleteDocument(resolver, destination) }
-                exportNotice = "导出失败：" + (error.message ?: "未知错误")
+                exportNotice = tr("导出失败：") + (error.message ?: tr("未知错误"))
             } finally {
                 downloaded?.close()
                 exporting = false
@@ -203,10 +204,10 @@ internal fun CloudFavoritesScreen(
     }
     fun startNoteEdit() {
         val detail = state.detail ?: return
-        val reader = readAsset ?: run { noteReadError = "当前宿主未提供附件读取通道，无法编辑笔记。"; return }
+        val reader = readAsset ?: run { noteReadError = tr("当前宿主未提供附件读取通道，无法编辑笔记。"); return }
         val assets = runCatching { FavoriteAsset.parse(detail.record.optJSONObject("rich")) }.getOrDefault(emptyList())
         val body = assets.firstOrNull { it.kind == "body" }
-        if (body == null) { noteReadError = "这条收藏没有可编辑的笔记正文。"; return }
+        if (body == null) { noteReadError = tr("这条收藏没有可编辑的笔记正文。"); return }
         val anchors = assets.filter { it.kind != "body" }.mapNotNull { it.anchor }.toSet()
         noteLoading = true
         noteReadError = null
@@ -220,7 +221,7 @@ internal fun CloudFavoritesScreen(
                 }
                 val blocks = FavoriteNoteReader.read(html, anchors)
                 if (blocks == null) {
-                    noteReadError = "笔记正文格式无法识别，只能只读查看。"
+                    noteReadError = tr("笔记正文格式无法识别，只能只读查看。")
                 } else {
                     noteDraft = FavoriteNoteDraft(
                         FavoriteNoteRules.plainText(blocks),
@@ -231,7 +232,7 @@ internal fun CloudFavoritesScreen(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                noteReadError = "读取笔记正文失败：" + (error.message ?: "未知错误")
+                noteReadError = tr("读取笔记正文失败：") + (error.message ?: tr("未知错误"))
             } finally {
                 noteLoading = false
             }
@@ -251,11 +252,11 @@ internal fun CloudFavoritesScreen(
     if (confirmingDelete) {
         PyDialog(
             onDismiss = { if (!state.busy) confirmingDelete = false },
-            title = "删除此收藏？",
+            title = tr("删除此收藏？"),
             size = PyDialogSize.Sm,
             closeDisabled = state.busy,
             actions = {
-                TextButton(onClick = { confirmingDelete = false }, enabled = !state.busy) { Text("取消") }
+                TextButton(onClick = { confirmingDelete = false }, enabled = !state.busy) { Text(tr("取消")) }
                 TextButton(
                     onClick = {
                         confirmingDelete = false
@@ -268,11 +269,11 @@ internal fun CloudFavoritesScreen(
                         }
                     },
                     enabled = !state.busy,
-                ) { Text("删除", color = PyTheme.colors.destructive) }
+                ) { Text(tr("删除"), color = PyTheme.colors.destructive) }
             },
         ) {
             Text(
-                text = "将从云端删除「${state.detail?.title?.ifBlank { "收藏 ${state.selectedId}" }}」。此操作不可撤销。",
+                text = tr("将从云端删除「{0}」。此操作不可撤销。", state.detail?.title?.ifBlank { "收藏 ${state.selectedId}" }),
                 style = PyTheme.type.body,
                 color = PyTheme.colors.secondaryText,
             )
@@ -346,7 +347,7 @@ internal fun CloudFavoritesScreen(
     Column(modifier.fillMaxSize()) {
         if (selectedId == null && !creating) {
             PyLargeTitle(
-                title = "收藏",
+                title = tr("收藏"),
                 actions = {
                     IconButton(
                         enabled = !state.busy && !creator.busy,
@@ -354,7 +355,7 @@ internal fun CloudFavoritesScreen(
                     ) {
                         Icon(
                             imageVector = PyIcons.add,
-                            contentDescription = "新建文字收藏",
+                            contentDescription = tr("新建文字收藏"),
                             tint = if (!state.busy && !creator.busy) colors.accent else colors.tertiaryText,
                         )
                     }
@@ -364,14 +365,14 @@ internal fun CloudFavoritesScreen(
                     ) {
                         Icon(
                             imageVector = PyIcons.refresh,
-                            contentDescription = "刷新",
+                            contentDescription = tr("刷新"),
                             tint = if (!state.busy) colors.accent else colors.tertiaryText,
                         )
                     }
                 },
             )
         } else {
-            PyInlineTopBar(title = if (selectedId != null) "收藏详情" else "新建文字收藏", onBack = ::back)
+            PyInlineTopBar(title = if (selectedId != null) tr("收藏详情") else tr("新建文字收藏"), onBack = ::back)
         }
         state.error?.let { message ->
             if (state.failedMode == "more") {
@@ -399,7 +400,7 @@ internal fun CloudFavoritesScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 CircularProgressIndicator(Modifier.size(20.dp))
-                Text("正在读取…", style = type.footnote, color = colors.secondaryText)
+                Text(tr("正在读取…"), style = type.footnote, color = colors.secondaryText)
             }
         }
         if (selectedId != null) {
@@ -411,7 +412,7 @@ internal fun CloudFavoritesScreen(
                 item {
                     PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
                         FavoriteActionRow(
-                            title = if (state.detail == null) "重试读取" else "重新读取详情",
+                            title = if (state.detail == null) tr("重试读取") else tr("重新读取详情"),
                             onClick = { state.loadDetail(scope, { latestCall(it) }, selectedId) },
                             enabled = !state.busy,
                             icon = PyIcons.refresh,
@@ -419,7 +420,7 @@ internal fun CloudFavoritesScreen(
                         if (state.detail != null) {
                             PyRowDivider()
                             FavoriteActionRow(
-                                title = if (showJson) "显示正文" else "完整 JSON",
+                                title = if (showJson) tr("显示正文") else tr("完整 JSON"),
                                 onClick = { showJson = !showJson },
                                 icon = PyIcons.file,
                             )
@@ -428,7 +429,7 @@ internal fun CloudFavoritesScreen(
                             val canEditTags = detail != null && !detail.deleted
                             PyRowDivider()
                             FavoriteActionRow(
-                                title = if (editingText) "收起修改文字" else "修改文字",
+                                title = if (editingText) tr("收起修改文字") else tr("修改文字"),
                                 onClick = {
                                     editText = detail?.body.orEmpty()
                                     editingText = !editingText
@@ -439,7 +440,7 @@ internal fun CloudFavoritesScreen(
                             )
                             PyRowDivider()
                             FavoriteActionRow(
-                                title = if (editingTags) "收起编辑标签" else "编辑标签",
+                                title = if (editingTags) tr("收起编辑标签") else tr("编辑标签"),
                                 onClick = {
                                     editTags = detail?.record?.optJSONArray("tags")
                                         ?.let { array -> List(array.length()) { array.getString(it) } }
@@ -452,7 +453,7 @@ internal fun CloudFavoritesScreen(
                             )
                             PyRowDivider()
                             FavoriteActionRow(
-                                title = "删除此收藏",
+                                title = tr("删除此收藏"),
                                 onClick = { confirmingDelete = true },
                                 enabled = detail != null && !detail.deleted && !state.busy,
                                 icon = PyIcons.delete,
@@ -460,7 +461,7 @@ internal fun CloudFavoritesScreen(
                             )
                             PyRowDivider()
                             FavoriteActionRow(
-                                title = if (editingLink) "收起编辑链接" else "编辑链接",
+                                title = if (editingLink) tr("收起编辑链接") else tr("编辑链接"),
                                 onClick = {
                                     val link = detail?.record?.optJSONObject("rich")?.optString("link").orEmpty()
                                     editLinkTitle = detail?.title.orEmpty()
@@ -475,7 +476,7 @@ internal fun CloudFavoritesScreen(
                             if (detail != null && !detail.deleted && detail.record.optJSONObject("rich")?.optBoolean("editableNote") == true && uploadNote != null) {
                                 PyRowDivider()
                                 FavoriteActionRow(
-                                    title = if (noteLoading) "正在读取笔记正文…" else "编辑笔记",
+                                    title = if (noteLoading) tr("正在读取笔记正文…") else tr("编辑笔记"),
                                     onClick = { startNoteEdit() },
                                     enabled = !state.busy && !noteLoading,
                                     icon = PyIcons.compose,
@@ -484,12 +485,12 @@ internal fun CloudFavoritesScreen(
                         }
                         if (state.busy) {
                             PyRowDivider()
-                            FavoriteActionRow(title = "停止读取", onClick = state::cancel, icon = PyIcons.close, chevron = false)
+                            FavoriteActionRow(title = tr("停止读取"), onClick = state::cancel, icon = PyIcons.close, chevron = false)
                         }
                     }
                 }
                 item {
-                    Text("编号 $selectedId", style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                    Text(tr("编号 {0}", selectedId), style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
                 }
                 val detail = state.detail
                 if (detail != null) {
@@ -500,7 +501,7 @@ internal fun CloudFavoritesScreen(
                     } else {
                         item {
                             Text(
-                                if (detail.deleted) "云端详情显示此收藏已删除。" else detail.title.ifBlank { "收藏 $selectedId" },
+                                if (detail.deleted) tr("云端详情显示此收藏已删除。") else detail.title.ifBlank { tr("收藏 {0}", selectedId) },
                                 style = type.headline,
                                 color = colors.primaryText,
                                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -509,7 +510,7 @@ internal fun CloudFavoritesScreen(
                         item {
                             SelectionContainer {
                                 Text(
-                                    detail.body.ifBlank { if (detail.deleted) "" else "此类型没有可读正文，可查看完整 JSON。" },
+                                    detail.body.ifBlank { if (detail.deleted) "" else tr("此类型没有可读正文，可查看完整 JSON。") },
                                     style = type.body,
                                     color = colors.primaryText,
                                     modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -519,7 +520,7 @@ internal fun CloudFavoritesScreen(
                         item {
                             val tags = detail.record.optJSONArray("tags")
                             Text(
-                                if (tags == null) "标签：未读取或未知" else "标签：" + List(tags.length()) { tags.getString(it) }.joinToString("、").ifBlank { "无" },
+                                if (tags == null) tr("标签：未读取或未知") else tr("标签：") + List(tags.length()) { tags.getString(it) }.joinToString("、").ifBlank { tr("无") },
                                 style = type.subheadline,
                                 color = colors.secondaryText,
                                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -528,19 +529,19 @@ internal fun CloudFavoritesScreen(
                         detail.record.optJSONObject("rich")?.optString("link")?.takeIf { it.isNotBlank() && it != "null" }?.let { link ->
                             item {
                                 SelectionContainer {
-                                    Text("链接：$link", style = type.subheadline, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                                    Text(tr("链接：{0}", link), style = type.subheadline, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
                                 }
                                 if (WebPolicy.isHttpUrl(link)) {
                                     TextButton(
                                         onClick = { webLink = link },
                                         modifier = Modifier.padding(horizontal = PyDim.pagePadding),
-                                    ) { Text("在应用内打开网页") }
+                                    ) { Text(tr("在应用内打开网页")) }
                                 }
                             }
                         }
                         item {
                             Text(
-                                "版本 ${detail.record.getLong("sequence")} · 完整响应可通过「完整 JSON」查看并选择复制。",
+                                tr("版本 {0} · 完整响应可通过「完整 JSON」查看并选择复制。", detail.record.getLong("sequence")),
                                 style = type.footnote,
                                 color = colors.secondaryText,
                                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -556,13 +557,13 @@ internal fun CloudFavoritesScreen(
                                         value = editText,
                                         onValueChange = { editText = it },
                                         modifier = Modifier.fillMaxWidth(),
-                                        label = { Text("收藏文字（最多8192字节）") },
+                                        label = { Text(tr("收藏文字（最多8192字节）")) },
                                         minLines = 3,
                                         maxLines = 8,
                                         enabled = !state.busy,
                                     )
                                     PyPrimaryButton(
-                                        text = "保存修改",
+                                        text = tr("保存修改"),
                                         enabled = !state.busy && validFavoriteText(editText) && editText != detail.body,
                                         onClick = {
                                             val command = JSONObject()
@@ -577,7 +578,7 @@ internal fun CloudFavoritesScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                     Text(
-                                        "修改会覆盖云端原文字，并以当前版本号 ${detail.record.getLong("sequence")} 提交；版本冲突时微信会拒绝。",
+                                        tr("修改会覆盖云端原文字，并以当前版本号 {0} 提交；版本冲突时微信会拒绝。", detail.record.getLong("sequence")),
                                         style = type.footnote,
                                         color = colors.secondaryText,
                                     )
@@ -594,12 +595,12 @@ internal fun CloudFavoritesScreen(
                                         value = editTags,
                                         onValueChange = { editTags = it },
                                         modifier = Modifier.fillMaxWidth(),
-                                        label = { Text("标签（用中文逗号分隔，最多 12 个，每个最多 80 字节）") },
+                                        label = { Text(tr("标签（用中文逗号分隔，最多 12 个，每个最多 80 字节）")) },
                                         maxLines = 3,
                                         enabled = !state.busy,
                                     )
                                     PyPrimaryButton(
-                                        text = "保存标签",
+                                        text = tr("保存标签"),
                                         enabled = !state.busy && validFavoriteTags(editTags),
                                         onClick = {
                                             val command = JSONObject()
@@ -614,7 +615,7 @@ internal fun CloudFavoritesScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                     Text(
-                                        "标签会整体替换云端标签；留空表示清空全部标签。",
+                                        tr("标签会整体替换云端标签；留空表示清空全部标签。"),
                                         style = type.footnote,
                                         color = colors.secondaryText,
                                     )
@@ -636,18 +637,18 @@ internal fun CloudFavoritesScreen(
                                     value = editLinkTitle,
                                     onValueChange = { editLinkTitle = it },
                                     modifier = Modifier.fillMaxWidth(),
-                                    label = { Text("标题") },
+                                    label = { Text(tr("标题")) },
                                     enabled = !state.busy,
                                 )
                                 OutlinedTextField(
                                     value = editLinkAddress,
                                     onValueChange = { editLinkAddress = it },
                                     modifier = Modifier.fillMaxWidth(),
-                                    label = { Text("链接地址（需含 ://）") },
+                                    label = { Text(tr("链接地址（需含 ://）")) },
                                     enabled = !state.busy,
                                 )
                                 PyPrimaryButton(
-                                    text = "保存链接",
+                                    text = tr("保存链接"),
                                     enabled = !state.busy && FavoriteWrites.linkProblem(editLinkTitle, editLinkAddress) == null,
                                     onClick = {
                                         val command = FavoriteWrites.editLink(
@@ -662,7 +663,7 @@ internal fun CloudFavoritesScreen(
                                     },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                Text("链接会整体替换云端标题与地址。", style = type.footnote, color = colors.secondaryText)
+                                Text(tr("链接会整体替换云端标题与地址。"), style = type.footnote, color = colors.secondaryText)
                             }
                         }
                     }
@@ -676,10 +677,10 @@ internal fun CloudFavoritesScreen(
                                         assets.forEachIndexed { index, asset ->
                                             if (index > 0) PyRowDivider()
                                             FavoriteActionRow(
-                                                title = asset.title.ifBlank { "附件" } + " · " + asset.bytes + " 字节",
+                                                title = asset.title.ifBlank { tr("附件") } + " · " + asset.bytes + tr(" 字节"),
                                                 onClick = {
                                                     if (readAsset == null) {
-                                                        exportNotice = "当前宿主未提供附件读取通道。"
+                                                        exportNotice = tr("当前宿主未提供附件读取通道。")
                                                     } else if (!exporting) {
                                                         pendingExport = asset
                                                         exportLauncher.launch(asset.suggestedName)
@@ -691,7 +692,7 @@ internal fun CloudFavoritesScreen(
                                         }
                                     }
                                 }
-                                if (exporting) Text("正在下载并导出…", style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 4.dp))
+                                if (exporting) Text(tr("正在下载并导出…"), style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 4.dp))
                                 exportNotice?.let { Text(it, style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 4.dp)) }
                             }
                         }
@@ -724,7 +725,7 @@ internal fun CloudFavoritesScreen(
                     if (state.busy) {
                         item {
                             PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp)) {
-                                FavoriteActionRow(title = "停止读取", onClick = state::cancel, icon = PyIcons.close, chevron = false)
+                                FavoriteActionRow(title = tr("停止读取"), onClick = state::cancel, icon = PyIcons.close, chevron = false)
                             }
                         }
                     }
@@ -732,11 +733,11 @@ internal fun CloudFavoritesScreen(
                         item {
                             Text(
                                 when (phase) {
-                                    "accepted" -> "云端已确认保存，编号 ${creator.entry?.optJSONObject("receipt")?.optLong("id")}。"
-                                    "rejected" -> "微信明确拒绝了保存请求。"
-                                    "not_submitted", "prepared" -> "已知尚未提交；可检查文字后手动保存。"
-                                    "submitting" -> "正在提交，请等待确认。"
-                                    else -> "保存结果待核对：请在微信检查，禁止自动或手动重发此操作。"
+                                    "accepted" -> tr("云端已确认保存，编号 {0}。", creator.entry?.optJSONObject("receipt")?.optLong("id"))
+                                    "rejected" -> tr("微信明确拒绝了保存请求。")
+                                    "not_submitted", "prepared" -> tr("已知尚未提交；可检查文字后手动保存。")
+                                    "submitting" -> tr("正在提交，请等待确认。")
+                                    else -> tr("保存结果待核对：请在微信检查，禁止自动或手动重发此操作。")
                                 },
                                 style = type.footnote,
                                 color = colors.secondaryText,
@@ -755,9 +756,9 @@ internal fun CloudFavoritesScreen(
                                 Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), label = { Text("收藏文字（最多8192字节）") }, minLines = 3, maxLines = 6, enabled = creator.canCreate)
+                                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), label = { Text(tr("收藏文字（最多8192字节）")) }, minLines = 3, maxLines = 6, enabled = creator.canCreate)
                                 PyPrimaryButton(
-                                    text = "保存到云端",
+                                    text = tr("保存到云端"),
                                     enabled = creator.canCreate && !state.busy && validFavoriteText(draft),
                                     onClick = {
                                         val online = try {
@@ -778,20 +779,20 @@ internal fun CloudFavoritesScreen(
                                     },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                Text("只有点击保存才会提交；中断或无法确认的请求保留日志，不会重发。", style = type.footnote, color = colors.secondaryText)
+                                Text(tr("只有点击保存才会提交；中断或无法确认的请求保留日志，不会重发。"), style = type.footnote, color = colors.secondaryText)
                             }
                         }
                     }
                     item {
                         PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
-                            FavoriteActionRow(title = "标签目录", onClick = { catalogOpen = true }, enabled = !state.busy, icon = PyIcons.tag)
+                            FavoriteActionRow(title = tr("标签目录"), onClick = { catalogOpen = true }, enabled = !state.busy, icon = PyIcons.tag)
                             PyRowDivider()
-                            FavoriteActionRow(title = "批量管理（删除 / 追加标签）", onClick = { batchOpen = true }, enabled = !state.busy && state.rows.isNotEmpty(), icon = PyIcons.select)
+                            FavoriteActionRow(title = tr("批量管理（删除 / 追加标签）"), onClick = { batchOpen = true }, enabled = !state.busy && state.rows.isNotEmpty(), icon = PyIcons.select)
                             PyRowDivider()
-                            FavoriteActionRow(title = "新建链接收藏", onClick = { linkOpen = true }, enabled = creator.canCreate, icon = PyIcons.link)
+                            FavoriteActionRow(title = tr("新建链接收藏"), onClick = { linkOpen = true }, enabled = creator.canCreate, icon = PyIcons.link)
                             if (uploadNote != null) {
                                 PyRowDivider()
-                                FavoriteActionRow(title = "新建云笔记", onClick = { noteDraft = FavoriteNoteDraft("", null) }, enabled = creator.canCreate, icon = PyIcons.compose)
+                                FavoriteActionRow(title = tr("新建云笔记"), onClick = { noteDraft = FavoriteNoteDraft("", null) }, enabled = creator.canCreate, icon = PyIcons.compose)
                             }
                         }
                     }
@@ -799,7 +800,7 @@ internal fun CloudFavoritesScreen(
                         PySearchField(
                             value = query,
                             onValueChange = { query = it },
-                            placeholder = "搜索标题、摘要、类型或标签",
+                            placeholder = tr("搜索标题、摘要、类型或标签"),
                             modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
                         )
                     }
@@ -816,7 +817,7 @@ internal fun CloudFavoritesScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Text(
-                                    text = "标签：$tag",
+                                    text = tr("标签：{0}", tag),
                                     style = type.footnote,
                                     color = colors.accent,
                                     maxLines = 1,
@@ -824,7 +825,7 @@ internal fun CloudFavoritesScreen(
                                 )
                                 Icon(
                                     imageVector = PyIcons.close,
-                                    contentDescription = "清除标签筛选",
+                                    contentDescription = tr("清除标签筛选"),
                                     tint = colors.accent,
                                     modifier = Modifier.size(14.dp),
                                 )
@@ -838,7 +839,7 @@ internal fun CloudFavoritesScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             PyFilterPill(
-                                label = "全部类型",
+                                label = tr("全部类型"),
                                 selected = selectedType == null,
                                 onClick = { selectedType = null },
                                 role = androidx.compose.ui.semantics.Role.RadioButton,
@@ -859,15 +860,15 @@ internal fun CloudFavoritesScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                "已读 ${state.pages.size} 页 · 当前 ${state.rows.values.count { !it.deleted }} 条 · 匹配 ${visible.size} 条",
+                                tr("已读 {0} 页 · 当前 {1} 条 · 匹配 {2} 条", state.pages.size, state.rows.values.count { !it.deleted }, visible.size),
                                 style = type.footnote,
                                 color = colors.secondaryText,
                             )
-                            Text("筛选仅覆盖已读取页；继续加载可扩展范围。日期未知时按更新时间排列。", style = type.footnote, color = colors.secondaryText)
+                            Text(tr("筛选仅覆盖已读取页；继续加载可扩展范围。日期未知时按更新时间排列。"), style = type.footnote, color = colors.secondaryText)
                         }
                     }
                     if (visible.isEmpty()) item {
-                        PyEmptyState(icon = PyIcons.favorites, title = if (state.busy) "正在读取收藏…" else "当前读取范围内没有匹配收藏。")
+                        PyEmptyState(icon = PyIcons.favorites, title = if (state.busy) tr("正在读取收藏…") else tr("当前读取范围内没有匹配收藏。"))
                     }
                     itemsIndexed(visible, key = { _, row -> row.id }) { index, row ->
                         FavoriteCardRow(
@@ -885,7 +886,7 @@ internal fun CloudFavoritesScreen(
                     }
                     item {
                         if (state.loadingMore) {
-                            FavoritesLoadingRow("正在加载更多…", Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp))
+                            FavoritesLoadingRow(tr("正在加载更多…"), Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp))
                         }
                         if (state.failedMode == "more" && !state.busy) {
                             state.error?.let { message ->
@@ -898,7 +899,7 @@ internal fun CloudFavoritesScreen(
                         }
                         PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp)) {
                             FavoriteActionRow(
-                                title = "从头刷新",
+                                title = tr("从头刷新"),
                                 onClick = { state.loadPage(scope, { latestCall(it) }, reset = true) },
                                 enabled = !state.busy,
                                 icon = PyIcons.refresh,
@@ -906,7 +907,7 @@ internal fun CloudFavoritesScreen(
                             PyRowDivider()
                             // 手动按钮保留为兜底：与自动加载共用 busy/游标保护，不会重复触发。
                             FavoriteActionRow(
-                                title = "加载下一页",
+                                title = tr("加载下一页"),
                                 onClick = { state.loadPage(scope, { latestCall(it) }) },
                                 enabled = !state.busy && state.more && !state.blocked,
                                 icon = PyIcons.download,
@@ -914,7 +915,7 @@ internal fun CloudFavoritesScreen(
                             if (state.pages.isNotEmpty()) {
                                 PyRowDivider()
                                 FavoriteActionRow(
-                                    title = if (showJson) "收起页 JSON" else "完整页 JSON",
+                                    title = if (showJson) tr("收起页 JSON") else tr("完整页 JSON"),
                                     onClick = { showJson = !showJson },
                                     icon = PyIcons.file,
                                 )
@@ -922,7 +923,7 @@ internal fun CloudFavoritesScreen(
                         }
                         if (!state.more && state.pages.isNotEmpty()) {
                             Text(
-                                "已读取本轮全部页面。",
+                                tr("已读取本轮全部页面。"),
                                 style = type.footnote,
                                 color = colors.secondaryText,
                                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -932,7 +933,7 @@ internal fun CloudFavoritesScreen(
                     if (showJson) state.pages.forEachIndexed { index, page ->
                         item {
                             Column(Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("第 ${index + 1} 页", style = type.footnote, color = colors.secondaryText)
+                                Text(tr("第 {0} 页", index + 1), style = type.footnote, color = colors.secondaryText)
                                 SelectionContainer { Text(page.toString(2), style = type.footnote, color = colors.primaryText) }
                             }
                         }
@@ -1071,7 +1072,7 @@ private fun favoriteTypeIcon(type: Int): ImageVector = when (type) {
     else -> PyIcons.favorites
 }
 
-private fun favoriteDate(seconds: Long): String = if (seconds > 0) DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(seconds * 1000)) else "日期未知"
+private fun favoriteDate(seconds: Long): String = if (seconds > 0) DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(seconds * 1000)) else tr("日期未知")
 
 /** 列表尾部是否进入预取范围；判定本体是纯函数 [isNearListEnd]，这里只负责从 Compose 读出可见项。 */
 private fun LazyListState.nearListEnd(): Boolean {
@@ -1092,7 +1093,7 @@ private fun FavoritesErrorRow(message: String, onRetry: () -> Unit, modifier: Mo
         Icon(PyIcons.warning, contentDescription = null, tint = colors.destructive, modifier = Modifier.size(18.dp))
         Text(message, style = type.footnote, color = colors.destructive, modifier = Modifier.weight(1f))
         Text(
-            text = "重试",
+            text = tr("重试"),
             style = type.footnote,
             color = colors.accent,
             modifier = Modifier
@@ -1160,7 +1161,7 @@ internal class FavoritesReadState(private val account: String) {
         reloadCall = null
         pendingNotice = null
         pendingError = null
-        if (busy) notice = "已停止读取；尚未完成的响应不会应用。可重试当前页。"
+        if (busy) notice = tr("已停止读取；尚未完成的响应不会应用。可重试当前页。")
         busy = false; refreshing = false; loadingMore = false
     }
 
@@ -1186,7 +1187,7 @@ internal class FavoritesReadState(private val account: String) {
             catch (failure: Exception) {
                 if (token == requestToken) {
                     sessionReady = false
-                    error = failure.message ?: "收藏读取失败，请重试。"
+                    error = failure.message ?: tr("收藏读取失败，请重试。")
                     failedMode = mode
                 }
             }
@@ -1220,7 +1221,7 @@ internal class FavoritesReadState(private val account: String) {
             more = inventory.more
             blocked = inventory.blocked
             nextCursor = inventory.cursor
-            if (blocked) error = "续页已停止：游标未前进、重复或已达 500 页读取上限。可从头刷新。"
+            if (blocked) error = tr("续页已停止：游标未前进、重复或已达 500 页读取上限。可从头刷新。")
         }
     }
 
@@ -1243,7 +1244,7 @@ internal class FavoritesReadState(private val account: String) {
                 more = inventory.more
                 blocked = inventory.blocked
                 nextCursor = inventory.cursor
-                if (blocked) error = "续页已停止：游标未前进、重复或已达 500 页读取上限。可从头刷新。"
+                if (blocked) error = tr("续页已停止：游标未前进、重复或已达 500 页读取上限。可从头刷新。")
             } else {
                 // 保留旧游标与续页状态：已加载的尾部仍然可以继续滚动到达。
                 inventory.overlay(page.changes)
@@ -1315,17 +1316,17 @@ internal class FavoritesReadState(private val account: String) {
                 val reply = call(JSONObject().put("action", "cloud_favorite_write").put("account", account).put("command", command))
                 coroutineContext.ensureActive()
                 require(reply.optString("kind") == "cloud_favorite_write" && reply.optString("account") == account) {
-                    "收藏写入回执无效，请下拉刷新后核对。"
+                    tr("收藏写入回执无效，请下拉刷新后核对。")
                 }
                 val result = reply.getJSONObject("cloudFavoriteWrite")
                 require(result.isNull("deleteResults") && result.isNull("tagResults") && result.isNull("inlineSaveIssue"))
                 val outcome = result.getString("outcome")
                 require(outcome in listOf("accepted", "rejected", "not_submitted", "needs_review"))
                 val text = when (outcome) {
-                    "accepted" -> "云端已确认保存。"
-                    "rejected" -> "微信明确拒绝了本次修改，请刷新后核对。"
-                    "not_submitted" -> "已知尚未提交：内容未变化、版本已过期或已被删除，请刷新后重试。"
-                    else -> "结果待核对：请在微信检查，禁止重发此操作。"
+                    "accepted" -> tr("云端已确认保存。")
+                    "rejected" -> tr("微信明确拒绝了本次修改，请刷新后核对。")
+                    "not_submitted" -> tr("已知尚未提交：内容未变化、版本已过期或已被删除，请刷新后重试。")
+                    else -> tr("结果待核对：请在微信检查，禁止重发此操作。")
                 }
                 notice = text
                 pendingNotice = text
@@ -1334,7 +1335,7 @@ internal class FavoritesReadState(private val account: String) {
                 throw cancelled
             } catch (failure: Exception) {
                 // 回执不合法同样属于「结果未知」：记录原因并仍然重读，绝不自动重发。
-                pendingError = failure.message ?: "收藏写入失败，请刷新后核对。"
+                pendingError = failure.message ?: tr("收藏写入失败，请刷新后核对。")
                 throw failure
             }
         }

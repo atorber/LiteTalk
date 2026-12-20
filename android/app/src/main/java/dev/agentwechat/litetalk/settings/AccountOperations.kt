@@ -3,6 +3,7 @@ package dev.agentwechat.litetalk.settings
 import dev.agentwechat.litetalk.workspace.AccountLogoutJournal
 import dev.agentwechat.litetalk.workspace.LogoutOutcome
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * Request builders and reply readers for the account-level actions on the
@@ -47,7 +48,7 @@ internal object AccountOperations {
     }
 
     /** The user-facing line for a settled or unresolved logout record. */
-    fun logoutTitle(record: AccountLogoutJournal.Record?): String = record?.title ?: "已断开本机。"
+    fun logoutTitle(record: AccountLogoutJournal.Record?): String = record?.title ?: tr("已断开本机。")
 
     /** Any stored record, settled or not, keeps the account from restoring automatically. */
     fun blocksRestore(record: AccountLogoutJournal.Record?): Boolean = record != null
@@ -63,23 +64,23 @@ internal object AccountOperations {
     /** Human-readable list of the XM_DIRECT_ROUTE_* bits that are set in [coverage]. */
     fun coverageNames(coverage: Int): List<String> {
         val names = ArrayList<String>()
-        if (coverage and 0x01 != 0) names += "主登录路由"
-        if (coverage and 0x02 != 0) names += "头像"
-        if (coverage and 0x04 != 0) names += "表情"
-        if (coverage and 0x08 != 0) names += "企业微信媒体"
-        if (coverage and 0x10 != 0) names += "视频号封面"
-        if (coverage and 0x20 != 0) names += "短 IPv6"
-        if (coverage and 0x40 != 0) names += "长 IPv6"
+        if (coverage and 0x01 != 0) names += tr("主登录路由")
+        if (coverage and 0x02 != 0) names += tr("头像")
+        if (coverage and 0x04 != 0) names += tr("表情")
+        if (coverage and 0x08 != 0) names += tr("企业微信媒体")
+        if (coverage and 0x10 != 0) names += tr("视频号封面")
+        if (coverage and 0x20 != 0) names += tr("短 IPv6")
+        if (coverage and 0x40 != 0) names += tr("长 IPv6")
         return names
     }
 
     /** Diagnostic summary for one account; [probe] null means the probe was not run. */
     fun diagnostics(coverage: Int, probe: RouteProbe?): String {
         val names = coverageNames(coverage)
-        val routes = if (names.isEmpty()) "路由未包含已知接入点" else "路由覆盖：${names.joinToString("、")}"
+        val routes = if (names.isEmpty()) tr("路由未包含已知接入点") else tr("路由覆盖：{0}", names.joinToString("、"))
         if (probe == null) return routes
-        val short = if (probe.shortReachable) "短连接可达" else "短连接不可达"
-        val long = if (probe.longReachable) "长连接可达" else "长连接不可达"
+        val short = if (probe.shortReachable) tr("短连接可达") else tr("短连接不可达")
+        val long = if (probe.longReachable) tr("长连接可达") else tr("长连接不可达")
         return "$routes；$short，$long"
     }
 }

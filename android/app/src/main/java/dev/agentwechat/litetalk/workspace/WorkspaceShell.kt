@@ -74,14 +74,15 @@ import dev.agentwechat.litetalk.settings.SettingsScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 底部五栏：与 iOS `workspaceTabs` 的顺序和文案一致；消息栏显示未静音未读总数或免打扰圆点。 */
 private enum class WorkspaceTab(val label: String, val icon: ImageVector) {
-    Messages("消息", PyIcons.messages),
-    Contacts("通讯录", PyIcons.contacts),
-    Moments("朋友圈", PyIcons.momentsAperture),
-    Favorites("收藏", PyIcons.favorites),
-    Settings("设置", PyIcons.settings),
+    Messages(tr("消息"), PyIcons.messages),
+    Contacts(tr("通讯录"), PyIcons.contacts),
+    Moments(tr("朋友圈"), PyIcons.momentsAperture),
+    Favorites(tr("收藏"), PyIcons.favorites),
+    Settings(tr("设置"), PyIcons.settings),
 }
 
 /**
@@ -246,8 +247,8 @@ internal fun WorkspaceShell(
                     LockedTab(
                         icon = PyIcons.moments,
                         // 已授权但连接只是被系统暂停时，不能再说“需要授权连接”。
-                        title = if (state is InboxState.Paused) "连接已暂停" else "朋友圈需要授权连接",
-                        description = if (state is InboxState.Paused) "回到消息标签点『立即恢复』即可继续。" else "连接当前账号后，才能查看朋友圈。",
+                        title = if (state is InboxState.Paused) tr("连接已暂停") else tr("朋友圈需要授权连接"),
+                        description = if (state is InboxState.Paused) tr("回到消息标签点『立即恢复』即可继续。") else tr("连接当前账号后，才能查看朋友圈。"),
                     )
                 }
                 WorkspaceTab.Favorites -> if (state is InboxState.Connected) {
@@ -265,8 +266,8 @@ internal fun WorkspaceShell(
                     LockedTab(
                         icon = PyIcons.favorites,
                         // 已授权但连接只是被系统暂停时，不能再说“需要授权账号”。
-                        title = if (state is InboxState.Paused) "连接已暂停" else "收藏需要授权账号",
-                        description = if (state is InboxState.Paused) "回到消息标签点『立即恢复』即可继续。" else "连接当前账号后，才能查看云收藏。",
+                        title = if (state is InboxState.Paused) tr("连接已暂停") else tr("收藏需要授权账号"),
+                        description = if (state is InboxState.Paused) tr("回到消息标签点『立即恢复』即可继续。") else tr("连接当前账号后，才能查看云收藏。"),
                     )
                 }
                 WorkspaceTab.Settings -> SettingsScreen(
@@ -398,9 +399,9 @@ internal fun DeveloperSelfCheck(
                 .padding(horizontal = edgePadding, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("开发者自检", style = type.headline, color = colors.primaryText)
+            Text(tr("开发者自检"), style = type.headline, color = colors.primaryText)
             Spacer(Modifier.weight(1f))
-            Text(if (expanded) "收起" else "展开", style = type.caption, color = colors.accent)
+            Text(if (expanded) tr("收起") else tr("展开"), style = type.caption, color = colors.accent)
         }
         if (expanded) {
             Column(
@@ -414,23 +415,23 @@ internal fun DeveloperSelfCheck(
             ) {
                 PyGroupedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("原生层", style = type.headline, color = colors.primaryText)
+                        Text(tr("原生层"), style = type.headline, color = colors.primaryText)
                         Text(
-                            "库：libxiaomei.so（libxiaomei_protocol_bridge.a 静态链接）",
+                            tr("库：libxiaomei.so（libxiaomei_protocol_bridge.a 静态链接）"),
                             style = type.footnote,
                             color = colors.primaryText,
                         )
                         Text(
-                            "构建目标：${XmNative.runCatching { buildTarget() }.getOrDefault("未加载")}",
+                            tr("构建目标：{0}", XmNative.runCatching { buildTarget() }.getOrDefault("未加载")),
                             style = type.footnote,
                             color = colors.primaryText,
                         )
-                        Text("包名：${BuildConfig.APPLICATION_ID}", style = type.footnote, color = colors.primaryText)
+                        Text(tr("包名：{0}", BuildConfig.APPLICATION_ID), style = type.footnote, color = colors.primaryText)
                     }
                 }
 
                 PyPrimaryButton(
-                    text = if (state is NativeCheckState.Running) "自检中…" else "运行原生自检",
+                    text = if (state is NativeCheckState.Running) tr("自检中…") else tr("运行原生自检"),
                     onClick = {
                         state = NativeCheckState.Running
                         scope.launch {
@@ -452,27 +453,27 @@ internal fun DeveloperSelfCheck(
 
                 PyGroupedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("结果", style = type.headline, color = colors.primaryText)
+                        Text(tr("结果"), style = type.headline, color = colors.primaryText)
                         when (val current = state) {
-                            NativeCheckState.Idle -> Text("尚未运行。", style = type.footnote, color = colors.primaryText)
+                            NativeCheckState.Idle -> Text(tr("尚未运行。"), style = type.footnote, color = colors.primaryText)
                             NativeCheckState.Running -> Text(
-                                "正在调用 xm_loopback_check 与 xm_demo_picture…",
+                                tr("正在调用 xm_loopback_check 与 xm_demo_picture…"),
                                 style = type.footnote,
                                 color = colors.primaryText,
                             )
                             is NativeCheckState.Failed -> Text(
-                                "失败：${current.message}",
+                                tr("失败：{0}", current.message),
                                 style = type.footnote,
                                 color = colors.destructive,
                             )
                             is NativeCheckState.Done -> {
                                 Text(
-                                    "xm_loopback_check = ${current.loopback}（1 表示通过）",
+                                    tr("xm_loopback_check = {0}（1 表示通过）", current.loopback),
                                     style = type.footnote,
                                     color = colors.primaryText,
                                 )
                                 Text(
-                                    "xm_demo_picture = ${current.pictureBytes} 字节",
+                                    tr("xm_demo_picture = {0} 字节", current.pictureBytes),
                                     style = type.footnote,
                                     color = colors.primaryText,
                                 )

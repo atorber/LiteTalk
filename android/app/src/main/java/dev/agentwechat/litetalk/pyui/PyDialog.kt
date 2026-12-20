@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 对话框宽度档（client-ui `DialogSize`）。
@@ -72,7 +73,7 @@ internal fun PyModalHeader(
     leading: (@Composable () -> Unit)? = null,
     actions: (@Composable () -> Unit)? = null,
     onClose: (() -> Unit)? = null,
-    closeLabel: String = "关闭",
+    closeLabel: String = tr("关闭"),
     closeDisabled: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -137,7 +138,7 @@ internal fun PyDialog(
     leading: (@Composable () -> Unit)? = null,
     headerActions: (@Composable () -> Unit)? = null,
     showClose: Boolean = true,
-    closeLabel: String = "关闭",
+    closeLabel: String = tr("关闭"),
     busy: Boolean = false,
     closeDisabled: Boolean = false,
     closeOnBackdrop: Boolean = true,
@@ -214,7 +215,7 @@ internal fun PyDialog(
                     .onGloballyPositioned { cardBounds = it.boundsInWindow() }
                     .semantics {
                         if (title != null) paneTitle = title
-                        if (busy) stateDescription = "处理中"
+                        if (busy) stateDescription = tr("处理中")
                     }
                     .shadow(elevation = PyPrimitiveDim.dialogElevation, shape = shape)
                     .clip(shape)

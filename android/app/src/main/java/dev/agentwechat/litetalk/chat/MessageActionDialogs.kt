@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.pyui.PyTheme
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 群接龙的编辑种子。existing 为 true 时沿用 note_id/author，只追加本次内容；
@@ -112,8 +113,8 @@ internal fun GroupNoteDialog(
         val cleanTitle = title.trim()
         val cleanContent = content.trim()
         when {
-            cleanTitle.isEmpty() -> { error = "请填写接龙标题"; return }
-            cleanContent.isEmpty() -> { error = "请填写本次接龙内容"; return }
+            cleanTitle.isEmpty() -> { error = tr("请填写接龙标题"); return }
+            cleanContent.isEmpty() -> { error = tr("请填写本次接龙内容"); return }
         }
         val entries = seed?.entries.orEmpty() + Triple(account, nowSeconds.toString(), cleanContent)
         val request = ChatRequests.sendGroupNote(
@@ -131,22 +132,22 @@ internal fun GroupNoteDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (existing != null) "参与接龙" else "发起接龙") },
+        title = { Text(if (existing != null) tr("参与接龙") else tr("发起接龙")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (existing != null) {
-                    Text("当前接龙：${existing.title}", style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
+                    Text(tr("当前接龙：{0}", existing.title), style = PyTheme.type.footnote, color = PyTheme.colors.secondaryText)
                 } else {
-                    DialogField("标题", title, { title = it })
-                    DialogField("格式（可选）", format, { format = it })
-                    DialogField("补充（可选）", extra, { extra = it })
+                    DialogField(tr("标题"), title, { title = it })
+                    DialogField(tr("格式（可选）"), format, { format = it })
+                    DialogField(tr("补充（可选）"), extra, { extra = it })
                 }
-                DialogField("本次内容", content, { content = it }, multiline = true)
+                DialogField(tr("本次内容"), content, { content = it }, multiline = true)
                 DialogError(error)
             }
         },
-        confirmButton = { TextButton(onClick = ::submit) { Text("发送") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        confirmButton = { TextButton(onClick = ::submit) { Text(tr("发送")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消")) } },
     )
 }
 
@@ -165,7 +166,7 @@ internal fun ContactCardPickerDialog(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            error = "读取通讯录失败：${failure.message ?: "请稍后再试"}"
+            error = tr("读取通讯录失败：{0}", failure.message ?: "请稍后再试")
         }
     }
     val filtered = choices.orEmpty().filter {
@@ -173,18 +174,18 @@ internal fun ContactCardPickerDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("分享名片") },
+        title = { Text(tr("分享名片")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                DialogField("搜索联系人", query, { query = it })
+                DialogField(tr("搜索联系人"), query, { query = it })
                 when {
                     error != null -> DialogError(error)
-                    choices == null -> Text("正在读取通讯录…", style = PyTheme.type.footnote)
+                    choices == null -> Text(tr("正在读取通讯录…"), style = PyTheme.type.footnote)
                     choices.isNullOrEmpty() -> Text(
-                        "没有可分享的普通联系人。请先到通讯录刷新联系人目录。",
+                        tr("没有可分享的普通联系人。请先到通讯录刷新联系人目录。"),
                         style = PyTheme.type.footnote,
                     )
-                    filtered.isEmpty() -> Text("没有匹配的联系人。", style = PyTheme.type.footnote)
+                    filtered.isEmpty() -> Text(tr("没有匹配的联系人。"), style = PyTheme.type.footnote)
                     else -> LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
                         items(filtered, key = { it.username }) { choice ->
                             TextButton(
@@ -198,7 +199,7 @@ internal fun ContactCardPickerDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(tr("取消")) } },
     )
 }
 
@@ -218,10 +219,10 @@ internal fun ShareLinkDialog(
         val cleanTitle = title.trim()
         val cleanUrl = url.trim()
         when {
-            cleanTitle.isEmpty() -> { error = "请填写链接标题"; return }
-            cleanUrl.isEmpty() -> { error = "请填写链接地址"; return }
+            cleanTitle.isEmpty() -> { error = tr("请填写链接标题"); return }
+            cleanUrl.isEmpty() -> { error = tr("请填写链接地址"); return }
             !(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) -> {
-                error = "链接地址需以 http:// 或 https:// 开头"; return
+                error = tr("链接地址需以 http:// 或 https:// 开头"); return
             }
         }
         onSend(
@@ -241,18 +242,18 @@ internal fun ShareLinkDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("分享链接") },
+        title = { Text(tr("分享链接")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                DialogField("标题", title, { title = it })
-                DialogField("链接地址", url, { url = it })
-                DialogField("摘要（可选）", summary, { summary = it }, multiline = true)
-                DialogField("缩略图地址（可选）", thumbnail, { thumbnail = it })
+                DialogField(tr("标题"), title, { title = it })
+                DialogField(tr("链接地址"), url, { url = it })
+                DialogField(tr("摘要（可选）"), summary, { summary = it }, multiline = true)
+                DialogField(tr("缩略图地址（可选）"), thumbnail, { thumbnail = it })
                 DialogError(error)
             }
         },
-        confirmButton = { TextButton(onClick = ::submit) { Text("发送") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        confirmButton = { TextButton(onClick = ::submit) { Text(tr("发送")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消")) } },
     )
 }
 
@@ -278,11 +279,11 @@ internal fun MusicCardDialog(
         val seconds = duration.trim()
         val durationMs = if (seconds.isEmpty()) null else seconds.toLongOrNull()?.takeIf { it in 1..0xffff_ffffL }
         when {
-            cleanTitle.isEmpty() -> { error = "请填写歌曲标题"; return }
-            cleanUrl.isEmpty() -> { error = "请填写音乐链接"; return }
-            seconds.isNotEmpty() && durationMs == null -> { error = "时长须为 1–4294967295 的毫秒整数"; return }
+            cleanTitle.isEmpty() -> { error = tr("请填写歌曲标题"); return }
+            cleanUrl.isEmpty() -> { error = tr("请填写音乐链接"); return }
+            seconds.isNotEmpty() && durationMs == null -> { error = tr("时长须为 1–4294967295 的毫秒整数"); return }
             !(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) -> {
-                error = "音乐链接需以 http:// 或 https:// 开头"; return
+                error = tr("音乐链接需以 http:// 或 https:// 开头"); return
             }
         }
         onSend(
@@ -308,21 +309,21 @@ internal fun MusicCardDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("分享音乐") },
+        title = { Text(tr("分享音乐")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                DialogField("歌曲标题", title, { title = it })
-                DialogField("音乐链接", url, { url = it })
-                DialogField("歌手（可选）", singer, { singer = it })
-                DialogField("专辑（可选）", album, { album = it })
-                DialogField("封面地址（可选）", cover, { cover = it })
-                DialogField("音频地址（可选）", dataUrl, { dataUrl = it })
-                DialogField("歌词（可选）", lyric, { lyric = it }, multiline = true)
-                DialogField("时长（毫秒，可选）", duration, { duration = it })
+                DialogField(tr("歌曲标题"), title, { title = it })
+                DialogField(tr("音乐链接"), url, { url = it })
+                DialogField(tr("歌手（可选）"), singer, { singer = it })
+                DialogField(tr("专辑（可选）"), album, { album = it })
+                DialogField(tr("封面地址（可选）"), cover, { cover = it })
+                DialogField(tr("音频地址（可选）"), dataUrl, { dataUrl = it })
+                DialogField(tr("歌词（可选）"), lyric, { lyric = it }, multiline = true)
+                DialogField(tr("时长（毫秒，可选）"), duration, { duration = it })
                 DialogError(error)
             }
         },
-        confirmButton = { TextButton(onClick = ::submit) { Text("发送") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        confirmButton = { TextButton(onClick = ::submit) { Text(tr("发送")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消")) } },
     )
 }

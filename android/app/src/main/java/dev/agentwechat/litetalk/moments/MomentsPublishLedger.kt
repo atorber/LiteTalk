@@ -3,6 +3,7 @@ package dev.agentwechat.litetalk.moments
 import android.content.Context
 import org.json.JSONObject
 import java.security.MessageDigest
+import dev.agentwechat.litetalk.i18n.tr
 
 /** 发表台账的持久化后端；测试用内存实现，正式用 SharedPreferences。 */
 internal interface MomentsPublishJournal {
@@ -23,7 +24,7 @@ internal class PreferencesMomentsPublishJournal(context: Context, account: Strin
 
     override fun write(value: JSONObject) {
         require(value.toString().toByteArray().size <= MomentsPublishLedger.MAX_JOURNAL_BYTES)
-        check(prefs.edit().putString("journal", value.toString()).commit()) { "无法持久保存发表记录。" }
+        check(prefs.edit().putString("journal", value.toString()).commit()) { tr("无法持久保存发表记录。") }
     }
 }
 
@@ -82,7 +83,7 @@ internal class MomentsPublishLedger(
             }
         } catch (_: Exception) {
             usable = false
-            error = "发表操作记录无法读取，已停用发表，避免重复发布。"
+            error = tr("发表操作记录无法读取，已停用发表，避免重复发布。")
         }
     }
 
@@ -94,7 +95,7 @@ internal class MomentsPublishLedger(
         if (!usable) return null
         val next = maxOf(clockSeconds + 1, nowSeconds)
         if (next > nowSeconds + 60) {
-            error = "设备时间比上次发表时间早 60 秒以上，已暂停发表；请校准系统时间。"
+            error = tr("设备时间比上次发表时间早 60 秒以上，已暂停发表；请校准系统时间。")
             return null
         }
         if (!persist(next, pending)) return null
@@ -106,11 +107,11 @@ internal class MomentsPublishLedger(
     fun reserve(operation: String, intent: JSONObject, mediaCount: Int): Boolean {
         if (!usable) return false
         if (pending != null) {
-            error = "当前账号有一条发表结果尚待核对，已暂停新的发表。"
+            error = tr("当前账号有一条发表结果尚待核对，已暂停新的发表。")
             return false
         }
         if (mediaCount !in 0..MomentsPublish.MAX_IMAGES) {
-            error = "媒体数量不在 0..9 之间，未提交。"
+            error = tr("媒体数量不在 0..9 之间，未提交。")
             return false
         }
         val record = JSONObject()
@@ -149,7 +150,7 @@ internal class MomentsPublishLedger(
 
     private fun transition(current: JSONObject, phase: String, postID: String?): Boolean {
         if (!usable) return false
-        require(phase in PHASES) { "未知的台账状态：" + phase }
+        require(phase in PHASES) { tr("未知的台账状态：") + phase }
         val next = JSONObject(current.toString()).put("phase", phase)
         if (postID != null) next.put("postId", postID) else next.remove("postId")
         if (!persist(clockSeconds, next)) return false
@@ -165,7 +166,7 @@ internal class MomentsPublishLedger(
             return true
         } catch (_: Exception) {
             usable = false
-            error = "无法保存发表操作记录，未提交；请检查存储空间后重试。"
+            error = tr("无法保存发表操作记录，未提交；请检查存储空间后重试。")
             return false
         }
     }

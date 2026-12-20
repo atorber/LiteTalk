@@ -76,6 +76,7 @@ import java.text.Collator
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * Read-only contacts entry. Host owns connection, generation injection, and session serialization;
@@ -177,9 +178,9 @@ internal fun ContactsScreen(
         val id = selected
         if (id == null && !showingLabels) {
             PyLargeTitle(
-                title = "通讯录",
+                title = tr("通讯录"),
                 subtitle = model.cachedAt?.let { time ->
-                    "${if (model.showingCache || model.notice != null) "缓存" else "已刷新"} · ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(time))}"
+                    tr("{0} · {1}", if (model.showingCache || model.notice != null) "缓存" else "已刷新", DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(time)))
                 },
                 actions = {
                     IconButton(
@@ -193,14 +194,14 @@ internal fun ContactsScreen(
                     ) {
                         Icon(
                             imageVector = PyIcons.refresh,
-                            contentDescription = "刷新目录",
+                            contentDescription = tr("刷新目录"),
                             tint = if (model.loading) colors.tertiaryText else colors.accent,
                         )
                     }
                 },
             )
         } else {
-            PyInlineTopBar(title = if (id != null) "联系人资料" else "联系人标签", onBack = leave)
+            PyInlineTopBar(title = if (id != null) tr("联系人资料") else tr("联系人标签"), onBack = leave)
         }
         if (id != null) {
             ContactDetail(
@@ -221,7 +222,7 @@ internal fun ContactsScreen(
             PySearchField(
                 value = query,
                 onValueChange = { if (it.length <= 512) query = it },
-                placeholder = "搜索名称、备注或账号",
+                placeholder = tr("搜索名称、备注或账号"),
                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
             )
             Row(
@@ -297,34 +298,34 @@ internal fun ContactsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                                    Text("正在同步通讯录…", style = type.footnote, color = colors.secondaryText)
+                                    Text(tr("正在同步通讯录…"), style = type.footnote, color = colors.secondaryText)
                                 }
                             }
                             PyGroupedCard {
-                                ContactActionRow("添加朋友", onClick = { friendAddOpen = true }, icon = PyIcons.add)
+                                ContactActionRow(tr("添加朋友"), onClick = { friendAddOpen = true }, icon = PyIcons.add)
                                 PyRowDivider()
-                                ContactActionRow("新的朋友", onClick = { incomingFriendsOpen = true }, icon = PyIcons.contacts)
+                                ContactActionRow(tr("新的朋友"), onClick = { incomingFriendsOpen = true }, icon = PyIcons.contacts)
                                 PyRowDivider()
-                                ContactActionRow("发起群聊", onClick = { groupCreationOpen = true }, icon = PyIcons.compose)
+                                ContactActionRow(tr("发起群聊"), onClick = { groupCreationOpen = true }, icon = PyIcons.compose)
                                 PyRowDivider()
-                                ContactActionRow("联系人标签", onClick = { showingLabels = true }, icon = PyIcons.tag)
+                                ContactActionRow(tr("联系人标签"), onClick = { showingLabels = true }, icon = PyIcons.tag)
                                 PyRowDivider()
                                 ContactActionRow(
-                                    title = "同步工具（${model.rows.size} 条 · $totalMatches 匹配）",
+                                    title = tr("同步工具（{0} 条 · {1} 匹配）", model.rows.size, totalMatches),
                                     onClick = { syncExpanded = !syncExpanded },
                                     icon = PyIcons.refresh,
                                 )
                                 if (syncExpanded) {
                                     PyRowDivider()
                                     ContactActionRow(
-                                        title = "同步企业微信",
+                                        title = tr("同步企业微信"),
                                         onClick = { scope.launch { model.readOpenIM() } },
                                         enabled = !model.loading,
                                         icon = PyIcons.refresh,
                                     )
                                     PyRowDivider()
                                     ContactActionRow(
-                                        title = if (model.started && model.more) "继续同步目录" else "重新同步目录",
+                                        title = if (model.started && model.more) tr("继续同步目录") else tr("重新同步目录"),
                                         onClick = {
                                             scope.launch {
                                                 model.readPages()
@@ -337,7 +338,7 @@ internal fun ContactsScreen(
                                     if (pending.isNotEmpty()) {
                                         PyRowDivider()
                                         ContactActionRow(
-                                            title = "补全名称（余 ${pending.size}）",
+                                            title = tr("补全名称（余 {0}）", pending.size),
                                             onClick = { scope.launch { model.readNames(pending) } },
                                             enabled = !model.loading,
                                             icon = PyIcons.add,
@@ -351,7 +352,7 @@ internal fun ContactsScreen(
                         item(key = "empty") {
                             PyEmptyState(
                                 icon = if (query.isBlank()) PyIcons.contacts else PyIcons.search,
-                                title = if (query.isBlank()) "此分类暂无已读取记录" else "没有匹配结果，可继续同步或补全名称后重试。",
+                                title = if (query.isBlank()) tr("此分类暂无已读取记录") else tr("没有匹配结果，可继续同步或补全名称后重试。"),
                             )
                         }
                     }
@@ -385,7 +386,7 @@ internal fun ContactsScreen(
                     if (totalMatches > shownCount) {
                         item(key = "more") {
                             PySecondaryButton(
-                                text = "显示更多（${totalMatches - shownCount}）",
+                                text = tr("显示更多（{0}）", totalMatches - shownCount),
                                 onClick = { visibleLimit += 100 },
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 12.dp),
                             )
@@ -558,7 +559,7 @@ internal fun ContactCardRow(
             }
             if (onMessageClick != null) {
                 PyIconButton(
-                    label = "发消息",
+                    label = tr("发消息"),
                     onClick = onMessageClick,
                     icon = PyIcons.messages,
                     size = PyIconButtonSize.Sm,
@@ -594,7 +595,7 @@ private fun ContactDetail(
         loading = true; failure = null
         try { profile = model.detail(id) }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) { failure = error.message ?: "无法读取联系人资料" }
+        catch (error: Exception) { failure = error.message ?: tr("无法读取联系人资料") }
         finally { loading = false }
     }
     val colors = PyTheme.colors
@@ -620,7 +621,7 @@ private fun ContactDetail(
                     if (bitmap != null) {
                         Image(
                             bitmap = bitmap.asImageBitmap(),
-                            contentDescription = "联系人头像",
+                            contentDescription = tr("联系人头像"),
                             modifier = Modifier.size(80.dp).clip(RoundedCornerShape(80.dp * PyDim.avatarCornerRatio)),
                         )
                     } else {
@@ -635,7 +636,7 @@ private fun ContactDetail(
             }
             item {
                 PyPrimaryButton(
-                    text = "打开聊天",
+                    text = tr("打开聊天"),
                     onClick = { onOpenThread(id) },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = profile != null,
@@ -643,10 +644,10 @@ private fun ContactDetail(
             }
             item {
                 PyGroupedCard {
-                    ContactActionRow("刷新资料", onClick = { refresh++ }, enabled = !loading, icon = PyIcons.refresh)
+                    ContactActionRow(tr("刷新资料"), onClick = { refresh++ }, enabled = !loading, icon = PyIcons.refresh)
                     PyRowDivider()
                     ContactActionRow(
-                        title = if (avatarLoading) "正在刷新头像…" else "刷新头像",
+                        title = if (avatarLoading) tr("正在刷新头像…") else tr("刷新头像"),
                         onClick = {
                             scope.launch {
                                 avatarLoading = true; avatarFailure = null
@@ -659,12 +660,12 @@ private fun ContactDetail(
                                     if (fetched != null) {
                                         avatar = fetched
                                     } else {
-                                        avatarFailure = "暂时无法获取头像，请稍后重试"
+                                        avatarFailure = tr("暂时无法获取头像，请稍后重试")
                                     }
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
                                 } catch (error: Exception) {
-                                    avatarFailure = error.message ?: "无法读取头像"
+                                    avatarFailure = error.message ?: tr("无法读取头像")
                                 } finally {
                                     avatarLoading = false
                                 }
@@ -678,11 +679,11 @@ private fun ContactDetail(
             if (isDirect && profile != null) {
                 item {
                     PyGroupedCard {
-                        ContactActionRow("设置备注", onClick = { writeDialog = ContactWriteDialogKind.REMARK }, enabled = !loading, icon = PyIcons.tag)
+                        ContactActionRow(tr("设置备注"), onClick = { writeDialog = ContactWriteDialogKind.REMARK }, enabled = !loading, icon = PyIcons.tag)
                         PyRowDivider()
-                        ContactActionRow("朋友圈权限", onClick = { writeDialog = ContactWriteDialogKind.PRIVACY }, enabled = !loading, icon = PyIcons.settings)
+                        ContactActionRow(tr("朋友圈权限"), onClick = { writeDialog = ContactWriteDialogKind.PRIVACY }, enabled = !loading, icon = PyIcons.settings)
                         PyRowDivider()
-                        ContactActionRow("删除好友", onClick = { writeDialog = ContactWriteDialogKind.REMOVAL }, enabled = !loading, icon = PyIcons.delete)
+                        ContactActionRow(tr("删除好友"), onClick = { writeDialog = ContactWriteDialogKind.REMOVAL }, enabled = !loading, icon = PyIcons.delete)
                     }
                 }
             }
@@ -739,22 +740,22 @@ private fun ContactDetail(
 
 /** Only fields actually returned by Rust are displayed; absent values are not invented. */
 private fun profileFields(profile: JSONObject): List<Pair<String, String>> = buildList {
-    listOf("nickname" to "昵称", "remark" to "备注", "alias" to "微信号", "corpName" to "企业",
-        "country" to "国家／地区", "province" to "省份", "city" to "城市", "signature" to "个性签名").forEach { (key, title) ->
+    listOf("nickname" to tr("昵称"), "remark" to tr("备注"), "alias" to tr("微信号"), "corpName" to tr("企业"),
+        "country" to tr("国家／地区"), "province" to tr("省份"), "city" to tr("城市"), "signature" to tr("个性签名")).forEach { (key, title) ->
         profile.text(key)?.let { add(title to it) }
     }
-    when (profile.optInt("sex")) { 1 -> add("性别" to "男"); 2 -> add("性别" to "女") }
+    when (profile.optInt("sex")) { 1 -> add(tr("性别") to tr("男")); 2 -> add(tr("性别") to tr("女")) }
     profile.text("businessKind")?.let {
-        add("账号类型" to when (it) { "official" -> "公众号"; "service" -> "服务号"; else -> "其他商业账号（类型尚未识别）" })
+        add(tr("账号类型") to when (it) { "official" -> tr("公众号"); "service" -> tr("服务号"); else -> tr("其他商业账号（类型尚未识别）") })
     }
     val created = profile.optLong("contactCreateTime")
-    if (created in 1..4_294_967_295L) add("添加时间" to DateFormat.getDateInstance().format(Date(created * 1000)))
-    if (profile.has("source")) add("添加来源代码" to profile.optInt("source").toString())
+    if (created in 1..4_294_967_295L) add(tr("添加时间") to DateFormat.getDateInstance().format(Date(created * 1000)))
+    if (profile.has("source")) add(tr("添加来源代码") to profile.optInt("source").toString())
     val custom = profile.optJSONArray("customInfo")
     if (custom != null) for (i in 0 until minOf(custom.length(), 64)) {
         val field = custom.optJSONObject(i) ?: continue
         val title = field.text("title") ?: continue
         val value = field.text("value") ?: continue
-        add("企业资料 ${i + 1} · $title" to value)
+        add(tr("企业资料 {0} · {1}", i + 1, title) to value)
     }
 }
