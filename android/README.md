@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -134,6 +134,8 @@ Compiled-only suites added since (not counted in the 397):
 | moments/MomentsPublisherTest | 14 |
 | contacts/FriendRequestsTest | 19 |
 | contacts/FriendRequestLedgerTest | 8 |
+| stickers/StickerLibraryTest | 21 |
+| stickers/StickerLibraryJournalTest | 15 |
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -141,7 +143,7 @@ enrollment, and resume with an empty sync response. It did not prove a populated
 inbox. A malformed synthetic route only exercised rejection UI and was removed.
 No new real message sending, network media download, cloud mutation, populated
 Moments content, or online process-restart recovery is claimed here. The current
-scope still lacks media sending, stickers, calls, private conversations, complete
+scope still lacks calls, private conversations, complete
 notifications/background push, and most contacts/group/favorites/Moments/payment
 writes beyond the bounded batch-B dialogs. Large WXGF, other vendors/API levels
 and emulator ABIs need device evidence.
@@ -556,6 +558,41 @@ Files: [FriendRequests.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/F
 Not covered: query rate limiting, expired / already-handled server replies,
 member lookup failure on group creation, online delivery and any device run.
 
+## M12 — Sticker library, sending and sticker maker (request/UI level)
+
+The chat attachment row gains a 表情 entry that opens a full-page panel with
+收藏 / 已添加 / 发现 tabs, a pack detail and a local maker. Everything reuses
+the shared Rust `sticker_library` control plane; no protocol implementation was
+added and no online delivery is claimed.
+
+- **收藏 (saved):** `sticker_library` `saved` lists the WeChat favourite
+  stickers. A tile loads its original bytes through `xm_session_library_sticker`
+  (16 MiB bound) and only a decoded still frame is displayed; sending always
+  uses the original bytes after `xm_sticker_can_send`. 移至首位 / 上移一位 /
+  下移一位 / 从收藏移除 send `move_saved` / `remove_saved` with the current
+  order as `expected_order`.
+- **已添加 / 发现:** `packs` pages the added packs and the discoverable catalog
+  (`more` continues the cursor); a pack row opens `detail` with its entries and
+  添加 / 移除 sends `set_pack`. `reconcile` is the only command that carries the
+  current foreground `generation`; every other command would be rejected by Rust.
+- **表情制作:** PickVisualMedia image (≤12 MiB source) → `xm_make_sticker` with
+  edge 160/240/320/512 → `xm_session_save_prepared_sticker`, using the content
+  MD5 as the sticker id, so the produced GIF lands in favourites.
+- **台账:** each write is registered in a per-account journal first. The same
+  object key allows one pending operation and one operation is sent exactly
+  once; `accepted` clears the record only when the reply really satisfies the
+  edit (`StickerEdit.verified`), `not_submitted` / `rejected` clear it, and
+  `needs_review` keeps it until a later read reconciles it.
+
+Files: [StickerLibrary.kt](app/src/main/java/dev/agentwechat/litetalk/stickers/StickerLibrary.kt), [StickerLibraryJournal.kt](app/src/main/java/dev/agentwechat/litetalk/stickers/StickerLibraryJournal.kt), [StickerHost.kt](app/src/main/java/dev/agentwechat/litetalk/stickers/StickerHost.kt), [StickerPanels.kt](app/src/main/java/dev/agentwechat/litetalk/stickers/StickerPanels.kt), [ChatScreen.kt](app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) (entry), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (`stickerHost` / `stickerJournal`), [InboxScreen.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt) (wiring) and the JNI additions in [jni_bridge.c](app/src/main/cpp/jni_bridge.c), [XmNative.kt](app/src/main/java/dev/agentwechat/litetalk/native/XmNative.kt) and [RustSession.kt](app/src/main/java/dev/agentwechat/litetalk/native/RustSession.kt).
+
+Not covered: sticker pack archive download / extraction
+(`xm_session_download_sticker_pack`), saving a sticker from a received message
+(`save_received` has a constructor but no message-menu entry), animated preview,
+and any device or online run.
+
+Tests: compile-only [StickerLibraryTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/stickers/StickerLibraryTest.kt) 21 and [StickerLibraryJournalTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/stickers/StickerLibraryJournalTest.kt) 15.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -590,8 +627,11 @@ member lookup failure on group creation, online delivery and any device run.
    transcoding and progress remain open.
 11. **M11 - Friend requests and group creation (request level):** discover
    peers, send / accept / reject / reply friend requests with a local
-   anti-duplicate journal, and create a chatroom from selected contacts;
-   compile-only tests so far, no online friend or group mutation is verified.
+   anti-duplicate journal, and create a chatroom from selected contacts;    compile-only tests so far, no online friend or group mutation is verified.
+12. **M12 - Sticker library (request/UI level):** favourite stickers, added
+    and discoverable packs, ordering / removal / pack membership writes and the
+    local sticker maker behind a per-account journal; compile-only tests so far,
+    pack archive download and online reads / sends remain open.
 
 ## Feasibility background
 

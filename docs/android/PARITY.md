@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -119,7 +119,7 @@
 | S05 | 压缩视频、原视频、封面、兼容转换；[VideoModel.swift](../../ios/App/VideoModel.swift)、ChatConversationUI | 部分：附件入口已接单个视频，不转码只收 MP4 ≤16MiB、1..120s，自动生成 0 秒帧封面（≤320 长边，4KiB..192KiB）；压缩/原视频/兼容转换/进度停止/续发未做；编译未真机，在线投递未验 | [ ] MOV→MP4、两分钟压缩路径限制、原件完整性、进度/停止与续发 |
 | S06 | 文件 / 按原文件发送、大文件 FD 流式上传与 journal；AttachmentModel、[TaskActivity.swift](../../ios/App/TaskActivity.swift) | 部分：附件入口已接 SAF 选文件，文件名校验后 ≤16MiB 读取并经 outbox 发送（字节不入库）；FD 流式上传、大文件 journal、发送进度未做；编译未真机，在线投递未验 | [ ] SAF URI 权限与临时副本生命周期；大文件不整体装入 JNI/内存 |
 | S07 | 录音、导入音频、试听、分段语音及剩余段续发；[VoiceModel.swift](../../ios/App/VoiceModel.swift)、[VoicePanels.swift](../../ios/App/VoicePanels.swift)、TaskActivity | 部分：输入栏已接按住录音（AudioRecord 16kHz/mono/PCM16，上限 60s，运行时 RECORD_AUDIO），单段整包发送；试听、导入音频、SILK 分段与续发未做；编译未真机，在线投递未验 | [ ] 麦克风拒绝/中断；SILK 收发互通；取消只停止尚未提交段 |
-| S08 | 单表情、动图、导入文件与制作表情后发送；[StickerModel.swift](../../ios/App/StickerModel.swift)、[StickerMaker.swift](../../ios/App/StickerMaker.swift)、[StickerMakerPanel.swift](../../ios/App/StickerMakerPanel.swift) | 部分：send_sticker 请求构造与 JNI/RustSession 发送包装已备，但无表情面板 UI、无表情包与表情制作；编译未真机 | [ ] 静图/动图/视频裁剪产物兼容；大小/帧率/时长限制与失败原因 |
+| S08 | 单表情、动图、导入文件与制作表情后发送；[StickerModel.swift](../../ios/App/StickerModel.swift)、[StickerMaker.swift](../../ios/App/StickerMaker.swift)、[StickerMakerPanel.swift](../../ios/App/StickerMakerPanel.swift) | 部分：聊天附件行「表情」入口 + 整页面板（收藏 / 已添加 / 发现 + 表情包详情）；收藏表情原图经 library_sticker 读取、静帧只用于显示、发送用原图并过 can_send；移至首位/上移/下移/移除、添加/移除表情包、相册制作并保存收藏均有 UI 与台账；表情包归档下载、从消息收藏、动图预览未做；编译未真机，在线读写未验 | [ ] 静图/动图/视频裁剪产物兼容；大小/帧率/时长限制与失败原因 |
 | S09 | 网页链接卡片构建、预览与发送；[LinkPanels.swift](../../ios/App/LinkPanels.swift) `LinkComposePanel` | 部分：Chat 消息菜单「分享链接」表单（标题/URL/摘要/缩略图）构造 send_share，映射 accepted/rejected/not_submitted/needs_review；有构造单测，无在线发送验收 | [ ] 标题/摘要/缩略图/URL 保真；非法协议拒绝 |
 | S10 | 音乐卡片 subtype 3/76、封面与内置音频播放器；LinkPanels `MusicCardComposePanel` / `MusicCardView` | 部分：收到音乐卡片的标题/歌手/专辑/时长文字已有；新增「分享音乐」表单构造 send_music_card（封面/歌词/时长可选）；在线投递、封面/播放未验收 | [ ] 两类卡片收发、播放/暂停、退出释放、原始信息查看与链接复制 |
 | S11 | 联系人名片选择发送、名片资料/添加好友；[ContactCardPickerSheet.swift](../../ios/App/ContactCardPickerSheet.swift) | 部分：Chat 菜单「分享名片」从本地普通联系人目录筛选并构造 send_contact_card，映射 sent/rejected/needs_review；无在线发送验收 | [ ] 普通联系人/企业身份区分；确认接收方；名片凭据不复用到错误账号 |
@@ -145,8 +145,8 @@
 | M06 | O(1) 内存淘汰、磁盘索引/配额、保留原件与分类清理；[MediaCacheIndex.swift](../../ios/CoreModules/Sources/ChatStorage/MediaCacheIndex.swift)、WorkspaceMedia、[LocalPerformance.swift](../../ios/App/LocalPerformance.swift)、ConnectionSettingsUI | 未接入 | [ ] LRU/配额/缺文件重建；清缓存不删保留原件或消息；低内存回收 |
 | M07 | 发送/下载中心、凭据、诊断、取消、续发/重新选择原件；TaskActivity | 部分：文字与图片/视频/文件/语音共用持久 outbox 与气泡状态；媒体任务列表、取消、续发与完整核对中心未接入 | [ ] 任务可定位会话；pending/confirmed/rejected/uncertain 区分；进程重启后可核对 |
 | M08 | 保存相册、批量导出、系统共享与预览副本；[PhotosMediaExport.swift](../../ios/App/PhotosMediaExport.swift)、[BatchExportPanel.swift](../../ios/App/BatchExportPanel.swift) | 部分：普通文件MessageFileDialog已有SAF CreateDocument/显式导出及取消清理；照片/批量/共享等未齐；真实provider和端到端未验 | [ ] MediaStore/SAF 权限与容量失败；逐项结果；保留 MIME 与真实文件格式 |
-| M09 | 收藏表情分页、去重缓存、排序/删除、导入与诊断；[StickerLibrary.swift](../../ios/App/StickerLibrary.swift)、[StickerLibraryPanels.swift](../../ios/App/StickerLibraryPanels.swift)、[StickerPanels.swift](../../ios/App/StickerPanels.swift) | 未接入 | [ ] opaque-only cursor、终止循环；修改后读回；导入恶意/损坏文件可拒绝 |
-| M10 | 已添加表情包、按需下载/解包、网格与本机清理；[StickerPackCache.swift](../../ios/App/StickerPackCache.swift)、StickerLibraryPanels | 未接入 | [ ] 下载并发不阻塞收信；包损坏和路径穿越拒绝；清本机副本不等同云端移除 |
+| M09 | 收藏表情分页、去重缓存、排序/删除、导入与诊断；[StickerLibrary.swift](../../ios/App/StickerLibrary.swift)、[StickerLibraryPanels.swift](../../ios/App/StickerLibraryPanels.swift)、[StickerPanels.swift](../../ios/App/StickerPanels.swift) | 部分：`sticker_library` saved/reconcile 读取、收藏网格与排序（move_saved/remove_saved，expected_order 现值）、按账号 journal 登记、一次提交不重试、needs_review 保留待核销；去重缓存分页与导入未做；编译未真机 | [ ] opaque-only cursor、终止循环；修改后读回；导入恶意/损坏文件可拒绝 |
+| M10 | 已添加表情包、按需下载/解包、网格与本机清理；[StickerPackCache.swift](../../ios/App/StickerPackCache.swift)、StickerLibraryPanels | 部分：已添加/发现两栏（packs added + more 翻页）、表情包详情 entries 与添加/移除（set_pack）、原条目按需读取；归档下载/解包与本机清理未做；编译未真机 | [ ] 下载并发不阻塞收信；包损坏和路径穿越拒绝；清本机副本不等同云端移除 |
 
 ## 7. 通讯录、好友和群管理
 
@@ -311,7 +311,7 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 | 发现页 / 工具 / 功能桥 | DiscoverAndMeTabs.swift 421 行、MobileFeaturesBridge.swift 1,927 行 | 未接入；20 个新 Request 中 cloud_favorite_catalog、moment_notices_read、mobile_feature、red_packet、renew_rejected、reject_incoming_friend、reply_incoming_friend、send_mini_program_card、take_typing_pushes、call_diagnostics 等 0 引用 |
 | 系统扩展 | `ios/Extensions/XiaoeMeiShareExtension`、`XiaoeMeiWidgetExtension`（分享扩展与小组件） | 无 Android 等价入口 |
 
-另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的通话、支付、私密会话、表情、媒体发送、后台通知仍未接入；群管理与联系人写操作已在第 17 节部分适配）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
+另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的通话、支付、私密会话、后台通知仍未接入；表情与媒体发送已在第 21、23 节部分适配，群管理与联系人写操作已在第 17 节部分适配）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
 
 本节只核对新增的缺口规模，没有逐项改写第 1–14 节的既有状态（仍多为「未接入 / 部分」）；后续实现需各自补充证据后再更新。
 
@@ -391,7 +391,7 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 - 回执：`accepted` / `rejected` / `not_submitted` / `needs_review`，与文字完全一致；回执为 null 落 `needs_review` 并提示结果待确认，不误报失败。控制 JSON ≤4096 字节。
 - 实现：[MediaSendRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/MediaSendRequests.kt)、[ChatOutgoingMedia.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatOutgoingMedia.kt)、[ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt)（附件菜单、选择器、录音条、运行时权限）、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)（`sendPicture` / `sendPictureGroup` / `sendVideo` / `sendFile` / `sendVoice` 与 `submitMediaOperation`）、[InboxScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt) 的接线与 [AndroidManifest.xml](../../android/app/src/main/AndroidManifest.xml) 的 `RECORD_AUDIO`。
 - 测试与证据：新增 [MediaSendRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/chat/MediaSendRequestsTest.kt) 18 项（成对字段、多余键省略、文件名非法、seconds 越界、PCM 奇数/超限、回执映射）。2026-12-21 本机 `:app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` 均 BUILD SUCCESSFUL。**这些测试尚未在设备上运行**。
-- 边界：表情只有 `stickerControl` 构造与 `sendSticker` 包装、无 UI；HEIC/HEVC 转换、原图/高清图、压缩视频、进度与取消、SILK 分段、大文件流式上传均未做；在线投递未验证。S04–S08 与 M07 验收框保持未勾选。
+- 边界：表情面板与表情库见第 23 节；HEIC/HEVC 转换、原图/高清图、压缩视频、进度与取消、SILK 分段、大文件流式上传均未做；在线投递未验证。S04–S08 与 M07 验收框保持未勾选。
 
 ## 22. 2026-12-21 好友请求、新的朋友与建群（请求/UI 层）
 
@@ -404,3 +404,16 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 - 实现：[FriendRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/FriendRequests.kt)、[FriendRequestLedger.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/FriendRequestLedger.kt)、[FriendPanels.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/FriendPanels.kt)、[IncomingFriendsPanel.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/IncomingFriendsPanel.kt)、[GroupCreationDialog.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/GroupCreationDialog.kt)、[ContactsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactsScreen.kt)（入口与返回栈）、[MessageStore.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/storage/MessageStore.kt)（v4 `friend_requests`）、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)（`friendRequestRows` / `forgetFriendRequest`）与 [WorkspaceShell.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/WorkspaceShell.kt) 的接线。
 - 测试与证据：新增 [FriendRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/contacts/FriendRequestsTest.kt) 19 项与 [FriendRequestLedgerTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/contacts/FriendRequestLedgerTest.kt) 8 项（请求键集合、查询字母表、验证/回复上限与控制字符、privacy 仅在非空时写入、outcome 映射与锁定集合、目标归一化、建群成员/名称/回执、台账往返）。2026-12-21 本机 `:app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` 均 BUILD SUCCESSFUL。**这些测试尚未在设备上运行**。
 - 边界：查询频控与服务端「请求已过期/已处理」的回执未验证；`@openim` 的 `hide_their_posts` 未在 UI 暴露；建群的部分成员拒绝、创建后成员列表回读未验证；无在线投递。C03、C04、G01 的验收框保持未勾选。
+
+
+## 23. 2026-12-21 表情库、表情发送与表情制作（请求/UI 层）
+
+聊天附件行新增「表情」入口，打开整页表情面板（收藏 / 已添加 / 发现 + 表情包详情 + 本地制作）。全部复用共享 Rust 的 `sticker_library` 控制面与既有表情 FFI，**没有新增协议实现，也没有在线投递或真机验收**。本节只有编译证据。
+
+- 控制面：`Request::StickerLibrary { query, generation: Option<u64> }`。Rust 只允许 `reconcile` 携带 generation（宿主注入当前前台租约），其余命令带 generation 会被判 `invalid_request`，所以 Android 的 `StickerLibrary.request` 只在 reconcile 时写 generation；`sticker_library` 不在 `featureCall` 白名单内，走 `withNativeLease` + `RustSession.call`。命令形状严格对齐 `#[serde(tag = "command", deny_unknown_fields)]`：Option 字段有值才写（`anchor` / `expected_order`），多余键整包被拒。
+- 读取与发送：收藏列表 `saved`、表情包 `packs`（`added` + `more` 翻页）、详情 `detail`；表情原图经 `xm_session_library_sticker` 读取（上限 16 MiB，状态码按 stickers.rs ReadError 映射文案），只把解出的静帧用于显示，发送永远用原图并先过 `xm_sticker_can_send`。`send_sticker` 复用 M10 的 outbox 流水（control + gif，不入库字节）。
+- 写操作与台账：`move_saved` / `remove_saved` / `set_pack` 先登记到按账号的 journal（同一对象 key 同时只允许一条未决，operation 只发一次），再提交一次、不重试。`accepted` 只有在回执确实兑现这次编辑（`StickerEdit.verified`：save/remove 看列表成员、move 看相邻位置、pack 看完整 added feed）时才销账；`not_submitted` / `rejected` 直接销账；`needs_review` 保留记录并提示刷新核对，后续一次读取结果会核销。
+- 表情制作：相册图片（源 ≤12 MiB）→ `xm_make_sticker`（edge 160/240/320/512）→ `xm_session_save_prepared_sticker`（id 必须等于 GIF 内容的 MD5，Android 用同一摘要镜像计算），成功后回到收藏栏刷新。
+- 实现：[StickerLibrary.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/stickers/StickerLibrary.kt)、[StickerLibraryJournal.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/stickers/StickerLibraryJournal.kt)、[StickerHost.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/stickers/StickerHost.kt)、[StickerPanels.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/stickers/StickerPanels.kt)、[ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt)（入口）、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)（`stickerHost` / `stickerJournal`）、[InboxScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt)（接线）以及 JNI 侧的 `jni_bridge.c` / `XmNative.kt` / `RustSession.kt` 新增包装。
+- 测试与证据：新增 [StickerLibraryTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/stickers/StickerLibraryTest.kt) 21 项（标识与请求构造、回执严格解析、编辑兑现判定、错误文案、媒体上限与摘要）与 [StickerLibraryJournalTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/stickers/StickerLibraryJournalTest.kt) 15 项（登记/结算/核销、互斥、落盘回滚、不可信台账整体忽略）。2026-12-21 本机 `:app:compileDebugKotlin` 与 `:app:compileDebugAndroidTestKotlin` 均 BUILD SUCCESSFUL，`check_feature_action_bindings.py` 输出不变。**这些测试尚未在设备上运行。**
+- 边界：表情包归档下载/解包（`xm_session_download_sticker_pack`）、从收到消息收藏表情（`save_received` 只有构造器，消息菜单无入口）、动图预览、在线读取与发送均未验证。S08、M09、M10 的验收框保持未勾选。
