@@ -4,15 +4,163 @@ import org.json.JSONArray
 import org.json.JSONObject
 import dev.agentwechat.litetalk.i18n.tr
 
-/** Display-only projection. Download credentials and mutation intents never enter this feature. */
+/**
+ * 朋友圈动态的媒体条目：只含展示元数据，源地址与密钥只存在于 Rust 侧已认证快照。
+ * [valid] 与 iOS MomentMedia.valid 相同：尺寸 1..32768、cacheKey 为 64 位小写 hex、index < 128、
+ * 来源域名 ≤2 个且每项 ≤253 字节仅 [0-9A-Za-z._-]、不可用原因 ≤64。
+ */
+internal data class MomentMedia(
+    val index: Int,
+    val cacheKey: String?,
+    val mediaType: Int?,
+    val width: Int?,
+    val height: Int?,
+    val previewAvailable: Boolean,
+    val originalAvailable: Boolean,
+    val sourceHosts: List<String>,
+    val unavailableReason: String?,
+) {
+    val valid: Boolean
+        get() = isValidIndex(index, MAX_POST_MEDIA) && isValidShape(cacheKey, width, height, sourceHosts, unavailableReason)
+
+    /** 该条目能否按 [preview] 请求下载：有效、有缓存键且对应规格可用。 */
+    fun loadable(preview: Boolean): Boolean =
+        valid && !cacheKey.isNullOrEmpty() && (if (preview) previewAvailable else originalAvailable)
+
+    /** iOS：mediaType == 6 为视频动态。 */
+    val isVideo: Boolean get() = mediaType == MEDIA_TYPE_VIDEO
+
+    /** 宽高比（服务端未给出尺寸时按视频 16:9、图片 [fallback] 估算，与 iOS 一致）。 */
+    fun aspectRatio(fallback: Float = 1f): Float {
+        val w = width?.takeIf { it > 0 }
+        val h = height?.takeIf { it > 0 }
+        if (w != null && h != null) return w.toFloat() / h.toFloat()
+        return if (isVideo) 16f / 9f else fallback
+    }
+
+    val sourceIssue: String get() = sourceIssue(sourceHosts, unavailableReason)
+
+    companion object {
+        const val MAX_POST_MEDIA = 128
+        const val MAX_COMMENT_MEDIA = 16
+        const val MAX_SOURCE_HOSTS = 2
+        const val MAX_UNAVAILABLE_REASON = 64
+        const val MEDIA_TYPE_VIDEO = 6
+
+        internal fun isValidIndex(index: Int, max: Int): Boolean = index in 0 until max
+
+        internal fun isValidDimension(value: Int?): Boolean = value == null || value in 1..32768
+
+        internal fun isValidShape(cacheKey: String?, width: Int?, height: Int?, sourceHosts: List<String>, unavailableReason: String?): Boolean =
+            isValidDimension(width) && isValidDimension(height) && validCacheKey(cacheKey) &&
+                sourceHosts.size <= MAX_SOURCE_HOSTS && sourceHosts.all(::validHost) &&
+                (unavailableReason?.length ?: 0) <= MAX_UNAVAILABLE_REASON
+
+        internal fun validCacheKey(value: String?): Boolean =
+            value == null || (value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' })
+
+        internal fun validHost(host: String): Boolean =
+            host.toByteArray(Charsets.UTF_8).size <= 253 &&
+                host.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '-' || it == '.' || it == '_' }
+
+        /** 宽松解析：畸形条目解析成 index=-1 的无效条目，而不是让整条动态解析失败。 */
+        internal fun parse(value: JSONObject, max: Int): MomentMedia = MomentMedia(
+            index = boundedIndex(value, max),
+            cacheKey = value.optionalText("cache_key", 128).ifEmpty { null },
+            mediaType = value.optionalInt("media_type"),
+            width = value.optionalInt("width"),
+            height = value.optionalInt("height"),
+            previewAvailable = value.optBoolean("preview_available", false),
+            originalAvailable = value.optBoolean("original_available", false),
+            sourceHosts = value.optJSONArray("source_hosts")?.let { array ->
+                require(array.length() <= 16) { tr("朋友圈媒体来源超过显示上限。") }
+                List(array.length()) { array.optString(it) }
+            }.orEmpty(),
+            unavailableReason = value.optionalText("unavailable_reason", MAX_UNAVAILABLE_REASON).ifEmpty { null },
+        )
+
+        /** 来源不可用的诊断文案，与 iOS sourceIssue 一致。 */
+        internal fun sourceIssue(sourceHosts: List<String>, unavailableReason: String?): String {
+            if (sourceHosts.isNotEmpty()) return tr("[SRC] 域名/地址未获准：{0}", sourceHosts.joinToString(", "))
+            return if (unavailableReason == "invalid_address") tr("[SRC] 媒体地址格式无效") else tr("[SRC] 未找到媒体链接")
+        }
+
+        internal fun parseCommentImage(value: JSONObject): MomentCommentImage = MomentCommentImage(
+            boundedIndex(value, MAX_COMMENT_MEDIA),
+            value.optionalText("cache_key", 128).ifEmpty { null },
+            value.optionalInt("width"), value.optionalInt("height"),
+            value.optBoolean("preview_available", false), value.optBoolean("original_available", false),
+            value.optJSONArray("source_hosts")?.let { array -> List(array.length()) { array.optString(it) } }.orEmpty(),
+            value.optionalText("unavailable_reason", MAX_UNAVAILABLE_REASON).ifEmpty { null },
+        )
+
+        internal fun parseCommentEmoji(value: JSONObject): MomentCommentEmoji = MomentCommentEmoji(
+            boundedIndex(value, MAX_COMMENT_MEDIA),
+            value.optionalText("md5", 128), value.optionalInt("width"), value.optionalInt("height"), value.optionalInt("size"),
+            value.optionalText("desc", 512), value.optBoolean("available", false),
+        )
+
+        private fun boundedIndex(value: JSONObject, max: Int): Int =
+            value.optInt("index", -1).takeIf { it >= 0 && it < max } ?: -1
+    }
+}
+
+/** 评论附带的图片：只含展示元数据；无效条目只展示不可用原因，不参与下载。 */
+internal data class MomentCommentImage(
+    val index: Int,
+    val cacheKey: String?,
+    val width: Int?,
+    val height: Int?,
+    val previewAvailable: Boolean,
+    val originalAvailable: Boolean,
+    val sourceHosts: List<String>,
+    val unavailableReason: String?,
+) {
+    val valid: Boolean
+        get() = MomentMedia.isValidIndex(index, MomentMedia.MAX_COMMENT_MEDIA) &&
+            MomentMedia.isValidShape(cacheKey, width, height, sourceHosts, unavailableReason)
+
+    fun loadable(preview: Boolean): Boolean =
+        valid && !cacheKey.isNullOrEmpty() && (if (preview) previewAvailable else originalAvailable)
+
+    val aspectRatio: Float
+        get() {
+            val w = width?.takeIf { it > 0 }
+            val h = height?.takeIf { it > 0 }
+            return if (w != null && h != null) w.toFloat() / h.toFloat() else 1f
+        }
+
+    val sourceIssue: String get() = MomentMedia.sourceIssue(sourceHosts, unavailableReason)
+}
+
+/** 评论附带的表情：展示元数据；[available] 为 false 表示服务端未提供可用来源。 */
+internal data class MomentCommentEmoji(
+    val index: Int,
+    val md5: String,
+    val width: Int?,
+    val height: Int?,
+    val size: Int?,
+    val desc: String,
+    val available: Boolean,
+) {
+    val valid: Boolean
+        get() = MomentMedia.isValidIndex(index, MomentMedia.MAX_COMMENT_MEDIA) && md5.toByteArray(Charsets.UTF_8).size <= 128 &&
+            desc.toByteArray(Charsets.UTF_8).size <= 512 && MomentMedia.isValidDimension(width) && MomentMedia.isValidDimension(height)
+
+    val label: String get() = desc.ifBlank { tr("表情") }
+}
+
+/* Display-only projection. Download credentials and mutation intents never enter this feature. */
 internal data class MomentComment(
     val author: String,
     val username: String,
     val content: String,
     val createdAt: Long,
     val replyUsername: String,
-    val imageCount: Int,
-    val emojiDescriptions: List<String>,
+    val images: List<MomentCommentImage> = emptyList(),
+    val emojis: List<MomentCommentEmoji> = emptyList(),
+    val imageCount: Int = images.size,
+    val emojiDescriptions: List<String> = emojis.map { it.label },
     /** Signed server comment id; null for legacy comments and for the wide-only form. */
     val id: Int?,
     /** Wide comment id (decimal u64 string) used when the signed id is absent. */
@@ -44,7 +192,19 @@ internal data class MomentPost(
     val shareUrl: String? = null,
     /** 分享卡片副标题（iOS LinkCard.summary）。 */
     val shareSubtitle: String = "",
-)
+    /** 动态媒体条目（服务端顺序，已按 index 去重）；空表示服务端未返回媒体元数据。 */
+    val media: List<MomentMedia> = emptyList(),
+    /** 服务端对媒体缺失/不可用的说明（≤256 字节）；没有则为空串。 */
+    val mediaIssue: String = "",
+) {
+    /** 媒体元数据与 media_count 一一匹配且全部有效；否则 UI 显示「元数据未匹配」与 [mediaIssue]。 */
+    val mediaMatched: Boolean get() = media.size == mediaCount && media.all { it.valid }
+
+    /** 元数据未匹配时的说明，对应 iOS「N 项媒体的元数据未匹配」+ mediaIssue。 */
+    val mediaNotice: String?
+        get() = if (mediaMatched) null
+        else tr("{0} 项媒体的元数据未匹配", mediaCount) + if (mediaIssue.isNotBlank()) " · " + mediaIssue else ""
+}
 
 internal data class MomentsSnapshot(val posts: List<MomentPost>, val more: Boolean, val limited: Boolean) {
     companion object {
@@ -73,17 +233,20 @@ internal fun parseMoment(value: JSONObject): MomentPost {
     val comments = value.getJSONArray("comments").objects(4096).map { comment ->
         val username = comment.text("username", 256)
         require(username.isNotEmpty())
-        val images = comment.optJSONArray("images")
-        val emojis = comment.optJSONArray("emojis")
-        require((images?.length() ?: 0) <= 16 && (emojis?.length() ?: 0) <= 16)
+        val images = comment.optJSONArray("images")?.objects(16)?.map(MomentMedia::parseCommentImage).orEmpty()
+        val emojis = comment.optJSONArray("emojis")?.objects(16)?.map(MomentMedia::parseCommentEmoji).orEmpty()
         MomentComment(
-            comment.text("nickname", 1024).ifBlank { username }, username,
-            comment.text("content", 16384), comment.seconds("created_at"),
-            comment.optionalText("reply_username", 256), images?.length() ?: 0,
-            emojis?.objects(16)?.map { it.optionalText("desc", 512).ifBlank { tr("表情") } } ?: emptyList(),
-            comment.optionalInt("id"), comment.optionalText("id2", 32).takeIf(String::isNotEmpty),
-            comment.optionalInt("reply_comment_id"),
-            comment.optionalText("reply_comment_id2", 32).takeIf(String::isNotEmpty),
+            author = comment.text("nickname", 1024).ifBlank { username },
+            username = username,
+            content = comment.text("content", 16384),
+            createdAt = comment.seconds("created_at"),
+            replyUsername = comment.optionalText("reply_username", 256),
+            images = images,
+            emojis = emojis,
+            id = comment.optionalInt("id"),
+            id2 = comment.optionalText("id2", 32).takeIf(String::isNotEmpty),
+            replyCommentId = comment.optionalInt("reply_comment_id"),
+            replyCommentId2 = comment.optionalText("reply_comment_id2", 32).takeIf(String::isNotEmpty),
         )
     }
     require(likes.size + comments.size <= 4096)
@@ -98,7 +261,12 @@ internal fun parseMoment(value: JSONObject): MomentPost {
     val shareUrl = share?.let { MomentShareLink.openable(it.optionalText("public_url", 8192), it.optionalText("web_url", 8192)) }
     val shareSubtitle = share?.optionalText("subtitle", 1024).orEmpty()
     val count = value.getInt("media_count")
-    require(count in 0..128)
+    require(count in 0..MomentMedia.MAX_POST_MEDIA)
+    val media = value.optJSONArray("media")?.objects(MomentMedia.MAX_POST_MEDIA)?.map { MomentMedia.parse(it, MomentMedia.MAX_POST_MEDIA) }
+        .orEmpty()
+        // iOS 对重复 index 判整条无效；这里保留首个条目，mediaMatched 会因数量不符显示「元数据未匹配」。
+        .distinctBy { it.index }
+    val mediaIssue = value.optionalText("media_issue", 256)
     return MomentPost(
         id, publisher, author, value.seconds("created_at"), value.text("content", 65536), location, count,
         shareTitle,
@@ -109,6 +277,8 @@ internal fun parseMoment(value: JSONObject): MomentPost {
         if (value.has("liked") && !value.isNull("liked")) value.getBoolean("liked") else null,
         shareUrl,
         shareSubtitle,
+        media,
+        mediaIssue,
     )
 }
 

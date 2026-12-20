@@ -162,6 +162,20 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         }
     }
 
+    /**
+     * 朋友圈媒体下载：control = {account, generation, post, version, index, preview,
+     * comment_index?, comment_kind?}；回执是 verifiedFile（含 momentsMediaKind）或 problem。
+     * 源地址与密钥只存在于 Rust 侧已认证的动态快照里，控制面不携带 URL。
+     */
+    internal suspend fun fetchMomentsInto(
+        control: ByteArray, fd: Int, transfer: MediaNative.Transfer
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            MediaNative.fetchMomentsInto(handle, control, fd, transfer.id)
+        }
+    }
+
     /** 云笔记新建/编辑（favorite_notes::Request）；fds 为空表示纯文字笔记。 */
     internal suspend fun favoriteUpload(
         request: ByteArray, fds: IntArray?, transfer: Long, timeoutMillis: Long = 180_000

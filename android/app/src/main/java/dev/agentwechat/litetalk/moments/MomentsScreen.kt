@@ -90,6 +90,7 @@ internal fun MomentsScreen(
     onBack: (() -> Unit)? = null,
     interactions: MomentsInteractionsController? = null,
     publish: MomentsPublishTransport? = null,
+    media: MomentsMediaTransport? = null,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -153,6 +154,15 @@ internal fun MomentsScreen(
         )
         return
     }
+    val thumbnails = remember(account) { MomentThumbnailCache() }
+    var viewer by remember(account) { mutableStateOf<Pair<List<MomentViewerItem>, Int>?>(null) }
+    val openViewer = viewer
+    val mediaTransport = media
+    if (openViewer != null && mediaTransport != null) {
+        MomentMediaViewer(items = openViewer.first, initial = openViewer.second, transport = mediaTransport, onDismiss = { viewer = null })
+        return
+    }
+    val openMedia: ((MomentViewerItem) -> Unit)? = mediaTransport?.let { { item -> viewer = listOf(item) to 0 } }
     var inboxOpen by remember(account) { mutableStateOf(false) }
     if (inboxOpen && interactions != null) {
         BackHandler(onBack = { inboxOpen = false })
@@ -192,6 +202,9 @@ internal fun MomentsScreen(
             refresh = { page.load(scope, { latestCall(it) }) },
             more = { page.load(scope, { latestCall(it) }, append = true) },
             onOpenShare = { url -> webTarget = url },
+            thumbnails = thumbnails,
+            transport = mediaTransport,
+            onOpenMedia = openMedia,
             modifier = modifier,
             autoLoad = { nearEnd -> page.autoLoadMore(nearEnd, scope) { latestCall(it) } },
         )
@@ -259,12 +272,14 @@ internal fun MomentsScreen(
         } else {
             PyInlineTopBar(title = tr("动态详情"), onBack = ::back)
         }
-        Text(
-            tr("只读 · 图片、视频与评论媒体尚未接入下载/播放。"),
-            style = type.footnote,
-            color = colors.secondaryText,
-            modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
-        )
+        if (mediaTransport == null) {
+            Text(
+                tr("图片、视频与评论媒体尚未接入当前会话的下载通道。"),
+                style = type.footnote,
+                color = colors.secondaryText,
+                modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
+            )
+        }
         state.error?.let { message ->
             if (state.failedMode == "more") {
                 // 续页失败只在列表尾部给出一行可重试的错误行（对齐 client-ui 的哨兵错误行）。
@@ -358,7 +373,10 @@ internal fun MomentsScreen(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            MomentBody(post, expanded = true, onOpenShare = { url -> webTarget = url })
+                            MomentBody(
+                                post, expanded = true, onOpenShare = { url -> webTarget = url },
+                                thumbnails = thumbnails, transport = mediaTransport, onOpenMedia = openMedia,
+                            )
                         }
                     }
                 }
@@ -399,6 +417,10 @@ internal fun MomentsScreen(
                             canDelete = canWrite && MomentsWrites.deleteCommentProblem(post, comment, account) == null,
                             onReply = { replyTo = comment },
                             onDelete = { confirmDeleteComment = comment },
+                            commentIndex = index,
+                            thumbnails = thumbnails,
+                            transport = mediaTransport,
+                            onOpenMedia = openMedia,
                         )
                     }
                 }
@@ -516,13 +538,10 @@ internal fun MomentsScreen(
                                                     Text(post.shareSource, style = type.caption, color = colors.secondaryText)
                                                 }
                                             }
-                                            if (post.mediaCount > 0) {
-                                                Text(
-                                                    tr("包含 {0} 项媒体（暂不可查看）", post.mediaCount),
-                                                    style = type.caption,
-                                                    color = colors.secondaryText,
-                                                )
-                                            }
+                                            MomentMediaGrid(
+                                                post, expanded = false, thumbnails = thumbnails, transport = mediaTransport,
+                                                onOpen = openMedia, modifier = Modifier.padding(top = 4.dp),
+                                            )
                                         }
                                     }
                                     if (post.content.isBlank() && post.shareTitle.isBlank() && post.mediaCount == 0) {
@@ -632,6 +651,9 @@ private fun MomentsAuthorPanel(
     refresh: () -> Unit,
     more: () -> Unit,
     onOpenShare: ((String) -> Unit)? = null,
+    thumbnails: MomentThumbnailCache,
+    transport: MomentsMediaTransport?,
+    onOpenMedia: ((MomentViewerItem) -> Unit)?,
     modifier: Modifier,
     autoLoad: (Boolean) -> Unit = {},
 ) {
@@ -646,12 +668,14 @@ private fun MomentsAuthorPanel(
     Column(modifier.fillMaxSize()) {
         PyInlineTopBar(title = tr("{0} 的朋友圈", state.title), onBack = onBack)
         Text(state.username, style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
-        Text(
-            tr("只读 · 图片、视频与评论媒体尚未接入下载/播放。"),
-            style = type.footnote,
-            color = colors.secondaryText,
-            modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
-        )
+        if (transport == null) {
+            Text(
+                tr("图片、视频与评论媒体尚未接入当前会话的下载通道。"),
+                style = type.footnote,
+                color = colors.secondaryText,
+                modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
+            )
+        }
         state.error?.let { message ->
             if (!state.busy && state.failedMode != "more") {
                 MomentsErrorRow(
@@ -695,13 +719,16 @@ private fun MomentsAuthorPanel(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            MomentBody(post, expanded = true, onOpenShare = onOpenShare)
+                            MomentBody(
+                                post, expanded = true, onOpenShare = onOpenShare,
+                                thumbnails = thumbnails, transport = transport, onOpenMedia = onOpenMedia,
+                            )
                             if (post.likes.isNotEmpty()) Text(tr("赞：{0}", post.likes.joinToString("、")), style = type.footnote, color = colors.secondaryText)
                             Text(tr("{0} 赞 · {1} 评论", post.likeCount?.toString() ?: "未知", post.commentCount?.toString() ?: "未知"), style = type.footnote, color = colors.secondaryText)
                         }
-                        post.comments.forEach { comment ->
+                        post.comments.forEachIndexed { index, comment ->
                             PyRowDivider()
-                            CommentRow(comment, post)
+                            CommentRow(comment, post, commentIndex = index, thumbnails = thumbnails, transport = transport, onOpenMedia = onOpenMedia)
                         }
                     }
                 }
@@ -782,7 +809,14 @@ internal fun MomentCard(
 }
 
 @Composable
-private fun MomentBody(post: MomentPost, expanded: Boolean, onOpenShare: ((String) -> Unit)? = null) {
+private fun MomentBody(
+    post: MomentPost,
+    expanded: Boolean,
+    onOpenShare: ((String) -> Unit)? = null,
+    thumbnails: MomentThumbnailCache,
+    transport: MomentsMediaTransport?,
+    onOpenMedia: ((MomentViewerItem) -> Unit)?,
+) {
     val colors = PyTheme.colors
     val type = PyTheme.type
     Text(post.author, style = type.headline, color = colors.accent)
@@ -804,7 +838,7 @@ private fun MomentBody(post: MomentPost, expanded: Boolean, onOpenShare: ((Strin
             if (post.shareSource.isNotBlank()) Text(post.shareSource, style = type.footnote, color = colors.secondaryText)
         }
     }
-    if (post.mediaCount > 0) Text(tr("包含 {0} 项媒体（当前版本暂不可查看）", post.mediaCount), style = type.footnote, color = colors.secondaryText)
+    MomentMediaGrid(post, expanded, thumbnails, transport, onOpenMedia)
     if (post.content.isBlank() && post.shareTitle.isBlank() && post.mediaCount == 0) Text(tr("该动态没有可展示的文字或媒体。"), style = type.footnote, color = colors.secondaryText)
     if (post.location.isNotBlank()) Text(post.location, style = type.footnote, color = colors.secondaryText)
 }
@@ -817,6 +851,10 @@ private fun CommentRow(
     canDelete: Boolean = false,
     onReply: () -> Unit = {},
     onDelete: () -> Unit = {},
+    commentIndex: Int = 0,
+    thumbnails: MomentThumbnailCache,
+    transport: MomentsMediaTransport?,
+    onOpenMedia: ((MomentViewerItem) -> Unit)?,
 ) {
     val target = comment.replyUsername.takeIf(String::isNotBlank)?.let { username ->
         post.comments.firstOrNull { it.username == username }?.author
@@ -830,8 +868,9 @@ private fun CommentRow(
     ) {
         Text(comment.author + (target?.let { tr(" 回复 {0}", it) } ?: ""), style = type.subheadline, color = colors.secondaryText)
         if (comment.content.isNotBlank()) SelectionContainer { Text(comment.content, style = type.body, color = colors.primaryText) }
-        if (comment.imageCount > 0) Text(tr("{0} 张评论图片（暂不可查看）", comment.imageCount), style = type.footnote, color = colors.secondaryText)
-        if (comment.emojiDescriptions.isNotEmpty()) Text(tr("表情：{0}（暂不可查看）", comment.emojiDescriptions.joinToString("、")), style = type.footnote, color = colors.secondaryText)
+        if (transport == null && comment.imageCount > 0) Text(tr("{0} 张评论图片（暂不可查看）", comment.imageCount), style = type.footnote, color = colors.secondaryText)
+        if (transport == null && comment.emojiDescriptions.isNotEmpty()) Text(tr("表情：{0}（暂不可查看）", comment.emojiDescriptions.joinToString("、")), style = type.footnote, color = colors.secondaryText)
+        if (transport != null) MomentCommentMedia(post, commentIndex, comment, thumbnails, transport, onOpenMedia)
         Text(momentDate(comment.createdAt), style = type.caption, color = colors.tertiaryText)
         if (canReply || canDelete) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {

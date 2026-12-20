@@ -240,6 +240,7 @@ internal fun WorkspaceShell(
                                 override suspend fun publish(intent: JSONObject, media: List<ByteArray>): JSONObject? =
                                     controller.publishMoment(intent, media)
                             },
+                            media = controller.momentsMediaTransport(),
                             modifier = Modifier.fillMaxSize(),
                         )
                     }

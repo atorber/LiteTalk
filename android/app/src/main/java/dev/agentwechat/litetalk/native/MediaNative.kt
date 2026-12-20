@@ -29,7 +29,10 @@ import java.util.concurrent.atomic.AtomicLong
  * from its cancellation handler, retain the Transfer through JNI completion,
  * and check cancellation again before exposing a file/preview. Cancel is scoped
  * to this transfer and observed at Rust checkpoints; close does not join it.
- * Moments prepared jobs, Channels, stickers and media sending are not exposed.
+ * Moments media is exposed through [fetchMomentsInto] only as the legacy synchronous
+ * prepare-and-run wrapper: Rust resolves the source from the authenticated post snapshot,
+ * so the control carries no URLs or keys. Channels, stickers and media sending remain
+ * outside this ABI.
  */
 internal object MediaNative {
     init { System.loadLibrary("xiaomei") }
@@ -96,6 +99,18 @@ internal object MediaNative {
     @JvmStatic external fun fetchFavoriteInto(
         session: Long, control: ByteArray, fd: Int, transfer: Long
     ): ByteArray?
+
+    /**
+     * Moments media into the caller's private empty file. control is
+     * {account, generation, post, version, index, preview, comment_index?,
+     * comment_kind?}; the reply is a verifiedFile receipt with momentsMediaKind
+     * (image / video / sticker) or a problem envelope. Preview jobs are bounded
+     * JPEG stills, so a tile never receives a full-size original.
+     */
+    @JvmStatic external fun fetchMomentsInto(
+        session: Long, control: ByteArray, fd: Int, transfer: Long
+    ): ByteArray?
+
     @JvmStatic external fun offer(control: ByteArray, original: Boolean): Long
 
     /** Pure local eligibility check for forwarding a saved media record. */

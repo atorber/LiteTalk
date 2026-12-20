@@ -26,12 +26,15 @@ import dev.agentwechat.litetalk.chat.MediaSendControl
 import dev.agentwechat.litetalk.chat.MediaSendRequests
 import dev.agentwechat.litetalk.chat.MediaViewerItems
 import dev.agentwechat.litetalk.login.installationID
+import dev.agentwechat.litetalk.moments.MomentsMedia
 import dev.agentwechat.litetalk.moments.MomentsInteractionsController
 import dev.agentwechat.litetalk.moments.MomentsInteractionsHost
+import dev.agentwechat.litetalk.moments.MomentsMediaTransport
 import dev.agentwechat.litetalk.moments.MomentsPublish
 import dev.agentwechat.litetalk.native.RustSession
 import dev.agentwechat.litetalk.native.XmNative
 import dev.agentwechat.litetalk.native.MediaReader
+import dev.agentwechat.litetalk.native.MomentsMediaReader
 import dev.agentwechat.litetalk.native.MediaNative
 import dev.agentwechat.litetalk.native.MessageFileReader
 import dev.agentwechat.litetalk.native.FavoriteAssetReader
@@ -940,6 +943,17 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         } ?: throw IllegalStateException(tr("当前无法读取收藏附件"))
         return result
     }
+
+    /**
+     * 朋友圈/评论媒体读取（P03/P04）：按当前租约构造 control（不含 URL），下载到应用缓存目录并校验
+     * 长度与摘要。失败一律抛异常（MomentsMedia.Rejected 带 iOS 同款文案）；调用方负责关闭返回的 Result。
+     */
+    suspend fun readMomentMedia(target: MomentsMedia.Target): MomentsMediaReader.Result =
+        withNativeLease { session, lease ->
+            MomentsMediaReader.read(session, MomentsMedia.control(saved.account, lease, target), app.cacheDir)
+        } ?: throw IllegalStateException(tr("当前无法读取朋友圈媒体"))
+
+    internal fun momentsMediaTransport(): MomentsMediaTransport = MomentsMediaTransport { readMomentMedia(it) }
 
     /** 表情库写操作台账：每账号一份，随控制器存活；面板打开时复用这一份（已在首次创建时 load）。 */
     private val stickerLedger: StickerLibraryJournal by lazy {
