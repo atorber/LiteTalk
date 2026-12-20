@@ -84,7 +84,7 @@ internal object FavoriteCatalogRequests {
     }
 
     fun rename(account: String, operation: String, revision: String, id: Long, name: String): JSONObject =
-        edit(account, operation, revision, JSONObject().put("kind", "rename").put("id", id).put("name", name))
+        edit(account, operation, revision, JSONObject().put("kind", "rename").put("id", id).put("name", catalogName(name)))
 
     fun delete(account: String, operation: String, revision: String, id: Long): JSONObject =
         edit(account, operation, revision, JSONObject().put("kind", "delete").put("id", id))
@@ -96,12 +96,18 @@ internal object FavoriteCatalogRequests {
         edit(account, operation, revision, JSONObject().put("kind", "unbind").put("id", id))
 
     fun create(account: String, operation: String, revision: String, name: String): JSONObject =
-        edit(account, operation, revision, JSONObject().put("kind", "create").put("name", name))
+        edit(account, operation, revision, JSONObject().put("kind", "create").put("name", catalogName(name)))
 
     private fun edit(account: String, operation: String, revision: String, change: JSONObject): JSONObject {
         require(validFavoriteOperation(operation) && validSha256(revision)) { "标签目录编辑参数无效" }
         val request = JSONObject().put("edit", JSONObject().put("operation", operation).put("revision", revision).put("change", change))
         return JSONObject().put("action", "cloud_favorite_catalog").put("account", account).put("request", request)
+    }
+
+    /** A new or renamed tag must satisfy the same rule the reply parser applies. */
+    private fun catalogName(name: String): String {
+        require(catalogNameProblem(name) == null) { catalogNameProblem(name)!! }
+        return name
     }
 }
 
@@ -296,8 +302,10 @@ internal data class FavoriteAsset(
     val exportable: Boolean get() = kind == "image" || kind == "video" || kind == "file"
     val extension: String get() = format.lowercase().ifBlank { "bin" }
 
+    /** SAF suggestion; cleaned exactly like the cache name the reader writes. */
     val suggestedName: String
-        get() = title.ifBlank { "favorite-asset-$index" }.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_") + "." + extension
+        get() = (title.trim().replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").take(120).trim().trim('.'))
+            .ifBlank { "favorite-asset-$index" } + "." + extension
 
     val mime: String
         get() = when (extension) {

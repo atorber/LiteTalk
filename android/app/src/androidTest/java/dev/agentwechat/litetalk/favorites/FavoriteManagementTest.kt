@@ -221,12 +221,18 @@ class FavoriteManagementTest {
         rejected { FavoriteCatalogRequests.delete(account, "A".repeat(32), revision, 1) }
         rejected { FavoriteCatalogRequests.delete(account, "0".repeat(31), revision, 1) }
         rejected { FavoriteCatalogRequests.delete(account, operation, "A".repeat(64), 1) }
-        // 目录编辑请求只在本地校验操作号与版本号；标签名规则在解析回执时才生效，非法名称仍会发出请求。
-        val unchecked = FavoriteCatalogRequests.rename(account, operation, revision, 1, " 前后空白 ")
-        assertEquals(
-            " 前后空白 ",
-            unchecked.getJSONObject("request").getJSONObject("edit").getJSONObject("change").getString("name"),
-        )
+    }
+
+    @Test
+    fun catalogEditRejectsInvalidTagName() {
+        // 改名与新建在本地就套用与回执解析相同的标签名规则，非法名称不会发往云端。
+        rejected { FavoriteCatalogRequests.rename(account, operation, revision, 1, " 前后空白 ") }
+        rejected { FavoriteCatalogRequests.rename(account, operation, revision, 1, "") }
+        rejected { FavoriteCatalogRequests.rename(account, operation, revision, 1, "甲,乙") }
+        rejected { FavoriteCatalogRequests.create(account, operation, revision, "甲，乙") }
+        rejected { FavoriteCatalogRequests.create(account, operation, revision, "a".repeat(81)) }
+        assertEquals("a".repeat(80), FavoriteCatalogRequests.create(account, operation, revision, "a".repeat(80))
+            .getJSONObject("request").getJSONObject("edit").getJSONObject("change").getString("name"))
     }
 
     // ---- 写入回执 ----
@@ -628,6 +634,10 @@ class FavoriteManagementTest {
         assertEquals("a_b_c.jpg", assetOf(kind = "image", title = "a/b:c").suggestedName)
         assertEquals("a_b_c_d.jpg", assetOf(kind = "image", title = "a\\b?c*d").suggestedName)
         assertEquals("报告.pdf", assetOf(kind = "file", format = "pdf", title = "报告").suggestedName)
+        // 与 FavoriteAssetReader.sanitizeName 一致的清洗顺序：去掉首尾空白与首尾点，并截到 120 字符。
+        assertEquals("a.jpg", assetOf(kind = "image", title = "  a  ").suggestedName)
+        assertEquals("_a.jpg", assetOf(kind = "image", title = ".a.").suggestedName)
+        assertEquals("a".repeat(120) + ".jpg", assetOf(kind = "image", title = "a".repeat(200)).suggestedName)
     }
 
     @Test
