@@ -12,9 +12,9 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending
 
-Updated 2026-12-20. Android independently connects through the shared Rust core.
+Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
 drafts, local message search, read-only contacts/cloud favorites/Moments (including
 author pages), settings and account selection, inert rich-card text, explicit
@@ -36,17 +36,23 @@ read detail and locked for a fresh read after any unconfirmed outcome (see
 PARITY section 18). Publishing a post and the interaction inbox are still open.
 PARITY section 18). M8 adds the interaction inbox on top of a local ledger
 (see PARITY section 19). Publishing a post is still open.
+M9 adds Moments publishing (text, 1-9 images, one video, friends/only-me
+visibility) through the JNI publish channel with a durable one-shot ledger
+(see PARITY section 20). M10 adds media sending to a chat: pictures (groups
+of up to 9), one video, ordinary files and voice recording, all through the
+same outbox and receipt rules as text (see PARITY section 21).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7 and M8 tests are only compiled so far: no device run and no
-online Moments delivery is claimed.
+aligned, the M7-M10 tests are only compiled so far: no device run and no
+online Moments or media delivery is claimed.
 
 `assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
 `androidTest` source tree as of the last device run (37 suites, 397 tests) has
 at least one recorded device pass on Samsung RFCW70RX3VA (see the rerun note
 below); the suites added afterwards (MomentsWriteRequestsTest,
-MomentsInteractionsModelTest, MomentsInteractionsControllerTest) compile but
-have no device pass:
+MomentsInteractionsModelTest, MomentsInteractionsControllerTest, the Moments
+publish suites and chat/MediaSendRequestsTest) compile but have no device
+pass:
 
 | Instrumented suite | Device-passed tests |
 | --- | ---: |
@@ -111,6 +117,18 @@ or typing delivery. The message action forms cover request construction and seed
 validation only, without an online send receipt or animation test. The batch-B
 group-management and contact-write dialogs cover request construction and UI
 state guards only, without online acceptance.
+
+Compiled-only suites added since (not counted in the 397):
+
+| Compiled-only suite | Tests |
+| --- | ---: |
+| moments/MomentsWriteRequestsTest | 16 |
+| moments/MomentsInteractionsModelTest | 9 |
+| moments/MomentsInteractionsControllerTest | 11 |
+| chat/MediaSendRequestsTest | 18 |
+| moments/MomentsPublishRequestsTest | 22 |
+| moments/MomentsPublishLedgerTest | 18 |
+| moments/MomentsPublisherTest | 14 |
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -439,6 +457,65 @@ background sync, the tab itself has no badge (only the Moments header), and
 whether the `moments` snapshot inside a sync reply is identical to a feed
 reply was not confirmed. Publishing is still open.
 
+## M9 — Moments publishing (one-shot ledger + JNI publish channel)
+
+The Moments header has a compose entry. It opens a composer for text, 1-9
+images or one video (not both), with friends / only-me visibility. The post is
+sent through the new `publishMoment` JNI bridge in one native call (control =
+`{generation, intent}`, media passed as byte arrays), which the Rust core
+guards as a one-shot write: an operation is recorded before any network I/O,
+so the same operation can never be published twice.
+
+- Pictures are always re-encoded to JPEG (4 B..4 MiB) by 2400/1800/1200
+  steps; a PNG is never uploaded as-is. Video is not transcoded: only MP4 up
+  to 16 MiB and 120 s is accepted, with a poster frame generated at 0 s
+  (320/260/200 long edge, 4 KiB..192 KiB).
+- The durable ledger (`PreferencesMomentsPublishJournal`, SharedPreferences,
+  128 KiB cap) records prepared → submitting → outcome for one pending post per
+  account. `createdAt` is reserved strictly monotonic and at most 60 s ahead; a
+  clock that jumped backwards locks publishing until the system time is fixed.
+- `accepted` or `accepted_sync_pending` clears the draft and the list refreshes;
+  `not_submitted` / `rejected` undo the reservation and keep the draft;
+  `needs_review`, an exception, or an interrupted wait locks the entry and asks
+  the user to confirm the result in the official client before unlocking. A
+  record found in `submitting` after a restart is downgraded to `needs_review`
+  and stays locked.
+- A confirmation dialog asks "Only publish this post once?" before sending.
+
+Files: [MomentsPublishRequests.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsPublishRequests.kt), [MomentsPublishLedger.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsPublishLedger.kt), [MomentsPlatformContext.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsPlatformContext.kt), [MomentsOutgoingMedia.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsOutgoingMedia.kt), [MomentsComposer.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsComposer.kt), plus [MomentsScreen.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsScreen.kt) (entry and published notice), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (`publishMoment`), [WorkspaceShell.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/WorkspaceShell.kt) (transport) and the JNI bridge ([jni_bridge.c](app/src/main/cpp/jni_bridge.c), [XmNative.kt](app/src/main/java/dev/agentwechat/litetalk/native/XmNative.kt), [RustSession.kt](app/src/main/java/dev/agentwechat/litetalk/native/RustSession.kt)).
+
+Not covered: location, share cards, visible_to / hidden_from visibility, remind
+users, a media upload progress indicator, and online delivery. The tests
+compile; they have not been run on a device.
+
+## M10 — Media sending (pictures / video / file / voice)
+
+The chat composer has attachment entries for pictures (up to 9, multi-select),
+one video, a file and voice recording (16 kHz mono PCM, at most 60 s, runtime
+RECORD_AUDIO permission). They reuse the text outbox: SQLite stores only the
+control metadata (the bubble shows "[图片]" / "[视频]" / "[文件] name" /
+"[语音] n″"), the bytes go straight to the native call and are never stored.
+
+- Pictures are downscaled and re-encoded to JPEG ≤ 4 MiB (2400/0.89 →
+  1800/0.80 → 1200/0.73). A group of N ≥ 2 shares `image_group_id` and
+  `image_group_count` and is submitted one by one; the group stops at the
+  first non-accepted item, and nothing is retried automatically.
+- Video is not transcoded: non-MP4, over 16 MiB, or outside 1..120 s is
+  rejected with a reason. A poster frame is generated as for Moments.
+- Voice is captured with AudioRecord in one take; PCM must have an even length
+  and stay within 3 200..1 920 000 bytes. It is sent as one message, not as
+  SILK segments.
+- Receipts map exactly like text: `accepted`, `rejected`, `not_submitted`,
+  `needs_review`; a null reply is `needs_review` and the notice says the result
+  is unconfirmed, not that it failed.
+
+Files: [MediaSendRequests.kt](app/src/main/java/dev/agentwechat/litetalk/chat/MediaSendRequests.kt), [ChatOutgoingMedia.kt](app/src/main/java/dev/agentwechat/litetalk/chat/ChatOutgoingMedia.kt), [ChatScreen.kt](app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) (attachment menu, pickers, recording), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (send functions), [InboxScreen.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt) (wiring) and [AndroidManifest.xml](app/src/main/AndroidManifest.xml) (RECORD_AUDIO).
+
+Not covered: stickers (request construction exists, no UI), HEIC/HEVC
+conversion, original-quality or HD image sending, progress, SILK segments,
+resume of interrupted uploads, and online delivery. The tests compile; they
+have not been run on a device.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -465,6 +542,12 @@ reply was not confirmed. Publishing is still open.
    interaction list with an unread badge, local-first read marking and a
    remote watermark write; compile-only tests so far. Remote watermark
    consumption, background sync and a tab-level badge remain open.
+9. **M9 - Moments publishing:** text / 1-9 images / one video with a durable
+   one-shot ledger and the JNI publish channel; compile-only tests so far,
+   location, share cards and the other visibility modes remain open.
+10. **M10 - Media sending:** pictures, video, files and voice through the
+   outbox with no stored media bytes; compile-only tests so far, stickers,
+   transcoding and progress remain open.
 
 ## Feasibility background
 
