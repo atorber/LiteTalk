@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only), M21 Moments share links and forwarded record entries (host tests only)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only), M21 Moments share links and forwarded record entries (host tests only), M22 Moments media browsing (grid, viewer, album save; host tests only)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,7 +46,7 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 / M19 / M20 / M21 are checked by host tests only: no device run and no
+aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 / M19 / M20 / M21 / M22 are checked by host tests only: no device run and no
 online Moments, media, friend/group, sticker, favorite or notification delivery is
 claimed. M15 and M16 have host evidence: the M15 codec opens the Swift test
 vectors in 「:app:testDebugUnitTest」 and the Swift side opens what Android sealed,
@@ -155,7 +155,7 @@ Compiled-only suites added since (not counted in the 397):
 | PrivateThreadDestructionTest | 2 |
 | payments/PaymentRequestsTest | 20 |
 
-Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests; M20 (2026-12-21): "test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest" ; M21 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest" — 6 and "test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest" — 9 tests.
+Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests; M20 (2026-12-21): "test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest" ; M21 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest" — 6 and "test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest" — 9 tests; M22 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentsMediaTest" — 11 tests.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -927,6 +927,52 @@ passes (1841 entries); `check_feature_action_bindings.py` unchanged (21 with acc
 expansion, avatars and media inside a forwarded record (S15), and the local favorites
 entry, which depends on F09.
 
+## M22 — Moments media browsing (grid, viewer, album save; host tests only)
+
+Posts, author pages and the detail sheet now show the media a Moments post
+actually returned instead of the old "media not viewable" placeholder.
+
+- `moments/MomentsModel.kt` projects `media[]`, comment `images[]` / `emojis[]` and
+  `media_issue` with the iOS validity rules (dimensions 1..32768, 64-hex cache
+  key, index < 128, ≤2 source hosts, reason ≤ 64); `mediaMatched` / `mediaNotice`
+  flag unmatched metadata instead of failing the whole post.
+- `moments/MomentsMedia.kt` builds the Rust control `{account, generation, post,
+  version, index, preview[, comment_index, comment_kind]}` and checks the
+  `verifiedFile` receipt (1..32 MiB, 64-hex sha256, kind image/video/sticker).
+  Error envelopes take the iOS `MomentMediaFailure` wording: `[M-<STAGE>] HTTP n
+  · CDN n · host` diagnostics with the transient route/dns/connect rule, and the
+  fixed text for media_format, media_no_source, media_limit, not_approved, busy
+  and cancelled.
+- `native/MediaNative.fetchMomentsInto` + `media_bridge.c` expose
+  `xm_session_fetch_moments_into` (legacy synchronous wrapper) into an empty
+  regular file descriptor; `native/MomentsMediaReader.kt` runs it under the
+  session lease, verifies length and sha256 and deletes the temp file when the
+  result is closed; `InboxController.readMomentMedia` / `momentsMediaTransport`
+  is the single download channel.
+- `moments/MomentsMediaViews.kt`: `MomentMediaGrid` follows the iOS grid (single
+  image ≤ 228 dp, four items in two 182 dp columns, otherwise three 272 dp
+  columns, nine visible until "Show all"), tiles download the 320 px preview and
+  keep 48 decoded thumbnails in an LruCache; `MomentMediaViewer` pages through
+  the items with a full-size download (1600 px image or `VideoView`), retry, and
+  `MomentAlbumSave` writes to Pictures/Movies through MediaStore on API 29+ or
+  offers "Save to Files". `MomentCommentMedia` renders comment images and
+  stickers the same way.
+- `MomentsScreen` / `WorkspaceShell` wire the transport; without one the old
+  notice is shown.
+
+Tests: host-only
+[MomentsMediaTest.kt](app/src/test/java/dev/agentwechat/litetalk/moments/MomentsMediaTest.kt) 11 —
+control shape and rejection, comment targets, receipt validation for every
+rejection, iOS failure wording and transient rule, error envelope, validity rules
+and aspect ratios, unmatched metadata notice, viewer targets, display policy,
+album helpers (12 files / 90 tests in the task, passed 2026-12-21).
+`:app:assembleDebug` and `:app:assembleDebugAndroidTest` BUILD SUCCESSFUL (the
+native bridge compiles); `i18n_translations.py --check` passes (1888 entries);
+`check_feature_action_bindings.py` unchanged (21 with account, 37 without
+generation). Nothing here was run on a device: decoding, download and album
+writes are unverified on hardware. Still open: WXGF/GIF/WebP/ISAAC64 originals
+(P03), Channels video/live and mini-program card targets (P04), and the SQLite
+local retention (P02).
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -1012,6 +1058,11 @@ entry, which depends on F09.
     full record expansion with avatars and media, and the local favorites entry
     (F09), remain open.
 
+22. **M22 - Moments media browsing (grid, viewer, album save; host tests only):**
+    `media[]` and comment media are projected and downloaded through
+    `xm_session_fetch_moments_into`; hardware decoding/download/album writes,
+    WXGF/GIF/WebP originals, Channels and mini-program card targets, and local
+    retention remain open.
 ## Feasibility background
 
 `docs/android/FEASIBILITY.md` holds the pre-change assessment: which parts are

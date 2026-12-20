@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」，界面语言见「31. 界面语言（跟随系统 / 简体中文 / English，宿主单测）」，朋友圈分享链接与合并转发记录条目见「32. 朋友圈分享链接与合并转发记录条目（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」，界面语言见「31. 界面语言（跟随系统 / 简体中文 / English，宿主单测）」，朋友圈分享链接与合并转发记录条目见「32. 朋友圈分享链接与合并转发记录条目（请求/UI 层）」，朋友圈媒体浏览见「33. 朋友圈媒体浏览（九宫格 / 查看器 / 相册保存，请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -172,8 +172,8 @@
 | --- | --- | --- | --- |
 | P01 | 时间线、刷新/更多、详情、单人朋友圈；[MomentsPanel.swift](../../ios/App/MomentsPanel.swift)、[MomentsModel.swift](../../ios/App/MomentsModel.swift) | 部分：Moments只读feed/刷新/更多/详情及返回点赞评论文字已集成；作者朋友圈页已接独立精确游标/刷新/更多与账号校验，新增6项模型状态测试通过；真实在线内容未验 | [ ] cursor/maxId/MD5、刷新合并去重、无更多、不可见与删除状态 |
 | P02 | SQLite + 密封本机留存、500 活跃窗口、本机删除/核验；MomentsPanel、MomentsModel、SQLiteInbox | 未接入 | [ ] 账号隔离、重启/离线查看；本机删除不触发云端删除 |
-| P03 | 九宫格/展开全部、大图/视频/相册保存、WXGF/GIF/WebP/ISAAC64；[MomentsMedia.swift](../../ios/App/MomentsMedia.swift) | 未接入；通用 WXGF still 基础可复用 | [ ] 原件解密/校验、并发取消；解码失败不显示假成功 |
-| P04 | 网页/文章、视频号视频/直播、音乐/听一听、小程序/LiteApp 多类型解析与发布卡片；MomentsModel、MomentsPanel、[MomentsComposer.swift](../../ios/App/MomentsComposer.swift) | 部分：Moments分享/位置等元数据文字已有，分享卡片的文章地址可在站内打开，离线模型测试覆盖部分类型；打开/播放/发布及全contentStyle未齐 | [ ] 每种 contentStyle 分别对照 fixture/真机；可解析卡片不等于可运行所有目标 |
+| P03 | 九宫格/展开全部、大图/视频/相册保存、WXGF/GIF/WebP/ISAAC64；[MomentsMedia.swift](../../ios/App/MomentsMedia.swift) | 部分：九宫格（单图 / 4 图两列 / 三列，超过 9 项收起可展开）、评论图片/表情缩略图、左右翻页查看器（320px 预览缓存、1600px 原图或 VideoView）、重试与 MediaStore 相册保存已接到 JNI `xm_session_fetch_moments_into`，回执按 iOS 规则校验；WXGF/GIF/WebP 原件解码未验；新增 11 项宿主测试，仅构建未真机 | [ ] 原件解密/校验、并发取消；解码失败不显示假成功 |
+| P04 | 网页/文章、视频号视频/直播、音乐/听一听、小程序/LiteApp 多类型解析与发布卡片；MomentsModel、MomentsPanel、[MomentsComposer.swift](../../ios/App/MomentsComposer.swift) | 部分：Moments分享/位置等元数据文字已有，分享卡片的文章地址可在站内打开，动态图片/视频可查看（M22）；音乐/听一听、视频号视频/直播、小程序/LiteApp 卡片打开/播放/发布及全contentStyle未齐 | [ ] 每种 contentStyle 分别对照 fixture/真机；可解析卡片不等于可运行所有目标 |
 | P05 | 点赞/取消赞、评论/回复、删本人评论、删本人动态并保留标注副本；MomentsPanel、NativeWorkspace、Rust moments | 部分：详情页已接 version 门控的点赞/取消赞、评论/回复、删本人评论、删本人动态；未确认结果锁定编辑并要求重读详情，不自动重试；新增 16+3 项请求/状态测试，但按当前指示只编译未真机，在线投递未验 | [ ] 权属/状态回读、部分失败、提交后离线与重复点击；与官方客户端对照 |
 | P06 | 纯文、1–9 图、单视频发表、朋友/仅自己可见；MomentsComposer | 部分：朋友圈顶栏已接发表入口，文字/1–9 图/单视频与 friends/only_me 可见性经 JNI publishMoment 一次调用提交，持久台账锁定重复发表；位置、分享卡片、visible_to/hidden_from、提醒谁看未做；新增请求/台账/状态机测试，但按当前指示只编译未真机，在线投递未验 | [ ] 图片顺序/视频封面/文本编码/可见性正确；取消与发布待核对锁不误解锁 |
 | P07 | 互动收件箱、未读与全部已读/清空；MomentsPanel `MomentsInteractionsPanel`、NativeWorkspace | 部分：朋友圈顶栏已接入互动收件箱（未读徽标、全部已读、清空、点条目跳详情），列表由 `moments_sync` 回包增量累积进本机台账；随消息页下发的远端已读水位未消费、后台仅每分钟随收信同步一次、标签页无徽标；新增 9+11 项模型/控制器测试，仅编译未真机 | [ ] 点赞/评论事件增量不重复提醒；可定位详情，清空只按本机语义 |
@@ -586,3 +586,16 @@ N01–N03 的验收框保持未勾选，待真机总验收阶段复验。
 **测试与证据**：宿主 [MomentShareLinkTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest.kt) 6 项、[ForwardedRecordsTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest.kt) 9 项，`:app:testDebugUnitTest` 11 个文件 79 项通过；2026-12-21 `:app:compileDebugKotlin`、`:app:compileDebugUnitTestKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。**没有任何设备运行或在线验收**。
 
 **未覆盖**：合并转发记录的完整展开、头像与媒体（S15），本机收藏入口（依赖 F09）；W06 / S15 / P04 的验收框保持未勾选，待真机总验收阶段复验。
+
+## 33. 2026-12-21 朋友圈媒体浏览（九宫格 / 查看器 / 相册保存，请求/UI 层）
+
+本批把 P03 的媒体浏览接通到 JNI 下载通道，列表、作者页与详情不再显示「媒体暂不可查看」的占位。按用户要求本阶段不跑真机：只经过宿主单元测试、编译与 APK 构建。
+
+- **模型**：[MomentsModel.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsModel.kt) 投影 `media[]`、评论 `images[]` / `emojis[]` 与 `media_issue`，按 iOS `MomentMedia.valid` 规则校验（尺寸 1..32768、64 位小写 hex cacheKey、index < 128、来源域名 ≤2、不可用原因 ≤64）；元数据与 `media_count` 不符时 `mediaMatched=false`，UI 显示「N 项媒体的元数据未匹配 · mediaIssue」而不是整条动态失败。
+- **下载**：[MomentsMedia.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsMedia.kt) 生成 Rust 控制面 `{account, generation, post, version, index, preview[, comment_index, comment_kind]}` 并校验 `verifiedFile` 回执（1..32 MiB、64 位 hex sha256、kind ∈ image/video/sticker）；错误信封按 iOS `MomentMediaFailure` 转成文案（`[M-<STAGE>] HTTP n · CDN n · host` 诊断、route/dns/connect 与 busy 可原地重试，其余按错误码固定文案）。`MediaNative.fetchMomentsInto` / `media_bridge.c` 暴露 `xm_session_fetch_moments_into`（legacy 同步包装）写入空 regular 文件描述符；[MomentsMediaReader.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/MomentsMediaReader.kt) 在会话租约内调用、校验长度与 sha256、关闭时删除暂存文件；`InboxController.readMomentMedia` / `momentsMediaTransport` 是唯一下载通道。
+- **界面**：[MomentsMediaViews.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsMediaViews.kt) 的 `MomentMediaGrid` 按 iOS 网格（单图 ≤ 228dp、4 图两列 182dp、其余三列 272dp；超过 9 项先收起、可展开全部），方块下载 320px 预览并以 LruCache 缓存 48 张缩略图；`MomentMediaViewer` 左右翻页、仅当前项下载原件（1600px 图片或 `VideoView`）、失败可重试，`MomentAlbumSave` 在 API 29+ 经 MediaStore 写入 Pictures/Movies，低版本或失败时改存到「文件」。`MomentCommentMedia` 以同样方式渲染评论图片与表情。
+- **接线**：`MomentsScreen` / `WorkspaceShell` 传入 `controller.momentsMediaTransport()`；没有通道时仍显示「尚未接入」提示。
+
+**测试与证据**：宿主 [MomentsMediaTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/moments/MomentsMediaTest.kt) 11 项，`:app:testDebugUnitTest` 12 个文件 90 项通过；2026-12-21 `:app:assembleDebug` + `:app:assembleDebugAndroidTest` BUILD SUCCESSFUL（含 native 桥编译）；`i18n_translations.py --check` 通过（1888 条）；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。**没有任何设备运行或在线验收**：解码、下载与相册写入均未在真机验证。
+
+**未覆盖**：WXGF/GIF/WebP/ISAAC64 原件与 GIF 动图、视频号视频/直播、小程序/轻应用卡片目标（P04），朋友圈 SQLite 本机留存（P02）；P03 / P04 的验收框保持未勾选，待真机总验收阶段复验。
