@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -40,19 +40,22 @@ M9 adds Moments publishing (text, 1-9 images, one video, friends/only-me
 visibility) through the JNI publish channel with a durable one-shot ledger
 (see PARITY section 20). M10 adds media sending to a chat: pictures (groups
 of up to 9), one video, ordinary files and voice recording, all through the
-same outbox and receipt rules as text (see PARITY section 21).
+same outbox and receipt rules as text (see PARITY section 21). M11 adds friend
+finding and requests (with a local anti-duplicate journal), the new-friend list
+fed by sync pages, and group creation from selected contacts (see PARITY
+section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M10 tests are only compiled so far: no device run and no
-online Moments or media delivery is claimed.
+aligned, the M7-M11 tests are only compiled so far: no device run and no
+online Moments, media or friend/group delivery is claimed.
 
 `assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
 `androidTest` source tree as of the last device run (37 suites, 397 tests) has
 at least one recorded device pass on Samsung RFCW70RX3VA (see the rerun note
 below); the suites added afterwards (MomentsWriteRequestsTest,
 MomentsInteractionsModelTest, MomentsInteractionsControllerTest, the Moments
-publish suites and chat/MediaSendRequestsTest) compile but have no device
-pass:
+publish suites, chat/MediaSendRequestsTest, contacts/FriendRequestsTest and
+contacts/FriendRequestLedgerTest) compile but have no device pass:
 
 | Instrumented suite | Device-passed tests |
 | --- | ---: |
@@ -129,6 +132,8 @@ Compiled-only suites added since (not counted in the 397):
 | moments/MomentsPublishRequestsTest | 22 |
 | moments/MomentsPublishLedgerTest | 18 |
 | moments/MomentsPublisherTest | 14 |
+| contacts/FriendRequestsTest | 19 |
+| contacts/FriendRequestLedgerTest | 8 |
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -516,6 +521,41 @@ conversion, original-quality or HD image sending, progress, SILK segments,
 resume of interrupted uploads, and online delivery. The tests compile; they
 have not been run on a device.
 
+## M11 — Friend requests, new friends and group creation
+
+The Contacts tab header gains three entries. Every request reuses the shared
+Rust actions that already exist; nothing here adds a protocol implementation
+and no online delivery is claimed.
+
+- **添加朋友 (FriendPanels.kt):** `discover_friend` with the Rust query alphabet
+  (1..512 bytes, alphanumerics plus `_`/`-`, optional leading `+`); multiple
+  matches are listed as separate candidates with a source description. The
+  chosen candidate gets an optional greeting (≤4096 bytes, no control or
+  bidi characters) and, for `@openim` peers, the two WeCom privacy switches.
+  A local journal keyed by the Rust `target_key` rule blocks another request to
+  the same peer while one is `submitting` or already `accepted` / `added` /
+  `needs_review`. Each submission is sent exactly once; malformed replies and
+  `approval_required` fall to `needs_review` and lock the peer.
+- **新的朋友 (IncomingFriendsPanel.kt):** the list is the `friendRequests`
+  projection persisted from sync pages (MessageStore v4, newest 200). Rust also
+  projects our own outgoing requests (`incoming=false`, `eligible=false`),
+  which are shown but not actionable. Accept can carry the privacy switches;
+  reject and reply are sent once each. `@openim` verification messages cannot
+  be replied to (Rust `reply_packet_target` rejects them); reply text is
+  ≤1024 bytes and rejects control / bidi characters because Rust `safe_text`
+  would silently strip them. Delete removes the local row only.
+- **发起群聊 (GroupCreationDialog.kt):** direct contacts sorted by name, pick
+  2..40, optional group name (≤512 bytes, trimmed, no control or bidi
+  characters). `create_chatroom` is sent once; `created` with a canonical
+  roomID (`@chatroom` suffix, non-empty, no `@`) jumps to that thread, while
+  `not_submitted` (even with approvalRequired) / `rejected` / `needs_review`
+  only report and never retry.
+
+Files: [FriendRequests.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/FriendRequests.kt), [FriendRequestLedger.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/FriendRequestLedger.kt), [FriendPanels.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/FriendPanels.kt), [IncomingFriendsPanel.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/IncomingFriendsPanel.kt), [GroupCreationDialog.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/GroupCreationDialog.kt), [ContactsScreen.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/ContactsScreen.kt) (entries and back stack), [MessageStore.kt](app/src/main/java/dev/agentwechat/litetalk/storage/MessageStore.kt) (v4 `friend_requests` table), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (`friendRequestRows` / `forgetFriendRequest`) and [WorkspaceShell.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/WorkspaceShell.kt) (wiring).
+
+Not covered: query rate limiting, expired / already-handled server replies,
+member lookup failure on group creation, online delivery and any device run.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -548,6 +588,10 @@ have not been run on a device.
 10. **M10 - Media sending:** pictures, video, files and voice through the
    outbox with no stored media bytes; compile-only tests so far, stickers,
    transcoding and progress remain open.
+11. **M11 - Friend requests and group creation (request level):** discover
+   peers, send / accept / reject / reply friend requests with a local
+   anti-duplicate journal, and create a chatroom from selected contacts;
+   compile-only tests so far, no online friend or group mutation is verified.
 
 ## Feasibility background
 
