@@ -312,6 +312,27 @@ internal class MessageStore(
         }
     }
 
+    /**
+     * 销毁私密会话的本机副本：删除该会话 `stamp<=through` 的消息行、全部撤回标记，
+     * 以及同一水位之前入队的出站条目（在途条目由 Rust 侧自行收尾）。返回删除的消息行数。
+     */
+    @Synchronized fun destroyThreadMessages(threadID: String, through: Long): Int {
+        require(threadID.isNotBlank())
+        require(through >= 0)
+        return transaction { db ->
+            val removed = db.delete(
+                "messages", "account=? AND thread=? AND stamp<=?",
+                arrayOf(account, threadID, through.toString()),
+            )
+            db.delete("recalls", "account=? AND thread=?", arrayOf(account, threadID))
+            db.delete(
+                "outbox", "account=? AND thread=? AND created_at<=?",
+                arrayOf(account, threadID, through.toString()),
+            )
+            removed
+        }
+    }
+
     @Synchronized override fun close() = helper.close()
 
     /**

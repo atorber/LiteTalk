@@ -36,6 +36,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -43,6 +44,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
 import dev.agentwechat.litetalk.chat.ChatActionHost
 import dev.agentwechat.litetalk.chat.ActionNotice
 import dev.agentwechat.litetalk.chat.ChatScreen
@@ -50,6 +52,7 @@ import dev.agentwechat.litetalk.chat.ChatRow
 import dev.agentwechat.litetalk.calls.CallScreen
 import dev.agentwechat.litetalk.calls.IncomingCallBanner
 import dev.agentwechat.litetalk.native.MediaNative
+import dev.agentwechat.litetalk.privatechat.PrivateConversationScreen
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDialog
 import dev.agentwechat.litetalk.pyui.PyDialogSize
@@ -188,6 +191,21 @@ internal fun InboxScreen(
                     }
                 }
             }
+            val activity = LocalContext.current as? FragmentActivity
+            if (controller.privateMode && activity != null) {
+                PrivateConversationScreen(
+                    account = saved.account,
+                    peer = selected,
+                    title = controller.threads.firstOrNull { it.id == selected }?.title ?: selected,
+                    activity = activity,
+                    host = controller.privateHost(),
+                    envelopes = { controller.privateEnvelopes() },
+                    connected = state is InboxState.Connected && active,
+                    onReturnToNormal = { controller.setPrivateMode(false) },
+                    onBack = controller::closeThread,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
             ChatScreen(
                 threadId = selected,
                 title = controller.threads.firstOrNull { it.id == selected }?.title ?: selected,
@@ -225,7 +243,9 @@ internal fun InboxScreen(
                         controller.callController.dial(peer, peer, controller.threads.firstOrNull { it.id == selected }?.title ?: peer, video)
                     }
                 },
+                onPrivateMode = { controller.setPrivateMode(true) },
             )
+            }
         }
         forwardRequest?.let { request ->
             ForwardTargetDialog(

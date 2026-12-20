@@ -38,6 +38,8 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.agentwechat.litetalk.privatechat.PreferencesPrivatePrefs
+import dev.agentwechat.litetalk.privatechat.PrivateVault
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
@@ -132,6 +134,7 @@ private fun AccountMessageSearch(
         // This effect owns both the immutable-account helper and all its IO. collectLatest waits
         // for cancelled blocking reads to finish; close runs only after that work has joined.
         val store = MessageStore(context, account)
+        val privatePrefs = PreferencesPrivatePrefs(context)
         var loadedCriteria: SearchCriteria? = null
         var boundary: MessageStore.MessagePosition? = null
         try {
@@ -167,19 +170,24 @@ private fun AccountMessageSearch(
                                 before = before,
                                 limit = minOf(SEARCH_PAGE_SIZE, remaining),
                             )
-                            val rows = result.rows.map { row ->
-                                SearchHit(row.getString("threadID"), row.getString("id"),
-                                    row.optString("body"), row.getLong("timestamp"))
-                            }
+                            // 私密模式会话的消息不进公共搜索；翻页边界仍取原始最后一行。
+                            val rows = result.rows
+                                .filter { row -> !PrivateVault.isEnabled(privatePrefs, account, row.getString("threadID")) }
+                                .map { row ->
+                                    SearchHit(row.getString("threadID"), row.getString("id"),
+                                        row.optString("body"), row.getLong("timestamp"))
+                                }
                             currentCoroutineContext().ensureActive()
-                            rows to result.hasOlder
+                            val last = result.rows.lastOrNull()
+                            val nextBoundary = last?.let { MessageStore.MessagePosition(it.getLong("timestamp"), it.getString("id"), it.getString("threadID")) }
+                            Triple(rows, result.hasOlder, nextBoundary)
                         }
                         currentCoroutineContext().ensureActive()
                         if (request.criteria != SearchCriteria(query, thread.trim().ifEmpty { null })) {
                             return@collectLatest
                         }
                         hits = hits + next.first
-                        boundary = next.first.lastOrNull()?.position ?: boundary
+                        boundary = next.third ?: boundary
                         hasOlder = next.second
                         loadedCriteria = request.criteria
                         publishedCriteria = request.criteria

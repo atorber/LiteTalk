@@ -19,6 +19,7 @@ import dev.agentwechat.litetalk.chat.hasFileAttachment
 import dev.agentwechat.litetalk.chat.hasPreviewAttachment
 import dev.agentwechat.litetalk.chat.isCanonicalServerID
 import dev.agentwechat.litetalk.chat.isMemberIdentity
+import dev.agentwechat.litetalk.chat.isPrivateFileEnvelope
 import dev.agentwechat.litetalk.chat.ChatOutgoingMedia
 import dev.agentwechat.litetalk.chat.MediaReady
 import dev.agentwechat.litetalk.chat.MediaSendControl
@@ -59,6 +60,10 @@ import dev.agentwechat.litetalk.calls.CallActionLedger
 import dev.agentwechat.litetalk.calls.CallController
 import dev.agentwechat.litetalk.calls.CallHost
 import dev.agentwechat.litetalk.calls.PreferencesCallActionJournal
+import dev.agentwechat.litetalk.privatechat.PrivateConversationHost
+import dev.agentwechat.litetalk.privatechat.PrivateEnvelopeRow
+import dev.agentwechat.litetalk.privatechat.PrivateVault
+import dev.agentwechat.litetalk.privatechat.privateEnvelopeRows
 
 internal sealed interface AvatarWireOutcome {
     class Pixels(val bytes: ByteArray) : AvatarWireOutcome
@@ -144,6 +149,10 @@ internal class InboxController(context: Context, private val saved: SavedAccount
 
     /** 媒体发送独立于文字发送的忙碌位：附件大文件耗时，不该锁住文字通道。 */
     var mediaSending by mutableStateOf(false)
+        private set
+
+    /** 当前会话处于私密模式（本机标记）时为 true；私密会话页替代普通聊天页，信封只能在那里解密。 */
+    var privateMode by mutableStateOf(false)
         private set
     var canSend by mutableStateOf(false)
         private set
@@ -937,6 +946,79 @@ internal class InboxController(context: Context, private val saved: SavedAccount
      * 这里一律走 featureCall，由它按白名单注入，避免 deny_unknown_fields 整包拒绝。
      * 台账读写另走 store（同一 SQLite 连接、串行）。
      */
+    /** 私密会话页的宿主：密文以普通文件消息提交；原件按消息 ID 读回私有缓存；销毁只清本机记录。 */
+    internal fun privateHost(): PrivateConversationHost = object : PrivateConversationHost {
+        override suspend fun sendEncrypted(name: String, bytes: ByteArray): Boolean {
+            val thread = selectedThread ?: return false
+            if (disposed || !foreground || !canSend || mediaSending) return false
+            val ticket = generation
+            mediaSending = true
+            notice = null
+            val outcome = try {
+                submitMediaOperation(
+                    thread = thread,
+                    body = "[文件] " + name,
+                    build = { operation, clientId, createdAt ->
+                        MediaSendRequests.fileControl(operation, saved.account, thread, clientId, createdAt, name)
+                    },
+                    submit = { session, control -> session.sendFile(control, bytes) },
+                )
+            } finally {
+                mediaSending = false
+                if (ticket == generation) publishLocal()
+            }
+            return outcome == MediaSendOutcome.ACCEPTED
+        }
+
+        override suspend fun download(messageID: String): ByteArray? {
+            val session = owner ?: return null
+            val thread = selectedThread ?: return null
+            if (!foreground || state !is InboxState.Connected) return null
+            val ticket = generation
+            priorityCalls.incrementAndGet()
+            val result = try {
+                wire.withLock {
+                    check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                    val stored = withContext(Dispatchers.IO) { store.message(thread, messageID) } ?: return@withLock null
+                    check(privateEnvelopeName(stored) != null) { "只有私密信封可在私密会话页读取。" }
+                    readChecked(session, stored, null, ticket, thread)
+                }
+            } catch (failure: Throwable) {
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                Log.d(TAG, "Private envelope download failed", failure)
+                null
+            } finally {
+                priorityCalls.decrementAndGet()
+            } ?: return null
+            return try {
+                withContext(Dispatchers.IO) { result.file.inputStream().use { stream -> stream.readBytes() } }
+            } finally {
+                result.close()
+            }
+        }
+
+        override suspend fun destroy(through: Long): Boolean {
+            val thread = selectedThread ?: return false
+            withContext(Dispatchers.IO) { store.destroyThreadMessages(thread, through) }
+            publishLocal()
+            return true
+        }
+    }
+
+    /** 当前会话的已落库私密信封（文件名 `<uuid>.xmepriv`），供私密会话页在解锁后入库。 */
+    internal suspend fun privateEnvelopes(): List<PrivateEnvelopeRow> = privateEnvelopeRows(messages)
+
+    /** 切换当前会话的私密模式（仅本机标记，无服务端协议）；成功后刷新本地快照。 */
+    internal fun setPrivateMode(enabled: Boolean): Boolean {
+        val thread = selectedThread ?: return false
+        // 私密会话只对普通联系人开放：群聊、企业微信与商业号没有一对一的配对对象。
+        if (conversationPeerFamily(thread) != 4) return false
+        val vault = PrivateVault.forThread(app, saved.account, thread)
+        val changed = vault.setEnabled(enabled)
+        if (changed) scope.launch { publishLocal() }
+        return changed
+    }
+
     internal fun momentsInteractions(scope: CoroutineScope): MomentsInteractionsController =
         MomentsInteractionsController(
             host = object : MomentsInteractionsHost {
@@ -1227,19 +1309,35 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 check(ticket == generation && owner === session && foreground && selectedThread == thread)
                 val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) }
                     ?: error("消息已不在本机")
-                currentCoroutineContext().ensureActive()
-                check(ticket == generation && owner === session && foreground && selectedThread == thread)
-                val result = MessageFileReader.read(session, stored, saved.account, app.cacheDir, onProgress)
-                try {
-                    currentCoroutineContext().ensureActive()
-                    check(ticket == generation && owner === session && foreground && selectedThread == thread)
-                    result
-                } catch (failure: Throwable) { result.close(); throw failure }
+                if (privateEnvelopeName(stored) != null) error("私密信封只能在私密会话页解密查看。")
+                readChecked(session, stored, onProgress, ticket, thread)
             }
         } finally {
             priorityCalls.decrementAndGet()
         }
     }
+
+    /** 在已持有 wire 锁的前提下读取文件；前后都复验会话与前台票据。 */
+    private suspend fun readChecked(
+        session: RustSession,
+        stored: JSONObject,
+        onProgress: ((Float) -> Unit)?,
+        ticket: Long,
+        thread: String,
+    ): MessageFileReader.Result {
+        currentCoroutineContext().ensureActive()
+        check(ticket == generation && owner === session && foreground && selectedThread == thread)
+        val result = MessageFileReader.read(session, stored, saved.account, app.cacheDir, onProgress)
+        return try {
+            currentCoroutineContext().ensureActive()
+            check(ticket == generation && owner === session && foreground && selectedThread == thread)
+            result
+        } catch (failure: Throwable) { result.close(); throw failure }
+    }
+
+    /** 消息正文里的附件名若是私密信封（`<uuid>.xmepriv`）则返回它，否则 null。 */
+    private fun privateEnvelopeName(row: JSONObject): String? = row.optJSONObject("attachedFile")
+        ?.optString("name")?.takeIf { it.isNotEmpty() && isPrivateFileEnvelope(it) }
 
     fun sendText(body: String) = submitText(body, null)
 
@@ -1683,6 +1781,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             hasOlder = local.more
             if (local.windowFull) notice = HISTORY_WINDOW_NOTICE
             canSend = local.allowed && foreground && owner != null && state is InboxState.Connected
+            privateMode = thread != null && PrivateVault.isEnabled(app, saved.account, thread)
             val connected = state as? InboxState.Connected
             if (connected != null) state = connected.copy(threads = local.threads)
             businessKinds = local.kinds

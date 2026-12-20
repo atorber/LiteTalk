@@ -40,9 +40,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -148,6 +150,8 @@ internal fun ChatScreen(
     onSendVideo: ((Uri) -> Unit)? = null,
     onSendFile: ((Uri) -> Unit)? = null,
     onSendVoice: ((ByteArray) -> Unit)? = null,
+    /** 直聊会话顶栏的「私密模式」入口；宿主注入后才显示。 */
+    onPrivateMode: (() -> Unit)? = null,
     stickerHost: StickerHost? = null,
     stickerJournal: StickerLibraryJournal? = null,
     onStartCall: ((video: Boolean) -> Unit)? = null,
@@ -252,6 +256,7 @@ internal fun ChatScreen(
     var shareLinkOpen by remember(threadId) { mutableStateOf(false) }
     var musicCardOpen by remember(threadId) { mutableStateOf(false) }
     var groupManagementOpen by remember(threadId) { mutableStateOf(false) }
+    var privateModeConfirm by remember(threadId) { mutableStateOf(false) }
     var stickerOpen by remember(threadId) { mutableStateOf(false) }
     LaunchedEffect(notice) {
         val text = notice ?: return@LaunchedEffect
@@ -507,6 +512,22 @@ internal fun ChatScreen(
                         ) {
                             Text(
                                 text = "群管理",
+                                style = PyTheme.type.subheadline,
+                                color = colors.accent,
+                            )
+                        }
+                    }
+                    if (!isGroupThread && onPrivateMode != null) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = PyDim.minTouch)
+                                .clip(RoundedCornerShape(percent = 50))
+                                .clickable { privateModeConfirm = true }
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "私密模式",
                                 style = PyTheme.type.subheadline,
                                 color = colors.accent,
                             )
@@ -994,6 +1015,24 @@ internal fun ChatScreen(
             onLeft = {
                 groupManagementOpen = false
                 onBack()
+            },
+        )
+    }
+    if (privateModeConfirm && onPrivateMode != null) {
+        AlertDialog(
+            onDismissRequest = { privateModeConfirm = false },
+            title = { Text(text = "开启私密模式？") },
+            text = {
+                Text(
+                    text = "开启后本会话改为私密会话页：需要先与对方交换公钥名片并核对指纹，之后才能收发加密内容；" +
+                        "普通聊天入口在本会话隐藏。此开关只保存在本机。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { privateModeConfirm = false; onPrivateMode() }) { Text(text = "开启") }
+            },
+            dismissButton = {
+                TextButton(onClick = { privateModeConfirm = false }) { Text(text = "取消") }
             },
         )
     }
