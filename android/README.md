@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,11 +46,13 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M14 tests are only compiled so far: no device run and no
-online Moments, media, friend/group, sticker or favorite delivery is claimed.
-M15 (private conversations) is the one part with host evidence: its codec opens
-the Swift test vectors in «:app:testDebugUnitTest« and the Swift side opens what
-Android sealed; the Keystore, biometric and UI paths are compile-only.
+aligned, the M7-M14 and M16 tests are only compiled so far: no device run and no
+online Moments, media, friend/group, sticker, favorite or notification delivery is
+claimed. M15 and M16 have host evidence: the M15 codec opens the Swift test
+vectors in 「:app:testDebugUnitTest」 and the Swift side opens what Android sealed,
+and the M16 alert policy runs its vectors in the same task. Everything that
+touches the Keystore, biometrics, notifications, the foreground service or the
+UI is compile-only.
 
 `assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
 `androidTest` source tree as of the last device run (37 suites, 397 tests) has
@@ -152,7 +154,7 @@ Compiled-only suites added since (not counted in the 397):
 | privatechat/PrivateEnvelopeAndWavTest | 3 |
 | PrivateThreadDestructionTest | 2 |
 
-Host-only suite (runs without a device): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests, passed 2026-12-21.
+Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -710,6 +712,50 @@ thumbnails, group or OpenIM chats, and any device or online run.
 
 Tests: compile-only [PrivateMessageCodecTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecTest.kt) 9, [PrivateVaultTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/privatechat/PrivateVaultTest.kt) 7, [PrivateKeyBlobTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/privatechat/PrivateKeyBlobTest.kt) 1, [PrivateEnvelopeAndWavTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/privatechat/PrivateEnvelopeAndWavTest.kt) 3 and [PrivateThreadDestructionTest.kt](app/src/androidTest/java/dev/agentwechat/litetalk/PrivateThreadDestructionTest.kt) 2; host-run PrivateMessageCodecInteropTest 2.
 
+## M16 — Notification alerts and background receive (request/UI level)
+
+**No device run yet**: the wiring below only compiles. The alert policy itself has
+host evidence: [MessageAlertsTest.kt](app/src/test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest.kt)
+runs in `:app:testDebugUnitTest` (12 tests; its first two vectors come from the iOS
+`CoreBoundariesTests`).
+
+- **Alert policy:** `MessageAlerts` is a line-by-line port of the iOS
+  `MessageAlertPolicy`. Once a sync page is committed, the newest incoming row that is
+  still unread, arrived inside the window (from 2 s before this receive round began, at
+  most 120 s ago, at most 10 s ahead) and is neither muted, being read nor unavailable
+  decides the result. A key is judged once per round, so a late or skipped message is
+  never alerted twice. Own messages, system notices, pats, call records and rows that do
+  not count as unread never alert.
+- **System notifications:** posted only while the app is not visible and the account has
+  background receive turned on. One notification per conversation (a newer one replaces
+  the older one; it is cancelled when the conversation is opened), title = conversation
+  name, body 「发来一条新消息」, never the message text. Tapping it opens that conversation.
+  A new Moments interaction notifies with its summary (「赞了你的朋友圈」, or the comment
+  text); several arrive as 「朋友圈新互动」.
+- **Background receive:** the switch 「离开后继续接收消息」 in Settings is stored per
+  account and is off by default. With it on, leaving the app starts a `specialUse` foreground
+  service that shows a low-priority 「正在接收消息」 notification with a 「停止接收」 action
+  and holds a partial wake lock. The service owns no session: `InboxController` keeps the
+  existing sync loop running and treats the app as foreground while it is visible, while
+  receive has been requested or while the service runs. In the background the loop polls
+  every 15 s (3 s in the foreground) and syncs Moments interactions once a minute. 「停止接收」
+  pauses receiving until the app is next visible; the service is also stopped when the
+  switch is turned off or the connection fails. For such an account the Back button moves
+  the app to the background instead of tearing the session down.
+- **Foreground:** with the app visible nothing is posted to the system; the existing
+  in-app notice remains the only surface there.
+
+Files: [MessageAlerts.kt](app/src/main/java/dev/agentwechat/litetalk/notify/MessageAlerts.kt), [MessageNotifier.kt](app/src/main/java/dev/agentwechat/litetalk/notify/MessageNotifier.kt), [ReceiveService.kt](app/src/main/java/dev/agentwechat/litetalk/notify/ReceiveService.kt), [AppPreferences.kt](app/src/main/java/dev/agentwechat/litetalk/settings/AppPreferences.kt) (backgroundReceive), [InboxController.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) (onAppVisibilityChanged, deliverAlerts, syncMomentsInBackground), [MomentsInteractionsController.kt](app/src/main/java/dev/agentwechat/litetalk/moments/MomentsInteractionsController.kt) (onFresh), [WorkspaceShell.kt](app/src/main/java/dev/agentwechat/litetalk/workspace/WorkspaceShell.kt), [MainActivity.kt](app/src/main/java/dev/agentwechat/litetalk/MainActivity.kt) (notification tap, Back), [SettingsScreen.kt](app/src/main/java/dev/agentwechat/litetalk/settings/SettingsScreen.kt) and [AndroidManifest.xml](app/src/main/AndroidManifest.xml).
+
+Not covered: the Rust passive-push entry points (enter/resume passive push, wake callback,
+event bits), Doze and vendor battery policies beyond the battery-optimisation prompt,
+in-app banners, sound/LED/DND options, badges, quick reply, and the account scope of the
+tap PendingIntent.
+
+Tests: host-run MessageAlertsTest 12; notification posting, the service and the wiring are
+compile-only.
+
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -764,6 +810,12 @@ Tests: compile-only [PrivateMessageCodecTest.kt](app/src/androidTest/java/dev/ag
     export gates, biometric unlock and local destroy; the codec has host interop
     evidence in both directions, the Keystore, biometric and UI paths are
     compile-only, and stickers, card QR codes and private recall remain open.
+
+16. **M16 - Notification alerts and background receive (request/UI level):** the iOS
+    alert policy ported with host tests, per-conversation system notifications only
+    while background receive is on, and a `specialUse` foreground service that keeps the
+    existing sync loop alive with a 「停止接收」 action; the Rust passive-push entry
+    points and any device run remain open.
 
 ## Feasibility background
 

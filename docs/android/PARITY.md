@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -176,7 +176,7 @@
 | P04 | 网页/文章、视频号视频/直播、音乐/听一听、小程序/LiteApp 多类型解析与发布卡片；MomentsModel、MomentsPanel、[MomentsComposer.swift](../../ios/App/MomentsComposer.swift) | 部分：Moments分享/位置等元数据文字已有，离线模型测试覆盖部分类型；打开/播放/发布及全contentStyle未齐 | [ ] 每种 contentStyle 分别对照 fixture/真机；可解析卡片不等于可运行所有目标 |
 | P05 | 点赞/取消赞、评论/回复、删本人评论、删本人动态并保留标注副本；MomentsPanel、NativeWorkspace、Rust moments | 部分：详情页已接 version 门控的点赞/取消赞、评论/回复、删本人评论、删本人动态；未确认结果锁定编辑并要求重读详情，不自动重试；新增 16+3 项请求/状态测试，但按当前指示只编译未真机，在线投递未验 | [ ] 权属/状态回读、部分失败、提交后离线与重复点击；与官方客户端对照 |
 | P06 | 纯文、1–9 图、单视频发表、朋友/仅自己可见；MomentsComposer | 部分：朋友圈顶栏已接发表入口，文字/1–9 图/单视频与 friends/only_me 可见性经 JNI publishMoment 一次调用提交，持久台账锁定重复发表；位置、分享卡片、visible_to/hidden_from、提醒谁看未做；新增请求/台账/状态机测试，但按当前指示只编译未真机，在线投递未验 | [ ] 图片顺序/视频封面/文本编码/可见性正确；取消与发布待核对锁不误解锁 |
-| P07 | 互动收件箱、未读与全部已读/清空；MomentsPanel `MomentsInteractionsPanel`、NativeWorkspace | 部分：朋友圈顶栏已接入互动收件箱（未读徽标、全部已读、清空、点条目跳详情），列表由 `moments_sync` 回包增量累积进本机台账；随消息页下发的远端已读水位未消费、无后台触发、标签页无徽标；新增 9+11 项模型/控制器测试，仅编译未真机 | [ ] 点赞/评论事件增量不重复提醒；可定位详情，清空只按本机语义 |
+| P07 | 互动收件箱、未读与全部已读/清空；MomentsPanel `MomentsInteractionsPanel`、NativeWorkspace | 部分：朋友圈顶栏已接入互动收件箱（未读徽标、全部已读、清空、点条目跳详情），列表由 `moments_sync` 回包增量累积进本机台账；随消息页下发的远端已读水位未消费、后台仅每分钟随收信同步一次、标签页无徽标；新增 9+11 项模型/控制器测试，仅编译未真机 | [ ] 点赞/评论事件增量不重复提醒；可定位详情，清空只按本机语义 |
 
 ## 9. 云端收藏、本机收藏与笔记
 
@@ -201,9 +201,9 @@
 | V03 | 视频解码显示、摄像头采集编码/开关/切换与关键帧；[CallVideo.swift](../../ios/App/CallVideo.swift)、[CallVideoSender.swift](../../ios/App/CallVideoSender.swift) | 未接入 | [ ] MediaCodec/Camera 路径、旋转/镜像、前后台、重连关键帧、资源释放 |
 | V04 | 群语音/视频创建、加入、邀请成员、名册与多轨显示；CallFeatureUI、WorkspaceCalls | 部分：群会话可 `create_conference`（成员 ≤40）、通话中 `invite_conference_members`（45 秒内未回执即视为未确认，不再重发）、横幅可 `join_conference` 加入，名册与邀请摘要按回执展示（[CallController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/calls/CallController.kt)）；多轨混音与群视频未做，仅编译未真机 | [ ] 多人不同版本、角色/成员变化、只语音/观看视频、个别轨失败 |
 | V05 | 应用内悬浮/全屏/停靠/系统画中画与通话中聊天；CallFeatureUI、WorkspaceCalls | 未接入 | [ ] Android PiP/前台服务等价行为；导航/旋转/锁屏不意外结束或泄漏画面 |
-| N01 | 前台横幅、声音开关、阅读中/静音会话/已读抑制、节流；[WorkspaceNotifications.swift](../../ios/App/WorkspaceNotifications.swift)、[MessageAlertPolicy.swift](../../ios/CoreModules/Sources/ChatCore/MessageAlertPolicy.swift)、SyncActivity | 未接入 | [ ] 已提交消息驱动提醒；不重复通知历史；Android channel/DND/音量策略实际验证 |
-| N02 | 系统权限面板/测试通知、角标、通知点击定位与快捷回复；[MessageNotificationsUI.swift](../../ios/App/MessageNotificationsUI.swift)、XiaoeMeiApp | 部分：设置页有通知权限状态/系统设置跳转；channel/测试通知/角标/点击定位/快捷回复未接入 | [ ] 权限拒绝/关闭 channel、锁屏隐藏内容、PendingIntent 账号隔离、回复再次确认目标 |
-| N03 | 后台现有连接 passive push/heartbeat、低电量/锁屏受保护数据处理；WorkspaceNotifications、WorkspaceReception、NativeWorkspace | 未接入：当前离开 RESUMED 关闭 session；Manifest 未注册 service | [ ] 前台服务类型/常驻通知与用户控制、Doze/省电/厂商限制/断网；不承诺无限后台收信 |
+| N01 | 前台横幅、声音开关、阅读中/静音会话/已读抑制、节流；[WorkspaceNotifications.swift](../../ios/App/WorkspaceNotifications.swift)、[MessageAlertPolicy.swift](../../ios/CoreModules/Sources/ChatCore/MessageAlertPolicy.swift)、SyncActivity | 部分：MessageAlerts 逐行移植 iOS 策略（追平后判定、2 秒/120 秒窗口、未读与免打扰/阅读中/不可用抑制、每键只判一次）；仅后台收信时发系统通知（每会话一条、不含正文、点按定位会话）；前台应用内横幅、声音与节流未做；宿主单测 12 项，投递只编译 | [ ] 已提交消息驱动提醒；不重复通知历史；Android channel/DND/音量策略实际验证 |
+| N02 | 系统权限面板/测试通知、角标、通知点击定位与快捷回复；[MessageNotificationsUI.swift](../../ios/App/MessageNotificationsUI.swift)、XiaoeMeiApp | 部分：设置页有通知权限状态/系统设置跳转；通知点击定位会话已接（MainActivity → WorkspaceShell）；测试通知/角标/快捷回复未接入 | [ ] 权限拒绝/关闭 channel、锁屏隐藏内容、PendingIntent 账号隔离、回复再次确认目标 |
+| N03 | 后台现有连接 passive push/heartbeat、低电量/锁屏受保护数据处理；WorkspaceNotifications、WorkspaceReception、NativeWorkspace | 部分：设置「离开后继续接收消息」按账号保存（默认关）；开启后界面不可见时启动 specialUse 前台服务（常驻通知 +「停止接收」+ 部分唤醒锁），复用现有 sync 循环（后台 15 秒一轮、每分钟同步朋友圈互动），「返回」退到后台；Rust passive push / wake 回调 / 事件位未接；只编译，无 Doze/厂商验证 | [ ] 前台服务类型/常驻通知与用户控制、Doze/省电/厂商限制/断网；不承诺无限后台收信 |
 | Q01 | 普通/私密模式、一对一公钥配对卡/QR/指纹、导入核验；[PrivateConversationUI.swift](../../ios/App/PrivateConversationUI.swift)、[PrivateMessageCodec.swift](../../ios/App/PrivateMessageCodec.swift) | 部分：单聊顶栏「私密模式」本机开关、公钥名片文本导入/导出与指纹核对、重置配对、Keystore + 生物识别解锁；名片二维码未做，只编译 | [ ] Android↔iOS 双向协议互通；错误对端、重置与旧卡拒绝 |
 | Q02 | 私密文字/图/视频/语音/表情/文件封装 `.xmepriv`；PrivateMessageCodec、[PrivateMessageVault.swift](../../ios/App/PrivateMessageVault.swift) | 部分：Kotlin 实现同一信封格式（P-256 HPKE 双封装 + AES-GCM 256KiB 分块），宿主单测打开 Swift 向量、Swift 复核脚本打开 Android 密文；文字/图片/视频/文件/语音入口已接，表情未接；未真机 | [ ] P256/封装/序列化精确兼容；maxEnvelope 16MiB、maxPayload 15MiB、256KiB chunk 边界；损坏/错误配对拒绝 |
 | Q03 | 私密本机密封、解锁/重锁、撤回/重试、生物识别销毁本机记录与配对；PrivateConversationUI、PrivateMessageVault | 部分：每会话保险库目录、后台即锁、FLAG_SECURE、生物识别销毁本机密文与配对并删除本地消息；撤回/重试未做，只编译 | [ ] BiometricPrompt/Keystore；后台锁定；销毁失败一致性；不能删除对方副本 |
@@ -311,7 +311,7 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 | 发现页 / 工具 / 功能桥 | DiscoverAndMeTabs.swift 421 行、MobileFeaturesBridge.swift 1,927 行 | 未接入；20 个新 Request 中 cloud_favorite_catalog、moment_notices_read、mobile_feature、red_packet、renew_rejected、reject_incoming_friend、reply_incoming_friend、send_mini_program_card、take_typing_pushes、call_diagnostics 等 0 引用 |
 | 系统扩展 | `ios/Extensions/XiaoeMeiShareExtension`、`XiaoeMeiWidgetExtension`（分享扩展与小组件） | 无 Android 等价入口 |
 
-另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的通话、支付、私密会话、后台通知仍未接入；表情与媒体发送已在第 21、23 节部分适配，群管理与联系人写操作已在第 17 节部分适配）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
+另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的支付仍未接入，通话、私密会话、后台通知已分别在 25、26、27 节部分适配；表情与媒体发送已在第 21、23 节部分适配，群管理与联系人写操作已在第 17 节部分适配）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
 
 本节只核对新增的缺口规模，没有逐项改写第 1–14 节的既有状态（仍多为「未接入 / 部分」）；后续实现需各自补充证据后再更新。
 
@@ -486,3 +486,23 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 **未覆盖**：名片二维码、私密会话内的表情、私密消息撤回/重试、缩略图、模式开关在控制器层的群聊校验（目前只在入口层隐藏）、真机上的 Keystore/生物识别流程、与 iOS 真机互通。
 
 Q01–Q03 的验收框保持未勾选，待真机总验收阶段复验。
+
+
+## 27. 2026-12-21 通知提醒与后台收信（请求/UI 层）
+
+本批对齐 N01–N03，并补上 P07 的后台触发。按用户要求本阶段不跑真机：提醒策略有宿主证据（见下），系统通知投递、前台服务与界面接线只经过编译。
+
+**已实现**
+
+- 提醒策略：`MessageAlerts` 逐行移植 iOS `MessageAlertPolicy`——每轮 sync 页提交后判定一次，取窗口内（本轮开始前 2 秒、最长回溯 120 秒、不得超前 10 秒以上）最新一条仍未读、且未因免打扰/正在阅读/会话不可用被抑制的来信；每个键只判一次，迟到或被跳过的消息不重复提醒；自己发的、系统通知、拍一拍、通话记录与不计未读的行不提醒。
+- 系统通知：仅当账号开启「离开后继续接收消息」且界面不可见时投递；每个会话一条（新消息覆盖旧通知，打开会话即清除），标题为会话名，正文固定「发来一条新消息」，不含消息内容；点按打开对应会话。朋友圈新互动按「赞了你的朋友圈 / 评论了你的朋友圈：…」摘要通知，多条合并为「朋友圈新互动」。
+- 后台收信：设置页新增按账号保存的「离开后继续接收消息」（默认关闭；同一分区提供通知权限申请与电池优化豁免入口）。开启后界面不可见时启动 `specialUse` 前台服务（低优先级常驻通知「正在接收消息」+「停止接收」动作，持部分唤醒锁）；服务不持有会话，仍由 InboxController 的 sync 循环收信，前台判定 = 界面可见 ∨ 已请求后台收信 ∨ 服务在运行；后台每 15 秒一轮（前台 3 秒），每 60 秒同步一次朋友圈互动。「停止接收」后本次离开不再自动重启，回到界面解除；关闭开关或连接失败即停止服务。开启后台收信的账号在工作区按「返回」退到后台而不是销毁会话。
+- 前台：界面可见时不发系统通知，仍只有应用内提示。
+
+**实现**：notify/MessageAlerts.kt、MessageNotifier.kt（渠道 messages / moments / receive_status）、ReceiveService.kt；workspace/InboxController.kt（collectAlertCandidates、deliverAlerts、syncMomentsInBackground、deliverMomentsNotice、onAppVisibilityChanged、后台轮询间隔）、moments/MomentsInteractionsController.kt（onFresh 回调）、workspace/WorkspaceShell.kt（前台判定改由控制器返回）、settings/AppPreferences.kt（backgroundReceive）、settings/SettingsScreen.kt（后台收信分区）、MainActivity.kt（通知点按定位会话；返回退到后台）、AndroidManifest.xml（FOREGROUND_SERVICE_SPECIAL_USE / REQUEST_IGNORE_BATTERY_OPTIMIZATIONS / WAKE_LOCK 与 service 声明）。
+
+**测试与证据**：宿主单测 test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest.kt 12 项通过（`:app:testDebugUnitTest`；前两项向量取自 iOS CoreBoundariesTests）；系统通知投递、前台服务与界面接线只通过 `:app:compileDebugKotlin`，未做任何真机或在线验证。
+
+**未覆盖**：Rust 被动推送入口（enter/resume passive push、set_push_wake 回调、take_push_events 事件位）；Doze 与厂商省电策略；锁屏通知可见性、渠道关闭、DND、声音、角标、快捷回复；前台应用内横幅与节流；通知点按未按账号隔离（PendingIntent 只带会话，切到别的账号时打开的是当前账号的同名会话）。
+
+N01–N03 的验收框保持未勾选，待真机总验收阶段复验。
