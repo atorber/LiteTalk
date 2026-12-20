@@ -61,6 +61,8 @@ import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.PyUnreadBadge
+import dev.agentwechat.litetalk.web.WebScene
+import dev.agentwechat.litetalk.web.WeChatWebScreen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -138,6 +140,19 @@ internal fun MomentsScreen(
         )
         return
     }
+    var webTarget by remember(account) { mutableStateOf<String?>(null) }
+    val openWeb = webTarget
+    if (openWeb != null) {
+        WeChatWebScreen(
+            initialURL = openWeb,
+            account = account,
+            call = { latestCall(it) },
+            onDismiss = { webTarget = null },
+            modifier = modifier,
+            scene = WebScene.Moments,
+        )
+        return
+    }
     var inboxOpen by remember(account) { mutableStateOf(false) }
     if (inboxOpen && interactions != null) {
         BackHandler(onBack = { inboxOpen = false })
@@ -176,6 +191,7 @@ internal fun MomentsScreen(
             onBack = { page.setActive(false); author = null },
             refresh = { page.load(scope, { latestCall(it) }) },
             more = { page.load(scope, { latestCall(it) }, append = true) },
+            onOpenShare = { url -> webTarget = url },
             modifier = modifier,
             autoLoad = { nearEnd -> page.autoLoadMore(nearEnd, scope) { latestCall(it) } },
         )
@@ -342,7 +358,7 @@ internal fun MomentsScreen(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            MomentBody(post, expanded = true)
+                            MomentBody(post, expanded = true, onOpenShare = { url -> webTarget = url })
                         }
                     }
                 }
@@ -474,12 +490,14 @@ internal fun MomentsScreen(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
+                                    val shareUrl = post.shareUrl
                                     if (post.shareTitle.isNotBlank() || post.mediaCount > 0) {
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clip(RoundedCornerShape(PyDim.smallCorner))
                                                 .background(colors.groupedBackground)
+                                                .then(if (shareUrl != null) Modifier.clickable { webTarget = shareUrl } else Modifier)
                                                 .padding(10.dp),
                                             verticalArrangement = Arrangement.spacedBy(2.dp),
                                         ) {
@@ -491,6 +509,9 @@ internal fun MomentsScreen(
                                                     maxLines = 2,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
+                                                if (post.shareSubtitle.isNotBlank()) {
+                                                    Text(post.shareSubtitle, style = type.caption, color = colors.secondaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                }
                                                 if (post.shareSource.isNotBlank()) {
                                                     Text(post.shareSource, style = type.caption, color = colors.secondaryText)
                                                 }
@@ -610,6 +631,7 @@ private fun MomentsAuthorPanel(
     onBack: () -> Unit,
     refresh: () -> Unit,
     more: () -> Unit,
+    onOpenShare: ((String) -> Unit)? = null,
     modifier: Modifier,
     autoLoad: (Boolean) -> Unit = {},
 ) {
@@ -673,7 +695,7 @@ private fun MomentsAuthorPanel(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            MomentBody(post, expanded = true)
+                            MomentBody(post, expanded = true, onOpenShare = onOpenShare)
                             if (post.likes.isNotEmpty()) Text(tr("赞：{0}", post.likes.joinToString("、")), style = type.footnote, color = colors.secondaryText)
                             Text(tr("{0} 赞 · {1} 评论", post.likeCount?.toString() ?: "未知", post.commentCount?.toString() ?: "未知"), style = type.footnote, color = colors.secondaryText)
                         }
@@ -760,7 +782,7 @@ internal fun MomentCard(
 }
 
 @Composable
-private fun MomentBody(post: MomentPost, expanded: Boolean) {
+private fun MomentBody(post: MomentPost, expanded: Boolean, onOpenShare: ((String) -> Unit)? = null) {
     val colors = PyTheme.colors
     val type = PyTheme.type
     Text(post.author, style = type.headline, color = colors.accent)
@@ -772,8 +794,15 @@ private fun MomentBody(post: MomentPost, expanded: Boolean) {
         else Text(post.content, style = type.body, color = colors.primaryText, maxLines = 6, overflow = TextOverflow.Ellipsis)
     }
     if (post.shareTitle.isNotBlank()) {
-        Text(tr("分享 · {0}", post.shareTitle), style = type.subheadline, color = colors.primaryText)
-        if (post.shareSource.isNotBlank()) Text(post.shareSource, style = type.footnote, color = colors.secondaryText)
+        val shareUrl = post.shareUrl
+        Column(
+            modifier = if (shareUrl != null && onOpenShare != null) Modifier.clickable { onOpenShare(shareUrl) } else Modifier,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(tr("分享 · {0}", post.shareTitle), style = type.subheadline, color = colors.primaryText)
+            if (post.shareSubtitle.isNotBlank()) Text(post.shareSubtitle, style = type.footnote, color = colors.secondaryText)
+            if (post.shareSource.isNotBlank()) Text(post.shareSource, style = type.footnote, color = colors.secondaryText)
+        }
     }
     if (post.mediaCount > 0) Text(tr("包含 {0} 项媒体（当前版本暂不可查看）", post.mediaCount), style = type.footnote, color = colors.secondaryText)
     if (post.content.isBlank() && post.shareTitle.isBlank() && post.mediaCount == 0) Text(tr("该动态没有可展示的文字或媒体。"), style = type.footnote, color = colors.secondaryText)

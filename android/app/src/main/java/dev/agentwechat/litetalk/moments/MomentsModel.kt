@@ -40,6 +40,10 @@ internal data class MomentPost(
     val version: String,
     /** null means the service has not reported this account's like state for the post. */
     val liked: Boolean?,
+    /** 分享卡片可打开的地址：文章地址严格校验，否则退回通用 http(s)；null 表示不可打开。 */
+    val shareUrl: String? = null,
+    /** 分享卡片副标题（iOS LinkCard.summary）。 */
+    val shareSubtitle: String = "",
 )
 
 internal data class MomentsSnapshot(val posts: List<MomentPost>, val more: Boolean, val limited: Boolean) {
@@ -88,16 +92,23 @@ internal fun parseMoment(value: JSONObject): MomentPost {
             .filter(String::isNotBlank).distinct().joinToString(" · ")
     }.orEmpty()
     val share = value.optJSONObject("share")
+    val shareKind = share?.optionalText("kind", 64).orEmpty()
+    val shareTitle = share?.let { it.optionalText("title", 4096).ifBlank { MomentShareLink.fallbackTitle(shareKind) } }.orEmpty()
+    val shareSource = share?.let { MomentShareLink.sourceLabel(shareKind, it.optionalText("source", 1024)) }.orEmpty()
+    val shareUrl = share?.let { MomentShareLink.openable(it.optionalText("public_url", 8192), it.optionalText("web_url", 8192)) }
+    val shareSubtitle = share?.optionalText("subtitle", 1024).orEmpty()
     val count = value.getInt("media_count")
     require(count in 0..128)
     return MomentPost(
         id, publisher, author, value.seconds("created_at"), value.text("content", 65536), location, count,
-        share?.optionalText("title", 4096)?.ifBlank { tr("分享内容") }.orEmpty(),
-        share?.optionalText("source", 1024).orEmpty(),
+        shareTitle,
+        shareSource,
         value.count("like_count"), value.count("comment_count"), likes, comments,
         value.optBoolean("remote_deleted", false) || value.optBoolean("delete_accepted", false),
         version,
         if (value.has("liked") && !value.isNull("liked")) value.getBoolean("liked") else null,
+        shareUrl,
+        shareSubtitle,
     )
 }
 

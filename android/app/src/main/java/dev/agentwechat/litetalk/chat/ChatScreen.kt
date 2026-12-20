@@ -672,6 +672,13 @@ internal fun ChatScreen(
                                         onQuoteClick = if (canJumpQuote && quoteTargetID != null) {
                                             { quotedJumpID = quoteTargetID }
                                         } else null,
+                                        onOpenForwardLink = if (!selecting && onOpenLink != null) {
+                                            { url, title ->
+                                                previewID = null
+                                                fileID = null
+                                                onOpenLink.invoke(url, title)
+                                            }
+                                        } else null,
                                         swipeToQuoteEnabled = canQuickQuote,
                                         onSwipeToQuote = {
                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -1358,6 +1365,7 @@ private fun MessageBubble(
     isClusterEnd: Boolean = true,
     mediaInteractive: Boolean = false,
     onQuoteClick: (() -> Unit)? = null,
+    onOpenForwardLink: ((String, String?) -> Unit)? = null,
     swipeToQuoteEnabled: Boolean = false,
     onSwipeToQuote: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
@@ -1489,6 +1497,7 @@ private fun MessageBubble(
                         selectable = false,
                         mediaInteractive = mediaInteractive,
                         onQuoteClick = onQuoteClick,
+                        onOpenForwardLink = onOpenForwardLink,
                     )
                 }
                 val delivery = message.delivery?.takeIf { message.outgoing && it.isNotBlank() }

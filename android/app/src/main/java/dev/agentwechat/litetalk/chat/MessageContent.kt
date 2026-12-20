@@ -61,6 +61,7 @@ internal fun MessageContent(
     selectable: Boolean = false,
     mediaInteractive: Boolean = false,
     onQuoteClick: (() -> Unit)? = null,
+    onOpenForwardLink: ((String, String?) -> Unit)? = null,
 ) {
     val content = remember(message.body, message.payload) { projectMessageContent(message) }
     val raw = remember(message.payload) { runCatching { JSONObject(message.payload) }.getOrElse { JSONObject() } }
@@ -72,6 +73,7 @@ internal fun MessageContent(
             ink = ink,
             mediaInteractive = mediaInteractive,
             onQuoteClick = onQuoteClick,
+            onOpenForwardLink = onOpenForwardLink,
         )
     }
     if (selectable) {
@@ -89,6 +91,7 @@ private fun MessageContentBody(
     ink: Color,
     mediaInteractive: Boolean,
     onQuoteClick: (() -> Unit)?,
+    onOpenForwardLink: ((String, String?) -> Unit)?,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -173,7 +176,7 @@ private fun MessageContentBody(
                 )
             }
             payment != null -> PaymentCardContent(content, ink)
-            forward != null -> ForwardRecordCardContent(content, ink)
+            forward != null -> ForwardRecordCardContent(forward, content, ink, onOpenForwardLink)
             call != null -> CallHistoryContent(content, ink)
             link != null -> {
                 val icon = when (link.text("kind")) {
@@ -439,8 +442,17 @@ private fun PaymentCardContent(content: MessageContentProjection, ink: Color) {
 }
 
 @Composable
-private fun ForwardRecordCardContent(content: MessageContentProjection, ink: Color) {
+private fun ForwardRecordCardContent(
+    forward: JSONObject,
+    content: MessageContentProjection,
+    ink: Color,
+    onOpenLink: ((String, String?) -> Unit)?,
+) {
+    val colors = PyTheme.colors
     val type = PyTheme.type
+    val record = remember(forward) { ForwardedRecords.of(forward) }
+    val flattened = record?.flattened.orEmpty()
+    val shownItems = flattened.take(FORWARD_ITEMS_SHOWN)
     val excerptLines = content.details.flatMap { it.lines() }.filter { it.isNotBlank() }.take(4)
     Column(
         modifier = Modifier.widthIn(min = 184.dp, max = 260.dp),
@@ -476,8 +488,55 @@ private fun ForwardRecordCardContent(content: MessageContentProjection, ink: Col
             }
         }
         HorizontalDivider(thickness = 0.5.dp, color = ink.copy(alpha = 0.14f))
+        if (shownItems.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                shownItems.forEach { item ->
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        if (item.senderName.isNotEmpty()) {
+                            Text(
+                                text = item.senderName,
+                                style = type.caption2,
+                                color = ink.copy(alpha = 0.58f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = item.headline,
+                            style = type.caption,
+                            color = ink.copy(alpha = 0.86f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val link = item.linkUrl
+                        if (link != null && onOpenLink != null) {
+                            Row(
+                                modifier = Modifier.clickable { onOpenLink(link, item.title.takeIf { it.isNotEmpty() }) },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PyIcons.link,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = link,
+                                    style = type.caption2,
+                                    color = colors.accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = ink.copy(alpha = 0.14f))
+        }
         Text(
-            text = tr("聊天记录"),
+            text = if (flattened.isNotEmpty()) tr("聊天记录 · 共 {0} 条", flattened.size) else tr("聊天记录"),
             style = type.caption2,
             color = ink.copy(alpha = 0.58f),
         )
@@ -694,6 +753,9 @@ private fun applicationLabel(subtype: Int): String = when (subtype) {
 }
 
 /** Read only actual strings, never JSONObject.toString() or encoded packet contents. */
+/** 合并转发记录卡片内最多直接列出的条目数，其余只计数。 */
+private const val FORWARD_ITEMS_SHOWN = 5
+
 private fun JSONObject.text(key: String): String? = (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
 private fun JSONObject.positiveLong(key: String): Long? = (opt(key) as? Number)?.toLong()?.takeIf { it > 0 }
 private fun JSONArray?.objects(): List<JSONObject> =
