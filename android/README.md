@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and first action forms
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs
 
 Updated 2026-12-20. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -23,11 +23,16 @@ These are partial implementations; full iOS parity remains open. See the detaile
 [source and acceptance matrix](../docs/android/PARITY.md). After merging PR #2, the first
 action-porting batch adds real Chat menu forms for pat, group notes, contact cards, link
 sharing and music sharing (request construction and UI wiring only; online delivery is not
-verified; see PARITY sections 15-16).
+verified; see PARITY sections 15-16). The second action-porting batch adds a
+group-management dialog from the chat header (snapshot, group name / my nickname /
+announcement / remark, invite or remove members, saved-to-contacts, QR view, leave)
+and contact-detail dialogs for remark, Moments privacy and contact removal. These
+cover request construction and UI state machines only; online delivery is not
+verified (see PARITY section 17).
 
 `assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
-current `androidTest` source tree (34 suites, 364 tests) has a device pass on
-Samsung RFCW70RX3VA:
+current `androidTest` source tree (37 suites, 397 tests) has at least one
+recorded device pass on Samsung RFCW70RX3VA (see the rerun note below):
 
 | Instrumented suite | Device-passed tests |
 | --- | ---: |
@@ -44,7 +49,10 @@ Samsung RFCW70RX3VA:
 | MediaReaderVideoTest | 7 |
 | MessageContentTest | 7 |
 | InboxControllerTest | 3 |
-| FeatureRequestBindingTest | 12 |
+| FeatureRequestBindingTest | 15 |
+| contacts/GroupManagementRequestsTest | 16 |
+| contacts/ContactWriteRequestsTest | 12 |
+| contacts/ContactWriteDialogsTest (Compose) | 2 |
 | HostCallbackTest | 8 |
 | SessionBridgeTest | 2 |
 | chat/ChatActionRequestsTest | 35 |
@@ -58,29 +66,35 @@ Samsung RFCW70RX3VA:
 | settings/AppPreferencesAutoDownloadTest | 6 |
 | settings/AutoDownloadPolicyTest | 9 |
 | workspace/AutoDownloadPrefetchTest | 8 |
+| workspace/AvatarCacheTest | 3 |
 | workspace/ConversationFilterTest | 11 |
 | workspace/DirectoryMetadataBatchTest | 12 |
 | workspace/ReadReceiptTest | 9 |
 | workspace/ThreadPreferencesTest | 18 |
 | workspace/WorkspacePreferencesTest | 7 |
 | pyui/PyPrimitivesTest (Compose) | 19 |
-| **Total** | **364** |
+| **Total** | **397** |
 
-How the 364 were run, and what that evidence does not cover:
+How the 397 were run, and what that evidence does not cover:
 
-- The 33 non-Compose suites (345 tests) passed in one uninterrupted
+- The 35 non-Compose suites (376 tests) passed in one uninterrupted
   `am instrument` run.
-- `PyPrimitivesTest` uses `createComposeRule`, which needs the app in the
-  foreground. Its 19 tests passed in a separate run with instrumentation
-  timeout options.
+- `ContactWriteDialogsTest` (2 Compose tests) passed in a separate foreground
+  run. `PyPrimitivesTest` (19 Compose tests) was last device-passed before this
+  batch; re-running both Compose suites together after it stalled in
+  `switch_exposesSwitchRoleAndCheckedState`. That single test passed alone (1.9 s),
+  and the remaining split rerun was cut short when the device disconnected,
+  so this batch did not complete a fresh 19-test pass.
 - `cargo test --workspace` in `rust/` passes 796 tests (470 protocol bridge,
   92 compat, 62 favorites, 98 miniprogram, 65 moments, 4 payments, 5 rpc), 0 failed.
 
 Compilation is not a device pass, and no acceptance checkbox is marked complete
 on that basis. These suites exercise local state, request construction and
 boundary rejection; they do not prove any online send, forward, favorite write
-or typing delivery. The new action forms cover request construction and seed
-validation only, without an online send receipt or animation test.
+or typing delivery. The message action forms cover request construction and seed
+validation only, without an online send receipt or animation test. The batch-B
+group-management and contact-write dialogs cover request construction and UI
+state guards only, without online acceptance.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -89,8 +103,9 @@ inbox. A malformed synthetic route only exercised rejection UI and was removed.
 No new real message sending, network media download, cloud mutation, populated
 Moments content, or online process-restart recovery is claimed here. The current
 scope still lacks media sending, stickers, calls, private conversations, complete
-notifications/background push, and most contact/group/favorites/Moments/payment
-writes. Large WXGF, other vendors/API levels and emulator ABIs need device evidence.
+notifications/background push, and most contacts/group/favorites/Moments/payment
+writes beyond the bounded batch-B dialogs. Large WXGF, other vendors/API levels
+and emulator ABIs need device evidence.
 
 ## Prerequisites
 
@@ -317,6 +332,30 @@ blocks input or sending.
 All three are covered by request-construction and state tests only. No online
 forward, favorite mutation or typing delivery has been observed on a device.
 
+## M6 — group management and contact writes (request/UI level)
+
+The chat header now opens `GroupManagementDialog` for a bound room. It loads an
+`open_group_management` snapshot (version and roster), then builds versioned,
+fresh-operation writes for group rename, my nickname, announcement set/clear,
+remark, invite or remove members, saved-to-contacts and leave. `group_qrcode`
+is displayed as an image only (no save/expiry flow). Local validators mirror the
+upstream announcement limits (length, bidi and newlines) and roster/role rules.
+
+Contact detail now exposes dialogs for remark, Moments privacy (chat-only / hide
+my Moments / hide their Moments) and contact removal. Both groups use `open_*` →
+`submit_*` with an operation id; after `needs_review`, `approvalRequired`, a
+partial non-terminal outcome, a malformed reply or an exception, the dialog
+locks further writes and asks for a fresh read instead of retrying. The contact
+flows require closing and reopening the dialog to reload the baseline.
+
+Files: [GroupManagementRequests.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/GroupManagementRequests.kt), [GroupManagementDialog.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/GroupManagementDialog.kt), [ContactWriteRequests.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/ContactWriteRequests.kt), [ContactWriteDialogs.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/ContactWriteDialogs.kt), plus the [ChatScreen.kt](app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) header entry and [ContactsScreen.kt](app/src/main/java/dev/agentwechat/litetalk/contacts/ContactsScreen.kt) detail entries.
+New tests: contacts/GroupManagementRequestsTest (16), contacts/ContactWriteRequestsTest (12), contacts/ContactWriteDialogsTest (2, Compose), FeatureRequestBindingTest (15, +3).
+
+No online group or contact mutation was exercised. In particular, no permission
+change, server readback, group leave delivery, privacy-setting combination, QR
+expiry/save, contact label browse/completion or contact-delete local-history
+semantics is claimed. All acceptance boxes remain unchecked.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -333,6 +372,9 @@ forward, favorite mutation or typing delivery has been observed on a device.
 5. **M5 — forward/favorite/typing (request level):** classification, request
    construction and host wiring exist with device-passed tests; no online
    forward, favorite mutation or typing delivery is verified.
+6. **M6 — group management and contact writes (request level):** bounded
+   group-management and contact-write dialogs exist with device-passed request
+   and UI-guard tests; no online group or contact mutation is verified.
 
 ## Feasibility background
 

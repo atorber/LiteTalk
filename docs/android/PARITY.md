@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -156,14 +156,14 @@
 | C02 | 资料详情、头像缓存、朋友/企业字段、共同群、发起会话；ContactsFeatureUI、DirectoryModel | 部分：Contacts只读资料/头像读取已接；共同群/完整缓存/角色及好友流程未齐 | [ ] 头像异步解码/过期、群成员缓存不完整标识；失联/移除联系人行为 |
 | C03 | 好友查找/请求、问候与权限草稿、确认及防重复 journal；[FriendRequestPanel.swift](../../ios/App/FriendRequestPanel.swift)、[FriendRequests.swift](../../ios/App/FriendRequests.swift) | 未接入 | [ ] 手机/微信号查询、多人歧义、拒绝与频控；超时先核对 |
 | C04 | 新朋友列表、接受、历史与本机删除；[IncomingFriendsPanel.swift](../../ios/App/IncomingFriendsPanel.swift)、FriendRequests | 未接入 | [ ] 请求过期/已处理、版本/身份变更、接受结果回读；本机删除语义明确 |
-| C05 | 备注修改、标签浏览/成员归属补全；[ContactRemarkPanel.swift](../../ios/App/ContactRemarkPanel.swift)、ContactsFeatureUI `ContactLabelsPanel` | 未接入 | [ ] 备注保存/清空、并发修改 stale；标签只浏览能力不擅称完整标签管理 |
-| C06 | 仅聊天 / 不看对方朋友圈 / 不让对方看；[ContactPrivacyPanel.swift](../../ios/App/ContactPrivacyPanel.swift) | 未接入 | [ ] fresh baseline 后确认写入；仅聊天时保留原限制；回读与待核对锁定 |
-| C07 | 删除联系人、状态核验、保留本机记录；[ContactRemovalPanel.swift](../../ios/App/ContactRemovalPanel.swift) | 未接入 | [ ] 明确对象和后果；重复点击不重复提交；重新添加不破坏旧记录 |
+| C05 | 备注修改、标签浏览/成员归属补全；[ContactRemarkPanel.swift](../../ios/App/ContactRemarkPanel.swift)、ContactsFeatureUI `ContactLabelsPanel` | 部分：联系人详情页的 [ContactWriteDialogs.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactWriteDialogs.kt) / [ContactWriteRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactWriteRequests.kt) 接入备注保存/清空（版本→提交→outcome）；标签浏览/成员归属补全未接入 | [ ] 备注保存/清空、并发修改 stale；标签只浏览能力不擅称完整标签管理 |
+| C06 | 仅聊天 / 不看对方朋友圈 / 不让对方看；[ContactPrivacyPanel.swift](../../ios/App/ContactPrivacyPanel.swift) | 部分：联系人详情页「朋友权限」对话框接入三个开关，open→version→submit→outcome；无在线验收 | [ ] fresh baseline 后确认写入；仅聊天时保留原限制；回读与待核对锁定 |
+| C07 | 删除联系人、状态核验、保留本机记录；[ContactRemovalPanel.swift](../../ios/App/ContactRemovalPanel.swift) | 部分：删除确认对话框接入 open_contact_removal→submit_contact_removal，needs_review/不确定后禁止重试；无在线验收，本机记录语义未验证 | [ ] 明确对象和后果；重复点击不重复提交；重新添加不破坏旧记录 |
 | G01 | 创建群：选择成员、预览确认、结果核验；[GroupCreationPanel.swift](../../ios/App/GroupCreationPanel.swift)、DirectoryModel | 未接入 | [ ] 最小人数/非法成员、部分拒绝、名称、创建后跳转；不确定结果不自动重建 |
-| G02 | 群成员名单/搜索/角色、添加/移除成员；[GroupManagementPanel.swift](../../ios/App/GroupManagementPanel.swift) | 未接入 | [ ] 群主/管理员权限变化与不完整名单；确认对象、回读结果 |
-| G03 | 改群名称/我在群昵称、群备注、保存到通讯录；GroupManagementPanel | 未接入 | [ ] 允许清空字段按 iOS 行为；账号服务端状态与本机显示一致 |
-| G04 | 群公告查看/编辑/清空、群二维码；GroupManagementPanel、[GroupQRCodeSheet.swift](../../ios/App/GroupQRCodeSheet.swift) | 未接入 | [ ] 权限、公告更新失效、二维码过期/保存与重新读取 |
-| G05 | 退出群并保留本机历史；GroupManagementPanel | 未接入 | [ ] 清晰确认、一次提交与核验；退出后不允许发送或管理 |
+| G02 | 群成员名单/搜索/角色、添加/移除成员；[GroupManagementPanel.swift](../../ios/App/GroupManagementPanel.swift) | 部分：群聊顶栏的 [GroupManagementDialog.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/GroupManagementDialog.kt) 读取快照/角色并邀请/移出成员；群搜索和权限回读未接入 | [ ] 群主/管理员权限变化与不完整名单；确认对象、回读结果 |
+| G03 | 改群名称/我在群昵称、群备注、保存到通讯录；GroupManagementPanel | 部分：群管理对话框接入改群名、我在本群昵称、群备注、保存到通讯录/移除；无在线验收 | [ ] 允许清空字段按 iOS 行为；账号服务端状态与本机显示一致 |
+| G04 | 群公告查看/编辑/清空、群二维码；GroupManagementPanel、[GroupQRCodeSheet.swift](../../ios/App/GroupQRCodeSheet.swift) | 部分：群管理对话框接入公告设/清与二维码只读展示；二维码过期/保存和权限回读未接入 | [ ] 权限、公告更新失效、二维码过期/保存与重新读取 |
+| G05 | 退出群并保留本机历史；GroupManagementPanel | 部分：群管理对话框有退出确认→一次提交→onLeft；在线回执与本机历史语义未验收 | [ ] 清晰确认、一次提交与核验；退出后不允许发送或管理 |
 | G06 | 免打扰/置顶、折叠群联动；[ThreadPreferencesPanel.swift](../../ios/App/ThreadPreferencesPanel.swift) | 未接入 | [ ] 先读取微信端设置再改；pending 操作不重复；通知策略同步更新 |
 
 ## 8. 朋友圈
@@ -311,7 +311,7 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 | 发现页 / 工具 / 功能桥 | DiscoverAndMeTabs.swift 421 行、MobileFeaturesBridge.swift 1,927 行 | 未接入；20 个新 Request 中 cloud_favorite_catalog、moment_notices_read、mobile_feature、red_packet、renew_rejected、reject_incoming_friend、reply_incoming_friend、send_mini_program_card、take_typing_pushes、call_diagnostics 等 0 引用 |
 | 系统扩展 | `ios/Extensions/XiaoeMeiShareExtension`、`XiaoeMeiWidgetExtension`（分享扩展与小组件） | 无 Android 等价入口 |
 
-另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的通话、群管理、支付、私密会话、表情、媒体发送、后台通知仍未接入）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
+另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的通话、支付、私密会话、表情、媒体发送、后台通知仍未接入；群管理与联系人写操作已在第 17 节部分适配）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
 
 本节只核对新增的缺口规模，没有逐项改写第 1–14 节的既有状态（仍多为「未接入 / 部分」）；后续实现需各自补充证据后再更新。
 
@@ -330,3 +330,13 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 同时修正功能请求 binding 白名单：`ACTIONS_WITH_ACCOUNT` 21 项、`ACTIONS_WITHOUT_GENERATION` 37 项；新增脚本 [check_feature_action_bindings.py](../../android/scripts/check_feature_action_bindings.py) 直接对照 `session_ffi.rs` 的 `Request` enum。
 
 2026-12-20 在 Samsung RFCW70RX3VA / Android 16 上实际执行：`assembleDebug` 与 `assembleDebugAndroidTest` 成功；`androidTest` **34 套 364 项** instrument 通过（33 套非 Compose 345 项一次通过，`PyPrimitivesTest` 19 项单独一次通过）；`cargo test --workspace` 796 项通过、0 失败。新增/更新测试：[ChatActionRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/chat/ChatActionRequestsTest.kt) 35 项（+10）、[FeatureRequestBindingTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/FeatureRequestBindingTest.kt) 12 项（+3）。没有在线发送、回执、动画、重试/核对 UI 或 UI 自动化截图证据，相关验收框保持未勾选；其余缺口仍见第 4–15 节。
+
+## 17. 2026-12-20 第二批：群管理与联系人写操作
+
+本轮在合并后的 `main` 上添加群管理对话框和联系人写对话框，均为共享 Rust 请求构造 + 产品入口 + 结果状态机；没有新的 Rust 协议实现，也没有在线验收。
+
+- 群管理：聊天顶栏入口 `GroupManagementDialog` 先 `open_group_management` 取快照与 version，支持群名、我在本群的昵称、群公告设/清、群备注、邀请/移出成员、保存到通讯录、二维码只读展示、退出群。每次写都使用新的 lowercase UUID operation + 已读 version；`needs_review` / `approvalRequired` / 非终态 / 无法解析 / 异常后锁定编辑，只能重新读取快照，不自动重试。公告校验镜像上游上限（字符数、UTF-8 字节、bidi、换行与首尾空白）。
+- 联系人：联系人详情页入口 `ContactWriteDialogs` 接入备注、朋友权限（仅聊天 / 不看对方朋友圈 / 不让对方看）和删除联系人；open → version → submit → outcome。`needs_review` / `awaiting_readback` / `approvalRequired` / `partial_pending` / 结果无法确认时锁定并提示关闭重开，不自动重试。删除成功返回并刷新目录，备注或权限成功回读后刷新详情。
+- 实现：[GroupManagementRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/GroupManagementRequests.kt)、[GroupManagementDialog.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/GroupManagementDialog.kt)、[ContactWriteRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactWriteRequests.kt)、[ContactWriteDialogs.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactWriteDialogs.kt)、[ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt)、[ContactsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactsScreen.kt)。
+- 测试与证据：2026-12-20 在 Samsung RFCW70RX3VA / Android 16 上实际执行 `assembleDebug`、`assembleDebugAndroidTest` 成功；35 套非 Compose 376 项一次 `am instrument` 通过；`ContactWriteDialogsTest` 2 项另有前台单独通过记录。当前 **37 套 397 项**中，`PyPrimitivesTest` 19 项是上一批的既有真机通过记录（本轮未改动该测试类）；本批并入重跑时停在前台 `switch_exposesSwitchRoleAndCheckedState`（该单项单独复跑通过 1.9 s），其余拆分复跑因设备断开未完成，本轮未取得新的 19 项全量通过结果。新增 [GroupManagementRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/contacts/GroupManagementRequestsTest.kt) 16 项、[ContactWriteRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/contacts/ContactWriteRequestsTest.kt) 12 项、[ContactWriteDialogsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/contacts/ContactWriteDialogsTest.kt) 2 项，[FeatureRequestBindingTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/FeatureRequestBindingTest.kt) 15 项（+3）。`check_feature_action_bindings.py` 输出 21 个带 account 动作、37 个不带 generation 动作。
+- 边界：没有在线群或联系人写验收；没有验证权限变更、服务端读回、退群投递、朋友圈权限组合、二维码过期/保存、标签浏览/成员归属补全或删除好友后的本机历史语义。请求构造与 UI 锁态测试不能视为端到端完成；相关验收框保持未勾选。
