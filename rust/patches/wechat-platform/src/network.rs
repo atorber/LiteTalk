@@ -2,7 +2,7 @@
 use std::{io, net::Ipv4Addr};
 
 pub fn local_ipv4_addresses() -> io::Result<Vec<Ipv4Addr>> {
-    let mut addresses = interfaces()?;
+    let mut addresses = interfaces(None)?;
     addresses.retain(|ip| usable(*ip));
     addresses.sort_unstable();
     addresses.dedup();
@@ -21,7 +21,22 @@ fn usable(ip: Ipv4Addr) -> bool {
 }
 
 #[cfg(unix)]
-fn interfaces() -> io::Result<Vec<Ipv4Addr>> {
+pub fn current_wifi_pair(local: Ipv4Addr, scanner: Ipv4Addr) -> bool {
+    interfaces(Some((local, scanner))).is_ok_and(|results| !results.is_empty())
+}
+
+#[cfg(unix)]
+fn same_wifi(local: Ipv4Addr, scanner: Ipv4Addr, mask: u32) -> bool {
+    let hosts = !mask;
+    let a = u32::from(local);
+    let b = u32::from(scanner);
+    a != b && local.is_private() && scanner.is_private() && mask != 0
+        && hosts >= 3 && hosts & hosts.wrapping_add(1) == 0 && a & mask == b & mask
+        && [a, b].iter().all(|ip| ip & hosts != 0 && ip & hosts != hosts)
+}
+
+#[cfg(unix)]
+fn interfaces(pair: Option<(Ipv4Addr, Ipv4Addr)>) -> io::Result<Vec<Ipv4Addr>> {
     struct Addresses(*mut libc::ifaddrs);
     impl Drop for Addresses {
         fn drop(&mut self) {
@@ -49,7 +64,19 @@ fn interfaces() -> io::Result<Vec<Ipv4Addr>> {
             && unsafe { (*entry.ifa_addr).sa_family as i32 } == libc::AF_INET
         {
             let address = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
-            out.push(Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()));
+            let ip = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+            if pair.is_none_or(|(local, scanner)| {
+                if ip != local || entry.ifa_name.is_null() || entry.ifa_netmask.is_null()
+                    || entry.ifa_flags & libc::IFF_RUNNING as u32 == 0
+                    || unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_bytes() != b"en0"
+                    || unsafe { (*entry.ifa_netmask).sa_family as i32 } != libc::AF_INET {
+                    return false;
+                }
+                let mask = unsafe { &*entry.ifa_netmask.cast::<libc::sockaddr_in>() };
+                same_wifi(ip, scanner, u32::from_be(mask.sin_addr.s_addr))
+            }) {
+                out.push(ip);
+            }
         }
         cursor = entry.ifa_next;
     }
@@ -57,7 +84,7 @@ fn interfaces() -> io::Result<Vec<Ipv4Addr>> {
 }
 
 #[cfg(windows)]
-fn interfaces() -> io::Result<Vec<Ipv4Addr>> {
+fn interfaces(_pair: Option<(Ipv4Addr, Ipv4Addr)>) -> io::Result<Vec<Ipv4Addr>> {
     use std::{
         ffi::c_void,
         mem::{offset_of, size_of},
@@ -175,4 +202,15 @@ mod tests {
         assert!(addresses.iter().all(|ip| usable(*ip)));
         assert!(addresses.windows(2).all(|w| w[0] < w[1]));
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn scoped_wifi_pair() {
+    let local = Ipv4Addr::new(192,168,1,2);
+    for ip in ["192.168.1.2","192.168.1.0","192.168.1.255","192.168.2.1","8.8.8.8"] {
+        assert!(!same_wifi(local, ip.parse().unwrap(), 0xffffff00));
+    }
+    assert!(same_wifi(local, Ipv4Addr::new(192,168,1,3), 0xffffff00));
+    assert!(!same_wifi(local, Ipv4Addr::new(192,168,1,3), 0xffff00ff));
 }

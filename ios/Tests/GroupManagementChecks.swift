@@ -64,7 +64,9 @@ private enum GroupManagementChecks {
         precondition(store.rememberGroupManagement(base, requested: room))
         precondition(store.profileForIncomingAvatar(groupMessage, in: groupChat)?.title == peer.displayName)
         precondition(store.profileForIncomingAvatar(groupMessage, in: directChat) == nil)
-        precondition(store.profileForMember(owner.id, in: room) == nil && store.profileForMember("unlisted", in: room) == nil)
+        precondition(store.profileForMember(owner.id, in: room)?.id == owner.id && store.profileForMember("unlisted", in: room) == nil)
+        let ownGroupMessage = ChatMessage(id: "51b", threadID: room, body: "自己", outgoing: false, timestamp: 1, groupSenderID: owner.id)
+        precondition(store.profileForIncomingAvatar(ownGroupMessage, in: groupChat) == nil)
         let direct = ChatMessage(id: "52", threadID: peer.id, body: "消息", outgoing: false, timestamp: 1)
         precondition(store.profileForIncomingAvatar(direct, in: directChat)?.id == peer.id)
         var notice = direct
@@ -113,6 +115,20 @@ private enum GroupManagementChecks {
         precondition(foreign.status == .needsReview && reopened.roster(for: room) == complete.roster)
         precondition(reopened.pendingGroupEdit(room)?.change == addition && !reopened.isKnownIdentity(forged.room))
         precondition(!reopened.rememberGroupManagement(forged, requested: room))
+        let change = ContactChangePage(cursor: Data([1]), more: false, events: [
+            .init(kind: .depart, peer: room), .init(kind: .depart, peer: "unknown@chatroom")
+        ], deferred: [])
+        precondition(reopened.applyContactChanges(change, since: reopened.snapshot))
+        precondition(reopened.isGroupDeparted(room) && !reopened.canMessageIdentity(room))
+        precondition(!reopened.isKnownIdentity("unknown@chatroom") && reopened.roster(for: room) == nil)
+        precondition(!reopened.applyContactChanges(.init(cursor: Data([2]), more: false,
+            events: [.init(kind: .depart, peer: peer.id)], deferred: []), since: reopened.snapshot))
+        let remote = DemoStore(liveAccount: "owner", disk: GroupManagementDisk())
+        let message = ChatMessage(id: "700", threadID: room, body: "旧记录", outgoing: false, timestamp: 1750000000)
+        await remote.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [1], hasMore: false, messages: [message], deferred: [], groupDepartures: [room])
+        }
+        precondition(remote.history(room) == [message] && remote.isGroupDeparted(room) && !remote.canMessageIdentity(room))
         print("Group management checks passed: role and room scope, write-ahead record, exact readback, partial results and no retry after reopening.")
     }
 }

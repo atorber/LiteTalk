@@ -450,6 +450,7 @@ struct LocalSyncActivity<Destination: View>: View {
     @State private var repairTask: Task<Void, Never>?
     @State private var repairGeneration = UUID()
     @State private var repairMessage: String?
+    @State private var callDropCounts: [String: Int] = [:]
     private enum Mode: String, CaseIterable { case latest = "最新", replay = "继续回看" }
 
     private struct RepairPrompt {
@@ -506,8 +507,21 @@ struct LocalSyncActivity<Destination: View>: View {
                                                description: Text("新的同步变化会从此版本开始记录。"))
                     }
                     repairSection
+                    if !callDropCounts.isEmpty {
+                        Section {
+                            ForEach(callDropCounts.keys.sorted(), id: \.self) { key in
+                                LabeledContent(key, value: String(callDropCounts[key] ?? 0))
+                            }
+                        } header: { Text("通话通知诊断") } footer: {
+                            Text("仅统计本机内存中被忽略或解码失败的来电控制计数，不含账号或通话内容。")
+                        }
+                    }
                 }
                 .listStyle(.insetGrouped)
+                .task(id: workspace.receptionGeneration) {
+                    guard permitted else { return }
+                    callDropCounts = await workspace.loadCallDropDiagnostics()
+                }
             } else {
                 ContentUnavailableView("同步记录不可查看", systemImage: "lock",
                                        description: Text("请返回当前账号并重新打开。"))
@@ -534,7 +548,8 @@ struct LocalSyncActivity<Destination: View>: View {
     }
 
     @ViewBuilder private var repairSection: some View {
-        if store.pendingProjectionCount > 0 || repairMessage != nil || repairTask != nil {
+        if store.pendingProjectionCount > 0 || (store.snapshot.projectionJournal?.cleaned ?? 0) > 0 ||
+            repairMessage != nil || repairTask != nil {
             Section {
                 NavigationLink {
                     PendingProjectionPreview(store: store, permitted: { permitted && UIApplication.shared.isProtectedDataAvailable })
@@ -542,6 +557,17 @@ struct LocalSyncActivity<Destination: View>: View {
                     LabeledContent("本机待处理记录", value: String(store.pendingProjectionCount))
                 }
                 .disabled(store.pendingProjectionCount == 0)
+                if let journal = store.snapshot.projectionJournal {
+                    LabeledContent("待处理数据", value: ByteCountFormatter.string(fromByteCount: journal.bytes, countStyle: .file))
+                    LabeledContent("最近一次归档变化", value: (journal.lastDelta > 0 ? "+" : "") +
+                        ByteCountFormatter.string(fromByteCount: journal.lastDelta, countStyle: .file))
+                    LabeledContent("已清理的旧控制记录", value: String(journal.cleaned))
+                    if let count = journal.parkedCount {
+                        LabeledContent("已处理并保留的进入或退出指令", value: String(count))
+                    }
+                    Text("前台同步后分批重试。未解析的消息和撤回记录不会因容量被清理。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 if repairTask != nil {
                     ProgressView("正在重新解析…")
                 } else if let review = store.reviewLocalProjection() {
@@ -576,6 +602,9 @@ struct LocalSyncActivity<Destination: View>: View {
         repairMessage = nil
         repairTask = Task {
             let result = await store.repairLocalProjection(prompt.review, permitted: allowed)
+            if case .applied = result, allowed(), !Task.isCancelled {
+                workspace.applyMomentNoticeReads(in: store)
+            }
             if repairGeneration == generation {
                 repairTask = nil
                 if permitted, !Task.isCancelled { repairMessage = result.message }
@@ -599,7 +628,7 @@ struct LocalSyncActivity<Destination: View>: View {
                 NavigationLink { destination(chat, anchor) } label: {
                     row(event, chat: store.currentTitle(chat))
                 }
-                .accessibilityHint("定位原消息，不标记已读")
+                .accessibilityHint("定位原消息")
             } else { row(event, chat: nil) }
         }
     }
@@ -623,10 +652,33 @@ private struct PendingProjectionPreview: View {
     let store: DemoStore
     let permitted: () -> Bool
     @State private var limit = 40
+    @State private var starts: [Int64] = [0]
 
     var body: some View {
         Group {
-            if permitted(), store.hasOpenLiveInbox {
+            if permitted(), store.hasOpenLiveInbox, store.snapshot.projectionJournal != nil,
+               let generation = store.projectionGeneration {
+                List {
+                    if let items = try? store.pendingProjectionPage(after: starts.last ?? 0) {
+                        ForEach(items) { item in
+                            NavigationLink {
+                                PendingRecordDetail(record: store.pendingPreview(item, generation: generation),
+                                    item: item, generation: generation, store: store, permitted: permitted)
+                            } label: {
+                                LabeledContent("指令类型 \(item.kind)",
+                                    value: ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
+                            }
+                        }
+                        if starts.count > 1 { Button("上一页") { starts.removeLast() } }
+                        if starts.count * 40 < store.pendingProjectionCount, let last = items.last {
+                            Button("下一页") { starts.append(last.id) }
+                        }
+                    } else {
+                        Text("记录已更新，请重新打开。")
+                    }
+                }
+                .onChange(of: generation) { starts = [0] }
+            } else if permitted(), store.hasOpenLiveInbox {
                 let regular = store.snapshot.deferred
                 let archive = store.snapshot.deferredOverflow ?? []
                 let count = regular.count + archive.count
@@ -651,24 +703,43 @@ private struct PendingProjectionPreview: View {
     }
 }
 
+private func syncCommandTitle(_ kind: Int32) -> String {
+    switch xm_sync_command_family(kind) {
+    case 1: return "账号资料"
+    case 2: return "联系人或群聊变更"
+    case 4: return "联系人删除或退群"
+    case 5: return "消息或会话控制"
+    case 23: return "仅留存，不执行"
+    case 35: return "账号头像"
+    case 44: return "账号扩展资料"
+    default: return "未识别指令"
+    }
+}
+
 @MainActor
 private struct PendingRecordDetail: View {
-    let record: ArchivedDeferredCommand
+    let record: ArchivedDeferredCommand?
+    var item: SQLiteInbox.PendingItem? = nil
+    var generation: Int64? = nil
     let store: DemoStore
     let permitted: () -> Bool
     @State private var message: ChatMessage?
 
     private var current: Bool {
-        permitted() && store.hasOpenLiveInbox && ((store.snapshot.deferredOverflow ?? []).contains(record) ||
+        guard permitted(), store.hasOpenLiveInbox else { return false }
+        if let generation { return generation == store.projectionGeneration }
+        guard let record else { return false }
+        return ((store.snapshot.deferredOverflow ?? []).contains(record) ||
             (record.payload.count <= 64 * 1024 && store.snapshot.deferred.contains(record.unpacked)))
     }
 
     var body: some View {
         Group {
-            if current {
+            if current, let kind = item?.kind ?? record?.kind, let size = item?.size ?? record?.payload.count {
                 List {
-                    LabeledContent("指令类型", value: String(record.kind))
-                    LabeledContent("记录大小", value: ByteCountFormatter.string(fromByteCount: Int64(record.payload.count), countStyle: .file))
+                    LabeledContent("指令类型", value: String(kind))
+                    LabeledContent("指令分类", value: syncCommandTitle(kind))
+                    LabeledContent("记录大小", value: ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
                     if let message, !store.isRecalled(message.serviceKey) {
                         Section("可识别内容") { Text(verbatim: String(message.body.prefix(1600))) }
                     } else {
@@ -682,7 +753,7 @@ private struct PendingRecordDetail: View {
         .navigationTitle("记录预览")
         .task(id: current) {
             message = nil
-            guard current, record.kind == 5, record.payload.count <= 64 * 1024 else { return }
+            guard current, let record, record.kind == 5, record.payload.count <= 64 * 1024 else { return }
             let command = record.unpacked, account = store.snapshot.account
             let item = await Task.detached(priority: .utility) {
                 try? RustSync.reproject([command], account: account).messages.first

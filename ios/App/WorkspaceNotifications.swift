@@ -12,6 +12,29 @@ import UserNotifications
 #endif
 
 extension NativeWorkspace {
+    func applyIncomingOwnProfileUpdates(_ updates: [OwnProfileSyncUpdate]) {
+        guard !updates.isEmpty else { return }
+        var avatarChanged = false
+        for update in updates {
+            if let nick = update.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+                ownNickname = nick
+            }
+            if update.bigHeadImgUrl != nil || update.smallHeadImgUrl != nil {
+                avatarChanged = true
+            }
+            if let cover = update.momentsCoverUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !cover.isEmpty,
+               momentsFeed.coverURLByUser[account] != cover {
+                momentsFeed.ownCoverLocalImage = nil
+                momentsFeed.updateCover(for: account, url: cover, objectId: nil, post: nil)
+            }
+        }
+        if avatarChanged {
+            avatarCache.invalidate { $0.peer == account }
+        }
+        NotificationCenter.default.post(name: .xmOwnProfileDidSync, object: account)
+    }
+
     func applyIncomingCallEvents(_ events: [ForegroundCallEvent]) {
         guard !events.isEmpty else { return }
         let now = ContinuousClock.now
@@ -20,6 +43,67 @@ extension NativeWorkspace {
         #if os(iOS)
         if let ringtone { startForegroundRinging(ringtone) }
         #endif
+    }
+
+    func applyIncomingMobileMigrationEvents(_ events: [IncomingMobileMigrationEvent]) {
+        guard !events.isEmpty else { return }
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        for event in events {
+            if event.createTime > 0 && abs(nowSec - Int64(event.createTime)) > 300 {
+                continue
+            }
+            if event.op == 17 {
+                guard seenMobileMigrationIDs.insert(event.id).inserted else { continue }
+                if seenMobileMigrationIDs.count > 128 {
+                    seenMobileMigrationIDs.removeAll(keepingCapacity: true)
+                    seenMobileMigrationIDs.insert(event.id)
+                }
+                guard activeMobileMigrationSheet == nil else { continue }
+                incomingMobileMigrationExpiry?.cancel()
+                incomingMobileMigration = event
+                incomingMobileMigrationExpiry = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                    if self?.incomingMobileMigration?.id == event.id {
+                        self?.incomingMobileMigration = nil
+                    }
+                }
+            } else if event.op == 19 || event.op == 20 {
+                if incomingMobileMigration != nil {
+                    incomingMobileMigrationExpiry?.cancel()
+                    incomingMobileMigrationExpiry = nil
+                    incomingMobileMigration = nil
+                }
+            }
+        }
+    }
+
+    func incomingMobileMigrationTargetLabel(_ event: IncomingMobileMigrationEvent) -> String {
+        if let contact = event.contactName, !contact.isEmpty {
+            let title = inbox?.chats.first(where: { $0.id == contact }).flatMap { inbox?.currentTitle($0) } ?? contact
+            return AppLanguage.text("导出「\(title)」的聊天记录到本机")
+        }
+        return AppLanguage.text("手机正在请求迁移聊天记录到本机")
+    }
+
+    func acceptIncomingMobileMigration(_ event: IncomingMobileMigrationEvent) {
+        incomingMobileMigrationExpiry?.cancel()
+        incomingMobileMigrationExpiry = nil
+        incomingMobileMigration = nil
+        activeMobileMigrationSheet = event
+    }
+
+    func declineIncomingMobileMigration(_ event: IncomingMobileMigrationEvent) async {
+        incomingMobileMigrationExpiry?.cancel()
+        incomingMobileMigrationExpiry = nil
+        incomingMobileMigration = nil
+        await notifyMobileMigrationStop(code: 19, serverId: event.serverId)
+    }
+
+    func hideIncomingMobileMigrationNotice(_ id: String) {
+        guard incomingMobileMigration?.id == id else { return }
+        incomingMobileMigrationExpiry?.cancel()
+        incomingMobileMigrationExpiry = nil
+        incomingMobileMigration = nil
     }
 
     func showForegroundChatNotice(_ key: MessageKey) {
@@ -400,3 +484,7 @@ final class BackgroundAudioKeepAlive {
     }
 }
 #endif
+
+extension Notification.Name {
+    static let xmOwnProfileDidSync = Notification.Name("xm.ownProfileDidSync")
+}

@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::{
     ffi::c_void,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -20,10 +20,39 @@ use tokio::{
 };
 use wechat_protocol::{
     is_session_rejected,
+    media_send::MediaQuote,
+    openim::ContactSyncScene,
     push::Notification,
-    sticker_send::{decode_sticker_send_acknowledgement, StickerSendChunk, STICKER_SEND_CHUNK},
+    sticker_send::{StickerChunkSize, StickerSendChunk, STICKER_SEND_CHUNK},
     wire, AsyncPushConnection, NativeClient,
 };
+
+/// Compatibility shim for the inbound typing-push path against the pinned
+/// `wechat-protocol` 4.12.0. Upstream `push::Notification` carries only
+/// `command`/`selector` and `AsyncPushConnection::poll` drops the raw payload,
+/// so no public API yields a decoded `TypingStatusPush` (thisnick/agent-wechat
+/// issue #1335 reports Linux desktop sessions never receive inbound typing
+/// pushes at all). Keep the call shape compiling but inert until upstream
+/// exposes that signal.
+trait TypingPushNoticeExt {
+    fn is_typing_push_notice(&self) -> bool;
+}
+
+trait TakeTypingPushesExt {
+    fn take_typing_pushes(&mut self) -> Vec<wechat_protocol::typing::TypingStatusPush>;
+}
+
+impl TypingPushNoticeExt for Notification {
+    fn is_typing_push_notice(&self) -> bool {
+        self.command == wechat_protocol::typing::RECEIVE_COMMAND
+    }
+}
+
+impl TakeTypingPushesExt for AsyncPushConnection {
+    fn take_typing_pushes(&mut self) -> Vec<wechat_protocol::typing::TypingStatusPush> {
+        Vec::new()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,12 +72,27 @@ pub(crate) enum PushError {
     Unavailable,
 }
 
-const MESSAGE_EVENT: u8 = 0x04;
-const CONTACT_EVENT: u8 = 0x08;
-const CATCH_UP_EVENT: u8 = 0x10;
-const MOMENTS_EVENT: u8 = 0x20;
-const STATE_MASK: u8 = 0x03;
-const ALL_EVENTS: u8 = MESSAGE_EVENT | CONTACT_EVENT | CATCH_UP_EVENT | MOMENTS_EVENT;
+const MESSAGE_EVENT: u64 = 0x04;
+const CONTACT_EVENT: u64 = 0x08;
+const CATCH_UP_EVENT: u64 = 0x10;
+const MOMENTS_EVENT: u64 = 0x20;
+const STATE_MASK: u64 = 0x03;
+const FAVORITES_EVENT: u64 = 0x40;
+// 0x80 is the existing FFI validity flag. Keep the selector and its presence
+// in the same atomic word: zero is a valid notified scene.
+const OPENIM_SYNC_EVENT: u64 = 0x100;
+const OPENIM_CONTACT_EVENT: u64 = 0x200;
+const TYPING_PUSH_EVENT: u64 = 0x400;
+const OPENIM_SEQUENCE: u64 = (u32::MAX as u64) << 16;
+const ALL_EVENTS: u64 = MESSAGE_EVENT
+    | CONTACT_EVENT
+    | CATCH_UP_EVENT
+    | MOMENTS_EVENT
+    | FAVORITES_EVENT
+    | OPENIM_SYNC_EVENT
+    | OPENIM_CONTACT_EVENT
+    | TYPING_PUSH_EVENT
+    | OPENIM_SEQUENCE;
 
 #[derive(Serialize)]
 pub(crate) struct Snapshot {
@@ -57,6 +101,10 @@ pub(crate) struct Snapshot {
     contacts_pending: bool,
     catch_up_pending: bool,
     moments_pending: bool,
+    favorites_pending: bool,
+    openim_sync_pending: bool,
+    openim_contact_sequence: Option<u32>,
+    typing_pushes_pending: bool,
 }
 
 #[derive(Serialize)]
@@ -65,21 +113,42 @@ pub(crate) struct FallbackHeartbeat {
     pub(crate) messages_pending: bool,
     pub(crate) moments_pending: bool,
     pub(crate) next_seconds: u64,
+    #[serde(rename = "openIMSyncPending")]
+    pub(crate) open_im_sync_pending: bool,
 }
 
 impl From<wire::Heartbeat> for FallbackHeartbeat {
     fn from(beat: wire::Heartbeat) -> Self {
         Self {
-            messages_pending: beat.selector & 7 != 0,
-            moments_pending: beat.selector & 0x300 != 0,
+            messages_pending: beat.requests_message_sync(),
+            moments_pending: beat.requests_moments_sync(),
+            open_im_sync_pending: beat.selector & wechat_protocol::openim::OPENIM_SELECTOR != 0,
             next_seconds: u64::from(beat.next_interval).clamp(5, 30),
         }
     }
 }
 
 impl Snapshot {
-    pub(crate) fn event_bits(self) -> u8 {
-        0x80 | (self.state as u8)
+    pub(crate) fn event_bits(self) -> u64 {
+        0x80 | (self.state as u64)
+            | if self.favorites_pending {
+                FAVORITES_EVENT
+            } else {
+                0
+            }
+            | if self.openim_sync_pending {
+                OPENIM_SYNC_EVENT
+            } else {
+                0
+            }
+            | self
+                .openim_contact_sequence
+                .map_or(0, |n| OPENIM_CONTACT_EVENT | (u64::from(n) << 16))
+            | if self.typing_pushes_pending {
+                TYPING_PUSH_EVENT
+            } else {
+                0
+            }
             | if self.messages_pending {
                 MESSAGE_EVENT
             } else {
@@ -143,32 +212,66 @@ impl Wake {
     }
 }
 
+// A new notice during a paged read belongs to the next drain. Keep its
+// sequence separate, including a valid zero, and never share it across feeds.
+#[derive(Default)]
+struct ContactNotices {
+    pending: Option<u32>,
+    active: Option<u32>,
+}
+
+impl ContactNotices {
+    fn begin(&mut self, continuation: bool) -> (ContactSyncScene, u64) {
+        if continuation {
+            return (
+                ContactSyncScene::Continuation,
+                u64::from(self.active.unwrap_or_default()),
+            );
+        }
+        self.active = self.pending.take();
+        match self.active {
+            Some(n) => (ContactSyncScene::Notified, u64::from(n)),
+            None => (ContactSyncScene::Login, 0),
+        }
+    }
+
+    fn retry(&mut self) {
+        if self.pending.is_none() {
+            self.pending = self.active;
+        }
+    }
+}
+
 struct Feed {
+    contacts: Mutex<ContactNotices>,
     cursor: Mutex<Vec<u8>>,
-    events: AtomicU8,
-    typing_tickets_dirty: AtomicBool,
+    events: AtomicU64,
+    typing_dirty: Arc<AtomicBool>,
+    typing_pushes: Mutex<std::collections::VecDeque<wechat_protocol::typing::TypingStatusPush>>,
     wake: Arc<Wake>,
 }
 
 impl Feed {
     fn new(cursor: Vec<u8>, wake: Arc<Wake>) -> Self {
         Self {
+            contacts: Mutex::default(),
             cursor: Mutex::new(cursor),
-            events: AtomicU8::new(PushState::Starting as u8),
-            typing_tickets_dirty: AtomicBool::new(false),
+            events: AtomicU64::new(PushState::Starting as u64),
+            typing_dirty: Arc::new(AtomicBool::new(false)),
+            typing_pushes: Mutex::default(),
             wake,
         }
     }
 
-    fn publish(&self, state: PushState, events: u8) {
+    fn publish(&self, state: PushState, events: u64) {
         #[allow(deprecated)]
         let previous = self
             .events
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
-                Some((previous & !STATE_MASK) | state as u8 | events)
+                Some((previous & !STATE_MASK) | state as u64 | events)
             })
             .expect("push state update always succeeds");
-        if previous & STATE_MASK != state as u8 || previous & events != events {
+        if previous & STATE_MASK != state as u64 || previous & events != events {
             self.wake.signal();
         }
     }
@@ -183,7 +286,7 @@ impl Feed {
     }
 
     fn is_listening(&self) -> bool {
-        self.events.load(Ordering::Acquire) & STATE_MASK == PushState::Listening as u8
+        self.events.load(Ordering::Acquire) & STATE_MASK == PushState::Listening as u64
     }
 
     fn set_cursor(&self, cursor: Vec<u8>) -> Result<(), PushError> {
@@ -202,9 +305,9 @@ impl Feed {
         };
         let previous = self.events.fetch_and(!mask, Ordering::AcqRel);
         let state = match previous & STATE_MASK {
-            kind if kind == PushState::Listening as u8 => PushState::Listening,
-            kind if kind == PushState::Reconnecting as u8 => PushState::Reconnecting,
-            kind if kind == PushState::Polling as u8 => PushState::Polling,
+            kind if kind == PushState::Listening as u64 => PushState::Listening,
+            kind if kind == PushState::Reconnecting as u64 => PushState::Reconnecting,
+            kind if kind == PushState::Polling as u64 => PushState::Polling,
             _ => PushState::Starting,
         };
         Ok(Snapshot {
@@ -213,10 +316,37 @@ impl Feed {
             contacts_pending: previous & mask & CONTACT_EVENT != 0,
             catch_up_pending: previous & mask & CATCH_UP_EVENT != 0,
             moments_pending: previous & mask & MOMENTS_EVENT != 0,
+            favorites_pending: previous & mask & FAVORITES_EVENT != 0,
+            openim_sync_pending: previous & mask & OPENIM_SYNC_EVENT != 0,
+            openim_contact_sequence: (previous & mask & OPENIM_CONTACT_EVENT != 0)
+                .then_some((previous >> 16) as u32),
+            typing_pushes_pending: previous & mask & TYPING_PUSH_EVENT != 0,
         })
     }
 
-    fn event(&self, bit: u8) {
+    fn record_typing_pushes(&self, pushes: Vec<wechat_protocol::typing::TypingStatusPush>) {
+        let mut added = false;
+        if let Ok(mut queue) = self.typing_pushes.lock() {
+            for push in pushes {
+                if push.sender.is_empty()
+                    || push.sender.len() > 256
+                    || push.sender.chars().any(char::is_control)
+                {
+                    continue;
+                }
+                if queue.len() >= 32 {
+                    queue.pop_front();
+                }
+                queue.push_back(push);
+                added = true;
+            }
+        }
+        if added {
+            self.event(TYPING_PUSH_EVENT);
+        }
+    }
+
+    fn event(&self, bit: u64) {
         if self.events.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
             self.wake.signal();
         }
@@ -226,18 +356,57 @@ impl Feed {
         self.event(MESSAGE_EVENT);
     }
 
+    fn observe_heartbeat(&self, beat: &wire::Heartbeat) {
+        if beat.requests_message_sync() {
+            self.hint();
+        }
+        if beat.requests_moments_sync() {
+            self.event(MOMENTS_EVENT);
+        }
+        if beat.selector & wechat_protocol::openim::OPENIM_SELECTOR != 0 {
+            self.event(OPENIM_SYNC_EVENT);
+        }
+    }
+
     fn observe(&self, notice: Notification) {
-        if notice.command == 24 {
-            if notice.selector & 7 != 0 {
-                self.hint();
+        if notice.requests_message_sync() {
+            self.hint();
+        }
+        if notice.requests_moments_sync() {
+            self.event(MOMENTS_EVENT);
+        }
+        if notice.is_favorites_notice() {
+            self.event(FAVORITES_EVENT);
+        }
+        if notice.is_typing_ticket_notice() {
+            self.typing_dirty.store(true, Ordering::Release);
+        }
+        if notice.is_openim_sync_notice() {
+            self.event(OPENIM_SYNC_EVENT);
+        }
+        if notice.is_openim_contact_notice() {
+            let prior = self
+                .events
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                    let sequence = if notice.selector == 0 {
+                        old & OPENIM_SEQUENCE
+                    } else {
+                        u64::from(notice.selector) << 16
+                    };
+                    Some(old & !OPENIM_SEQUENCE | OPENIM_CONTACT_EVENT | sequence)
+                })
+                .expect("openim notice always queued");
+            if prior & OPENIM_CONTACT_EVENT == 0 {
+                self.wake.signal();
             }
-            if notice.selector & 0x300 != 0 {
-                self.event(MOMENTS_EVENT);
+        }
+        if notice.is_contact_notice() {
+            if let Ok(mut contacts) = self.contacts.lock() {
+                if notice.selector != 0 || contacts.pending.is_none() {
+                    contacts.pending = Some(notice.selector);
+                }
             }
-        } else if notice.is_contact_notice() {
             self.event(CONTACT_EVENT);
-        } else if notice.is_typing_ticket_notice() {
-            self.typing_tickets_dirty.store(true, Ordering::Release);
         }
     }
 
@@ -304,13 +473,6 @@ struct Worker {
     thread: JoinHandle<()>,
 }
 
-struct TypingRequest {
-    status: wechat_protocol::typing::TypingStatus,
-    receiver: String,
-    ticket: Vec<u8>,
-    reply: oneshot::Sender<Result<(), ()>>,
-}
-
 struct PageRequest {
     cursor: Vec<u8>,
     reply: oneshot::Sender<wire::SyncBatch>,
@@ -320,7 +482,15 @@ struct StickerRequest {
     recipient: String,
     client_id: String,
     gif: Vec<u8>,
+    quote: Option<MediaQuote>,
     reply: oneshot::Sender<Option<TextOutcome>>,
+}
+
+struct TypingRequest {
+    status: wechat_protocol::typing::TypingStatus,
+    receiver: String,
+    ticket: Vec<u8>,
+    reply: oneshot::Sender<anyhow::Result<()>>,
 }
 
 #[derive(Default)]
@@ -411,6 +581,16 @@ impl Foreground {
     }
 
     pub(crate) fn launch_call_permit(&self, generation: u64) -> Option<Arc<AtomicBool>> {
+        self.interactive_permit(generation)
+            .map(|(_, active)| active)
+    }
+
+    /// Both tokens are required for interactive media: picture-in-picture
+    /// revokes the feed, and passive push revokes the foreground-only token.
+    pub(crate) fn interactive_permit(
+        &self,
+        generation: u64,
+    ) -> Option<(Arc<AtomicBool>, Arc<AtomicBool>)> {
         let gate = self.0.lock().ok()?;
         let scope = gate
             .scope
@@ -420,7 +600,7 @@ impl Foreground {
             && scope.allowed.load(Ordering::Acquire)
             && !scope.passive.load(Ordering::Acquire)
             && scope.call_allowed.load(Ordering::Acquire))
-        .then(|| scope.call_allowed.clone())
+        .then(|| (scope.allowed.clone(), scope.call_allowed.clone()))
     }
 
     pub(crate) fn may_observe_call(&self, generation: u64, id: &str) -> bool {
@@ -450,6 +630,36 @@ impl Foreground {
 
     pub(crate) fn permit(&self, generation: u64) -> Option<Arc<AtomicBool>> {
         self.sync_permit(generation).map(|(allowed, _)| allowed)
+    }
+
+    pub(crate) fn contact_page(
+        &self,
+        scope: &Arc<AtomicBool>,
+        continuation: bool,
+    ) -> Option<(ContactSyncScene, u64)> {
+        let gate = self.0.lock().ok()?;
+        match gate
+            .worker
+            .as_ref()
+            .filter(|w| Arc::ptr_eq(&w.allowed, scope))
+        {
+            Some(worker) => Some(worker.feed.contacts.lock().ok()?.begin(continuation)),
+            None => Some(ContactNotices::default().begin(continuation)),
+        }
+    }
+
+    pub(crate) fn retry_contact_page(&self, scope: &Arc<AtomicBool>) {
+        if let Ok(gate) = self.0.lock() {
+            if let Some(worker) = gate
+                .worker
+                .as_ref()
+                .filter(|w| Arc::ptr_eq(&w.allowed, scope))
+            {
+                if let Ok(mut notices) = worker.feed.contacts.lock() {
+                    notices.retry();
+                }
+            }
+        }
     }
 
     pub(crate) fn heartbeat_scope(
@@ -643,7 +853,7 @@ impl Foreground {
         let target = feed.clone();
         let (pages, mut requests) = mpsc::channel(1);
         let (stickers, mut sticker_requests) = mpsc::channel(1);
-        let (typing, mut typing_requests) = mpsc::channel(8);
+        let (typing, mut typing_requests) = mpsc::channel(4);
         let mut stopped = scope.stop.subscribe();
         let mut network = scope.network.subscribe();
         let permission = scope.allowed.clone();
@@ -722,11 +932,23 @@ impl Foreground {
 
     /// Prefer the live foreground link. None is returned only when the
     /// operation was not submitted, so the caller can fall back once.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn send_sticker(
         &self,
         recipient: &str,
         client_id: &str,
         gif: &[u8],
+    ) -> Option<TextOutcome> {
+        self.send_sticker_with_quote(recipient, client_id, gif, None)
+            .await
+    }
+
+    pub(crate) async fn send_sticker_with_quote(
+        &self,
+        recipient: &str,
+        client_id: &str,
+        gif: &[u8],
+        quote: Option<MediaQuote>,
     ) -> Option<TextOutcome> {
         let (reply, result) = oneshot::channel();
         {
@@ -745,6 +967,7 @@ impl Foreground {
                     recipient: recipient.into(),
                     client_id: client_id.into(),
                     gif: gif.to_vec(),
+                    quote,
                     reply,
                 })
                 .ok()?;
@@ -756,64 +979,109 @@ impl Foreground {
         }
     }
 
-    pub(crate) fn take_typing_tickets_dirty(&self, generation: u64) -> bool {
+    pub(crate) fn is_listening(&self, generation: u64) -> bool {
         let Ok(gate) = self.0.lock() else {
+            return false;
+        };
+        let Some(scope) = gate.scope.as_ref().filter(|s| {
+            s.generation == generation
+                && s.allowed.load(Ordering::Acquire)
+                && !s.passive.load(Ordering::Acquire)
+        }) else {
+            return false;
+        };
+        gate.worker.as_ref().is_some_and(|w| {
+            w.generation == generation
+                && Arc::ptr_eq(&w.allowed, &scope.allowed)
+                && !w.thread.is_finished()
+                && w.feed.is_listening()
+        })
+    }
+
+    pub(crate) fn take_typing_ticket_dirty(&self, generation: u64) -> bool {
+        let Ok(gate) = self.0.lock() else {
+            return false;
+        };
+        let Some(scope) = gate
+            .scope
+            .as_ref()
+            .filter(|s| s.generation == generation && s.allowed.load(Ordering::Acquire))
+        else {
             return false;
         };
         gate.worker
             .as_ref()
-            .filter(|worker| worker.generation == generation)
-            .is_some_and(|worker| {
-                worker
-                    .feed
-                    .typing_tickets_dirty
-                    .swap(false, Ordering::AcqRel)
-            })
+            .filter(|w| w.generation == generation && Arc::ptr_eq(&w.allowed, &scope.allowed))
+            .is_some_and(|w| w.feed.typing_dirty.swap(false, Ordering::AcqRel))
     }
 
-    /// Best-effort one-way typing indicator on the live foreground push link.
     pub(crate) async fn send_typing(
         &self,
         generation: u64,
         status: wechat_protocol::typing::TypingStatus,
-        receiver: String,
-        ticket: Vec<u8>,
-    ) -> Result<(), PushError> {
+        receiver: &str,
+        ticket: &[u8],
+    ) -> Option<anyhow::Result<()>> {
         let (reply, result) = oneshot::channel();
         {
-            let gate = self.0.lock().map_err(|_| PushError::Unavailable)?;
-            let scope = gate
-                .scope
-                .as_ref()
-                .filter(|scope| {
-                    scope.generation == generation
-                        && scope.allowed.load(Ordering::Acquire)
-                        && !scope.passive.load(Ordering::Acquire)
-                })
-                .ok_or(PushError::Inactive)?;
-            let worker = gate
-                .worker
-                .as_ref()
-                .filter(|worker| {
-                    worker.generation == generation
-                        && Arc::ptr_eq(&worker.allowed, &scope.allowed)
-                        && worker.feed.is_listening()
-                })
-                .ok_or(PushError::Inactive)?;
+            let gate = self.0.lock().ok()?;
+            let scope = gate.scope.as_ref().filter(|s| {
+                s.generation == generation
+                    && gate.picture_in_picture.is_none()
+                    && s.allowed.load(Ordering::Acquire)
+                    && !s.passive.load(Ordering::Acquire)
+                    && s.call_allowed.load(Ordering::Acquire)
+            })?;
+            let worker = gate.worker.as_ref().filter(|w| {
+                w.generation == generation
+                    && Arc::ptr_eq(&w.allowed, &scope.allowed)
+                    && !w.thread.is_finished()
+                    && w.feed.is_listening()
+            })?;
             worker
                 .typing
                 .try_send(TypingRequest {
                     status,
-                    receiver,
-                    ticket,
+                    receiver: receiver.to_owned(),
+                    ticket: ticket.to_vec(),
                     reply,
                 })
-                .map_err(|_| PushError::Busy)?;
+                .ok()?;
         }
-        match tokio::time::timeout(Duration::from_secs(5), result).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            _ => Err(PushError::Unavailable),
-        }
+        tokio::time::timeout(Duration::from_secs(3), result)
+            .await
+            .ok()?
+            .ok()
+    }
+
+    pub(crate) fn take_typing_pushes(
+        &self,
+        generation: u64,
+    ) -> Vec<wechat_protocol::typing::TypingStatusPush> {
+        let Ok(gate) = self.0.lock() else {
+            return Vec::new();
+        };
+        let Some(scope) = gate.scope.as_ref().filter(|s| {
+            s.generation == generation
+                && gate.picture_in_picture.is_none()
+                && s.allowed.load(Ordering::Acquire)
+                && !s.passive.load(Ordering::Acquire)
+        }) else {
+            return Vec::new();
+        };
+        let Some(worker) = gate
+            .worker
+            .as_ref()
+            .filter(|w| w.generation == generation && Arc::ptr_eq(&w.allowed, &scope.allowed))
+        else {
+            return Vec::new();
+        };
+        worker
+            .feed
+            .typing_pushes
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default()
     }
 
     pub(crate) fn snapshot(&self, generation: u64, cursor: Vec<u8>) -> Result<Snapshot, PushError> {
@@ -982,6 +1250,7 @@ async fn run(
             permit()?;
             connected_at = Some(Instant::now());
             feed.listening();
+            feed.observe_heartbeat(&beat);
             let mut next = Instant::now() + heartbeat_interval(beat);
             let mut scene = 6;
             loop {
@@ -1012,14 +1281,25 @@ async fn run(
                     continue;
                 }
                 if let Ok(request) = typing_requests.try_recv() {
-                    if current() && !passive.load(Ordering::Acquire) {
-                        let sent = link
-                            .send_typing(request.status, &request.receiver, &request.ticket)
-                            .await
-                            .is_ok();
-                        let _ = request.reply.send(if sent { Ok(()) } else { Err(()) });
-                    } else {
-                        let _ = request.reply.send(Err(()));
+                    if request.reply.is_closed() || !current() || passive.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    match link
+                        .send_typing(request.status, &request.receiver, &request.ticket)
+                        .await
+                    {
+                        Ok(_seq) => {
+                            let _ = request.reply.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let fatal = !err.is::<wechat_protocol::NativeRequestNotSubmitted>();
+                            let disconnect = fatal
+                                .then(|| anyhow::anyhow!("Foreground typing write failed: {err}"));
+                            let _ = request.reply.send(Err(err));
+                            if let Some(disconnect) = disconnect {
+                                return Err(disconnect);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1029,17 +1309,18 @@ async fn run(
                 if remaining.is_zero() {
                     let beat = link.heartbeat_guarded(&feed.cursor()?, permit).await?;
                     permit()?;
-                    if beat.selector & 7 != 0 {
-                        if scene == 6 {
-                            scene = 7;
-                        }
-                        feed.hint();
+                    if beat.requests_message_sync() && scene == 6 {
+                        scene = 7;
                     }
+                    feed.observe_heartbeat(&beat);
                     next = Instant::now() + heartbeat_interval(beat);
                 } else if let Some(hint) = link.poll(remaining.min(Duration::from_secs(1))).await? {
                     permit()?;
-                    if hint.command == 24 && hint.selector & 7 != 0 {
+                    if hint.requests_message_sync() {
                         scene = 1;
+                    }
+                    if hint.is_typing_push_notice() {
+                        feed.record_typing_pushes(link.take_typing_pushes());
                     }
                     feed.observe(hint);
                 }
@@ -1094,6 +1375,7 @@ async fn submit_sticker(
         recipient,
         client_id,
         gif,
+        quote,
         mut reply,
     } = request;
     if reply.is_closed() {
@@ -1103,10 +1385,11 @@ async fn submit_sticker(
     let mut offset = 0;
     let mut known_id = None;
     let id = hex_digest(&gif);
+    let chunk_budget = gif.len().div_ceil(128 * 1024).max(gif.len().div_ceil(STICKER_SEND_CHUNK)) * 2 + 2;
     let send = async {
-        // Use the same acknowledgement decoder, offsets and budget as the
-        // established short-link protocol. Never infer a server receipt.
-        for index in 0..(gif.len().div_ceil(STICKER_SEND_CHUNK) * 2 + 2) {
+        // Long-link sends 128 KiB pieces across multi-record MMTLS packets,
+        // matching upstream PR #1276 while validating acknowledgements strictly.
+        for index in 0..chunk_budget {
             let chunk = StickerSendChunk {
                 id: &id,
                 recipient: &recipient,
@@ -1116,13 +1399,18 @@ async fn submit_sticker(
                 probe: index == 0,
             };
             let raw = link
-                .send_sticker_chunk_raw_guarded(&chunk, || {
-                    anyhow::ensure!(current(), "Foreground sticker scope ended");
-                    handed_off = true;
-                    Ok(())
-                })
+                .send_sticker_chunk_with_quote_raw_guarded(
+                    &chunk,
+                    StickerChunkSize::LongLink,
+                    quote,
+                    || {
+                        anyhow::ensure!(current(), "Foreground sticker scope ended");
+                        handed_off = true;
+                        Ok(())
+                    },
+                )
                 .await?;
-            let ack = decode_sticker_send_acknowledgement(&raw, &chunk)?;
+            let ack = StickerChunkSize::LongLink.decode_acknowledgement(&raw, &chunk)?;
             if let Some(server_id) = ack.server_id {
                 anyhow::ensure!(
                     known_id.as_ref().is_none_or(|known| known == &server_id),
@@ -1197,6 +1485,29 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn push_specialized_hints_survive_passive_and_preserve_newest_sequence() {
+        let feed = Feed::new(vec![], Arc::new(Wake::default()));
+        for selector in [9, u32::MAX, 0] {
+            feed.observe(Notification {
+                command: wechat_protocol::push::OPENIM_CONTACT_NOTICE,
+                selector,
+            });
+        }
+        feed.observe(Notification {
+            command: 24,
+            selector: wechat_protocol::openim::OPENIM_SELECTOR,
+        });
+        feed.observe(Notification {
+            command: wechat_protocol::push::FAVORITES_NOTIFY_COMMAND,
+            selector: 9,
+        });
+        assert_eq!(feed.snapshot(None, true).unwrap().event_bits(), 0x80);
+        let bits = feed.snapshot(None, false).unwrap().event_bits();
+        assert_eq!(bits, 0x3c0 | (u64::from(u32::MAX) << 16));
+        assert_eq!(feed.snapshot(None, false).unwrap().event_bits(), 0x80);
     }
 
     #[test]
@@ -1413,7 +1724,7 @@ mod tests {
             feed.listening();
             let (pages, _) = tokio::sync::mpsc::channel(1);
             let (stickers, _sticker_requests) = tokio::sync::mpsc::channel(1);
-            let (typing, _typing_requests) = tokio::sync::mpsc::channel(8);
+            let (typing, _typing_requests) = tokio::sync::mpsc::channel(1);
             inner.worker = Some(Worker {
                 generation,
                 allowed: scope.allowed,
@@ -1589,6 +1900,14 @@ mod tests {
             assert_eq!(reply.messages_pending, pending);
             assert_eq!(reply.next_seconds, 12);
         }
+        let special = FallbackHeartbeat::from(wire::Heartbeat {
+            selector: wechat_protocol::openim::OPENIM_SELECTOR
+                | wechat_protocol::moments::SYNC_SELECTOR,
+            next_interval: 5,
+        });
+        assert!(
+            special.open_im_sync_pending && special.moments_pending && !special.messages_pending
+        );
         let short = FallbackHeartbeat::from(wire::Heartbeat {
             selector: 0,
             next_interval: 0,
@@ -1600,7 +1919,7 @@ mod tests {
         assert_eq!((short.next_seconds, long.next_seconds), (5, 30));
         assert_eq!(
             serde_json::to_value(short).unwrap(),
-            serde_json::json!({"messagesPending": false, "momentsPending": false, "nextSeconds": 5})
+            serde_json::json!({"messagesPending": false, "momentsPending": false, "openIMSyncPending": false, "nextSeconds": 5})
         );
     }
 
@@ -1666,6 +1985,32 @@ mod tests {
     }
 
     #[test]
+    fn contact_page_keeps_the_trigger_across_pages_and_defers_new_notices() {
+        let feed = Feed::new(vec![], Arc::new(Wake::default()));
+        let page = |more| {
+            let (scene, n) = feed.contacts.lock().unwrap().begin(more);
+            (scene.wire(), n)
+        };
+        assert_eq!(page(false), (7, 0));
+        let push = |selector| {
+            feed.observe(Notification {
+                command: 356,
+                selector,
+            })
+        };
+        push(17);
+        assert_eq!(page(false), (3, 17));
+        push(21);
+        push(0);
+        assert_eq!(page(true), (4, 17));
+        assert_eq!(page(false), (3, 21));
+        feed.contacts.lock().unwrap().retry();
+        assert_eq!(page(false), (3, 21));
+        push(0);
+        assert_eq!(page(false), (3, 0));
+    }
+
+    #[test]
     fn foreground_push_hints_coalesce_and_non_message_notices_do_not_trigger_sync() {
         let feed = Feed::new(vec![], Arc::new(Wake::default()));
         feed.observe(Notification {
@@ -1691,7 +2036,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(record).unwrap(),
             serde_json::json!({
-                "state":"starting", "messages_pending":true, "contacts_pending":false, "catch_up_pending":false, "moments_pending":false
+                "state":"starting", "messages_pending":true, "contacts_pending":false, "catch_up_pending":false, "moments_pending":false,
+                "favorites_pending":false,"openim_sync_pending":false,"openim_contact_sequence":null,"typing_pushes_pending":false
             })
         );
         assert_eq!(feed.cursor().unwrap(), durable_cursor);
@@ -1730,7 +2076,7 @@ mod tests {
             .clone();
         let (_tx1, _rx1) = tokio::sync::mpsc::channel::<PageRequest>(1);
         let (_tx2, _rx2) = tokio::sync::mpsc::channel::<StickerRequest>(1);
-        let (_tx3, _rx3) = tokio::sync::mpsc::channel::<TypingRequest>(8);
+        let (_tx3, _rx3) = tokio::sync::mpsc::channel::<TypingRequest>(1);
         gate.0.lock().unwrap().worker = Some(Worker {
             generation,
             allowed,
@@ -1760,6 +2106,54 @@ mod tests {
             .unwrap()
             .passive_reconnect
             .load(Ordering::Acquire));
+        gate.disable();
+        gate.await_stopped();
+    }
+
+    #[test]
+    fn typing_pushes_set_event_bit_bound_queue_and_drain() {
+        let gate = Foreground::default();
+        let generation = gate.enable().unwrap();
+        let feed = {
+            let mut inner = gate.0.lock().unwrap();
+            let scope = inner.scope.as_ref().unwrap().clone();
+            let feed = Arc::new(Feed::new(vec![], scope.wake));
+            feed.listening();
+            let (pages, _) = tokio::sync::mpsc::channel(1);
+            let (stickers, _) = tokio::sync::mpsc::channel(1);
+            let (typing, _) = tokio::sync::mpsc::channel(1);
+            inner.worker = Some(Worker {
+                generation,
+                allowed: scope.allowed,
+                feed: feed.clone(),
+                pages,
+                stickers,
+                typing,
+                thread: thread::spawn(|| {}),
+            });
+            feed
+        };
+        let mut pushes = Vec::new();
+        for i in 0..35 {
+            pushes.push(wechat_protocol::typing::TypingStatusPush {
+                seq: i,
+                status: wechat_protocol::typing::TypingStatus::Typing,
+                sender: format!("wxid_{i}"),
+            });
+        }
+        pushes.push(wechat_protocol::typing::TypingStatusPush {
+            seq: 99,
+            status: wechat_protocol::typing::TypingStatus::Typing,
+            sender: "bad\nsender".into(),
+        });
+        feed.record_typing_pushes(pushes);
+        let bits = gate.take_events(generation).unwrap().event_bits();
+        assert_ne!(bits & TYPING_PUSH_EVENT, 0);
+        let drained = gate.take_typing_pushes(generation);
+        assert_eq!(drained.len(), 32);
+        assert_eq!(drained[0].sender, "wxid_3");
+        assert_eq!(drained[31].sender, "wxid_34");
+        assert!(gate.take_typing_pushes(generation).is_empty());
         gate.disable();
         gate.await_stopped();
     }

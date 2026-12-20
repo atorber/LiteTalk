@@ -245,7 +245,7 @@ final class LocalConversationReader {
     private struct Boundary: Comparable, Sendable {
         let date: TimeInterval
         let key: String
-        nonisolated init(_ row: ChatMessage) { date = row.timestamp; key = row.id }
+        nonisolated init(_ row: ChatMessage) { date = row.timelineTime; key = row.timelineTie }
         nonisolated static func < (a: Self, b: Self) -> Bool { (a.date, a.key) < (b.date, b.key) }
     }
 
@@ -278,7 +278,7 @@ final class LocalConversationReader {
 
     var isAuthorized: Bool { !revoked && permitsRead() && store.canReadLocalThread(thread) }
     var recallRevision: Set<MessageKey> {
-        Set((store.snapshot.recalled ?? []).filter { $0.threadID == thread })
+        Set(store.effectiveRecalls.filter { $0.threadID == thread })
     }
 
     func revoke() {

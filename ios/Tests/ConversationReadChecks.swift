@@ -34,6 +34,8 @@ private final class ReadDriver: ConversationReadDriver {
 @MainActor @main
 private enum ConversationReadChecks {
     static func main() async {
+        precondition(!ConversationReadBoundary.validThread("colleague@openim"))
+        precondition(ConversationReadBoundary.validThread("team@im.chatroom"))
         let peer = "peer"
         let room = "team@im.chatroom"
         let account = "self_user"
@@ -73,19 +75,17 @@ private enum ConversationReadChecks {
         let foreign = await reopened.syncConversationRead(current, confirmedThread: room, using: sender)
         precondition(stale == .notSubmitted && foreign == .notSubmitted && sender.attempts.isEmpty)
 
-        // Reading one visible row cannot clear another offscreen arrival or room.
-        precondition(reopened.isUnreadMessage(first.key) && reopened.isUnreadMessage(newer.key))
+        // Entry covers every incoming message in the thread, even if no row has appeared.
+        precondition(reopened.openConversationUnread(peer, active: false) == 0)
+        precondition(reopened.openConversationUnread(peer, active: true) == 2)
+        precondition(reopened.automaticReadBoundary(peer) == nil)
         disk.denyWrites = true
-        precondition(!reopened.markVisibleMessageRead(first.key))
+        precondition(!reopened.markRead(peer) && reopened.unread(in: peer) == 2)
+        precondition(reopened.automaticReadBoundary(peer) == nil)
         disk.denyWrites = false
-        precondition(reopened.isUnreadMessage(first.key))
-        precondition(reopened.markVisibleMessageRead(first.key))
-        precondition(!reopened.isUnreadMessage(first.key) && reopened.isUnreadMessage(newer.key))
-        precondition(reopened.unread(in: peer) == 1 && reopened.unread(in: room) == 1)
-        precondition(!reopened.markVisibleMessageRead(sameTime.key)) // Outgoing is not an unread arrival.
-
-        // Opening the chat only marks local messages; it does not create a receipt.
-        reopened.markRead(peer)
+        precondition(reopened.markRead(peer) && !reopened.markRead(peer))
+        precondition(reopened.automaticReadBoundary(peer) == current)
+        precondition(reopened.snapshot.unreadMessageKeys == [legacy.messages[1].key])
         precondition(reopened.unread(in: peer) == 0 && reopened.lastConversationRead(peer) == nil)
         precondition(reopened.unread(in: room) == 1 && reopened.lastConversationRead(room) == nil)
         disk.denyWrites = true
@@ -99,6 +99,7 @@ private enum ConversationReadChecks {
         let next = ReadDriver(afterRestart, disk)
         let replay = await afterRestart.syncConversationRead(current, confirmedThread: peer, using: next)
         precondition(replay == .needsReview && next.attempts.isEmpty)
+        precondition(afterRestart.automaticReadBoundary(peer) == nil)
 
         await sync(afterRestart, cursor: 3, rows: [row("5", peer, 260)], cutoffs: [peer:250])
         precondition(afterRestart.unread(in: peer) == 1)
@@ -109,6 +110,7 @@ private enum ConversationReadChecks {
         let accepted = await afterRestart.syncConversationRead(fresh, confirmedThread: peer, using: next)
         precondition(unsent == .notSubmitted && accepted == .accepted && next.attempts.count == 2)
         precondition(next.attempts[0].operation == next.attempts[1].operation)
+        precondition(afterRestart.automaticReadBoundary(peer) == nil)
         precondition(afterRestart.unread(in: room) == 1 && afterRestart.unread(in: peer) == 0)
 
         let beforeFailure = afterRestart.snapshot
@@ -118,8 +120,41 @@ private enum ConversationReadChecks {
         precondition(afterRestart.snapshot == beforeFailure)
         await sync(afterRestart, cursor: 4, rows: [], cutoffs: [room:102])
         precondition(afterRestart.unread(in: room) == 0 && afterRestart.history(room).count == 1)
-        precondition(driver.attempts.isEmpty)
-        _ = store
-        print("Conversation read checks passed: durable exact cutoffs, scoped reads, lossless boundaries, no ambiguous replay, and local-only opening.")
+        // Stay on old history: new arrivals are read without loading another timeline page.
+        let burst = (1...125).map { row(String($0), peer, Double($0 + 300)) }
+        await sync(store, cursor: 1, rows: burst + [row("300", room, 450)])
+        precondition(store.openConversationUnread(peer, active: true) == 125 && store.markRead(peer))
+        let entry = store.automaticReadBoundary(peer)!
+        precondition(entry.serverID == "125")
+        await sync(store, cursor: 2, rows: [row("126", peer, 460), row("301", room, 461)])
+        precondition(store.openConversationUnread(peer, active: true) == 1 && store.markRead(peer))
+        precondition(store.unread(in: room) == 2 && store.unread(in: peer) == 0)
+        let latest = store.automaticReadBoundary(peer)!
+        precondition(latest.serverID == "126")
+        let skipped = await store.syncConversationRead(entry, confirmedThread: peer, using: driver)
+        precondition(skipped == .notSubmitted && driver.attempts.isEmpty)
+        let sent = await store.syncConversationRead(latest, confirmedThread: peer, using: driver)
+        precondition(sent == .accepted && driver.attempts.count == 1 && store.automaticReadBoundary(peer) == nil)
+        await sync(store, cursor: 3, rows: [row("127", peer, 470)])
+        precondition(store.openConversationUnread(peer, active: false) == 0 && store.unread(in: peer) == 1)
+        precondition(store.openConversationUnread(peer, active: true) == 1 && store.markRead(peer))
+        let restored = DemoStore(liveAccount: account, disk: disk)
+        precondition(restored.unread(in: peer) == 0 && restored.unread(in: room) == 2)
+        // A queued operation is bound to its original page and ID, not to
+        // whatever happens to be newest when the foreground lease returns.
+        await sync(restored, cursor: 4, rows: [row("128", peer, 480)])
+        precondition(restored.markRead(peer, queueSync: true))
+        let queued = restored.snapshot.queuedReads![peer]!
+        await sync(restored, cursor: 5, rows: [row("129", peer, 480, outgoing: true)])
+        let finalDriver = ReadDriver(restored, disk)
+        let staleQueue = await restored.syncConversationRead(queued.boundary, confirmedThread: peer,
+            queuedOperation: queued.operation, using: finalDriver)
+        precondition(staleQueue == .notSubmitted && restored.snapshot.queuedReads?[peer] == nil)
+        await sync(restored, cursor: 6, rows: [row("130", peer, 490)])
+        precondition(restored.markRead(peer, queueSync: true))
+        await sync(restored, cursor: 7, rows: [row("131", peer, 491)], cutoffs: [peer:490])
+        precondition(restored.snapshot.queuedReads?[peer] == nil && restored.unread(in: peer) == 1)
+        precondition(finalDriver.attempts.isEmpty)
+        print("Conversation read checks passed: whole-thread entry, offscreen arrivals, inactive scope, durable cutoffs, stale queue and duplicate receipts.")
     }
 }

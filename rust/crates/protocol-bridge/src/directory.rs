@@ -2,6 +2,7 @@
 //! directory results. Never forward raw contacts, avatar URLs or opaque data.
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use wechat_ext_compat::{
     business_contacts::business_contact_metadata, openim_ext::OpenImContactDetail, peer_identity,
@@ -20,6 +21,18 @@ fn label(value: Option<&str>) -> Option<&str> {
                 c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             })
     })
+}
+
+fn avatar_digest(url: Option<&str>) -> Option<String> {
+    let trimmed = url
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 4096)?;
+    let sum = Sha256::digest(trimmed.as_bytes());
+    let mut out = String::with_capacity(16);
+    for b in &sum[..8] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Some(out)
 }
 
 pub(crate) fn page(page: InitContactPage, own: &str) -> Option<Value> {
@@ -52,12 +65,14 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
         entry.nickname.as_deref(),
         entry.alias.as_deref(),
     );
-    // ModContact full pronunciations, not initials. Malformed or missing
+    // Keep full pronunciations and initials distinct. Malformed or missing
     // optional fields must not discard an otherwise usable authenticated contact.
     use wechat_protocol::protobuf as p;
     if let Ok(fields) = p::decode(&entry.raw) {
         for (number, key, source) in [
+            (3, "nicknameInitials", "nickname"),
             (4, "nicknamePinyin", "nickname"),
+            (11, "remarkInitials", "remark"),
             (12, "remarkPinyin", "remark"),
         ] {
             if view.get(source).is_none() {
@@ -75,6 +90,15 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
                 view[key] = json!(value);
             }
         }
+        if !requested.contains('@') && !peer_identity::is_builtin_peer(requested) {
+            let description = p::optional_data(&fields, 59)
+                .ok()
+                .flatten()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            if let Some(value) = label(description) {
+                view["contactDescription"] = json!(value);
+            }
+        }
     }
     if !peer_identity::is_builtin_peer(requested)
         && (!requested.contains('@') || requested.ends_with("@chatroom"))
@@ -86,9 +110,25 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
             if let Some(muted) = flags.muted {
                 view["muted"] = json!(muted);
             }
+            if let Some(folded) = flags.group_folded.or(flags.direct_folded) {
+                view["folded"] = json!(folded);
+            }
+        }
+        if requested.ends_with("@chatroom") {
+            if let Some(saved) = wechat_ext_compat::group_ext::is_group_saved_to_contacts(entry) {
+                view["savedToContacts"] = json!(saved);
+            }
         }
     }
     if !peer_identity::is_builtin_peer(requested) && !requested.contains('@') {
+        let star = wechat_protocol::ContactMark::Star.bit();
+        let block = wechat_protocol::ContactMark::Block.bit();
+        if let Some(flag) =
+            wechat_ext_compat::contact_ops::primary_flags_covering(entry, star | block)
+        {
+            view["starred"] = json!(flag & star != 0);
+            view["blocked"] = json!(flag & block != 0);
+        }
         if let Ok(extras) = wechat_ext_compat::contact_ops::contact_profile_extras(entry) {
             if let Some(sex) = extras.sex {
                 view["sex"] = json!(sex);
@@ -114,6 +154,9 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
             if let Some(privacy) = extras.friend_privacy {
                 view["friendPrivacy"] = json!(privacy);
             }
+            if let Some(ts) = extras.text_status {
+                view["textStatus"] = json!(ts);
+            }
         }
         if let Ok(ids) = wechat_ext_compat::contact_labels::label_ids(entry) {
             view["labelIds"] = json!(ids);
@@ -128,6 +171,9 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
         if let Some(kind) = kind {
             view["businessKind"] = json!(kind);
         }
+    }
+    if let Some(digest) = avatar_digest(entry.small_avatar_url.as_deref()) {
+        view["avatarDigest"] = json!(digest);
     }
     view
 }
@@ -159,6 +205,18 @@ pub(crate) fn openim_view(row: &wechat_protocol::OpenImContact) -> Value {
         None,
     );
     view["isOpenIM"] = json!(true);
+    if let Some(digest) = avatar_digest(row.small_avatar_url.as_deref()) {
+        view["avatarDigest"] = json!(digest);
+    }
+    view
+}
+
+pub(crate) fn openim_room_view(row: &wechat_protocol::openim::OpenImChatroomRecord) -> Value {
+    let mut view = names(&row.username, None, Some(&row.nickname), None);
+    if let Some(digest) = avatar_digest(Some(&row.small_avatar_url)) {
+        view["avatarDigest"] = json!(digest);
+    }
+    view["openIMRoomSaved"] = json!(row.local_type() == 1);
     view
 }
 
@@ -170,6 +228,18 @@ pub(crate) fn openim_detail_view(detail: &OpenImContactDetail, corp_name: Option
         None,
     );
     view["isOpenIM"] = json!(true);
+    if let Some(flag) = detail.contact_type {
+        view["starred"] = json!(flag & wechat_protocol::ContactMark::Star.bit() != 0);
+        view["blocked"] = json!(flag & wechat_protocol::ContactMark::Block.bit() != 0);
+        view["pinned"] = json!(flag & 0x800 != 0);
+        view["muted"] = json!(flag & 0x200 != 0);
+    }
+    if let Some(finder) = label(detail.finder_username.as_deref()) {
+        view["finderUsername"] = json!(finder);
+    }
+    if let Some(digest) = avatar_digest(detail.small_avatar_url.as_deref()) {
+        view["avatarDigest"] = json!(digest);
+    }
     if let Some(corp) = label(corp_name) {
         view["corpName"] = json!(corp);
     }
@@ -205,7 +275,7 @@ pub(crate) fn valid_name_peers(peers: &[String], own: &str) -> bool {
                 && if let Some((prefix, suffix)) = id.split_once('@') {
                     !prefix.is_empty()
                         && match suffix {
-                            "openim" => peers.len() == 1,
+                            "openim" | "kefu.openim" | "app" => peers.len() == 1,
                             "chatroom" | "im.chatroom" | "qy_g" => true,
                             _ => false,
                         }
@@ -241,6 +311,18 @@ pub(crate) fn name_contacts(result: ContactLookup, peers: &[String]) -> Option<V
         .iter()
         .map(contact_view)
         .collect::<Vec<_>>()))
+}
+
+pub(crate) fn wxa_contact_view(
+    peer: &str,
+    meta: &wechat_ext_miniprogram::MiniProgramMetadata,
+) -> Value {
+    let mut view = names(peer, None, Some(meta.nickname.as_str()), None);
+    view["businessKind"] = json!("other");
+    if let Some(digest) = avatar_digest(Some(meta.icon_url.as_str())) {
+        view["avatarDigest"] = json!(digest);
+    }
+    view
 }
 
 pub(crate) fn contact(result: ContactLookup, requested: &str) -> Option<Value> {
@@ -290,7 +372,7 @@ pub unsafe extern "C" fn xm_conversation_peer_family(input: *const u8, len: usiz
     let Ok(id) = std::str::from_utf8(std::slice::from_raw_parts(input, len)) else {
         return 0;
     };
-    if !identity(id) {
+    if !identity(id) || peer_identity::ambiguous_group_peer(id) {
         return 0;
     }
     if peer_identity::is_builtin_peer(id) {
@@ -462,10 +544,14 @@ mod tests {
                 wrap(4, b"chongqing"),
                 wrap(11, b"o"),
                 wrap(12, b"ou"),
+                p::bytes(59, b"colleague"),
             ])
             .unwrap(),
         };
         assert_eq!(contact_view(&row)["nicknamePinyin"], "chongqing");
+        assert_eq!(contact_view(&row)["nicknameInitials"], "cq");
+        assert_eq!(contact_view(&row)["remarkInitials"], "o");
+        assert_eq!(contact_view(&row)["contactDescription"], "colleague");
         assert_eq!(contact_view(&row)["remarkPinyin"], "ou");
         row.remark = None;
         assert!(contact_view(&row).get("remarkPinyin").is_none());
@@ -511,6 +597,14 @@ mod tests {
             "owner"
         ));
         assert!(valid_name_peers(&["x@openim".into()], "owner"));
+        assert!(valid_name_peers(
+            &["25984990263409911@kefu.openim".into()],
+            "owner"
+        ));
+        assert!(!valid_name_peers(
+            &["25984990263409911@kefu.openim".into(), "peer".into()],
+            "owner"
+        ));
         let pair = |contacts, results| ContactLookup { contacts, results };
         let exact = name_contacts(pair(vec![row.clone()], vec![0, 1]), &peers).unwrap();
         assert_eq!(exact[0]["displayName"], "Local remark");
@@ -662,5 +756,53 @@ mod tests {
         assert_eq!(partial["members"][0]["id"], "old_member");
         assert_eq!(partial["members"][0]["displayName"], "old_member");
         assert!(partial["members"][0].get("nameNotReported").is_none());
+    }
+
+    #[test]
+    fn miniprogram_app_peers_project_single_name_and_other_business_kind() {
+        assert!(valid_name_peers(&["gh_06be731fcc47@app".into()], "own"));
+        assert!(!valid_name_peers(
+            &["gh_06be731fcc47@app".into(), "other".into()],
+            "own"
+        ));
+        let meta = wechat_ext_miniprogram::MiniProgramMetadata {
+            app_id: "wx1234567890abcdef".into(),
+            username: "gh_06be731fcc47@app".into(),
+            nickname: "心动助手".into(),
+            icon_url: "https://wx.qlogo.cn/mmhead/icon.png".into(),
+            ..Default::default()
+        };
+        let view = wxa_contact_view("gh_06be731fcc47@app", &meta);
+        assert_eq!(view["id"], "gh_06be731fcc47@app");
+        assert_eq!(view["displayName"], "心动助手");
+        assert_eq!(view["nickname"], "心动助手");
+        assert_eq!(view["businessKind"], "other");
+        let digest = view["avatarDigest"].as_str().expect("avatarDigest");
+        assert_eq!(digest.len(), 16);
+        assert!(digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    }
+
+    #[test]
+    fn contact_view_emits_opaque_avatar_digest_without_leaking_url() {
+        let mut record = ContactRecord {
+            username: "peer_a".into(),
+            nickname: Some("Peer A".into()),
+            remark: None,
+            alias: None,
+            small_avatar_url: Some("https://wx.qlogo.cn/mmhead/ver_1".into()),
+            large_avatar_url: None,
+            raw: vec![],
+        };
+        let v1 = contact_view(&record);
+        let d1 = v1["avatarDigest"].as_str().expect("d1").to_string();
+        assert_eq!(d1.len(), 16);
+        assert!(!v1.to_string().contains("qlogo.cn"));
+
+        record.small_avatar_url = Some("https://wx.qlogo.cn/mmhead/ver_2".into());
+        let v2 = contact_view(&record);
+        let d2 = v2["avatarDigest"].as_str().expect("d2");
+        assert_ne!(d1, d2);
     }
 }

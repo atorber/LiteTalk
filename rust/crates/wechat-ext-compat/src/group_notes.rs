@@ -1,6 +1,7 @@
 //! Group Notes (接龙, `49/53`) parsing & official XML construction aligned
 //! with upstream `agent-wechat` 4.0.0-beta.2 (`#996`, `#997`).
 
+use crate::xml_read::{child, leaf};
 use serde::{Deserialize, Serialize};
 
 pub const GROUP_NOTE_MAX_ENTRIES: usize = 200;
@@ -48,37 +49,10 @@ pub struct StoredNote {
     pub complete: bool,
 }
 
-fn child<'a, 'input>(
-    node: roxmltree::Node<'a, 'input>,
-    name: &str,
-) -> Option<roxmltree::Node<'a, 'input>> {
-    let mut found = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let first = found.next()?;
-    (found.next().is_none() && first.tag_name().namespace().is_none()).then_some(first)
-}
-
-fn leaf(node: roxmltree::Node<'_, '_>) -> Option<String> {
-    if node.children().any(|n| n.is_element()) {
-        return None;
-    }
-    Some(
-        node.children()
-            .filter(|n| n.is_text())
-            .filter_map(|n| n.text())
-            .collect(),
-    )
-}
-
 fn account_id(value: &str) -> Option<String> {
     let value = value.trim();
-    (!value.is_empty()
-        && value.len() <= 256
-        && !value
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>')))
-    .then(|| value.to_owned())
+    (wechat_protocol::ordinary_identity(value).is_ok() && !value.contains(['<', '>']))
+        .then(|| value.to_owned())
 }
 
 fn display(text: &str) -> Option<String> {

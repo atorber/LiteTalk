@@ -2,7 +2,6 @@
 //! Never writes archive filenames, URLs, locators, or credentials to disk.
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use wechat_protocol::{
     media::{DownloadedMedia, MediaDescriptor, MediaQuality},
@@ -64,16 +63,15 @@ struct Header<'a> {
 }
 
 fn body_hash(body: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(body))
+    hex::encode(wechat_protocol::crypto::sha256(body))
 }
 
 pub(crate) fn valid_archive_product(pack: &str) -> bool {
-    !pack.is_empty()
-        && pack.len() <= 1022
+    pack.len() <= 1022
+        && wechat_protocol::StickerPackId::parse(pack).is_ok()
         && pack.trim() == pack
         && !pack.contains(['/', '\\'])
         && !matches!(pack, "." | "..")
-        && !pack.chars().any(char::is_control)
 }
 
 pub(crate) fn status(account: &str, pack: &str, operation: &str, status: &str) -> Result<Vec<u8>> {

@@ -21,5 +21,6 @@ export SDKROOT
 root="${XM_RUST_BUILD_ROOT:-$DERIVED_FILE_DIR}/target"
 xm_rust_require_target "$target"
 cd "$SRCROOT/../rust"
+export RUSTC_WRAPPER="$SRCROOT/Tools/ios-lan-transport.py"
 xm_cargo build --locked --release -p xiaomei-protocol-bridge --target "$target" --target-dir "$root"
 cp "$root/$target/release/libxiaomei_protocol_bridge.a" "$DERIVED_FILE_DIR/"

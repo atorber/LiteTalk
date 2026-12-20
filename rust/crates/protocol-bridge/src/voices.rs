@@ -161,16 +161,26 @@ pub(crate) fn offered(packet: &[u8], account: &str, thread: &str, id: &str) -> O
     Some(item)
 }
 
+fn pcm_samples(pcm: &[u8]) -> Vec<i16> {
+    pcm.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| i16::from_le_bytes(*p))
+        .collect()
+}
+
+pub(crate) fn wrap_pcm(pcm: &[u8]) -> Option<Vec<u8>> {
+    if pcm.is_empty() || pcm.len() > MAX_WAV - 44 || !pcm.len().is_multiple_of(2) {
+        return None;
+    }
+    silk::wav(&pcm_samples(pcm)).ok()
+}
+
 pub(crate) fn encode(pcm: &[u8]) -> Option<(Vec<u8>, u32)> {
     if pcm.is_empty() || pcm.len() > MAX_PCM || !pcm.len().is_multiple_of(2) {
         return None;
     }
-    let samples: Vec<i16> = pcm
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| i16::from_le_bytes([p[0], p[1]]))
-        .collect();
+    let samples = pcm_samples(pcm);
     let duration = u32::try_from(samples.len()).ok()? * 1000 / silk::SAMPLE_RATE;
     if !(MIN_MS..=silk::MAX_NOTE_MS).contains(&duration) {
         return None;

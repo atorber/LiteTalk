@@ -10,7 +10,7 @@ use anyhow::Result;
 use std::borrow::Cow;
 use wechat_ext_rpc::ExtensionRpcSession;
 use wechat_protocol::media::CdnConfig;
-use wechat_protocol::{protobuf as p, wire};
+use wechat_protocol::moments as upstream;
 
 pub struct MomentsRpcClient<'a> {
     rpc: &'a ExtensionRpcSession,
@@ -39,24 +39,24 @@ impl<'a> MomentsRpcClient<'a> {
 
     pub async fn moments_sync_with_mode_guarded<F>(
         &self,
-        key: Vec<u8>,
+        key: impl AsRef<[u8]>,
         mode: MomentsSyncWireMode,
         before_submit: F,
     ) -> Result<MomentsSyncBatch>
     where
         F: FnOnce() -> Result<()>,
     {
-        let prior = key.clone();
+        let key = key.as_ref();
         self.rpc
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        214,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnssync"),
-                        moments::moments_sync_request_with_mode(state, &key, mode)?,
+                        upstream::SYNC_CGI,
+                        Cow::Borrowed(upstream::SYNC_PATH),
+                        moments::moments_sync_request_with_mode(state, key, mode)?,
                     ))
                 },
-                move |_, reply| moments::decode_moments_sync(reply, &prior),
+                move |_, reply| moments::decode_moments_sync(reply, key),
                 before_submit,
             )
             .await
@@ -76,8 +76,8 @@ impl<'a> MomentsRpcClient<'a> {
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        211,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnstimeline"),
+                        upstream::TIMELINE_CGI,
+                        Cow::Borrowed(upstream::TIMELINE_PATH),
                         moments::timeline_request(state, &cursor, &ad_json)?,
                     ))
                 },
@@ -101,8 +101,8 @@ impl<'a> MomentsRpcClient<'a> {
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        212,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnsuserpage"),
+                        upstream::USER_PAGE_CGI,
+                        Cow::Borrowed(upstream::USER_PAGE_PATH),
                         moments::user_page_request(state, &username, &cursor)?,
                     ))
                 },
@@ -124,8 +124,8 @@ impl<'a> MomentsRpcClient<'a> {
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        210,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnsobjectdetail"),
+                        upstream::OBJECT_DETAIL_CGI,
+                        Cow::Borrowed(upstream::OBJECT_DETAIL_PATH),
                         moments::detail_request(state, id)?,
                     ))
                 },
@@ -145,8 +145,8 @@ impl<'a> MomentsRpcClient<'a> {
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        210,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnsobjectdetail"),
+                        upstream::OBJECT_DETAIL_CGI,
+                        Cow::Borrowed(upstream::OBJECT_DETAIL_PATH),
                         moments::detail_request(state, id)?,
                     ))
                 },
@@ -167,7 +167,7 @@ impl<'a> MomentsRpcClient<'a> {
         created_at: u32,
         sequence: u64,
         before_submit: F,
-    ) -> Result<MomentPost>
+    ) -> Result<Option<MomentPost>>
     where
         F: FnOnce() -> Result<()>,
     {
@@ -175,8 +175,8 @@ impl<'a> MomentsRpcClient<'a> {
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        213,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnscomment"),
+                        upstream::COMMENT_CGI,
+                        Cow::Borrowed(upstream::COMMENT_PATH),
                         moments::action_request(
                             state,
                             &MomentAction {
@@ -192,7 +192,57 @@ impl<'a> MomentsRpcClient<'a> {
                         )?,
                     ))
                 },
-                move |state, reply| moments::decode_detail(reply, id, &state.own_username),
+                move |state, reply| moments::decode_comment_reply(reply, id, &state.own_username),
+                before_submit,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn moments_emoji_comment_guarded<F>(
+        &self,
+        id: u64,
+        publisher: String,
+        display: String,
+        content: String,
+        emoji_md5: String,
+        emoji_desc: String,
+        created_at: u32,
+        sequence: u64,
+        before_submit: F,
+    ) -> Result<Option<MomentPost>>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        self.rpc
+            .call_cgi_guarded(
+                move |state| {
+                    Ok((
+                        upstream::COMMENT_CGI,
+                        Cow::Borrowed(upstream::COMMENT_PATH),
+                        moments::emoji_comment_request(
+                            state,
+                            &MomentAction {
+                                object_id: id,
+                                publisher: &publisher,
+                                own_display_name: &display,
+                                content: &content,
+                                action_type: 2,
+                                created_at,
+                                sequence,
+                                reply_to: None,
+                            },
+                            &moments::MomentCommentEmojiInput {
+                                md5: &emoji_md5,
+                                desc: &emoji_desc,
+                                width: 120,
+                                height: 120,
+                                size: 0,
+                            },
+                        )?,
+                    ))
+                },
+                move |state, reply| moments::decode_comment_reply(reply, id, &state.own_username),
                 before_submit,
             )
             .await
@@ -205,13 +255,11 @@ impl<'a> MomentsRpcClient<'a> {
         publisher: String,
         display: String,
         content: String,
-        reply_username: String,
-        reply_display_name: String,
-        reply_comment_id: i32,
+        target: MomentReplyTarget,
         created_at: u32,
         sequence: u64,
         before_submit: F,
-    ) -> Result<MomentPost>
+    ) -> Result<Option<MomentPost>>
     where
         F: FnOnce() -> Result<()>,
     {
@@ -219,8 +267,8 @@ impl<'a> MomentsRpcClient<'a> {
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        213,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnscomment"),
+                        upstream::COMMENT_CGI,
+                        Cow::Borrowed(upstream::COMMENT_PATH),
                         moments::action_request(
                             state,
                             &MomentAction {
@@ -231,16 +279,12 @@ impl<'a> MomentsRpcClient<'a> {
                                 action_type: 2,
                                 created_at,
                                 sequence,
-                                reply_to: Some(MomentReplyTarget {
-                                    username: &reply_username,
-                                    display_name: &reply_display_name,
-                                    comment_id: reply_comment_id,
-                                }),
+                                reply_to: Some(target),
                             },
                         )?,
                     ))
                 },
-                move |state, reply| moments::decode_detail(reply, id, &state.own_username),
+                move |state, reply| moments::decode_comment_reply(reply, id, &state.own_username),
                 before_submit,
             )
             .await
@@ -258,8 +302,8 @@ impl<'a> MomentsRpcClient<'a> {
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        218,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnsobjectop"),
+                        upstream::OBJECT_OP_CGI,
+                        Cow::Borrowed(upstream::OBJECT_OP_PATH),
                         moments::delete_own_post_request(state, &selected)?,
                     ))
                 },
@@ -278,14 +322,7 @@ impl<'a> MomentsRpcClient<'a> {
         F: FnOnce() -> Result<()>,
     {
         self.rpc
-            .call_cgi_guarded(
-                |state| {
-                    Ok((
-                        379,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/getcdndns"),
-                        p::bytes(1, &wire::base_request(&state.device, state.uin, 0)?),
-                    ))
-                },
+            .cdn_bootstrap_guarded(
                 move |state, reply| decode_sns_normal_cdn_config(reply, state, route),
                 before_submit,
             )
@@ -329,12 +366,36 @@ impl<'a> MomentsRpcClient<'a> {
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        209,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnspost"),
+                        upstream::POST_CGI,
+                        Cow::Borrowed(upstream::POST_PATH),
                         moments::post_request(state, &intent)?,
                     ))
                 },
                 move |state, reply| moments::decode_post_response(reply, &state.own_username),
+                before_submit,
+            )
+            .await
+    }
+
+    pub async fn moments_post_cover_guarded<F>(
+        &self,
+        image: moments::MomentUploadedImage,
+        created_at: u32,
+        before_submit: F,
+    ) -> Result<Option<String>>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        self.rpc
+            .call_cgi_guarded(
+                move |state| {
+                    Ok((
+                        upstream::POST_CGI,
+                        Cow::Borrowed(upstream::POST_PATH),
+                        moments::cover_post_request(state, &image, created_at)?,
+                    ))
+                },
+                move |_, reply| moments::decode_cover_post_response(reply),
                 before_submit,
             )
             .await
@@ -353,8 +414,8 @@ impl<'a> MomentsRpcClient<'a> {
             .call_cgi_guarded(
                 move |state| {
                     Ok((
-                        218,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnsobjectop"),
+                        upstream::OBJECT_OP_CGI,
+                        Cow::Borrowed(upstream::OBJECT_OP_PATH),
                         moments::operation_request(state, id, comment)?,
                     ))
                 },

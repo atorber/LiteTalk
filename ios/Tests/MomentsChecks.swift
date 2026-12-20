@@ -16,6 +16,89 @@ private enum MomentsChecks {
         try JSONDecoder().decode(MomentPost.self, from: JSONSerialization.data(withJSONObject:value))
     }
     static func main() throws {
+        let lease = UUID()
+        var paging = MomentsPaging()
+        paging.update(lease: lease, more: false, next: 90, hasMore: true, count: 2)
+        check(!paging.begin(90, lease: UUID(), manual: false))
+        check(paging.begin(90, lease: lease, manual: false))
+        check(!paging.begin(90, lease: lease, manual: false))
+        paging.failed(invalid: false)
+        check(!paging.begin(90, lease: lease, manual: false))
+        check(paging.begin(90, lease: lease, manual: true))
+        check(!paging.begin(90, lease: lease, manual: true))
+        paging.update(lease: lease, more: true, next: 80, hasMore: true, count: 3)
+        check(paging.begin(80, lease: lease, manual: false))
+        paging.update(lease: lease, more: true, next: 90, hasMore: true, count: 4)
+        check(paging.stopped && paging.cursor == nil)
+        paging.update(lease: lease, more: false, next: 90, hasMore: true, count: 5)
+        check(paging.begin(90, lease: lease, manual: false))
+        paging.update(lease: lease, more: true, next: 90, hasMore: true, count: 6)
+        check(paging.stopped)
+        paging.update(lease: lease, more: false, next: 1, hasMore: true, count: 500)
+        check(paging.cursor == nil)
+        paging.update(lease: lease, more: false, next: 0, hasMore: true, count: 1)
+        check(paging.stopped)
+        paging.update(lease: lease, more: false, next: 10, hasMore: false, count: 3)
+        check(!paging.stopped && paging.cursor == nil)
+        let note = MomentFavoriteNote(account: "self", lease: lease, generation: 78,
+                                      version: .init(id: 4, sequence: 12, revision: String(repeating: "b", count: 64)),
+                                      title: "私密笔记", attachments: 1)
+        let card = MomentDraftShareCard.favoriteNote(note)
+        check(card.validationError == nil && card.displayTitle == note.title)
+        check(note.matches(account: "self", lease: lease, generation: 78))
+        check(!note.matches(account: "other", lease: lease, generation: 78))
+        check(!note.matches(account: "self", lease: UUID(), generation: 78))
+        check(!note.matches(account: "self", lease: lease, generation: 79))
+        check(Set(card.wireDictionary.keys) == ["kind", "id", "sequence", "revision"])
+        check(card.wireDictionary["kind"] as? String == "favorite_note")
+
+        let photoCard = MomentDraftShareCard.photoArticle(title: "图集", url: "https://mp.weixin.qq.com/s/fixture",
+                                                        account: "gh_1", name: "公众号", count: 4)
+        check(photoCard.validationError == nil)
+        check(MomentPublishValidation.evaluate(text: "", images: 1, videos: 0, totalMediaBytes: 12, shareCard: photoCard)
+            == .ready(mediaKind: "photo_article"))
+        check(!MomentPublishValidation.evaluate(text: "", images: 2, videos: 0, totalMediaBytes: 12, shareCard: photoCard).isReady)
+        check(!MomentPublishValidation.evaluate(text: "", images: 1, videos: 0, totalMediaBytes: 12, shareCard: card).isReady)
+        let lite = MomentDraftShareCard.liteApp(title: "轻应用", description: "", appID: "lite", path: "/home",
+                                              query: "a=1", url: "", thumbURL: "")
+        check(lite.validationError == nil && lite.wireDictionary["kind"] as? String == "lite_app")
+
+        var inbox = MomentsInteractionsState()
+        let notice = { (id: String, time: UInt32) in
+            MomentInteraction(id: id, postId: "123", fromUsername: "peer", fromNickname: "朋友",
+                toUsername: "me", toNickname: "我", kind: 1, content: "", createdAt: time,
+                commentId: nil, replyCommentId: nil, refContent: nil)
+        }
+        inbox.interactions = [notice("a", 10), notice("b", 20)]
+        inbox.unreadIds = ["a", "b"]
+        check(inbox.reconcileRead(through: 10, reset: nil) && inbox.unreadIds == ["b"])
+        check(!inbox.reconcileRead(through: 5, reset: nil))
+        check(inbox.markAllRead() == 20 && inbox.markAllRead() == nil)
+        let reset = UUID()
+        check(inbox.reconcileRead(through: nil, reset: reset))
+        inbox.interactions += [notice("c", 30)]
+        inbox.unreadIds = ["a", "c"]
+        inbox = try JSONDecoder().decode(MomentsInteractionsState.self, from: JSONEncoder().encode(inbox))
+        check(inbox.reconcileRead(through: 10, reset: reset) && inbox.unreadIds == ["c"])
+        var mixed = MomentsInteractionsState()
+        mixed.interactions = [notice("tl-like-123-peer", 2)]
+        let remote = notice("service-like", 9)
+        check(mixed.mergeSync([remote, remote], owner: "me").isEmpty)
+        check(mixed.interactions == [remote] && mixed.unreadIds.isEmpty)
+        func comment(_ id: String, _ wide: String) -> MomentInteraction {
+            .init(id: id, postId: "123", fromUsername: "peer", fromNickname: "", toUsername: "me",
+                  toNickname: "", kind: 2, content: "same", createdAt: 13, commentId: 9,
+                  replyCommentId: nil, refContent: nil, commentId2: wide)
+        }
+        mixed.interactions.append(comment("tl-cmt-test", "999999999999"))
+        mixed.unreadIds.insert("tl-cmt-test")
+        let different = comment("different", "999999999998"), same = comment("canonical", "999999999999")
+        check(mixed.mergeSync([different, same, same], owner: "me") == [different])
+        check(mixed.unreadIds == ["canonical", "different"] && mixed.interactions.count == 3)
+        if CommandLine.arguments.contains("--notice-reads-only") {
+            print("Moments read marker checks passed: monotonic, single reset and persisted cutoff.")
+            return
+        }
         let post = try decode(fixture())
         precondition(post.valid && post.id == "18446744073709551615" && post.comments[0].id == -7)
         for (key,value) in [("id","018446744073709551615"),("id","0"),("id","18446744073709551616"),("version",String(repeating:"z",count:64))] {
@@ -88,7 +171,11 @@ private enum MomentsChecks {
         }
         precondition(MomentMediaLayout.ratio(width: nil, height: nil, fallback: 1.5) == 1.5)
         precondition(MomentArchiveRecord(account: "fixture_self", post: enriched, sealed: "opaque", schema: 2).valid)
-        precondition(!MomentArchiveRecord(account: "fixture_self", post: enriched, sealed: "opaque", schema: 3).valid)
+        // The app envelope is distinct from the sealed native payload schema.
+        precondition(MomentArchiveRecord(account: "fixture_self", post: enriched, sealed: "opaque", schema: 9).valid)
+        for unsupported in [0, 10] {
+            precondition(!MomentArchiveRecord(account: "fixture_self", post: enriched, sealed: "opaque", schema: unsupported).valid)
+        }
 
         for status in ["accepted", "accepted_sync_pending", "needs_review", "not_submitted", "rejected"] {
             let outcome = MomentsOutcome(operation: "fixture", post: post.id, status: status, reason: "fixture")
@@ -133,12 +220,20 @@ private enum MomentsChecks {
             ("accepted_sync_pending", false, false),
             ("needs_review", false, false),
         ] {
-            let outcome = MomentsPublishOutcome(operation: "op", status: status, reason: "platform_report_unavailable", postId: nil, code: nil)
+            let outcome = MomentsPublishOutcome(operation: "op", status: status, reason: "platform_report_unavailable", postId: status == "accepted" ? "42" : nil, code: nil)
             check(outcome.canFinishSubmission(archivePersisted: false) == expectedNoArchive)
             check(outcome.canFinishSubmission(archivePersisted: true) == expectedArchived)
             check(!outcome.userMessage(archivePersisted: true).isEmpty)
         }
 
+        for id: String? in [nil, "0", "001", "-1"] {
+            let bad = MomentsPublishOutcome(operation: "op", status: "accepted", reason: "", postId: id, code: nil)
+            check(!bad.canFinishSubmission(archivePersisted: true))
+        }
+        let ambiguous = MomentsPublishOutcome(operation: "op", status: "needs_review", reason: "media_upload_uncertain", postId: nil, code: nil)
+        let rejected = MomentsPublishOutcome(operation: "op", status: "rejected", reason: "media_upload_rejected", postId: nil, code: nil)
+        check(!ambiguous.canFinishSubmission(archivePersisted: true) && rejected.canFinishSubmission(archivePersisted: false))
+        check(ambiguous.userMessage(archivePersisted: false) != rejected.userMessage(archivePersisted: false))
         let directory=FileManager.default.temporaryDirectory.appendingPathComponent("MomentsChecks-\(UUID())")
         defer { try? FileManager.default.removeItem(at:directory) }
         let url=directory.appendingPathComponent("pending.json")
@@ -173,6 +268,8 @@ private enum MomentsChecks {
         )
         try ledger.reserve(publishing)
         try ledger.updateExpectedPostId(publishing.id, account: "fixture_self", postId: "4242")
+        fails { try ledger.updateExpectedPostId(publishing.id, account: "fixture_self", postId: "4243") }
+        fails { _ = try ledger.reservePublishTime(account: "fixture_self") }
         check(try ledger.read().contains { $0.id == publishing.id && $0.kind == "publish" && $0.expectedPostId == "4242" })
         // Concurrent publish for same account must be rejected until resolved.
         fails { try ledger.reserve(.init(id: UUID(), account: "fixture_self", post: "publish:fedcba9876543210fedcba9876543210", kind: "publish", createdAt: .now)) }
@@ -185,14 +282,24 @@ private enum MomentsChecks {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let ownPublished = MomentPost(id: "5001", publisher: "fixture_self", nickname: "me", createdAt: 1_700_000_005, content: "测试动态", mediaCount: 0, media: [], mediaIssue: nil, share: nil, liked: false, likeCount: 0, commentCount: 0, likes: [], comments: [], version: String(repeating: "a", count: 64))
         let fingerprinted = MomentsPending(id: UUID(), account: "fixture_self", post: "publish:0123456789abcdef0123456789abcdef", kind: "publish", createdAt: now, contentDigest: MomentsPending.contentDigest(for: "测试动态"), mediaCount: 0, hasShareCard: false)
-        check(fingerprinted.matchesPublishedPost(ownPublished, ownAccount: "fixture_self"))
+        check(!fingerprinted.matchesPublishedPost(ownPublished, ownAccount: "fixture_self"))
+        var pinned = fingerprinted
+        pinned.expectedPostId = "5001"
+        check(pinned.matchesPublishedPost(ownPublished, ownAccount: "fixture_self"))
+        check(!pinned.matchesPublishedPost(ownPublished, ownAccount: "another_account"))
+        pinned.expectedPostId = "5002"
+        check(!pinned.matchesPublishedPost(ownPublished, ownAccount: "fixture_self"))
         let wrongContent = MomentsPending(id: UUID(), account: "fixture_self", post: "publish:0123456789abcdef0123456789abcdef", kind: "publish", createdAt: now, contentDigest: MomentsPending.contentDigest(for: "另一条"), mediaCount: 0, hasShareCard: false)
         check(!wrongContent.matchesPublishedPost(ownPublished, ownAccount: "fixture_self"))
         let legacyJSON = #"[{"id":"00000000-0000-0000-0000-000000000001","account":"fixture_self","post":"publish:0123456789abcdef0123456789abcdef","kind":"publish","createdAt":721728000}]"#
         let decodedLegacy = try JSONDecoder().decode([MomentsPending].self, from: Data(legacyJSON.utf8))
         check(decodedLegacy.count == 1 && decodedLegacy[0].expectedPostId == nil)
-        check(fingerprinted.pageCoversSubmissionWindow(posts: [], canLoadMore: true, now: now.addingTimeInterval(20)))
-        check(!fingerprinted.pageCoversSubmissionWindow(posts: [], canLoadMore: true, now: now.addingTimeInterval(5)))
+        check(!decodedLegacy[0].matchesPublishedPost(ownPublished, ownAccount: "fixture_self"))
+        let first = try ledger.reservePublishTime(account: "fixture_self", now: now)
+        let second = try MomentsSubmissionLedger(url: url).reservePublishTime(account: "fixture_self", now: now)
+        check(second == first + 1)
+        check(try ledger.reservePublishTime(account: "other", now: now) == first)
+        fails { _ = try ledger.reservePublishTime(account: "fixture_self", now: now.addingTimeInterval(-100)) }
         for (post,kind) in [("01","like"),("0","like"),("1","reply")] {
             fails { try ledger.reserve(.init(id:UUID(),account:"fixture_self",post:post,kind:kind,createdAt:.now)) }
         }

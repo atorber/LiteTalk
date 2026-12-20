@@ -22,17 +22,40 @@ struct AttachedPicture: Codable, Equatable {
     // Opaque authenticated AddMsg. Never present this data to the UI or copy
     // it to a share sheet. The account inbox uses complete file protection.
     let protectedPacket: Data?
+    var thumbWidth: Int? = nil
+    var thumbHeight: Int? = nil
+    var contentDigest: String? = nil
 
     var isValid: Bool {
         Set(variants).count == variants.count && variants.count <= 3 &&
             (variants.isEmpty ? protectedPacket == nil :
-                (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? false))
+                (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? false)) &&
+            (thumbWidth.map { (1...16_384).contains($0) } ?? true) &&
+            (thumbHeight.map { (1...16_384).contains($0) } ?? true) &&
+            (contentDigest.map { $0.utf8.count == 32 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } } ?? true)
     }
 
     func enriches(_ previous: Self) -> Bool {
         isValid && protectedPacket != nil && variants.count > previous.variants.count
             && previous.variants.allSatisfy(variants.contains)
             && (previous.protectedPacket.map { $0 == protectedPacket } ?? true)
+    }
+}
+
+/// The viewport already excludes the gallery controls (safeAreaInset).
+/// Neither the item count nor its position should shift the preview.
+struct ConversationPictureCanvas {
+    let size: CGSize
+    let tallStill: Bool
+    let canPage: Bool
+
+    init(viewport: CGSize, pixels: CGSize, animated: Bool, zoom: CGFloat, pinch: CGFloat) {
+        let aspect = pixels.height / max(1, pixels.width)
+        tallStill = !animated && aspect > 2.2
+        canPage = zoom == 1 && pinch == 1
+        let factor = min(max(zoom * pinch, 1), 4)
+        let width = viewport.width * factor, height = viewport.height * factor
+        size = CGSize(width: width, height: tallStill ? max(height, width * aspect) : height)
     }
 }
 
@@ -225,9 +248,19 @@ struct OutgoingPicture: Sendable {
     let original: DiskOutgoingFile?
     let convertedToJPEG: Bool
 
+    var isPNG: Bool { Self.isPNGBytes(jpeg) }
+
+    static func isJPEGBytes(_ data: Data) -> Bool {
+        data.count >= 4 && data.starts(with: [0xff, 0xd8, 0xff]) && data.suffix(2) == Data([0xff, 0xd9])
+    }
+
+    static func isPNGBytes(_ data: Data) -> Bool {
+        data.count >= 24 && data.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    }
+
     init?(jpeg: Data, original: DiskOutgoingFile? = nil, convertedToJPEG: Bool = false) {
-        guard jpeg.count >= 4, jpeg.count <= Self.maxBytes,
-              jpeg.starts(with: [0xff, 0xd8, 0xff]), jpeg.suffix(2) == Data([0xff, 0xd9]),
+        let validFormat = Self.isJPEGBytes(jpeg) || (original == nil && !convertedToJPEG && Self.isPNGBytes(jpeg))
+        guard jpeg.count <= Self.maxBytes, validFormat,
               !convertedToJPEG || original != nil,
               original.map({ $0.staging.name == "photo.jpg" &&
                   OriginalPhotoSource(bytes: $0.staging.expectedBytes, sha256: $0.sha256).isValid }) ?? true
@@ -278,6 +311,8 @@ struct PictureSubmission {
     let confirmedRecipient: String
     var imageGroupID: String? = nil
     var imageGroupCount: Int? = nil
+    var quoteServerID: String? = nil
+    var quoteCreatedAt: UInt32? = nil
 }
 
 @MainActor
@@ -322,11 +357,33 @@ struct PickedPhoto: Transferable, Identifiable {
 
     /// Reads the picker-granted temporary file only while it is available.
     /// ImageIO downsamples before creating a bitmap and applies orientation.
+    // Match the upstream still JPEG/PNG limit before ImageIO downsamples.
+    // The total pixel, source byte, animated image and conversion budgets
+    // remain independent; this does not enable a full 32k-square decode.
+    static let stillEdge = 32_768
+
     static func importImage(_ url: URL) throws -> PickedPhoto {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true, let size = values.fileSize,
               (1...(50 * 1024 * 1024)).contains(size) else { throw PhotoImportError.unsupported }
-        let still = try stillImage(url, edgeLimit: 16384, pixelLimit: 50_000_000)
+        let still = try stillImage(url, edgeLimit: 16_384, pixelLimit: 50_000_000)
+        if !still.firstFrameOnly {
+            if still.kind == UTType.png.identifier,
+               size <= 3_135_488,
+               min(still.width, still.height) <= 1080,
+               still.width * still.height <= 10_240_000,
+               let raw = try? Data(contentsOf: url, options: .mappedIfSafe),
+               let picture = OutgoingPicture(jpeg: raw) {
+                return .init(picture: picture, firstFrameOnly: false)
+            }
+            if still.kind == UTType.jpeg.identifier,
+               size <= OutgoingPicture.maxBytes,
+               still.width <= 4096, still.height <= 4096,
+               let raw = try? Data(contentsOf: url, options: .mappedIfSafe),
+               let picture = OutgoingPicture(jpeg: raw) {
+                return .init(picture: picture, firstFrameOnly: false)
+            }
+        }
         return try display(still.source, firstFrameOnly: still.firstFrameOnly)
     }
 
@@ -343,8 +400,10 @@ struct PickedPhoto: Transferable, Identifiable {
               [UTType.jpeg, .png, .heic, .heif, .gif, .webP].contains(where: { $0.identifier == kind as String }),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = props[kCGImagePropertyPixelWidth] as? Int, let height = props[kCGImagePropertyPixelHeight] as? Int,
-              (1...edgeLimit).contains(width), (1...edgeLimit).contains(height), width * height <= pixelLimit
-        else { throw PhotoImportError.unsupported }
+              width > 0, height > 0 else { throw PhotoImportError.unsupported }
+        let isStillFormat = kind as String == UTType.jpeg.identifier || kind as String == UTType.png.identifier
+        let edge = isStillFormat ? stillEdge : edgeLimit
+        guard width <= edge, height <= edge, width * height <= pixelLimit else { throw PhotoImportError.unsupported }
         let animationFormat = [UTType.gif.identifier, UTType.webP.identifier].contains(kind as String)
         let frames = CGImageSourceGetCount(source)
         guard frames == 1 || (animationFormat && frames > 1),
@@ -423,7 +482,7 @@ struct PickedOriginalPhoto: Transferable {
         let limit = OutgoingPicture.maxOriginalBytes
         guard sourceFile.staging.ready, sourceFile.staging.name == "photo.jpg",
               sourceFile.staging.expectedBytes <= limit else { throw PhotoImportError.unsupported }
-        let still = try PickedPhoto.stillImage(sourceFile.staging.url, edgeLimit: 8192, pixelLimit: 64_000_000)
+        let still = try PickedPhoto.stillImage(sourceFile.staging.url, edgeLimit: 8_192, pixelLimit: 64_000_000)
         if still.kind == UTType.jpeg.identifier {
             return try PickedPhoto.display(still.source, original: sourceFile)
         }
@@ -441,7 +500,7 @@ struct PickedOriginalPhoto: Transferable {
         CGImageDestinationAddImage(target, image, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
         guard CGImageDestinationFinalize(target) else { throw PhotoImportError.unsupported }
         let stagedJPEG = try DiskOutgoingFile.stage(converted, name: "photo.jpg", minimum: 1, maximum: limit)
-        let jpeg = try PickedPhoto.stillImage(stagedJPEG.staging.url, edgeLimit: 8192, pixelLimit: 16_777_216)
+        let jpeg = try PickedPhoto.stillImage(stagedJPEG.staging.url, edgeLimit: 8_192, pixelLimit: 16_777_216)
         return try PickedPhoto.display(jpeg.source, original: stagedJPEG, converted: true,
                                        firstFrameOnly: still.firstFrameOnly)
     }

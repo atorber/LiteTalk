@@ -8,8 +8,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+hex.workspace = true
+subtle = "2"
+url.workspace = true
 wechat-protocol.workspace = true
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

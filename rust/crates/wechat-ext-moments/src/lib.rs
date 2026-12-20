@@ -6,7 +6,9 @@ pub mod crypto_helpers;
 mod moments;
 pub mod moments_account;
 
-pub use cdn_config::{decode_sns_normal_cdn_config, SnsNormalCdnRoute};
+pub use cdn_config::{
+    decode_sns_download_cdn_config, decode_sns_normal_cdn_config, SnsNormalCdnRoute,
+};
 pub use moments::*;
 pub use moments_account::MomentsRpcClient;
 

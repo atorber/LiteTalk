@@ -1,13 +1,13 @@
 //! Display-only rendering of appmsg subtype 19 (Combine and Forward).
-//! Parse each XML layer once; message text is never searched for metadata.
+//! Upstream parses the transcript. iOS additionally projects rich items and scoped media locators.
+use crate::xml_read::optional_child as strict_child;
 use roxmltree::{Document, Node, ParsingOptions};
 use serde::Serialize;
-
-const MAX_XML_BYTES: usize = 1024 * 1024;
+use wechat_protocol::chat_history::{
+    self, ChatHistory, ChatHistoryItem, ChatHistoryUnavailable, MAX_DEPTH, MAX_XML_BYTES,
+    MAX_XML_NODES,
+};
 const MAX_PARSED_BYTES: usize = 2 * MAX_XML_BYTES;
-const MAX_XML_NODES: u32 = 20_000;
-const MAX_ITEMS: usize = 500;
-const MAX_DEPTH: usize = 4;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const TRUNCATED: &str = "\n[Chat History truncated]";
 const UNAVAILABLE: &str = "[Chat History unavailable]";
@@ -73,8 +73,6 @@ fn fallback_title(title: &str) -> String {
 #[derive(Default)]
 struct Renderer {
     output: String,
-    items: usize,
-    parsed_bytes: usize,
     truncated: bool,
 }
 
@@ -104,121 +102,70 @@ impl Renderer {
         }
     }
 
-    /// recorditem and recordxml can contain escaped/CDATA XML or an actual
-    /// recordinfo element. Both forms occur without changing message semantics.
-    fn embedded_record(&mut self, container: Node<'_, '_>, depth: usize) -> bool {
-        if let Some(record) = child(container, "recordinfo") {
-            return self.record(record, depth);
+    fn entries(&mut self, items: &[ChatHistoryItem], depth: usize) {
+        for item in items {
+            if self.truncated {
+                break;
+            }
+            let mut line = String::new();
+            if let Some(sender) = &item.sender_name {
+                line.push_str(sender);
+                line.push_str(": ");
+            }
+            if item.items.is_some() || item.unavailable.is_some() {
+                line.push_str("[Chat History] ");
+            }
+            line.push_str(
+                item.title
+                    .as_deref()
+                    .or(item.text.as_deref())
+                    .unwrap_or("[media]"),
+            );
+            self.line(depth, &line);
+            if let Some(nested) = &item.items {
+                self.entries(nested, depth + 1);
+            } else if let Some(reason) = item.unavailable {
+                self.line(
+                    depth + 1,
+                    match reason {
+                        ChatHistoryUnavailable::DepthLimit => {
+                            "[Nested chat history omitted: depth limit]"
+                        }
+                        _ => "[Nested chat history unavailable]",
+                    },
+                );
+            }
         }
-        let Some(xml) = text(container) else {
-            return false;
-        };
-        if xml.len() > MAX_XML_BYTES || self.parsed_bytes + xml.len() > MAX_PARSED_BYTES {
-            self.truncate();
-            return true;
-        }
-        self.parsed_bytes += xml.len();
-        let Some(document) = parse(&xml) else {
-            return false;
-        };
-        self.record(document.root_element(), depth)
     }
 
-    fn record(&mut self, record: Node<'_, '_>, depth: usize) -> bool {
-        if !record.has_tag_name("recordinfo") || record.tag_name().namespace().is_some() {
-            return false;
+    fn history(&mut self, history: &ChatHistory) {
+        self.entries(&history.items, 0);
+        if history.truncated {
+            self.truncate();
         }
-        let Some(list) = child(record, "datalist") else {
-            return false;
-        };
-        for item in list
-            .children()
-            .filter(|node| node.has_tag_name("dataitem") && node.tag_name().namespace().is_none())
-        {
-            if self.truncated {
-                break;
-            }
-            if self.items == MAX_ITEMS {
-                self.truncate();
-                break;
-            }
-            self.items += 1;
-            let sender = field(item, "sourcename")
-                .or_else(|| field(item, "displayname"))
-                .or_else(|| {
-                    child(item, "dataitemsource").and_then(|source| {
-                        field(source, "sourcename").or_else(|| field(source, "displayname"))
-                    })
-                })
-                .unwrap_or_default();
-            let body = field(item, "datatitle")
-                .or_else(|| field(item, "datadesc"))
-                .unwrap_or_else(|| "[media]".into());
-            let nested = child(item, "recordxml");
-            let body = if nested.is_some() || item.attribute("datatype") == Some("17") {
-                format!("[Chat History] {body}")
-            } else {
-                body
-            };
-            self.line(
-                depth,
-                &if sender.is_empty() {
-                    body
-                } else {
-                    format!("{sender}: {body}")
-                },
-            );
-            if self.truncated {
-                break;
-            }
-            if let Some(nested) = nested {
-                if depth == MAX_DEPTH {
-                    self.line(depth + 1, "[Nested chat history omitted: depth limit]");
-                } else if !self.embedded_record(nested, depth + 1) {
-                    self.line(depth + 1, "[Nested chat history unavailable]");
-                }
-            } else if item.attribute("datatype") == Some("17") {
-                self.line(depth + 1, "[Nested chat history unavailable]");
-            }
-        }
-        true
     }
 }
 
-/// None means this is not a well-formed outer subtype-19 message. Other appmsg
-/// types retain their existing formatting. Missing/invalid records use a title
-/// fallback, not raw XML; missing nested records are labeled explicitly.
-pub fn render(content: &str) -> Option<String> {
-    let document = parse(content)?;
-    let root = document.root_element();
-    if !root.has_tag_name("msg") || root.tag_name().namespace().is_some() {
+fn render_history(content: &str, subtype: i32) -> Option<String> {
+    let card = chat_history::read(content)?;
+    if card.subtype != subtype {
         return None;
     }
-    let app = child(root, "appmsg")?;
-    if field(app, "type")?.parse::<i32>().ok()? != 19 {
-        return None;
-    }
-    let title = field(app, "title").unwrap_or_default();
-    let Some(record) = child(app, "recorditem") else {
-        return Some(fallback_title(&title));
-    };
-    let mut renderer = Renderer {
-        parsed_bytes: content.len(),
-        ..Default::default()
-    };
-    renderer.line(
-        0,
-        &if title.is_empty() {
-            "[Chat History]".into()
+    let Some(history) = card.history else {
+        return Some(if subtype == 40 {
+            unavailable_stub_body(&card.title, card.description.as_deref())
         } else {
-            format!("[Chat History] {title}")
-        },
-    );
-    let valid = renderer.embedded_record(record, 0);
-    if !renderer.truncated && (!valid || renderer.items == 0) {
-        return Some(fallback_title(&title));
-    }
+            fallback_title(&card.title)
+        });
+    };
+    let mut renderer = Renderer::default();
+    renderer.line(0, format!("[Chat History] {}", card.title).trim_end());
+    renderer.history(&history);
     Some(renderer.output)
+}
+
+pub fn render(content: &str) -> Option<String> {
+    render_history(content, 19)
 }
 
 fn unavailable_stub_body(title: &str, description: Option<&str>) -> String {
@@ -254,43 +201,7 @@ fn unavailable_stub_body(title: &str, description: Option<&str>) -> String {
 /// identically to subtype 19; otherwise an explicit unavailable marker is
 /// returned so callers can distinguish an unexpanded card from empty content.
 pub fn render_big_xml(content: &str) -> Option<String> {
-    let document = parse(content)?;
-    let root = document.root_element();
-    if !root.has_tag_name("msg") || root.tag_name().namespace().is_some() {
-        return None;
-    }
-    let app = child(root, "appmsg")?;
-    if field(app, "type")?.parse::<i32>().ok()? != 40 {
-        return None;
-    }
-    let real_inner_type = field(app, "realinnertype").and_then(|v| v.parse::<i32>().ok());
-    let record = child(app, "recorditem");
-    match real_inner_type {
-        Some(19) => {}
-        None if record.is_some() => {}
-        _ => return None,
-    }
-    let title = field(app, "title").unwrap_or_default();
-    let description = field(app, "des");
-    if let Some(record) = record {
-        let mut renderer = Renderer {
-            parsed_bytes: content.len(),
-            ..Default::default()
-        };
-        renderer.line(
-            0,
-            &if title.is_empty() {
-                "[Chat History]".into()
-            } else {
-                format!("[Chat History] {title}")
-            },
-        );
-        let valid = renderer.embedded_record(record, 0);
-        if renderer.truncated || (valid && renderer.items > 0) {
-            return Some(renderer.output);
-        }
-    }
-    Some(unavailable_stub_body(&title, description.as_deref()))
+    render_history(content, 40)
 }
 
 /// Maximum expanded payload supported by the direct attachment protocol.
@@ -370,16 +281,6 @@ pub struct ForwardedStub {
     pub media_id: String,
     /// Nonzero length hint when the stub provides it.
     pub total_length: u32,
-}
-
-fn strict_child<'a, 'i>(parent: Node<'a, 'i>, name: &str) -> Option<Option<Node<'a, 'i>>> {
-    let mut matches = parent
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let Some(first) = matches.next() else {
-        return Some(None);
-    };
-    (first.tag_name().namespace().is_none() && matches.next().is_none()).then_some(Some(first))
 }
 
 fn strict_field(parent: Node<'_, '_>, name: &str) -> Option<Option<String>> {
@@ -462,20 +363,25 @@ fn inspect(content: &str, direct_only: bool) -> Option<ForwardedPreview> {
         },
         _ => return None,
     }
-    let mut renderer = Renderer {
-        parsed_bytes: content.len(),
-        ..Default::default()
-    };
-    let valid = record.is_some_and(|node| renderer.embedded_record(node, 0));
+    let mut renderer = Renderer::default();
     let mut items = Vec::new();
     if let Some(node) = record {
-        let mut collector = ItemCollector {
-            total_items: 0,
-            parsed_bytes: content.len(),
-        };
-        collector.collect_embedded(node, 0, "", &mut items);
+        let card = if root.has_tag_name("appmsg") {
+            chat_history::read(&format!("<msg>{content}</msg>"))
+        } else {
+            chat_history::read(content)
+        }?;
+        if let Some(history) = card.history {
+            renderer.history(&history);
+            // The same upstream tree owns the transcript, UI paths and media eligibility.
+            // Read only supplementary mobile fields from the matching XML nodes.
+            ItemCollector {
+                parsed_bytes: content.len(),
+            }
+            .collect_embedded(node, &history.items, 0, &mut items);
+        }
     }
-    let has_entries = renderer.truncated || (valid && renderer.items > 0);
+    let has_entries = !renderer.output.is_empty();
     let transcript = has_entries
         .then(|| {
             let bytes = renderer
@@ -501,7 +407,6 @@ fn inspect(content: &str, direct_only: bool) -> Option<ForwardedPreview> {
 }
 
 struct ItemCollector {
-    total_items: usize,
     parsed_bytes: usize,
 }
 
@@ -521,10 +426,8 @@ fn safe_https_url(raw: Option<String>) -> Option<String> {
 fn clean_sender_id(raw: Option<String>) -> Option<String> {
     let raw = raw?;
     let trimmed = raw.trim();
-    (!trimmed.is_empty()
-        && trimmed.len() <= 256
-        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()))
-    .then(|| trimmed.to_owned())
+    wechat_protocol::ordinary_identity(trimmed).ok()?;
+    Some(trimmed.to_owned())
 }
 
 fn parse_u64_field(node: Node<'_, '_>, name: &str) -> Option<u64> {
@@ -535,12 +438,12 @@ impl ItemCollector {
     fn collect_embedded(
         &mut self,
         container: Node<'_, '_>,
+        listed: &[ChatHistoryItem],
         depth: usize,
-        prefix: &str,
         out: &mut Vec<ForwardedItem>,
     ) {
         if let Some(record) = child(container, "recordinfo") {
-            self.collect_record(record, depth, prefix, out);
+            self.collect_record(record, listed, depth, out);
             return;
         }
         let Some(xml) = text(container) else {
@@ -551,15 +454,15 @@ impl ItemCollector {
         }
         self.parsed_bytes += xml.len();
         if let Some(doc) = parse(&xml) {
-            self.collect_record(doc.root_element(), depth, prefix, out);
+            self.collect_record(doc.root_element(), listed, depth, out);
         }
     }
 
     fn collect_record(
         &mut self,
         record: Node<'_, '_>,
+        listed: &[ChatHistoryItem],
         depth: usize,
-        prefix: &str,
         out: &mut Vec<ForwardedItem>,
     ) {
         if !record.has_tag_name("recordinfo") || record.tag_name().namespace().is_some() {
@@ -568,54 +471,46 @@ impl ItemCollector {
         let Some(list) = child(record, "datalist") else {
             return;
         };
-        for (idx, item) in list
+        let nodes = list
             .children()
-            .filter(|n| n.has_tag_name("dataitem") && n.tag_name().namespace().is_none())
-            .enumerate()
-        {
-            if self.total_items >= MAX_ITEMS {
-                break;
-            }
-            self.total_items += 1;
-            let path = if prefix.is_empty() {
-                idx.to_string()
-            } else {
-                format!("{prefix}.{idx}")
-            };
-            let data_type = item
-                .attribute("datatype")
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .unwrap_or(1);
+            .filter(|n| n.has_tag_name("dataitem") && n.tag_name().namespace().is_none());
+        for (entry, item) in listed.iter().zip(nodes) {
+            let path = entry.id.replace('_', ".");
+            let data_type = entry.data_type.unwrap_or(1);
             let source_node = child(item, "dataitemsource");
-            let sender_name = field(item, "sourcename")
-                .or_else(|| field(item, "displayname"))
-                .or_else(|| {
-                    source_node
-                        .and_then(|s| field(s, "sourcename").or_else(|| field(s, "displayname")))
-                });
-            let sender_id = clean_sender_id(source_node.and_then(|s| {
-                field(s, "realchatname")
-                    .or_else(|| field(s, "fromusr"))
-                    .or_else(|| field(s, "username"))
+            let sender_name = entry.sender_name.clone();
+            let sender_id = clean_sender_id(entry.sender_id.clone().or_else(|| {
+                source_node.and_then(|s| field(s, "fromusr").or_else(|| field(s, "username")))
             }));
             let sender_avatar_url = safe_https_url(
                 field(item, "sourceheadurl")
                     .or_else(|| source_node.and_then(|s| field(s, "sourceheadurl")))
                     .filter(|u| u.starts_with("https://")),
             );
-            let timestamp_text = field(item, "sourcetime");
-            let timestamp_epoch = parse_u64_field(item, "srcMsgCreateTime")
-                .or_else(|| source_node.and_then(|s| parse_u64_field(s, "createTime")))
-                .map(|v| if v > 10_000_000_000 { v / 1000 } else { v });
-            let title = field(item, "datatitle").map(|v| utf8_prefix(&v, 4096).to_owned());
-            let desc = field(item, "datadesc").map(|v| utf8_prefix(&v, 8192).to_owned());
-            let file_ext = field(item, "datafmt");
-            let file_size = parse_u64_field(item, "datasize");
-            let link_url = safe_https_url(
+            let timestamp_text = entry.sent_at_text.clone();
+            let timestamp_epoch = entry
+                .sent_at_unix
+                .and_then(|v| u64::try_from(v).ok())
+                .or_else(|| {
+                    parse_u64_field(item, "srcMsgCreateTime")
+                        .or_else(|| source_node.and_then(|s| parse_u64_field(s, "createTime")))
+                        .map(|v| if v > 10_000_000_000 { v / 1000 } else { v })
+                });
+            let title = entry
+                .title
+                .as_deref()
+                .map(|v| utf8_prefix(v, 4096).to_owned());
+            let desc = entry
+                .text
+                .as_deref()
+                .map(|v| utf8_prefix(v, 8192).to_owned());
+            let file_ext = entry.file_extension.clone();
+            let file_size = entry.advertised_byte_length.filter(|v| *v > 0);
+            let link_url = safe_https_url(entry.url.clone().or_else(|| {
                 child(item, "weburlitem")
                     .and_then(|w| field(w, "link"))
-                    .or_else(|| field(item, "streamweburl")),
-            );
+                    .or_else(|| field(item, "streamweburl"))
+            }));
             let has_media = (field(item, "cdndataurl").is_some()
                 && field(item, "cdndatakey").is_some())
                 || (field(item, "tpdataurl").is_some() && field(item, "tpaeskey").is_some());
@@ -626,10 +521,10 @@ impl ItemCollector {
                         || field(item, "tpaeskey").is_some()));
 
             let mut nested_items = Vec::new();
-            if depth < MAX_DEPTH {
-                if let Some(nested) = child(item, "recordxml") {
-                    self.collect_embedded(nested, depth + 1, &path, &mut nested_items);
-                }
+            if let (Some(children), Some(nested)) =
+                (entry.items.as_deref(), child(item, "recordxml"))
+            {
+                self.collect_embedded(nested, children, depth + 1, &mut nested_items);
             }
             out.push(ForwardedItem {
                 path,
@@ -653,18 +548,76 @@ impl ItemCollector {
     }
 }
 
-/// Extract a media locator for the item at `item_path` (e.g. `"0"` or `"2.1"`).
+/// Normalize only the mobile envelope and dotted iOS item path. The upstream
+/// walker decides which listed item is addressable, including nested histories.
+pub fn media_locators(content: &str, item_path: &str) -> Vec<ForwardedMediaLocator> {
+    let Some((item, media)) = item_media(content, item_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(2);
+    let mut push =
+        |is_thumb, file_id: Option<String>, aes_key, tp_url: Option<String>, expected_bytes| {
+            if file_id.is_some() || tp_url.is_some() {
+                out.push(ForwardedMediaLocator {
+                    data_type: item.data_type.unwrap_or(1),
+                    file_id,
+                    aes_key,
+                    tp_url,
+                    expected_bytes,
+                    is_thumb,
+                    tp_auth_key: media.tp_auth_key.clone(),
+                    file_ext: item.file_extension.clone(),
+                    title: item.title.clone(),
+                });
+            }
+        };
+    push(
+        true,
+        media.thumb_url,
+        media
+            .thumb_key
+            .or_else(|| media.data_key.clone())
+            .or(media.tp_thumb_key)
+            .or_else(|| media.tp_data_key.clone()),
+        media.tp_thumb_url,
+        media.thumb_size,
+    );
+    push(
+        false,
+        media.data_url,
+        media.data_key.or(media.tp_data_key),
+        media.tp_data_url,
+        media.data_size,
+    );
+    out
+}
+
 pub fn media_locator(
     content: &str,
     item_path: &str,
     thumbnail: bool,
 ) -> Option<ForwardedMediaLocator> {
-    let indices: Vec<usize> = item_path
-        .split('.')
-        .map(|part| part.parse::<usize>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    if indices.is_empty() || indices.len() > MAX_DEPTH + 1 {
+    media_locators(content, item_path)
+        .into_iter()
+        .find(|m| m.is_thumb == thumbnail)
+}
+
+fn item_media(
+    content: &str,
+    item_path: &str,
+) -> Option<(ChatHistoryItem, chat_history::ItemMedia)> {
+    if content.len() > MAX_XML_BYTES || item_path.len() > (MAX_DEPTH + 1) * 21 {
         return None;
+    }
+    let mut path = String::new();
+    for (depth, part) in item_path.split('.').enumerate() {
+        if depth > MAX_DEPTH || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if depth != 0 {
+            path.push('_');
+        }
+        path.push_str(&part.parse::<usize>().ok()?.to_string());
     }
     let mut trimmed = content.trim_start_matches('\u{feff}').trim_start();
     if let Some(rest) = trimmed
@@ -678,113 +631,37 @@ pub fn media_locator(
     }
     let doc = parse(trimmed)?;
     let root = doc.root_element();
-    if root.tag_name().name() == "recordinfo" {
-        return find_locator_in_record(root, &indices, thumbnail, trimmed.len());
-    }
-    let app = match root.tag_name().name() {
-        "msg" => strict_child(root, "appmsg")??,
-        "appmsg" => root,
-        _ => return None,
-    };
-    let record = strict_child(app, "recorditem")??;
-    find_locator_in_container(record, &indices, thumbnail, trimmed.len())
-}
-
-/// Extract both thumbnail and full media locators (deduplicated) for `item_path`.
-pub fn media_locators(content: &str, item_path: &str) -> Vec<ForwardedMediaLocator> {
-    let mut out = Vec::new();
-    if let Some(thumb) = media_locator(content, item_path, true) {
-        out.push(thumb);
-    }
-    if let Some(full) = media_locator(content, item_path, false) {
-        out.push(full);
-    }
-    out
-}
-
-fn find_locator_in_container(
-    container: Node<'_, '_>,
-    indices: &[usize],
-    thumbnail: bool,
-    parsed_bytes: usize,
-) -> Option<ForwardedMediaLocator> {
-    if let Some(record) = child(container, "recordinfo") {
-        return find_locator_in_record(record, indices, thumbnail, parsed_bytes);
-    }
-    let xml = text(container)?;
-    if xml.len() > MAX_XML_BYTES || parsed_bytes + xml.len() > MAX_PARSED_BYTES {
+    if root.tag_name().namespace().is_some() {
         return None;
     }
-    let doc = parse(&xml)?;
-    find_locator_in_record(
-        doc.root_element(),
-        indices,
-        thumbnail,
-        parsed_bytes + xml.len(),
-    )
-}
-
-fn find_locator_in_record(
-    record: Node<'_, '_>,
-    indices: &[usize],
-    thumbnail: bool,
-    parsed_bytes: usize,
-) -> Option<ForwardedMediaLocator> {
-    if !record.has_tag_name("recordinfo") || record.tag_name().namespace().is_some() {
-        return None;
-    }
-    let list = child(record, "datalist")?;
-    let target_idx = *indices.first()?;
-    let item = list
-        .children()
-        .filter(|n| n.has_tag_name("dataitem") && n.tag_name().namespace().is_none())
-        .nth(target_idx)?;
-    if indices.len() > 1 {
-        let nested = child(item, "recordxml")?;
-        return find_locator_in_container(nested, &indices[1..], thumbnail, parsed_bytes);
-    }
-    let data_type = item
-        .attribute("datatype")
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(1);
-    let (file_id, aes_key, tp_url, tp_auth_key, expected_bytes) = if thumbnail {
-        (
-            field(item, "cdnthumburl"),
-            field(item, "cdnthumbkey").or_else(|| field(item, "cdndatakey")),
-            field(item, "tpthumburl"),
-            field(item, "tpauthkey"),
-            parse_u64_field(item, "thumbsize"),
-        )
-    } else {
-        (
-            field(item, "cdndataurl"),
-            field(item, "cdndatakey"),
-            field(item, "tpdataurl"),
-            field(item, "tpauthkey"),
-            parse_u64_field(item, "datasize"),
-        )
-    };
-    let aes_key = aes_key.or_else(|| {
-        if thumbnail {
-            field(item, "tpthumbaeskey").or_else(|| field(item, "tpaeskey"))
-        } else {
-            field(item, "tpaeskey")
+    let mut normalized = std::borrow::Cow::Borrowed(trimmed);
+    match root.tag_name().name() {
+        "recordinfo" => {
+            normalized = format!(
+                "<msg><appmsg><type>19</type><recorditem>{trimmed}</recorditem></appmsg></msg>"
+            )
+            .into();
         }
-    });
-    if file_id.is_none() && tp_url.is_none() {
-        return None;
+        "msg" | "appmsg" => {
+            let app = if root.has_tag_name("msg") {
+                strict_child(root, "appmsg")??
+            } else {
+                root
+            };
+            let record = strict_child(app, "recorditem")??;
+            if strict_child(app, "type")?.is_none() {
+                // Expanded BigXml can omit its outer type.
+                normalized
+                    .to_mut()
+                    .insert_str(record.range().start, "<type>19</type>");
+            }
+            if root.has_tag_name("appmsg") {
+                normalized = format!("<msg>{normalized}</msg>").into();
+            }
+        }
+        _ => return None,
     }
-    Some(ForwardedMediaLocator {
-        data_type,
-        file_id,
-        aes_key,
-        tp_url,
-        tp_auth_key,
-        expected_bytes,
-        file_ext: field(item, "datafmt"),
-        title: field(item, "datatitle"),
-        is_thumb: thumbnail,
-    })
+    chat_history::item_media(&normalized, &path)
 }
 
 /// Inspect a full received message after the caller strips its verified group

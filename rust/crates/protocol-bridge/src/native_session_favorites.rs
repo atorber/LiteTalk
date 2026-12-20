@@ -15,13 +15,28 @@ use wechat_protocol::favorites::{
 #[path = "native_session_favorite_content.rs"]
 mod content;
 
+#[path = "favorite_assets.rs"]
+pub(crate) mod assets;
+
+#[path = "favorite_notes.rs"]
+pub(crate) mod notes;
+
+#[path = "favorite_tags.rs"]
+pub(crate) mod tags;
+
 // One same-session witness. The exact uploaded declaration (including its
 // receipts) never crosses FFI or goes into the on-disk pending journal.
+enum FavoriteWitness {
+    Inline(Arc<Write>),
+    Note(Box<wechat_protocol::favorites::FavoriteRichNoteItem>),
+    Chat(Box<wechat_protocol::favorites::FavoriteChatItem>),
+}
+
 pub(super) struct PendingFavoriteReadback {
     operation: String,
     owner: String,
     id: u32,
-    declaration: Arc<Write>,
+    declaration: FavoriteWitness,
     acknowledged_at: std::time::Instant,
 }
 
@@ -35,9 +50,14 @@ impl PendingFavoriteReadback {
             && self.operation == operation
             && self.owner == owner
             && detail.sequence != 0
-            && self
-                .declaration
-                .matches_inline_readback(detail, self.id, owner)
+            && detail.id == self.id
+            && match &self.declaration {
+                FavoriteWitness::Inline(value) => {
+                    value.matches_inline_readback(detail, self.id, owner)
+                }
+                FavoriteWitness::Note(item) => notes::matches_note(detail, item),
+                FavoriteWitness::Chat(item) => notes::matches_chat(detail, item),
+            }
     }
 }
 
@@ -70,6 +90,7 @@ pub(crate) struct CloudFavoriteWrite {
     pub(crate) media_kind: Option<String>,
     pub(crate) packet: Option<String>,
     pub(crate) seconds: Option<u32>,
+    touch: Option<notes::Touch>,
     targets: Option<Vec<CloudFavoriteMutationTarget>>,
 }
 
@@ -158,6 +179,13 @@ fn favorite_save_rejection_code(error: &anyhow::Error) -> Option<i32> {
             reason.service == wechat_ext_rpc::ExtensionService::Favorites && reason.code != 0
         })
         .map(|reason| reason.code)
+        .or_else(|| {
+            wechat_protocol::ServiceRejected::find(error)
+                .filter(|reason| {
+                    reason.service == wechat_protocol::Service::Favorites && reason.code != 0
+                })
+                .map(|reason| reason.code)
+        })
 }
 
 fn inline_save_issue(
@@ -174,7 +202,9 @@ fn inline_save_issue(
         }
         Err(error) if !error.is::<NativeRequestNotSubmitted>() => {
             Some(match favorite_save_rejection_code(error) {
-                Some(-399) => InlineSaveIssue::RegistrationResourcesRefused,
+                Some(wechat_protocol::favorites::ADD_MISSING_FILES) => {
+                    InlineSaveIssue::RegistrationResourcesRefused
+                }
                 Some(_) => InlineSaveIssue::RegistrationRefused,
                 None => InlineSaveIssue::RegistrationUnconfirmed,
             })
@@ -229,7 +259,7 @@ impl NativeSession {
         result: &anyhow::Result<NoteRegistration>,
         declaration: Arc<Write>,
     ) {
-        let Ok(pending) = self.favorite_save_readback.get_mut() else {
+        let Ok(mut pending) = self.favorite_save_readback.lock() else {
             return;
         };
         // Replacing or clearing the one slot does not touch the write fence.
@@ -239,7 +269,7 @@ impl NativeSession {
                     operation,
                     owner: self.expected_account.clone(),
                     id: *id,
-                    declaration,
+                    declaration: FavoriteWitness::Inline(declaration),
                     acknowledged_at: std::time::Instant::now(),
                 })
             }
@@ -266,7 +296,16 @@ impl NativeSession {
         if body.is_empty() && !detail.deleted {
             body = content::preview_text(&detail.content);
         }
-        let tags = (!detail.deleted).then_some(tags).flatten();
+        let mut tags = (!detail.deleted).then_some(tags).flatten();
+        let editable_tags =
+            tags.is_some() && wechat_ext_favorites::exact_batch_tags(&detail.content) == tags;
+        if tags::uses_ids(&detail) {
+            tags = self
+                .read_catalog(None, false, current.clone())
+                .await
+                .ok()
+                .and_then(|c| c.names(&detail));
+        }
         let editable = !detail.deleted && plain_edit_shape(&detail.content, expected).is_some();
         let editable_link =
             !detail.deleted && content::link_edit(&detail.content, expected).is_some();
@@ -299,7 +338,8 @@ impl NativeSession {
                 "id": id, "sequence":detail.sequence, "deleted":detail.deleted,
                 "title": if detail.deleted { "" } else { &title },
                 "body": if detail.deleted { "" } else { &body },
-                "tags": tags, "editableText": editable, "editableLink": editable_link, "rich": {"link": link},
+                "tags": tags, "editableTags": editable_tags, "editableText": editable, "editableLink": editable_link,
+                "rich": assets::detail_view(&detail, link, expected),
                 "verifiedFavoriteSaveOperation": verified_favorite_save,
             }
         }))
@@ -331,11 +371,21 @@ impl NativeSession {
             return Err(SessionError::Terminal);
         }
         let mut items: BTreeMap<_, _> = items.into_iter().map(|item| (item.id, item)).collect();
+        let mut labels = self.project_catalog(&items, current.clone()).await;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
         let entries = targets
             .iter()
             .map(|target| {
                 let item = items.remove(&target.id).ok_or(SessionError::InvalidPage)?;
-                Ok(tag_index_entry(target, &item))
+                let mut entry = tag_index_entry(target, &item);
+                if entry["inspected"] == true {
+                    if let Some(names) = labels.remove(&target.id) {
+                        entry["tags"] = serde_json::json!(names);
+                    }
+                }
+                Ok(entry)
             })
             .collect::<Result<Vec<_>, SessionError>>()?;
         Ok(serde_json::json!({
@@ -344,7 +394,7 @@ impl NativeSession {
         }))
     }
 
-    async fn fresh_favorite(
+    pub(crate) async fn fresh_favorite(
         &self,
         id: u32,
         current: impl Fn() -> bool + Send + 'static,
@@ -389,6 +439,84 @@ impl NativeSession {
             || self.favorites_writes.contains(&command.operation)
         {
             return Ok(reply("not_submitted", None));
+        }
+        if command.kind == "touch_chat" || command.touch.is_some() {
+            let (Some(touch), Some(id), Some(sequence)) =
+                (command.touch, command.id, command.sequence)
+            else {
+                return Ok(reply("not_submitted", None));
+            };
+            if command.kind != "touch_chat"
+                || command.targets.is_some()
+                || command.tags.is_some()
+                || command.title.is_some()
+                || command.address.is_some()
+                || command.text.is_some()
+                || id == 0
+                || sequence == 0
+                || sequence == u32::MAX
+            {
+                return Ok(reply("not_submitted", None));
+            }
+            let Ok(before) = self.fresh_favorite(id, current.clone()).await else {
+                return Ok(reply("not_submitted", None));
+            };
+            let Ok(now) = wechat_protocol::wire::unix_time() else {
+                return Ok(reply("not_submitted", None));
+            };
+            if !current()
+                || before.updated >= now
+                || !touch.matches(&before, expected, id, sequence)
+                || !self.favorites_writes.insert(command.operation)
+            {
+                return Ok(reply("not_submitted", None));
+            }
+            let handed_off = AtomicBool::new(false);
+            let result = self
+                .rpc
+                .run_guarded(
+                    || {
+                        anyhow::ensure!(
+                            current() && !handed_off.swap(true, Ordering::AcqRel),
+                            "refresh scope ended"
+                        );
+                        Ok(())
+                    },
+                    |client| async move { client.favorites_touch(id, now).await },
+                )
+                .await;
+            let Ok(ack) = result else {
+                return Ok(reply(
+                    if handed_off.load(Ordering::Acquire) {
+                        "needs_review"
+                    } else {
+                        "not_submitted"
+                    },
+                    None,
+                ));
+            };
+            if ack.ret != 0 {
+                return Ok(reply("rejected", None));
+            }
+            let update_time = if ack.update_time > 0 {
+                ack.update_time
+            } else {
+                now
+            };
+            let result = self.fresh_favorite(id, current.clone()).await;
+            let verified = result.is_ok_and(|row| {
+                current()
+                    && row.sequence > sequence
+                    && row.sequence >= ack.update_seq
+                    && row.updated == update_time
+                    && row.updated > before.updated
+                    && touch.matches(&row, expected, id, row.sequence)
+            });
+            return Ok(if verified {
+                reply("accepted", Some(id))
+            } else {
+                reply("needs_review", None)
+            });
         }
         if command.kind == "delete_batch" {
             let Some(targets) = delete_batch_targets(&command) else {
@@ -543,7 +671,7 @@ impl NativeSession {
                 match (kind, text, tags, title, address) {
                     ("delete", None, None, None, None) => Write::Delete { id },
                     ("tags", None, Some(tags), None, None) => {
-                        let existing = detail_fields(&detail.content).and_then(|(_, _, v)| v);
+                        let existing = wechat_ext_favorites::exact_batch_tags(&detail.content);
                         if existing.as_ref().is_none_or(|v| v == &tags) {
                             return Ok(reply("not_submitted", None));
                         }
@@ -905,6 +1033,7 @@ impl NativeSession {
         &self,
         expected: &str,
         cursor: &str,
+        include_quota: bool,
         allowed: Arc<AtomicBool>,
         scope: Arc<AtomicBool>,
         scene_scope: Arc<AtomicBool>,
@@ -958,17 +1087,54 @@ impl NativeSession {
         if !current() {
             return Err(SessionError::Terminal);
         }
+        let mut labels = self.project_catalog(&details, current.clone()).await;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
         let changes: Vec<_> = page
             .changes
             .into_iter()
             .map(|change| {
                 let detail = details.remove(&change.id);
-                project(change, detail)
+                let names = labels.remove(&change.id);
+                let mut row = project(change, detail)?;
+                if let Some(names) = names {
+                    if row["tagIndexed"] == true {
+                        row["tags"] = serde_json::json!(names);
+                        row["tagIndexed"] = serde_json::json!(names.is_some().then_some(true));
+                    }
+                }
+                Ok::<_, SessionError>(row)
             })
             .collect::<Result<_, _>>()?;
+        // Fetch quota at most once per sync, not once per page. Missing
+        // counters must not discard an otherwise valid delta/cursor.
+        let quota = if include_quota && current() {
+            self.rpc
+                .run_guarded(
+                    || {
+                        anyhow::ensure!(current(), "Favorite info scope ended");
+                        Ok(())
+                    },
+                    |client| async move { client.favorites_info().await },
+                )
+                .await
+                .ok()
+                .filter(|info| {
+                    info.total_bytes > 0
+                        && info.total_bytes <= i64::MAX as u64
+                        && info.used_bytes <= i64::MAX as u64
+                })
+                .map(|info| serde_json::json!({"used":info.used_bytes, "total":info.total_bytes}))
+        } else {
+            None
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
         let reply = serde_json::json!({
             "kind": "cloud_favorites_page", "account": self.expected_account, "cloudFavoritesPage": {
-                "key": STANDARD.encode(page.next_key), "more": page.more, "changes": changes,
+                "key": STANDARD.encode(page.next_key), "more": page.more, "changes": changes, "quota": quota,
             }
         });
         Ok(reply)
@@ -1319,6 +1485,7 @@ fn project(change: Change, detail: Option<Detail>) -> Result<serde_json::Value, 
         "deleted": detail.deleted,
         "title": title,
         "preview": preview,
+        "mediaSummary": assets::list_metadata(&detail,change.kind),
         "tags": tags,
         "tagIndexed": inspected.then_some(true),
         "createdAt": created_at,

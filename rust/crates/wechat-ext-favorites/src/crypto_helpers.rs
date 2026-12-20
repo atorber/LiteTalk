@@ -1,59 +1,28 @@
 //! Local pure-Rust crypto helpers for Favorites (avoiding private
 //! `wechat-protocol` internals).
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, KeyInit};
 use anyhow::{bail, ensure, Result};
 use md5::{Digest, Md5};
-use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
+pub use wechat_ext_moments::crypto_helpers::{
+    aes_128_ecb_encrypt, aes_128_ecb_encrypt_no_pad, sha256_array,
+};
+
 pub fn md5_array(input: &[u8]) -> [u8; 16] {
-    Md5::digest(input).into()
-}
-
-#[allow(dead_code)]
-pub fn md5(input: &[u8]) -> Vec<u8> {
-    Md5::digest(input).to_vec()
-}
-
-pub fn sha256_array(input: &[u8]) -> [u8; 32] {
-    Sha256::digest(input).into()
+    wechat_protocol::crypto::md5(input)
+        .try_into()
+        .expect("MD5 digest length")
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-pub fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut out = [0u8; N];
-    getrandom::fill(&mut out).map_err(|_| anyhow::anyhow!("rng_failed"))?;
-    Ok(out)
-}
+pub use wechat_protocol::crypto::random;
 
-pub fn aes_128_ecb_encrypt(key: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-    let cipher =
-        aes::Aes128::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid_aes_ecb_key"))?;
-    let pad = 16 - (plain.len() % 16);
-    let mut out = Vec::with_capacity(plain.len() + pad);
-    out.extend_from_slice(plain);
-    out.resize(plain.len() + pad, pad as u8);
-    for chunk in out.as_chunks_mut::<16>().0 {
-        cipher.encrypt_block(aes::Block::from_mut_slice(chunk));
-    }
-    Ok(out)
-}
-
-pub fn aes_128_ecb_encrypt_no_pad(key: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-    ensure!(plain.len().is_multiple_of(16), "invalid_aes_ecb_block");
-    let cipher =
-        aes::Aes128::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid_aes_ecb_key"))?;
-    let mut out = plain.to_vec();
-    for chunk in out.as_chunks_mut::<16>().0 {
-        cipher.encrypt_block(aes::Block::from_mut_slice(chunk));
-    }
-    Ok(out)
-}
-
+// The upstream streaming digest and decryptor are crate-private.
 pub struct Md5Hasher(Md5);
 
 impl Md5Hasher {

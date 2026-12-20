@@ -43,6 +43,20 @@ private final class PictureDriver: PictureSubmissionDriver {
 @MainActor
 @main
 private enum PictureChecks {
+    private static func checkTallScreenshots() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        for height in [20_000, 32_768, 32_769] {
+            let context = CGContext(data: nil, width: 128, height: height, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            let target = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(target, context.makeImage()!, nil)
+            precondition(CGImageDestinationFinalize(target))
+            precondition(((try? PickedPhoto.importImage(url)) != nil) == (height <= PickedPhoto.stillEdge))
+            precondition(((try? PickedOriginalPhoto.importImage(url)) != nil) == (height <= PickedPhoto.stillEdge))
+        }
+    }
+
     static func main() async throws {
         if CommandLine.arguments.contains("--retry-only") {
             try await checksRetry()
@@ -52,6 +66,11 @@ private enum PictureChecks {
             let jpeg = try RustSync.result(maximum: 1024 * 1024, copy: xm_demo_picture)
             try checksVerifiedOriginalExport(jpeg)
             print("Original picture staging passed: announced and unannounced bounds, validated byte count, and unchanged export.")
+            return
+        }
+        try checkTallScreenshots()
+        if CommandLine.arguments.contains("--tall-only") {
+            print("Long screenshot picker limits passed for compressed and original JPEG.")
             return
         }
         let disk = PictureDisk()

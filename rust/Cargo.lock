@@ -1309,6 +1309,9 @@ name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+dependencies = [
+ "getrandom 0.2.17",
+]
 
 [[package]]
 name = "rand_core"
@@ -2023,8 +2026,6 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "image",
- "md-5",
- "quick-xml",
  "roxmltree",
  "serde",
  "serde_json",
@@ -2044,24 +2045,39 @@ dependencies = [
  "aes",
  "anyhow",
  "base64 0.22.1",
- "getrandom 0.4.3",
  "hex",
  "image",
  "md-5",
- "quick-xml",
  "roxmltree",
  "serde",
- "serde_json",
- "sha2",
  "subtle",
- "tokio",
- "url",
  "wechat-ext-compat",
  "wechat-ext-moments",
  "wechat-ext-rpc",
  "wechat-media",
  "wechat-protocol",
  "zeroize",
+]
+
+[[package]]
+name = "wechat-ext-miniprogram"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "base64 0.22.1",
+ "cbc",
+ "flate2",
+ "hex",
+ "reqwest",
+ "ring",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "wechat-ext-rpc",
+ "wechat-protocol",
 ]
 
 [[package]]
@@ -2072,16 +2088,12 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "cbc",
- "flate2",
- "getrandom 0.4.3",
  "hex",
- "quick-xml",
  "rand_core 0.6.4",
  "roxmltree",
  "rsa",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "url",
  "wechat-ext-compat",
@@ -2096,11 +2108,13 @@ name = "wechat-ext-payments"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "md-5",
+ "des",
+ "hex",
  "serde",
  "serde_json",
  "wechat-ext-rpc",
  "wechat-protocol",
+ "zeroize",
 ]
 
 [[package]]
@@ -2108,7 +2122,9 @@ name = "wechat-ext-rpc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "tokio",
+ "hex",
+ "subtle",
+ "url",
  "wechat-protocol",
 ]
 
@@ -2303,13 +2319,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
- "tokio-rustls",
  "url",
- "webpki-roots",
  "wechat-calls",
  "wechat-ext-compat",
  "wechat-ext-favorites",
+ "wechat-ext-miniprogram",
  "wechat-ext-moments",
  "wechat-ext-payments",
  "wechat-ext-rpc",

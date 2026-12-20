@@ -29,6 +29,7 @@ mod call_signaling;
 mod call_video;
 mod call_voice;
 mod channels_playback;
+mod chat_migration;
 mod combine_send;
 mod contact_changes;
 mod contact_guard;
@@ -52,6 +53,8 @@ mod group_creation;
 mod group_management;
 mod guarded_client;
 mod message_projection;
+mod miniprogram_card;
+mod mobile_features;
 mod moments;
 mod moments_media;
 pub mod native_session;
@@ -66,6 +69,7 @@ mod sticker_maker;
 mod stickers;
 pub mod text_send;
 mod thread_preferences;
+mod typing;
 mod videos;
 mod voices;
 
@@ -80,7 +84,11 @@ const DEMO_ACCOUNT: &str = "demo_self";
 const MAX_PACKET: usize = 256 * 1024;
 const MAX_CURSOR: usize = 4096;
 const MAX_ACCOUNT: usize = 512;
-const MAX_COMMANDS: usize = 256;
+// Deferred repair is a separate, smaller ABI. A live server page is atomic:
+// never truncate commands to fit the repair window.
+const MAX_REPAIR_COMMANDS: usize = 256;
+const MAX_SYNC_COMMANDS: usize = 1024;
+const LARGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 fn fixture_message(from: &str, to: &str, body: &str, id: u64, timestamp: u32) -> Vec<u8> {
     fixture_message_kind(from, to, body, id, timestamp, 1)
@@ -300,18 +308,39 @@ fn decode_page(packet: &[u8], prior: &[u8], account: &str) -> Option<Vec<u8>> {
 }
 
 fn project_batch(batch: wire::SyncBatch, account: &str) -> Option<Vec<u8>> {
-    project_batch_with_calls(batch, account, |_| Vec::new())
+    project_batch_with_calls(batch, account, |_| Vec::new()).ok()
 }
 
 fn project_batch_with_calls(
     batch: wire::SyncBatch,
     account: &str,
     call_events: impl FnOnce(&wire::SyncBatch) -> Vec<call_notifications::Event>,
-) -> Option<Vec<u8>> {
-    if batch.commands.len() > MAX_COMMANDS || batch.cursor.len() > MAX_CURSOR {
-        return None;
+) -> Result<Vec<u8>, &'static str> {
+    if batch.commands.len() > MAX_SYNC_COMMANDS {
+        return Err("sync_count");
+    }
+    if batch.cursor.len() > MAX_CURSOR {
+        return Err("sync_cursor_size");
+    }
+    if batch.commands.len() > MAX_REPAIR_COMMANDS
+        && batch.commands.iter().map(|cmd| cmd.payload.len()).sum::<usize>() > LARGE_PAGE_BYTES
+    {
+        return Err("sync_size");
     }
     let call_events = call_events(&batch);
+    let moments_pending = batch.requests_moments_sync();
+    let open_im_pending = batch.flags & wechat_protocol::openim::OPENIM_SELECTOR != 0;
+    // Retain the identity of the authenticated page and the original command
+    // ordinals. Aggregated sets alone cannot identify a replay after a rejoin.
+    let directory_digest = if batch
+        .commands
+        .iter()
+        .any(|cmd| matches!(sync_kind(cmd.id), SyncKind::Removal | SyncKind::Contact))
+    {
+        Some(contact_changes::batch_digest(&batch).ok_or("sync_encode")?)
+    } else {
+        None
+    };
     let (
         messages,
         recalls,
@@ -319,21 +348,68 @@ fn project_batch_with_calls(
         quote_blocked,
         friend_requests,
         contact_removals,
+        group_departures,
+        moment_read,
         read_cutoffs,
-        roster_versions,
-        announcement_versions,
+        contact_hints,
         sticker_library_changed,
         payment_updates,
+        read_controls,
+        recall_offsets,
+        migration_events,
+        own_profile_updates,
     ) = project_commands(batch.commands, account)?;
     serde_json::to_vec(&json!({
         "cursor": batch.cursor, "hasMore": batch.continuation,
-        "messages": messages, "recalls": recalls, "deferred": deferred, "quoteBlockedThreads": quote_blocked,
+        "momentsPending": moments_pending, "openIMSyncPending": open_im_pending,
+        "messages": messages, "recalls": recalls, "recallOffsets": recall_offsets,
+        "deferred": deferred, "quoteBlockedThreads": quote_blocked,
         "friendRequests":friend_requests, "contactRemovals":contact_removals, "readCutoffs":read_cutoffs,
-        "callEvents":call_events, "rosterVersions":roster_versions,
-        "announcementVersions":announcement_versions, "stickerLibraryChanged":sticker_library_changed,
-        "paymentUpdates":payment_updates
+        "groupDepartures":group_departures,"momentNoticesRead": moment_read,
+        "directoryDigest":directory_digest, "directoryEvents":contact_hints.directory_events,
+        "callEvents":call_events, "migrationEvents":migration_events,
+        "ownProfileUpdates":own_profile_updates,
+        "rosterVersions":contact_hints.rosters,
+        "announcementVersions":contact_hints.announcements, "contactHints":contact_hints.peers,
+        "pinUpdates":contact_hints.pin_updates, "muteUpdates":contact_hints.mute_updates,
+        "groupSavedUpdates":contact_hints.group_saved_updates,
+        "stickerLibraryChanged":sticker_library_changed,
+        "paymentUpdates":payment_updates, "readControls":read_controls
     }))
-    .ok()
+    .map_err(|_| "sync_encode")
+}
+
+/// Native NewSync dispatch. Keep raw, unprojected commands, including
+/// the explicit ignore (23); it is not a message or an unknown opcode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum SyncKind {
+    Unknown = 0,
+    Account = 1,
+    Contact = 2,
+    Removal = 4,
+    Message = 5,
+    Ignored = 23,
+    AccountImage = 35,
+    AccountExtra = 44,
+}
+
+fn sync_kind(id: i32) -> SyncKind {
+    match id {
+        1 => SyncKind::Account,
+        2 | 17 => SyncKind::Contact,
+        4 | 7 | 16 => SyncKind::Removal,
+        5 => SyncKind::Message,
+        23 => SyncKind::Ignored,
+        35 => SyncKind::AccountImage,
+        44 => SyncKind::AccountExtra,
+        _ => SyncKind::Unknown,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xm_sync_command_family(id: i32) -> u8 {
+    sync_kind(id) as u8
 }
 
 type ProjectedCommands = (
@@ -343,67 +419,179 @@ type ProjectedCommands = (
     std::collections::BTreeSet<String>,
     Vec<Value>,
     std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+    Option<u32>,
     std::collections::BTreeMap<String, u32>,
-    std::collections::BTreeMap<String, u32>,
-    std::collections::BTreeMap<String, u32>,
+    contact_changes::Hints,
     bool,
+    Vec<Value>,
+    Vec<Value>,
+    Vec<usize>,
+    Vec<Value>,
     Vec<Value>,
 );
 
-/// Field 53 and 64 are the member and detail versions already consumed
-/// by the upstream incoming-group queue. Neither field grants membership.
-fn group_versions(payload: &[u8]) -> Option<(String, Option<u32>, Option<u32>)> {
-    let record = wire::decode_contact_record(payload).ok()?;
-    if !group_management::valid_room(&record.username) {
-        return None;
+// Only an omitted default on a structurally intact ordinary inbound message
+// may be quarantined. Validate using the pinned decoder; never display or
+// persist a synthesized message. Corrupt buffers, controls and foreign rows fail closed.
+fn check_deferred_add(payload: &[u8], account: &str) -> Result<(), &'static str> {
+    if payload.len() > 512 * 1024 {
+        return Err("sync_size");
     }
-    let fields = p::decode(&record.raw).ok()?;
-    let version = |field| {
-        let p::Value::Varint(value) = p::optional(&fields, field).ok()?? else {
-            return None;
-        };
-        u32::try_from(*value).ok().filter(|v| *v != 0)
+    let fields = p::decode(payload).map_err(|_| "sync_add")?;
+    // Upstream also rejects a foreign direct message before returning AddMessage.
+    // Classify it separately so it cannot trigger a transport recovery.
+    let party = |number| {
+        let nested = p::decode(p::data(&fields, number).ok()?).ok()?;
+        let id = p::data(&nested, 1).ok()?;
+        (!id.is_empty()).then_some(id == account.as_bytes())
     };
-    Some((record.username, version(53), version(64)))
+    if party(2) == Some(false) && party(3) == Some(false) {
+        return Err("sync_recipient");
+    }
+    let mut check = payload.to_vec();
+    for number in [6, 7] {
+        if p::optional(&fields, number).map_err(|_| "sync_add")?.is_none() {
+            check.extend(p::uint(number, 0));
+        }
+    }
+    if p::optional(&fields, 8).map_err(|_| "sync_add")?.is_none() {
+        check.extend(p::bytes(8, &p::buffer(&[])));
+    }
+    if check.len() == payload.len() {
+        return Err("sync_add");
+    }
+    let msg = wire::decode_add_message(&check, account).map_err(|_| "sync_add")?;
+    (msg.to == account
+        && msg.from != account
+        && matches!(msg.message_type, 1 | 3 | 34 | 43 | 47)
+        && msg.server_message_id.is_some()
+        && msg.created_at > 0
+        && !msg.content.is_empty())
+    .then_some(())
+    .ok_or("sync_add")
 }
 
-fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<ProjectedCommands> {
+pub(crate) fn project_commands(
+    commands: Vec<wire::SyncCommand>,
+    account: &str,
+) -> Result<ProjectedCommands, &'static str> {
     let mut messages = Vec::new();
     let mut recalls = Vec::new();
+    // Ordinal between projected messages, not the index in the filtered
+    // recall list. A file can replace an upload notice within this batch.
+    let mut recall_offsets = Vec::new();
     let mut deferred = Vec::new();
     let mut quote_blocked = std::collections::BTreeSet::new();
     let mut friend_requests = Vec::new();
     let mut contact_removals = std::collections::BTreeSet::new();
+    let mut group_departures = std::collections::BTreeSet::new();
+    let mut moment_read: Option<u32> = None;
+    let mut read_controls = Vec::new();
     let mut read_cutoffs = std::collections::BTreeMap::<String, u32>::new();
-    let mut roster_versions = std::collections::BTreeMap::<String, u32>::new();
-    let mut announcement_versions = std::collections::BTreeMap::<String, u32>::new();
+    let mut contact_hints = contact_changes::Hints::default();
     let mut sticker_library_changed = false;
     let mut payment_updates = Vec::new();
-    for command in commands {
-        if command.id == 2 {
-            if let Some((room, members, detail)) = group_versions(&command.payload) {
-                if let Some(version) = members {
-                    let wanted = roster_versions.entry(room.clone()).or_default();
-                    *wanted = (*wanted).max(version);
-                }
-                if let Some(version) = detail {
-                    let wanted = announcement_versions.entry(room).or_default();
-                    *wanted = (*wanted).max(version);
+    let mut migration_events = Vec::new();
+    let mut own_profile_updates = Vec::new();
+    for (position, command) in commands.into_iter().enumerate() {
+        let family = sync_kind(command.id);
+        match family {
+            SyncKind::Account => {
+                if let Ok(sync) = wechat_protocol::own_profile::decode_mod_user_info_sync(&command.payload) {
+                    if sync.username.is_empty() || sync.username == account {
+                        let card = sync.person_card.as_ref();
+                        own_profile_updates.push(json!({
+                            "kind": "modUserInfo",
+                            "nickname": sync.nickname,
+                            "alias": sync.alias,
+                            "sex": card.map(|c| c.gender.as_wire()),
+                            "signature": card.map(|c| c.signature.clone()),
+                            "country": card.map(|c| c.country.clone()),
+                            "province": card.map(|c| c.province.clone()),
+                            "city": card.map(|c| c.city.clone()),
+                        }));
+                    }
                 }
             }
-            // The same record may carry unrelated contact metadata the
-            // phone cannot project yet. Preserve the original command.
+            SyncKind::AccountImage => {
+                if let Ok(sync) = wechat_protocol::own_profile::decode_mod_user_img_sync(&command.payload) {
+                    if !sync.big_head_img_url.is_empty() || !sync.small_head_img_url.is_empty() {
+                        own_profile_updates.push(json!({
+                            "kind": "modUserImg",
+                            "bigHeadImgUrl": (!sync.big_head_img_url.is_empty()).then_some(sync.big_head_img_url),
+                            "smallHeadImgUrl": (!sync.small_head_img_url.is_empty()).then_some(sync.small_head_img_url),
+                        }));
+                    }
+                }
+            }
+            SyncKind::AccountExtra => {
+                if let Ok(sync) = wechat_protocol::own_profile::decode_user_info_ext_sync(&command.payload) {
+                    own_profile_updates.push(json!({
+                        "kind": "userInfoExt",
+                        "bigHeadImgUrl": sync.big_head_img_url,
+                        "smallHeadImgUrl": sync.small_head_img_url,
+                        "patSuffix": sync.pat_suffix,
+                        "momentsCoverUrl": sync.moments.as_ref().and_then(|m| m.sns_bg_img_id.clone()),
+                        "momentsCoverId": sync.moments.as_ref().and_then(|m| m.sns_bg_object_id.map(|id| id.to_string())),
+                    }));
+                }
+            }
+            _ => {}
         }
-        if command.id == 4 {
+        if family == SyncKind::Contact {
+            // Only queue an exact lookup. A sparse contact is never proof of
+            // membership, permission or a rename. Preserve its original bytes.
+            if let Some(peer) = contact_hints.observe(&command.payload, account) {
+                contact_hints
+                    .directory_events
+                    .push(json!({"position":position,"kind":"lookup","peer":peer}));
+            }
+        }
+        if family == SyncKind::Removal {
             if let Some(peer) = contact_removal::event(&command.payload, account) {
-                contact_removals.insert(peer);
+                contact_hints.clear_peer_flags(&peer);
+                let room = group_management::valid_room(&peer);
+                let kind = if room { "depart" } else { "remove" };
+                contact_hints
+                    .directory_events
+                    .push(json!({"position":position,"kind":kind,"peer":peer}));
+                if room {
+                    group_departures.insert(peer);
+                } else {
+                    contact_removals.insert(peer);
+                }
                 continue;
             }
         }
-        if command.id == 5 {
-            let msg = wire::decode_add_message(&command.payload, account).ok()?;
+        if family == SyncKind::Message {
+            let msg = match wire::decode_add_message(&command.payload, account) {
+                Ok(msg) => msg,
+                Err(_) => {
+                    check_deferred_add(&command.payload, account)?;
+                    deferred.push(json!({"kind":command.id, "payload":command.payload}));
+                    continue;
+                }
+            };
             if msg.from != account && msg.to != account {
-                return None;
+                return Err("sync_recipient");
+            }
+            if let Some((thread_id, body, notice_type, opt_update)) =
+                message_projection::payment_system_notice(&msg, account)
+            {
+                if let Some(id) = msg.server_message_id.as_deref() {
+                    messages.push(json!({
+                        "id": id, "threadID": thread_id, "body": body,
+                        "outgoing": false, "timestamp": msg.created_at,
+                        "systemNoticeType": notice_type, "countsAsUnread": false
+                    }));
+                    if let Some(update) = opt_update {
+                        if payment_updates.len() < 256 {
+                            payment_updates.push(update);
+                        }
+                    }
+                    continue;
+                }
             }
             if let Some(update) = message_projection::payment_update(&msg, account) {
                 if payment_updates.len() < 256 {
@@ -418,10 +606,35 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 deferred.push(json!({"kind":command.id, "payload":command.payload}));
                 continue;
             }
-            if let Some((thread, time, partial)) = read_sync::remote(&msg, account) {
-                let cutoff = read_cutoffs.entry(thread).or_default();
-                *cutoff = (*cutoff).max(time);
-                if partial {
+            if let Some(read) =
+                wechat_protocol::read_control::parse_remote_moment_notices_read(&msg, account)
+            {
+                // Zero is the explicit clear-all marker, not a missing notification.
+                read_controls.push(json!({"receipt":read_sync::receipt(&command.payload),
+                    "op":7,"time":read.up_to.unwrap_or(0)}));
+                moment_read = Some(match (moment_read, read.up_to) {
+                    (Some(0), _) | (_, None) => 0,
+                    (prior, Some(up_to)) => prior.unwrap_or_default().max(up_to),
+                });
+                continue;
+            }
+            if let Some(ev) =
+                wechat_ext_compat::status_notify_ext::parse_mobile_migration_notify(&msg, account)
+            {
+                if migration_events.len() < 16 {
+                    if let Ok(val) = serde_json::to_value(ev) {
+                        migration_events.push(val);
+                    }
+                }
+                continue;
+            }
+            if let Some(control) = read_sync::remote(&msg, account) {
+                read_controls.push(control.control(&command.payload));
+                if control.clears() {
+                    let cutoff = read_cutoffs.entry(control.thread.clone()).or_default();
+                    *cutoff = (*cutoff).max(control.time);
+                }
+                if control.incomplete() {
                     deferred.push(json!({"kind":command.id, "payload":command.payload}));
                 }
                 continue;
@@ -431,6 +644,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 continue;
             }
             if let Some(recall) = message_projection::recall(&msg, account) {
+                recall_offsets.push(messages.len());
                 recalls.push(json!({"threadID":msg.peer, "serverOrLocalID":recall}));
                 continue;
             }
@@ -464,6 +678,22 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                         "id":id, "threadID":msg.peer, "body":body, "outgoing":false,
                         "timestamp":msg.created_at, "systemNoticeType":msg.message_type
                     }));
+                } else if let Some((thread_id, body, notice_type, opt_update)) =
+                    msg.server_message_id
+                        .as_deref()
+                        .and_then(|_| message_projection::payment_system_notice(&msg, account))
+                {
+                    let id = msg.server_message_id.as_deref().unwrap();
+                    messages.push(json!({
+                        "id": id, "threadID": thread_id, "body": body,
+                        "outgoing": false, "timestamp": msg.created_at,
+                        "systemNoticeType": notice_type, "countsAsUnread": false
+                    }));
+                    if let Some(update) = opt_update {
+                        if payment_updates.len() < 256 {
+                            payment_updates.push(update);
+                        }
+                    }
                 } else {
                     deferred.push(json!({"kind":command.id, "payload":command.payload}));
                 }
@@ -477,8 +707,8 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 {
                     messages.push(json!({
                         "id":id, "threadID":msg.peer, "body":"语音/视频通话", "outgoing":msg.outgoing,
-                        "timestamp":msg.created_at, "groupSenderID":message_projection::group_sender(&msg, account),
-                        "callHistory":record
+                        "timestamp":record.timestamp, "groupSenderID":message_projection::group_sender(&msg, account),
+                        "countsAsUnread":record.unread, "callHistory":record.display
                     }));
                 } else {
                     deferred.push(json!({"kind":command.id,"payload":command.payload}));
@@ -492,7 +722,13 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
             // body is projected, including unsupported media placeholders.
             let mut emit = |mut row: Value| {
                 // Persist positive permission from the actual message, not its display label.
+                let is_notice_card = row
+                    .get("attachedLink")
+                    .and_then(|v| v.get("kind"))
+                    .and_then(|v| v.as_str())
+                    == Some("notice");
                 if msg.message_type == 49
+                    && !is_notice_card
                     && (row.get("attachedLink").is_some()
                         || row.get("quoteServerID").is_some()
                         || row.get("attachedForward").is_some())
@@ -523,6 +759,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                         });
                 }
                 if msg.message_type == 49
+                    && !is_notice_card
                     && (row.get("attachedLink").is_some()
                         || row
                             .get("applicationMessage")
@@ -564,6 +801,13 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                     emit(json!({
                         "id":id, "threadID":msg.peer, "body":"合并转发", "outgoing":msg.outgoing,
                         "timestamp":msg.created_at, "groupSenderID":group_sender, "attachedForward":card
+                    }));
+                    continue;
+                }
+                if let Some(card) = message_projection::service_push_card(&msg, account) {
+                    emit(json!({
+                        "id":id, "threadID":msg.peer, "body":"链接卡片", "outgoing":msg.outgoing,
+                        "timestamp":msg.created_at, "groupSenderID":group_sender, "attachedLink":card
                     }));
                     continue;
                 }
@@ -633,20 +877,32 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 }
                 if msg.message_type == 47 {
                     let (sticker, supported) = stickers::project(&msg, account);
-                    emit(json!({
+                    let mut row = json!({
                         "id":id, "threadID":msg.peer, "body":"表情", "outgoing":msg.outgoing,
                         "timestamp":msg.created_at, "groupSenderID":group_sender, "attachedSticker":sticker
-                    }));
+                    });
+                    if let Some(target_id) =
+                        message_projection::media_quote_server_id(&msg, account)
+                    {
+                        row["quoteServerID"] = json!(target_id);
+                    }
+                    emit(row);
                     if supported {
                         continue;
                     }
                 }
                 if msg.message_type == 34 {
                     if let Some((voice, supported)) = voices::project(&msg, account) {
-                        emit(json!({
+                        let mut row = json!({
                             "id":id, "threadID":msg.peer, "body":"语音", "outgoing":msg.outgoing,
                             "timestamp":msg.created_at, "groupSenderID":group_sender, "attachedVoice":voice
-                        }));
+                        });
+                        if let Some(target_id) =
+                            message_projection::media_quote_server_id(&msg, account)
+                        {
+                            row["quoteServerID"] = json!(target_id);
+                        }
+                        emit(row);
                         if supported {
                             continue;
                         }
@@ -664,6 +920,11 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                         if let Some(count) = group.count {
                             row["imageGroupCount"] = json!(count);
                         }
+                    }
+                    if let Some(target_id) =
+                        message_projection::media_quote_server_id(&msg, account)
+                    {
+                        row["quoteServerID"] = json!(target_id);
                     }
                     emit(row);
                     if supported {
@@ -683,6 +944,11 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                         if let Some(count) = group.count {
                             row["imageGroupCount"] = json!(count);
                         }
+                    }
+                    if let Some(target_id) =
+                        message_projection::media_quote_server_id(&msg, account)
+                    {
+                        row["quoteServerID"] = json!(target_id);
                     }
                     emit(row);
                     if offered.is_some() {
@@ -724,6 +990,34 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                             row["applicationMessage"]["paymentCard"] = card;
                         }
                     }
+                    if !placeholder && matches!(subtype, 33 | 36 | 44 | 46 | 48) {
+                        if let Some(mp) =
+                            message_projection::mini_program_launch_info(&msg, account)
+                        {
+                            row["applicationMessage"]["miniProgram"] = mp;
+                        }
+                        if msg.raw.len() <= pictures::MAX_PACKET
+                            && pictures::mini_program_cover_thumbnail_for(
+                                &msg.raw, account, &msg.peer, id,
+                            )
+                            .is_some()
+                        {
+                            row["applicationMessage"]["miniProgramCoverPacket"] =
+                                json!(STANDARD.encode(&msg.raw));
+                        }
+                    }
+                    if !placeholder && subtype == 21 {
+                        if let Some(card) = message_projection::werun_rank_card(&msg, account) {
+                            row["applicationMessage"]["weRunRankCard"] = card;
+                        }
+                    }
+                    if !placeholder
+                        && !matches!(subtype, 1 | 21 | 33 | 36 | 44 | 46 | 48 | 2000 | 2001)
+                    {
+                        if let Some(card) = message_projection::rich_app_card(&msg, account) {
+                            row["applicationMessage"]["richCard"] = card;
+                        }
+                    }
                     emit(row);
                     if placeholder && expansion.is_none() {
                         deferred.push(json!({"kind":command.id, "payload":command.payload}));
@@ -743,18 +1037,23 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
         }
         deferred.push(json!({"kind":command.id, "payload":command.payload}));
     }
-    Some((
+    Ok((
         messages,
         recalls,
         deferred,
         quote_blocked,
         friend_requests,
         contact_removals,
+        group_departures,
+        moment_read,
         read_cutoffs,
-        roster_versions,
-        announcement_versions,
+        contact_hints,
         sticker_library_changed,
         payment_updates,
+        read_controls,
+        recall_offsets,
+        migration_events,
+        own_profile_updates,
     ))
 }
 
@@ -926,7 +1225,7 @@ pub unsafe extern "C" fn xm_reproject_deferred(
             return None;
         }
         let commands: Vec<StoredCommand> = serde_json::from_slice(data).ok()?;
-        if commands.len() > MAX_COMMANDS
+        if commands.len() > MAX_REPAIR_COMMANDS
             || commands.iter().map(|cmd| cmd.payload.len()).sum::<usize>() > 512 * 1024
         {
             return None;
@@ -984,7 +1283,9 @@ mod tests {
         let commands = [
             (2, detail),
             (2, wrong_detail),
-            (2, contact(valid, 8)),
+            (17, contact(valid, 8)),
+            (17, contact("other_peer", 1)),
+            (23, contact(valid, 88)),
             (2, contact(valid, 5)),
             (2, contact("direct_peer", 99)),
             (2, contact("enterprise@im.chatroom", 99)),
@@ -995,6 +1296,15 @@ mod tests {
         let packet = pack_sync(&commands, 1, 0).unwrap();
         let decoded: Value =
             serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
+        assert_eq!(xm_sync_command_family(7), 4);
+        assert_eq!(xm_sync_command_family(16), 4);
+        assert_eq!(xm_sync_command_family(17), 2);
+        assert_eq!(xm_sync_command_family(23), 23);
+        assert_eq!(xm_sync_command_family(999), 0);
+        let hints = decoded["contactHints"].as_array().unwrap();
+        assert!(hints.contains(&json!("other_peer")));
+        assert_eq!(hints.iter().filter(|p| **p == "direct_peer").count(), 1);
+        assert!(!hints.contains(&json!("enterprise@im.chatroom")));
         assert_eq!(
             decoded["rosterVersions"],
             json!({"member_fixture@chatroom":8})
@@ -1003,10 +1313,114 @@ mod tests {
             decoded["announcementVersions"],
             json!({"member_fixture@chatroom":9,"ambiguous@chatroom":7})
         );
+        assert_eq!(decoded["pinUpdates"], json!({}));
+        assert_eq!(decoded["muteUpdates"], json!({}));
+        assert_eq!(decoded["groupSavedUpdates"], json!({}));
         assert_eq!(
             decoded["deferred"].as_array().unwrap().len(),
             commands.len()
         );
+    }
+
+    #[test]
+    fn newsync_decode_page_projects_pin_and_mute_updates_from_mod_contact() {
+        let mod_contact = |user: &str, mask: u32, val: u32| {
+            [
+                p::bytes(1, &p::bytes(1, user.as_bytes())),
+                p::uint(7, u64::from(mask)),
+                p::uint(8, u64::from(val)),
+            ]
+            .concat()
+        };
+        let packet = pack_sync(
+            &[
+                (2, mod_contact("friend_pin", 0x801, 0x801)),
+                (2, mod_contact("12345@chatroom", 0x803, 0x1)),
+                (2, mod_contact("gh_service1", 0xa01, 0xa01)),
+                (2, mod_contact("removed_peer", 0x801, 0x801)),
+                (4, p::bytes(1, &p::bytes(1, b"removed_peer"))),
+            ],
+            1,
+            0,
+        )
+        .unwrap();
+        let decoded: Value =
+            serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
+        assert_eq!(
+            decoded["pinUpdates"],
+            json!({
+                "friend_pin": true,
+                "12345@chatroom": false,
+                "gh_service1": true,
+            })
+        );
+        assert_eq!(decoded["muteUpdates"], json!({"gh_service1": true}));
+        assert_eq!(
+            decoded["groupSavedUpdates"],
+            json!({"12345@chatroom": true})
+        );
+    }
+
+    #[test]
+    fn call_history_uses_bubble_status_timestamp_and_suppression_bit() {
+        let bubble = "<voipmsg type='VoIPBubbleMsg'><VoIPBubbleMsg><roomid>88881</roomid><inviteid>562317</inviteid><room_type>0</room_type><timestamp>123000</timestamp><red_dot>1</red_dot><msg>未接听</msg></VoIPBubbleMsg></voipmsg>";
+        let call = |id, content| fixture_message_kind("peer", DEMO_ACCOUNT, content, id, 132, 50);
+        let mut muted = call(22, bubble);
+        muted.extend(p::uint(15, 1));
+        let packet = pack_sync(
+            &[
+                (5, call(21, bubble)),
+                (5, muted),
+                (5, call(23, &bubble.replace(">1</red_dot>", ">0</red_dot>"))),
+            ],
+            1,
+            0,
+        )
+        .unwrap();
+        let page: Value =
+            serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
+        let rows = &page["messages"];
+        assert_eq!(rows[0]["countsAsUnread"], true);
+        assert_eq!(rows[0]["timestamp"], 123);
+        assert_eq!(rows[0]["callHistory"]["video"], true);
+        assert_eq!(rows[1]["countsAsUnread"], false);
+        assert_eq!(rows[2]["countsAsUnread"], false);
+        let hashes = &rows[0]["callHistory"]["fingerprints"];
+        assert_eq!(hashes.as_array().unwrap().len(), 2);
+        assert_eq!(hashes, &rows[1]["callHistory"]["fingerprints"]);
+        assert!(!rows.to_string().contains("<roomid>"));
+    }
+
+    #[test]
+    fn remote_moment_read_is_account_bound_and_never_a_chat_read() {
+        let notice = |from: &str, id, arg| {
+            fixture_message_kind(
+                from,
+                DEMO_ACCOUNT,
+                &format!(
+                    r#"<msg><op id="7"><name>MomentsUnreadMsgStatus</name><arg>{arg}</arg></op></msg>"#
+                ),
+                id,
+                101,
+                51,
+            )
+        };
+        for (a, b, want) in [(20, 40, 40), (0, 30, 0), (40, 0, 0)] {
+            let packet = pack_sync(
+                &[
+                    (5, notice(DEMO_ACCOUNT, 21, a)),
+                    (5, notice("other", 22, 500)),
+                    (5, notice(DEMO_ACCOUNT, 23, b)),
+                ],
+                1,
+                0,
+            )
+            .unwrap();
+            let page: Value =
+                serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
+            assert_eq!(page["momentNoticesRead"], want);
+            assert_eq!(page["readCutoffs"], json!({}));
+        }
     }
 
     #[test]
@@ -1029,7 +1443,7 @@ mod tests {
         assert_eq!(
             rows[0],
             json!({"id":"890","threadID":"peer","body":"语音/视频通话","outgoing":false,"timestamp":100,
-            "groupSenderID":null,"callHistory":{"detail":"通话时长 & 00:12"}})
+            "groupSenderID":null,"countsAsUnread":false,"callHistory":{"detail":"通话时长 & 00:12"}})
         );
         assert_eq!(rows[1]["callHistory"]["detail"], "已取消");
         assert_eq!(rows[1]["outgoing"], true);
@@ -1188,7 +1602,13 @@ mod tests {
             (1, 17, "实时位置共享\nMeet here"),
             (3, 87, "群公告\nReady & posted"),
         ] {
-            assert_eq!(rows[index]["applicationMessage"], summary(subtype));
+            assert_eq!(rows[index]["applicationMessage"]["subtype"], json!(subtype));
+            assert_eq!(rows[index]["applicationMessage"]["placeholder"], json!(false));
+            if subtype == 1 {
+                assert_eq!(rows[index]["applicationMessage"], summary(subtype));
+            } else {
+                assert!(rows[index]["applicationMessage"]["richCard"].is_object());
+            }
             assert_eq!(rows[index]["body"], body);
         }
         assert_eq!(rows[2]["attachedFile"]["uploading"], json!(true));
@@ -1391,10 +1811,16 @@ mod tests {
             (1, 33, "小程序\nMorning menu\nSample Cafe"),
             (3, 63, "视频号直播\nBird feeder\nPark team"),
         ] {
-            assert_eq!(
-                rows[index]["applicationMessage"],
-                json!({"subtype":subtype,"placeholder":false})
-            );
+            assert_eq!(rows[index]["applicationMessage"]["subtype"], json!(subtype));
+            assert_eq!(rows[index]["applicationMessage"]["placeholder"], json!(false));
+            if subtype == 33 {
+                assert_eq!(
+                    rows[index]["applicationMessage"],
+                    json!({"subtype":subtype,"placeholder":false})
+                );
+            } else {
+                assert!(rows[index]["applicationMessage"]["richCard"].is_object());
+            }
             assert_eq!(rows[index]["body"], body);
         }
         for index in [2, 4] {
@@ -1402,7 +1828,7 @@ mod tests {
         }
         assert_eq!(
             rows[5]["attachedContact"],
-            json!({"username":"support@kefu.openim","nickname":"Sample desk","forwardInfo":{"messageType":67,
+            json!({"username":"support@kefu.openim","nickname":"Sample desk","canAddFriend":false,"forwardInfo":{"messageType":67,
                 "username":"support@kefu.openim","nickname":"Sample desk","alias":null,"avatarUrl":null,
                 "certFlag":null,"certInfo":null,"organization":null,"openImAppId":null}})
         );
@@ -1484,6 +1910,21 @@ mod tests {
         let expiry = "<sysmsg type='paymsg'><paymsg><PayMsgType>45</PayMsgType><transfer_msg_type>0</transfer_msg_type><fromusername>peer</fromusername><tousername>self</tousername><transferid>private-pay-id</transferid></paymsg></sysmsg>";
         let unrelated = expiry.replace("<fromusername>peer", "<fromusername>different");
         let red = "<msg><appmsg><type>2001</type><wcpayinfo><sceneid>1002</sceneid><nativeurl><![CDATA[wxpay://synthetic?sendid=private-red]]></nativeurl></wcpayinfo></appmsg></msg>";
+        let extract = |body: &str, peer: &str| {
+            message_projection::extract_red_packet_params(
+                &fixture_message_kind("peer", "self", body, 503, 13, 49),
+                "self",
+                peer,
+                "503",
+            )
+        };
+        let ordinary = red.replace("private-red", "private-red&channelid=1");
+        assert!(extract(&ordinary, "peer").is_some());
+        assert!(extract(red, "peer").is_none());
+        assert!(extract(&ordinary, "other").is_none());
+        assert!(extract(&ordinary.replace("1002", "1003"), "peer").is_none());
+        assert!(extract(&ordinary.replace("wxpay:", "https:"), "peer").is_none());
+        assert!(extract(&ordinary.replace("private-red", "a&sendid=b"), "peer").is_none());
         let red_status = "<sysmsg type='paymsg'><paymsg><PayMsgType>70</PayMsgType><SendId>private-red</SendId><HbType>0</HbType><HbStatus>5</HbStatus><ReceiveStatus>2</ReceiveStatus></paymsg></sysmsg>";
         let bill = "<msg><appmsg><type>2001</type><wcpayinfo><sceneid>1001</sceneid><newaa><payerlist>self:42,other:8</payerlist></newaa></wcpayinfo></appmsg></msg>";
         let packets = [
@@ -1538,6 +1979,41 @@ mod tests {
                 assert!(!projected.contains(forbidden));
             }
         }
+
+        // HbStatus=2 with ReceiveStatus=2 normalizes to status=3, receive=2.
+        // Type 10000 self-claim, 1-on-1 peer-claim, and PayMsgType=14 self-claim also emit updates.
+        let active_claim = "<sysmsg type='paymsg'><paymsg><PayMsgType>70</PayMsgType><SendId>active-hb</SendId><HbType>1</HbType><HbStatus>2</HbStatus><ReceiveStatus>2</ReceiveStatus></paymsg></sysmsg>";
+        let notice_self_claim = "你领取了朋友的<_wc_custom_link_ href='weixin://weixinhongbao/opendetail?sendid=notice-hb'>红包</_wc_custom_link_>";
+        let notice_peer_claim = "朋友领取了你的<_wc_custom_link_ href='weixin://weixinhongbao/opendetail?sendid=peer-hb'>红包</_wc_custom_link_>";
+        let pay14_self_claim = "<sysmsg type='paymsg'><paymsg><PayMsgType>14</PayMsgType><tousername>peer</tousername><appmsgcontent>sendid%3Dpay14-hb%20%E4%BD%A0%E9%A2%86%E5%8F%96%E4%BA%86%E6%9C%8B%E5%8F%8B%E7%9A%84%E7%BA%A2%E5%8C%85</appmsgcontent></paymsg></sysmsg>";
+        let claim_cmds = [
+            (
+                5,
+                fixture_message_kind("room@chatroom", "self", active_claim, 601, 100, 10002),
+            ),
+            (
+                5,
+                fixture_message_kind("peer", "self", notice_self_claim, 602, 101, 10000),
+            ),
+            (
+                5,
+                fixture_message_kind("peer", "self", notice_peer_claim, 603, 102, 10000),
+            ),
+            (
+                5,
+                fixture_message_kind("peer", "self", pay14_self_claim, 604, 103, 10002),
+            ),
+        ];
+        let claim_page: Value = serde_json::from_slice(
+            &decode_page(&pack_sync(&claim_cmds, 2, 0).unwrap(), &[], "self").unwrap(),
+        )
+        .unwrap();
+        let claim_updates = claim_page["paymentUpdates"].as_array().unwrap();
+        assert_eq!(claim_updates.len(), 4);
+        assert_eq!((claim_updates[0]["status"].clone(), claim_updates[0]["receive"].clone()), (json!(3), json!(2)));
+        assert_eq!((claim_updates[1]["status"].clone(), claim_updates[1]["receive"].clone()), (json!(3), json!(2)));
+        assert_eq!((claim_updates[2]["status"].clone(), claim_updates[2]["receive"].clone()), (json!(4), json!(0)));
+        assert_eq!((claim_updates[3]["status"].clone(), claim_updates[3]["receive"].clone()), (json!(3), json!(2)));
     }
 
     #[test]
@@ -1670,6 +2146,76 @@ mod tests {
         assert!(!String::from_utf8(result)
             .unwrap()
             .contains("private-signature"));
+    }
+
+    #[test]
+    fn sync_projection_large_page_is_whole_or_rejected() {
+        let page = |count| wire::SyncBatch {
+            code: 0,
+            flags: 0,
+            cursor: vec![],
+            continuation: false,
+            commands: (1..=count)
+                .map(|id| wire::SyncCommand {
+                    id: 5,
+                    payload: fixture_message("friend", "self", "test", id, 100),
+                })
+                .collect(),
+        };
+        for count in [256, 257, 1024] {
+            let bytes = project_batch_with_calls(page(count), "self", |_| vec![]).unwrap();
+            let view: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(view["messages"].as_array().unwrap().len(), count as usize);
+            assert_eq!(view["messages"][count as usize - 1]["id"], count.to_string());
+        }
+        assert_eq!(
+            project_batch_with_calls(page(1025), "self", |_| vec![]).unwrap_err(),
+            "sync_count"
+        );
+        let mut oversized = page(257);
+        oversized.commands[0].payload = vec![0; LARGE_PAGE_BYTES];
+        assert_eq!(
+            project_batch_with_calls(oversized, "self", |_| vec![]).unwrap_err(),
+            "sync_size"
+        );
+    }
+
+    #[test]
+    fn sync_projection_keeps_omitted_defaults_but_rejects_untrusted_envelopes() {
+        let missing = |to: &str, kind| {
+            let mut raw = fixture_message_kind("friend", to, "body", 2, 10, kind);
+            let empty = p::bytes(8, &p::buffer(&[]));
+            let pos = raw.windows(empty.len()).position(|w| w == empty).unwrap();
+            raw.drain(pos..pos + empty.len());
+            raw
+        };
+        let check = |payload| {
+            let packet = pack_sync(
+                &[
+                    (5, fixture_message("friend", "self", "first", 1, 9)),
+                    (5, payload),
+                    (5, fixture_message("friend", "self", "last", 3, 11)),
+                ],
+                1,
+                0,
+            )
+            .unwrap();
+            project_batch_with_calls(wire::decode_sync(&packet, &[]).unwrap(), "self", |_| vec![])
+        };
+        let raw = missing("self", 1);
+        let view: Value = serde_json::from_slice(&check(raw.clone()).unwrap()).unwrap();
+        assert_eq!(view["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(view["deferred"], json!([{"kind":5, "payload":raw}]));
+        assert_eq!(check(vec![0xff]).unwrap_err(), "sync_add");
+        assert_eq!(check(missing("other", 1)).unwrap_err(), "sync_recipient");
+        assert_eq!(check(missing("self", 10002)).unwrap_err(), "sync_add");
+        let mut corrupt = missing("self", 1);
+        corrupt.extend(p::bytes(8, &p::uint(1, 10)));
+        assert_eq!(check(corrupt).unwrap_err(), "sync_add");
+        assert_eq!(
+            check(fixture_message("room@chatroom", "other", "body", 2, 10)).unwrap_err(),
+            "sync_recipient"
+        );
     }
 
     #[test]

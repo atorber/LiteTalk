@@ -25,10 +25,9 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = "3"
 tokio.workspace = true
-tokio-rustls.workspace = true
 url.workspace = true
-webpki-roots.workspace = true
 zeroize.workspace = true
 
 wechat-protocol.workspace = true
@@ -40,6 +39,7 @@ wechat-ext-moments = { path = "../wechat-ext-moments" }
 wechat-ext-payments = { path = "../wechat-ext-payments" }
 wechat-ext-favorites = { path = "../wechat-ext-favorites" }
 wechat-ext-compat = { path = "../wechat-ext-compat" }
+wechat-ext-miniprogram = { path = "../wechat-ext-miniprogram" }
 
 [build-dependencies]
 cc = "1"

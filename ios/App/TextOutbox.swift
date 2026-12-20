@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 enum DeliveryPhase: String, Codable, Equatable {
     case queued, submitting, simulated, accepted, rejected, notSubmitted, needsReview, cancelled
@@ -56,6 +57,20 @@ struct TextDelivery: Codable, Equatable {
     var completedUploadPending: Bool?
     /// On the failed parent only; written atomically with the new attempt.
     var retryOperation: String?
+    var requestDigest: String?
+
+    /// Bind one operation to the exact, ordered request. Equal text in a
+    /// second independently confirmed operation remains a legitimate send.
+    func digest(body: String, quote: String?, mentions: [String], everyone: Bool) -> String {
+        var hash = SHA256()
+        for field in ["text-v1", account, recipient, operation, String(clientID), String(createdAt),
+                      body, quote ?? "", everyone ? "1" : "0"] + mentions {
+            let bytes = Data(field.utf8)
+            withUnsafeBytes(of: UInt64(bytes.count).bigEndian) { hash.update(bufferPointer: $0) }
+            hash.update(data: bytes)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
 
     static func protocolID(for operation: String) -> UInt32 {
         let bytes = Array(operation.utf8)
@@ -111,7 +126,7 @@ struct TextDelivery: Codable, Equatable {
             } ?? true) &&
             (manualVoicePart.map { part in
                 part.isValid && isManualSend && manualFileSHA256 == nil &&
-                    phase != .queued && phase != .cancelled && message.quoteServerID == nil &&
+                    phase != .queued && phase != .cancelled &&
                     message.mentionIDs == nil && message.localMentionEveryone == nil &&
                     (message.attachedVoice.map { voice in
                         message.body == "语音" && voice.localPart == part.displayedPart &&
@@ -254,7 +269,7 @@ struct TextDelivery: Codable, Equatable {
             (row.originalPhotoSource?.isValid ?? true) && row.attachedImage == nil && row.attachedFile == nil &&
             row.attachedVideo == nil && row.attachedVoice == nil && row.attachedSticker == nil &&
             row.attachedLink == nil && row.attachedForward == nil && !row.hasStaticCard &&
-            row.quoteServerID == nil && row.mentionIDs == nil && row.localMentionEveryone == nil
+            row.mentionIDs == nil && row.localMentionEveryone == nil
     }
 
     func failedManualPictureFingerprint(_ row: ChatMessage) -> String? {
@@ -269,7 +284,7 @@ struct TextDelivery: Codable, Equatable {
         return row.body == "视频" && row.localPicture == nil && row.originalPhotoSource == nil &&
             !row.isSystemNotice && row.callHistory == nil && row.attachedImage == nil && row.attachedFile == nil &&
             row.attachedVoice == nil && row.attachedSticker == nil && row.attachedLink == nil &&
-            row.attachedForward == nil && !row.hasStaticCard && row.quoteServerID == nil &&
+            row.attachedForward == nil && !row.hasStaticCard &&
             row.mentionIDs == nil && row.localMentionEveryone == nil
     }
 
@@ -305,7 +320,7 @@ struct TextDelivery: Codable, Equatable {
         case .rejected: phase = .rejected
         case .notSubmitted: phase = .notSubmitted
         case .completedFileUpload: phase = .notSubmitted; completedUploadPending = true
-        case .needsReview: phase = .needsReview
+        case .needsReview, .acceptedHistory: phase = .needsReview
         }
     }
 }
@@ -412,7 +427,7 @@ struct KeywordForwardRule: Codable, Equatable {
               !text.contains("[关键词推送测试]") else { return nil }
         if forwardAll { return "forward_all" }
         if sources.contains(row.threadID) {
-            return (row.threadID.hasSuffix("@chatroom") ? "chatroom:" : "contact:") + row.threadID
+            return (ConversationCategory.peerFamily(row.threadID) == 2 ? "chatroom:" : "contact:") + row.threadID
         }
         return words.first { text.range(of: $0, options: [.caseInsensitive]) != nil }
     }
@@ -575,6 +590,7 @@ struct QuoteOriginal: Equatable {
     let sentAt: UInt32
     let outgoing: Bool
     var groupSenderID: String? = nil
+    var messageType: UInt32 = 1
 }
 
 /// A phone review binds the original, exact roster identities and names.
@@ -610,14 +626,22 @@ struct TextSubmission {
     var quote: QuoteOriginal? = nil
     var mentions: [String] = []
     var mentionEveryone = false
+
+    var matchesRequest: Bool {
+        guard let digest = delivery.requestDigest else { return true } // legacy and separately reviewed handoffs
+        return delivery.recipient == confirmedRecipient && delivery.phase == .submitting &&
+            digest == delivery.digest(body: body, quote: quote?.key.serverOrLocalID,
+                                      mentions: mentions, everyone: mentionEveryone)
+    }
 }
 
 enum MentionScope {
     static let everyonePrefix = "@all\u{2005}"
 
     static func validID(_ id: String) -> Bool {
-        !id.isEmpty && id.utf8.count <= 256 && id != "notify@all" && !id.hasSuffix("@chatroom") &&
-            !id.hasSuffix("@im.chatroom") && id.utf8.allSatisfy {
+        let family = ConversationCategory.peerFamily(id)
+        return family != 0 && family != 2 && id.utf8.count <= 256 && id != "notify@all" &&
+            id.utf8.allSatisfy {
                 (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) ||
                     [45, 46, 64, 95].contains($0)
             }
@@ -633,6 +657,7 @@ enum MentionScope {
 }
 
 enum TextSubmissionOutcome: Equatable {
+    case acceptedHistory(String, String)
     case simulated, accepted(String), rejected, notSubmitted, needsReview, completedFileUpload
 }
 
@@ -818,9 +843,56 @@ struct MusicCardPayload: Codable, Equatable, Sendable {
     }
 }
 
+struct TemplateKVLine: Codable, Equatable, Sendable {
+    let key: String?
+    let value: String
+    var color: String? = nil
+}
+
+struct TemplateActionItem: Codable, Equatable, Sendable, Identifiable {
+    var id: String { "\(word)|\(url ?? "")|\(weappUsername ?? "")|\(weappPath ?? "")|\(tingCategoryId ?? "")" }
+    let word: String
+    var url: String? = nil
+    var hintWord: String? = nil
+    var weappUsername: String? = nil
+    var weappPath: String? = nil
+    var weappAppID: String? = nil
+    var tingCategoryId: String? = nil
+    var tingTitle: String? = nil
+}
+
+struct TemplateCardPayload: Codable, Equatable, Sendable {
+    var iconUrl: String? = nil
+    var displayName: String? = nil
+    var displayNameDesc: String? = nil
+    var pubTime: UInt64? = nil
+    var firstData: String? = nil
+    var toplineKey: String? = nil
+    var toplineValue: String? = nil
+    var toplineColor: String? = nil
+    var toplineStrike: Bool? = nil
+    var lines: [TemplateKVLine] = []
+    var middleTip: String? = nil
+    var footerText: String? = nil
+    var actions: [TemplateActionItem] = []
+
+    var isMeaningful: Bool {
+        displayName != nil || firstData != nil || toplineValue != nil || !lines.isEmpty || middleTip != nil || footerText != nil || !actions.isEmpty
+    }
+}
+
+struct ReaderArticlePayload: Codable, Equatable, Sendable, Identifiable {
+    var id: String { "\(title)|\(url ?? "")|\(pubTime ?? 0)" }
+    let title: String
+    var digest: String? = nil
+    var url: String? = nil
+    var coverUrl: String? = nil
+    var pubTime: UInt64? = nil
+}
+
 struct LinkCard: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
-        case link, music, video, channels
+        case link, music, video, channels, notice
 
         var title: String {
             switch self {
@@ -828,6 +900,7 @@ struct LinkCard: Codable, Equatable, Sendable {
             case .music: "音乐分享"
             case .video: "视频链接"
             case .channels: "视频号"
+            case .notice: "服务推送"
             }
         }
 
@@ -836,6 +909,7 @@ struct LinkCard: Codable, Equatable, Sendable {
             case .link: "link"
             case .music: "music.note"
             case .video, .channels: "play.rectangle"
+            case .notice: "bell.badge"
             }
         }
     }
@@ -850,6 +924,8 @@ struct LinkCard: Codable, Equatable, Sendable {
     var hasChannelsCover: Bool? = nil
     var channelsCoverPacket: Data? = nil
     var music: MusicCardPayload? = nil
+    var templateCard: TemplateCardPayload? = nil
+    var readerArticles: [ReaderArticlePayload]? = nil
 
     var coverEvidence: Data? {
         guard kind == .channels, hasChannelsCover != false else { return nil }
@@ -865,7 +941,7 @@ struct LinkCard: Codable, Equatable, Sendable {
     }
 
     var isValid: Bool {
-        (title != nil || summary != nil || url != nil || source != nil || channelsPacket != nil || hasChannelsCover == true || music != nil) &&
+        (title != nil || summary != nil || url != nil || source != nil || channelsPacket != nil || hasChannelsCover == true || music != nil || templateCard?.isMeaningful == true || (readerArticles?.isEmpty == false)) &&
         (title.map { Self.safeText($0, max: 16_384) } ?? true) &&
         (summary.map { Self.safeText($0, max: 16_384) } ?? true) &&
         (source.map { Self.safeText($0, max: 1024) } ?? true) &&
@@ -935,9 +1011,22 @@ struct LinkCard: Codable, Equatable, Sendable {
     }
 
     func matches(_ query: String) -> Bool {
-        [title, summary, url, source, music?.singer, music?.album, music?.appName]
-            .compactMap { $0 }
-            .contains { $0.localizedStandardContains(query) }
+        if [title, summary, url, source, music?.singer, music?.album, music?.appName,
+            templateCard?.displayName, templateCard?.firstData, templateCard?.toplineValue,
+            templateCard?.middleTip, templateCard?.footerText]
+            .compactMap({ $0 })
+            .contains(where: { $0.localizedStandardContains(query) }) {
+            return true
+        }
+        if let lines = templateCard?.lines,
+           lines.contains(where: { ($0.key?.localizedStandardContains(query) ?? false) || $0.value.localizedStandardContains(query) }) {
+            return true
+        }
+        if let articles = readerArticles,
+           articles.contains(where: { $0.title.localizedStandardContains(query) || ($0.digest?.localizedStandardContains(query) ?? false) }) {
+            return true
+        }
+        return false
     }
 
     static func draft(title: String, address: String, summary: String, thumb: String) -> LinkCard? {
@@ -1030,7 +1119,7 @@ struct LinkCard: Codable, Equatable, Sendable {
     static func safeText(_ value: String, max: Int) -> Bool {
         !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         value.utf8.count <= max && !value.unicodeScalars.contains { scalar in
-            (scalar.properties.generalCategory == .control && scalar != "\n" && scalar != "\t") ||
+            (scalar.properties.generalCategory == .control && scalar != "\n" && scalar != "\t" && scalar != "\r") ||
                 [0x061c, 0x200e, 0x200f].contains(scalar.value) ||
                 (0x202a...0x202e).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
         }
@@ -1044,9 +1133,36 @@ struct LinkCard: Codable, Equatable, Sendable {
               let split = value.range(of: "://"),
               let authority = value[split.upperBound...].split(maxSplits: 1,
                     omittingEmptySubsequences: false, whereSeparator: { "/?#".contains($0) }).first,
-              !authority.isEmpty, !authority.contains("@"), !authority.contains("%"),
-              var components = URLComponents(string: value),
-              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              !authority.isEmpty, !authority.contains("@"), !authority.contains("%") else { return nil }
+        let componentsStorage: URLComponents
+        if let direct = URLComponents(string: value) {
+            componentsStorage = direct
+        } else {
+            let authEnd = authority.endIndex
+            let prefix = value[..<authEnd]
+            let tail = value[authEnd...]
+            var escapedTail = ""
+            escapedTail.reserveCapacity(tail.count + 16)
+            for scalar in tail.unicodeScalars {
+                switch scalar {
+                case "|": escapedTail += "%7C"
+                case "^": escapedTail += "%5E"
+                case "[": escapedTail += "%5B"
+                case "]": escapedTail += "%5D"
+                case "{": escapedTail += "%7B"
+                case "}": escapedTail += "%7D"
+                case "`": escapedTail += "%60"
+                case "\"": escapedTail += "%22"
+                case "<": escapedTail += "%3C"
+                case ">": escapedTail += "%3E"
+                default: escapedTail.unicodeScalars.append(scalar)
+                }
+            }
+            guard let retried = URLComponents(string: String(prefix) + escapedTail) else { return nil }
+            componentsStorage = retried
+        }
+        var components = componentsStorage
+        guard let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = components.host, !host.isEmpty,
               components.user == nil, components.password == nil,
               components.port.map({ (1...65535).contains($0) }) ?? true else { return nil }

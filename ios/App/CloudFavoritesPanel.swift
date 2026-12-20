@@ -2,7 +2,7 @@ import ChatCore
 import SwiftUI
 
 extension NativeWorkspace {
-    func readCloudFavorites(cursor: String, account expectedAccount: String, generation: UInt64,
+    func readCloudFavorites(cursor: String, includeQuota: Bool, account expectedAccount: String, generation: UInt64,
                             lease request: UUID, in store: DemoStore) async throws -> CloudFavoritesPage {
         guard !Task.isCancelled, displayedFavoritesInbox === store, phase == .connected,
               let owner = link, generation != 0, receptionGeneration == generation,
@@ -11,6 +11,7 @@ extension NativeWorkspace {
         }
         let reply = try await owner.call([
             "action": "cloud_favorites_page", "account": expectedAccount, "generation": generation, "cursor": cursor,
+            "include_quota": includeQuota,
         ])
         guard !Task.isCancelled, displayedFavoritesInbox === store, phase == .connected,
               receptionGeneration == generation, account == expectedAccount, lease == request,
@@ -126,10 +127,209 @@ extension NativeWorkspace {
 
 }
 
+private struct TagIndexScope: Equatable {
+    let account: String
+    let generation: UInt64
+    let lease: UUID
+}
+
+private struct CatalogSelection: Identifiable {
+    let id = UUID()
+    let scope: TagIndexScope
+    let item: CloudFavoriteTagIndex.Target?
+
+    @MainActor init(_ workspace: NativeWorkspace, item: CloudFavoriteTagIndex.Target? = nil) {
+        scope = .init(account: workspace.account, generation: workspace.receptionGeneration, lease: workspace.lease)
+        self.item = item
+    }
+
+    @MainActor func current(_ workspace: NativeWorkspace, in inbox: DemoStore) -> Bool {
+        workspace.displayedFavoritesInbox === inbox && workspace.phase == .connected &&
+            workspace.account == scope.account && workspace.lease == scope.lease && scope.generation != 0 &&
+            workspace.receptionGeneration == scope.generation
+    }
+
+    @MainActor func request(_ workspace: NativeWorkspace, in inbox: DemoStore, edit: [String: Any]? = nil) async throws -> NativeReply {
+        guard !Task.isCancelled, current(workspace, in: inbox), let owner = workspace.link else { throw NativeIssue.unavailable }
+        var request = [String: Any]()
+        if let item { request["item"] = ["id": item.id, "sequence": item.sequence] }
+        if let edit { request["edit"] = edit }
+        let reply = try await owner.call([
+            "action": "cloud_favorite_catalog", "generation": scope.generation,
+            "account": scope.account, "request": request,
+        ])
+        guard current(workspace, in: inbox), workspace.acceptsRead(reply, owner: owner, request: scope.lease),
+              reply.account == scope.account, reply.error == nil else { throw NativeIssue.unavailable }
+        return reply
+    }
+}
+
+@MainActor
+private struct CloudCatalogSheet: View {
+    typealias Change = CloudFavoriteCatalog.Change
+    typealias Submit = (CatalogSelection, CloudFavoriteCatalog, Change) async -> CloudFavoriteOutcome
+    let workspace: NativeWorkspace
+    let inbox: DemoStore
+    let selection: CatalogSelection
+    let permitsWrite: () -> Bool
+    let submit: Submit
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
+    @State private var catalog: CloudFavoriteCatalog?
+    @State private var proposed: Change?
+    @State private var rename: CloudFavoriteCatalog.Row?
+    @State private var name = ""
+    @State private var attempt = 0
+    @State private var failed = false
+    @State private var saving = false
+    @State private var outcome: CloudFavoriteOutcome?
+
+    private var active: Bool { scene == .active && selection.current(workspace, in: inbox) }
+    private var global: Bool { selection.item == nil }
+    private var canEdit: Bool { active && permitsWrite() && !saving && outcome == nil }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if !active {
+                    ContentUnavailableView("账号或连接已变化", systemImage: "lock", description: Text("请关闭后重新打开。"))
+                } else if let catalog {
+                    List {
+                        Section {
+                            LabeledContent("当前账号", value: workspace.accountDisplayName)
+                            if let item = selection.item { LabeledContent("收藏编号", value: String(item.id)) }
+                            if saving { ProgressView("正在核对并提交…") }
+                            if let outcome { Text(outcome.label).foregroundStyle(.secondary) }
+                        } footer: {
+                            Text(global ? "重命名或删除标签会影响这个账号下使用它的所有收藏，不会删除收藏内容。" :
+                                    "只修改这条收藏的标签。移除标签不会影响其他收藏。")
+                        }
+                        if outcome == nil {
+                            if !global || rename != nil { nameEditor(catalog) }
+                            Section(global ? "全部云端标签" : "选择标签") {
+                                if catalog.rows.isEmpty { Text("还没有云端标签").foregroundStyle(.secondary) }
+                                let full = catalog.rows.filter { $0.bound == true }.count >= 12
+                                ForEach(catalog.rows) { entry in
+                                    tagRow(entry, full: full)
+                                }
+                            }
+                            .disabled(!canEdit)
+                        }
+                    }
+                } else if failed {
+                    ContentUnavailableView {
+                        Label("无法核对云端标签", systemImage: "tag.slash")
+                    } description: {
+                        Text("请确认已同步收藏，或关闭后重新读取详情。")
+                    } actions: {
+                        Button("重新读取") { attempt += 1 }
+                    }
+                } else { ProgressView("读取云端标签…") }
+            }
+            .navigationTitle(global ? "管理云端标签" : "收藏标签")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }.disabled(saving)
+                }
+            }
+            .interactiveDismissDisabled(saving)
+            .task(id: attempt) { await load() }
+            .confirmationDialog("确认修改微信云端标签？",
+                                isPresented: Binding(get: { proposed != nil }, set: { if !$0 { proposed = nil } }),
+                                titleVisibility: .visible, presenting: proposed) { change in
+                Button(change.kind == .delete ? "删除标签" : "确认修改", role: change.kind == .delete ? .destructive : nil) {
+                    perform(change)
+                }.disabled(!canEdit)
+                Button("取消", role: .cancel) {}
+            } message: { change in
+                Text(verbatim: confirmation(change))
+            }
+        }
+    }
+
+    @ViewBuilder private func tagRow(_ row: CloudFavoriteCatalog.Row, full: Bool) -> some View {
+        if global {
+            Menu {
+                Button("重命名") { rename = row; name = row.name }
+                Button("删除标签", role: .destructive) { proposed = .init(.delete, id: row.id) }
+            } label: {
+                HStack { Text(verbatim: row.name); Spacer(); Image(systemName: "ellipsis.circle") }
+            }
+        } else {
+            let attached = row.bound == true
+            let change = Change(attached ? .unbind : .bind, id: row.id)
+            Button { proposed = change } label: {
+                HStack {
+                    Text(verbatim: row.name)
+                    Spacer()
+                    Label(attached ? "移除" : "添加", systemImage: attached ? "minus.circle" : "plus.circle")
+                        .font(.subheadline)
+                }
+            }
+            .disabled(!attached && full)
+        }
+    }
+
+    private func nameEditor(_ catalog: CloudFavoriteCatalog) -> some View {
+        let change = Change(global ? .rename : .create, id: rename?.id, name: name)
+        return Section {
+            if let rename { LabeledContent("原标签", value: rename.name) }
+            TextField("新标签名称", text: $name).autocorrectionDisabled().textInputAutocapitalization(.never)
+            Button(global ? "重命名" : "新建并添加到此收藏") { proposed = change }
+                .disabled(catalog.target(for: change) == nil)
+            if global { Button("取消重命名", role: .cancel) { rename = nil; name = "" } }
+        } footer: {
+            Text("名称须唯一，最多 28 个字符和 80 字节。每条收藏最多 12 个标签。")
+        }
+        .disabled(!canEdit)
+    }
+
+    private func confirmation(_ change: Change) -> String {
+        guard active, let catalog, let id = catalog.target(for: change) else { return AppLanguage.text("标签状态已变化，请重新读取。") }
+        let old = catalog.rows.first { $0.id == change.id }?.name ?? ""
+        let name = change.name ?? ""
+        let text: String
+        switch change.kind {
+        case .rename: text = AppLanguage.text("将所有收藏中的「\(old)」重命名为「\(name)」。")
+        case .delete: text = AppLanguage.text("删除「\(old)」并从所有收藏移除该标签。不会删除收藏本身。")
+        case .bind: text = AppLanguage.text("为收藏 \(String(id)) 添加标签「\(old)」。")
+        case .unbind: text = AppLanguage.text("从收藏 \(String(id)) 移除标签「\(old)」。")
+        case .create: text = AppLanguage.text("新建标签「\(name)」并添加到收藏 \(String(id))。")
+        }
+        return AppLanguage.text("微信账号：\(workspace.accountDisplayName)（\(selection.scope.account)）") + "\n" + text
+    }
+
+    private func load() async {
+        guard active, catalog == nil, !saving else { return }
+        failed = false
+        do {
+            let reply = try await selection.request(workspace, in: inbox)
+            guard active, reply.kind == "cloud_favorite_catalog", let result = reply.cloudFavoriteCatalog,
+                  result.valid(for: selection.item?.id) else { throw NativeIssue.invalidReply }
+            catalog = result
+        } catch { if !Task.isCancelled { failed = true } }
+    }
+
+    private func perform(_ change: Change) {
+        guard canEdit, let catalog, catalog.target(for: change) != nil else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            guard active else { return }
+            let result = await submit(selection, catalog, change)
+            guard active else { return }
+            outcome = result
+            if result == .accepted { dismiss() }
+        }
+    }
+}
+
 @MainActor
 struct CloudFavoritesPanel: View {
     let workspace: NativeWorkspace
     let inbox: DemoStore
+    var initialFavoriteID: Int64? = nil
     @Environment(\.scenePhase) private var scene
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
@@ -150,6 +350,14 @@ struct CloudFavoritesPanel: View {
     @State private var lastSyncedBatchDeletes: [CloudFavoriteDeleteBatch.Target] = []
     @State private var failure: Failure?
     @State private var creating: CloudFavoriteEditor.Mode?
+    @State private var newNote: CloudNoteTarget?
+    @State private var catalogSelection: CatalogSelection?
+    @State private var starredFavIds: Set<UInt32> = []
+    @State private var favStarNotice: String?
+    @State private var thumbnails = FavoriteThumbnailCache()
+    @State private var quota: (scope: TagIndexScope, info: CloudFavoritesPage.Quota)?
+    @State private var favSpaceInfo: FavSpaceInfoPayload?
+    @State private var favSpaceLoading = false
     @State private var reviewAlert = false
     @State private var acknowledgedLookup: Task<Void, Never>?
     @State private var acknowledgedLookupToken: UUID?
@@ -161,13 +369,10 @@ struct CloudFavoritesPanel: View {
     @State private var batchSelection = Set<CloudFavoriteDeleteBatch.Target>()
     @State private var batchReview: BatchReview?
     @State private var batchSelectionChanged = false
+    @State private var autoOpenedItem: CloudFavorite?
+    @State private var openedInitialFavorite = false
 
     private enum Failure { case cache, sync, tagIndex, full, cursorLoop, continuationLimit }
-    private struct TagIndexScope: Equatable {
-        let account: String
-        let generation: UInt64
-        let lease: UUID
-    }
     private struct SyncProgress {
         let scope: TagIndexScope
         var savedPages = 0
@@ -288,6 +493,11 @@ struct CloudFavoritesPanel: View {
             failure != .cache && failure != .full && currentSnapshot.map { !$0.key.isEmpty } == true
     }
 
+    private struct ReadTrigger: Equatable {
+        let scope: TagIndexScope?
+        let hint: UUID?
+    }
+
     private var entrySyncScope: TagIndexScope? {
         guard libraryVisible, creating == nil, selectingBatch == nil,
               let snapshot = currentSnapshot, snapshot.pending == nil, failure == nil,
@@ -302,9 +512,20 @@ struct CloudFavoritesPanel: View {
         }
         .navigationTitle("收藏")
         .onAppear { libraryVisible = true }
-        .task(id: entrySyncScope) {
-            guard !Task.isCancelled, entryReads.claim(entrySyncScope) else { return }
+        .task(id: ReadTrigger(scope: entrySyncScope, hint: workspace.cloudFavoritesHint)) {
+            guard !Task.isCancelled, let scope = entrySyncScope else { return }
+            let entering = entryReads.claim(scope)
+            // A push can refresh this visible library, never restart a
+            // stopped read, start a write or take over a pending receipt.
+            guard entering || (!syncWasStopped && workspace.cloudFavoritesHint != nil) else { return }
             startSync(limit: nil, affectedTagIDs: nil)
+        }
+        .task(id: tagIndexScope) {
+            guard let scope = tagIndexScope else {
+                favSpaceInfo = nil
+                return
+            }
+            await loadFavSpaceInfo(expectedScope: scope)
         }
         .onChange(of: cacheAccount, initial: true) { _, current in
             running?.cancel()
@@ -317,6 +538,7 @@ struct CloudFavoritesPanel: View {
             lastSyncedBatchDeletes.removeAll()
             confirmedSaveLookup = nil
             creating = nil; reviewAlert = false
+            catalogSelection = nil
             if current != nil { recoverCache() }
         }
         .onChange(of: tagIndexScope) { _, current in
@@ -336,6 +558,18 @@ struct CloudFavoritesPanel: View {
         }
         .onChange(of: currentSnapshot?.updated) {
             if selectingBatch != nil { batchSelection.removeAll() }
+            tryAutoOpenInitialFavorite()
+        }
+        .onChange(of: currentSnapshot?.records.count, initial: true) {
+            tryAutoOpenInitialFavorite()
+        }
+        .navigationDestination(isPresented: Binding(
+            get: { autoOpenedItem != nil },
+            set: { if !$0 { autoOpenedItem = nil } }
+        )) {
+            if let item = autoOpenedItem {
+                favoriteDetail(item, account: workspace.account)
+            }
         }
         .onDisappear {
             libraryVisible = false
@@ -348,10 +582,15 @@ struct CloudFavoritesPanel: View {
                 Menu {
                     Button("文字") { creating = .text }.disabled(!canWrite)
                     Button("网页") { creating = .link }.disabled(!canWrite)
+                    Button("笔记") { newNote = CloudNoteTarget(workspace: workspace) }.disabled(!canWrite)
+                    Divider()
+                    Button { catalogSelection = .init(workspace) } label: {
+                        Label("管理云端标签", systemImage: "tag")
+                    }.disabled(!canWrite)
                 } label: {
                     Image(systemName: "plus")
                 }
-                .accessibilityLabel("新建微信收藏")
+                .accessibilityLabel("新建收藏或管理云端标签")
                 .disabled(!active)
             }
         }
@@ -367,6 +606,18 @@ struct CloudFavoritesPanel: View {
             Button("取消", role: .cancel) {}
         } message: { _ in
             Text("重新从微信读取收藏，不删除现有列表，不会重新提交任何写入。可能需要更多流量和时间。")
+        }
+        .alert(AppLanguage.text("星标收藏"), isPresented: Binding(get: { favStarNotice != nil }, set: { if !$0 { favStarNotice = nil } })) {
+            Button(AppLanguage.text("好"), role: .cancel) { favStarNotice = nil }
+        } message: {
+            Text(favStarNotice ?? "")
+        }
+        .sheet(item: $catalogSelection) { selected in
+            CloudCatalogSheet(workspace: workspace, inbox: inbox, selection: selected,
+                              permitsWrite: { canWrite }, submit: submitCatalog)
+        }
+        .sheet(item: $newNote) { target in
+            CloudNoteEditor(workspace: workspace, inbox: inbox, target: target, submit: submitNote)
         }
         .sheet(item: $creating) { mode in
             if active {
@@ -426,13 +677,19 @@ struct CloudFavoritesPanel: View {
                 Text("请先在官方微信核对这 \(targets.count) 项收藏是否删除。解除锁定不会重发，这些已选版本也不会再次批量提交。")
             } else if let targets = record.tagTargets {
                 Text("请先在官方微信核对这 \(targets.count) 项收藏上的标签。解除锁定不会重发；只有同步到更新版本后，才能再次批量添加标签。")
+            } else if let action = record.catalogAction, let id = record.target {
+                if action.global {
+                    Text("请在官方微信核对云端标签（编号 \(String(id))）及关联收藏。解除锁定不会重新提交。")
+                } else {
+                    Text("请在官方微信核对收藏 \(String(id)) 的标签。解除锁定不会重新提交。")
+                }
             } else if record.chatVisualSourceID != nil {
                 Text("请先在官方微信核对原件是否进入收藏。解除锁定不会重发；这条聊天消息的原件不会再次提交。")
             } else if let target = record.singleDeleteTarget {
                 Text("请先同步，或在官方微信核对编号 \(target.id) 的收藏。解除锁定不会标记删除成功，也不会重新提交。")
             } else if record.isInlineSave && record.acknowledgedID != nil {
                 Text("微信已返回收藏编号，但尚未读回并核实内容。请先在官方微信核对；解除锁定不会重发。")
-            } else if let id = record.target, ["tags", "edit_text", "edit_link"].contains(record.kind) {
+            } else if let id = record.target, ["tags", "edit_text", "edit_link", "touch_chat"].contains(record.kind) {
                 Text("请先在官方微信核对编号 \(id) 的原收藏是否显示预期修改。解除锁定不会重新提交。")
             } else {
                 Text("请先在官方微信确认是否已成功。解除锁定只清除本机的待确认记录，不会重发。")
@@ -442,6 +699,11 @@ struct CloudFavoritesPanel: View {
 
     private var cloudList: some View {
         List {
+            if favSpaceInfo != nil || favSpaceLoading || (quota != nil && quota?.scope == tagIndexScope && quota?.info.valid == true) {
+                Section {
+                    favSpaceCapacityCard
+                }
+            }
             Section {
                 Button(action: startManualSync) {
                     if let progress = currentSyncProgress {
@@ -568,7 +830,7 @@ struct CloudFavoritesPanel: View {
             } header: {
                 Text("微信云端收藏")
             } footer: {
-                Text("搜索已同步的文字和网页收藏，可匹配标题、摘要和标签。")
+                Text("搜索已同步收藏的标题、摘要和标签。笔记正文和附件仅在打开时读取。")
             }
             if let current = currentSnapshot, current.updated != nil {
                 savedRows(current)
@@ -583,11 +845,134 @@ struct CloudFavoritesPanel: View {
         }
         .searchable(text: $query, prompt: "搜索已同步的收藏或标签")
         .refreshable {
+            if let scope = tagIndexScope {
+                await loadFavSpaceInfo(expectedScope: scope)
+            }
             if failure == .cache { recoverCache() }
             if failure != .cache {
                 startManualSync()
                 if currentSyncProgress != nil { await running?.value }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var favSpaceCapacityCard: some View {
+        let info = favSpaceInfo
+        let usedBytes: UInt64 = info?.usedSize ?? UInt64(max(0, quota?.info.used ?? 0))
+        let totalBytes: UInt64 = info?.totalSize ?? UInt64(max(0, quota?.info.total ?? 0))
+        let fraction: Double = totalBytes > 0 ? min(1.0, max(0.0, Double(usedBytes) / Double(totalBytes))) : 0
+        let isCritical = fraction >= 0.85
+        let isHigh = fraction >= 0.70
+        let tintColor: Color = isCritical ? .red : (isHigh ? .orange : .teal)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("收藏云空间", systemImage: isHigh ? "externaldrive.badge.exclamationmark" : "externaldrive.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isCritical ? .red : .primary)
+                Spacer()
+                if favSpaceLoading && info == nil {
+                    ProgressView().controlSize(.mini)
+                } else if totalBytes > 0 {
+                    Text(String(format: "已用 %.1f%%", fraction * 100))
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(tintColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(tintColor.opacity(0.14), in: Capsule())
+                }
+            }
+
+            if totalBytes > 0 {
+                let usedMB = String(format: "%.1f MB", Double(usedBytes) / (1024.0 * 1024.0))
+                let totalGB = totalBytes >= 1024 * 1024 * 1024
+                    ? String(format: "%.2f GB", Double(totalBytes) / (1024.0 * 1024.0 * 1024.0))
+                    : String(format: "%.0f MB", Double(totalBytes) / (1024.0 * 1024.0))
+
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.18))
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: isCritical ? [.orange, .red] : (isHigh ? [.yellow, .orange] : [.teal, .green]),
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(6, proxy.size.width * fraction))
+                    }
+                }
+                .frame(height: 8)
+
+                Text("已用 \(usedMB) / 总容量 \(totalGB)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if let info {
+                HStack(spacing: 8) {
+                    spaceLimitPill(
+                        title: "单个文件上限",
+                        bytes: UInt64(info.maxFileSize)
+                    )
+                    spaceLimitPill(
+                        title: "自动上传上限",
+                        bytes: UInt64(info.maxAutoUploadSize)
+                    )
+                }
+            }
+
+            if isHigh && totalBytes > 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                    Text(isCritical ? "云空间占用过高，请及时清理冗余收藏或大附件" : "云空间占用较高，建议留意剩余容量")
+                        .font(.caption)
+                }
+                .foregroundStyle(isCritical ? .red : .orange)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((isCritical ? Color.red : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func spaceLimitPill(title: String, bytes: UInt64) -> some View {
+        let formatted: String = {
+            guard bytes > 0 else { return "--" }
+            if bytes >= 1024 * 1024 {
+                return String(format: "%.0f MB", Double(bytes) / (1024.0 * 1024.0))
+            } else if bytes >= 1024 {
+                return String(format: "%.0f KB", Double(bytes) / 1024.0)
+            } else {
+                return "\(bytes) B"
+            }
+        }()
+        return HStack(spacing: 4) {
+            Text(title)
+                .foregroundStyle(.secondary)
+            Text(formatted)
+                .fontWeight(.medium)
+                .foregroundStyle(.primary)
+        }
+        .font(.caption2.monospacedDigit())
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color(.tertiarySystemFill), in: Capsule())
+    }
+
+    private func loadFavSpaceInfo(expectedScope: TagIndexScope) async {
+        guard !favSpaceLoading else { return }
+        favSpaceLoading = true
+        defer { favSpaceLoading = false }
+        if case .success(let info) = await workspace.fetchFavSpaceInfo(),
+           tagIndexScope == expectedScope, info.ok {
+            favSpaceInfo = info
         }
     }
 
@@ -719,7 +1104,7 @@ struct CloudFavoritesPanel: View {
                 ContentUnavailableView(partial ? "已读取的内容中没有匹配" : "没有匹配的收藏",
                                        systemImage: "magnifyingglass")
             } else {
-                ContentUnavailableView(partialInventory ? "已保存的分页中暂无收藏" : "暂无文字或网页收藏",
+                ContentUnavailableView(partialInventory ? "已保存的分页中暂无收藏" : "暂无可显示的收藏",
                                        systemImage: "bookmark")
             }
         } else {
@@ -751,6 +1136,27 @@ struct CloudFavoritesPanel: View {
                                                 batchSelection.count >= CloudFavoriteDeleteBatch.countRange.upperBound))
                     } else {
                         favoriteNavigationLink(item, account: account)
+                            .swipeActions(edge: .leading) {
+                                let isStarred = starredFavIds.contains(item.id)
+                                Button {
+                                    Task {
+                                        let next = !isStarred
+                                        switch await workspace.callMobileFeature("fav_star_action", params: [
+                                            "fav_id": item.id,
+                                            "star": next,
+                                        ]) {
+                                        case .success:
+                                            if next { starredFavIds.insert(item.id) } else { starredFavIds.remove(item.id) }
+                                            favStarNotice = next ? AppLanguage.text("已设为星标置顶收藏") : AppLanguage.text("已取消星标置顶")
+                                        case .failure(let err):
+                                            favStarNotice = err.message
+                                        }
+                                    }
+                                } label: {
+                                    Label(AppLanguage.text(isStarred ? "取消星标" : "星标"), systemImage: isStarred ? "star.slash" : "star.fill")
+                                }
+                                .tint(.orange)
+                            }
                     }
                 }
             }
@@ -776,9 +1182,10 @@ struct CloudFavoritesPanel: View {
     }
 
     @ViewBuilder private func favoriteDetail(_ item: CloudFavorite, account: String) -> some View {
-        if active && workspace.account == account && item.kind?.isOffered == true {
+        if active && workspace.account == account && item.kind?.isCloudOffered == true {
             CloudFavoriteDetail(workspace: workspace, inbox: inbox, item: item,
-                                permitsWrite: { canWrite }, submit: submit)
+                                permitsWrite: { canWrite }, submit: submit, submitNote: submitNote,
+                                submitCatalog: submitCatalog)
         } else {
             ContentUnavailableView("微信收藏暂不可用", systemImage: "lock")
         }
@@ -792,19 +1199,27 @@ struct CloudFavoritesPanel: View {
                 } else {
                     Text(verbatim: item.title).lineLimit(1)
                 }
-                if !item.preview.isEmpty {
-                    Text(verbatim: item.preview).foregroundStyle(.secondary).font(.footnote).lineLimit(2)
+                if !item.displayPreview.isEmpty {
+                    Text(verbatim: item.displayPreview).foregroundStyle(.secondary).font(.footnote).lineLimit(2)
                 }
                 if let tags = item.tags, !tags.isEmpty {
                     Text(verbatim: tags.joined(separator: " · "))
                         .foregroundStyle(.secondary).font(.caption).lineLimit(1)
                 }
             }
-        } icon: { Image(systemName: item.kind?.symbol ?? "bookmark") }
+        } icon: {
+            if let summary = item.mediaSummary, let index = summary.thumbnail {
+                FavoriteRowThumbnail(workspace: workspace, inbox: inbox, cache: thumbnails, item: item,
+                    version: .init(id: item.id, sequence: item.sequence, revision: summary.revision),
+                    index: index, idle: running == nil && !workspace.cloudFavoritesWriting && active)
+            } else {
+                Image(systemName: item.kind?.symbol ?? "bookmark")
+            }
+        }
     }
 
     private func matchesCurrentFilter(_ item: CloudFavorite) -> Bool {
-        item.kind?.isOffered == true && search.matches(item)
+        item.kind?.isCloudOffered == true && search.matches(item)
     }
 
     private func batchButton(_ mode: CloudFavoriteBatchMode, systemImage: String) -> some View {
@@ -900,6 +1315,60 @@ struct CloudFavoritesPanel: View {
         batchSelectionChanged = false
     }
 
+    private func submitCatalog(_ selected: CatalogSelection, _ catalog: CloudFavoriteCatalog,
+                               _ change: CloudFavoriteCatalog.Change) async -> CloudFavoriteOutcome {
+        guard canWrite, !Task.isCancelled, selected.scope == tagIndexScope,
+              selected.current(workspace, in: inbox) else { return .notSubmitted }
+        let store = CloudFavoritesCache(account: selected.scope.account)
+        let affected: Set<UInt32>
+        if let item = selected.item { affected = [item.id] }
+        else {
+            guard let old = catalog.rows.first(where: { $0.id == change.id })?.name else { return .notSubmitted }
+            affected = Set((currentSnapshot?.offeredFavorites ?? []).lazy.filter {
+                $0.tagIndexed == true && $0.tags?.contains(old) == true
+            }.map(\.id))
+        }
+        let review: CloudFavoritesCache.Review
+        do { review = try store.beginCatalog(catalog, item: selected.item, change: change) }
+        catch { recoverCache(); return .notSubmitted }
+        workspace.cloudFavoritesWriting = true
+        var result = CloudFavoriteOutcome.needsReview
+        defer {
+            workspace.cloudFavoritesWriting = false
+            if selected.scope == tagIndexScope {
+                recoverCache()
+                if result == .accepted {
+                    if change.kind.global { tagFilter = nil }
+                    deferredTagTargets.removeAll()
+                    refreshAfterWrite(affectedTagIDs: affected)
+                }
+            }
+        }
+        do {
+            let reply = try await selected.request(workspace, in: inbox, edit: [
+                "operation": CloudFavoriteCommand.operationToken(review.operation),
+                "revision": catalog.revision, "change": change.wire,
+            ])
+            guard selected.scope == tagIndexScope, reply.kind == "cloud_favorite_write",
+                  let receipt = reply.cloudFavoriteWrite else { return .needsReview }
+            try store.finish(review, receipt: receipt, catalog: catalog)
+            result = receipt.outcome
+        } catch { return .needsReview }
+        return result
+    }
+
+    private func submitNote(_ draft: CloudNoteSubmission) async throws -> CloudNoteCommit {
+        guard canWrite, let scope = tagIndexScope, draft.target.current(workspace, in: inbox) else {
+            return .init(outcome: .notSubmitted)
+        }
+        let result = try await workspace.submitFavoriteNote(draft, in: inbox)
+        if tagIndexScope == scope {
+            recoverCache()
+            if result.outcome == .accepted { refreshAfterWrite() }
+        }
+        return result
+    }
+
     private func submit(_ command: CloudFavoriteCommand) async throws -> CloudFavoriteOutcome {
         try await submitReceipt(command).outcome
     }
@@ -926,6 +1395,17 @@ struct CloudFavoritesPanel: View {
             }
         }
         return result
+    }
+
+    private func tryAutoOpenInitialFavorite() {
+        guard !openedInitialFavorite,
+              let targetID = initialFavoriteID, targetID > 0,
+              let favID = UInt32(exactly: targetID),
+              let match = currentSnapshot?.records[favID],
+              !match.deleted,
+              match.kind?.isCloudOffered == true else { return }
+        openedInitialFavorite = true
+        autoOpenedItem = match
     }
 
     private func recoverCache() {
@@ -1071,6 +1551,7 @@ struct CloudFavoritesPanel: View {
         syncIncomplete = true
         syncWasStopped = false
         syncProgress = .init(scope: scope)
+        let pendingHint = workspace.cloudFavoritesHint
         running = Task { @MainActor in
             var readSucceeded = false
             defer {
@@ -1088,10 +1569,12 @@ struct CloudFavoritesPanel: View {
                     guard !Task.isCancelled, tagIndexScope == scope, !workspace.cloudFavoritesWriting else { return }
                     let isFreshFirstPage = startingFresh && savedPages == 0
                     let page = try await workspace.readCloudFavorites(cursor: isFreshFirstPage ? "" : before.key,
+                                                                      includeQuota: savedPages == 0,
                                                                       account: scope.account,
                                                                       generation: scope.generation, lease: scope.lease,
                                                                       in: inbox)
                     guard !Task.isCancelled, tagIndexScope == scope, !workspace.cloudFavoritesWriting else { return }
+                    if savedPages == 0 { quota = page.quota.map { (scope, $0) } }
                     let pendingDelete = before.pending?.singleDeleteTarget
                     let pendingBatchDelete = before.pending?.batchDeleteSyncTargets
                     before = try isFreshFirstPage ? activeCache.restartSync(with: page, against: before) :
@@ -1105,6 +1588,7 @@ struct CloudFavoritesPanel: View {
                     savedPages += 1
                     syncProgress?.savedPages = savedPages
                     if !before.more {
+                        if workspace.cloudFavoritesHint == pendingHint { workspace.cloudFavoritesHint = nil }
                         syncIncomplete = false
                         readSucceeded = true
                         return
@@ -1440,18 +1924,28 @@ private struct CloudFavoriteDetail: View {
     let item: CloudFavorite
     let permitsWrite: () -> Bool
     let submit: (CloudFavoriteCommand) async throws -> CloudFavoriteOutcome
+    let submitNote: (CloudNoteSubmission) async throws -> CloudNoteCommit
+    let submitCatalog: CloudCatalogSheet.Submit
     @Environment(\.scenePhase) private var scene
     @Environment(\.dismiss) private var dismiss
     @State private var reviewedURL: URL?
+    @State private var prefersReader = false
     @State private var showingURL = false
     @State private var record: CloudFavoriteRecord?
     @State private var failed = false
     @State private var editingTags = false
+    @State private var catalogSelection: CatalogSelection?
+    @State private var starredFavIds: Set<UInt32> = []
+    @State private var favStarNotice: String?
     @State private var editingText = false
     @State private var editingLink = false
+    @State private var editingNote: CloudNoteTarget?
     @State private var confirmDelete = false
     @State private var message: CloudFavoriteOutcome?
     @State private var submitting = false
+    @State private var loadedNoteDocument: CloudNoteDocument?
+    @State private var longImageContent: NoteLongImageContent?
+    @State private var preparingLongImage = false
     private var active: Bool { scene == .active && workspace.displayedFavoritesInbox === inbox }
     private var canRead: Bool { active && workspace.phase == .connected }
     private var canEdit: Bool {
@@ -1469,21 +1963,26 @@ private struct CloudFavoriteDetail: View {
         .onChange(of: canRead) { _, allowed in
             if !allowed { showingURL = false; reviewedURL = nil; record = nil }
         }
-        .fullScreenCover(isPresented: $showingURL, onDismiss: { reviewedURL = nil }) {
+        .fullScreenCover(isPresented: Binding(
+            get: { showingURL && canRead && reviewedURL != nil && record?.rich.webAddress == reviewedURL },
+            set: { if !$0 { showingURL = false } }
+        ), onDismiss: { reviewedURL = nil }) {
             if canRead, let url = reviewedURL, record?.rich.webAddress == url {
-                WeChatWebViewer(
-                    initialURL: url,
-                    accountID: workspace.account,
-                    accountDisplayName: workspace.accountDisplayName,
-                    resolver: { url, reason, referer, cookie in
-                        await workspace.resolveWeChatWebPage(url: url, scene: .favorites, reason: reason,
-                                                             referer: referer, cookieBase64: cookie)
-                    }
-                )
+                WeChatWebViewerSheet(initialURL: url, workspace: workspace)
             }
         }
+        .sheet(item: $longImageContent) { content in
+            NoteLongImageSheet(content: content)
+        }
+        .sheet(item: $editingNote, onDismiss: { Task { await refresh() } }) { target in
+            CloudNoteEditor(workspace: workspace, inbox: inbox, target: target, submit: submitNote)
+        }
+        .sheet(item: $catalogSelection, onDismiss: { Task { await refresh() } }) { selected in
+            CloudCatalogSheet(workspace: workspace, inbox: inbox, selection: selected,
+                              permitsWrite: { canEdit }, submit: submitCatalog)
+        }
         .sheet(isPresented: $editingTags) {
-            if canRead, let record, let tags = record.tags {
+            if canRead, let record, record.editableTags == true, let tags = record.tags {
                 CloudFavoriteEditor(mode: .tags, account: workspace.accountDisplayName,
                                     initial: tags.joined(separator: "，")) { command in
                     guard case .tags(let tags) = command else { return .init(outcome: .notSubmitted, id: nil) }
@@ -1549,7 +2048,7 @@ private struct CloudFavoriteDetail: View {
             } else {
                 Section {
                     let title = record?.title ?? item.title
-                    let body = record?.body ?? item.preview
+                    let body = record?.body.isEmpty == false ? record?.body ?? "" : item.displayPreview
                     if !title.isEmpty { Text(verbatim: title).font(.headline).textSelection(.enabled) }
                     if !body.isEmpty { Text(verbatim: body).textSelection(.enabled) }
                     if item.updated > 0 {
@@ -1573,16 +2072,66 @@ private struct CloudFavoriteDetail: View {
                     }
                 }
                 if item.type == 5, let rich = record?.rich { richSections(rich) }
+                if item.type == 6, let pin = record?.rich.location {
+                    Section("位置") {
+                        if !pin.name.isEmpty { Text(verbatim: pin.name).font(.headline) }
+                        if !pin.address.isEmpty { Text(verbatim: pin.address).textSelection(.enabled) }
+                        Text(verbatim: "\(pin.latitude), \(pin.longitude)").font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                if canRead, let record, let version = record.version, record.rich.assets?.isEmpty == false {
+                    CloudFavoriteMediaSection(workspace: workspace, inbox: inbox, version: version, rich: record.rich,
+                                              canEdit: canEdit, edit: { document in
+                        guard canEdit else { return }
+                        editingNote = CloudNoteTarget(workspace: workspace, record: record, document: document)
+                    }, didRead: { document in
+                        loadedNoteDocument = document
+                    })
+                        .id(version)
+                }
+                Section {
+                    Button {
+                        exportLongImage()
+                    } label: {
+                        if preparingLongImage {
+                            ProgressView("正在生成长图…")
+                        } else {
+                            Label("导出为长图", systemImage: "photo.stack")
+                        }
+                    }
+                    .disabled(preparingLongImage)
+                    Button {
+                        let noteTitle = (record?.title.isEmpty == false ? record?.title : nil)
+                            ?? (item.title.isEmpty ? item.typeTitle : item.title)
+                        let noteSubtitle = (record?.body.isEmpty == false ? record?.body : nil)
+                            ?? item.displayPreview
+                        FloatingTaskHub.shared.minimize(
+                            kind: .note,
+                            title: noteTitle,
+                            subtitle: String(noteSubtitle.prefix(60)),
+                            urlString: String(item.id)
+                        )
+                        dismiss()
+                    } label: {
+                        Label("最小化到浮窗", systemImage: "pip.enter")
+                    }
+                }
                 if record?.editableText == true {
                     Button("编辑微信收藏文字") { editingText = true }.disabled(!canEdit)
                 }
                 if record?.editableLink == true {
                     Button("编辑微信网页收藏") { editingLink = true }.disabled(!canEdit)
                 }
-                if let tags = record?.tags {
+                if let record, !record.deleted {
                     Section("标签") {
-                        if !tags.isEmpty { Text(verbatim: tags.joined(separator: " · ")) }
-                        Button("编辑微信收藏标签") { editingTags = true }.disabled(!canEdit)
+                        if let tags = record.tags, !tags.isEmpty { Text(verbatim: tags.joined(separator: " · ")) }
+                        Button("添加或移除云端标签") {
+                            guard canEdit else { return }
+                            catalogSelection = .init(workspace, item: .init(id: record.id, sequence: record.sequence))
+                        }.disabled(!canEdit)
+                        if record.editableTags == true, record.tags != nil {
+                            Button("按顺序编辑全部标签") { editingTags = true }.disabled(!canEdit)
+                        }
                     }
                 }
                 if record != nil {
@@ -1596,8 +2145,17 @@ private struct CloudFavoriteDetail: View {
     @ViewBuilder private func richSections(_ rich: CloudFavoriteRich) -> some View {
         if let link = rich.webAddress {
             Section("网页") {
+                if WeChatWebViewer.supportsReader(link) {
+                    Button {
+                        guard canRead else { return }
+                        prefersReader = true
+                        reviewedURL = link
+                        showingURL = true
+                    } label: { Label("阅读文章", systemImage: "book.pages") }.disabled(!canRead)
+                }
                 Button {
                     guard canRead else { return }
+                    prefersReader = false
                     reviewedURL = link
                     showingURL = true
                 } label: {
@@ -1609,7 +2167,7 @@ private struct CloudFavoriteDetail: View {
     }
 
     private func refresh() async {
-        record = nil; failed = false
+        record = nil; failed = false; loadedNoteDocument = nil
         guard canRead else { return }
         do {
             let result = try await workspace.readCloudFavorite(item.id, in: inbox)
@@ -1617,6 +2175,101 @@ private struct CloudFavoriteDetail: View {
         } catch {
             if canRead && !Task.isCancelled { failed = true }
         }
+    }
+
+    private func exportLongImage() {
+        guard !preparingLongImage else { return }
+        preparingLongImage = true
+        let currentRecord = record
+        let currentDoc = loadedNoteDocument
+        Task { @MainActor in
+            defer { preparingLongImage = false }
+            let rawTitle = (currentRecord?.title.isEmpty == false ? currentRecord?.title : nil)
+                ?? (item.title.isEmpty ? item.typeTitle : item.title)
+            let dateEpoch = (item.favoriteDate ?? 0) > 0 ? item.favoriteDate! : item.updated
+            let dateText = dateEpoch > 0
+                ? DateFormatter.localizedString(from: Date(timeIntervalSince1970: Double(dateEpoch)), dateStyle: .medium, timeStyle: .short)
+                : ""
+            var exportItems: [NoteLongImageContent.Item] = []
+
+            if let doc = currentDoc, let rich = currentRecord?.rich {
+                for block in doc.blocks {
+                    switch block {
+                    case .heading(let value):
+                        exportItems.append(.heading(value))
+                    case .text(let value):
+                        exportItems.append(contentsOf: NoteLongImageContent.parseText(value))
+                    case .bullet(let value):
+                        exportItems.append(.bullet(value))
+                    case .unknownAttachment:
+                        exportItems.append(.attachment(icon: "paperclip", name: AppLanguage.text("未识别的附件"), detail: ""))
+                    case .missingAttachment:
+                        exportItems.append(.attachment(icon: "exclamationmark.triangle", name: AppLanguage.text("附件不可用"), detail: ""))
+                    case .media(let index):
+                        if let asset = rich.media.first(where: { $0.index == index }) {
+                            await appendAsset(asset, version: currentRecord?.version, into: &exportItems)
+                        }
+                    }
+                }
+                let extraMedia = rich.media.filter { !doc.blocks.contains(.media($0.index)) }
+                for asset in extraMedia {
+                    await appendAsset(asset, version: currentRecord?.version, into: &exportItems)
+                }
+            } else {
+                let bodyText = (currentRecord?.body.isEmpty == false ? currentRecord?.body : nil) ?? item.displayPreview
+                if !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    exportItems.append(contentsOf: NoteLongImageContent.parseText(bodyText))
+                }
+                if let link = currentRecord?.rich.webAddress {
+                    exportItems.append(.attachment(icon: "link", name: link.absoluteString, detail: ""))
+                }
+                if let pin = currentRecord?.rich.location {
+                    let locName = pin.name.isEmpty ? AppLanguage.text("位置") : pin.name
+                    let locDetail = pin.address.isEmpty ? "\(pin.latitude), \(pin.longitude)" : pin.address
+                    exportItems.append(.attachment(icon: "mappin.and.ellipse", name: locName, detail: locDetail))
+                }
+                if let media = currentRecord?.rich.media {
+                    for asset in media {
+                        await appendAsset(asset, version: currentRecord?.version, into: &exportItems)
+                    }
+                }
+            }
+
+            if exportItems.isEmpty {
+                exportItems.append(.paragraph(item.typeTitle))
+            }
+
+            longImageContent = NoteLongImageContent(
+                title: rawTitle,
+                subtitle: workspace.accountDisplayName,
+                dateText: dateText,
+                items: exportItems
+            )
+        }
+    }
+
+    private func appendAsset(_ asset: CloudFavoriteAsset, version: CloudFavoriteVersion?,
+                             into items: inout [NoteLongImageContent.Item]) async {
+        if asset.kind == .image, canRead, let version {
+            if let copy = try? await workspace.downloadFavorite(asset, version: version, thumbnail: false, in: inbox),
+               let ui = UIImage(contentsOfFile: copy.url.path) {
+                items.append(.image(ui, caption: asset.title))
+                return
+            }
+            if let thumb = try? await workspace.downloadFavorite(asset, version: version, thumbnail: true, in: inbox),
+               let ui = UIImage(contentsOfFile: thumb.url.path) {
+                items.append(.image(ui, caption: asset.title))
+                return
+            }
+        }
+        let icon: String = switch asset.kind {
+        case .image: "photo"
+        case .video, .channels, .cover: "film"
+        default: "doc"
+        }
+        let name = asset.title.isEmpty ? AppLanguage.text("收藏附件") : asset.title
+        let sizeText = asset.size.flatMap { $0 <= UInt64(Int64.max) ? ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) : nil } ?? ""
+        items.append(.attachment(icon: icon, name: name, detail: sizeText))
     }
 }
 

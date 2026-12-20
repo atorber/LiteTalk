@@ -4,6 +4,32 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// AVFoundation can resume a data request partway through the original span.
+/// A finite request may extend past EOF, but cannot wrap or amplify the read.
+struct VideoReadRange: Equatable {
+    var next: Int64
+    let end: Int64
+
+    init?(start: Int64, current: Int64, count: Int, toEnd: Bool, total: Int64) {
+        guard total > 0, start >= 0, start <= total, current >= 0,
+              current == 0 || current >= start, count >= 0 else { return nil }
+        next = max(start, current)
+        end = toEnd ? total : start + min(total - start, Int64(count))
+        guard next <= end else { return nil }
+    }
+
+    func page(size: Int) -> Int64 { next / Int64(size) * Int64(size) }
+
+    mutating func consume(_ data: Data, at origin: Int64) -> Data? {
+        guard origin >= 0, origin <= next, next < end,
+              let skip = Int(exactly: next - origin), skip < data.count else { return nil }
+        let size = min(data.count - skip, Int(end - next))
+        let start = data.startIndex + skip
+        next += Int64(size)
+        return data.subdata(in: start..<(start + size))
+    }
+}
+
 enum VideoKind: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case standard, original
     var id: Self { self }
@@ -38,6 +64,14 @@ struct AttachedVideo: Codable, Equatable {
     let copies: [VideoCopy]
     let protectedPacket: Data?
     var originalSource: OriginalVideoSource? = nil
+    var thumbWidth: Int? = nil
+    var thumbHeight: Int? = nil
+    var contentDigest: String? = nil
+    var posterDigest: String? = nil
+
+    private static func validHex32(_ value: String) -> Bool {
+        value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
 
     var isValid: Bool {
         (seconds.map { (1...86_400).contains($0) } ?? true) &&
@@ -45,7 +79,11 @@ struct AttachedVideo: Codable, Equatable {
             copies.allSatisfy { (1...Self.maxReceiveBytes).contains($0.byteCount) } &&
             (originalSource.map { $0.isValid && copies.isEmpty && protectedPacket == nil } ?? true) &&
             (copies.isEmpty ? protectedPacket == nil :
-                (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? false))
+                (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? false)) &&
+            (thumbWidth.map { (1...16_384).contains($0) } ?? true) &&
+            (thumbHeight.map { (1...16_384).contains($0) } ?? true) &&
+            (contentDigest.map(Self.validHex32) ?? true) &&
+            (posterDigest.map(Self.validHex32) ?? true)
     }
 
     func enriches(_ previous: AttachedVideo) -> Bool {
@@ -161,6 +199,8 @@ struct VideoSubmission {
     let confirmedRecipient: String
     var imageGroupID: String? = nil
     var imageGroupCount: Int? = nil
+    var quoteServerID: String? = nil
+    var quoteCreatedAt: UInt32? = nil
 }
 
 @MainActor
@@ -242,7 +282,7 @@ final class StagedChannelsVideo: Identifiable, Sendable {
 /// directory. They are not shared or exported, and external media references
 /// are disallowed even when the local container is otherwise valid.
 final class PrivateClip: Sendable {
-    static let channelsMaxBytes = 32 * 1024 * 1024
+    static let channelsMaxBytes = 512 * 1024 * 1024
     private let directory: URL
     let url: URL
 

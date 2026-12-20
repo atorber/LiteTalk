@@ -1,6 +1,38 @@
 import CryptoKit
 import Foundation
 
+struct ForwardedMediaKey: Hashable {
+    let account: String
+    let message: MessageKey
+    let variant: String
+}
+
+@MainActor
+final class ForwardedMediaMemory<Image> {
+    private var images: [ForwardedMediaKey: Image] = [:]
+    private var order: [ForwardedMediaKey] = []
+    private(set) var revision = UUID()
+
+    func image(for key: ForwardedMediaKey) -> Image? { images[key] }
+
+    func store(_ image: Image, for key: ForwardedMediaKey) {
+        if images[key] == nil {
+            order.append(key)
+            if order.count > 120 { images.removeValue(forKey: order.removeFirst()) }
+        }
+        images[key] = image
+    }
+
+    func clear(account: String, thread: String? = nil) {
+        revision = UUID() // Fence in-flight loads, even if the matching slot is not yet populated.
+        order.removeAll { key in
+            guard key.account == account, thread == nil || key.message.threadID == thread else { return false }
+            images.removeValue(forKey: key)
+            return true
+        }
+    }
+}
+
 struct ForwardedItem: Codable, Identifiable, Equatable, Sendable {
     var id: String { path }
     let path: String
@@ -27,9 +59,11 @@ struct ForwardedText: Codable, Equatable, Sendable {
     var items: [ForwardedItem]? = nil
     var hasMedia: Bool? = nil
     var shareRecord: String? = nil
+    var historyDigest: String? = nil
     var expandedXml: Data? = nil
 
     var isValid: Bool { ForwardedRecord.safe(transcript, max: 64 * 1024) &&
+        (historyDigest.map { !truncated && AttachedFile.validDigest($0) } ?? true) &&
         (shareRecord.map { !truncated && !$0.isEmpty && $0.utf8.count <= 256 * 1024 } ?? true) }
 }
 
@@ -44,6 +78,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
     var needsExpansion: Bool? = nil
     var hasMedia: Bool? = nil
     var shareRecord: String? = nil
+    var historyDigest: String? = nil
     var expandedXml: Data? = nil
     let locatorHash: String?
     var protectedPacket: Data?
@@ -55,7 +90,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
                 truncated: truncated,
                 items: items,
                 hasMedia: hasMedia,
-                shareRecord: shareRecord, expandedXml: expandedXml
+                shareRecord: shareRecord, historyDigest: historyDigest, expandedXml: expandedXml
             )
         }
     }
@@ -65,6 +100,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
               (summary.map { Self.safe($0, max: 4096) } ?? true),
               (text?.isValid ?? true) else { return false }
         if shareRecord != nil && (transcript == nil || truncated || needsExpansion == true) { return false }
+        if let historyDigest, truncated || needsExpansion == true || !AttachedFile.validDigest(historyDigest) { return false }
         if let locatorHash {
             guard locatorHash.utf8.count == 64, locatorHash.utf8.allSatisfy({
                 (48...57).contains($0) || (97...102).contains($0)
@@ -92,6 +128,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
         result.needsExpansion = false
         result.hasMedia = verified.hasMedia
         result.shareRecord = verified.shareRecord
+        result.historyDigest = verified.historyDigest
         result.expandedXml = verified.expandedXml
         if verified.expandedXml != nil || verified.hasMedia != true {
             result.protectedPacket = nil
@@ -271,7 +308,11 @@ struct ForwardBatchStamp: Codable, Equatable {
     var card: ForwardCardKind? = nil
     var media: ReviewedForwardMedia.Kind? = nil
     var assetHash: String? = nil
-    var valid: Bool { (media == nil ? assetHash == nil : assetHash.map(AttachedFile.validDigest) == true) && (media == nil || (mode == .separate && card == nil)) && (card == nil || mode == .separate) && AttachedFile.validDigest(digest) && (1...101).contains(count) && (0..<count).contains(part) }
+    var historyDigest: String? = nil
+    var valid: Bool {
+        if let historyDigest, !(combinedCard || card == .record) || !AttachedFile.validDigest(historyDigest) { return false }
+        return (media == nil ? assetHash == nil : assetHash.map(AttachedFile.validDigest) == true) && (media == nil || (mode == .separate && card == nil)) && (card == nil || mode == .separate) && AttachedFile.validDigest(digest) && (1...101).contains(count) && (0..<count).contains(part)
+    }
     var combinedCard: Bool { mode == .combine && part == 0 }
 }
 

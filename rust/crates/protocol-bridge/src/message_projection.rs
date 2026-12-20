@@ -4,24 +4,12 @@
 use roxmltree::{Document, Node, ParsingOptions};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use wechat_ext_compat::xml_read::{child, leaf};
+use wechat_protocol::channels_card::{parse_channels_post_card, ChannelsPostCard};
+use wechat_protocol::music_card::{SUBTYPE_MUSIC, SUBTYPE_MUSIC_VIDEO};
 use wechat_protocol::wire::AddMessage;
 
-fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
-    let mut matches = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let first = matches.next()?;
-    (matches.next().is_none() && first.tag_name().namespace().is_none()).then_some(first)
-}
-
-fn leaf(node: Node<'_, '_>) -> Option<String> {
-    (!node.children().any(|n| n.is_element())).then(|| {
-        node.children()
-            .filter(|n| n.is_text())
-            .filter_map(|n| n.text())
-            .collect()
-    })
-}
+pub(super) const CHANNELS_POST: u32 = wechat_protocol::channels_card::CHANNELS_POST_SUBTYPE as u32;
 
 fn field(node: Node<'_, '_>, name: &str) -> Option<String> {
     child(node, name).and_then(leaf)
@@ -33,6 +21,8 @@ fn id(raw: &str) -> Option<String> {
     (positive.to_string() == raw).then(|| raw.into())
 }
 
+// Existing message envelope and payment rules only support these rooms.
+// Presentation uses the broader upstream peer family, not this authorization test.
 fn group(name: &str) -> bool {
     name.ends_with("@chatroom") || name.ends_with("@im.chatroom")
 }
@@ -120,9 +110,17 @@ fn has_notice_url(text: &str) -> bool {
             })
 }
 
-/// Type 50 is stored call history, not an incoming-call control. Keep only
-/// the optional human-readable leaf, never XML, signaling or relay fields.
-pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
+/// Type 50 is a display record, not a ringing signal. Only account-bound
+/// digests leave the parser; never persist raw call IDs, keys, relay or XML.
+pub(crate) struct CallRow {
+    pub display: serde_json::Value,
+    pub timestamp: u32,
+    pub unread: bool,
+}
+
+pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<CallRow> {
+    use serde_json::json;
+    use wechat_protocol::protobuf as p;
     if message.message_type != 50
         || message.peer == account
         || (message.from != account && message.to != account)
@@ -139,21 +137,98 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_
     if root.tag_name().namespace().is_some() {
         return None;
     }
-    let description = |bubble| child(bubble, "msg").and_then(leaf).or_else(|| leaf(bubble));
-    let detail = match root.tag_name().name() {
-        "voipmsg" => child(root, "voipbubblemsg").and_then(description),
-        "voipbubblemsg" => description(root),
-        "msg" => leaf(root),
+    let mut display = json!({"detail":null});
+    let mut timestamp = message.created_at;
+    let mut unread = false;
+    let bubble = match root.tag_name().name() {
+        "voipmsg" if root.attribute("type") == Some("VoIPBubbleMsg") => {
+            child(root, "VoIPBubbleMsg")?
+        }
+        "voipmsg" => child(root, "voipbubblemsg").or_else(|| child(root, "VoIPBubbleMsg"))?,
+        "voipbubblemsg" | "VoIPBubbleMsg" | "msg" | "voipinvitemsg" => root,
         _ => return None,
     };
-    let detail = detail.and_then(|text| {
+    let legacy = bubble.has_tag_name("voipinvitemsg");
+    let numeric = |key| {
+        let text = field(bubble, key)?;
+        let text = text.trim();
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()
+        } else {
+            text.parse::<u64>().ok()
+        }
+    };
+    let room = numeric("roomid").filter(|v| *v > 0);
+    let invite = if numeric("business") == Some(1) {
+        numeric("inviteid64")
+    } else {
+        numeric("inviteid").filter(|v| u32::try_from(*v).is_ok())
+    }
+    .filter(|v| *v > 0);
+    if legacy {
+        let now = crate::call_notifications::unix_seconds()?;
+        if room.is_none() || now.saturating_sub(u64::from(message.created_at)) < 61 {
+            return None;
+        }
+    }
+    if bubble.has_tag_name("VoIPBubbleMsg")
+        && (room.is_none() && invite.is_none() || group(&message.peer))
+    {
+        return None;
+    }
+    let kind = if legacy {
+        numeric("invite_type").or_else(|| numeric("invitetype"))
+    } else {
+        numeric("room_type")
+    };
+    if let Some(kind) = kind {
+        display["video"] = json!(kind == 0);
+    }
+    if room.is_some() || invite.is_some() {
+        let fingerprints: Vec<_> = [("invite", invite), ("room", room)]
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let id = v?;
+                let input = format!("call-bubble-v1\0{account}\0{}\0{k}\0{id}", message.peer);
+                Some(format!("{:x}", Sha256::digest(input.as_bytes())))
+            })
+            .collect();
+        display["fingerprints"] = json!(fingerprints);
+        if let Some(created) = numeric("timestamp")
+            .and_then(|ms| u32::try_from(ms / 1000).ok())
+            .filter(|s| *s != 0)
+        {
+            timestamp = created;
+        }
+        let missed = !message.outgoing && (legacy || numeric("red_dot").is_some_and(|v| v != 0));
+        display["missed"] = json!(missed);
+        let allow =
+            p::decode(&message.raw)
+                .ok()
+                .is_some_and(|fields| match p::optional(&fields, 15) {
+                    Ok(None) => true,
+                    Ok(Some(p::Value::Varint(value))) => value & 1 == 0,
+                    _ => false,
+                });
+        unread = missed && allow;
+    }
+    let detail = if legacy {
+        None
+    } else {
+        child(bubble, "msg").and_then(leaf).or_else(|| leaf(bubble))
+    };
+    display["detail"] = json!(detail.and_then(|text| {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         (!text.is_empty() && text.len() <= 512 && !text.contains(['<', '>']) && !has_notice_url(&text) &&
             !text.chars().any(|c| c.is_control() || matches!(
                 c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
             ))).then_some(text)
-    });
-    Some(serde_json::json!({"detail":detail}))
+    }));
+    Some(CallRow {
+        display,
+        timestamp,
+        unread,
+    })
 }
 
 /// A missing restriction is allowed; a malformed, duplicated, nested or
@@ -221,7 +296,7 @@ pub(crate) fn static_card(
     message: &AddMessage,
     account: &str,
 ) -> Option<(&'static str, &'static str, serde_json::Value)> {
-    use wechat_ext_compat::message_cards::parse_static_location;
+    use wechat_protocol::location::parse_static_location;
     let safe = |value: &str| {
         !value.chars().any(|c| matches!(
             c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
@@ -274,7 +349,8 @@ pub(crate) fn static_card(
         {
             value["forwardInfo"] = serde_json::to_value(offer).ok()?;
         }
-        if message.message_type == 42 && card.can_add_friend {
+        if card.can_add_friend && (message.message_type == 42 || card.username.ends_with("@openim"))
+        {
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("hasTicket".into(), serde_json::json!(ticket.is_some()));
                 if !message.raw.is_empty() && message.raw.len() <= crate::pictures::MAX_PACKET {
@@ -300,8 +376,11 @@ pub(crate) fn static_card(
     {
         return None;
     }
-    let mut card = serde_json::to_value(pin).ok()?;
-    card["coordinateSystem"] = "unknown".into();
+    let card = serde_json::json!({
+        "latitude":pin.latitude, "longitude":pin.longitude, "name":pin.name,
+        "address":pin.address, "scale":pin.scale, "mapType":pin.map_type,
+        "poiId":pin.poi_id, "coordinateSystem":"unknown"
+    });
     Some(("位置", "attachedLocation", card))
 }
 
@@ -319,7 +398,7 @@ pub(crate) fn group_sender<'a>(message: &'a AddMessage, account: &str) -> Option
 
 /// Only a direct, unique atuserlist in the authenticated source is valid.
 pub(crate) fn mention_ids(message: &AddMessage) -> Option<Vec<String>> {
-    if !group(&message.peer) {
+    if !wechat_ext_compat::peer_identity::is_group_peer(&message.peer) {
         return None;
     }
     let doc = bounded_xml(std::str::from_utf8(message.msgsource.as_deref()?).ok()?)?;
@@ -395,7 +474,7 @@ pub(crate) fn quote(message: &AddMessage, account: &str) -> Option<QuoteProjecti
             // Private, payment, system and forward-disabled cards cannot reappear via a quote.
             if !matches!(
                 checked_app_type(app)?,
-                1 | 3 | 4 | 5 | 6 | 8 | 19 | 24 | 33 | 36 | 51 | 57 | 63
+                1 | SUBTYPE_MUSIC | 4 | 5 | 6 | 8 | 19 | 24 | 33 | 36 | CHANNELS_POST | 57 | 63
             ) {
                 return None;
             }
@@ -491,7 +570,7 @@ pub(crate) fn quoted_media_content(
 
 fn quote_content(reference: Node<'_, '_>, from: &str) -> Option<String> {
     let raw = field(reference, "content")?;
-    let sender = if group(from) {
+    let sender = if wechat_ext_compat::peer_identity::is_group_peer(from) {
         field(reference, "chatusr").filter(|name| crate::text_send::member_identity(name))
     } else {
         Some(from.to_owned())
@@ -529,7 +608,7 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
             ("contact", card.nickname)
         }
         48 => {
-            let pin = wechat_ext_compat::message_cards::parse_static_location(&content)?;
+            let pin = wechat_protocol::location::parse_static_location(&content)?;
             ("location", pin.name.or(pin.address))
         }
         49 => {
@@ -538,8 +617,8 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
             let subtype = field(app, "type")?.trim().parse::<u32>().ok()?;
             let (label, text) = match subtype {
                 1 | 57 | 74 => ("text", field(app, "title")),
-                3..=5 | 76 => {
-                    link = web_link_view(app, None, subtype as u8, true, None);
+                SUBTYPE_MUSIC | 4 | 5 | SUBTYPE_MUSIC_VIDEO => {
+                    link = web_link_view(app, None, subtype, true, None);
                     ("link", field(app, "title").or_else(|| field(app, "des")))
                 }
                 6 => ("file", field(app, "title")),
@@ -548,7 +627,7 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
                     "forwarded",
                     field(app, "title").or_else(|| field(app, "des")),
                 ),
-                51 => ("channels", field(child(app, "finderFeed")?, "desc")),
+                CHANNELS_POST => ("channels", field(child(app, "finderFeed")?, "desc")),
                 87 => ("text", field(app, "textannouncement")),
                 _ => return None,
             };
@@ -581,21 +660,30 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
     Some(view)
 }
 
+/// Hand the complete, already scoped document to the upstream reader.
+/// Only older iOS envelopes omit the outer msg element.
+fn channels_card(doc: &Document<'_>) -> Option<ChannelsPostCard> {
+    let root = doc.root_element();
+    if root.tag_name().name() == "appmsg" && root.tag_name().namespace().is_none() {
+        let app = doc.input_text().get(root.range())?;
+        parse_channels_post_card(&format!("<msg>{app}</msg>"))
+    } else {
+        parse_channels_post_card(doc.input_text())
+    }
+}
+
 /// An app message may display metadata but never fetch the URL or thumbnail.
 pub(crate) fn channels_post(
     message: &AddMessage,
     account: &str,
 ) -> Option<wechat_protocol::ChannelsPost> {
-    let doc = message_xml(message, account)?;
-    let root = doc.root_element();
-    let app = link_app(root)?;
-    if field(app, "type")?.trim().parse::<u8>().ok()? != 51 {
+    if message.message_type != 49 {
         return None;
     }
-    wechat_ext_compat::channels_ext::from_video_feed(child(app, "finderFeed")?)
+    channels_card(&message_xml(message, account)?)?.video
 }
 
-fn cover_sources(finder: Node<'_, '_>) -> Vec<String> {
+pub(crate) fn cover_sources(finder: Node<'_, '_>) -> Vec<String> {
     let Some(media) = child(finder, "mediaList").and_then(|list| child(list, "media")) else {
         return vec![];
     };
@@ -612,7 +700,9 @@ fn cover_sources(finder: Node<'_, '_>) -> Vec<String> {
 pub(crate) fn channels_cover_sources(message: &AddMessage, account: &str) -> Option<Vec<String>> {
     let doc = message_xml(message, account)?;
     let app = link_app(doc.root_element())?;
-    if message.message_type != 49 || field(app, "type")?.trim().parse::<u8>().ok()? != 51 {
+    if message.message_type != 49
+        || !matches!(field(app, "type")?.trim().parse::<u32>().ok()?, 51 | 71 | 106 | 129)
+    {
         return None;
     }
     Some(cover_sources(child(app, "finderFeed")?))
@@ -777,8 +867,9 @@ fn payment_fingerprint(
     Some(format!("{:x}", hash.finalize()))
 }
 
-fn payment_evidence(
+fn payment_evidence_for_thread(
     message: &AddMessage,
+    thread: &str,
     key: String,
     kind: &str,
     status: u8,
@@ -789,9 +880,19 @@ fn payment_evidence(
         return None;
     }
     Some(serde_json::json!({
-        "thread":message.peer, "key":key, "sourceID":id, "sequence":message.server_sequence,
+        "thread":thread, "key":key, "sourceID":id, "sequence":message.server_sequence,
         "stamp":message.created_at, "kind":kind, "status":status, "receive":receive
     }))
+}
+
+fn payment_evidence(
+    message: &AddMessage,
+    key: String,
+    kind: &str,
+    status: u8,
+    receive: Option<u8>,
+) -> Option<serde_json::Value> {
+    payment_evidence_for_thread(message, &message.peer, key, kind, status, receive)
 }
 
 fn direct_payment_parties(payer: &str, receiver: &str, account: &str, peer: &str) -> bool {
@@ -821,17 +922,36 @@ pub(crate) fn payment_binding(
                 non_empty_field(pay, "transferid")?.as_str(),
             )?;
             let update = match field(pay, "paysubtype")?.trim().parse::<u8>().ok()? {
-                state @ 2..=5 => payment_evidence(message, key.clone(), "transfer", state, None),
+                state @ 2..=6 => payment_evidence(message, key.clone(), "transfer", state, None),
                 _ => None,
             };
             tag("paymentKey", key, update)
         }
         2001 => match field(pay, "sceneid")?.trim().parse::<u32>().ok()? {
             1001 => {
+                let aa = child(pay, "newaa").or_else(|| child(app, "newaa"));
+                if let Some(bill_no) = aa
+                    .and_then(|node| non_empty_field(node, "billno"))
+                    .or_else(|| non_empty_field(pay, "billno"))
+                    .or_else(|| {
+                        field(pay, "nativeurl")
+                            .and_then(|u| reqwest::Url::parse(u.trim()).ok())
+                            .and_then(|u| {
+                                u.query_pairs()
+                                    .find(|(k, _)| k == "billno")
+                                    .map(|(_, v)| v.into_owned())
+                            })
+                            .filter(|v| !v.is_empty())
+                    })
+                {
+                    if let Some(key) = payment_fingerprint(account, &message.peer, "groupAA", &bill_no) {
+                        return tag("paymentKey", key, None);
+                    }
+                }
                 let role = if message.outgoing {
                     "creator"
                 } else {
-                    let aa = child(pay, "newaa").or_else(|| child(app, "newaa"))?;
+                    let aa = aa?;
                     let mut listed = false;
                     let mut own = false;
                     for name in ["payerlist", "customize_payerlist"] {
@@ -841,10 +961,7 @@ pub(crate) fn payment_binding(
                                     .split_once(':')
                                     .map_or(entry, |(party, _)| party)
                                     .trim();
-                                if !party.is_empty()
-                                    && party.len() <= 256
-                                    && !party.chars().any(|c| c.is_whitespace() || c.is_control())
-                                {
+                                if wechat_protocol::ordinary_identity(party).is_ok() {
                                     listed = true;
                                     own |= party == account;
                                 }
@@ -862,23 +979,7 @@ pub(crate) fn payment_binding(
                 tag("paymentRole", role.into(), None)
             }
             1002..=1005 => {
-                let raw = field(pay, "nativeurl")?;
-                if raw.len() > 8192 {
-                    return None;
-                }
-                let parsed = reqwest::Url::parse(raw.trim()).ok()?;
-                if parsed.scheme() != "wxpay"
-                    || !parsed.username().is_empty()
-                    || parsed.password().is_some()
-                    || parsed.fragment().is_some()
-                {
-                    return None;
-                }
-                let mut identifiers = parsed.query_pairs().filter(|(key, _)| key == "sendid");
-                let (_, identifier) = identifiers.next()?;
-                if identifiers.next().is_some() {
-                    return None;
-                }
+                let (identifier, _) = red_packet_ids(field(pay, "nativeurl")?.trim())?;
                 let key = payment_fingerprint(account, &message.peer, "redPacket", &identifier)?;
                 tag("paymentKey", key, None)
             }
@@ -907,9 +1008,24 @@ pub(crate) fn payment_card(
     };
     match subtype {
         2000 => {
-            if !direct_parties_ok(pay, account, &message.peer).0 {
+            let (valid, payer, receiver) = direct_parties_ok(pay, account, &message.peer);
+            if !valid {
                 return None;
             }
+            // A group member can see other people's transfers. An incomplete
+            // group card must not become an obligation of this account.
+            let direction = match (payer.as_deref(), receiver.as_deref()) {
+                (Some(p), Some(r)) if p == account && r != account => "sent",
+                (Some(p), Some(r)) if r == account && p != account => "received",
+                (None, None) if !group(&message.peer) => {
+                    if message.outgoing {
+                        "sent"
+                    } else {
+                        "received"
+                    }
+                }
+                _ => "unknown",
+            };
             let initial_status = field(pay, "paysubtype")
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .unwrap_or(1);
@@ -932,6 +1048,7 @@ pub(crate) fn payment_card(
                 "title": title,
                 "subtitle": subtitle,
                 "initialStatus": initial_status,
+                "transferDirection": direction,
                 "beginTime": ts("begintransfertime"),
                 "invalidTime": ts("invalidtime"),
                 "protectedPacket": packet,
@@ -974,6 +1091,7 @@ pub(crate) fn payment_card(
                     "groupAARole": role,
                     "payerCount": payer_count,
                     "invalidTime": ts("invalidtime"),
+                    "protectedPacket": packet,
                 }))
             }
             1002..=1005 => {
@@ -989,18 +1107,47 @@ pub(crate) fn payment_card(
                         clean(pay, "receiverdes", 256)
                     }
                 });
+                let exclusive_receiver = non_empty_field(pay, "exclusive_recv_username");
                 Some(serde_json::json!({
                     "kind": "redPacket",
                     "title": title,
                     "subtitle": subtitle,
                     "invalidTime": ts("invalidtime"),
                     "protectedPacket": packet,
+                    "exclusiveReceiver": exclusive_receiver,
                 }))
             }
             _ => None,
         },
         _ => None,
     }
+}
+
+fn red_packet_ids(native_url: &str) -> Option<(String, Option<String>)> {
+    let parsed = reqwest::Url::parse(native_url).ok()?;
+    if native_url.len() > 4096
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.scheme() != "wxpay"
+        || parsed.host_str().is_none()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let mut send_id = None;
+    let mut channel_id = None;
+    for (key, value) in parsed.query_pairs() {
+        let slot = match key.as_ref() {
+            "sendid" => &mut send_id,
+            "channelid" => &mut channel_id,
+            _ => continue,
+        };
+        if slot.is_some() || value.is_empty() {
+            return None;
+        }
+        *slot = Some(value.into_owned());
+    }
+    Some((send_id?, channel_id))
 }
 
 pub(crate) fn extract_red_packet_params(
@@ -1023,34 +1170,14 @@ pub(crate) fn extract_red_packet_params(
     }
     let pay = child(app, "wcpayinfo")?;
     let scene: u32 = field(pay, "sceneid")?.trim().parse().ok()?;
-    if !(1002..=1005).contains(&scene) {
+    // Like upstream, other scenes remain display-only, never actionable.
+    if scene != 1002 || msg_id.parse::<u64>().ok()? == 0 || peer == account {
         return None;
     }
     let native_url = field(pay, "nativeurl")?.trim().to_owned();
-    let parsed = reqwest::Url::parse(&native_url).ok();
-    let send_id = parsed
-        .as_ref()
-        .filter(|u| u.scheme() == "wxpay")
-        .and_then(|u| {
-            u.query_pairs()
-                .find(|(k, _)| k == "sendid")
-                .map(|(_, v)| v.into_owned())
-        })
-        .or_else(|| {
-            field(pay, "paymsgid")
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })?;
-    let channel_id = parsed
-        .as_ref()
-        .and_then(|u| {
-            u.query_pairs()
-                .find(|(k, _)| k == "channelid")
-                .map(|(_, v)| v.into_owned())
-        })
-        .unwrap_or_else(|| "1".into());
+    let (send_id, channel_id) = red_packet_ids(&native_url)?;
     let key = payment_fingerprint(account, peer, "redPacket", &send_id)?;
-    Some((send_id, channel_id, native_url, key))
+    Some((send_id, channel_id?, native_url, key))
 }
 
 pub(crate) fn extract_transfer_params(
@@ -1108,6 +1235,323 @@ pub(crate) fn extract_transfer_params(
     ))
 }
 
+pub(crate) fn extract_group_aa_params(
+    packet: &[u8],
+    account: &str,
+    peer: &str,
+    msg_id: &str,
+) -> Option<(String, String, Option<String>, Option<u32>, String)> {
+    let msg = wechat_protocol::wire::decode_add_message(packet, account).ok()?;
+    if msg.peer != peer
+        || msg.server_message_id.as_deref() != Some(msg_id)
+        || msg.message_type != 49
+    {
+        return None;
+    }
+    let doc = message_xml(&msg, account)?;
+    let app = link_app(doc.root_element())?;
+    if field(app, "type")?.trim() != "2001" {
+        return None;
+    }
+    let pay = child(app, "wcpayinfo")?;
+    if field(pay, "sceneid")?.trim().parse::<u32>().ok()? != 1001 {
+        return None;
+    }
+    let aa = child(pay, "newaa").or_else(|| child(app, "newaa"));
+    let mut bill_no = aa
+        .and_then(|node| non_empty_field(node, "billno"))
+        .or_else(|| non_empty_field(pay, "billno"));
+    let mut sign = aa
+        .and_then(|node| non_empty_field(node, "sign"))
+        .or_else(|| non_empty_field(pay, "sign"));
+    let mut ver = aa
+        .and_then(|node| field(node, "ver"))
+        .or_else(|| field(pay, "ver"))
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    if let Some(native_url) = field(pay, "nativeurl") {
+        if let Ok(parsed) = reqwest::Url::parse(native_url.trim()) {
+            for (k, v) in parsed.query_pairs() {
+                if v.is_empty() {
+                    continue;
+                }
+                match k.as_ref() {
+                    "billno" if bill_no.is_none() => bill_no = Some(v.into_owned()),
+                    "sign" if sign.is_none() => sign = Some(v.into_owned()),
+                    "ver" if ver.is_none() => ver = v.parse::<u32>().ok(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let bill_no = bill_no?;
+    let key = payment_fingerprint(account, peer, "groupAA", &bill_no)?;
+    Some((bill_no, peer.to_owned(), sign, ver, key))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(128 * 1024));
+    let mut i = 0;
+    while i < bytes.len() && out.len() < 128 * 1024 {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex_byte = |c: u8| -> Option<u8> {
+                    match c {
+                        b'0'..=b'9' => Some(c - b'0'),
+                        b'a'..=b'f' => Some(c - b'a' + 10),
+                        b'A'..=b'F' => Some(c - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (hex_byte(bytes[i + 1]), hex_byte(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn sanitize_payment_notice_text(raw: &str) -> Option<(String, bool)> {
+    let has_hongbao_icon = raw.contains("SystemMessages_HongbaoIcon")
+        || raw.contains("weixinhongbao")
+        || raw.contains("红包");
+    let mut plain = String::with_capacity(raw.len().min(4096));
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        if ch == '<' {
+            in_tag = true;
+            continue;
+        }
+        if ch == '>' {
+            in_tag = false;
+            continue;
+        }
+        if !in_tag {
+            plain.push(ch);
+        }
+    }
+    let unescaped = plain
+        .replace("&amp;", "&")
+        .replace("&lt;", "")
+        .replace("&gt;", "")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ");
+    let mut cleaned = String::with_capacity(unescaped.len());
+    let mut prev_space = false;
+    for ch in unescaped.chars() {
+        if matches!(ch, '<' | '>')
+            || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            continue;
+        }
+        if ch == ' ' {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim().to_owned();
+    if trimmed.is_empty() || trimmed.len() > 16 * 1024 {
+        return None;
+    }
+    Some((trimmed, has_hongbao_icon))
+}
+
+fn extract_query_param(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = &raw[start..];
+    let end = rest
+        .find(['&', '"', '\'', '<', ' ', '\n', '\r'])
+        .unwrap_or(rest.len());
+    let val = rest[..end].trim();
+    (!val.is_empty() && payment_identifier(val)).then(|| val.to_owned())
+}
+
+pub(crate) fn payment_system_notice(
+    message: &AddMessage,
+    account: &str,
+) -> Option<(String, String, u32, Option<serde_json::Value>)> {
+    if matches!(message.message_type, 10000 | 11000) {
+        if message.peer == account
+            || (message.from != account && message.to != account)
+            || message.peer.is_empty()
+            || message.peer.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        let raw = message.content_text.as_deref()?;
+        if !raw.contains('<') {
+            return None;
+        }
+        let is_payment = raw.contains("_wc_custom_link_")
+            || raw.contains("SystemMessages_HongbaoIcon")
+            || raw.contains("weixinhongbao")
+            || raw.contains("weixinnewaa")
+            || raw.contains("wcpay")
+            || raw.contains("remittance")
+            || raw.contains("红包")
+            || raw.contains("转账")
+            || raw.contains("群收款")
+            || raw.contains("零钱");
+        if !is_payment {
+            return None;
+        }
+        let (mut body, has_hb) = sanitize_payment_notice_text(raw)?;
+        if has_hb && !body.starts_with("🧧") {
+            body = format!("🧧 {body}");
+        }
+        let mut update = None;
+        let is_self_claim = body.contains("你领取了") || body.contains("You claimed");
+        let is_exhausted = body.contains("已被领完") || body.contains("已领完");
+        let is_direct_peer_claim = !group(&message.peer)
+            && (body.contains("领取了你的红包")
+                || body.contains("领取了你的")
+                || body.contains("claimed your Red Packet"));
+        if raw.contains("weixinhongbao") || raw.contains("sendid=") {
+            if let Some(send_id) = extract_query_param(raw, "sendid")
+                .or_else(|| extract_query_param(&percent_decode_utf8(raw), "sendid"))
+            {
+                if let Some(key) = payment_fingerprint(account, &message.peer, "redPacket", &send_id) {
+                    let received = if is_self_claim { 2 } else { 0 };
+                    if is_exhausted {
+                        update = payment_evidence(message, key, "redPacket", 4, Some(received));
+                    } else if is_direct_peer_claim {
+                        update = payment_evidence(message, key, "redPacket", 4, Some(0));
+                    } else if is_self_claim {
+                        update = payment_evidence(message, key, "redPacket", 3, Some(2));
+                    }
+                }
+            }
+        } else if raw.contains("weixinnewaa") || raw.contains("billno=") {
+            if let Some(bill_no) = extract_query_param(raw, "billno") {
+                if let Some(key) = payment_fingerprint(account, &message.peer, "groupAA", &bill_no) {
+                    if body.contains("已收齐") {
+                        update = payment_evidence(message, key, "groupAA", 2, None);
+                    } else if body.contains("已停止") || body.contains("已关闭") {
+                        update = payment_evidence(message, key, "groupAA", 3, None);
+                    } else if body.contains("已过期") {
+                        update = payment_evidence(message, key, "groupAA", 4, None);
+                    } else if body.starts_with("你已向") || body.contains("你已完成") {
+                        update = payment_evidence(message, key, "groupAA", 1, Some(2));
+                    }
+                }
+            }
+        }
+        return Some((message.peer.clone(), body, 10_000, update));
+    }
+
+    if message.message_type == 10002 {
+        if message.peer == account || message.outgoing || message.to != account {
+            return None;
+        }
+        let doc = message_xml(message, account)?;
+        let root = doc.root_element();
+        if root.tag_name().name() != "sysmsg" || root.attribute("type") != Some("paymsg") {
+            return None;
+        }
+        let pay = child(root, "paymsg")?;
+        let pay_type = field(pay, "PayMsgType")?.trim().parse::<u32>().ok()?;
+        if !matches!(pay_type, 14 | 19 | 21) {
+            return None;
+        }
+        let encoded = field(pay, "appmsgcontent")?;
+        let decoded = percent_decode_utf8(encoded.trim());
+        let target_thread = non_empty_field(pay, "tousername")
+            .filter(|t| t != account && !t.chars().any(|c| c.is_whitespace() || c.is_control()))
+            .unwrap_or_else(|| message.peer.clone());
+
+        let (mut body, has_hb) = if let Some(inner_doc) = bounded_xml(&decoded) {
+            if let Some(app) = link_app(inner_doc.root_element()) {
+                let info = child(app, "wcpayinfo");
+                let text = info
+                    .and_then(|n| non_empty_field(n, "receivertitle").or_else(|| non_empty_field(n, "des")))
+                    .or_else(|| non_empty_field(app, "des"))
+                    .or_else(|| non_empty_field(app, "title"))?;
+                sanitize_payment_notice_text(&text)?
+            } else {
+                sanitize_payment_notice_text(&decoded)?
+            }
+        } else {
+            sanitize_payment_notice_text(&decoded)?
+        };
+        if pay_type == 14 && (has_hb || !body.starts_with("🧧")) {
+            body = format!("🧧 {body}");
+        }
+        let mut update = None;
+        let is_self_claim = body.contains("你领取了") || body.contains("You claimed");
+        let is_exhausted = body.contains("已被领完") || body.contains("已领完");
+        let is_direct_peer_claim = !group(&target_thread)
+            && (body.contains("领取了你的红包")
+                || body.contains("领取了你的")
+                || body.contains("claimed your Red Packet"));
+        if pay_type == 14 {
+            if let Some(send_id) = extract_query_param(&decoded, "sendid") {
+                if let Some(key) = payment_fingerprint(account, &target_thread, "redPacket", &send_id) {
+                    let received = if is_self_claim { 2 } else { 0 };
+                    if is_exhausted {
+                        update = payment_evidence_for_thread(
+                            message,
+                            &target_thread,
+                            key,
+                            "redPacket",
+                            4,
+                            Some(received),
+                        );
+                    } else if is_direct_peer_claim {
+                        update = payment_evidence_for_thread(
+                            message,
+                            &target_thread,
+                            key,
+                            "redPacket",
+                            4,
+                            Some(0),
+                        );
+                    } else if is_self_claim {
+                        update = payment_evidence_for_thread(
+                            message,
+                            &target_thread,
+                            key,
+                            "redPacket",
+                            3,
+                            Some(2),
+                        );
+                    }
+                }
+            }
+        } else if let Some(bill_no) = extract_query_param(&decoded, "billno") {
+            if let Some(key) = payment_fingerprint(account, &target_thread, "groupAA", &bill_no) {
+                if body.contains("已收齐") {
+                    update = payment_evidence(message, key, "groupAA", 2, None);
+                } else if body.contains("已停止") || body.contains("已关闭") {
+                    update = payment_evidence(message, key, "groupAA", 3, None);
+                }
+            }
+        }
+        return Some((target_thread, body, 10_000, update));
+    }
+    None
+}
+
 pub(crate) fn payment_update(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
     if message.message_type != 10002
         || message.peer == account
@@ -1149,15 +1593,51 @@ pub(crate) fn payment_update(message: &AddMessage, account: &str) -> Option<serd
                 "transfer",
                 field(pay, "transferid")?.trim(),
             )?;
-            payment_evidence(message, key, "transfer", 2, None)
+            let state = number("paysubtype").filter(|s| (2..=6).contains(s)).unwrap_or(2);
+            payment_evidence(message, key, "transfer", state, None)
+        }
+        15 | 22 if !group(&message.peer) => {
+            let from = field(pay, "fromusername")?;
+            let to = field(pay, "tousername");
+            if !to.as_ref().map_or(from == message.peer, |to| {
+                direct_payment_parties(&from, to, account, &message.peer)
+            }) {
+                return None;
+            }
+            let decoded = percent_decode_utf8(field(pay, "appmsgcontent")?.trim());
+            let inner_doc = bounded_xml(&decoded)?;
+            let app = link_app(inner_doc.root_element())?;
+            let info = child(app, "wcpayinfo")?;
+            let transfer_id = non_empty_field(info, "transferid")?;
+            let state = field(info, "paysubtype")?.trim().parse::<u8>().ok()?;
+            if !(2..=6).contains(&state) {
+                return None;
+            }
+            let key = payment_fingerprint(account, &message.peer, "transfer", &transfer_id)?;
+            payment_evidence(message, key, "transfer", state, None)
+        }
+        18 => {
+            let decoded = percent_decode_utf8(field(pay, "appmsgcontent")?.trim());
+            let inner_doc = bounded_xml(&decoded)?;
+            let app = link_app(inner_doc.root_element())?;
+            let info = child(app, "wcpayinfo")?;
+            let aa = child(info, "newaa").or_else(|| child(app, "newaa"))?;
+            let bill_no = non_empty_field(aa, "billno")?;
+            let state = field(aa, "state")
+                .or_else(|| field(aa, "aastate"))
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .filter(|s| (1..=4).contains(s))?;
+            let key = payment_fingerprint(account, &message.peer, "groupAA", &bill_no)?;
+            payment_evidence(message, key, "groupAA", state, None)
         }
         70 => {
             number("HbType")?;
-            let state = number("HbStatus")?;
+            let raw_state = number("HbStatus")?;
             let receive = number("ReceiveStatus")?;
-            if !(3..=6).contains(&state) || receive > 2 {
+            if raw_state < 2 || raw_state > 6 || (raw_state == 2 && receive != 2) || receive > 2 {
                 return None;
             }
+            let state = if raw_state == 2 { 3 } else { raw_state };
             let key = payment_fingerprint(
                 account,
                 &message.peer,
@@ -1172,6 +1652,21 @@ pub(crate) fn payment_update(message: &AddMessage, account: &str) -> Option<serd
 
 /// Only a validated chat app-message envelope can produce a summary or
 /// placeholder. Do not classify unread, recall or other sync controls here.
+fn push_rich_card_summary(
+    label: &str,
+    parts: impl IntoIterator<Item = Option<String>>,
+) -> Option<String> {
+    let mut lines = vec![label.to_owned()];
+    for part in parts {
+        if let Some(p) = part.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            if !lines.iter().any(|existing| existing == &p) {
+                lines.push(p);
+            }
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 pub(crate) fn application_preview(
     message: &AddMessage,
     account: &str,
@@ -1197,7 +1692,23 @@ pub(crate) fn application_preview(
     let text = |name| card_text(app, name, 16 * 1024);
     let summary = match subtype {
         1 => text("title"),
+        10 | 13 => push_rich_card_summary(
+            "商品分享",
+            [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 1024)],
+        ),
+        15 => push_rich_card_summary(
+            "表情专辑",
+            [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 1024)],
+        ),
+        16 => push_rich_card_summary(
+            "微信卡券",
+            [
+                readonly_card_text(app, "title", 512),
+                readonly_card_text(app, "sourcedisplayname", 256),
+            ],
+        ),
         17 => text("title").map(|text| format!("实时位置共享\n{text}")),
+        21 => werun_rank_summary(app, account),
         24 => readonly_card_summary(
             "笔记",
             [
@@ -1205,7 +1716,7 @@ pub(crate) fn application_preview(
                 readonly_card_text(app, "des", 1024),
             ],
         ),
-        33 | 36 => child(app, "weappinfo").and_then(|info| {
+        33 | 36 | 44 | 46 | 48 => child(app, "weappinfo").and_then(|info| {
             readonly_card_summary(
                 "小程序",
                 [
@@ -1216,33 +1727,695 @@ pub(crate) fn application_preview(
                 ],
             )
         }),
-        63 => child(app, "finderLive").and_then(|live| {
-            readonly_card_summary(
+        34 => child(app, "giftcard_info")
+            .and_then(|gc| {
+                push_rich_card_summary(
+                    "微信礼品卡",
+                    [
+                        readonly_card_text(gc, "app_name", 256)
+                            .or_else(|| readonly_card_text(app, "title", 512)),
+                        readonly_card_text(gc, "send_digest", 512)
+                            .or_else(|| readonly_card_text(gc, "recv_digest", 512))
+                            .or_else(|| readonly_card_text(app, "des", 1024)),
+                    ],
+                )
+            })
+            .or_else(|| {
+                push_rich_card_summary(
+                    "微信礼品卡",
+                    [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 1024)],
+                )
+            }),
+        59 | 72 => child(app, "finderTopic")
+            .and_then(|tp| {
+                push_rich_card_summary(
+                    "视频号话题",
+                    [
+                        readonly_card_text(tp, "topic", 512)
+                            .or_else(|| readonly_card_text(app, "title", 512)),
+                        readonly_card_text(tp, "desc", 512),
+                    ],
+                )
+            })
+            .or_else(|| {
+                push_rich_card_summary(
+                    "视频号话题",
+                    [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 512)],
+                )
+            }),
+        63 | 77 | 88 | 89 | 95 => child(app, "finderLive").and_then(|live| {
+            push_rich_card_summary(
                 "视频号直播",
                 [
-                    readonly_card_text(live, "desc", 512),
+                    readonly_card_text(live, "desc", 512)
+                        .or_else(|| readonly_card_text(app, "title", 512)),
                     readonly_card_text(live, "nickname", 256)
                         .or_else(|| readonly_card_text(live, "bizNickname", 256)),
                 ],
             )
         }),
-        k if crate::forward_app::public_fallback(k as u32) => {
-            crate::forward_app::fallback_from_node(app).map(|s| {
-                let text = s
-                    .fields
-                    .get("title")
-                    .or(s.fields.get("des"))
-                    .or(s.fields.get("url"))
-                    .expect("validated public field");
-                format!("应用消息\n{}", text.chars().take(512).collect::<String>())
-            })
-        }
+        73 => push_rich_card_summary(
+            "视频号专栏",
+            [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 512)],
+        ),
         74 => text("title").map(|text| format!("文件上传通知\n{text}")),
+        82 => child(app, "finderLiveProductShare")
+            .and_then(|prod| {
+                push_rich_card_summary(
+                    "微信小店",
+                    [
+                        readonly_card_text(prod, "productTitle", 512)
+                            .or_else(|| readonly_card_text(app, "title", 512)),
+                        readonly_card_text(prod, "sellingPriceWording", 128)
+                            .or_else(|| readonly_card_text(prod, "sellingPrice", 128)),
+                    ],
+                )
+            })
+            .or_else(|| {
+                push_rich_card_summary(
+                    "微信小店",
+                    [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 512)],
+                )
+            }),
         87 => text("textannouncement").map(|text| format!("群公告\n{text}")),
+        92 => {
+            let ting = child(app, "tingListenItem");
+            push_rich_card_summary(
+                "听一听 · 音乐",
+                [
+                    ting.and_then(|n| readonly_card_text(n, "title", 512))
+                        .or_else(|| readonly_card_text(app, "title", 512)),
+                    ting.and_then(|n| readonly_card_text(n, "author", 256))
+                        .or_else(|| readonly_card_text(app, "des", 512)),
+                ],
+            )
+        }
+        93 => push_rich_card_summary(
+            "听一听 · 歌单",
+            [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 512)],
+        ),
+        94 | 111 => child(app, "finderShopWindowShare")
+            .and_then(|shop| {
+                push_rich_card_summary(
+                    "视频号橱窗",
+                    [
+                        readonly_card_text(shop, "nickname", 256)
+                            .or_else(|| readonly_card_text(app, "title", 512)),
+                        readonly_card_text(shop, "shopDescription", 512)
+                            .or_else(|| readonly_card_text(shop, "saleWording", 256)),
+                    ],
+                )
+            })
+            .or_else(|| {
+                push_rich_card_summary(
+                    "视频号橱窗",
+                    [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 512)],
+                )
+            }),
+        96 => child(app, "finderOrder")
+            .and_then(|ord| {
+                push_rich_card_summary(
+                    "微信小店订单",
+                    [
+                        readonly_card_text(ord, "products", 512)
+                            .or_else(|| readonly_card_text(app, "title", 512)),
+                        readonly_card_text(ord, "newStateWording", 256)
+                            .or_else(|| readonly_card_text(ord, "stateWording", 256)),
+                    ],
+                )
+            })
+            .or_else(|| {
+                push_rich_card_summary(
+                    "微信小店订单",
+                    [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 512)],
+                )
+            }),
+        97 | 101 | 105 => child(app, "finderCollection")
+            .and_then(|col| {
+                push_rich_card_summary(
+                    "视频号合集",
+                    [
+                        readonly_card_text(col, "title", 512)
+                            .or_else(|| readonly_card_text(app, "title", 512)),
+                        readonly_card_text(col, "collectionDesc", 512)
+                            .or_else(|| readonly_card_text(col, "nickname", 256)),
+                    ],
+                )
+            })
+            .or_else(|| {
+                push_rich_card_summary(
+                    "视频号合集",
+                    [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 512)],
+                )
+            }),
+        104 | 118 => push_rich_card_summary(
+            "听一听 · 一起听",
+            [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 512)],
+        ),
         2000 | 2001 => readonly_payment(app, subtype, message, account),
+        k if crate::forward_app::public_fallback(k as u32) => {
+            crate::forward_app::fallback_from_node(app)
+                .map(|s| {
+                    let text = s
+                        .fields
+                        .get("title")
+                        .or(s.fields.get("des"))
+                        .or(s.fields.get("url"))
+                        .expect("validated public field");
+                    format!("应用消息\n{}", text.chars().take(512).collect::<String>())
+                })
+                .or_else(|| {
+                    readonly_card_summary(
+                        "应用卡片",
+                        [readonly_card_text(app, "title", 512), readonly_card_text(app, "des", 512)],
+                    )
+                })
+        }
+        40 => None,
         _ => None,
     };
+    let summary = summary.and_then(|s| clean_push_text(&s, 16 * 1024));
     Some((subtype as u32, summary))
+}
+
+/// Extract structured rich card display data for WeChat `<appmsg><type>N</type>` messages.
+pub(crate) fn rich_app_card(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
+    if message.message_type != 49
+        || message.peer == account
+        || (message.from != account && message.to != account)
+    {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let app = link_app(doc.root_element())?;
+    let subtype = field(app, "type")?.trim().parse::<u32>().ok()?;
+    if subtype == 0 || subtype == 40 {
+        return None;
+    }
+    let txt = |node: Node<'_, '_>, key: &str, max: usize| -> Option<String> {
+        card_text(node, key, max).and_then(|v| clean_push_text(&v, max))
+    };
+    let web = |node: Node<'_, '_>, key: &str| -> Option<String> {
+        card_text(node, key, 8192).and_then(|v| canonical_web(&v))
+    };
+    let img = |node: Node<'_, '_>, key: &str| -> Option<String> {
+        card_text(node, key, 8192).and_then(|v| canonical_thumbnail(&v).or_else(|| canonical_web(&v)))
+    };
+
+    let app_title = txt(app, "title", 1024);
+    let app_des = txt(app, "des", 4096);
+    let app_source = txt(app, "sourcedisplayname", 512)
+        .or_else(|| child(app, "appinfo").and_then(|ai| txt(ai, "appname", 512)));
+    let app_thumb = img(app, "thumburl").or_else(|| img(app, "cdnthumburl"));
+    let app_url = web(app, "url");
+
+    let card = match subtype {
+        92 => {
+            let ting = child(app, "tingListenItem");
+            let music = child(app, "musicShareItem");
+            let title = ting.and_then(|n| txt(n, "title", 1024)).or(app_title);
+            let subtitle = ting.and_then(|n| txt(n, "author", 512)).or(app_des);
+            let cover = music
+                .and_then(|n| img(n, "mvCoverUrl"))
+                .or(app_thumb);
+            let listen_id = ting.and_then(|n| txt(n, "listenId", 256));
+            let category_id = ting.and_then(|n| txt(n, "categoryId", 256));
+            serde_json::json!({
+                "kind": "tingTrack",
+                "badge": "听一听 · 音乐",
+                "title": title,
+                "subtitle": subtitle,
+                "source": app_source,
+                "coverUrl": cover,
+                "url": app_url,
+                "listenId": listen_id,
+                "categoryId": category_id,
+            })
+        }
+        93 => {
+            let ting = child(app, "tingCategoryItem");
+            let category_id = ting.and_then(|n| txt(n, "categoryId", 256));
+            serde_json::json!({
+                "kind": "tingPlaylist",
+                "badge": "听一听 · 歌单",
+                "title": app_title,
+                "subtitle": app_des,
+                "source": app_source,
+                "coverUrl": app_thumb,
+                "url": app_url,
+                "categoryId": category_id,
+            })
+        }
+        104 | 118 => {
+            let ting = child(app, "tingChatRoomItem");
+            let category_id = ting.and_then(|n| txt(n, "categoryId", 256));
+            let extra = ting
+                .and_then(|n| txt(n, "listenCount", 64))
+                .map(|c| format!("{c}人在听"));
+            serde_json::json!({
+                "kind": "tingRoom",
+                "badge": "听一听 · 一起听",
+                "title": app_title,
+                "subtitle": app_des,
+                "source": app_source,
+                "extra": extra,
+                "coverUrl": app_thumb,
+                "url": app_url,
+                "categoryId": category_id,
+            })
+        }
+        63 | 77 | 88 | 89 | 95 => {
+            let live = child(app, "finderLive");
+            let live_status = live.and_then(|n| txt(n, "liveStatus", 32).or_else(|| txt(n, "finderLiveStatus", 32)));
+            let status_text = match live_status.as_deref() {
+                Some("1") => Some("直播中".to_owned()),
+                Some("2") => Some("已结束".to_owned()),
+                _ => None,
+            };
+            serde_json::json!({
+                "kind": "finderLive",
+                "badge": "视频号直播",
+                "title": live.and_then(|n| txt(n, "desc", 1024)).or(app_title),
+                "subtitle": live.and_then(|n| txt(n, "nickname", 512).or_else(|| txt(n, "bizNickname", 512))).or(app_source),
+                "statusText": status_text,
+                "coverUrl": live.and_then(|n| img(n, "coverUrl")).or(app_thumb),
+                "avatarUrl": live.and_then(|n| img(n, "headUrl").or_else(|| img(n, "bizHeadUrl"))),
+                "url": app_url,
+            })
+        }
+        59 | 72 => {
+            let tp = child(app, "finderTopic");
+            serde_json::json!({
+                "kind": "finderTopic",
+                "badge": "视频号话题",
+                "title": tp.and_then(|n| txt(n, "topic", 1024)).or(app_title),
+                "subtitle": tp.and_then(|n| txt(n, "desc", 1024)).or(app_des),
+                "extra": tp.and_then(|n| txt(n, "location", 512)),
+                "coverUrl": tp.and_then(|n| img(n, "iconUrl")).or(app_thumb),
+                "url": app_url,
+            })
+        }
+        73 => serde_json::json!({
+            "kind": "finderColumn",
+            "badge": "视频号专栏",
+            "title": app_title,
+            "subtitle": app_des,
+            "source": app_source,
+            "coverUrl": app_thumb,
+            "url": app_url,
+        }),
+        82 => {
+            let prod = child(app, "finderLiveProductShare");
+            serde_json::json!({
+                "kind": "product",
+                "badge": "微信小店",
+                "title": prod.and_then(|n| txt(n, "productTitle", 1024)).or(app_title),
+                "subtitle": prod.and_then(|n| txt(n, "platformName", 512)).or(app_source),
+                "price": prod.and_then(|n| txt(n, "sellingPriceWording", 128).or_else(|| txt(n, "sellingPrice", 128))),
+                "coverUrl": prod.and_then(|n| img(n, "coverUrl")).or(app_thumb),
+                "avatarUrl": prod.and_then(|n| img(n, "platformHeadImg")),
+                "weappAppID": prod.and_then(|n| txt(n, "appId", 64)),
+                "weappPath": prod.and_then(|n| txt(n, "pagePath", 1024)),
+                "url": app_url,
+            })
+        }
+        94 | 111 => {
+            let shop = child(app, "finderShopWindowShare");
+            serde_json::json!({
+                "kind": "shop",
+                "badge": "视频号橱窗",
+                "title": shop.and_then(|n| txt(n, "nickname", 512)).or(app_title),
+                "subtitle": shop.and_then(|n| txt(n, "shopDescription", 1024).or_else(|| txt(n, "saleWording", 512))).or(app_des),
+                "avatarUrl": shop.and_then(|n| img(n, "avatar")).or(app_thumb),
+                "weappAppID": shop.and_then(|n| txt(n, "appId", 64)),
+                "weappUsername": shop.and_then(|n| txt(n, "appUsername", 256)),
+                "weappPath": shop.and_then(|n| txt(n, "path", 1024)),
+                "url": app_url,
+            })
+        }
+        96 => {
+            let ord = child(app, "finderOrder");
+            serde_json::json!({
+                "kind": "order",
+                "badge": "微信小店订单",
+                "title": ord.and_then(|n| txt(n, "products", 1024)).or(app_title),
+                "subtitle": ord.and_then(|n| txt(n, "newStateWording", 512).or_else(|| txt(n, "stateWording", 512))).or(app_des),
+                "price": ord.and_then(|n| txt(n, "newPriceWording", 128).or_else(|| txt(n, "priceWording", 128))),
+                "coverUrl": ord.and_then(|n| img(n, "productImageURL")).or(app_thumb),
+                "weappAppID": ord.and_then(|n| txt(n, "appID", 64)),
+                "weappPath": ord.and_then(|n| txt(n, "path", 1024)),
+                "url": app_url,
+            })
+        }
+        97 | 101 | 105 => {
+            let col = child(app, "finderCollection");
+            let extra = col
+                .and_then(|n| txt(n, "feedCount", 32))
+                .map(|c| format!("共 {c} 集"));
+            serde_json::json!({
+                "kind": "finderCollection",
+                "badge": "视频号合集",
+                "title": col.and_then(|n| txt(n, "title", 1024)).or(app_title),
+                "subtitle": col.and_then(|n| txt(n, "collectionDesc", 1024)).or_else(|| col.and_then(|n| txt(n, "nickname", 512))).or(app_des),
+                "extra": extra,
+                "coverUrl": col.and_then(|n| img(n, "thumbUrl")).or(app_thumb),
+                "url": app_url,
+            })
+        }
+        10 | 13 => serde_json::json!({
+            "kind": "product",
+            "badge": "商品分享",
+            "title": app_title,
+            "subtitle": app_des,
+            "source": app_source,
+            "coverUrl": app_thumb,
+            "url": app_url,
+        }),
+        15 => serde_json::json!({
+            "kind": "stickerPack",
+            "badge": "表情专辑",
+            "title": app_title,
+            "subtitle": app_des,
+            "source": app_source,
+            "coverUrl": app_thumb,
+            "url": app_url,
+        }),
+        16 => serde_json::json!({
+            "kind": "coupon",
+            "badge": "微信卡券",
+            "title": app_title,
+            "subtitle": app_des,
+            "source": app_source,
+            "coverUrl": app_thumb,
+            "url": app_url,
+        }),
+        24 => serde_json::json!({
+            "kind": "note",
+            "badge": "收藏笔记",
+            "title": app_title,
+            "subtitle": app_des,
+            "source": app_source,
+            "coverUrl": app_thumb,
+        }),
+        34 => {
+            let gc = child(app, "giftcard_info");
+            serde_json::json!({
+                "kind": "giftCard",
+                "badge": "微信礼品卡",
+                "title": gc.and_then(|n| txt(n, "app_name", 512)).or(app_title),
+                "subtitle": gc.and_then(|n| txt(n, "send_digest", 1024)).or_else(|| gc.and_then(|n| txt(n, "recv_digest", 1024))).or(app_des),
+                "coverUrl": gc.and_then(|n| img(n, "background_pic_url")).or(app_thumb),
+                "url": app_url,
+            })
+        }
+        17 => serde_json::json!({
+            "kind": "liveLocation",
+            "badge": "实时位置共享",
+            "title": app_title,
+            "subtitle": app_des,
+        }),
+        87 => serde_json::json!({
+            "kind": "announcement",
+            "badge": "群公告",
+            "title": txt(app, "textannouncement", 4096).or(app_title),
+            "subtitle": app_des,
+        }),
+        _ => {
+            if app_title.is_none() && app_des.is_none() && app_url.is_none() {
+                return None;
+            }
+            let badge = app_source.clone().unwrap_or_else(|| "应用卡片".to_owned());
+            serde_json::json!({
+                "kind": "appCard",
+                "badge": badge,
+                "title": app_title,
+                "subtitle": app_des,
+                "source": app_source,
+                "coverUrl": app_thumb,
+                "url": app_url,
+            })
+        }
+    };
+    let has_content = [
+        "title",
+        "subtitle",
+        "source",
+        "price",
+        "statusText",
+        "extra",
+        "coverUrl",
+        "avatarUrl",
+        "url",
+        "listenId",
+        "categoryId",
+        "weappAppID",
+        "weappUsername",
+    ]
+    .iter()
+    .any(|k| card.get(*k).is_some_and(|v| !v.is_null()));
+    has_content.then_some(card)
+}
+
+/// Extract structured Mini Program launch context from a chat `<appmsg>` (`type` 33 or 36).
+pub(crate) fn mini_program_launch_info(
+    message: &AddMessage,
+    account: &str,
+) -> Option<serde_json::Value> {
+    if message.message_type != 49 {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let app = link_app(doc.root_element())?;
+    let subtype = field(app, "type")?.trim().parse::<i32>().ok()?;
+    if !matches!(subtype, 33 | 36 | 44 | 46 | 48) {
+        return None;
+    }
+    if wechat_ext_compat::peer_identity::ambiguous_group_peer(&message.peer) {
+        return None;
+    }
+    let is_group = wechat_ext_compat::peer_identity::is_group_peer(&message.peer);
+    let ctx = wechat_ext_miniprogram::MiniProgramLaunchContext::from_chat_appmsg(
+        app,
+        Some(&message.peer),
+        is_group,
+        Some(account),
+    )?;
+    serde_json::to_value(ctx).ok()
+}
+
+struct ParsedWeRunRankCard {
+    rank_title: String,
+    rank_display: String,
+    score_title: String,
+    score_display: String,
+    champion_title: Option<String>,
+    champion_username: Option<String>,
+    champion_nickname: Option<String>,
+    rank_id: Option<String>,
+    thumb_url: Option<String>,
+}
+
+fn first_child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    node.children()
+        .find(|n| n.is_element() && n.tag_name().name() == name && n.tag_name().namespace().is_none())
+}
+
+fn first_text(node: Node<'_, '_>, name: &str, max: usize) -> Option<String> {
+    let target = first_child(node, name)?;
+    if target.children().any(|n| n.is_element()) {
+        return None;
+    }
+    let raw: String = target.children().filter(|n| n.is_text()).filter_map(|n| n.text()).collect();
+    let trimmed = raw.trim();
+    safe_link_text(trimmed, max).then(|| trimmed.to_owned())
+}
+
+#[derive(Default)]
+struct WeRunRankListEntry {
+    username: Option<String>,
+    nickname: Option<String>,
+    rank_title: Option<String>,
+    rank_display: Option<String>,
+    score_title: Option<String>,
+    score_display: Option<String>,
+}
+
+fn parse_werun_rank_appmsg(app: Node<'_, '_>, account: &str) -> Option<ParsedWeRunRankCard> {
+    let hw = first_child(app, "hardwareinfo")
+        .or_else(|| first_child(app, "hardware"))
+        .or_else(|| {
+            app.parent()
+                .and_then(|root| first_child(root, "hardwareinfo").or_else(|| first_child(root, "hardware")))
+        });
+    let msg_node = hw.and_then(|h| first_child(h, "messagenodeinfo"));
+    let rank_view = hw.and_then(|h| first_child(h, "rankview"));
+    let champion_info = rank_view.and_then(|r| first_child(r, "championinfo"));
+    let rank_info = msg_node
+        .and_then(|m| first_child(m, "rankinfo"))
+        .or_else(|| rank_view.and_then(|r| first_child(r, "rankinfo")))
+        .or_else(|| hw.and_then(|h| first_child(h, "rankinfo")))
+        .or_else(|| first_child(app, "rankinfo"));
+
+    let safe_opt = |node: Option<Node<'_, '_>>, name: &str, max: usize| -> Option<String> {
+        node.and_then(|n| first_text(n, name, max))
+    };
+
+    // Parse <rankview><rankinfolist><rankinfo> entries as verified from +[WCDeviceUtil parseDeviceRankMessageXML:].
+    let mut list_entries: Vec<WeRunRankListEntry> = Vec::new();
+    if let Some(ril) = rank_view.and_then(|rv| first_child(rv, "rankinfolist")) {
+        for ri in ril
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "rankinfo")
+        {
+            let rn = first_child(ri, "rank");
+            let sn = first_child(ri, "score");
+            list_entries.push(WeRunRankListEntry {
+                username: first_text(ri, "username", 128),
+                nickname: first_text(ri, "nickname", 128),
+                rank_title: rn.and_then(|r| first_text(r, "ranktitle", 64))
+                    .or_else(|| first_text(ri, "ranktitle", 64)),
+                rank_display: rn.and_then(|r| first_text(r, "rankdisplay", 64))
+                    .or_else(|| first_text(ri, "rankdisplay", 64))
+                    .or_else(|| rn.and_then(|r| first_text(r, "ranknum", 64)))
+                    .or_else(|| first_text(ri, "ranknum", 64)),
+                score_title: sn.and_then(|s| first_text(s, "scoretitle", 64))
+                    .or_else(|| first_text(ri, "scoretitle", 64)),
+                score_display: sn.and_then(|s| first_text(s, "scoredisplay", 64))
+                    .or_else(|| first_text(ri, "scoredisplay", 64))
+                    .or_else(|| sn.and_then(|s| first_text(s, "score", 64)))
+                    .or_else(|| first_text(ri, "score", 64)),
+            });
+        }
+    }
+
+    let my_entry = list_entries
+        .iter()
+        .find(|e| {
+            !account.is_empty()
+                && e.username
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(account))
+        })
+        .or_else(|| {
+            if list_entries.len() == 1 && list_entries[0].username.is_none() {
+                list_entries.first()
+            } else {
+                None
+            }
+        });
+    let champ_entry = list_entries
+        .iter()
+        .find(|e| e.rank_display.as_deref() == Some("1"))
+        .or_else(|| list_entries.first());
+
+    let rank_node = rank_info.and_then(|ri| first_child(ri, "rank"));
+    let score_node = rank_info.and_then(|ri| first_child(ri, "score"));
+
+    let rank_title = safe_opt(rank_node, "ranktitle", 64)
+        .or_else(|| safe_opt(rank_info, "ranktitle", 64))
+        .or_else(|| my_entry.and_then(|e| e.rank_title.clone()))
+        .unwrap_or_else(|| "名次".to_owned());
+    let rank_display = safe_opt(rank_node, "rankdisplay", 64)
+        .or_else(|| safe_opt(rank_info, "rankdisplay", 64))
+        .or_else(|| safe_opt(rank_node, "ranknum", 64))
+        .or_else(|| safe_opt(rank_info, "ranknum", 64))
+        .or_else(|| my_entry.and_then(|e| e.rank_display.clone()))
+        .unwrap_or_default();
+    let score_title = safe_opt(score_node, "scoretitle", 64)
+        .or_else(|| safe_opt(rank_info, "scoretitle", 64))
+        .or_else(|| my_entry.and_then(|e| e.score_title.clone()))
+        .unwrap_or_else(|| "步数".to_owned());
+    let score_display = safe_opt(score_node, "scoredisplay", 64)
+        .or_else(|| safe_opt(rank_info, "scoredisplay", 64))
+        .or_else(|| safe_opt(score_node, "score", 64))
+        .or_else(|| safe_opt(rank_info, "score", 64))
+        .or_else(|| my_entry.and_then(|e| e.score_display.clone()))
+        .unwrap_or_default();
+
+    let champion_title = safe_opt(msg_node, "tipdisplay", 512)
+        .or_else(|| safe_opt(msg_node, "title", 512))
+        .or_else(|| safe_opt(Some(app), "title", 512))
+        .or_else(|| safe_opt(Some(app), "des", 512));
+    let champion_username = safe_opt(msg_node, "championusername", 128)
+        .or_else(|| safe_opt(rank_view, "championusername", 128))
+        .or_else(|| safe_opt(rank_info, "championusername", 128))
+        .or_else(|| safe_opt(msg_node, "displayusername", 128))
+        .or_else(|| safe_opt(rank_view, "displayusername", 128))
+        .or_else(|| safe_opt(rank_info, "displayusername", 128))
+        .or_else(|| safe_opt(hw, "championusername", 128))
+        .or_else(|| safe_opt(hw, "displayusername", 128))
+        .or_else(|| champ_entry.and_then(|e| e.username.clone()));
+    let champion_nickname = champ_entry
+        .and_then(|e| e.nickname.clone())
+        .or_else(|| safe_opt(champion_info, "nickname", 128))
+        .or_else(|| safe_opt(msg_node, "championnickname", 128));
+    let rank_id = safe_opt(rank_info, "rankid", 256)
+        .or_else(|| safe_opt(rank_view, "rankid", 256))
+        .or_else(|| safe_opt(msg_node, "rankid", 256))
+        .or_else(|| safe_opt(hw, "rankid", 256));
+    let thumb_url = safe_opt(msg_node, "thumburl", 2048)
+        .or_else(|| safe_opt(champion_info, "coverimgurl", 2048))
+        .or_else(|| safe_opt(Some(app), "thumburl", 2048))
+        .and_then(|u| canonical_web(&u));
+
+    if rank_display.is_empty() && score_display.is_empty() && champion_title.is_none() {
+        return None;
+    }
+
+    Some(ParsedWeRunRankCard {
+        rank_title,
+        rank_display,
+        score_title,
+        score_display,
+        champion_title,
+        champion_username,
+        champion_nickname,
+        rank_id,
+        thumb_url,
+    })
+}
+
+fn werun_rank_summary(app: Node<'_, '_>, account: &str) -> Option<String> {
+    let parsed = parse_werun_rank_appmsg(app, account)?;
+    let mut parts = Vec::new();
+    if !parsed.rank_display.is_empty() {
+        parts.push(format!("{} {}", parsed.rank_title, parsed.rank_display));
+    }
+    if !parsed.score_display.is_empty() {
+        parts.push(format!("{} {}", parsed.score_title, parsed.score_display));
+    }
+    if let Some(title) = parsed.champion_title {
+        parts.push(title);
+    }
+    if parts.is_empty() {
+        Some("微信运动排行榜".to_owned())
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+pub(crate) fn werun_rank_card(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
+    if message.message_type != 49 {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let app = link_app(doc.root_element())?;
+    let subtype = field(app, "type")?.trim().parse::<i32>().ok()?;
+    if subtype != 21 {
+        return None;
+    }
+    let parsed = parse_werun_rank_appmsg(app, account)?;
+    Some(serde_json::json!({
+        "rankTitle": parsed.rank_title,
+        "rankDisplay": parsed.rank_display,
+        "scoreTitle": parsed.score_title,
+        "scoreDisplay": parsed.score_display,
+        "championTitle": parsed.champion_title,
+        "championUsername": parsed.champion_username,
+        "championNickname": parsed.champion_nickname,
+        "rankId": parsed.rank_id,
+        "thumbUrl": parsed.thumb_url,
+    }))
 }
 
 /// Ordinary and quoted web cards use the same address validation. The
@@ -1250,12 +2423,12 @@ pub(crate) fn application_preview(
 fn web_link_view(
     app: Node<'_, '_>,
     root: Option<Node<'_, '_>>,
-    subtype: u8,
+    subtype: u32,
     embedded: bool,
     raw_xml: Option<&str>,
 ) -> Option<serde_json::Value> {
     let kind = match subtype {
-        3 | 76 => "music",
+        SUBTYPE_MUSIC | SUBTYPE_MUSIC_VIDEO => "music",
         4 => "video",
         5 => "link",
         _ => return None,
@@ -1276,51 +2449,34 @@ fn web_link_view(
     }
     let music = if kind == "music" && !embedded {
         let music_item = child(app, "musicShareItem");
-        let app_name = root
-            .and_then(|r| child(r, "appinfo"))
-            .and_then(|info| card_text(info, "appname", 256))
-            .or_else(|| source.clone());
+        let card = wechat_protocol::music_card::parse_music_card(root?.document().input_text())?;
+        let bounded = |v: Option<String>, limit| v.filter(|s| safe_link_text(s, limit));
+        let web = |v: Option<String>| v.as_deref().and_then(canonical_web);
+        let app_name = bounded(card.app_name, 256).or_else(|| source.clone());
         if source.is_none() {
             source = app_name.clone();
         }
-        let app_id = app
-            .attribute("appid")
-            .map(str::trim)
-            .filter(|v| safe_link_text(v, 64))
-            .map(str::to_owned);
-        let data_url = card_text(app, "dataurl", 8192)
-            .and_then(|v| canonical_web(&v))
+        let app_id = bounded(card.app_id, 64);
+        let data_url = web(card.data_url)
             .or_else(|| card_text(app, "streamdataurl", 8192).and_then(|v| canonical_web(&v)));
-        let low_data_url = card_text(app, "lowdataurl", 8192).and_then(|v| canonical_web(&v));
-        let low_url = card_text(app, "lowurl", 8192).and_then(|v| canonical_web(&v));
-        let cover_url = card_text(app, "songalbumurl", 8192)
-            .and_then(|v| canonical_web(&v))
-            .or_else(|| {
-                music_item
-                    .and_then(|n| card_text(n, "mvCoverUrl", 8192))
-                    .and_then(|v| canonical_web(&v))
-            })
-            .or_else(|| card_text(app, "thumburl", 8192).and_then(|v| canonical_web(&v)));
-        let singer = music_item
-            .and_then(|n| card_text(n, "mvSingerName", 1024))
-            .or_else(|| summary.clone());
-        let album = music_item.and_then(|n| card_text(n, "mvAlbumName", 1024));
-        let mid = music_item.and_then(|n| card_text(n, "mid", 256));
-        let duration_ms = music_item
-            .and_then(|n| card_text(n, "musicDuration", 16))
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|v| *v > 0);
+        let low_data_url = web(card.low_data_url);
+        let low_url = web(card.low_url);
+        let cover_url = web(card.cover_url)
+            .or_else(|| web(music_item.and_then(|n| card_text(n, "mvCoverUrl", 8192))))
+            .or_else(|| web(card.thumbnail_url));
+        let singer = bounded(card.singer, 1024).or_else(|| summary.clone());
+        let album = bounded(card.album, 1024);
+        let mid = bounded(card.mid, 256);
+        let duration_ms = card.duration;
         let genre = music_item.and_then(|n| card_text(n, "mvMusicGenre", 256));
         let issue_date = music_item.and_then(|n| card_text(n, "mvIssueDate", 128));
         let identification = music_item.and_then(|n| card_text(n, "mvIdentification", 256));
         let ext_info = music_item.and_then(|n| card_text(n, "mvExtInfo", 2048));
-        let lyric = card_text(app, "songlyric", 8192);
-        let mv_object_id = music_item.and_then(|n| card_text(n, "mvObjectId", 256));
-        let mv_nonce_id = music_item.and_then(|n| card_text(n, "mvNonceId", 256));
-        let mv_maker_nickname = music_item.and_then(|n| card_text(n, "mvMakerFinderNickname", 256));
-        let mv_operation_url = music_item
-            .and_then(|n| card_text(n, "mvOperationUrl", 8192))
-            .and_then(|v| canonical_web(&v));
+        let lyric = bounded(card.lyric, 8192);
+        let mv_object_id = bounded(card.mv_object_id, 256);
+        let mv_nonce_id = bounded(card.mv_nonce_id, 256);
+        let mv_maker_nickname = bounded(card.mv_maker_nickname, 256);
+        let mv_operation_url = web(card.mv_operation_url);
         if title.is_none()
             && singer.is_none()
             && url.is_none()
@@ -1333,7 +2489,7 @@ fn web_link_view(
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 32 * 1024 && !s.contains('\0'));
         Some(serde_json::json!({
-            "subtype": u32::from(subtype),
+            "subtype": subtype,
             "singer": singer,
             "album": album,
             "coverURL": cover_url,
@@ -1378,8 +2534,8 @@ pub(crate) fn link_card(message: &AddMessage, account: &str) -> Option<serde_jso
     let doc = message_xml(message, account)?;
     let root = doc.root_element();
     let app = link_app(root)?;
-    let subtype = field(app, "type")?.trim().parse::<u8>().ok()?;
-    if matches!(subtype, 3..=5 | 76) {
+    let subtype = field(app, "type")?.trim().parse::<u32>().ok()?;
+    if matches!(subtype, SUBTYPE_MUSIC | 4 | 5 | SUBTYPE_MUSIC_VIDEO) {
         return web_link_view(
             app,
             Some(root),
@@ -1388,59 +2544,615 @@ pub(crate) fn link_card(message: &AddMessage, account: &str) -> Option<serde_jso
             message.content_text.as_deref(),
         );
     }
-    let text = card_text;
-    let (kind, node, title, url, duration, description_field, source_field) = match subtype {
-        51 => {
-            // The outer title/URL are an upgrade notice, not the post.
-            let finder = child(app, "finderFeed")?;
-            let duration = child(finder, "mediaList")
-                .and_then(|list| child(list, "media"))
-                .and_then(|item| text(item, "videoPlayDuration", 10))
-                .and_then(|value| value.parse::<u32>().ok())
-                .filter(|value| *value > 0);
-            (
-                "channels",
-                finder,
-                None::<String>,
-                None::<String>,
-                duration,
-                "desc",
-                "nickname",
-            )
+    if !matches!(subtype, 51 | 71 | 106 | 129) {
+        return None;
+    }
+    // Ignore the outer upgrade notice. Upstream owns the publisher, post
+    // description, duration and single-video evidence, not the Swift packet.
+    let finder = child(app, "finderFeed")?;
+    let card = channels_card(&doc);
+    let desc = card
+        .as_ref()
+        .and_then(|c| c.description.as_deref())
+        .map(str::to_owned)
+        .or_else(|| {
+            card_text(finder, "desc", 16_384).or_else(|| card_text(app, "title", 16_384))
+        })
+        .filter(|v| safe_link_text(v, 16_384));
+    let source = card
+        .as_ref()
+        .and_then(|c| c.publisher.as_deref())
+        .map(str::to_owned)
+        .or_else(|| {
+            card_text(finder, "nickname", 1024)
+                .or_else(|| card_text(finder, "bizNickname", 1024))
+        })
+        .filter(|v| safe_link_text(v, 1024));
+    let duration = card.as_ref().and_then(|c| c.duration_seconds);
+    let retain =
+        !message.raw.is_empty() && message.raw.len() <= crate::channels_playback::MAX_PACKET;
+    let video = retain && card.as_ref().is_some_and(|c| c.video.is_some());
+    // A cover-only card is valid on iOS, and thumbUrl can be HTTPS even
+    // when the first coverUrl is not. Never emit either locator to Swift.
+    let has_cover = retain
+        && (card
+            .as_ref()
+            .and_then(|c| c.cover_url.as_deref())
+            .is_some_and(|url| url.starts_with("https://"))
+            || !cover_sources(finder).is_empty());
+    if desc.is_none() && source.is_none() && !video && !has_cover {
+        return None;
+    }
+    let packet =
+        || base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &message.raw);
+    let mut view = serde_json::json!({
+        "kind":"channels","title":null,"summary":desc,"url":null,
+        "source":source,"durationSeconds":duration,"channelsPacket":video.then(packet),
+        "hasChannelsCover":has_cover
+    });
+    if has_cover && !video {
+        view["channelsCoverPacket"] = serde_json::json!(packet());
+    }
+    Some(view)
+}
+
+fn bounded_service_xml(text: &str) -> Option<Document<'_>> {
+    if text.len() > 256 * 1024 {
+        return None;
+    }
+    let document = Document::parse_with_options(
+        text,
+        ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 4096,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    document
+        .descendants()
+        .all(|n| n.ancestors().take(34).count() <= 32)
+        .then_some(document)
+}
+
+fn service_message_xml<'a>(message: &'a AddMessage, account: &str) -> Option<Document<'a>> {
+    let text = message.content_text.as_deref()?;
+    if let Some(doc) = bounded_service_xml(text) {
+        return Some(doc);
+    }
+    if !message.outgoing
+        && group(&message.from)
+        && message.from == message.peer
+        && message.to == account
+        && text.len() <= 256 * 1024 + 514
+    {
+        let (sender, xml) = text.split_once(":\n")?;
+        if !sender.is_empty()
+            && sender.len() <= 512
+            && !group(sender)
+            && !sender.chars().any(|c| c.is_whitespace() || c.is_control())
+            && message.sender_id.as_deref().is_none_or(|id| id == sender)
+        {
+            return bounded_service_xml(xml);
         }
-        _ => return None,
+    }
+    None
+}
+
+fn clean_push_text(raw: &str, max: usize) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: String = normalized
+        .trim()
+        .chars()
+        .filter(|&c| {
+            !(c.is_control() && !matches!(c, '\n' | '\t'))
+                && !matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    let clipped = if cleaned.len() > max {
+        let mut end = max;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned[..end].trim_end().to_owned()
+    } else {
+        cleaned
     };
-    let desc = text(node, description_field, 16_384);
-    let source = text(node, source_field, 1024);
-    let retain_channels = kind == "channels"
-        && !message.raw.is_empty()
-        && message.raw.len() <= crate::channels_playback::MAX_PACKET;
-    let has_cover = retain_channels && !cover_sources(node).is_empty();
-    let channels_packet = (retain_channels
-        && wechat_ext_compat::channels_ext::from_video_feed(node).is_some())
-    .then(|| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &message.raw));
-    let cover_packet = (has_cover && channels_packet.is_none())
-        .then(|| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &message.raw));
-    if title.is_none()
-        && desc.is_none()
-        && url.is_none()
-        && source.is_none()
-        && channels_packet.is_none()
-        && cover_packet.is_none()
+    safe_link_text(&clipped, max).then_some(clipped)
+}
+
+fn push_field(node: Node<'_, '_>, name: &str, max: usize) -> Option<String> {
+    field(node, name).and_then(|v| clean_push_text(&v, max))
+}
+
+fn extract_words(node: Node<'_, '_>, max: usize) -> Option<String> {
+    let words: Vec<String> = node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "word")
+        .filter_map(|w| leaf(w).and_then(|s| clean_push_text(&s, max)))
+        .collect();
+    if !words.is_empty() {
+        return clean_push_text(&words.join(" "), max);
+    }
+    push_field(node, "word", max).or_else(|| leaf(node).and_then(|s| clean_push_text(&s, max)))
+}
+
+fn push_line_pair(line: Node<'_, '_>) -> Option<String> {
+    let key = child(line, "key")
+        .and_then(|k| extract_words(k, 256))
+        .or_else(|| push_field(line, "title", 256));
+    let value = child(line, "value")
+        .and_then(|v| extract_words(v, 1024))
+        .or_else(|| push_field(line, "desc", 1024))
+        .or_else(|| push_field(line, "content", 1024));
+    match (key, value) {
+        (Some(k), Some(v)) => {
+            let trimmed_k = k.trim_end_matches(|c| c == ':' || c == '：');
+            if trimmed_k.is_empty() {
+                Some(v)
+            } else {
+                Some(format!("{trimmed_k}：{v}"))
+            }
+        }
+        (Some(k), None) => Some(k),
+        (None, Some(v)) => Some(v),
+        (None, None) => None,
+    }
+}
+
+fn push_summary_line(lines: &mut Vec<String>, bytes: &mut usize, line: String) {
+    if lines.contains(&line) {
+        return;
+    }
+    let added = line.len() + usize::from(!lines.is_empty());
+    if *bytes + added <= 16_000 {
+        *bytes += added;
+        lines.push(line);
+    }
+}
+
+fn push_line_pair_rich(line: Node<'_, '_>) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let key = child(line, "key")
+        .and_then(|k| extract_words(k, 256))
+        .or_else(|| push_field(line, "title", 256));
+    let val_node = child(line, "value");
+    let value = val_node
+        .and_then(|v| extract_words(v, 1024))
+        .or_else(|| push_field(line, "desc", 1024))
+        .or_else(|| push_field(line, "content", 1024));
+    let color = val_node
+        .and_then(|v| push_field(v, "color", 32))
+        .or_else(|| push_field(line, "color", 32));
+    if key.is_none() && value.is_none() {
+        None
+    } else {
+        Some((key, value, color))
+    }
+}
+
+/// Project official/service account pushes (`1048625`, `285212721`, `318767153`, `536870961`,
+/// or `49` with `<template_header>` / `<template_detail>` / `<mmreader><category><item>` / `<notify_msg>`).
+pub(crate) fn service_push_card(
+    message: &AddMessage,
+    account: &str,
+) -> Option<serde_json::Value> {
+    if !matches!(
+        message.message_type,
+        49 | 1048625 | 285212721 | 318767153 | 536870961
+    ) || message.peer == account
+        || (message.from != account && message.to != account)
+        || message.peer.is_empty()
+        || message.peer.len() > 512
+        || message
+            .peer
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
         return None;
     }
-    let mut view = serde_json::json!({
-        "kind": kind, "title": title, "summary": desc, "url": url,
-        "source": source, "durationSeconds": duration, "channelsPacket":channels_packet
+    let doc = service_message_xml(message, account)?;
+    let app = link_app(doc.root_element())?;
+    let mmreader = child(app, "mmreader");
+    let template_header = mmreader
+        .and_then(|m| child(m, "template_header"))
+        .or_else(|| child(app, "template_header"));
+    let template_detail = mmreader
+        .and_then(|m| child(m, "template_detail"))
+        .or_else(|| child(app, "template_detail"));
+    let notify_msg = mmreader
+        .and_then(|m| child(m, "notify_msg").or_else(|| child(m, "photo_notify_msg")));
+    let category = mmreader.and_then(|m| child(m, "category"));
+    let items: Vec<Node<'_, '_>> = category
+        .map(|cat| {
+            cat.children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "item")
+                .take(16)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if message.message_type == 49
+        && template_header.is_none()
+        && template_detail.is_none()
+        && notify_msg.is_none()
+        && items.is_empty()
+    {
+        return None;
+    }
+
+    let source = mmreader
+        .and_then(|m| child(m, "publisher"))
+        .and_then(|p| push_field(p, "nickname", 1024))
+        .or_else(|| {
+            template_header.and_then(|h| {
+                push_field(h, "display_name", 1024).or_else(|| push_field(h, "nickname", 1024))
+            })
+        })
+        .or_else(|| {
+            notify_msg.and_then(|n| {
+                push_field(n, "display_name", 1024).or_else(|| push_field(n, "nickname", 1024))
+            })
+        })
+        .or_else(|| category.and_then(|c| push_field(c, "name", 1024)))
+        .or_else(|| push_field(app, "sourcedisplayname", 1024));
+
+    let mut summary_lines: Vec<String> = Vec::new();
+    let mut summary_bytes: usize = 0;
+
+    let mut tpl_topline_key: Option<String> = None;
+    let mut tpl_topline_val: Option<String> = None;
+    let mut tpl_topline_color: Option<String> = None;
+    let mut tpl_topline_strike: Option<String> = None;
+    let mut tpl_lines: Vec<serde_json::Value> = Vec::new();
+    let mut tpl_actions: Vec<serde_json::Value> = Vec::new();
+    let mut tpl_first_data: Option<String> = None;
+    let mut tpl_middle_tip: Option<String> = None;
+    let mut tpl_footer: Option<String> = None;
+
+    let push_action = |actions: &mut Vec<serde_json::Value>,
+                       word: Option<String>,
+                       url: Option<String>,
+                       hint_word: Option<String>,
+                       weapp_username: Option<String>,
+                       weapp_path: Option<String>,
+                       weapp_appid: Option<String>,
+                       ting_cid: Option<String>,
+                       ting_title: Option<String>| {
+        if actions.len() >= 8 || word.is_none() {
+            return;
+        }
+        if url.is_none() && weapp_username.is_none() && weapp_appid.is_none() && ting_cid.is_none() {
+            return;
+        }
+        actions.push(serde_json::json!({
+            "word": word,
+            "url": url,
+            "hintWord": hint_word,
+            "weappUsername": weapp_username,
+            "weappPath": weapp_path,
+            "weappAppID": weapp_appid,
+            "tingCategoryId": ting_cid,
+            "tingTitle": ting_title,
+        }));
+    };
+
+    let (title, url) = if template_header.is_some() || template_detail.is_some() {
+        let title = template_header
+            .and_then(|h| push_field(h, "title", 16_384))
+            .or_else(|| push_field(app, "title", 16_384))
+            .or_else(|| template_header.and_then(|h| push_field(h, "first_data", 16_384)))
+            .or_else(|| items.first().and_then(|item| push_field(*item, "title", 16_384)));
+
+        if let Some(first_data) = template_header.and_then(|h| push_field(h, "first_data", 4096)) {
+            tpl_first_data = Some(first_data.clone());
+            if title.as_deref() != Some(first_data.as_str()) {
+                push_summary_line(&mut summary_lines, &mut summary_bytes, first_data);
+            }
+        }
+        if let Some(h) = template_header {
+            let h_url = card_text(h, "header_jump_url", 8192).and_then(|v| canonical_web(&v));
+            let h_wu = push_field(h, "weapp_username", 256);
+            let h_wp = push_field(h, "weapp_path", 1024);
+            if h_url.is_some() || h_wu.is_some() {
+                push_action(
+                    &mut tpl_actions,
+                    Some("查看服务详情".to_owned()),
+                    h_url,
+                    None,
+                    h_wu,
+                    h_wp,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+        let mut op_url: Option<String> = None;
+        if let Some(detail) = template_detail {
+            if let Some(lc) = child(detail, "line_content") {
+                if let Some(top_node) = child(lc, "topline") {
+                    if let Some((tk, tv, tc)) = push_line_pair_rich(top_node) {
+                        tpl_topline_key = tk;
+                        tpl_topline_val = tv;
+                        tpl_topline_color = tc;
+                    }
+                    tpl_topline_strike = child(top_node, "value")
+                        .and_then(|v| push_field(v, "strikethrough_word", 256));
+                    if let Some(topline) = push_line_pair(top_node) {
+                        push_summary_line(&mut summary_lines, &mut summary_bytes, topline);
+                    }
+                }
+                if let Some(lines) = child(lc, "lines").or_else(|| child(lc, "new_lines")) {
+                    for line in lines
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "line")
+                        .take(32)
+                    {
+                        if let Some((lk, lv, lc_color)) = push_line_pair_rich(line) {
+                            tpl_lines.push(serde_json::json!({
+                                "key": lk,
+                                "value": lv,
+                                "color": lc_color,
+                            }));
+                        }
+                        if let Some(text) = push_line_pair(line) {
+                            push_summary_line(&mut summary_lines, &mut summary_bytes, text);
+                        }
+                    }
+                }
+            }
+            tpl_middle_tip = push_field(detail, "top_msg_content", 1024)
+                .or_else(|| {
+                    child(detail, "middle_tips_with_background")
+                        .and_then(|m| push_field(m, "text", 1024))
+                })
+                .or_else(|| push_field(detail, "pay_recepit_middle_tips_word", 1024));
+            tpl_footer = push_field(detail, "footer_wording", 512)
+                .or_else(|| push_field(detail, "pay_recepit_detail_word", 512));
+
+            let pay_url = card_text(detail, "pay_recepit_detail_url", 8192).and_then(|v| canonical_web(&v));
+            let pay_word = push_field(detail, "pay_recepit_detail_word", 256);
+            let pay_wu = push_field(detail, "weapp_username", 256);
+            let pay_wp = push_field(detail, "weapp_path", 1024);
+            if pay_url.is_some() || pay_wu.is_some() {
+                push_action(
+                    &mut tpl_actions,
+                    pay_word.or_else(|| Some("查看账单".to_owned())),
+                    pay_url.clone(),
+                    None,
+                    pay_wu,
+                    pay_wp,
+                    None,
+                    None,
+                    None,
+                );
+            }
+
+            if let Some(opitems) = child(detail, "opitems") {
+                for op in opitems
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "opitem")
+                    .take(8)
+                {
+                    let jump_mp = child(op, "jump_miniprogram");
+                    let ow = push_field(op, "word", 512);
+                    let ou = card_text(op, "url", 8192).and_then(|v| canonical_web(&v));
+                    let oh = push_field(op, "hint_word", 256);
+                    let owu = push_field(op, "weapp_username", 256)
+                        .or_else(|| jump_mp.and_then(|m| push_field(m, "username", 256)));
+                    let owp = push_field(op, "weapp_path", 1024)
+                        .or_else(|| jump_mp.and_then(|m| push_field(m, "pagepath", 1024)));
+                    let owa = push_field(op, "weapp_appid", 64)
+                        .or_else(|| push_field(op, "appid", 64))
+                        .or_else(|| jump_mp.and_then(|m| push_field(m, "appid", 64)));
+                    let otc = push_field(op, "ting_category_id", 256).or_else(|| push_field(op, "category_id", 256));
+                    let ott = push_field(op, "ting_title", 512);
+                    if op_url.is_none() {
+                        op_url = ou.clone();
+                    }
+                    push_action(&mut tpl_actions, ow, ou, oh, owu, owp, owa, otc, ott);
+                }
+            }
+            if tpl_lines.is_empty() && summary_lines.is_empty() {
+                let extra_desc = push_field(detail, "content", 4096)
+                    .or_else(|| push_field(detail, "desc", 4096))
+                    .or_else(|| template_header.and_then(|h| push_field(h, "desc", 4096)))
+                    .or_else(|| template_header.and_then(|h| push_field(h, "content", 4096)));
+                if let Some(extra) = extra_desc {
+                    if tpl_first_data.is_none() {
+                        tpl_first_data = Some(extra.clone());
+                    }
+                    if title.as_deref() != Some(extra.as_str()) {
+                        push_summary_line(&mut summary_lines, &mut summary_bytes, extra);
+                    }
+                }
+            }
+        }
+        if summary_lines.is_empty() {
+            if let Some(fallback) = push_field(app, "des", 4096).or_else(|| {
+                items.first().and_then(|item| {
+                    push_field(*item, "digest", 4096).or_else(|| push_field(*item, "summary", 4096))
+                })
+            }) {
+                if title.as_deref() != Some(fallback.as_str()) {
+                    push_summary_line(&mut summary_lines, &mut summary_bytes, fallback);
+                }
+            }
+        }
+        if summary_lines.is_empty() {
+            for act in &tpl_actions {
+                if let Some(word) = act.get("word").and_then(|v| v.as_str()).map(str::to_owned) {
+                    push_summary_line(&mut summary_lines, &mut summary_bytes, word);
+                    break;
+                }
+            }
+        }
+        let url = card_text(app, "url", 8192)
+            .and_then(|v| canonical_web(&v))
+            .or(op_url)
+            .or_else(|| {
+                items
+                    .first()
+                    .and_then(|item| card_text(*item, "url", 8192))
+                    .and_then(|v| canonical_web(&v))
+            });
+        if tpl_actions.is_empty() && url.is_none() {
+            let mp_node = child(app, "weappinfo")
+                .or_else(|| template_detail.and_then(|d| child(d, "miniprogram")));
+            if let Some(mp) = mp_node {
+                let mu = push_field(mp, "username", 256);
+                let ma = push_field(mp, "appid", 64);
+                let mp_path = push_field(mp, "pagepath", 1024);
+                if mu.is_some() || ma.is_some() {
+                    push_action(
+                        &mut tpl_actions,
+                        Some("查看详情".to_owned()),
+                        None,
+                        None,
+                        mu,
+                        mp_path,
+                        ma,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        (title, url)
+    } else if let Some(first) = items.first().copied() {
+        let title = push_field(first, "title", 16_384)
+            .or_else(|| push_field(app, "title", 16_384))
+            .or_else(|| {
+                category
+                    .and_then(|c| child(c, "topnew"))
+                    .and_then(|t| push_field(t, "digest", 16_384))
+            });
+        if let Some(digest) = push_field(first, "digest", 4096)
+            .or_else(|| push_field(first, "summary", 4096))
+            .or_else(|| push_field(app, "des", 4096))
+        {
+            if title.as_deref() != Some(digest.as_str()) {
+                push_summary_line(&mut summary_lines, &mut summary_bytes, digest);
+            }
+        }
+        for item in items.iter().skip(1) {
+            if let Some(extra_title) = push_field(*item, "title", 512) {
+                push_summary_line(
+                    &mut summary_lines,
+                    &mut summary_bytes,
+                    format!("• {extra_title}"),
+                );
+            }
+        }
+        let url = card_text(first, "url", 8192)
+            .and_then(|v| canonical_web(&v))
+            .or_else(|| card_text(app, "url", 8192).and_then(|v| canonical_web(&v)));
+        (title, url)
+    } else if let Some(nm) = notify_msg {
+        let title = push_field(nm, "title", 16_384).or_else(|| push_field(app, "title", 16_384));
+        if let Some(d) = push_field(nm, "digest", 4096)
+            .or_else(|| push_field(nm, "content", 4096))
+            .or_else(|| push_field(app, "des", 4096))
+        {
+            if title.as_deref() != Some(d.as_str()) {
+                push_summary_line(&mut summary_lines, &mut summary_bytes, d);
+            }
+        }
+        let url = card_text(nm, "url", 8192)
+            .and_then(|v| canonical_web(&v))
+            .or_else(|| card_text(app, "url", 8192).and_then(|v| canonical_web(&v)));
+        (title, url)
+    } else {
+        let title = push_field(app, "title", 16_384);
+        if let Some(des) = push_field(app, "des", 4096) {
+            if title.as_deref() != Some(des.as_str()) {
+                push_summary_line(&mut summary_lines, &mut summary_bytes, des);
+            }
+        }
+        let url = card_text(app, "url", 8192).and_then(|v| canonical_web(&v));
+        (title, url)
+    };
+
+    let summary = (!summary_lines.is_empty()).then(|| summary_lines.join("\n"));
+    if title.is_none() && summary.is_none() && url.is_none() && source.is_none() {
+        return None;
+    }
+
+    let mut out = serde_json::json!({
+        "kind": "notice",
+        "title": title,
+        "summary": summary,
+        "url": url,
+        "source": source,
+        "durationSeconds": null,
+        "channelsPacket": null,
     });
-    if kind == "channels" {
-        view["hasChannelsCover"] = serde_json::json!(has_cover);
-        if let Some(packet) = cover_packet {
-            view["channelsCoverPacket"] = serde_json::json!(packet);
+
+    if template_header.is_some() || template_detail.is_some() || notify_msg.is_some() {
+        let icon_url = template_header
+            .and_then(|h| {
+                card_text(h, "icon_url", 4096)
+                    .or_else(|| card_text(h, "shortcut_icon_url", 4096))
+            })
+            .and_then(|v| canonical_thumbnail(&v).or_else(|| canonical_web(&v)));
+        let display_name = template_header
+            .and_then(|h| push_field(h, "display_name", 512).or_else(|| push_field(h, "nickname", 512)))
+            .or_else(|| source.clone());
+        let display_name_desc = template_header.and_then(|h| push_field(h, "display_name_desc", 512));
+        let pub_time = template_header
+            .and_then(|h| push_field(h, "pub_time", 32))
+            .and_then(|s| s.parse::<u32>().ok());
+        out["templateCard"] = serde_json::json!({
+            "iconUrl": icon_url,
+            "displayName": display_name,
+            "displayNameDesc": display_name_desc,
+            "pubTime": pub_time,
+            "firstData": tpl_first_data,
+            "toplineKey": tpl_topline_key,
+            "toplineValue": tpl_topline_val,
+            "toplineColor": tpl_topline_color,
+            "toplineStrike": tpl_topline_strike,
+            "lines": tpl_lines,
+            "middleTip": tpl_middle_tip,
+            "footerText": tpl_footer,
+            "actions": tpl_actions,
+        });
+    } else if !items.is_empty() {
+        let articles: Vec<serde_json::Value> = items
+            .iter()
+            .take(10)
+            .filter_map(|item| {
+                let it_title = push_field(*item, "title", 1024)?;
+                let it_digest = push_field(*item, "digest", 2048)
+                    .or_else(|| push_field(*item, "summary", 2048));
+                let it_url = card_text(*item, "url", 8192).and_then(|v| canonical_web(&v));
+                let it_cover = ["cover_235_1", "cover", "cover_1_1", "right_cover_url"]
+                    .into_iter()
+                    .find_map(|tag| card_text(*item, tag, 8192))
+                    .and_then(|v| canonical_thumbnail(&v).or_else(|| canonical_web(&v)));
+                let it_pub = push_field(*item, "pub_time", 32)
+                    .and_then(|s| s.parse::<u32>().ok());
+                Some(serde_json::json!({
+                    "title": it_title,
+                    "digest": it_digest,
+                    "url": it_url,
+                    "coverUrl": it_cover,
+                    "pubTime": it_pub,
+                }))
+            })
+            .collect();
+        if !articles.is_empty() {
+            out["readerArticles"] = serde_json::Value::Array(articles);
         }
     }
-    Some(view)
+
+    Some(out)
 }
 
 pub(crate) fn safe_link_text(value: &str, max: usize) -> bool {
@@ -1459,9 +3171,11 @@ pub(crate) fn canonical_web(value: &str) -> Option<String> {
         return None;
     }
     let (scheme, authority) = value.split_once("://")?;
+    let host_part = authority.split(['/', '?', '#']).next()?;
     if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         || authority.starts_with('/')
-        || authority.split(['/', '?', '#']).next()?.contains('@')
+        || host_part.contains('@')
+        || host_part.contains('%')
     {
         return None;
     }
@@ -1573,10 +3287,8 @@ fn clean_pat_text(raw: &str, max_len: usize) -> Option<String> {
 
 fn clean_pat_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    (!trimmed.is_empty()
-        && trimmed.len() <= 256
-        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()))
-    .then(|| trimmed.to_owned())
+    wechat_protocol::ordinary_identity(trimmed).ok()?;
+    Some(trimmed.to_owned())
 }
 
 fn render_pat_fallback(
@@ -1706,9 +3418,7 @@ pub(crate) fn media_group_from_doc(doc: &Document<'_>) -> Option<MediaGroupInfo>
     let group = child(ext, "groupinfo")?;
     let raw_id = field(group, "id")?;
     let id = raw_id.trim();
-    if id.is_empty() || id.len() > 256 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return None;
-    }
+    wechat_protocol::ordinary_identity(id).ok()?;
     let group_type = field(group, "type")
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(1);
@@ -1727,17 +3437,68 @@ pub(crate) fn format_ext_common_info_group_xml(
     count: u32,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(
-        !group_id.is_empty()
-            && group_id.len() <= 256
-            && !group_id.chars().any(|c| c.is_control()
-                || c.is_whitespace()
-                || matches!(c, '<' | '>' | '&' | '"' | '\'')),
+        wechat_protocol::ordinary_identity(group_id).is_ok()
+            && !group_id.contains(['<', '>', '&', '"', '\'']),
         "Invalid media group id"
     );
     anyhow::ensure!((2..=10_000).contains(&count), "Invalid media group count");
     Ok(format!(
         "<extcommoninfo><groupinfo><type>1</type><id>{group_id}</id><count>{count}</count></groupinfo></extcommoninfo>"
     ))
+}
+
+pub(crate) fn format_ext_common_info_xml(
+    group: Option<(&str, u32)>,
+    quote: Option<wechat_protocol::media_send::MediaQuote>,
+) -> anyhow::Result<Option<String>> {
+    if group.is_none() && quote.is_none() {
+        return Ok(None);
+    }
+    let mut inner = String::new();
+    if let Some(q) = quote {
+        let rendered = q.to_string();
+        if let Some(stripped) = rendered
+            .strip_prefix("<extcommoninfo>")
+            .and_then(|s| s.strip_suffix("</extcommoninfo>"))
+        {
+            inner.push_str(stripped);
+        }
+    }
+    if let Some((group_id, count)) = group {
+        let group_xml = format_ext_common_info_group_xml(group_id, count)?;
+        if let Some(stripped) = group_xml
+            .strip_prefix("<extcommoninfo>")
+            .and_then(|s| s.strip_suffix("</extcommoninfo>"))
+        {
+            inner.push_str(stripped);
+        }
+    }
+    Ok((!inner.is_empty()).then(|| format!("<extcommoninfo>{inner}</extcommoninfo>")))
+}
+
+/// Extract `<extcommoninfo><refermsg><svrid>` on incoming/synced image (3), voice (34),
+/// video (43/62), or sticker (47) messages.
+pub(crate) fn media_quote_server_id(message: &AddMessage, account: &str) -> Option<String> {
+    let payload_tag = match message.message_type {
+        3 => "img",
+        34 => "voicemsg",
+        43 | 62 => "videomsg",
+        47 => "emoji",
+        _ => return None,
+    };
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "msg" || root.tag_name().namespace().is_some() {
+        return None;
+    }
+    child(root, payload_tag)?;
+    let ext = child(root, "extcommoninfo")?;
+    let refer = child(ext, "refermsg")?;
+    let target_id = id(&field(refer, "svrid")?)?;
+    if message.server_message_id.as_deref() == Some(&target_id) {
+        return None;
+    }
+    Some(target_id)
 }
 
 pub(crate) fn media_group_from_packet(payload: &[u8], account: &str) -> Option<MediaGroupInfo> {
@@ -1918,6 +3679,14 @@ mod tests {
             mention_ids(&message),
             Some(vec!["member".into(), "self".into()])
         );
+        let mut enterprise = message.clone();
+        enterprise.peer = "r@qy_g".into();
+        enterprise.from = enterprise.peer.clone();
+        assert_eq!(mention_ids(&enterprise), mention_ids(&message));
+        assert!(group_sender(&enterprise, "self").is_none());
+        assert!(!crate::text_send::member_identity(&enterprise.peer));
+        enterprise.peer = "r@qy_g.extra".into();
+        assert!(mention_ids(&enterprise).is_none());
         message.msgsource =
             Some(b"<msgsource><quote><atuserlist>self</atuserlist></quote></msgsource>".to_vec());
         assert!(mention_ids(&message).is_none());
@@ -2080,6 +3849,32 @@ mod tests {
         assert_eq!(msgs[2]["countsAsUnread"], false);
         assert_eq!(msgs[2]["recallWindowSeconds"], 120);
         assert_eq!(msgs[2]["outgoing"], true);
+
+        let recall_xml = "<sysmsg type='revokemsg'><revokemsg><session>peer</session><newmsgid>801</newmsgid></revokemsg></sysmsg>";
+        let recall = |id| {
+            (
+                5,
+                crate::fixture_message_kind("peer", "self", recall_xml, id, 103, 10002),
+            )
+        };
+        let packet = crate::pack_sync(
+            &[
+                recall(804),
+                (
+                    5,
+                    crate::fixture_message_kind("peer", "self", file_xml, 802, 101, 49),
+                ),
+                recall(805),
+                recall(806),
+            ],
+            2,
+            0,
+        )
+        .unwrap();
+        let page: serde_json::Value =
+            serde_json::from_slice(&crate::decode_page(&packet, &[], "self").unwrap()).unwrap();
+        assert_eq!(page["recallOffsets"], serde_json::json!([0, 1, 1]));
+        assert_eq!(page["recalls"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -2130,6 +3925,8 @@ mod tests {
         assert_eq!(card_t3["music"]["appName"], "QQ音乐");
         assert_eq!(card_t3["music"]["durationMS"], 245_000);
         assert_eq!(card_t3["music"]["mid"], "00123456");
+        assert_eq!(card_t3["music"]["genre"], "Pop");
+        assert_eq!(card_t3["music"]["extInfo"], "ext_1");
         let raw_xml = card_t3["music"]["rawXML"].as_str().unwrap();
         assert!(raw_xml.contains("<songalbumurl>https://example.invalid/cover.jpg</songalbumurl>"));
         assert!(raw_xml.contains("<dataurl>https://example.invalid/audio.mp3</dataurl>"));
@@ -2236,5 +4033,140 @@ mod tests {
         assert_eq!(batch["messages"][1]["imageGroupCount"], 43);
         assert!(batch["messages"][2]["imageGroupID"].is_null());
         assert!(batch["messages"][2]["imageGroupCount"].is_null());
+    }
+
+    #[test]
+    fn service_push_318767153_template_projects_title_lines_source_and_url() {
+        let xml = r#"<msg><appmsg appid="" sdkver="0"><title>安全提醒</title><des>登录提醒</des><type>0</type><url>https://mp.weixin.qq.com/s/security-1</url><mmreader><publisher><nickname>微信官号助手</nickname></publisher><template_header><title>账号登录提醒</title><display_name>微信官号助手</display_name><first_data>你的微信账号刚刚在新设备登录</first_data></template_header><template_detail><line_content><topline><key><word>登录时间</word></key><value><word>2026-12-15 13:10</word></value></topline><lines><line><key><word>登录设备：</word></key><value><word>iPhone 16 Pro</word></value></line><line><key><word>登录地点</word></key><value><word>上海</word></value></line></lines></line_content><opitems><opitem><word>查看详情</word><url>https://mp.weixin.qq.com/s/detail-1</url></opitem></opitems></template_detail></mmreader></appmsg></msg>"#;
+        let pkt = crate::fixture_message_kind("weixinguanhaozhushou", "self", xml, 91, 1, 318767153);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        let card = service_push_card(&msg, "self").expect("318767153 template card");
+        assert_eq!(card["kind"], "notice");
+        assert_eq!(card["title"], "账号登录提醒");
+        assert_eq!(card["source"], "微信官号助手");
+        assert_eq!(card["url"], "https://mp.weixin.qq.com/s/security-1");
+        let summary = card["summary"].as_str().unwrap();
+        assert!(summary.contains("你的微信账号刚刚在新设备登录"));
+        assert!(summary.contains("登录时间：2026-12-15 13:10"));
+        assert!(summary.contains("登录设备：iPhone 16 Pro"));
+        assert!(summary.contains("登录地点：上海"));
+
+        let sync_batch = wechat_protocol::wire::SyncBatch {
+            commands: vec![wechat_protocol::wire::SyncCommand { id: 5, payload: pkt }],
+            code: 0,
+            flags: 0,
+            cursor: vec![],
+            continuation: false,
+        };
+        let bytes = crate::project_batch(sync_batch, "self").unwrap();
+        let batch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(batch["messages"][0]["body"], "链接卡片");
+        assert_eq!(batch["messages"][0]["attachedLink"]["kind"], "notice");
+        assert!(batch["messages"][0]["forwardAppType"].is_null());
+    }
+
+    #[test]
+    fn service_push_285212721_multi_article_projects_headlines_and_url() {
+        let xml = r#"<msg><appmsg><title>今日推送</title><type>0</type><mmreader><publisher><nickname>官方服务号</nickname></publisher><category count="3"><item><title>头条文章</title><digest>这是头条摘要</digest><url>https://mp.weixin.qq.com/s/head-1</url></item><item><title>次条消息</title><url>https://mp.weixin.qq.com/s/sub-2</url></item><item><title>第三条消息</title><url>https://mp.weixin.qq.com/s/sub-3</url></item></category></mmreader></appmsg></msg>"#;
+        let pkt = crate::fixture_message_kind("gh_service_123", "self", xml, 92, 2, 285212721);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        let card = service_push_card(&msg, "self").expect("285212721 multi-article card");
+        assert_eq!(card["kind"], "notice");
+        assert_eq!(card["title"], "头条文章");
+        assert_eq!(card["source"], "官方服务号");
+        assert_eq!(card["url"], "https://mp.weixin.qq.com/s/head-1");
+        let summary = card["summary"].as_str().unwrap();
+        assert!(summary.contains("这是头条摘要"));
+        assert!(summary.contains("• 次条消息"));
+        assert!(summary.contains("• 第三条消息"));
+    }
+
+    #[test]
+    fn service_push_type49_mmreader_type0_projects_without_affecting_ordinary_links() {
+        let mm_xml = r#"<msg><appmsg><type>0</type><mmreader><template_header><title>服务变更通知</title></template_header><template_detail><line_content><lines><line><key><word>状态</word></key><value><word>已生效</word></value></line></lines></line_content><opitems><opitem><url>https://mp.weixin.qq.com/s/op-1</url></opitem></opitems></template_detail></mmreader></appmsg></msg>"#;
+        let mm_pkt = crate::fixture_message_kind("weixinguanhaozhushou", "self", mm_xml, 93, 3, 49);
+        let mm_msg = wechat_protocol::wire::decode_add_message(&mm_pkt, "self").unwrap();
+        let mm_card = service_push_card(&mm_msg, "self").expect("type 49 mmreader notice");
+        assert_eq!(mm_card["kind"], "notice");
+        assert_eq!(mm_card["url"], "https://mp.weixin.qq.com/s/op-1");
+
+        let link_xml = r#"<msg><appmsg><title>普通网页</title><des>说明</des><type>5</type><url>https://example.invalid/page</url></appmsg></msg>"#;
+        let link_pkt = crate::fixture_message_kind("peer", "self", link_xml, 94, 4, 49);
+        let link_msg = wechat_protocol::wire::decode_add_message(&link_pkt, "self").unwrap();
+        assert!(service_push_card(&link_msg, "self").is_none());
+        let normal_card = link_card(&link_msg, "self").expect("ordinary type 5 link");
+        assert_eq!(normal_card["kind"], "link");
+    }
+
+    #[test]
+    fn service_push_bank_header_and_appmsg_des_url_projects_template_summary_and_url() {
+        let xml = r#"<msg><appmsg><title>动账通知</title><des>您的尾号3098账户支出21.25元</des><type>0</type><url>https://wap.psbc.com/detail?id=1</url><mmreader><template_header><display_name>中国邮政储蓄银行</display_name><title>交易提醒</title></template_header><template_detail><opitems><opitem><word>查看详情</word></opitem></opitems></template_detail></mmreader></appmsg></msg>"#;
+        let pkt = crate::fixture_message_kind("gh_psbc", "self", xml, 96, 6, 49);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        let card = service_push_card(&msg, "self").expect("bank push card");
+        assert_eq!(card["title"], "交易提醒");
+        assert_eq!(card["url"], "https://wap.psbc.com/detail?id=1");
+        assert!(card["summary"].as_str().unwrap_or("").contains("支出21.25元"));
+        assert_eq!(card["templateCard"]["displayName"], "中国邮政储蓄银行");
+
+        let mp_xml = r#"<msg><appmsg><title>服务提醒</title><type>0</type><weappinfo><username>gh_bank@app</username><appid>wx1234567890abcdef</appid><pagepath>pages/bill/index</pagepath></weappinfo><mmreader><template_header><display_name>中国邮政储蓄银行</display_name><title>电子回单</title></template_header><template_detail><content>点击查看电子回单明细</content></template_detail></mmreader></appmsg></msg>"#;
+        let mp_pkt = crate::fixture_message_kind("gh_psbc", "self", mp_xml, 97, 7, 49);
+        let mp_msg = wechat_protocol::wire::decode_add_message(&mp_pkt, "self").unwrap();
+        let mp_card = service_push_card(&mp_msg, "self").expect("weapp fallback card");
+        assert_eq!(mp_card["templateCard"]["actions"][0]["word"], "查看详情");
+        assert_eq!(mp_card["templateCard"]["actions"][0]["weappUsername"], "gh_bank@app");
+    }
+
+    #[test]
+    fn werun_type49_subtype21_projects_rank_card() {
+        let xml = r#"<msg><appmsg appid="" sdkver="0"><title>张瑞婕 夺得 12月15日排行榜冠军</title><type>21</type><hardware><messagenodeinfo><rankid>rank_1215</rankid><rankinfo><rank><ranktitle>名次</ranktitle><rankdisplay>36</rankdisplay></rank><score><scoretitle>步数</scoretitle><scoredisplay>843</scoredisplay></score></rankinfo></messagenodeinfo><rankview><championusername>wxid_champ</championusername></rankview></hardware></appmsg></msg>"#;
+        let pkt = crate::fixture_message_kind("gh_43f2581f6fd6", "self", xml, 95, 5, 49);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        let (subtype, summary) = application_preview(&msg, "self").expect("appmsg preview");
+        assert_eq!(subtype, 21);
+        assert!(summary.as_deref().unwrap_or("").contains("名次 36"));
+        let card = werun_rank_card(&msg, "self").expect("werun rank card");
+        assert_eq!(card["rankTitle"], "名次");
+        assert_eq!(card["rankDisplay"], "36");
+        assert_eq!(card["scoreTitle"], "步数");
+        assert_eq!(card["scoreDisplay"], "843");
+        assert_eq!(card["championTitle"], "张瑞婕 夺得 12月15日排行榜冠军");
+        assert_eq!(card["championUsername"], "wxid_champ");
+        assert_eq!(card["rankId"], "rank_1215");
+    }
+
+    #[test]
+    fn werun_type49_subtype21_projects_native_8081_hardwareinfo_xml() {
+        let xml = r#"<msg><appmsg appid="" sdkver="0"><title>夺得12月15日排行榜冠军</title><type>21</type><hardwareinfo><messagenodeinfo><rankinfo><rankid>rank_8081</rankid><rank><ranktitle>名次</ranktitle><rankdisplay>36</rankdisplay></rank><score><scoretitle>步数</scoretitle><scoredisplay>843</scoredisplay></score></rankinfo><tipdisplay>夺得12月15日排行榜冠军</tipdisplay><championusername>wxid_champ</championusername></messagenodeinfo></hardwareinfo></appmsg></msg>"#;
+        let pkt = crate::fixture_message_kind("gh_43f2581f6fd6", "self", xml, 96, 5, 49);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        let (subtype, summary) = application_preview(&msg, "self").expect("appmsg preview");
+        assert_eq!(subtype, 21);
+        assert!(summary.as_deref().unwrap_or("").contains("名次 36"));
+        let card = werun_rank_card(&msg, "self").expect("werun rank card");
+        assert_eq!(card["rankTitle"], "名次");
+        assert_eq!(card["rankDisplay"], "36");
+        assert_eq!(card["scoreTitle"], "步数");
+        assert_eq!(card["scoreDisplay"], "843");
+        assert_eq!(card["championTitle"], "夺得12月15日排行榜冠军");
+        assert_eq!(card["championUsername"], "wxid_champ");
+        assert_eq!(card["rankId"], "rank_8081");
+    }
+
+    #[test]
+    fn werun_type49_subtype21_extracts_rankview_rankinfolist_and_champion_nickname() {
+        let xml = r#"<msg><appmsg appid="" sdkver="0"><title>夺得12月16日排行榜冠军</title><type>21</type><hardwareinfo><messagenodeinfo><tipdisplay>夺得12月16日排行榜冠军</tipdisplay></messagenodeinfo><rankview><rankid>rank_rv_1216</rankid><rankinfolist><rankinfo><username>wxid_champ2</username><nickname>张瑞婕</nickname><rank><ranktitle>名次</ranktitle><rankdisplay>1</rankdisplay></rank><score><scoretitle>步数</scoretitle><scoredisplay>12888</scoredisplay></score></rankinfo><rankinfo><username>self</username><nickname>Me</nickname><rank><ranktitle>名次</ranktitle><rankdisplay>14</rankdisplay></rank><score><scoretitle>步数</scoretitle><scoredisplay>2667</scoredisplay></score></rankinfo></rankinfolist><championinfo><coverimgurl>https://cdn.example/cover.jpg</coverimgurl></championinfo></rankview></hardwareinfo></appmsg></msg>"#;
+        let pkt = crate::fixture_message_kind("gh_43f2581f6fd6", "self", xml, 97, 5, 49);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        let (subtype, summary) = application_preview(&msg, "self").expect("appmsg preview");
+        assert_eq!(subtype, 21);
+        assert!(summary.as_deref().unwrap_or("").contains("名次 14"));
+        let card = werun_rank_card(&msg, "self").expect("werun rank card");
+        assert_eq!(card["rankDisplay"], "14");
+        assert_eq!(card["scoreDisplay"], "2667");
+        assert_eq!(card["championUsername"], "wxid_champ2");
+        assert_eq!(card["championNickname"], "张瑞婕");
+        assert_eq!(card["rankId"], "rank_rv_1216");
+        assert_eq!(card["thumbUrl"], "https://cdn.example/cover.jpg");
     }
 }

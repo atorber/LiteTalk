@@ -8,7 +8,7 @@ use wechat_protocol::{protobuf as p, AccountState};
 
 const MAX_BOOTSTRAP_BYTES: usize = 512 * 1024;
 const MAX_RULE_BYTES: usize = 256 * 1024;
-const MAX_RULES: usize = 256;
+const MAX_RULES: usize = 512;
 const MAX_CONFIGS: usize = 64;
 
 /// Normal-domain CDN routing selector for Moments media transfers (`GetCDNDnsResponse` field 5).
@@ -53,7 +53,12 @@ fn optional_number(fields: &[p::Field], tag: u32) -> Result<u32> {
 }
 
 fn wire_u32(value: u64) -> Result<u32> {
-    Ok(u32::try_from(value)?)
+    let low = value as u32;
+    ensure!(
+        value == u64::from(low) || value == (low as i32 as i64 as u64),
+        "Invalid 32-bit CDN number"
+    );
+    Ok(low)
 }
 
 fn repeated(fields: &[p::Field], tag: u32, limit: usize) -> Result<Vec<&[u8]>> {
@@ -80,33 +85,38 @@ fn repeated_varints(fields: &[p::Field], tag: u32, limit: usize) -> Result<Vec<u
     Ok(out)
 }
 
-fn public_ipv4(ip: Ipv4Addr) -> bool {
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
-        || (ip.octets()[0] == 192 && ip.octets()[1] == 0 && ip.octets()[2] == 0)
-        || (ip.octets()[0] == 198 && matches!(ip.octets()[1], 18 | 19)))
+fn repeated_ints(fields: &[p::Field], tag: u32, limit: usize) -> Result<Vec<u64>> {
+    let mut out = Vec::new();
+    for field in fields.iter().filter(|f| f.number == tag) {
+        match &field.value {
+            p::Value::Varint(value) => out.push(*value),
+            p::Value::Bytes(packed) => {
+                let mut offset = 0;
+                while offset < packed.len() {
+                    out.push(p::read_varint(packed, &mut offset)?);
+                }
+            }
+            _ => bail!("Invalid repeated CDN varint"),
+        }
+        ensure!(out.len() <= limit, "CDN varint list exceeds limit");
+    }
+    Ok(out)
 }
 
-/// Decode one normal-domain Moments route from `GetCDNDnsResponse` field 5 (`CDNDnsRoute`),
-/// bound to the authenticated account's normal CDN group (field 2).
-pub fn decode_sns_normal_cdn_config(
-    input: &[u8],
+fn decode_rule_table_config(
+    response: &[p::Field],
+    normal: &CdnConfig,
     account: &AccountState,
     route: SnsNormalCdnRoute,
-) -> Result<CdnConfig> {
-    ensure!(
-        input.len() <= MAX_BOOTSTRAP_BYTES,
-        "CDN bootstrap too large"
-    );
-    let normal = decode_cdn_config(input, account)?;
-    let response = p::decode(input)?;
-    let raw = p::unbuffer(p::data(&response, 5)?)?;
+    require_port_443: bool,
+) -> Result<Option<CdnConfig>> {
+    let Some(field5) = p::optional(response, 5)? else {
+        return Ok(None);
+    };
+    let p::Value::Bytes(raw_buf) = field5 else {
+        bail!("Invalid CDN rule table field");
+    };
+    let raw = p::unbuffer(raw_buf)?;
     ensure!(
         !raw.is_empty() && raw.len() <= MAX_RULE_BYTES,
         "Normal CDN routing table size invalid"
@@ -152,8 +162,9 @@ pub fn decode_sns_normal_cdn_config(
             _ => selected = Some((sequence, proid, false)),
         }
     }
-    let (_, proid, ambiguous) =
-        selected.ok_or_else(|| anyhow::anyhow!("No normal SNS CDN route"))?;
+    let Some((_, proid, ambiguous)) = selected else {
+        return Ok(None);
+    };
     ensure!(!ambiguous, "Ambiguous CDN routing priority");
 
     let mut config_ids = BTreeSet::new();
@@ -171,16 +182,22 @@ pub fn decode_sns_normal_cdn_config(
         let mut server_ips = Vec::new();
         for value in repeated_varints(&config, 3, 32)? {
             let ip = Ipv4Addr::from(wire_u32(value)?.to_le_bytes());
-            ensure!(public_ipv4(ip), "CDN endpoint is not public IPv4");
+            ensure!(
+                wechat_ext_compat::media_ext::is_public_ip(ip.into()),
+                "CDN endpoint is not public IPv4"
+            );
             ensure!(!server_ips.contains(&ip), "Duplicate CDN endpoint");
             server_ips.push(ip);
         }
-        let mut has_port_443 = false;
-        for value in repeated_varints(&config, 7, 16)? {
+        let ports = repeated_ints(&config, 7, 16)?;
+        let mut has_port_443 = ports.is_empty();
+        for value in ports {
             ensure!((1..=65535).contains(&value), "Invalid CDN port");
             has_port_443 |= value == 443;
         }
-        ensure!(has_port_443, "CDN route does not advertise port 443");
+        if require_port_443 {
+            ensure!(has_port_443, "CDN route does not advertise port 443");
+        }
         let result = CdnConfig {
             version: normal.version,
             uin: normal.uin,
@@ -194,5 +211,92 @@ pub fn decode_sns_normal_cdn_config(
         result.validate()?;
         selected_config = Some(result);
     }
-    selected_config.ok_or_else(|| anyhow::anyhow!("CDN routing target is missing"))
+    match selected_config {
+        Some(cfg) => Ok(Some(cfg)),
+        None => bail!("CDN routing target is missing"),
+    }
+}
+
+fn decode_cdn_group_config(
+    response: &[p::Field],
+    account: &AccountState,
+    field_number: u32,
+) -> Result<Option<CdnConfig>> {
+    let Some(field) = p::optional(response, field_number)? else {
+        return Ok(None);
+    };
+    let p::Value::Bytes(raw) = field else {
+        bail!("Invalid CDN group field");
+    };
+    let group = p::decode(raw)?;
+    let version = number(&group, 1)?;
+    let uin = p::scalar(&group, 2)?;
+    ensure!(uin == account.uin as u64, "CDN account identity mismatch");
+    let auth_key = p::unbuffer(p::data(&group, 8)?)?;
+    let mut server_ips = Vec::new();
+    for raw_ip in repeated(&group, 6, 32)? {
+        let ip_fields = p::decode(raw_ip)?;
+        let ip_str = std::str::from_utf8(p::data(&ip_fields, 1)?)?;
+        let ip: Ipv4Addr = ip_str.parse()?;
+        ensure!(
+            wechat_ext_compat::media_ext::is_public_ip(ip.into()),
+            "CDN endpoint is not public IPv4"
+        );
+        if !server_ips.contains(&ip) {
+            server_ips.push(ip);
+        }
+    }
+    let result = CdnConfig {
+        version,
+        uin,
+        client_version: account.device.client_version as u32,
+        client_os_type: account.device.device_type.clone(),
+        auth_key,
+        server_ips,
+        front_id: 0,
+        location: None,
+    };
+    result.validate()?;
+    Ok(Some(result))
+}
+
+/// Decode one normal-domain Moments route from `GetCDNDnsResponse` field 5 (`CDNDnsRoute`),
+/// bound to the authenticated account's normal CDN group (field 2).
+pub fn decode_sns_normal_cdn_config(
+    input: &[u8],
+    account: &AccountState,
+    route: SnsNormalCdnRoute,
+) -> Result<CdnConfig> {
+    ensure!(
+        input.len() <= MAX_BOOTSTRAP_BYTES,
+        "CDN bootstrap too large"
+    );
+    let normal = decode_cdn_config(input, account)?;
+    let response = p::decode(input)?;
+    decode_rule_table_config(&response, &normal, account, route, true)?
+        .ok_or_else(|| anyhow::anyhow!("No normal SNS CDN route"))
+}
+
+/// Decode a Moments download route from `GetCDNDnsResponse` field 5 (`CDNDnsRoute`),
+/// falling back to `AppDnsInfo` (field 4) then `SnsDnsInfo` (field 3) when no rule
+/// matches, matching `wechat_protocol::moments::decode_sns_cdn_routes`.
+pub fn decode_sns_download_cdn_config(
+    input: &[u8],
+    account: &AccountState,
+    route: SnsNormalCdnRoute,
+) -> Result<CdnConfig> {
+    ensure!(
+        input.len() <= MAX_BOOTSTRAP_BYTES,
+        "CDN bootstrap too large"
+    );
+    let normal = decode_cdn_config(input, account)?;
+    let response = p::decode(input)?;
+    if let Some(cfg) = decode_rule_table_config(&response, &normal, account, route, false)? {
+        return Ok(cfg);
+    }
+    if let Ok(Some(app)) = decode_cdn_group_config(&response, account, 4) {
+        return Ok(app);
+    }
+    decode_cdn_group_config(&response, account, 3)?
+        .ok_or_else(|| anyhow::anyhow!("No normal SNS CDN route"))
 }

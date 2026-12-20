@@ -94,6 +94,26 @@ enum PhoneWorkspaceEntry: Equatable {
     var canOpenAfterPairing: Bool { self == .liveInbox }
 }
 
+/// The workspace owns one account. Only acceptance of the rejected operation
+/// proves a renewal worked; a successful heartbeat is not a successful sync.
+struct SessionRenewalEvidence {
+    private var unproven = Set<String>()
+    mutating func claim(_ source: String) -> Bool { unproven.insert(source).inserted }
+    mutating func accepted(_ source: String) { unproven.remove(source) }
+
+    enum Decision: Equatable { case reconnect, requireLogin, stop }
+    mutating func resolve(_ result: String?, source: String) -> Decision {
+        switch result {
+        case "accepted": return .reconnect
+        case "unchanged", "rejected", "failed": return .requireLogin
+        default:
+            // No verified submission, or a newer owner. Don't sign it out.
+            unproven.remove(source)
+            return .stop
+        }
+    }
+}
+
 /// At most one bounded restore cycle per activation or network recovery.
 /// A closing owner or locked Keychain can defer the cycle.
 struct ForegroundReturnRestore {
@@ -110,19 +130,19 @@ struct ForegroundReturnRestore {
 }
 
 enum DirectRestorePolicy {
-    static func retryDelay(after attempt: Int, error: String?) -> Duration? {
-        guard error == "transport_unavailable" else { return nil }
-        switch attempt {
-        case 0: return .seconds(2)
-        case 1: return .seconds(6)
-        default: return nil
+    /// Only a foreground, user-initiated phone login may advance to another
+    /// challenge. An ambiguous failure must not create a second request.
+    static func loginContinuation(error: String?, phoneDirect: Bool, userInitiated: Bool) -> Recovery {
+        guard userInitiated, phoneDirect else { return .keep }
+        switch error {
+        case "saved_device_approval_required": return .confirmOnAnotherDevice
+        case "vault_missing", "saved_device_trust_rejected": return .scan
+        default: return .keep
         }
     }
 
-    /// Only an explicitly initiated login may advance to a confirmation
-    /// push. A foreground reconnect reports the same rejection without a push.
-    static func shouldContinueLogin(error: String?, phoneDirect: Bool, userInitiated: Bool) -> Bool {
-        userInitiated && recovery(for: error, phoneDirect: phoneDirect) == .confirmOnAnotherDevice
+    static func reuseQRContext(saved: Bool, discovering: Bool, blockedByLogout: Bool) -> Bool {
+        saved && !discovering && !blockedByLogout
     }
 
     static func offersManualDeviceApproval(phoneDirect: Bool, discovering: Bool, hasSavedDevice: Bool,

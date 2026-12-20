@@ -20,7 +20,7 @@ pub(crate) const MAX_SECONDS: u32 = 120;
 pub(crate) const DEMO_CLIP: &[u8] = include_bytes!("../../../../Fixtures/sample.mp4");
 pub(crate) const MAX_PACKET: usize = 24 * 1024;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CopyKind {
     Standard,
@@ -151,10 +151,50 @@ pub(crate) fn project(msg: &AddMessage, account: &str) -> (Value, bool) {
         }
     }
     let playable = !copies.is_empty();
-    (
-        json!({"seconds":seconds, "copies":copies, "protectedPacket":playable.then(|| STANDARD.encode(&msg.raw))}),
-        playable,
-    )
+    let dim = |key: &str| -> Option<u32> {
+        video
+            .and_then(|n| n.attribute(key))
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| (1..=16_384).contains(&n))
+    };
+    let hex32 = |key: &str| -> Option<String> {
+        video
+            .and_then(|n| n.attribute(key))
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|s| s.to_ascii_lowercase())
+    };
+    let content_digest = hex32("rawmd5").or_else(|| hex32("md5")).or_else(|| {
+        let id = video.and_then(|n| {
+            n.attribute("cdnrawvideourl")
+                .or_else(|| n.attribute("cdnvideourl"))
+        })?;
+        (!id.is_empty()).then(|| {
+            use sha2::Digest;
+            let hash = sha2::Sha256::digest(id.as_bytes());
+            hex::encode(&hash[..16])
+        })
+    });
+    let poster_digest = hex32("cdnthumbmd5");
+    let mut obj = serde_json::Map::new();
+    obj.insert("seconds".into(), json!(seconds));
+    obj.insert("copies".into(), json!(copies));
+    obj.insert(
+        "protectedPacket".into(),
+        json!(playable.then(|| STANDARD.encode(&msg.raw))),
+    );
+    if let Some(w) = dim("cdnthumbwidth") {
+        obj.insert("thumbWidth".into(), json!(w));
+    }
+    if let Some(h) = dim("cdnthumbheight") {
+        obj.insert("thumbHeight".into(), json!(h));
+    }
+    if let Some(digest) = content_digest {
+        obj.insert("contentDigest".into(), json!(digest));
+    }
+    if let Some(digest) = poster_digest {
+        obj.insert("posterDigest".into(), json!(digest));
+    }
+    (Value::Object(obj), playable)
 }
 
 pub(crate) fn descriptor_for(

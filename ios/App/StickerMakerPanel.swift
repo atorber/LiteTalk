@@ -1,5 +1,7 @@
+import AVFoundation
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 @MainActor
@@ -13,6 +15,7 @@ struct StickerMakerPanel: View {
     @State private var photo: PhotosPickerItem?
     @State private var movie: PhotosPickerItem?
     @State private var files = false
+    @State private var showingCamera = false
     @State private var source: Source?
     @State private var loading = false
     @State private var rendering = false
@@ -53,12 +56,15 @@ struct StickerMakerPanel: View {
                 VStack(alignment: .leading, spacing: 20) {
                     Text("在 iPhone 上把图片或视频片段做成表情。生成和预览不会上传素材。")
                         .font(.subheadline).foregroundStyle(.secondary)
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         PhotosPicker(selection: $photo, matching: .images, preferredItemEncoding: .current) {
                             choice(AppLanguage.text("图片"), "photo")
                         }
                         PhotosPicker(selection: $movie, matching: .videos, preferredItemEncoding: .current) {
                             choice(AppLanguage.text("视频"), "film")
+                        }
+                        Button { startCameraCapture() } label: {
+                            choice(AppLanguage.text("拍照制作"), "camera")
                         }
                         Button { files = true } label: { choice(AppLanguage.text("文件"), "folder") }
                     }
@@ -105,11 +111,20 @@ struct StickerMakerPanel: View {
             case .failure: note = AppLanguage.text("无法读取选中的素材。")
             }
         }
+        .fullScreenCover(isPresented: $showingCamera) {
+            StickerCameraPickerSheet { image in
+                showingCamera = false
+                handleCapturedPhoto(image)
+            } onCancel: {
+                showingCamera = false
+            }
+            .ignoresSafeArea()
+        }
         .alert("收藏这个表情？", isPresented: $confirmSaved) {
             Button("上传并收藏") { save() }
             Button("取消", role: .cancel) { }
         } message: {
-            Text("仅上传生成后的 GIF 到当前微信账号，不会发给联系人，也不会上传原始素材。")
+            Text("仅上传生成后的表情（PNG/GIF）到当前微信账号，不会发给联系人，也不会上传原始素材。")
         }
         .onChange(of: scene) { _, phase in if phase == .background { clear() } }
         .onDisappear(perform: clear)
@@ -118,9 +133,57 @@ struct StickerMakerPanel: View {
     nonisolated private func choice(_ title: String, _ icon: String) -> some View {
         VStack(spacing: 5) {
             Image(systemName: icon).font(.headline)
-            Text(title).font(.subheadline)
+            Text(title)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, minHeight: 54)
+    }
+
+    private func startCameraCapture() {
+        note = nil
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            note = AppLanguage.text("当前设备不支持拍照（模拟器或无可用摄像头），请从相册或文件选择图片。")
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            showingCamera = true
+        case .notDetermined:
+            Task { @MainActor in
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                if granted {
+                    showingCamera = true
+                } else {
+                    note = AppLanguage.text("请在系统设置中允许小而美访问相机后再试。")
+                }
+            }
+        case .denied, .restricted:
+            note = AppLanguage.text("请在系统设置中允许小而美访问相机后再试。")
+        @unknown default:
+            note = AppLanguage.text("当前无法访问相机，请从相册或文件选择图片。")
+        }
+    }
+
+    private func handleCapturedPhoto(_ image: UIImage) {
+        guard let data = image.pngData() ?? image.jpegData(compressionQuality: 0.92) else {
+            note = AppLanguage.text("无法读取拍摄的照片，请重试。")
+            return
+        }
+        let ext = image.pngData() != nil ? "png" : "jpg"
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sticker-camera-\(UUID().uuidString.prefix(8)).\(ext)")
+        do {
+            try data.write(to: tempURL, options: .atomic)
+        } catch {
+            note = AppLanguage.text("无法保存临时照片，请重试。")
+            return
+        }
+        load {
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            return .image(try PickedStickerImage.read(tempURL))
+        }
     }
 
     private func settings(_ source: Source) -> some View {
@@ -177,7 +240,8 @@ struct StickerMakerPanel: View {
                 .padding(12)
                 .background(.teal.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
                 .accessibilityLabel("生成的表情预览")
-            Text(AppLanguage.text("stickers.pack.frames", defaultValue: "\(item.frames.images.count) 帧 · \((item.original.count + 1023) / 1024) KiB"))
+            let extTag = StickerFrames.fileExtension(for: item.original)?.uppercased() ?? "STICKER"
+            Text(AppLanguage.text("stickers.pack.frames", defaultValue: "\(extTag) · \(item.frames.images.count) 帧 · \((item.original.count + 1023) / 1024) KiB"))
                 .font(.caption).foregroundStyle(.secondary)
             Button { use(item) } label: {
                 Label("用于当前会话", systemImage: "bubble.left").frame(minHeight: 44)
@@ -271,7 +335,7 @@ struct StickerMakerPanel: View {
                 if request == generation, !Task.isCancelled { preview = rendered }
             } catch {
                 if request == generation, !Task.isCancelled {
-                    note = AppLanguage.text("无法生成合规 GIF。试试缩短片段、降低帧率或选更小的边长（最多 60 帧、512 KiB）。")
+                    note = AppLanguage.text("无法生成表情。请缩短片段、降低帧率或缩小尺寸。上限为 1 MiB、60 帧，所有帧合计不超过 1200 万像素。")
                 }
             }
             if request == generation { rendering = false; task = nil }
@@ -287,6 +351,51 @@ struct StickerMakerPanel: View {
             let outcome = await workspace.savePreparedSticker(preview)
             if request == generation { saved = outcome }
             saving = false
+        }
+    }
+}
+
+private struct StickerCameraPickerSheet: UIViewControllerRepresentable {
+    let onPick: (UIImage) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = ["public.image"]
+        picker.allowsEditing = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let onPick: (UIImage) -> Void
+        let onCancel: () -> Void
+
+        init(onPick: @escaping (UIImage) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            if let image = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage) {
+                onPick(image)
+            } else {
+                onCancel()
+            }
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onCancel()
         }
     }
 }

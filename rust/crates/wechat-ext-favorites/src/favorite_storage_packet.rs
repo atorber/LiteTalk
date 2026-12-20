@@ -5,6 +5,7 @@ use super::{FavoriteSafeRoute, MixedNoteDocument, NoteDocumentUpload, TextNoteDo
 use crate::crypto_helpers as crypto;
 use anyhow::{ensure, Result};
 use wechat_ext_moments::{SnsCdnRsaPublicKey, SnsCdnUploadKey};
+use wechat_protocol::favorites::FavoriteFileType;
 use wechat_protocol::media::{unpack_cdn, CdnFields};
 use zeroize::Zeroizing;
 
@@ -70,7 +71,7 @@ impl FavoriteStorageDocumentPacket {
         route: &FavoriteSafeRoute,
     ) -> Result<Self> {
         ensure!(
-            route.filetype() == 10001,
+            route.filetype() == FavoriteFileType::Image.code(),
             "Favorite document requires the document storage route"
         );
         Self::prepare_bytes(document.html(), sequence, Some(route.config().version))
@@ -84,7 +85,7 @@ impl FavoriteStorageDocumentPacket {
         route: &FavoriteSafeRoute,
     ) -> Result<Self> {
         ensure!(
-            route.filetype() == 10001,
+            route.filetype() == FavoriteFileType::Image.code(),
             "Favorite document requires the document storage route"
         );
         Self::prepare_bytes_with_limit(
@@ -104,7 +105,7 @@ impl FavoriteStorageDocumentPacket {
         route: &FavoriteSafeRoute,
     ) -> Result<Self> {
         ensure!(
-            route.filetype() == 10001 && route.config().version != 0,
+            route.filetype() == FavoriteFileType::Image.code() && route.config().version != 0,
             "Favorite revised document requires its authenticated storage route"
         );
         ensure!(
@@ -152,7 +153,7 @@ impl FavoriteStorageDocumentPacket {
     /// Exact payload fields, excluding routing, account authentication and
     /// optional negotiated headers. These fields alone are not a request.
     pub fn payload_fields(&self) -> CdnFields {
-        let mut fields = self.data.payload_fields(10001);
+        let mut fields = self.data.payload_fields(FavoriteFileType::Image.code());
         match &self.protection {
             FileProtection::Ordinary(key) => {
                 fields.insert("rsaver".into(), b"1".to_vec());
@@ -417,17 +418,15 @@ mod mixed_media {
         FavoriteStorageThumbnailUpload<'a>,
     )> {
         ensure!(
-            data_id.len() == 32
-                && data_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            super::super::note::is_hex_id(data_id),
             "Invalid favorite media data ID"
         );
         // The favorite datatype, not local role, selects filetype. The video
         // thumbnail is still 10002 although its own content is JPEG.
-        let (filetype, max_original) = match original_format {
-            MixedNoteMediaFormat::Jpeg | MixedNoteMediaFormat::Png => (10001, MAX_IMAGE),
-            MixedNoteMediaFormat::Mp4 => (10002, MAX_VIDEO),
+        let filetype = original_format.kind().file_type().code();
+        let max_original = match original_format {
+            MixedNoteMediaFormat::Jpeg | MixedNoteMediaFormat::Png => MAX_IMAGE,
+            MixedNoteMediaFormat::Mp4 => MAX_VIDEO,
             MixedNoteMediaFormat::Pdf => {
                 return Err(anyhow!("Favorite PDF uses original-only storage"));
             }
@@ -481,14 +480,12 @@ mod mixed_media {
         original: &'a [u8],
     ) -> Result<FavoriteStorageOriginalUpload<'a>> {
         ensure!(
-            data_id.len() == 32
-                && data_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            super::super::note::is_hex_id(data_id),
             "Invalid favorite PDF data ID"
         );
         ensure!(
-            route.filetype() == 10001 && route.config().version != 0,
+            route.filetype() == MixedNoteMediaFormat::Pdf.kind().file_type().code()
+                && route.config().version != 0,
             "Favorite PDF cannot use this safe upload route"
         );
         ensure!(
@@ -554,7 +551,7 @@ mod mixed_media {
 
         #[cfg(test)]
         pub(super) fn reference_ciphertext(&self) -> Vec<u8> {
-            crypto::aes_128_ecb_encrypt(&*self.inner.key, self.inner.plaintext).unwrap()
+            crypto::aes_128_ecb_encrypt(&self.inner.key, self.inner.plaintext).unwrap()
         }
     }
 
@@ -613,13 +610,11 @@ mod mixed_media {
             ensure!(*key != [0; 16], "Invalid favorite media encryption key");
             let md5 = crypto::md5_array(plaintext);
             let digest = hex::encode(md5);
-            let suffix = match role {
-                MediaRole::Original => "_data",
-                MediaRole::Thumbnail => "_thumb",
-            };
-            let filekey = hex::encode(crypto::md5_array(
-                format!("{data_id}{digest}{suffix}").as_bytes(),
-            ));
+            let filekey = wechat_protocol::favorites::favorite_file_key(
+                data_id,
+                &digest,
+                matches!(role, MediaRole::Thumbnail),
+            );
             Ok(Self {
                 route,
                 version: route.config().version,
@@ -664,9 +659,9 @@ mod mixed_media {
             // at EOF. If EOF is exactly block-aligned, its standalone final
             // padding block is available only after the last full block's ACK.
             let encrypted = if plain.len() == BLOCK {
-                crypto::aes_128_ecb_encrypt_no_pad(&*self.key, plain)?
+                crypto::aes_128_ecb_encrypt_no_pad(&self.key, plain)?
             } else {
-                crypto::aes_128_ecb_encrypt(&*self.key, plain)?
+                crypto::aes_128_ecb_encrypt(&self.key, plain)?
             };
             ensure!(
                 (16..=BLOCK).contains(&encrypted.len())
@@ -1216,7 +1211,7 @@ mod tests {
             let blocks = [match kind {
                 MixedNoteMediaKind::Image => MixedNoteBlock::Image,
                 MixedNoteMediaKind::Video => MixedNoteBlock::Video,
-                MixedNoteMediaKind::File => unreachable!("paired visual fixture"),
+                _ => unreachable!("paired visual fixture"),
             }];
             let note = MixedNoteDocument::new("media", &blocks).unwrap();
             assert!(UploadedMixedNoteAttachment::bind(

@@ -2,10 +2,13 @@
 #define XIAOMEI_PROTOCOL_BRIDGE_H
 #include <stddef.h>
 #include <stdint.h>
+/// NewSync family for local archive labels; 17 and 2 are both ModContact.
+uint8_t xm_sync_command_family(int32_t command);
 /// 0 invalid, 1 built-in, 2 group, 3 business lookup candidate, 4 ordinary, 5 unclassified.
 uint8_t xm_conversation_peer_family(const uint8_t *id, size_t len);
 
 /// Alphabetic bucket and normalized UTF-8 primary sort key. No account or network access.
+size_t xm_contact_search_initials(const uint8_t *input, size_t len, uint8_t *output, size_t capacity);
 size_t xm_contact_sort_primary(const uint8_t *input, size_t len, uint8_t *output, size_t capacity);
 
 /// Both functions return a required length, or zero on failure. Null or
@@ -59,6 +62,14 @@ XMNativeSession *xm_session_new_with_installation(const uint8_t *input, size_t l
                                                    const uint8_t *installation, size_t installation_len);
 XMNativeReply xm_session_call(const XMNativeSession *session, const uint8_t *input, size_t len);
 XMNativeReply xm_session_call_forwarded(const XMNativeSession *session, const uint8_t *input, size_t len);
+/// Move a loaded package out of a revoked, drained owner. No login or RPC.
+/// An opaque package can be attached once, on the same installation/account.
+typedef struct XMMiniProgramPackage XMMiniProgramPackage;
+XMMiniProgramPackage *xm_session_take_miniprogram(const XMNativeSession *session, const uint8_t *id, size_t len);
+/// 1 attached, 0 temporarily unavailable, 2 invalid. Free the package even on success.
+uint8_t xm_session_restore_miniprogram(const XMNativeSession *session, uint64_t generation,
+                                      const XMMiniProgramPackage *package);
+void xm_miniprogram_package_free(XMMiniProgramPackage *package);
 /// Separate, bounded JPEG input; returns an owned delivery receipt.
 XMNativeReply xm_session_send_picture(const XMNativeSession *session, const uint8_t *input, size_t len,
                                      const uint8_t *jpeg, size_t jpeg_len);
@@ -72,9 +83,26 @@ uint64_t xm_file_transfer_progress(const XMFileTransfer *transfer);
 XMNativeReply xm_session_send_file_from_fd(const XMNativeSession *session, const uint8_t *input, size_t len,
                                            int32_t source_fd, int32_t journal_fd, const XMFileTransfer *transfer);
 void xm_file_transfer_free(XMFileTransfer *transfer);
+/// Foreground preview capability. Zero length means revoked. Never export/cache
+/// partial reads as a verified attachment; reads are serialized, <= 512 KiB.
+typedef struct XMVideoStream XMVideoStream;
+XMVideoStream *xm_session_open_video_stream(const XMNativeSession *owner, const uint8_t *input,
+                                            size_t len, const XMFileTransfer *signal);
+XMVideoStream *xm_session_open_video_stream_detail(const XMNativeSession *owner, const uint8_t *input,
+                                                   size_t len, const XMFileTransfer *signal,
+                                                   uint8_t *err_buf, size_t err_cap, size_t *err_len);
+uint64_t xm_video_stream_length(const XMVideoStream *stream);
+uint8_t xm_video_stream_format(const XMVideoStream *stream);
+size_t xm_video_stream_read(const XMVideoStream *stream, uint64_t offset, uint8_t *output,
+                            size_t len, const XMFileTransfer *signal);
+void xm_video_stream_free(XMVideoStream *stream);
 XMNativeReply xm_session_send_original_picture(const XMNativeSession *session, const uint8_t *input, size_t len,
                                                const uint8_t *jpeg, size_t jpeg_len, int32_t source_fd,
                                                int32_t journal_fd, const XMFileTransfer *transfer);
+XMNativeReply xm_session_favorite_upload(const XMNativeSession *session, const uint8_t *input,
+                                               size_t len, const int32_t *fds, size_t count, const XMFileTransfer *transfer);
+XMNativeReply xm_session_fetch_favorite_into(const XMNativeSession *session, const uint8_t *input,
+                                               size_t len, int32_t fd, const XMFileTransfer *transfer);
 XMNativeReply xm_session_fetch_file_into(const XMNativeSession *session, const uint8_t *input, size_t len, int32_t fd, const XMFileTransfer *transfer);
 XMNativeReply xm_session_fetch_video_into(const XMNativeSession *session, const uint8_t *input, size_t len, int32_t fd, const XMFileTransfer *transfer);
 /// 0: unavailable; UINT64_MAX: available, no size announced; otherwise exact bytes.
@@ -113,6 +141,8 @@ XMNativeReply xm_session_send_voice(const XMNativeSession *session, const uint8_
 XMNativeReply xm_session_fetch_voice(const XMNativeSession *session, const uint8_t *input, size_t len,
                                     const XMFileTransfer *transfer);
 /// Decode local SILK to canonical WAVE; release with xm_session_reply_free.
+uint8_t xm_is_silk_prefix(const uint8_t *input, size_t len);
+XMNativeReply xm_voice_pcm_wav(const uint8_t *input, size_t len);
 XMNativeReply xm_decode_imported_silk(const uint8_t *input, size_t len);
 XMNativeReply xm_session_send_sticker(const XMNativeSession *session, const uint8_t *input, size_t len,
                                       const uint8_t *gif, size_t gif_len);
@@ -121,6 +151,8 @@ XMNativeReply xm_session_send_sticker(const XMNativeSession *session, const uint
 XMNativeReply xm_session_fetch_sticker(const XMNativeSession *session, const uint8_t *input, size_t len,
                                       const XMFileTransfer *transfer, uint8_t *status,
                                       uint8_t *trace, size_t trace_len);
+/// Local only. Returns 1 if the original meets the bridge's outgoing sticker rules.
+uint8_t xm_sticker_can_send(const uint8_t *input, size_t len);
 XMNativeReply xm_sticker_still_preview(const uint8_t *input, size_t len);
 XMNativeReply xm_session_library_sticker(const XMNativeSession *session, const uint8_t *input, size_t len, uint8_t *status, uint8_t *trace, size_t trace_len);
 XMNativeReply xm_session_download_sticker_pack(const XMNativeSession *session, const uint8_t *input, size_t len);
@@ -146,7 +178,9 @@ typedef void (*XMForegroundWake)(void *context);
 uint8_t xm_session_set_push_wake(const XMNativeSession *session, uint64_t generation,
     XMForegroundWake callback, void *context);
 /// Zero if unavailable; otherwise 0x80 | state (0-3) | message 0x04 | contact 0x08 | catch-up 0x10.
-uint8_t xm_session_take_push_events(const XMNativeSession *session, uint64_t generation);
+/// Moments 0x20 | Favorites 0x40 | OpenIM sync 0x100 | OpenIM contacts
+/// 0x200 (selector in bits 16...47) | Typing pushes 0x400. Passive reads retain foreground hints.
+uint64_t xm_session_take_push_events(const XMNativeSession *session, uint64_t generation);
 /// Publish a committed cursor without consuming queued hints.
 uint8_t xm_session_update_push_cursor(const XMNativeSession *session, uint64_t generation,
     const uint8_t *cursor, size_t len);

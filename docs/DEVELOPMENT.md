@@ -4,32 +4,88 @@ A standalone SwiftUI chat app for iPhone with a direct WeChat connection. It doe
 
 ## Standalone Protocol & Extension Architecture
 
-- **Upstream protocol-only dependencies**: `rust/Cargo.toml` depends directly on `https://github.com/thisnick/agent-wechat` (`4.0.0`, tag `crates-v4.0.0`, rev `90baeb1002cf9ec213f9c27367e915b00e24d6`) for `wechat-protocol`, `wechat-media`, and `wechat-calls` (with a minimal `[patch]` in `rust/patches/wechat-platform` adding `target_os = "ios"` cfg branches until upstream supports iOS targets).
+- **Upstream protocol-only dependencies**: `rust/Cargo.toml` depends directly on `https://github.com/thisnick/agent-wechat` (`4.10.1`, tag `v4.10.1`, rev `c6e6c61e6398813529843a078e67d4207ff07bef`) for `wechat-protocol`, `wechat-media`, and `wechat-calls` (with a minimal `[patch]` in `rust/patches/wechat-platform` adding `target_os = "ios"` cfg branches until upstream supports iOS targets).
+- **Upstream first**: use the pinned library's public implementations, not copies of its desktop application. Extensions are for missing capabilities, iOS data projections and admission/receipt checks. Never retry a submitted write through a second implementation.
 - **Decoupled iOS extension crates**:
-  - `rust/crates/wechat-ext-rpc`: guarded short-link MMTLS RPC session (`ExtensionRpcSession`)
-  - `rust/crates/wechat-ext-moments`: Moments timeline, media decryption/upload, comments & likes
-  - `rust/crates/wechat-ext-payments`: Red Packets, Transfers, Group AA & `WCPaySign`
-  - `rust/crates/wechat-ext-favorites`: Cloud Favorites sync, search, tags & item management
-  - `rust/crates/wechat-ext-compat`: iOS-specific helpers (contact labels, forwarded cards, WXGF/still bounds, plus Desktop `4.0.0-beta.2` codecs for Group Notes, Channels `49/50` cards, upload notices & Pat projection)
+  - `rust/crates/wechat-ext-rpc`: guarded short-link RPC; upstream MMTLS except for Mini Program and search routes not supported by the public transport
+  - `rust/crates/wechat-ext-moments`: upstream page decoders, standard text/photo posts and media decryption; iOS pinned items, secondary cursors, platform reports, extended posts and scoped mobile CDN uploads
+  - `rust/crates/wechat-ext-payments`: upstream transfers and explicit custom-key compatibility
+  - Ordinary red packets use upstream wechat-protocol directly. Only an explicit tap can claim, after a fresh eligibility check. An uncertain write is never replayed: the bridge checks status read-only and iOS retains a protected fingerprint until settlement. Receipt paging is read-only. Verification prompts stay in WeChat. Offline fixtures do not verify live claims.
+  - `rust/crates/wechat-ext-favorites`: upstream add/edit/delete including uploaded notes; retain iOS receipt checks, readback and exact ordered tag-name replacement. The bridge uses upstream APIs for tag-ID binding and catalog changes
+  - `rust/crates/wechat-ext-compat`: upstream call, read-control, chat-history, sticker and WXGF parsers with iOS projections, endpoint restrictions, additional mobile formats, Group Notes and Pat rendering
+  - `rust/crates/wechat-ext-miniprogram`: Mini Program packages, assets and runtime support
   - `rust/crates/protocol-bridge`: `xiaomei-protocol-bridge` C FFI static library for Xcode (`xm_*`)
 - **Desktop `4.0.0` parity**: Pat (拍一拍, no unread/alert + 120s recall), Group Notes (接龙 `49/53` read & send), Channels contact cards (`49/50`), Upload notices (`49/74`, `49/131`) with `overwriteNewMsgId` in-place reconciliation, Shared stickers (`49/8`), and incoming DM avatar tap.
 
 ## Favorites
 
-The iPhone Favorites screen supports **text and webpages only**. Open **收藏**
-while connected to sync. Use **＋ → 文字** or **＋ → 网页** to save an item.
-Open an item to view it, edit supported self-created text or links, manage
-tags, or confirm deletion. Search, date filters, tag actions and bulk selection
-work on the two supported types. Acknowledgements are checked by readback or
-sync; uncertain writes are not resent automatically.
+Open **收藏** while connected to sync text, webpages, photos, videos, short
+videos, locations, files, notes and Channels cards. The first page also
+requests storage usage; unavailable counters do not discard that page.
+Search includes synchronized summaries, not the remote note body. Visible
+thumbnail requests follow the preview/network policy. Opening an asset
+re-reads its ID, sequence and content digest before selecting the original
+or thumbnail. Swift never supplies a CDN key or file locator.
 
-Long-press an eligible chat text or webpage to save a reviewed copy. **本机收藏**
-is separate from the cloud list. Existing notes, drafts, media and other
-unsupported favorites are not displayed, converted or deleted by this change.
-The iOS bridge no longer offers note, transcript or media retrieval and upload
-operations for Favorites. Older pending writes can be reviewed but not replayed.
+**＋ → 管理云端标签** renames or removes a tag across the current account.
+**添加或移除云端标签** changes just the selected item, including creating a
+new tag. The tag stream (selector 4) has a separate session-only cursor.
+ID-only metadata is resolved through this stream for search and display,
+never converted to an ordered replacement. A write checks the complete
+catalog version and, for bindings, the exact item version and membership.
+Readback is required even after a positive reply. Neither a missing reply
+nor a reconnect triggers a repeat submission.
+
+Use **＋ → 笔记** to arrange text, photos, videos and files, review them and
+confirm once. The photo picker creates display copies; choose Files for
+an original. Up to 30 attachments, 200 MiB each and 512 MiB of newly
+selected originals are accepted. Reads are bounded separately: 2 MiB for
+a note body, 25 MiB for an image and 200 MiB for a storage file/video.
+Notes are parsed as inert content. Only reversible, account-owned notes
+are editable. A true version conflict never overwrites the remote note;
+the same live session can explicitly save a conflict copy for ten minutes.
+A verified edit clears an older conflict for that account and note only.
+The editor is not a persistent draft store.
+Sharing also requires a complete preview of the selected note. A CDN
+authentication refresh can resume an upload via the upstream client, not
+repeat the registration or broaden the approved destinations.
+
+Long-press eligible chat content for a reviewed cloud save. Text and link
+copies omit their chat source; a photo, video or location retains the
+confirmed source. For these original messages, a matching verified and
+synced favorite offers only **更新时间** (upstream touch), with a separate
+confirmation. It checks the original source and revision again, never
+uploads the file or falls back to an add. An unresolved earlier save is
+not eligible. Recalled and private messages are ineligible. A write
+is journaled before submission and uncertain results are never resent
+automatically. **本机收藏** remains a separate, text-and-link-only shelf.
+A Favorites push only requests an incremental read in an open, idle
+library. It does not resume a manually stopped sync or authorize a write.
+
+## Session and media checks
+
+- CGI 810 and Moments 214 merge into the account NewSync cursor. Commit
+  only against the original cursor after the message page drain; the
+  reliable WeCom contact stream (15031) has its own cursor. Enterprise room
+  changes (403) and deferred lookups (404) are not account-removal evidence.
+- Video previews in chat, Moments and Favorites use native range reads.
+  A session shares bounded probes and a short-lived Channels ticket. A
+  512 MiB full-download limit does not cap a Channels preview. Preview
+  bytes are never exported as a verified full download.
+- **阅读文章** uses a fixed isolated visitor on the authenticated Official
+  Account page. Reading mode can show a selected picture or copy Markdown.
+  This is not a desktop daemon or a separate unauthenticated article fetch.
+- **待处理转账** reads local, account-scoped rows and their status updates.
+  Opening it does not query a payment service or accept/refuse a transfer.
+- A combined forward containing supported WeCom media requires explicit
+  review before verified copies are uploaded to the WeChat CDN. A missing
+  or unverified copy stops submission rather than substituting a placeholder.
 
 ## Moments device testing
+
+In interactions, **全部已读** saves the local read boundary first and requests
+one sync to WeChat. The screen distinguishes local-only and confirmed results.
+Remote read markers clear only covered interactions; newer notices stay unread.
 
 The **朋友圈** tab provides a timeline, refresh, load more, like, unlike, ordinary
 comment, and delete-own-comment controls for the connected account. This feature
@@ -38,8 +94,10 @@ establish compatibility with a particular account or platform. Use only your own
 test posts or posts whose publisher has agreed to the test.
 
 1. Open the tab to read a first page. Pull down or tap refresh to reload it.
-   Tap **加载更多** for one older page. A failed read keeps the previous list;
-   an empty page is not presented as proof that no older posts exist.
+   The timeline and personal albums fetch the next page when the footer appears
+   in the foreground, up to 500 posts. A failed read keeps the previous list;
+   tap **重试加载更多动态** to retry, or refresh if the cursor stopped advancing.
+   An empty page is not presented as proof that no older posts exist.
 2. Select a post's like, unlike or comment control and confirm once. Comments
    are ordinary text, not replies or mentions. Unknown like state disables
    toggling until a later read supplies a usable state.
@@ -74,13 +132,13 @@ them again. Open a tile and swipe left/right to browse the currently expanded
 set. Only the selected full-size item is fetched; adjacent pager pages do not
 start downloads. The save control is plain, without a material backdrop.
 
-The compose toolbar opens a session-only editor supporting the five confirmed
-shapes: plain text, 1–9 pictures (with or without text), and a single video
+The compose toolbar opens a session-only editor. It supports share cards,
+plain text, 1–9 pictures (with or without text), and a single video
 (with or without text), with a native glass add-media button on iOS 26 and a
 bordered fallback on older systems. Mixed picture-and-video posts in one entry
 are explicitly rejected rather than downgraded. Long-press media to reorder or
 remove it. **发表** validates the draft, asks for one-shot confirmation with
-explicit visibility (**仅自己** or **朋友**), records a no-retry entry in the
+explicit visibility (including scoped audiences), records a no-retry entry in the
 submission ledger before any network I/O, and submits through the native
 `xm_session_publish_moment` / CGI 209 pipeline. When a fresh host platform
 report (`wc_report`), SNS CDN RSA key, or video multi-spec config is unavailable
@@ -90,8 +148,22 @@ uncertain results keep the publish entry locked until manually verified in
 official WeChat. The draft stays only for the current account/app session;
 returning to the feed keeps it, but account changes or app termination clear it.
 
-Visible media tiles load image previews. Tap a tile for a larger image or a
-locally staged MP4 player; videos do not autoplay. The native host keeps source
+The app reserves a monotonically increasing per-account creation second
+before upload. The local UUID tracks the attempt; the upstream composer
+derives the wire client ID from the reserved second and post type. A lost
+upload reply is not a refusal. Automatic reconciliation requires the exact
+acknowledged post ID and publisher. A similar post or an empty timeline
+never clears the lock. Without an ID, verify manually before unlocking.
+
+For a photo article, enter the public article address and picture count,
+then select exactly one cover photo. LiteApp shares use the standard card
+builder. **分享收藏笔记** requires previewing a complete note from the same
+account. The bridge re-reads the reviewed revision and builds its native
+note card before publishing; attachments are part of the share.
+
+Visible media tiles load image previews only. Tap a video to use its cached
+copy or open a foreground stream. Adjacent pages do not start downloads.
+Use **下载完整视频** for a verified copy before saving. The native host keeps source
 URLs and signature parameters out of Swift, admits only supported Moments CDN
 names, verifies HTTPS certificates, and refuses redirects and LAN/loopback
 destinations. Known-CDN VPN Fake-IP routes use the same checks as sticker media.
@@ -102,7 +174,7 @@ foreground generation. Verified media use the existing account cache and downloa
 activity journal; downloaded Moments copies are retained in the existing kept
 media root by default. Storage settings still account for and can explicitly
 clear these copies. Media-only fingerprints avoid redownloading after a like or
-comment. Preview images and playable videos offer Save to Photos. Chat picture
+comment. Preview images and complete, playable videos offer Save to Photos. Chat picture
 previews can save a labelled JPEG derivative without downloading the original;
 animated previews save their first frame. Text supports system paste; the
 composer's Paste button adds supported images/videos/files to the reviewed draft,
@@ -199,8 +271,10 @@ displayed non-LAN challenge requested on the phone in memory without resetting
 its deadlines.
 Returning to the page resumes the same unexpired attempt. Locking the device,
 leaving the QR page, or terminating the app ends the attempt. LAN confirmation
-still requires an active scene. By default the app requests one code. For a specific
-attempt, choose up to three replacements for unscanned codes that expire.
+still requires an active scene. The app defaults to up to three replacements
+for expired, unscanned codes. The connection panel can reduce this to zero.
+Normal polling is every two seconds; consecutive transient failures back off
+for one through five seconds, capped at five until a successful observation.
 This uses the existing Rust QR refresh path and preserves the authorized
 installation and transport. It does not replace a scanned code, renew on an
 unresolved connection failure, or retry a failed replacement. Expired codes
@@ -300,8 +374,9 @@ Plain conversation notices appear centered in the timeline without a
 sender bubble. They can be found by local message search, but do not
 create unread messages or trigger forwarding. Recall, call and other
 control packets are not presented as raw notice text.
-Synced call history appears separately as a call bubble with the readable
-status or duration when supplied. It can be searched but cannot place a
+Synced call history distinguishes voice, video and missed calls when supplied.
+A missed-call indicator can count as unread; repeated records with the same
+account-scoped call identity do not count twice. It can be searched but cannot place a
 call, quote the record or trigger keyword forwarding.
 
 Search from the Messages tab to find synced contacts, rooms, message excerpts,
@@ -310,7 +385,8 @@ snapshot in the background; results are discarded if the account or latest
 snapshot changes. Switch scope without changing the inbox
 filters; when a message category is active, it applies only to message hits.
 For people and rooms, separate terms with spaces to match across the saved
-remark, nickname, alias, room name and account ID. Message excerpts still
+remark, nickname, alias, room name, account ID, Pinyin or initials, saved tags
+and contact description. Message excerpts still
 match the phrase as entered.
 Opening a message jumps to its exact position. For an exact WeChat ID, choose
 online lookup and confirm it on the next screen; typing never uploads the query.
@@ -334,7 +410,7 @@ Messages → Search → Group Mentions lists mentions already projected into thi
 inbox by the Rust bridge. Filter direct mentions or mentions of everyone, or
 search group names, verified sender names and message excerpts. An item that
 mentions both is shown once as a direct mention. Tapping an item locates its
-exact original without marking the conversation read. Outgoing, recalled and
+exact original and marks that conversation read. Outgoing, recalled and
 unavailable conversations are excluded. This does not import another app's
 database or retrieve older server history.
 Photos, files and cards can appear too, but only when the sync source
@@ -363,7 +439,7 @@ to sync, or already appear in the conversation. A service receipt is not a
 sync or read receipt. Once the exact sent message appears, the task opens that
 message rather than its local placeholder. Download progress is not a verification receipt, and a completed
 download does not imply a retained copy. Where the message is still accessible,
-the task opens its exact position without marking it as read. Opening the task
+the task opens its exact position and marks that conversation read. Opening the task
 center never sends, retries or downloads anything. Search sends by
 recipient, kind or status, or paste an exact task ID to look it up across
 all statuses. Long-press a send to inspect its local operation, protocol
@@ -464,14 +540,19 @@ before a thread appears in the directory inventory. Visible rows and missing
 batch results are checked individually. Manual refresh remains available.
 When a committed sync announces a newer member version for a cached group,
 old names stay visible but cannot authorize mentions or member invitations.
-While connected in the foreground, the app tries one exact roster read per
-announced version. Only a complete roster at that version or newer restores
+Both NewSync and ContactSync recognize commands 2 and 17 as sparse
+contact updates. An existing peer may be queued for an exact lookup; an
+unverified field never authorizes a send. Command 23 is retained without
+execution. While connected in the foreground, each unresolved roster or
+announcement version gets at most three automatic reads (5s then 10s backoff).
+Failure counts and retry dates persist across restarts. A newer version or
+verified refresh releases the hold. No edit is retried. Only a complete roster at that version or newer restores
 membership controls. If the read fails, the group details can refresh it manually.
 A newer group-detail version separately hides the cached announcement until
 a scoped, read-only refresh verifies current membership and the announcement
 version. The group management screen can show the current announcement and its
-publication time when provided. Clearing an announcement still requires fresh
-management authorization, not a cached read.
+publication time when provided. Publishing or clearing an announcement requires fresh
+management authorization and readback, not a cached read.
 
 Phone-direct QR authorization saves the accepted credentials to an
 app-private Keychain record scoped to this installation and exact account.
@@ -484,7 +565,13 @@ record for retry. An invalid record or confirmed rejection requires fresh
 approval. Manual disconnect ends the live session, not the saved record,
 and does not immediately reconnect. Forget explicitly removes local
 credentials without erasing history or logging the live account out.
-There is no automatic QR fallback or background connection.
+For an existing saved login, a user-requested QR can reuse the installation's
+key-info after the account and device match. The Rust vault rechecks the old
+record before exchange and replacement. Discovery and post-logout QR requests
+start fresh. An explicit phone-direct login may continue to device approval,
+then to QR if trust is rejected or the record is missing. Cancellation,
+network errors and an unavailable Keychain do not trigger a new challenge.
+Automatic foreground restoration never initiates approval or QR fallback.
 
 Use Log Out of WeChat for a terminal account exit, separate from simply
 disconnecting. The app saves a local no-restore record, stops reception and
@@ -522,6 +609,16 @@ empty message fetch or a duplicate short-link heartbeat. Initial sync,
 foreground catch-up, explicit refresh and committed continuation still run
 without waiting for a new hint. A rejected notification link can keep using
 the guarded short-link path.
+If two long-link reads fail at the same position with a command, size or
+projection error, one subsequent scheduled foreground read can use the
+guarded short link with that same cursor. No passive fallback, automatic
+login or cursor reset is involved. A later fetch failure can commit the
+validated prefix and its continuation together. Rejected identities and
+revoked sessions never authorize a partial commit. SYNC-ADD indicates an
+undecodable message, SYNC-RECIPIENT an account boundary, SYNC-COUNT the
+command cap and SYNC-SIZE the byte budget. SYNC-DECODE identifies Swift
+decoding failures; diagnostics never include a message, account or cursor.
+
 On restore, the iPhone checks the saved session with a heartbeat. If it needs
 call authorization policy, the app prepares it with a guarded renewal before
 starting the message long link. If preparation fails but another heartbeat
@@ -556,11 +653,113 @@ foreground. A failed burst leaves earlier saved progress intact. The
 conversation list offers Continue Sync. Catch-up history does not trigger
 message banners, forwarding, or automatic downloads.
 
-When the pending-command replay window fills, additional authenticated
-commands are kept in a compact overflow archive in the same protected
-checkpoint as the messages and cursor. The original records are preserved;
-manual projection repair processes message commands in bounded batches.
-The archive has its own 8 MiB limit, separate from the message collection.
+SQLite checkpoint format v3 journals unprojected commands by digest, batch
+generation and arrival order. A validated receive burst commits its messages,
+pending records and received cursor together. Unsupported pending work no
+longer has a total row or byte ceiling. The first successful write with
+pending records migrates v1 inline archives and v2 digest references in the
+same transaction. Older builds cannot read v3; do not downgrade a migrated
+database. File-only legacy checkpoints still have an 8 MiB overflow limit.
+
+Checkpoint v7 separates current membership and removal markers
+(directory_identities), historical profiles (directory_profiles) and thread
+settings with their observed mute state (directory_preferences). The first
+successful write with any of these collections migrates them in the same
+transaction as the checkpoint. Older builds cannot open v7. The directory
+remains searchable in memory, but an unchanged profile is not written again
+for each message. There is no cumulative 10,000-contact ceiling on SQLite.
+Per-page input validation, the per-room membership limit and the bounds on
+the old standalone file format remain in force.
+
+Checkpoint v6 stores pending contact IDs in contact_pending and rosters in
+directory_rosters, with a directory_members index for mutual-group lookups.
+The first committed save of either collection migrates inline values with
+the cursor. Older builds cannot open v6. The SQLite schema version is separate.
+Opening the inbox loads pending IDs and room versions, not roster bodies.
+One group still admits at most 10,000 members; the cumulative 20,000-member
+limit and the 10,000-pending-lookup truncation no longer apply to SQLite.
+ContactSync receipts now bind the complete upstream batch digest and original
+wire index. A repeated batch cannot reapply a removal after membership was
+restored. A partial receipt set fails closed. Older v5 projected receipts lack
+the raw batch identity and are not treated as proof of an identical packet.
+
+Checkpoint v5 stores ContactSync command packets separately in contact_archive
+and event outcomes in contact_receipts. The first successful archive or receipt
+write migrates inline records with the cursor. Older builds cannot read v5.
+The 256-command / 256 KiB archive bounds now apply to a chunk, not an
+entire ContactSync page. The wire decoder still limits the command count
+to 10,000. Individual opaque records and the transport reply remain bounded.
+The account database also commits synchronized Moments interaction changes
+and their cursor together. The legacy interactions file is read only until
+a database entry exists.
+
+Upload completion replaces a matching notice in the same thread from the
+same sender. Only confirmed replacements redirect recalls for 300 seconds.
+The Rust projection records how many messages preceded each recall. A
+later recall in the same page can reach the completed file; a preceding
+recall or late notice cannot authorize that redirect. A recall retires
+pending media in the same cursor transaction. Stored replacements retain
+the notice's display time and ordering key and move the reading anchor;
+the final server ID and packet timestamp still drive network operations.
+Separately, the last 4,096 handled notice identities are retained across
+restarts, scoped by account, thread, message ID and sender. A late duplicate
+does not renew the recall deadline or increment the unread count.
+The final file ID is used for download; its existing unread state is preserved.
+Automatic media arrivals are scanned in indexed pages instead of dropping
+tasks beyond 1,024. New arrivals use their actual enqueue time. One turn
+per worker pool checks an indexed lane of due retries (including older
+zero-timestamp queues). The queue upgrades on write. Retry counts and
+deadlines are per transfer variant; a preview and its thumbnail fallback
+share a plan, but the original is independent. Updates and cleanup compare
+the row revision, so an older worker cannot erase a rescheduled job.
+Network policy, foreground, budget and in-flight
+checks still apply. This is separate from the bounded Sync Activity journal.
+Queued text requests bind their operation, account, recipient, content,
+quote and mentions to a SHA-256 digest. A mismatch stops submission; two
+explicit sends of identical text remain separate operations.
+
+Checkpoint v4 moves read state to the per-account SQLite table inbox_reads
+on the first successful write with read state or a parked control. Migration,
+unread counts, changed thread rows and checkpoint generation commit together.
+Older builds cannot open a v4 checkpoint. There is no fixed thread-count
+limit for read records; disk space and per-packet validation still apply.
+The authenticated command digest (big-endian command type and original
+payload) keys inbox_read_receipts in the same account database. Opcode,
+peer category, cutoff and outcome commit with the effects and cursor. Only
+the incoming batch's keys are queried. Missing, hidden and excluded results
+are final too. A repeat cannot clear a newly created session or repeat a
+Moments clear-all. Both archive paths restore the Moments cutoff or reset
+before consuming the command. A pre-receipt archived exit without a
+covering watermark is marked needs-review instead of clearing newer state.
+No receipt authorizes an outbound request.
+
+A send result must match the exact submitting operation and recipient.
+On a generation conflict only its local receipt can retry, not the send.
+Two local operations cannot claim one server message in a conversation.
+A Moments sync action superseding a matching timeline entry preserves
+read state and does not deliver a second banner.
+
+Session entry and exit skip removed contacts, departed rooms and deleted
+conversations, not merely folded or muted chats. The iOS bridge uses the
+private wechat-core classifier data pinned at e53e1a0 (MIT): when upgrading,
+compare both files in src/data with wechat-core/src/data and check its
+contact_classification and sync_projection exclusions. Live and archived
+partial entries (classified or aggregate) and exits preserve the raw packet
+outside the retry window after local evaluation. The existing parked_exit
+column also covers partial entries. Unknown controls remain recoverable.
+
+The retry position is independent of the received cursor. After a successful
+foreground drain, at most once per minute, a local worker retries one window
+of AddMsg records (up to 32 commands and 512 KiB, also available manually).
+A failed decode retains the original. Successful projections and removal
+of their raw records commit together, without advancing the receive cursor,
+sending read receipts or queueing downloads. Larger messages, unresolved
+recalls, unknown controls and deletion records remain protected. Only
+unsupported own-account controls 1, 35 and 44 are sampled (latest 32 per
+kind, at most 30 days, pruned on write or next successful sync). SQLite
+can reuse freed pages; this does not imply the database file shrinks.
+Sync history shows pending count, payload bytes, last change and cumulative
+control cleanup. Actual storage exhaustion still rolls back the transaction.
 
 Each connected account uses an app-owned, protected SQLite inbox. The first
 open validates and imports the previous JSON checkpoint without modifying it.
@@ -597,7 +796,7 @@ conversations and the conversation currently being read do not produce
 banners. A fresh message saved while the app is active can still alert when
 the same read also fills a gap. A saved mute remains in effect until updated;
 a pending mute change also suppresses the alert. The banner omits message
-text, opens the exact original without changing unread state, and is cleared
+text, opens the exact original and marks that chat read, and is cleared
 when the app leaves the foreground. Under **消息通知**, **复制最近提醒诊断**
 copies only the build and latest reminder decision, not message content.
 When the conversation's unmuted state has been confirmed recently, tap
@@ -737,9 +936,26 @@ Opus is linked statically;
 its bundled build requires CMake, and its licenses ship in the app.
 
 When the foreground long link reports contact changes, the app reads the
-upstream ContactSync stream with an independent cursor. It saves the cursor
-together with a queue of exact contact lookups and keeps unknown commands
-separate from the chat inbox. Sparse notifications cannot grant membership:
+upstream ContactSync stream with an independent cursor. Before applying a
+page, SQLite stages the entire validated projection in contact_inflight.
+The recovery path checks the account, checkpoint generation, prior cursor,
+part sequence, length and digest before any new lookup or page request.
+While a handoff is outstanding, newer membership proofs also record the
+affected identity and batch in contact_inflight_fences. Recovery skips
+superseded effects for those identities only. Failed proofs roll back with
+their fences, and consuming the handoff clears the fences in that commit.
+Both streams apply directory events in wire order: removal cancels a queued
+lookup, while a later hint can queue exact verification without restoring
+membership. OpenIM tombstones retire notification observations together
+with the corresponding thread preferences.
+The final commit consumes that handoff with the receipts, exact-lookup queue,
+archived commands and cursor. An interrupted or failed final commit leaves
+the handoff intact. An already committed destination cannot move the cursor
+backwards, even for a page containing only unsupported commands. NewSync
+uses a separate receipt namespace for directory effects, keyed by batch
+digest and original wire ordinal. A replay cannot delete a restored contact
+or make a rejoined group disappear. Neither path replays a network edit.
+Unknown contact commands are kept separate from the chat inbox. Sparse notifications cannot grant membership:
 names and ordinary-contact preferences use a fresh lookup, and a removed
 contact returns only after confirmed membership. Confirmed removal leaves
 the chat history intact. Group labels can update for known groups; a change
@@ -837,6 +1053,14 @@ per-item limit unless changed. On cellular, downloads are manual; saved
 manual preferences are still honored. The app never scans the whole
 inbox for downloads. In a chat, leave an older row on screen briefly to
 fetch its eligible image preview, video poster or verified sticker.
+For images, a visible row and a new arrival share one preview job. Prefer
+the standard version and fall back to an eligible thumbnail within the
+remaining budget. A verified preview or restored still clears stale preview
+errors, not original-file failures. A failed preview can be retried from the
+message without changing automatic download settings.
+Busy preview slots are skipped before dequeue. A delayed worker cannot clear
+a newer retry or completed variant: durable updates and cleanup compare
+the account, message, job and prior progress together.
 Historical video, voice, file and original-photo downloads remain manual.
 Pending work is withdrawn if the row scrolls away before it starts.
 New incoming messages may also fetch eligible files and original media
@@ -845,7 +1069,7 @@ or CDN voice reserves at most 512 KiB; original photos without a size remain
 manual.
 The system path monitor gates automatic work and cancels it
 when detecting a disallowed path. Low Data Mode prevents new automatic
-transfers. The app downloads one item at a time through the same Rust
+transfers. Up to four workers download distinct items through the same Rust
 verification as manual downloads. It reserves up to 64 MiB of payload per
 connection and keeps up to 32 MiB of temporary media, including decoded
 previews and voice samples. The panels reuse completed copies; switching to
@@ -878,7 +1102,7 @@ uploading.
 
 In a connected account, the attachment menu also offers **发送原图**. A still
 JPEG supplied by Photos is sent byte for byte (at most 25 MiB minus 17 bytes,
-8,192 pixels per edge, and 64 million pixels). It can retain capture time and
+32,768 pixels per edge, and 64 million pixels). It can retain capture time and
 location; the review warns before sending. PNG and HEIF stills up to 16,777,216
 pixels are instead converted to JPEG at their full resolution (orientation
 applied) without copying source metadata. Only the original's size and SHA-256
@@ -934,8 +1158,12 @@ and the compressed copy at most 16 MiB. An authorized session uses the upstream
 Rust video uploader, verifies both uploaded copies, and sends only after that
 check. Received cards offer verified standard and original copies up to
 512 MiB through the existing video CDN, and supported WeCom standard video
-over an explicitly approved HTTPS endpoint. Downloads are written to a
-private temporary file, with progress and cancellation. Checked MP4/MOV
+over an explicitly approved HTTPS endpoint. **在线播放** requests bounded
+ranges through the upstream protocol, never a card URL. Seeking shares an
+in-memory page cache (4 MiB per player). A partial stream cannot be saved,
+exported or counted as a verified file. If streaming fails, choose
+**下载完整视频** explicitly. Downloads are written to a private temporary
+file, with progress and cancellation. Checked MP4/MOV
 containers can be saved using Files; playable streams can also be viewed
 locally without external media references. The default build includes an
 offline sample. In a connected chat, choose Send Original Video to include
@@ -1013,26 +1241,46 @@ but do not confer full membership or reuse missing role evidence.
 
 Group Management also shows the current announcement and lets you set or
 clear your name just for that group. A verified owner or administrator can
-clear an existing announcement; the dev protocol does not support publishing
-a new one. Leaving the group requires a separate confirmation. The app uses
+publish a plain-text announcement or clear the current one after confirmation.
+Leaving the group requires a separate confirmation. The app uses
 the upstream leave sequence and preserves the chats already on this iPhone.
 Sending to that group is disabled while the departure is unresolved and after
 it is confirmed. Check Result reads state without repeating any leave command.
+A confirmed removal in either sync stream also closes the known group to new
+sends without deleting local history.
 
 Open Chat Settings in a connected direct conversation or in a group's
-details to read and change WeChat's mute and pin settings. These are
-separate from local demo pinning. The app verifies changes against a
-new contact read; confirmed settings also appear on the account's
-conversation list. If enabling pinning or disabling mute will unfold a
-group, the confirmation explains that effect. An uncertain change can
-be checked without writing again.
+details to read and change WeChat’s mute, pin and fold settings. Only muted
+chats can be folded. Folding also unpins the chat; unmuting moves it back to
+the main list. **折叠会话** follows its newest message, with a quiet dot instead
+of a contribution to the main unread count. Search still covers these chats.
+Changes are checked against a fresh read, not just an ack.
 
-Opening a chat marks it read on this iPhone only. In a connected direct
-or group conversation, the conversation menu offers Sync Read to WeChat.
-Confirm the chat and last message boundary: the app records the local
-change first, then sends one read notification. It does not retry an
-uncertain notification. Read controls received from the same account
-clear only covered local messages, leaving newer unread messages alone.
+In Contacts, manage the tag catalog from **标签**, or open a contact to change
+tags, star or block status. Replacing tags requires complete membership data.
+WeCom contacts support reviewed friend requests and acceptance, contact edits,
+removal and pin/mute/fold settings. Only explicit WeCom sync removal clears
+membership. Check a pending change without resubmitting it.
+
+Opening an authorized foreground chat marks the entire conversation read
+locally, including messages outside the loaded history window. Arrivals while
+the chat is open are read without scrolling. Private mode requires an
+unlocked, paired conversation and keeps this action local. For a connected
+ordinary direct or group chat, the app coalesces read notifications at the
+latest saved boundary and waits for reception to finish before submitting.
+The local read and unsent task commit together. An unsent task may resume
+only in the same authorized foreground conversation at the same boundary.
+Before network submission the app saves the operation ID and submitting
+state. An interrupted submission becomes needs-review, never an automatic
+retry. The conversation menu allows an explicit retry of a known-unsent task.
+A generation conflict reloads the same account and retries only the local
+transaction once. A stale result cannot replace a newer task.
+
+Each thread stores the latest submission result and all IDs and results
+at that same second. Server IDs are opaque: a different ID at the same
+timestamp is a new boundary, while older timestamps cannot move the
+watermark backward. Cross-device controls use the authenticated outer
+timestamp inclusively and leave newer messages unread.
 
 Choose Delete Contact in a contact's details to remove the friendship.
 Confirm the exact account first. The app keeps the conversation and
@@ -1088,6 +1336,13 @@ after the preceding items are accepted. If a send stops partway through,
 check the destination conversation before starting another forward. The
 app does not automatically replay uncertain sends. Private, recalled and
 unsent messages cannot be selected.
+
+For combined and saved chat histories, an accepted local preview is folded
+into its outgoing sync echo only when the peer, server ID, title and history
+digest agree. The bridge checks ordered and nested content using upstream
+history equality. For hidden or clipped fields it requires an exact record
+payload. Incomplete or legacy receipts without proof remain visible; no
+message is resent. The receipt stores a digest, not another copy of the XML.
 
 Received personal, official and customer-service contact cards can be forwarded
 individually. Review the public card fields first. Forwarding never uses the
@@ -1194,11 +1449,12 @@ literal. Long-press a text bubble and choose Copy Original to copy the
 source rather than its rendering, to this device's clipboard for two
 minutes. Searching, quoting and sending still use the original text.
 Channels cards can show the publisher and post text. In a connected
-account, tap a supported single-video card, then Download Video. The
+account, tap a supported single-video card, then Stream Video or Download Full Video. The
 existing Rust protocol resolves fresh playback material from the account;
 addresses in the message itself are never opened. The authorized profile
 must bind `finder.video.qq.com:443` to an approved public address.
-Playback and Save Video to Files use the same checked MP4. Saving copies
+After a complete download, playback and Save Video to Files use the same
+checked MP4. Saving copies
 it only to the destination chosen in Files, without downloading again.
 The app does not hand credentials to the player. Save to Photos can copy
 that same MP4 with a separate confirmation.
@@ -1209,8 +1465,8 @@ and recheck its length and digest without loading the whole movie into Swift.
 The preview shows received bytes separately from
 verification. Cancel Download, leaving the preview, a recalled source,
 disconnecting or backgrounding stop the scoped transfer or discard the
-temporary copy; files already exported are kept. The app still requires a
-verified, playable MP4 and limits each download to 32 MiB. Other Channels
+temporary copy; files already exported are kept. Export requires a
+verified, playable MP4. The Channels limit is 512 MiB. Other Channels
 formats remain metadata-only.
 
 In a connected conversation, long-press a message sent by this installation
@@ -1221,8 +1477,11 @@ automatically. Messages sent from elsewhere may not have the local
 identity the recall command requires.
 
 Choose Sticker from a conversation's paperclip menu to preview and send a
-built-in design or a GIF selected from Files. GIFs up to 512 KiB are sent
-with the existing sticker probe and continuation protocol, not as photos.
+built-in design or a GIF, PNG, or JPEG selected from Files. Drafts use the
+same Rust validator as sending: up to 1 MiB, 512 pixels per side, 60 frames
+and 12 million pixels across all frames. These send limits do not restrict
+received sticker playback. Stickers use the existing sticker probe and
+continuation protocol, not the photo protocol.
 Received sticker cards open supported images from approved CDN endpoints;
 the host, response size and digest are checked before rendering. The app
 does not animate stickers when Reduce Motion is enabled.
@@ -1347,9 +1606,34 @@ The macOS host checks exercise the Swift store against the real Rust bridge
 without starting the iOS app or contacting the network:
 
 ```sh
-xcrun swiftc App/MomentsModel.swift Tests/MomentsChecks.swift \
-  -o ProtocolBridge/target/MomentsChecks
-ProtocolBridge/target/MomentsChecks
+# From the project root on macOS with the Xcode SwiftPM build system.
+swift build --package-path CoreModules
+cargo +1.93.1 build --locked --manifest-path rust/Cargo.toml -p xiaomei-protocol-bridge
+prod="$(swift build --package-path CoreModules --show-bin-path)"
+mod="$PWD/CoreModules/.build/out/Intermediates.noindex/GeneratedModuleMaps"
+xcrun swiftc -whole-module-optimization -D XIAOMEI_INBOX_TESTS -swift-version 5 \
+  -parse-as-library -I "$prod" -I "$mod" -Xcc -fmodule-map-file="$mod/CWeChatProtocol.modulemap" \
+  -import-objc-header App/ProtocolBridge.h \
+  App/AccountConnection.swift App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift \
+  App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift \
+  App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift \
+  App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift \
+  App/SQLiteInbox.swift App/PrivateMessageCodec.swift App/LocalConversationReader.swift App/LocalArchiveReader.swift \
+  App/LocalMentionHistory.swift App/ChatDisplay.swift App/MomentsModel.swift App/FavoritesModel.swift \
+  App/PrivateMessageVault.swift App/LocalPerformance.swift \
+  Tests/MomentsChecks.swift -L "$prod" -lWeChatTransport -lChatStorage -lChatCore \
+  -lsqlite3 -framework Security -framework SystemConfiguration -framework CoreFoundation \
+  rust/target/debug/libxiaomei_protocol_bridge.a -o "$prod/MomentsChecks"
+"$prod/MomentsChecks"
+xcrun swiftc -parse-as-library App/FavoritesModel.swift Tests/CloudFavoritesChecks.swift \
+  -o "$prod/CloudFavoritesChecks"
+"$prod/CloudFavoritesChecks"
+```
+
+The following older examples use the pre-split `ProtocolBridge` layout;
+use the `rust` workspace and current module flags above for this checkout.
+
+```sh
 cargo +1.93.1 build --locked --manifest-path ProtocolBridge/Cargo.toml
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
   App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/InboxChecks.swift \
@@ -1470,8 +1754,7 @@ and has not been verified against a live account either. The desktop CLI,
 OpenClaw extension, and live synchronization with the official WeChat
 database are intentionally out of scope for the iOS app.
 
-Chat rows are marked locally read only while visible in the active foreground
-conversation for 250 ms. Offscreen arrivals remain unread and the latest-position
-button displays their count. Automatic service read acknowledgement waits until
-all known unread rows in that conversation have been viewed and the current
-service boundary is visible. Sending returns the timeline to its latest position.
+Reading earlier messages does not prevent automatic reads or force a jump.
+Use the latest-position button to return to the newest message. Sending also
+returns the timeline to its latest position. Leaving a conversation or putting
+the app in the background stops automatic reads until the chat is active again.

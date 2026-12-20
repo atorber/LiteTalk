@@ -10,6 +10,7 @@ struct AttachedFile: Codable, Equatable {
     let protectedPacket: Data?
     var sourceSHA256: String? = nil
     var uploading: Bool? = nil
+    var contentDigest: String? = nil
 
     var isValid: Bool {
         Self.validName(name) && (byteCount.map { $0 > 0 } ?? true) &&
@@ -18,7 +19,8 @@ struct AttachedFile: Codable, Equatable {
             (protectedPacket.map {
                 !$0.isEmpty && $0.count <= 24 * 1024 && (byteCount ?? 0) > 0 &&
                     (byteCount ?? 0) <= Self.maxDownloadBytes
-            } ?? true)
+            } ?? true) &&
+            (contentDigest.map { $0.utf8.count == 32 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } } ?? true)
     }
 
     var sizeLabel: String? {
@@ -318,7 +320,7 @@ final class AttachmentStaging: @unchecked Sendable, Identifiable {
         return data
     }
 
-    func openSendHandles() throws -> AttachmentSendHandles {
+    private func openReadOnlySource() throws -> Int32 {
         guard ready else { throw FileChoiceError.changed }
         let source = url.withUnsafeFileSystemRepresentation { path in
             guard let path else { return Int32(-1) }
@@ -334,6 +336,15 @@ final class AttachmentStaging: @unchecked Sendable, Identifiable {
             _ = Darwin.close(source)
             throw FileChoiceError.changed
         }
+        return source
+    }
+
+    func openVerifiedReadHandle() throws -> FileHandle {
+        FileHandle(fileDescriptor: try openReadOnlySource(), closeOnDealloc: true)
+    }
+
+    func openSendHandles() throws -> AttachmentSendHandles {
+        let source = try openReadOnlySource()
         let journalURL = directory.appendingPathComponent(".xiaomei-transfer-" + UUID().uuidString)
         let journal = journalURL.withUnsafeFileSystemRepresentation { path in
             guard let path else { return Int32(-1) }
@@ -1037,12 +1048,12 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
         }
     }
     static let maxQueued = 12
-    static let maxCacheBytes = 32 * mib
-    static let maxCacheItems = 12
+    static let maxCacheBytes = 96 * mib
+    static let maxCacheItems = 96
 
     var mode: Mode = .wifi
     var loadVisiblePreviews: Bool? = nil
-    var limitBytes: UInt64 = 2 * Self.mib
+    var limitBytes: UInt64 = 5 * Self.mib
     // The old single limit remains the default for each unconfigured category.
     var categoryOverrides: [Category: UInt64]? = nil
     var isValid: Bool {
@@ -1094,7 +1105,7 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
         if mode == .off && visiblePreviewsEnabled {
             var result = self
             result.mode = .wifi
-            result.limitBytes = Self.mib
+            result.limitBytes = 5 * Self.mib
             return result
         }
         return self
@@ -1108,7 +1119,7 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
         case .off: return false
         case .wifi: return network.wifi && !network.expensive && !network.cellular
         case .cellular: return network.cellular && !network.wifi
-        case .any: return network.wifi || network.cellular
+        case .any: return true
         }
     }
 
@@ -1119,11 +1130,31 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
 }
 
 enum ConversationMediaTileSize {
-    static let landscape = CGSize(width: 210, height: 145)
-    static let portrait = CGSize(width: 145, height: 200)
+    static let landscape = CGSize(width: 184, height: 128)
+    static let portrait = CGSize(width: 132, height: 184)
+    static let defaultPlaceholder = CGSize(width: 148, height: 132)
 
     static func fitting(width: Int, height: Int) -> CGSize {
-        width > 0 && height > width ? portrait : landscape
+        guard width > 0, height > 0 else { return defaultPlaceholder }
+        let ratio = min(2.3, max(0.42, CGFloat(width) / CGFloat(height)))
+        let maxW: CGFloat = 184
+        let maxH: CGFloat = 204
+        let minSide: CGFloat = 72
+        var w = maxW
+        var h = w / ratio
+        if h > maxH {
+            h = maxH
+            w = h * ratio
+        }
+        if w < minSide {
+            w = minSide
+            h = min(maxH, w / ratio)
+        }
+        if h < minSide {
+            h = minSide
+            w = min(maxW, h * ratio)
+        }
+        return CGSize(width: w.rounded(), height: h.rounded())
     }
 }
 
@@ -1208,11 +1239,45 @@ struct AutomaticMediaItem: Equatable {
                 }
             }
         }
+        var isPicturePreview: Bool {
+            if case .preview = kind { return true }
+            return false
+        }
+
+        // Cache entries keep their real quality; only scheduling and UI failures
+        // are shared. The independently downloadable original keeps its own slot.
+        var previewGroup: Self {
+            isPicturePreview ? Self(key: key, kind: .preview(.standard)) : self
+        }
+
         let key: MessageKey
         let kind: Kind
     }
     let key: MessageKey
     let offer: AutomaticMediaOffer
+    // The thumbnail is a fallback reservation, not a second queued download.
+    var thumbnailBytes: UInt64? = nil
+
+    var thumbnailFallback: Self? {
+        guard case .preview(let picture, .standard, _) = offer, let thumbnailBytes,
+              picture.variants.contains(.thumbnail) else { return nil }
+        return .init(key: key, offer: .preview(picture, .thumbnail, bytes: thumbnailBytes))
+    }
+
+    var workSlot: Slot { slot.previewGroup }
+
+    var minimumBytes: UInt64 { min(offer.bytes, thumbnailBytes ?? offer.bytes) }
+
+    enum PreviewAction: Equatable {
+        case stop, wait, fallback(AutomaticMediaItem), failed
+    }
+
+    func previewAction(for error: DownloadDiagnostic.Code, cached: Bool) -> PreviewAction {
+        if cached || error == .cancelled { return .stop }
+        if error == .busy { return .wait }
+        if let next = thumbnailFallback { return .fallback(next) }
+        return .failed
+    }
 
     var slot: Slot {
         let kind: Slot.Kind
@@ -1254,6 +1319,18 @@ struct AutomaticMediaItem: Equatable {
         return supportsVisibleHistory(row) || row.attachedFile?.protectedPacket != nil
     }
 
+    // Called only after authenticated replay merging. A richer offer is not
+    // another incoming message; the worker still checks policy and cache by slot.
+    static func gainsArrival(_ row: ChatMessage, over previous: ChatMessage?) -> Bool {
+        guard supportsDurableArrival(row) else { return false }
+        guard let previous, supportsDurableArrival(previous) else { return true }
+        return (row.attachedImage?.variants.count ?? 0) > (previous.attachedImage?.variants.count ?? 0)
+            || (row.attachedVideo?.copies.count ?? 0) > (previous.attachedVideo?.copies.count ?? 0)
+            || (row.attachedSticker?.protectedPacket != nil && previous.attachedSticker?.protectedPacket == nil)
+            || (row.attachedSticker?.thumbnailPacket != nil && previous.attachedSticker?.thumbnailPacket == nil)
+            || (previous.attachedVoice?.streamState == .pending && row.attachedVoice?.streamState != .pending)
+    }
+
     static func supportsVisibleHistory(_ row: ChatMessage) -> Bool {
         guard !row.isLocal, TextDelivery.validServerID(row.id) else { return false }
         return (row.attachedImage.map {
@@ -1274,12 +1351,20 @@ struct AutomaticMediaItem: Equatable {
         }
         if let picture = row.attachedImage, picture.isValid, let packet = picture.protectedPacket {
             var results: [Self] = []
-            let previews: [PictureVariant] = trigger == .visibleHistory ? [.thumbnail, .standard] : [.standard, .thumbnail]
-            for variant in previews where picture.variants.contains(variant) {
-                if let bytes = reservation(variant.rawValue, packet), policy.admits(bytes, for: .picture) {
-                    results.append(selected(.preview(picture, variant, bytes: bytes)))
-                    if trigger == .arrival { break }
+            let configuredLimit = policy.limit(for: .picture)
+            func allowed(_ variant: PictureVariant) -> UInt64? {
+                guard picture.variants.contains(variant), let bytes = reservation(variant.rawValue, packet) else { return nil }
+                if variant == .standard, configuredLimit > 0 {
+                    let standardCap = min(12 * MediaDownloadPolicy.mib, max(configuredLimit, 5 * MediaDownloadPolicy.mib))
+                    return (1...standardCap).contains(bytes) ? bytes : nil
                 }
+                return policy.admits(bytes, for: .picture) ? bytes : nil
+            }
+            if let bytes = allowed(.standard) {
+                results.append(.init(key: row.key, offer: .preview(picture, .standard, bytes: bytes),
+                                     thumbnailBytes: allowed(.thumbnail)))
+            } else if let bytes = allowed(.thumbnail) {
+                results.append(selected(.preview(picture, .thumbnail, bytes: bytes)))
             }
             if trigger == .arrival, let bytes = originalBytes(), policy.admits(bytes, for: .picture) {
                 results.append(selected(.original(picture, bytes: bytes)))
@@ -1336,8 +1421,8 @@ struct AutomaticMediaQueue {
     }
 
     mutating func enqueue(_ item: AutomaticMediaItem, visibleReader: UUID?) {
-        guard !attempted.contains(item.slot) else { return }
-        if let i = waiting.firstIndex(where: { $0.item.slot == item.slot }) {
+        guard !attempted.contains(item.workSlot) else { return }
+        if let i = waiting.firstIndex(where: { $0.item.workSlot == item.workSlot }) {
             guard visibleReader == nil, waiting[i].visibleReader != nil else { return }
             waiting.remove(at: i)
         }
@@ -1351,9 +1436,11 @@ struct AutomaticMediaQueue {
         }
     }
 
-    mutating func takePreferred(visibleOnly: Bool = false, maximum: UInt64) -> AutomaticMediaItem? {
+    mutating func takePreferred(visibleOnly: Bool = false, maximum: UInt64,
+                                excluding active: Set<AutomaticMediaItem.Slot> = []) -> AutomaticMediaItem? {
         let eligible = waiting.indices.filter {
-            (!visibleOnly || waiting[$0].visibleReader != nil) && waiting[$0].item.offer.bytes <= maximum
+            (!visibleOnly || waiting[$0].visibleReader != nil) && waiting[$0].item.minimumBytes <= maximum &&
+                !active.contains(waiting[$0].item.workSlot)
         }
         guard let index = eligible.min(by: {
             waiting[$0].item.offer.bytes < waiting[$1].item.offer.bytes
@@ -1368,8 +1455,8 @@ struct AutomaticMediaQueue {
 
     private mutating func take(at index: Int) -> AutomaticMediaItem {
         let next = waiting.remove(at: index).item
-        if attempted.insert(next.slot).inserted {
-            attemptOrder.append(next.slot)
+        if attempted.insert(next.workSlot).inserted {
+            attemptOrder.append(next.workSlot)
             if attemptOrder.count > Self.maxHistoryAttempts { attempted.remove(attemptOrder.removeFirst()) }
         }
         return next
@@ -1382,9 +1469,14 @@ struct AutomaticMediaQueue {
     mutating func clearPending() { waiting.removeAll() }
 
     mutating func requeue(_ item: AutomaticMediaItem, visibleReader: UUID? = nil) {
-        attempted.remove(item.slot)
-        attemptOrder.removeAll { $0 == item.slot }
+        attempted.remove(item.workSlot)
+        attemptOrder.removeAll { $0 == item.workSlot }
         enqueue(item, visibleReader: visibleReader)
+    }
+
+    mutating func releaseAttempt(_ slot: AutomaticMediaItem.Slot) {
+        attempted.remove(slot)
+        attemptOrder.removeAll { $0 == slot }
     }
 
     mutating func retain(_ keep: (AutomaticMediaItem) -> Bool) {
@@ -1460,7 +1552,7 @@ struct AutomaticMediaActivity {
     }
 
     mutating func clearIssue(_ slot: AutomaticMediaItem.Slot) {
-        recent.removeAll { $0.item.slot == slot }
+        recent.removeAll { $0.item.workSlot == slot.previewGroup }
     }
 
     /// Returns whether an in-flight source disappeared (including a recall).
@@ -1562,6 +1654,13 @@ struct AutomaticMediaCache {
             entries.removeAll { $0.item.slot == item.slot }
             bytes &-= existing.copy.storageBytes
         }
+        if case .preview(let variant) = item.slot.kind, variant == .standard || variant == .original {
+            let thumbSlot = AutomaticMediaItem.Slot(key: item.key, kind: .preview(.thumbnail))
+            if let existingThumb = bySlot.removeValue(forKey: thumbSlot) {
+                entries.removeAll { $0.item.slot == thumbSlot }
+                bytes &-= existingThumb.copy.storageBytes
+            }
+        }
         while !entries.isEmpty && (entries.count >= MediaDownloadPolicy.maxCacheItems ||
                 bytes + stored > MediaDownloadPolicy.maxCacheBytes) {
             let removed = entries.removeFirst()
@@ -1601,7 +1700,21 @@ struct SentMediaReference: Equatable, Hashable, Identifiable, Sendable {
               variant: "sent-" + kind.rawValue + (poster ? "-poster" : ""), packet: Data(operation.utf8))
     }
 
+    func stickerFrames(in cache: AccountMediaCache = .shared) async -> StickerFrames? {
+        guard kind == .sticker, let data = await cache.loadSentSticker(slot()) else { return nil }
+        return try? await StickerFrames.presentation(data)
+    }
+
     func staged(in cache: AccountMediaCache = .shared) async -> AttachmentStaging? {
+        if kind == .sticker {
+            guard let data = await cache.loadSentSticker(slot()),
+                  let suffix = StickerFrames.fileExtension(for: data),
+                  let stage = try? AttachmentStaging(name: "sticker." + suffix, boundary: .exact(UInt64(data.count)),
+                                                     readable: false), !Task.isCancelled else { return nil }
+            do { try stage.writeVerifiedPayload(data, maximum: OutgoingSticker.maxBytes) }
+            catch { return nil }
+            return Task.isCancelled ? nil : stage
+        }
         guard let stage = try? AttachmentStaging(name: filename, boundary: .atMost(AttachedFile.maxDownloadBytes),
                                                   readable: false),
               await cache.restore(slot(), to: stage, formats: [kind.rawValue]) != nil else { return nil }
@@ -1635,19 +1748,22 @@ enum SentMediaSource: Sendable {
 }
 
 enum DownloadCacheCategory: String, CaseIterable, Codable, Sendable, Identifiable {
-    case pictures, videos, files, voice, stickers, forwarded, uncategorized, avatars, temporary
+    case pictures, videos, channels, files, voice, stickers, forwarded, uncategorized, avatars, miniPrograms, web, temporary
 
     var id: Self { self }
     var title: String {
         switch self {
         case .pictures: AppLanguage.text("图片")
         case .videos: AppLanguage.text("视频")
+        case .channels: AppLanguage.text("视频号")
         case .files: AppLanguage.text("文件")
         case .voice: AppLanguage.text("语音")
         case .stickers: AppLanguage.text("表情")
         case .forwarded: AppLanguage.text("合并转发媒体")
         case .uncategorized: AppLanguage.text("旧版未分类缓存")
         case .avatars: AppLanguage.text("头像")
+        case .miniPrograms: AppLanguage.text("小程序缓存")
+        case .web: AppLanguage.text("网页与网络缓存")
         case .temporary: AppLanguage.text("遗留临时文件")
         }
     }
@@ -1660,15 +1776,18 @@ enum DownloadCacheCategory: String, CaseIterable, Codable, Sendable, Identifiabl
         case .files: 1 << 0
         case .voice: 1 << 8
         case .stickers: (1 << 9) | (1 << 10)
-        case .forwarded, .uncategorized, .avatars, .temporary: 0
+        case .channels, .forwarded, .uncategorized, .avatars, .miniPrograms, .web, .temporary: 0
         }
     }
 
     static func fromVariant(_ variant: String) -> Self {
         let name = variant.hasPrefix("quote-") ? String(variant.dropFirst(6)) : variant
+        if name.hasPrefix("channels-") { return .channels }
         if name.hasPrefix("forwarded-") { return .forwarded }
+        if name.hasPrefix("comment-emoji") { return .stickers }
+        if name.hasPrefix("comment-") { return .pictures }
         if name.hasPrefix("picture") || name == "sent-picture" { return .pictures }
-        if name.hasPrefix("video") || name == "channels-video" || name.hasPrefix("sent-video") { return .videos }
+        if name.hasPrefix("video") || name.hasPrefix("sent-video") { return .videos }
         if name.hasPrefix("voice") || name == "sent-voice" { return .voice }
         if name.hasPrefix("sticker") || name == "sent-sticker" { return .stickers }
         return name == "file" || name == "sent-file" ? .files : .uncategorized
@@ -1676,12 +1795,66 @@ enum DownloadCacheCategory: String, CaseIterable, Codable, Sendable, Identifiabl
 
     static func legacyFormat(_ format: String) -> Self {
         switch format {
-        case "jpg", "png", "webp", "gif", "wxgf", "picture": .pictures
-        case "video", "mp4", "mov": .videos
+        case "jpg", "png", "webp", "gif", "wxgf", "picture", "moments-jpeg": .pictures
+        case "video", "mp4", "mov", "moments-mp4": .videos
+        case "channels-mp4", "channels-cover": .channels
         case "file": .files
         case "voice": .voice
-        case "sticker": .stickers
+        case "sticker", "moments-sticker": .stickers
         default: .uncategorized
+        }
+    }
+}
+
+/// Use the inbox's committed generation, not the wall clock or file access
+/// time. Publish the marker with the new file and serialize replacement with
+/// the cleanup check (stickers are written outside the media actor).
+final class MediaPublication: @unchecked Sendable {
+    static let shared = MediaPublication()
+    private let lock = NSLock()
+    private var generations: [String: Int64] = [:]
+    private let attribute = "com.litetalk.inbox-generation"
+
+    func observe(account: String, generation: Int64) {
+        let owner = MCPFileIdentity.digest(Data(account.utf8))
+        lock.withLock { generations[owner] = max(generations[owner] ?? 0, generation) }
+    }
+
+    func publish(accountHash: String, marker: URL, install: () throws -> Void) throws {
+        try lock.withLock {
+            var stamp = (generations[accountHash] ?? 0).bigEndian
+            let result = withUnsafeBytes(of: &stamp) { bytes in
+                setxattr(marker.path, attribute, bytes.baseAddress, bytes.count, 0, XATTR_NOFOLLOW)
+            }
+            guard result == 0 else { throw InboxError.invalidSnapshot }
+            try install()
+        }
+    }
+
+    enum Removal { case done, needsLegacyCheck }
+
+    func remove(_ item: URL, media: Bool, before generation: Int64, legacyVerified: Bool = false) throws -> Removal {
+        try lock.withLock {
+            let marker = media ? item.appendingPathComponent("receipt") : item
+            var stamp: Int64 = 0
+            let count = withUnsafeMutableBytes(of: &stamp) { bytes in
+                getxattr(marker.path, attribute, bytes.baseAddress, bytes.count, 0, XATTR_NOFOLLOW)
+            }
+            if count < 0 {
+                if errno == ENOENT {
+                    guard !media || !FileManager.default.fileExists(atPath: item.path) else { throw InboxError.invalidSnapshot }
+                    return .done
+                }
+                // Existing installations have untagged files from before this version.
+                guard errno == ENOATTR else { throw InboxError.invalidSnapshot }
+            } else {
+                guard count == MemoryLayout<Int64>.size, stamp.bigEndian >= 0 else { throw InboxError.invalidSnapshot }
+                guard stamp.bigEndian < generation else { return .done }
+            }
+            if (count < 0 || stamp == 0) && !legacyVerified { return .needsLegacyCheck }
+            do { try FileManager.default.removeItem(at: item) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {}
+            return .done
         }
     }
 }
@@ -1708,16 +1881,31 @@ actor AccountMediaCache {
         fileprivate let account: String
         fileprivate let name: String
         fileprivate let category: DownloadCacheCategory
+        fileprivate let variant: String
 
         init(account: String, key: MessageKey, variant: String, packet: Data) {
             self.category = .fromVariant(variant)
             self.account = Self.hash(Data(account.utf8))
             self.name = Self.prefix(key) + Self.hash(Data(variant.utf8) + Data([0]) + packet)
+            let safe = String(variant.map { ($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")) ? $0 : "-" })
+            self.variant = safe.isEmpty ? "default" : safe
         }
 
-        fileprivate static func prefix(_ key: MessageKey) -> String {
-            hash(Data("\(key.threadID.utf8.count):\(key.threadID)\(key.serverOrLocalID)".utf8)) + "-"
+        // Same basename as VerifiedStickerCache. Avoid per-byte formatting
+        // when committing a long conversation's cleanup receipt.
+        private static let hex = Array("0123456789abcdef".utf8)
+        static func messageHash(_ key: MessageKey) -> String {
+            let digest = SHA256.hash(data: Data("\(key.threadID.utf8.count):\(key.threadID)\(key.serverOrLocalID)".utf8))
+            var bytes = [UInt8]()
+            bytes.reserveCapacity(64)
+            for byte in digest {
+                bytes.append(hex[Int(byte >> 4)])
+                bytes.append(hex[Int(byte & 15)])
+            }
+            return String(decoding: bytes, as: UTF8.self)
         }
+
+        fileprivate static func prefix(_ key: MessageKey) -> String { messageHash(key) + "-" }
 
         fileprivate static func hash(_ bytes: Data) -> String { MCPFileIdentity.digest(bytes) }
     }
@@ -1953,12 +2141,21 @@ actor AccountMediaCache {
     }
 
     func load(_ slot: Slot, format: String, maximum: Int) -> Data? {
+        load(slot, format: format, maximum: maximum, kept: false)
+    }
+
+    fileprivate func loadSentSticker(_ slot: Slot) -> Data? {
+        load(slot, format: "sticker", maximum: OutgoingSticker.maxBytes, kept: true)
+            ?? load(slot, format: "sticker", maximum: OutgoingSticker.maxBytes)
+    }
+
+    private func load(_ slot: Slot, format: String, maximum: Int, kept: Bool) -> Data? {
         guard maximum > 0, maximum <= 32 * 1024 * 1024,
-              let (path, info, written) = entry(slot, formats: [format], cap: UInt64(maximum)),
+              let (path, info, written) = entry(slot, formats: [format], cap: UInt64(maximum), kept: kept),
               let handle = open(path, count: info.bytes),
               let data = try? handle.read(upToCount: Int(info.bytes) + 1), data.count == Int(info.bytes),
               MCPFileIdentity.digest(data) == info.sha256, !Task.isCancelled else { return nil }
-        noteUse(slot, bytes: info.bytes, verified: written)
+        if !kept { noteUse(slot, bytes: info.bytes, verified: written) }
         return data
     }
 
@@ -2001,23 +2198,103 @@ actor AccountMediaCache {
         return nil
     }
 
-    func save(_ slot: Slot, data: Data, format: String) {
+    func save(_ slot: Slot, data: Data, format: String, contentDigest: String? = nil) {
         guard (1...32 * 1024 * 1024).contains(data.count) else { return }
-        try? write(slot, bytes: UInt64(data.count), format: format) { output in
+        let ok = (try? write(slot, bytes: UInt64(data.count), format: format) { output in
             try output.write(contentsOf: data)
             return MCPFileIdentity.digest(data)
+        }) != nil
+        if ok, let contentDigest {
+            recordContentAlias(slot: slot, digest: contentDigest, format: format, bytes: UInt64(data.count))
         }
     }
 
-    func save(_ slot: Slot, staging: AttachmentStaging, url: URL, receipt: AttachmentReceipt, format: String) {
+    func save(_ slot: Slot, staging: AttachmentStaging, url: URL, receipt: AttachmentReceipt, format: String, contentDigest: String? = nil) {
         guard receipt.isValid, staging.ready(at: url, confirmedBytes: receipt.byteCount),
               let input = open(url, count: receipt.byteCount) else { return }
-        try? write(slot, bytes: receipt.byteCount, format: format) { output in
+        let ok = (try? write(slot, bytes: receipt.byteCount, format: format) { output in
             let digest = try transfer(input, count: receipt.byteCount, to: output)
             guard digest == receipt.sha256, staging.ready(at: url, confirmedBytes: receipt.byteCount)
             else { throw FileChoiceError.changed }
             return digest
+        }) != nil
+        if ok, let contentDigest {
+            recordContentAlias(slot: slot, digest: contentDigest, format: format, bytes: receipt.byteCount)
         }
+    }
+
+    private struct ContentAlias: Codable {
+        let slot: String
+        let format: String
+        let bytes: UInt64
+    }
+
+    private static func validContentDigest(_ value: String) -> Bool {
+        value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private func contentAliasFile(accountHash: String, category: DownloadCacheCategory, digest: String, variantTag: String) throws -> URL {
+        let dir = try folder(accountHash).appendingPathComponent("by-content", isDirectory: true)
+        return dir.appendingPathComponent("\(category.rawValue)-\(variantTag)-\(digest).json")
+    }
+
+    private func recordContentAlias(slot: Slot, digest: String, format: String, bytes: UInt64) {
+        guard Self.validContentDigest(digest),
+              let file = try? contentAliasFile(accountHash: slot.account, category: slot.category, digest: digest, variantTag: "\(slot.variant)-\(format)")
+        else { return }
+        let dir = file.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: attributes)
+        if let data = try? JSONEncoder().encode(ContentAlias(slot: slot.name, format: format, bytes: bytes)) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    func loadByContent(digest: String, intoSlot target: Slot, format: String, maximum: Int) -> Data? {
+        if let direct = load(target, format: format, maximum: maximum) { return direct }
+        guard Self.validContentDigest(digest),
+              let aliasURL = try? contentAliasFile(accountHash: target.account, category: target.category, digest: digest, variantTag: "\(target.variant)-\(format)"),
+              let aliasData = try? Data(contentsOf: aliasURL),
+              let alias = try? JSONDecoder().decode(ContentAlias.self, from: aliasData),
+              MediaCacheIndex.validSlot(alias.slot),
+              alias.format == format, alias.bytes <= UInt64(maximum),
+              let root = try? folder(target.account) else { return nil }
+        let sourceDir = root.appendingPathComponent(alias.slot)
+        guard let (info, _) = receipt(in: sourceDir, at: Date()),
+              info.format == format, info.bytes == alias.bytes,
+              let handle = open(sourceDir.appendingPathComponent("payload"), count: info.bytes),
+              let data = try? handle.read(upToCount: Int(info.bytes) + 1), data.count == Int(info.bytes),
+              MCPFileIdentity.digest(data) == info.sha256, !Task.isCancelled else { return nil }
+        save(target, data: data, format: format, contentDigest: digest)
+        return data
+    }
+
+    func restoreByContent(digest: String, intoSlot target: Slot, to staging: AttachmentStaging, formats: Set<String>) -> Receipt? {
+        if let direct = restore(target, to: staging, formats: formats) { return direct }
+        guard Self.validContentDigest(digest) else { return nil }
+        for fmt in formats {
+            guard let aliasURL = try? contentAliasFile(accountHash: target.account, category: target.category, digest: digest, variantTag: "\(target.variant)-\(fmt)"),
+                  let aliasData = try? Data(contentsOf: aliasURL),
+                  let alias = try? JSONDecoder().decode(ContentAlias.self, from: aliasData),
+                  MediaCacheIndex.validSlot(alias.slot),
+                  alias.format == fmt, alias.bytes <= staging.boundary.limit,
+                  staging.expectedBytes == 0 || alias.bytes == staging.expectedBytes,
+                  let root = try? folder(target.account) else { continue }
+            let sourceDir = root.appendingPathComponent(alias.slot)
+            guard let (info, _) = receipt(in: sourceDir, at: Date()),
+                  info.format == fmt, info.bytes == alias.bytes,
+                  let handle = open(sourceDir.appendingPathComponent("payload"), count: info.bytes) else { continue }
+            let output = FileHandle(fileDescriptor: staging.descriptor, closeOnDealloc: false)
+            if (try? transfer(handle, count: info.bytes, to: output)) == info.sha256,
+               !Task.isCancelled, staging.ready(at: staging.url, confirmedBytes: info.bytes) {
+                save(target, staging: staging, url: staging.url, receipt: .init(byteCount: info.bytes, sha256: info.sha256), format: fmt, contentDigest: digest)
+                return info
+            }
+            do {
+                try output.truncate(atOffset: 0)
+                try output.seek(toOffset: 0)
+            } catch { return nil }
+        }
+        return nil
     }
 
     private func write(_ slot: Slot, bytes: UInt64, format: String, kept: Bool = false, persistent: Bool = false,
@@ -2067,10 +2344,12 @@ actor AccountMediaCache {
         try Task.checkCancellation()
         let target = directory.appendingPathComponent(slot.name)
         if kept || persistent {
-            if manager.fileExists(atPath: target.path) {
-                _ = try manager.replaceItemAt(target, withItemAt: temporary)
-            } else {
-                try manager.moveItem(at: temporary, to: target)
+            try MediaPublication.shared.publish(accountHash: slot.account, marker: receipt) {
+                if manager.fileExists(atPath: target.path) {
+                    _ = try manager.replaceItemAt(target, withItemAt: temporary)
+                } else {
+                    try manager.moveItem(at: temporary, to: target)
+                }
             }
             return
         }
@@ -2086,7 +2365,9 @@ actor AccountMediaCache {
         } else {
             _ = try prune(try scan(directory, excluding: temporary), root: directory, reserving: bytes, limit: limit)
         }
-        try manager.moveItem(at: temporary, to: target)
+        try MediaPublication.shared.publish(accountHash: slot.account, marker: receipt) {
+            try manager.moveItem(at: temporary, to: target)
+        }
         if let index, indexedRoots[directory] != nil, let (_, written) = self.receipt(in: target, at: Date()) {
             do {
                 try index.put(.init(slot: slot.name, bytes: bytes, verified: written, accessed: written))
@@ -2167,24 +2448,70 @@ actor AccountMediaCache {
         indexedRoots.removeValue(forKey: directory)
     }
 
-    /// Remove only the selected private message copies from both disk roots.
-    func removePrivateCopies(account: String, keys: Set<MessageKey>) throws {
-        guard !keys.isEmpty else { return }
+    // One serialized pass per actor. A failed job remains in SQLite, but does
+    // not prevent cleanup of independent later deletions in the same inbox.
+    func drainCleanup(_ db: SQLiteInbox, account: String, thread: String? = nil) throws {
+        var after: Int64 = 0
+        var failure: Error?
+        while let job = try db.nextCleanup(account: account, thread: thread, after: after) {
+            try Task.checkCancellation()
+            after = job.generation
+            do {
+                try removeCopies(account: account, job: job, db: db, thread: thread)
+                try db.completeCleanup(job, account: account)
+            } catch is CancellationError { throw CancellationError() }
+            catch { failure = error }
+        }
+        if let failure { throw failure }
+        if let thread, try db.cleanupNeedsReview(account: account, thread: thread) {
+            throw InboxError.invalidSnapshot
+        }
+    }
+
+    private func removeCopies(account: String, job: SQLiteInbox.MediaCleanup, db: SQLiteInbox, thread: String?) throws {
         let hash = Slot.hash(Data(account.utf8))
-        let prefixes = Set(keys.map(Slot.prefix))
+        let names = job.names
+        var legacy: [(item: URL, media: Bool, key: String)] = []
         let manager = FileManager.default
-        for root in try [folder(hash), keptFolder(hash)] {
-            guard manager.fileExists(atPath: root.path) else { continue }
-            let entries = try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        let stickers = try testRoot.map { VerifiedStickerCache(root: $0.appendingPathComponent("stickers").appendingPathComponent(hash)) }
+            ?? VerifiedStickerCache.appCache(account: account)
+        let media = try [folder(hash), keptFolder(hash), persistentFolder(hash)]
+        for root in media + [stickers.root, stickers.legacyRoot].compactMap({ $0 }) {
+            let entries: [URL]
+            do {
+                guard try manager.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory
+                else { throw InboxError.invalidSnapshot }
+                entries = try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                continue
+            }
+            let isMedia = media.contains(root)
+            if root == media[0] { indexedRoots.removeValue(forKey: root) }
             for item in entries {
+                try Task.checkCancellation()
                 let name = item.lastPathComponent
-                guard MediaCacheIndex.validSlot(name), prefixes.contains(String(name.prefix(65))) else { continue }
-                try manager.removeItem(at: item)
+                if isMedia {
+                    guard MediaCacheIndex.validSlot(name), names.contains(String(name.prefix(64))) else { continue }
+                } else {
+                    guard item.pathExtension == "xms", names.contains(String(name.dropLast(4))) else { continue }
+                }
+                if try MediaPublication.shared.remove(item, media: isMedia, before: job.generation) == .needsLegacyCheck {
+                    legacy.append((item, isMedia, String(name.prefix(64))))
+                }
             }
-            indexedRoots.removeValue(forKey: root)
-            if manager.fileExists(atPath: root.appendingPathComponent(MediaCacheIndex.directoryName).path) {
-                _ = try index(root)
+        }
+        if !legacy.isEmpty {
+            try db.withLegacyCleanup(job, account: account, thread: thread) { removable in
+                for entry in legacy where removable.contains(entry.key) {
+                    try Task.checkCancellation()
+                    // Recheck the marker under the publication lock after the database lookup.
+                    _ = try MediaPublication.shared.remove(entry.item, media: entry.media, before: job.generation,
+                                                           legacyVerified: true)
+                }
             }
+        }
+        if manager.fileExists(atPath: media[0].appendingPathComponent(MediaCacheIndex.directoryName).path) {
+            _ = try index(media[0])
         }
     }
 
@@ -2293,19 +2620,54 @@ enum LocalMediaStorage {
         }
     }()
 
+    private static func dynamicTemporaryEntries() -> [(url: URL, isDirectory: Bool)] {
+        let fm = FileManager.default
+        let filePrefixes = ["forwarded-", "wx_save_vid_", "wx_doc_", "wx_share_", "XiaoeMei-Export-"]
+        let entries = (try? fm.contentsOfDirectory(
+            at: fm.temporaryDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        )) ?? []
+        return entries.compactMap { url in
+            let name = url.lastPathComponent
+            guard let meta = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  meta.isSymbolicLink != true else { return nil }
+            if meta.isDirectory == true {
+                if name == "XMEPrivatePlayback-v1" ||
+                    (name.hasPrefix("xiaomei-batch-export-") && UUID(uuidString: String(name.dropFirst("xiaomei-batch-export-".count))) != nil) {
+                    return (url, true)
+                }
+            } else if meta.isRegularFile == true, filePrefixes.contains(where: { name.hasPrefix($0) }) {
+                return (url, false)
+            }
+            return nil
+        }
+    }
+
+    private static func allTemporaryEntries() -> [(url: URL, isDirectory: Bool)] {
+        var seen = Set<URL>()
+        var result: [(url: URL, isDirectory: Bool)] = []
+        for entry in abandoned.map({ ($0, true) }) + dynamicTemporaryEntries() {
+            let standardized = entry.url.standardizedFileURL
+            if seen.insert(standardized).inserted {
+                result.append(entry)
+            }
+        }
+        return result
+    }
+
     static func captureAbandoned() { _ = abandoned }
     static func abandonedUsage() -> LocalStorageFootprint {
         var result = LocalStorageFootprint()
         let deadline = ContinuousClock.now + .milliseconds(350)
-        for root in abandoned {
+        for item in allTemporaryEntries() {
             let remaining = ContinuousClock.now.duration(to: deadline)
             guard !Task.isCancelled, remaining > .zero else { result.merge(nil); break }
-            result.merge(LocalStorageFootprint.read(at: root, timeLimit: remaining))
+            result.merge(LocalStorageFootprint.read(at: item.url, directory: item.isDirectory, timeLimit: remaining))
         }
         return result
     }
     static func clearAbandoned() -> Bool {
-        abandoned.map { removeRoot($0) }.allSatisfy { $0 }
+        return allTemporaryEntries().map { removeRoot($0.url) }.allSatisfy { $0 }
     }
     #endif
 }

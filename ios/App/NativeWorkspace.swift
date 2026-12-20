@@ -56,48 +56,25 @@ private extension KeyedDecodingContainer {
     }
 }
 
-struct PaymentServiceRecord: Decodable, Identifiable {
-    var id: String { "\(receiveOpenId ?? "")-\(receiveName ?? "")-\(receiveTime ?? "")-\(receiveAmount ?? 0)" }
-    let receiveName: String?
-    let receiveHeadImg: String?
-    let receiveAmount: Int64?
-    let receiveTime: String?
-    let receiveOpenId: String?
+enum RedPacketAction {
+    case check, open, detail(RedPacketReply.Page?)
 
-    private enum CodingKeys: String, CodingKey {
-        case receiveName, receiveHeadImg, receiveAmount, receiveTime, receiveOpenId
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        receiveName = c.decodeFlexString(forKey: .receiveName)
-        receiveHeadImg = c.decodeFlexString(forKey: .receiveHeadImg)
-        receiveAmount = c.decodeFlexInt64(forKey: .receiveAmount)
-        receiveTime = c.decodeFlexString(forKey: .receiveTime)
-        receiveOpenId = c.decodeFlexString(forKey: .receiveOpenId)
+    var command: [String: Any] {
+        switch self {
+        case .check: return ["kind": "check"]
+        case .open: return ["kind": "open"]
+        case .detail(nil): return ["kind": "detail"]
+        case .detail(let page?):
+            return ["kind": "detail", "page": ["offset": page.offset, "beforeTimestamp": page.beforeTimestamp]]
+        }
     }
 }
 
 struct PaymentServiceReply: Decodable {
     let retcode: Int?
     let retmsg: String?
-    let sendId: String?
-    let wishing: String?
-    let isSender: Int?
-    let sendUserName: String?
-    let sendNick: String?
-    let receiveStatus: Int?
-    let hbStatus: Int?
-    let statusMess: String?
-    let hbType: Int?
-    let timingIdentifier: String?
-    let recNum: Int?
-    let totalNum: Int?
-    let totalAmount: Int64?
-    let amount: Int64?
-    let recAmount: Int64?
-    let record: [PaymentServiceRecord]?
     let trans_status: Int?
+    let paySubType: Int?
     let status_desc: String?
     let fee: Int64?
     let payer_name: String?
@@ -106,9 +83,8 @@ struct PaymentServiceReply: Decodable {
     let modify_time: String?
 
     private enum CodingKeys: String, CodingKey {
-        case retcode, retmsg, sendId, wishing, isSender, sendUserName, sendNick
-        case receiveStatus, hbStatus, statusMess, hbType, timingIdentifier
-        case recNum, totalNum, totalAmount, amount, recAmount, record
+        case retcode, retmsg
+        case paySubType = "pay_sub_type"
         case trans_status, status_desc, fee, payer_name, receiver_name, pay_time, modify_time
     }
 
@@ -116,23 +92,8 @@ struct PaymentServiceReply: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         retcode = c.decodeFlexInt(forKey: .retcode)
         retmsg = c.decodeFlexString(forKey: .retmsg)
-        sendId = c.decodeFlexString(forKey: .sendId)
-        wishing = c.decodeFlexString(forKey: .wishing)
-        isSender = c.decodeFlexInt(forKey: .isSender)
-        sendUserName = c.decodeFlexString(forKey: .sendUserName)
-        sendNick = c.decodeFlexString(forKey: .sendNick)
-        receiveStatus = c.decodeFlexInt(forKey: .receiveStatus)
-        hbStatus = c.decodeFlexInt(forKey: .hbStatus)
-        statusMess = c.decodeFlexString(forKey: .statusMess)
-        hbType = c.decodeFlexInt(forKey: .hbType)
-        timingIdentifier = c.decodeFlexString(forKey: .timingIdentifier)
-        recNum = c.decodeFlexInt(forKey: .recNum)
-        totalNum = c.decodeFlexInt(forKey: .totalNum)
-        totalAmount = c.decodeFlexInt64(forKey: .totalAmount)
-        amount = c.decodeFlexInt64(forKey: .amount)
-        recAmount = c.decodeFlexInt64(forKey: .recAmount)
-        record = try? c.decodeIfPresent([PaymentServiceRecord].self, forKey: .record)
         trans_status = c.decodeFlexInt(forKey: .trans_status)
+        paySubType = c.decodeFlexInt(forKey: .paySubType)
         status_desc = c.decodeFlexString(forKey: .status_desc)
         fee = c.decodeFlexInt64(forKey: .fee)
         payer_name = c.decodeFlexString(forKey: .payer_name)
@@ -150,6 +111,7 @@ struct NativeReply: Decodable {
     let verifiedTranscodedPicture: OriginalPictureReceipt?
     let kind: String
     let cloudFavoritesPage: CloudFavoritesPage?
+    let cloudFavoriteCatalog: CloudFavoriteCatalog?
     let cloudFavoriteTagIndex: CloudFavoriteTagIndex?
     let cloudFavoriteDetail: CloudFavoriteRecord?
     let cloudFavoriteWrite: CloudFavoriteReceipt?
@@ -177,15 +139,42 @@ struct NativeReply: Decodable {
     let qrScanSeconds: Int?
     let qrApprovalSeconds: Int?
     let qrRefreshesRemaining: Int?
+    let savedLoginUpdated: Bool?
+    let renewalResult: String?
     let pairingSeconds: Int?
     let lanState: String?
     let page: SyncPage?
     let serverID: String?
+    let historyDigest: String?
     let accepted: Bool?
     let directory: DirectoryPage?
     let directoryNames: [ContactProfile]?
+    let directoryTools: DirectoryToolSnapshot?
+    let directoryOutcome: DirectoryToolOutcome?
+    let openIMDeleted: Set<String>?
+    let openIMContactCursor: [UInt8]?
+    let sharedCursor: [UInt8]?
+    let openIMRefresh: [String]?
     let labels: [ContactLabel]?
     let webA8Key: WeChatWebResolution?
+    let sessionId: String?
+    let bootUrl: String?
+    let launchInfo: MiniProgramLaunchInfo?
+    let metadata: MiniProgramMetadata?
+    let appConfig: MiniProgramAppConfig?
+    let mime: String?
+    let bodyBase64: String?
+    let progress: MiniProgramLaunchProgress?
+    let logs: [String]?
+    let ok: Bool?
+    let result: JSONAnyValue?
+    let starred: [MiniProgramUsageItem]?
+    let recent: [MiniProgramUsageItem]?
+    let items: [MiniProgramMetadata]?
+    let searchResults: [MiniProgramSearchItem]?
+    let searchId: String?
+    let nextOffset: UInt32?
+    let hasMore: Bool?
     let contact: ContactProfile?
     let conversationContacts: [ContactProfile]?
     let roster: GroupRoster?
@@ -203,6 +192,7 @@ struct NativeReply: Decodable {
     let groupNoteReply: GroupNoteSendReply?
     let paymentKey: String?
     let paymentReply: PaymentServiceReply?
+    let redPacketReply: RedPacketReply?
     let dataType: UInt32?
     let fileExt: String?
     let title: String?
@@ -218,6 +208,7 @@ struct NativeReply: Decodable {
     let groupManagement: GroupManagementRead?
     let groupQRCode: GroupQRCodePayload?
     let groupAnnouncement: GroupAnnouncement?
+    let mobileFeature: MobileFeatureReply?
     let saved: Bool?
     let groupEdit: GroupEditResult?
     let threadPreferences: ThreadPreferences?
@@ -230,19 +221,61 @@ struct NativeReply: Decodable {
     let logout: AccountLogoutReceipt?
     let callDecline: CallDeclineReceipt?
     let voiceCall: VoiceCallReceipt?
+    let typingPushes: [InboundTypingEvent]?
+    let callDropped: [String: Int]?
 
     private enum CodingKeys: String, CodingKey {
-        case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteDetail, cloudFavoriteWrite
-        case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, rawXML, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedForwardStandard, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, accepted, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
+        case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteCatalog, cloudFavoriteDetail, cloudFavoriteWrite
+        case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, rawXML, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedForwardStandard, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, historyDigest, accepted, directory, directoryNames, directoryTools, directoryOutcome, openIMDeleted, openIMContactCursor, sharedCursor, openIMRefresh, labels, contact, roster, avatar, channelsCover, conversationContacts,
              webA8Key,
+             sessionId, bootUrl, launchInfo, metadata, appConfig, mime, bodyBase64, progress, logs, ok, result, starred, recent, items,
              imagePreview, previewLimited, pictureMotion, mediaGroups, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
-             qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,
+             qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, savedLoginUpdated, renewalResult, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupQRCode, groupAnnouncement, saved,
-             groupEdit, threadPreferences, threadPreferenceOutcome, readOutcome, push, heartbeat, logout, callDecline, voiceCall
+             groupEdit, threadPreferences, threadPreferenceOutcome, readOutcome, push, heartbeat, logout, callDecline, voiceCall,
+             typingPushes, callDropped
         case contactChanges = "contact_changes"
         case contactObservation = "contact_observation"
+        case searchResults = "search_results"
+        case searchId = "search_id"
+        case nextOffset = "next_offset"
+        case hasMore = "has_more"
         case syncTransport
-        case patReply, groupNoteReply, paymentKey, paymentReply, dataType, fileExt, title, mediaBytes
+        case patReply, groupNoteReply, paymentKey, paymentReply, redPacketReply, dataType, fileExt, title, mediaBytes, mobileFeature
+    }
+}
+
+struct JSONAnyValue: Decodable, Sendable {
+    let jsonString: String
+
+    private static func quote(_ s: String) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data("[\"\"]".utf8)
+        let wrapped = String(data: data, encoding: .utf8) ?? "[\"\"]"
+        return String(wrapped.dropFirst().dropLast())
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self.jsonString = "null"
+        } else if let b = try? container.decode(Bool.self) {
+            self.jsonString = b ? "true" : "false"
+        } else if let i = try? container.decode(Int64.self) {
+            self.jsonString = String(i)
+        } else if let n = try? container.decode(Double.self) {
+            self.jsonString = n.isFinite ? String(n) : "null"
+        } else if let s = try? container.decode(String.self) {
+            self.jsonString = Self.quote(s)
+        } else if let arr = try? container.decode([JSONAnyValue].self) {
+            self.jsonString = "[" + arr.map(\.jsonString).joined(separator: ",") + "]"
+        } else if let dict = try? container.decode([String: JSONAnyValue].self) {
+            let pairs = dict.map { "\(Self.quote($0.key)):\($0.value.jsonString)" }
+            self.jsonString = "{" + pairs.joined(separator: ",") + "}"
+        } else {
+            self.jsonString = "null"
+        }
     }
 }
 
@@ -253,7 +286,7 @@ struct MediaGroupBackfill: Decodable, Equatable {
 }
 
 enum LogoutOutcome: String, Codable {
-    case submitting, confirmed, rejected, unknown
+    case submitting, confirmed, rejected, unknown, localOnly
     case notSubmitted = "not_submitted"
 }
 
@@ -266,11 +299,11 @@ struct AccountLogoutReceipt: Decodable, Equatable {
 
     var verifiedShape: Bool {
         switch outcome {
-        case .confirmed: credentialsCleared && serviceCode == 0
-        case .rejected: credentialsCleared && serviceCode.map { $0 != 0 } == true
-        case .unknown: credentialsCleared && serviceCode == nil
+        case .confirmed: serviceCode == 0
+        case .rejected: serviceCode.map { $0 != 0 } == true
+        case .unknown: serviceCode == nil
         case .notSubmitted: serviceCode == nil
-        case .submitting: false
+        case .submitting, .localOnly: false
         }
     }
 }
@@ -286,6 +319,7 @@ struct AccountLogoutJournal {
 
         var title: String {
             switch outcome {
+            case .localOnly: AppLanguage.text("已在本机退出，未向微信发送退出请求。")
             case .submitting, .unknown: AppLanguage.text("已断开本机，服务器退出结果未确认。")
             case .confirmed: AppLanguage.text("微信已确认退出。")
             case .rejected: AppLanguage.text("微信未接受退出请求。本机已断开。")
@@ -307,11 +341,18 @@ struct AccountLogoutJournal {
         guard data.count <= 4_096 else { throw InboxError.invalidSnapshot }
         let saved = try JSONDecoder().decode(Stored.self, from: data)
         guard saved.version == 1, saved.account == account,
-              saved.record.map({ $0.account == account &&
-                  ($0.outcome != .confirmed || $0.credentialsCleared) }) ?? true else {
+              saved.record.map({ $0.account == account }) ?? true else {
             throw InboxError.invalidSnapshot
         }
         return saved.record
+    }
+
+    func signOutLocally(retained: Bool) throws -> Record {
+        if let prior = try load() { return prior }
+        let record = Record(account: account, operation: UUID(), outcome: .localOnly,
+                            credentialsCleared: !retained)
+        try save(record)
+        return record
     }
 
     func begin(operation: UUID = UUID()) throws -> Record {
@@ -371,6 +412,10 @@ struct ForegroundPushSnapshot: Decodable {
     var contactsPending: Bool? = nil
     var catchUpPending: Bool? = nil
     var momentsPending: Bool? = nil
+    var favoritesPending: Bool? = nil
+    var openIMSyncPending: Bool? = nil
+    var openIMContactSequence: UInt32? = nil
+    var typingPushesPending: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case state
@@ -378,11 +423,16 @@ struct ForegroundPushSnapshot: Decodable {
         case contactsPending = "contacts_pending"
         case catchUpPending = "catch_up_pending"
         case momentsPending = "moments_pending"
+        case favoritesPending = "favorites_pending"
+        case openIMSyncPending = "openim_sync_pending"
+        case openIMContactSequence = "openim_contact_sequence"
+        case typingPushesPending = "typing_pushes_pending"
     }
 }
 
 struct ForegroundHeartbeatReply: Decodable {
     let messagesPending: Bool
+    var openIMSyncPending: Bool? = nil
     var momentsPending: Bool? = nil
     let nextSeconds: Int
 }
@@ -404,6 +454,10 @@ struct ForegroundInboxPlan {
     var unregisteredCheckAt: ContinuousClock.Instant? { get { scheduling.unregisteredCheckAt } set { scheduling.unregisteredCheckAt = newValue } }
     var maintenanceAt: ContinuousClock.Instant? { get { scheduling.maintenanceAt } set { scheduling.maintenanceAt = newValue } }
     var contacts = ForegroundContactPlan()
+    var openIMContactHint: UInt32?
+    var openIMSyncHint = false
+    var openIMRetryAt: ContinuousClock.Instant?
+    var openIMFailures = 0
     var directoryNames = DirectoryNameSchedule()
     var groupRosters = ForegroundRosterSchedule()
     var groupDetails = ForegroundRosterSchedule()
@@ -423,6 +477,10 @@ struct ForegroundInboxPlan {
     mutating func observe(_ snapshot: ForegroundPushSnapshot, backlog: Bool = false, hasCursor: Bool = true,
                           at now: ContinuousClock.Instant) {
         if snapshot.contactsPending == true { contacts.hinted = true }
+        if let sequence = snapshot.openIMContactSequence, sequence != 0 || openIMContactHint == nil {
+            openIMContactHint = sequence
+        }
+        if snapshot.openIMSyncPending == true { openIMSyncHint = true }
         if snapshot.state == .listening, scheduling.previousPushState != .listening {
             stickerRefreshNeeded = true
             stickerRefreshFailures = 0
@@ -436,7 +494,10 @@ struct ForegroundInboxPlan {
         case received(ForegroundHeartbeatReply), notNeeded, busy, failed
     }
 
-    mutating func resumeExistingLink(at date: Date) { scheduling.resumeExistingLink(at: date) }
+    mutating func resumeExistingLink(at date: Date) {
+        scheduling.resumeExistingLink(at: date)
+        contacts.hinted = true
+    }
     func shouldHeartbeat(at now: ContinuousClock.Instant, busy: Bool) -> Bool { scheduling.shouldHeartbeat(at: now, busy: busy) }
     mutating func completeHeartbeat(_ result: HeartbeatResult, at now: ContinuousClock.Instant) {
         switch result {
@@ -470,7 +531,7 @@ struct ForegroundContactPlan {
                        at now: ContinuousClock.Instant) -> Work? {
         let periodic = nextPoll.map { now >= $0 } ?? true
         let page = (hinted || state.more || periodic) && (hasMessageCursor || !state.cursor.isEmpty) &&
-            state.pending.count <= 8_000 && (nextPage.map { now >= $0 } ?? true)
+            (nextPage.map { now >= $0 } ?? true)
         let lookup = !state.pending.isEmpty && (nextLookup.map { now >= $0 } ?? true)
         // Alternate during a backlog. Rotate past an unavailable peer so it
         // cannot block everybody else's display updates.
@@ -555,6 +616,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     let directRouteCoverage: DirectPhoneRouteCoverage?
     @ObservationIgnored private let logoutDisk: (any InboxPersistence)?
     @ObservationIgnored private var accountSession = AccountSession()
+    let miniProgramBindings = MiniProgramSessionBindings<NativeLink, RustMiniProgramPackage>()
     private(set) var link: NativeLink? {
         get { accountSession.link }
         set { accountSession.link = newValue }
@@ -563,9 +625,15 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         get { accountSession.lease }
         set { accountSession.lease = newValue }
     }
-    @ObservationIgnored private var accountStore: DemoStore?
+    private var accountStore: DemoStore? {
+        didSet {
+            if accountStore?.snapshot.account == account { accountStore?.resumeMediaCleanup() }
+        }
+    }
+    @ObservationIgnored private var localInboxOpenTask: Task<DemoStore?, Never>?
     @ObservationIgnored lazy var localFavorites = FavoritesLibrary(account: account)
     var cloudFavoritesWriting = false
+    var cloudFavoritesHint: UUID?
     @ObservationIgnored var libraryJournal: StickerLibraryJournal?
     @ObservationIgnored var libraryMutationRunning = false
     var refreshedStickerLibrary: StickerLibraryResult?
@@ -577,6 +645,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var readingForward = false
     @ObservationIgnored var friendJournal: FriendRequestJournal?
     @ObservationIgnored var friendDiscovery: (match: FriendDiscovery, until: ContinuousClock.Instant)?
+    @ObservationIgnored var miniProgramMetadataCache: [String: MiniProgramMetadata] = [:]
+    @ObservationIgnored var miniProgramMetadataInFlight: Set<String> = []
+    @ObservationIgnored var miniProgramUsageCache: (account: String, starred: [MiniProgramUsageItem], recent: [MiniProgramUsageItem])?
+    @ObservationIgnored var miniProgramLocalLaunchTimes: [String: UInt32] = [:]
+    @ObservationIgnored var miniProgramCoverCache: [String: Data] = [:]
+    @ObservationIgnored var miniProgramCoverInFlight: Set<String> = []
     @ObservationIgnored var friendDiscoveryEpoch = UUID()
     @ObservationIgnored var discoveringFriend = false
     @ObservationIgnored var submittingFriend = false
@@ -592,6 +666,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var openIMContactsSyncedLease: UUID?
     var updatingOpenIMContacts = false
     var openIMSyncError: String?
+    @ObservationIgnored var peerStatusCheckedAt: [String: ContinuousClock.Instant] = [:]
     @ObservationIgnored var threadPreferenceSnapshot: ThreadPreferences?
     @ObservationIgnored var threadPreferenceEpoch = UUID()
     @ObservationIgnored var diskFileSignal: FileTransferSignal?
@@ -612,6 +687,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     private var phoneCredentialKnown = false
     private var needsSavedDeviceApproval = false
     private(set) var pairingUsesSavedDevice = false
+    private(set) var explicitLoginUntil: ContinuousClock.Instant?
+    @ObservationIgnored private var explicitLoginID: UUID?
+    @ObservationIgnored private var loginJournal: NativeLoginJournal?
+    private(set) var loginStage: NativeLoginJournal.Stage?
+    private(set) var interruptedLogin = false
     private(set) var connectionDiagnosticCode: String?
     var offersSavedDeviceApproval: Bool {
         DirectRestorePolicy.offersManualDeviceApproval(phoneDirect: isPhoneDirectSetup,
@@ -627,8 +707,19 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
     var canRequestPairing: Bool {
-        phoneDiscovery || !isPhoneDirectSetup || (phoneCredentialKnown && !savedOnDevice)
+        phoneDiscovery || !isPhoneDirectSetup || phoneCredentialKnown
     }
+    var loginProgressTitle: String {
+        switch loginStage {
+        case .restore: AppLanguage.text("正在验证已保存的会话…")
+        case .device: AppLanguage.text("正在请求另一台设备确认…")
+        case .qr: AppLanguage.text("正在获取二维码…")
+        case .renewal: AppLanguage.text("正在更新会话授权…")
+        case .verifying: AppLanguage.text("正在核对并打开账号…")
+        default: connectionTitle
+        }
+    }
+
     var connectionTitle: String {
         guard isPhoneDirectSetup else { return phase.title }
         if directNetworkAvailable == false, savedOnDevice || phase == .connected || phase == .resuming {
@@ -650,14 +741,18 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored private var directPathToken = UUID()
     @ObservationIgnored private var directPathInterfaces: [String]?
     @ObservationIgnored private var directRestorePaused = false
-    @ObservationIgnored var directRenewedAfterSessionRejection = false
     #endif
+    @ObservationIgnored var renewalEvidence = SessionRenewalEvidence()
     var receptionGeneration: UInt64 {
         get { accountSession.receptionGeneration }
         set { accountSession.receptionGeneration = newValue }
     }
     @ObservationIgnored var receptionTask: Task<Void, Never>?
     @ObservationIgnored var receptionWake: ForegroundReceiveWake?
+    @ObservationIgnored var contactProfileBackfillTask: Task<Void, Never>?
+    @ObservationIgnored var remoteTypingExpiry: Task<Void, Never>?
+    @ObservationIgnored var remoteTyping = RemoteTypingTracker()
+    var remoteTypingVersion = 0
     @ObservationIgnored var callNoticeExpiry: Task<Void, Never>?
     var callNotices = ForegroundCallNotices()
     var decliningCall: String?
@@ -703,6 +798,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var callMicAllowed = false
     var callCameraAllowed = false
     var callCameraStatus: CallCameraStatus = .unavailable
+    var callCameraPosition: AVCaptureDevice.Position = .front
     var callCameraPreview: AVCaptureVideoPreviewLayer?
     @ObservationIgnored var cameraPort: CallVideoPort?
     @ObservationIgnored var callCamera: CallCameraCapture?
@@ -714,6 +810,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var resumeInlineVideo = false
     var pictureInPictureCallID: String?
     var backgroundPictureInPictureCallID: String?
+    var allowsBackgroundVoice = false
+    @ObservationIgnored var audioRecoveryTask: Task<Void, Never>?
     #endif
     @ObservationIgnored var mediaMonitor: NWPathMonitor?
     @ObservationIgnored var mediaMonitorToken = UUID()
@@ -726,9 +824,13 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var mediaQueueBlockedAccount: String?
     var automaticMediaQueueIssue: String?
     @ObservationIgnored var automaticMediaToken = UUID()
+    @ObservationIgnored var mediaScanAfter: SQLiteInbox.MediaArrival?
+    @ObservationIgnored var mediaSelectionTurn = 0
     @ObservationIgnored var automaticMediaQueue = AutomaticMediaQueue()
     @ObservationIgnored var nextAutomaticMediaAfter: ContinuousClock.Instant?
     var automaticMediaCache = AutomaticMediaCache()
+    @ObservationIgnored var inFlightStickers: [String: Task<Data, Error>] = [:]
+    @ObservationIgnored var inFlightPreviews: [String: Task<PicturePresentation, Error>] = [:]
     #if os(iOS)
     var mediaStills = MediaStillCache()
     #endif
@@ -753,6 +855,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var foregroundChatNotice: ForegroundChatNotice?
     var foregroundMessageDiagnostic: String?
     @ObservationIgnored var foregroundChatNoticeExpiry: Task<Void, Never>?
+    var incomingMobileMigration: IncomingMobileMigrationEvent?
+    var activeMobileMigrationSheet: IncomingMobileMigrationEvent?
+    @ObservationIgnored var seenMobileMigrationIDs: Set<String> = []
+    @ObservationIgnored var incomingMobileMigrationExpiry: Task<Void, Never>?
     #if os(iOS)
     @ObservationIgnored var foregroundChatSoundPacer = ForegroundChatSoundPacer()
     @ObservationIgnored var foregroundCallSoundPacer = ForegroundCallSoundPacer()
@@ -797,16 +903,22 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var inbox: DemoStore?
     private var retainingMessageInboxForReconnect = false
 
+    var hasRetainedAuthorization: Bool {
+        guard isPhoneDirectSetup, !phoneDiscovery, canAccessPairingData,
+              logoutRecord == nil, !prefersSavedDeviceApproval else { return false }
+        return savedOnDevice || !phoneCredentialKnown
+    }
+
     private var canDisplayInboxDuringRestore: Bool {
-        isPhoneDirectSetup && savedOnDevice && logoutRecord == nil && !prefersSavedDeviceApproval && canAccessPairingData
+        hasRetainedAuthorization
     }
 
     var messagesReconnecting: Bool {
-        guard isPhoneDirectSetup, logoutRecord == nil, !prefersSavedDeviceApproval else { return false }
+        guard hasRetainedAuthorization else { return false }
         switch phase {
-        case .resuming: return canDisplayInboxDuringRestore
+        case .idle, .resuming, .failed: return directNetworkAvailable != false
         case .connected: return directSyncUnreachable || directNetworkAvailable == false || receptionState == .reconnecting
-        case .closing: return canDisplayInboxDuringRestore && retainingMessageInboxForReconnect
+        case .closing: return retainingMessageInboxForReconnect
         default: return false
         }
     }
@@ -817,7 +929,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         switch phase {
         case .connected: available = inbox
         case .idle, .resuming, .closing, .failed:
-            available = canDisplayInboxDuringRestore && retainingMessageInboxForReconnect ? accountStore : nil
+            available = hasRetainedAuthorization ? accountStore : nil
         default: available = nil
         }
         guard let available, available.hasOpenLiveInbox, available.snapshot.account == account else { return nil }
@@ -832,10 +944,18 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var lastSyncTransport: String?
     var receiveDiagnostic: String? {
         guard let code = inbox?.lastReceiveCode else { return nil }
-        return lastSyncTransport.map { "\(code.rawValue) / \($0)" } ?? code.rawValue
+        let base: String
+        if code == .localData, let detail = inbox?.lastReceiveDetail, !detail.isEmpty {
+            base = "\(code.rawValue)(\(detail))"
+        } else {
+            base = code.rawValue
+        }
+        return lastSyncTransport.map { "\(base) / \($0)" } ?? base
     }
     var updatingContactChanges = false
     var updatingDirectoryNames = false
+    @ObservationIgnored var manualContactSyncHint = false
+    @ObservationIgnored var lastPinStateRefreshAt: ContinuousClock.Instant? = nil
     @ObservationIgnored var directoryNameRound = UUID()
     @ObservationIgnored var displayedNamePeers: [String] = []
     @ObservationIgnored var directoryInventory = ForegroundDirectorySchedule()
@@ -927,7 +1047,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             let refreshed = await Task.detached(priority: .userInitiated) {
                 try? currentProfile.refreshAddresses()
             }.value
-            guard lease == request, phase == expectedPhase, appInForeground, !Task.isCancelled else {
+            guard lease == request, phase == expectedPhase else { return nil }
+            guard appInForeground, canAccessPairingData, !Task.isCancelled else {
+                retire(as: .idle, keepingMessageInbox: hasRetainedAuthorization)
                 return nil
             }
             if let refreshed, refreshed.matchesIdentity(currentProfile) {
@@ -947,13 +1069,121 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         #endif
     }
 
-    func begin(lan: NativePairingLAN? = nil, qrRenewals: Int = 0, startedOnPhone: Bool = false) async {
-        guard appInForeground, canAccessPairingData, !vaultBusy, !Task.isCancelled, canRequestPairing,
-              (0...NativePairingWindow.maxRenewals).contains(qrRenewals) else { return }
+    private func operationJournal() throws -> NativeLoginJournal {
+        let url = try DiskInbox.appSupport(for: account).url.deletingPathExtension()
+            .appendingPathExtension("login-v1.json")
+        let disk = DiskInbox(url: url)
+        return NativeLoginJournal(slot: url.path, read: { try disk.load() },
+                                  write: { try disk.save($0) })
+    }
+
+    private func startOperation(_ id: UUID, stage: NativeLoginJournal.Stage) -> Bool {
+        guard loginJournal == nil else { return false }
+        do {
+            let journal = try operationJournal()
+            try journal.begin(id, stage: stage)
+            loginJournal = journal
+            loginStage = stage
+            interruptedLogin = false
+            return true
+        } catch {
+            vaultMessage = AppLanguage.text("登录正在进行或登录记录不可用，请稍后重试。")
+            return false
+        }
+    }
+
+    private func advanceOperation(_ stage: NativeLoginJournal.Stage) -> Bool {
+        guard let loginJournal else { return false }
+        do {
+            try loginJournal.advance(stage)
+            loginStage = stage
+            return true
+        } catch {
+            connectionDiagnosticCode = "AUTH-OP-STALE"
+            retire(as: .failed(AppLanguage.text("登录记录已改变，请重新登录。")))
+            return false
+        }
+    }
+
+    private func finishOperation(_ outcome: NativeLoginJournal.Outcome) {
+        guard let journal = loginJournal else { return }
+        loginJournal = nil
+        loginStage = nil
+        do { try journal.finish(outcome) }
+        catch { vaultMessage = AppLanguage.text("未能保存登录结果，不会自动重发请求。") }
+    }
+
+    private func loginCall(_ input: [String: Any], owner: NativeLink, lease request: UUID,
+                           budget: NativeLoginBudget) async throws -> NativeReply? {
+        guard current(owner, request) else { return nil }
+        let stage: NativeLoginJournal.Stage
+        switch input["action"] as? String {
+        case "resume": stage = .restore
+        case "begin_saved_device": stage = .device
+        case "begin": stage = .qr
+        default: return nil
+        }
+        guard advanceOperation(stage) else { return nil }
+        let remaining = budget.remainingMilliseconds()
+        if remaining > 0 {
+            var command = input
+            command["login_remaining_ms"] = remaining
+            command["login_options"] = budget.options.bridge
+            let reply = try await owner.call(command)
+            guard current(owner, request) else { return nil }
+            if ContinuousClock.now < budget.deadline, reply.error != "expired" { return reply }
+        }
+        finishOperation(.expired)
+        retire(as: .failed(pairingIssue("expired")), keepingMessageInbox: hasRetainedAuthorization)
+        return nil
+    }
+
+    func loginEntry(_ options: NativeLoginOptions) -> NativeLoginOptions.Entry {
+        options.entry(hasSaved: savedOnDevice && logoutRecord == nil && !phoneDiscovery)
+    }
+
+    func canStartLogin(_ options: NativeLoginOptions) -> Bool {
+        guard options.isValid, appInForeground, canAccessPairingData, !vaultBusy,
+              directNetworkAvailable != false || !isPhoneDirectSetup else { return false }
         switch phase {
         case .idle, .failed: break
-        default: return
+        default: return false
         }
+        switch loginEntry(options) {
+        case .restore: return canRestoreFromForeground
+        case .savedDevice: return canRequestSavedDeviceApproval
+        case .qr: return canRequestPairing
+        case .needsLogin: return false
+        }
+    }
+
+    // Only an explicit foreground action may start a challenge. All branches
+    // retain the exact options, deadline and Wi-Fi scope of that action.
+    func signIn(_ budget: NativeLoginBudget) async {
+        guard canStartLogin(budget.options), !Task.isCancelled else { return }
+        let ticket = budget.operation
+        let entry = loginEntry(budget.options)
+        let stage: NativeLoginJournal.Stage = entry == .restore ? .restore : (entry == .savedDevice ? .device : .qr)
+        guard startOperation(ticket, stage: stage) else { return }
+        explicitLoginID = ticket
+        explicitLoginUntil = budget.deadline
+        defer {
+            if explicitLoginID == ticket, pairingWindow == nil, phase != .finishing {
+                finishOperation(.cancelled)
+                explicitLoginUntil = nil
+                explicitLoginID = nil
+            }
+        }
+        switch loginEntry(budget.options) {
+        case .restore: await resume(userInitiated: true, budget: budget)
+        case .savedDevice: await requestSavedDeviceApproval(budget: budget)
+        case .qr: await beginQR(budget: budget)
+        case .needsLogin: break
+        }
+    }
+
+    private func beginQR(budget: NativeLoginBudget) async {
+        let lan = budget.lan
         guard permitsPairingWiFi(lan) else {
             retire(as: .failed(issue("lan_configuration"))); return
         }
@@ -963,30 +1193,13 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         connectionDiagnosticCode = nil
         pairingLAN = lan
         pairingLANStatus = nil
-        pairingStartedOnPhone = startedOnPhone
+        pairingStartedOnPhone = true
         phase = .requesting
         let request = lease
         do {
             guard let owner = try await newFreshNativeLink(lease: request, expectedPhase: .requesting) else { return }
             link = owner
-            var input: [String: Any] = ["action": "begin", "qr_refreshes": qrRenewals]
-            if let lan { input["lan"] = ["local": lan.local, "scanner": lan.scanner] }
-            let reply = try await owner.call(input)
-            guard current(owner, request), appInForeground, !Task.isCancelled else { return }
-            guard permitsPairingWiFi(lan) else {
-                retire(as: .failed(issue("lan_configuration"))); return
-            }
-            guard reply.kind == "challenge", reply.qrRefreshesRemaining == qrRenewals,
-                  let bytes = reply.qr, !bytes.isEmpty, bytes.count <= 192 * 1024,
-                  let window = NativePairingWindow(scan: reply.qrScanSeconds, approval: reply.qrApprovalSeconds,
-                                                   renewals: qrRenewals)
-            else {
-                connectionDiagnosticCode = Self.diagnosticCode(reply.connectionDiagnosticCode) ?? "AUTH-QR-RESPONSE"
-                retire(as: .failed(issue(reply.error))); return
-            }
-            qr = Data(bytes)
-            pairingWindow = window
-            phase = .waiting
+            await requestQR(owner, lease: request, budget: budget, fallback: false)
         } catch {
             if lease == request && phase == .requesting {
                 connectionDiagnosticCode = "AUTH-QR-LOCAL"
@@ -995,7 +1208,68 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
-    func requestSavedDeviceApproval() async {
+    private func requestQR(_ owner: NativeLink, lease request: UUID, budget: NativeLoginBudget,
+                           fallback: Bool) async {
+        guard current(owner, request) else { return }
+        guard budget.options.permitsQR else {
+            finishOperation(.needsLogin)
+            retire(as: .failed(issue("needs_login")), keepingMessageInbox: hasRetainedAuthorization)
+            return
+        }
+        let lan = budget.lan
+        let qrRenewals = budget.options.qrRenewals
+        guard permitsPairingWiFi(lan) else {
+            retire(as: .failed(issue("lan_configuration"))); return
+        }
+        guard appInForeground, canAccessPairingData, !vaultBusy, !Task.isCancelled,
+              !fallback || (isPhoneDirectSetup && !savedOnDevice &&
+                  !phoneDiscovery && logoutRecord == nil && directNetworkAvailable != false)
+        else { retire(as: .idle); return }
+        do {
+            // An explicit fresh scan is allowed after logout; neither a
+            // continuation nor a saved login may cross the logout fence.
+            let blocked = try !phoneDiscovery && logoutJournal().load() != nil
+            guard !blocked || (!fallback && !savedOnDevice) else { retire(as: .idle); return }
+            let reuse = DirectRestorePolicy.reuseQRContext(saved: savedOnDevice, discovering: phoneDiscovery,
+                                                          blockedByLogout: blocked || logoutRecord != nil)
+            if fallback {
+                pairingUsesSavedDevice = false
+                pairingStartedOnPhone = true
+                pairingLAN = lan
+                pairingLANStatus = nil
+                connectionDiagnosticCode = nil
+                phase = .requesting
+            }
+            var input: [String: Any] = ["action": "begin", "qr_refreshes": qrRenewals, "reuse_saved": reuse]
+            if let lan { input["lan"] = ["local": lan.local, "scanner": lan.scanner] }
+            guard let reply = try await loginCall(input, owner: owner, lease: request, budget: budget) else { return }
+            guard current(owner, request), phase == .requesting else { return }
+            guard appInForeground, canAccessPairingData, !Task.isCancelled else { retire(as: .idle); return }
+            guard permitsPairingWiFi(lan) else {
+                retire(as: .failed(issue("lan_configuration"))); return
+            }
+            guard reply.kind == "challenge", reply.qrRefreshesRemaining == qrRenewals,
+                  let bytes = reply.qr, !bytes.isEmpty, bytes.count <= 192 * 1024,
+                  let window = NativePairingWindow(scan: reply.qrScanSeconds, approval: reply.qrApprovalSeconds,
+                                                   renewals: qrRenewals, budget: budget)
+            else {
+                if reuse { applyRestoreRecovery(reply.error) }
+                connectionDiagnosticCode = Self.diagnosticCode(reply.connectionDiagnosticCode) ?? "AUTH-QR-RESPONSE"
+                retire(as: .failed(issue(reply.error))); return
+            }
+            guard advanceOperation(.waiting) else { return }
+            qr = Data(bytes)
+            pairingWindow = window
+            phase = .waiting
+        } catch {
+            if current(owner, request) {
+                connectionDiagnosticCode = "AUTH-QR-LOCAL"
+                retire(as: .failed(AppLanguage.text("无法启动授权连接")))
+            }
+        }
+    }
+
+    private func requestSavedDeviceApproval(budget: NativeLoginBudget) async {
         guard canRequestSavedDeviceApproval, !Task.isCancelled else { return }
         do {
             if let record = try logoutJournal().load() {
@@ -1019,7 +1293,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         do {
             guard let owner = try await newFreshNativeLink(lease: request, expectedPhase: .requesting) else { return }
             link = owner
-            await beginSavedDeviceApproval(owner, lease: request)
+            await beginSavedDeviceApproval(owner, lease: request, budget: budget)
         } catch {
             if lease == request && phase == .requesting {
                 connectionDiagnosticCode = "AUTH-DEVICE-LOCAL"
@@ -1028,7 +1302,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
-    private func beginSavedDeviceApproval(_ owner: NativeLink, lease request: UUID) async {
+    private func beginSavedDeviceApproval(_ owner: NativeLink, lease request: UUID,
+                                          budget: NativeLoginBudget) async {
         guard current(owner, request), appInForeground, canAccessPairingData,
               offersSavedDeviceApproval, !vaultBusy, !Task.isCancelled else {
             if current(owner, request), phase == .resuming || phase == .requesting { retire(as: .idle) }
@@ -1038,18 +1313,25 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         pairingStartedOnPhone = true
         phase = .requesting
         do {
-            let reply = try await owner.call(["action": "begin_saved_device"])
+            guard let reply = try await loginCall(["action": "begin_saved_device"], owner: owner,
+                                                  lease: request, budget: budget) else { return }
             guard current(owner, request), appInForeground, canAccessPairingData, !Task.isCancelled else {
                 if current(owner, request), phase == .requesting { retire(as: .idle) }
                 return
             }
             guard reply.kind == "device_approval", reply.qr == nil,
-                  let window = NativePairingWindow(deviceApproval: reply.pairingSeconds) else {
+                  let window = NativePairingWindow(deviceApproval: reply.pairingSeconds, budget: budget) else {
                 applyRestoreRecovery(reply.error)
+                if DirectRestorePolicy.loginContinuation(error: reply.error, phoneDirect: isPhoneDirectSetup,
+                                                         userInitiated: true) == .scan {
+                    await requestQR(owner, lease: request, budget: budget, fallback: true)
+                    return
+                }
                 connectionDiagnosticCode = Self.diagnosticCode(reply.connectionDiagnosticCode) ?? "AUTH-DEVICE-REQUEST"
                 retire(as: .failed(deviceApprovalIssue(reply.error)))
                 return
             }
+            guard advanceOperation(.scanned) else { return }
             connectionDiagnosticCode = nil
             pairingWindow = window
             phase = .scanned
@@ -1071,11 +1353,18 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     private func applyRestoreRecovery(_ error: String?) {
         switch DirectRestorePolicy.recovery(for: error, phoneDirect: isPhoneDirectSetup) {
         case .keep: break
-        case .confirmOnAnotherDevice: needsSavedDeviceApproval = true
+        case .confirmOnAnotherDevice:
+            miniProgramBindings.invalidate()
+            needsSavedDeviceApproval = true
+            localInboxOpenTask?.cancel()
+            localInboxOpenTask = nil
         case .scan:
+            miniProgramBindings.invalidate()
             savedOnDevice = false
             phoneCredentialKnown = true
             needsSavedDeviceApproval = false
+            localInboxOpenTask?.cancel()
+            localInboxOpenTask = nil
         }
     }
 
@@ -1120,6 +1409,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             // Leaving the page, backgrounding or locking revokes the lease.
             guard current(owner, request), canAccessPairingData,
                   var latest = pairingWindow, latest.id == window.id else { return }
+            guard ContinuousClock.now < latest.loginUntil else {
+                retire(as: .failed(pairingIssue("expired"))); return
+            }
             guard permitsPairingWiFi(pairingLAN) else {
                 retire(as: .failed(issue("lan_configuration"))); return
             }
@@ -1144,9 +1436,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     latest.transportFailed(at: .now)
                     pairingWindow = latest
                 } else {
-                    if pairingUsesSavedDevice {
-                        connectionDiagnosticCode = "AUTH-DEVICE-POLL"
-                    }
+                    connectionDiagnosticCode = Self.diagnosticCode(reply.connectionDiagnosticCode)
+                        ?? (pairingUsesSavedDevice ? "AUTH-DEVICE-POLL" : "AUTH-QR-POLL")
                     retire(as: .failed(pairingIssue(reply.error)))
                 }
                 return
@@ -1158,8 +1449,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             pairingLANStatus = reply.lanState
             switch state {
             case .waiting: phase = .waiting
-            case .scanned: qr = nil; phase = .scanned
-            case .approved: qr = nil; phase = .approved
+            case .scanned:
+                if phase != .scanned, !advanceOperation(.scanned) { return }
+                qr = nil; phase = .scanned
+            case .approved:
+                guard advanceOperation(.verifying) else { return }
+                qr = nil; phase = .approved
             }
         } catch {
             if current(owner, request), canAccessPairingData, pairingWindow?.id == window.id {
@@ -1184,7 +1479,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     func cancelPairingIfActive() {
         switch phase {
-        case .requesting, .waiting, .scanned, .approved, .finishing: retire(as: .idle)
+        case .resuming where explicitLoginID != nil:
+            retire(as: .idle, keepingMessageInbox: hasRetainedAuthorization)
+        case .requesting, .waiting, .scanned, .approved, .finishing:
+            retire(as: .idle, keepingMessageInbox: hasRetainedAuthorization)
         default: break
         }
     }
@@ -1200,6 +1498,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             return reject(issue("lan_configuration"))
         }
         guard window.secondsLeft() > 0 else { return reject(pairingIssue("expired")) }
+        guard advanceOperation(.verifying) else { return .interrupted }
         let request = lease
         pairingWindow = nil
         pairingStartedOnPhone = false
@@ -1229,7 +1528,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 return reject(pairingIssue(error), accountHint: error == "account_mismatch" && isPhoneDirectSetup ? hint : nil,
                               diagnostic: diagnostic)
             }
-            if pairingUsesSavedDevice {
+            if pairingUsesSavedDevice || reply.savedLoginUpdated == true {
+                // Rust has already replaced the verified record under its
+                // compare-and-swap guard. Never issue a second unguarded save.
                 needsSavedDeviceApproval = false
                 pairingUsesSavedDevice = false
                 savedOnDevice = true
@@ -1242,6 +1543,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     vaultMessage = AppLanguage.text("未能保存本机授权")
                 }
             }
+            renewalEvidence = SessionRenewalEvidence() // fresh interactive authorization
             guard try await openConnectedInbox(owner, request: request, opening: .finishing) else { return .interrupted }
             // Opening the verified inbox does not wait for a potentially
             // long first history sync. Keep that work fenced to this owner.
@@ -1267,7 +1569,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
-    func resume(userInitiated: Bool = false) async {
+    func resume() async {
+        await resume(userInitiated: false, budget: NativeLoginBudget())
+    }
+
+    private func resume(userInitiated: Bool, budget: NativeLoginBudget) async {
         if userInitiated {
             needsSavedDeviceApproval = false
         }
@@ -1283,6 +1589,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             vaultMessage = AppLanguage.text("暂时无法核对退出记录，请稍后重试")
             return
         }
+        if !userInitiated, !startOperation(budget.operation, stage: .restore) { return }
         retainingMessageInboxForReconnect = canDisplayInboxDuringRestore && accountStore?.hasOpenLiveInbox == true
         phase = .resuming
         vaultMessage = nil
@@ -1295,18 +1602,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         do {
             guard let owner = try await newFreshNativeLink(lease: request, expectedPhase: .resuming) else { return }
             link = owner
-            var attempt = 0
             let input: [String: Any] = ["action": "resume", "cursor": accountStore?.snapshot.cursor ?? []]
-            var reply = try await owner.call(input)
-            while isPhoneDirectSetup, current(owner, request), appInForeground,
-                  canAccessPairingData, directNetworkAvailable != false, !Task.isCancelled,
-                  let delay = DirectRestorePolicy.retryDelay(after: attempt, error: reply.error) {
-                try await Task.sleep(for: delay)
-                guard current(owner, request), appInForeground, canAccessPairingData,
-                      directNetworkAvailable != false, !Task.isCancelled else { break }
-                attempt += 1
-                reply = try await owner.call(input)
-            }
+            guard let reply = try await loginCall(input, owner: owner, lease: request, budget: budget) else { return }
             guard current(owner, request) else { return }
             guard appInForeground, canAccessPairingData, !Task.isCancelled else {
                 retire(as: .idle, keepingMessageInbox: true)
@@ -1314,20 +1611,22 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             }
             guard reply.kind == "connected", reply.account == account else {
                 applyRestoreRecovery(reply.error)
-                if DirectRestorePolicy.shouldContinueLogin(error: reply.error, phoneDirect: isPhoneDirectSetup,
-                                                           userInitiated: userInitiated),
-                   offersSavedDeviceApproval, directNetworkAvailable != false, !vaultBusy {
-                    // The bridge returned the same owner to Ready after a
-                    // verified renewal rejection. Do not open another lease or QR.
-                    await beginSavedDeviceApproval(owner, lease: request)
+                switch DirectRestorePolicy.loginContinuation(error: reply.error, phoneDirect: isPhoneDirectSetup,
+                                                             userInitiated: userInitiated) {
+                case .confirmOnAnotherDevice where offersSavedDeviceApproval && directNetworkAvailable != false && !vaultBusy:
+                    await beginSavedDeviceApproval(owner, lease: request, budget: budget)
                     return
+                case .scan:
+                    await requestQR(owner, lease: request, budget: budget, fallback: true)
+                    return
+                default: break
                 }
                 connectionDiagnosticCode = Self.diagnosticCode(reply.connectionDiagnosticCode) ?? "AUTH-RESTORE-RESPONSE"
                 let transient = reply.kind != "connected" &&
                     ["rejected", "transport_unavailable"].contains(reply.error ?? "")
                 let detail = transient ?
                     AppLanguage.text("暂时无法恢复连接，已保留本机授权，请稍后重试") : issue(reply.error)
-                retire(as: .failed(detail), keepingMessageInbox: transient)
+                retire(as: .failed(detail), keepingMessageInbox: transient || hasRetainedAuthorization)
                 return
             }
             needsSavedDeviceApproval = false
@@ -1349,6 +1648,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             current(owner, request) && phase == opening && appInForeground && canAccessPairingData && !Task.isCancelled
         }
         guard permitted() else { return false }
+        if accountStore == nil, let pending = localInboxOpenTask {
+            if let opened = await pending.value, accountStore == nil {
+                accountStore = opened
+            }
+        }
+        guard permitted() else { return false }
         if accountStore == nil {
             let database = try SQLiteInbox.appSupport(for: account)
             guard let opened = await DemoStore.openLiveInbox(account: account, disk: database.legacy,
@@ -1363,10 +1668,16 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     private func publishConnectedInbox() {
+        finishOperation(.connected)
         inbox = accountStore
+        #if os(iOS)
+        if let inbox { applyMomentNoticeReads(in: inbox) }
+        #endif
         retainingMessageInboxForReconnect = false
         _ = inbox?.settlePendingVoices()
         directSyncUnreachable = false
+        explicitLoginID = nil
+        explicitLoginUntil = nil
         phase = .connected
         reportInterruptedCallIfNeeded()
         mediaSessionBudget = 64 * MediaDownloadPolicy.mib
@@ -1374,6 +1685,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     func readRememberedLogin() async {
+        if loginJournal == nil, canAccessPairingData,
+           let record = try? operationJournal().recover() {
+            interruptedLogin = record.outcome == .interrupted
+        }
         _ = await changeRememberedLogin(action: "saved_status")
     }
 
@@ -1430,12 +1745,19 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         return pending
     }
 
+    func finishFailedDiscovery() {
+        guard phoneDiscovery else { return }
+        finishOperation(.failed)
+        close()
+    }
+
     func finishPhoneDiscovery(replacing current: NativeWorkspace?, permitted: () -> Bool) async throws -> NativeWorkspace {
         guard phoneDiscovery, appInForeground, canAccessPairingData, permitted(), !Task.isCancelled,
               phase == .approved, !checking, let owner = link, let window = pairingWindow,
               let installation, window.secondsLeft() > 0, permitsPairingWiFi(pairingLAN) else {
             throw DirectPhoneProfile.Issue.storageChanged
         }
+        guard advanceOperation(.verifying) else { throw DirectPhoneProfile.Issue.storageChanged }
         let request = lease
         phase = .finishing
         pairingWindow = nil
@@ -1491,6 +1813,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             owner.forgetUnpublishedDiscovery()
             throw error
         }
+        finishOperation(.connected)
         link = nil // Ownership transfers to the verified account, not a new login.
         workspace.savedOnDevice = true
         workspace.phoneCredentialKnown = true
@@ -1654,6 +1977,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard let owner = link, canAccessPairingData, receptionGeneration != 0, !Task.isCancelled else { return .notSubmitted }
         let generation = receptionGeneration
         let draft: [String: Any] = ["account": account, "source": review.source, "recipient": review.recipient,
+            "copy_wecom_media": combined && items.contains(where: { $0.media != nil }),
             "operation": intent.delivery.operation, "created_at": intent.delivery.createdAt,
             "title": combined ? review.title : "转发", "items": items.map(\.wire)]
         return await submitForwardControl(action:combined ? "send_combined_forward" : (card == .record ? "send_saved_record_forward" : (card == .rich ? "send_saved_rich_forward" : "send_saved_card_forward")),
@@ -1670,6 +1994,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             switch reply.kind {
             case "combined_forward_accepted":
                 guard let id = reply.serverID, TextDelivery.validServerID(id) else { return .needsReview }
+                if (action == "send_combined_forward" || action == "send_saved_record_forward"),
+                   let digest = reply.historyDigest, AttachedFile.validDigest(digest) {
+                    return .acceptedHistory(id, digest)
+                }
                 return .accepted(id)
             case "combined_forward_rejected": return .rejected
             case "combined_forward_not_submitted": return .notSubmitted
@@ -1704,6 +2032,34 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     func logoutSelection() -> UUID? { canLogout ? lease : nil }
 
+    func localLogout(confirmedAccount: String, selection: UUID) {
+        guard confirmedAccount == account, selection == lease, canLogout else { return }
+        inhibitRestoration()
+    }
+
+    private func inhibitRestoration() {
+        #if os(iOS)
+        cancelAutomaticForegroundRestore()
+        directRestorePaused = true
+        #endif
+        do {
+            logoutRecord = try logoutJournal().signOutLocally(retained: savedOnDevice)
+            savedOnDevice = false
+            phoneCredentialKnown = true
+            needsSavedDeviceApproval = false
+            localInboxOpenTask?.cancel()
+            localInboxOpenTask = nil
+            miniProgramBindings.invalidate()
+            retire(as: .idle)
+        } catch {
+            vaultMessage = AppLanguage.text("无法保存退出记录，未向微信发送请求")
+            if phase == .resuming {
+                needsSavedDeviceApproval = true
+                retire(as: .failed(AppLanguage.text("登录记录已改变，请重新登录。")))
+            }
+        }
+    }
+
     func logout(confirmedAccount: String, selection: UUID) async {
         guard confirmedAccount == account, selection == lease, canLogout, let owner = link else { return }
         let journal: AccountLogoutJournal
@@ -1720,6 +2076,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         #if os(iOS)
         cancelAutomaticForegroundRestore()
         #endif
+        localInboxOpenTask?.cancel()
+        localInboxOpenTask = nil
         let request = lease
         logoutRecord = intent
         savedOnDevice = false
@@ -1785,11 +2143,14 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 savedOnDevice = true
                 if freshlyPaired { needsSavedDeviceApproval = false }
                 phoneCredentialKnown = true
+                ensureLocalInboxOpen()
                 return true
             case "not_saved":
                 needsSavedDeviceApproval = false
                 savedOnDevice = false
                 phoneCredentialKnown = true
+                localInboxOpenTask?.cancel()
+                localInboxOpenTask = nil
                 if let blocked, action == "forget" {
                     let record = try journal.markCredentialsCleared(for: blocked)
                     logoutRecord = record ?? blocked
@@ -1823,7 +2184,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             return
         }
         if let id = backgroundPictureInPictureCallID, voiceDisplay?.id == id,
-           UIApplication.shared.isProtectedDataAvailable, systemPictureInPicture?.hasSystemWindow == true {
+           UIApplication.shared.isProtectedDataAvailable,
+           systemPictureInPicture?.hasSystemWindow == true || voiceDisplay?.video == false {
             return
         }
         if isPhoneDirectSetup, phase == .connected, UIApplication.shared.isProtectedDataAvailable,
@@ -2012,6 +2374,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     passivePhoneReceive = false
                     backgroundReceiveSince = nil
                     catchUpOnReusedLinkAt = .now
+                    if let owner = link {
+                        restoreMiniProgramPackages(owner, request: lease, generation: receptionGeneration)
+                    }
                     activateForeground()
                     receptionWake?.signal()
                 } else {
@@ -2021,7 +2386,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 return
             }
             #if os(iOS)
-            if backgroundPictureInPictureCallID != nil {
+            if backgroundPictureInPictureCallID != nil, voiceDisplay?.video == true {
                 callVideoReceiver?.clearInline()
                 callHasPicture = false
                 resumeInlineVideo = true
@@ -2047,14 +2412,14 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             if wasRestoring { retire(as: .idle, keepingMessageInbox: true); return }
             #endif
             stopMediaMonitor()
-            resetAutomaticMedia()
+            pauseAutomaticMediaForBackground()
             if !suspendingScene || !canSuspendDisplayedPairing {
                 cancelPairingIfActive()
             }
             if phase == .loggingOut { retire(as: .idle) }
             else {
                 #if os(iOS)
-                if suspendForPictureInPicture() { return }
+                if suspendingScene, suspendForCallMedia() { return }
                 if suspendingScene, isPhoneDirectSetup, phase == .connected, canAccessPairingData,
                    logoutRecord == nil, !vaultBusy, activeScopedSends == 0, !workingContactEdit,
                    diskFileSignal == nil, voiceDisplay == nil, receptionTask != nil,
@@ -2077,34 +2442,92 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
+    func ensureLocalInboxOpen() {
+        guard accountStore == nil, localInboxOpenTask == nil, hasRetainedAuthorization,
+              let database = try? SQLiteInbox.appSupport(for: account) else { return }
+        let targetAccount = account
+        localInboxOpenTask = Task { [weak self] in
+            let opened = await DemoStore.openLiveInbox(
+                account: targetAccount,
+                disk: database.legacy,
+                sqlite: database,
+                permitted: { [weak self] in
+                    guard let self else { return false }
+                    return self.hasRetainedAuthorization && !Task.isCancelled
+                }
+            )
+            guard let self else { return nil }
+            self.localInboxOpenTask = nil
+            if let opened, self.accountStore == nil, self.hasRetainedAuthorization {
+                self.accountStore = opened
+            }
+            return opened
+        }
+    }
+
     private func activateForeground(catchUpOnReturn: Bool = false) {
+        ensureLocalInboxOpen()
+        if accountStore?.snapshot.account == account { accountStore?.resumeMediaCleanup() }
         setupMediaMonitor()
+        startAutomaticMediaIfAllowed()
         startForegroundReception(catchUpOnReturn: catchUpOnReturn)
         #if os(iOS)
         monitorDirectPath()
-        directRenewedAfterSessionRejection = false
         foregroundReturnRestore.foreground()
         startAutomaticForegroundRestoreIfReady()
         #endif
     }
 
-    func endRejectedConnection(_ error: String?) {
+    func endRejectedConnection(_ error: String?, source: String = #function) {
+        if error == "account_mismatch" { miniProgramBindings.invalidate() }
         #if os(iOS)
         if isPhoneDirectSetup, error == "approval_required", savedOnDevice, logoutRecord == nil {
-            // A rejected live session doesn't prove that the separately
-            // saved renewal credential is invalid. Try that credential once
-            // per outage; a rejected renewal can still use remembered-device approval.
-            if !directRenewedAfterSessionRejection {
-                directRenewedAfterSessionRejection = true
-                foregroundReturnRestore.foreground()
-                retire(as: .failed(AppLanguage.text("正在重连")), keepingMessageInbox: true)
-            } else {
-                retire(as: .failed(AppLanguage.text("微信会话暂不可用，已保留本机授权")), keepingMessageInbox: true)
+            guard phase == .connected, let owner = link, appInForeground, canAccessPairingData else { return }
+            guard renewalEvidence.claim(source) else {
+                // The same service rejected a renewed authorization before
+                // proving it usable. No additional request and no remote logout.
+                inhibitRestoration()
+                return
+            }
+            guard startOperation(UUID(), stage: .renewal) else {
+                _ = renewalEvidence.resolve(nil, source: source)
+                retire(as: .failed(AppLanguage.text("登录记录已改变，请重新登录。")))
+                return
+            }
+            let ticket = lease
+            phase = .resuming
+            stopForegroundReception()
+            Task { [weak self, owner] in
+                guard let self, self.current(owner, ticket), self.phase == .resuming else { return }
+                let reply = try? await owner.call(["action": "renew_rejected", "account": self.account])
+                guard self.current(owner, ticket), self.phase == .resuming else { return }
+                let result = reply?.kind == "renewal" && reply?.account == self.account ? reply?.renewalResult : nil
+                switch result {
+                case "accepted": self.connectionDiagnosticCode = nil
+                case "unchanged": self.connectionDiagnosticCode = "AUTH-RENEW-UNCHANGED"
+                case "rejected": self.connectionDiagnosticCode = "AUTH-RENEW-REJECTED"
+                case "failed": self.connectionDiagnosticCode = "AUTH-RENEW-FAILED"
+                case "stale": self.connectionDiagnosticCode = "AUTH-RENEW-STALE"
+                case "not_submitted": self.connectionDiagnosticCode = "AUTH-RENEW-NOT-SUBMITTED"
+                default: self.connectionDiagnosticCode = "AUTH-RENEW-UNCONFIRMED"
+                }
+                switch self.renewalEvidence.resolve(result, source: source) {
+                case .reconnect:
+                    self.finishOperation(.renewed)
+                    self.foregroundReturnRestore.foreground()
+                    self.retire(as: .failed(AppLanguage.text("正在重连")), keepingMessageInbox: true)
+                case .requireLogin:
+                    self.finishOperation(result == "rejected" ? .rejected : (result == "unchanged" ? .unchanged : .failed))
+                    self.inhibitRestoration()
+                case .stop:
+                    self.finishOperation(result == "stale" ? .stale : .notSubmitted)
+                    self.retire(as: .failed(AppLanguage.text("微信会话暂不可用，已保留本机授权")), keepingMessageInbox: true)
+                }
             }
             return
         }
         #endif
-        retire(as: .failed(issue(error)))
+        retire(as: .failed(issue(error)), keepingMessageInbox: hasRetainedAuthorization)
     }
 
     func canSelectArchive(in store: DemoStore) -> Bool {
@@ -2125,11 +2548,14 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
-    func acceptsRead(_ reply: NativeReply, owner: NativeLink, request: UUID) -> Bool {
+    func acceptsRead(_ reply: NativeReply, owner: NativeLink, request: UUID, source: String = #function) -> Bool {
         guard current(owner, request), phase == .connected, !Task.isCancelled else { return false }
         if reply.error == "approval_required" || reply.error == "account_mismatch" {
-            endRejectedConnection(reply.error)
+            endRejectedConnection(reply.error, source: source)
             return false
+        }
+        if reply.error == nil, reply.account == nil || reply.account == account {
+            renewalEvidence.accepted(source)
         }
         return true
     }
@@ -2152,8 +2578,15 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     func retire(as next: NativeConnectionPhase, keepingMessageInbox: Bool = false) {
+        if loginJournal != nil {
+            switch next {
+            case .failed(let reason): finishOperation(reason == pairingIssue("expired") ? .expired : .failed)
+            default: finishOperation(.cancelled)
+            }
+        }
         retainingMessageInboxForReconnect = keepingMessageInbox && canDisplayInboxDuringRestore &&
             accountStore?.hasOpenLiveInbox == true
+        if !retainingMessageInboxForReconnect { miniProgramBindings.invalidate() }
         #if os(iOS)
         parkedSessionLease = nil
         #endif
@@ -2172,6 +2605,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         lastLockedHintNoticeAt = nil
         #endif
         stopForegroundReception()
+        contactProfileBackfillTask?.cancel()
+        contactProfileBackfillTask = nil
+        resetRemoteTyping()
         refreshedStickerLibrary = nil
         lease = UUID()
         ownNickname = nil
@@ -2188,6 +2624,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         forgetThreadPreferenceSelection()
         qr = nil
         pairingWindow = nil
+        explicitLoginID = nil
+        explicitLoginUntil = nil
         pairingUsesSavedDevice = false
         pairingStartedOnPhone = false
         pairingLAN = nil
@@ -2207,6 +2645,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         Task { [weak self, owner] in
             await owner.drain()
             guard let self, self.phase == .closing, self.lease == closingLease else { return }
+            if self.retainingMessageInboxForReconnect {
+                await self.miniProgramBindings.suspend(owner) { await owner.takeMiniProgram($0) }
+            }
+            guard self.phase == .closing, self.lease == closingLease else { return }
             self.phase = next
             #if os(iOS)
             self.startAutomaticForegroundRestoreIfReady()
@@ -2295,35 +2737,59 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         return noteReply
     }
 
-    func redPacketCheck(peer: String, messageID: String, packet: Data) async throws -> (key: String, reply: PaymentServiceReply) {
-        try await callPaymentRPC([
-            "action": "red_packet_check",
-            "generation": receptionGeneration,
-            "peer": peer,
-            "message_id": messageID,
-            "packet": packet.base64EncodedString(),
+    func redPacket(_ action: RedPacketAction, message: ChatMessage, store: DemoStore) async throws -> RedPacketReply {
+        guard !Task.isCancelled else { throw CancellationError() }
+        guard phase == .connected else {
+            throw hasRetainedAuthorization ? RedPacketProblem.offline : RedPacketProblem.signedOut
+        }
+        guard appInForeground, canAccessPairingData, let owner = link,
+              receptionGeneration != 0, messageInboxForDisplay === store else { throw RedPacketProblem.offline }
+        guard let key = message.applicationMessage?.paymentKey, PaymentUpdate.validKey(key),
+              let packet = message.applicationMessage?.paymentCard?.protectedPacket,
+              store.matchesRedPacket(message, key: key, packet: packet) else { throw RedPacketProblem.unsupported }
+        let request = lease
+        let generation = receptionGeneration
+        let journal = RedPacketOpenJournal(directory: URL.applicationSupportDirectory
+            .appendingPathComponent("RedPacketClaims", isDirectory: true))
+        let opening: Bool
+        if case .open = action {
+            try journal.reserve(key)
+            opening = true
+        } else {
+            opening = false
+        }
+        let reply = try await owner.call([
+            "action": "red_packet", "generation": generation, "account": account,
+            "peer": message.threadID, "message_id": message.id, "payment_key": key,
+            "packet": packet.base64EncodedString(), "command": action.command
         ])
-    }
-
-    func redPacketOpen(peer: String, messageID: String, packet: Data, timingIdentifier: String) async throws -> (key: String, reply: PaymentServiceReply) {
-        try await callPaymentRPC([
-            "action": "red_packet_open",
-            "generation": receptionGeneration,
-            "peer": peer,
-            "message_id": messageID,
-            "packet": packet.base64EncodedString(),
-            "timing_identifier": timingIdentifier,
-        ])
-    }
-
-    func redPacketDetail(peer: String, messageID: String, packet: Data) async throws -> (key: String, reply: PaymentServiceReply) {
-        try await callPaymentRPC([
-            "action": "red_packet_detail",
-            "generation": receptionGeneration,
-            "peer": peer,
-            "message_id": messageID,
-            "packet": packet.base64EncodedString(),
-        ])
+        guard current(owner, request), !Task.isCancelled else { throw NativeIssue.unavailable }
+        let accepted = acceptsRead(reply, owner: owner, request: request)
+        if reply.error == "approval_required" || reply.error == "account_mismatch" {
+            throw RedPacketProblem.signedOut
+        }
+        guard accepted, appInForeground, generation == receptionGeneration,
+              messageInboxForDisplay === store, store.matchesRedPacket(message, key: key, packet: packet)
+        else { throw NativeIssue.unavailable }
+        if let error = reply.error {
+            let problem = RedPacketProblem(serviceError: error)
+            // Once handed off, never offer a retry for an ambiguous write.
+            if opening && problem != .signedOut { throw NativeIssue.invalidReply }
+            throw problem
+        }
+        guard reply.kind == "payment_reply", reply.account == account, reply.paymentKey == key,
+              var result = reply.redPacketReply else { throw NativeIssue.invalidReply }
+        switch result.outcome {
+        case .opened, .settled:
+            journal.resolve(key)
+        case .refused, .realName, .intercepted, .phone, .notSubmitted, .unavailable:
+            if opening { journal.resolve(key) }
+        case .available, .unknown, .detail: break
+        }
+        if journal.pending(key), result.outcome != .detail {
+            result.outcome = .unknown
+        }
+        return result
     }
 
     func transferQuery(peer: String, messageID: String, packet: Data, signingKey: String?) async throws -> (key: String, reply: PaymentServiceReply) {
@@ -2424,72 +2890,67 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     @MainActor
+    func applyMomentNoticeReads(in store: DemoStore) {
+        guard inbox === store, store.snapshot.account == account,
+              !account.isEmpty, momentsFeed.account == account else { return }
+        let checkpoint = store.snapshot
+        guard checkpoint.momentReadThrough != nil || checkpoint.momentReadReset != nil else { return }
+        var current = momentsFeed.interactionsState
+        guard current.reconcileRead(through: checkpoint.momentReadThrough, reset: checkpoint.momentReadReset) else { return }
+        if MomentsInteractionsLedger(account: account).write(current) { momentsFeed.interactionsState = current }
+    }
+
+    @MainActor
     func syncMomentsInteractionsInBackground(notify: Bool) async {
         let owner = account
-        guard !syncingMomentsInteractions, phase == .connected, !owner.isEmpty,
+        guard phase == .connected, !owner.isEmpty, let inbox, let link, inbox.hasOpenLiveInbox,
               appInForeground || passivePhoneReceive, canAccessPairingData else { return }
+        guard !syncingMomentsInteractions, !syncing, !updatingOpenIMContacts, !inbox.moreMessagesPending else {
+            momentsSyncHinted = true
+            return
+        }
         syncingMomentsInteractions = true
         defer { syncingMomentsInteractions = false }
-
-        if momentsFeed.account != owner {
-            momentsFeed.reset(for: owner)
+        if momentsFeed.account != owner { momentsFeed.reset(for: owner) }
+        let request = lease, generation = receptionGeneration, prior = inbox.snapshot.cursor
+        let hadSyncKey = !momentsFeed.interactionsState.syncKey.isEmpty
+        let reply: MomentsSyncReply
+        do {
+            // Exactly one 214 read per trigger; its continuation is not a page request.
+            reply = try await syncMomentsInteractions(keyBase64: Data(prior).base64EncodedString())
+        } catch {
+            guard owner == account, request == lease, generation == receptionGeneration else { return }
+            momentsFeed.lastMomentsSyncError = (error as? MomentsReadFailure)?.message ?? error.localizedDescription
+            return
         }
-        let storeLedger = MomentsInteractionsLedger(account: owner)
-        var current = storeLedger.read()
-        let hadSyncKey = !current.syncKey.isEmpty
-        var existingIds = Set(current.interactions.map(\.id))
-        var nextKey = current.syncKey
-        var newlyAdded: [MomentInteraction] = []
-        var updatedMoments: MomentsSnapshot?
-        var syncError: String?
-
-        for _ in 0..<4 {
-            guard phase == .connected, owner == account,
-                  appInForeground || passivePhoneReceive else { break }
-            do {
-                let reply = try await syncMomentsInteractions(keyBase64: nextKey)
-                syncError = nil
-                if let feed = reply.moments, feed.account == owner, feed.valid {
-                    updatedMoments = feed
-                }
-                for item in reply.interactions where !existingIds.contains(item.id) {
-                    existingIds.insert(item.id)
-                    newlyAdded.append(item)
-                    if item.fromUsername != owner {
-                        current.unreadIds.insert(item.id)
-                    }
-                }
-                nextKey = reply.nextKey
-                if !reply.hasMore { break }
-            } catch let failure as MomentsReadFailure {
-                syncError = failure.message
-                break
-            } catch {
-                syncError = error.localizedDescription
-                break
-            }
+        guard owner == account, request == lease, generation == receptionGeneration, self.inbox === inbox,
+              momentsFeed.account == owner, !Task.isCancelled, inbox.snapshot.cursor == prior,
+              !inbox.moreMessagesPending, let key = Data(base64Encoded: reply.nextKey), key.count <= 4096,
+              !key.isEmpty || prior.isEmpty else { return }
+        if let feed = reply.moments {
+            guard feed.account == owner, feed.valid else { return }
         }
-        guard owner == account else { return }
-        momentsFeed.lastMomentsSyncError = syncError
-        if let updatedMoments {
-            let retained = momentsFeed.retainingHistory(updatedMoments)
-            momentsFeed.snapshot = retained
+        // Reconcile against the latest local read boundary, not the pre-flight copy.
+        var current = momentsFeed.interactionsState
+        let newlyAdded = current.mergeSync(reply.interactions, owner: owner)
+        current.syncKey = reply.nextKey // legacy ledger metadata only, never a request cursor
+        current.reconcileRead(through: inbox.snapshot.momentReadThrough, reset: inbox.snapshot.momentReadReset)
+        guard inbox.commitMomentsCursor(from: prior, to: Array(key), interactions: current) else {
+            momentsFeed.lastMomentsSyncError = AppLanguage.text("朋友圈互动及同步进度未保存，稍后重试。")
+            return
         }
-        if !newlyAdded.isEmpty || nextKey != current.syncKey {
-            let sortedNew = newlyAdded.sorted { $0.createdAt > $1.createdAt }
-            current.interactions = Array((sortedNew + current.interactions).prefix(300))
-            current.syncKey = nextKey
-            storeLedger.write(current)
-            momentsFeed.interactionsState = current
-        }
-        if let updatedMoments {
+        momentsFeed.interactionsState = current
+        if let feed = reply.moments { momentsFeed.snapshot = momentsFeed.retainingHistory(feed) }
+        link.updatePushCursor(inbox.snapshot.cursor, generation: generation)
+        momentsFeed.lastMomentsSyncError = nil
+        if let updatedMoments = reply.moments {
             reconcileMomentsFeedInteractions(updatedMoments.posts, notify: notify)
         }
         #if os(iOS)
         if notify {
             let cutoff = UInt32(max(0, Int(Date().timeIntervalSince1970) - 900))
             let alertable = newlyAdded.filter {
-                $0.fromUsername != owner && (hadSyncKey || $0.createdAt >= cutoff)
+                current.unreadIds.contains($0.id) && $0.fromUsername != owner && (hadSyncKey || $0.createdAt >= cutoff)
             }
             if !alertable.isEmpty {
                 deliverMomentsInteractionNotice(alertable)
@@ -2506,9 +2967,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             momentsFeed.reset(for: owner)
         }
         let storeLedger = MomentsInteractionsLedger(account: owner)
-        var current = storeLedger.read()
+        var current = momentsFeed.interactionsState
         var existingIds = Set(current.interactions.map(\.id))
         var newlyObserved: [MomentInteraction] = []
+        let previousBaseline = current.knownTimelineInteractionIds
         let initialized = current.timelineBaselineInitialized
 
         for post in posts where post.remoteDeleted != true && post.deleteAccepted != true {
@@ -2517,7 +2979,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     let tlID = "tl-like-\(post.id)-\(person.username)"
                     if current.knownTimelineInteractionIds.insert(tlID).inserted && initialized && !existingIds.contains(tlID) {
                         let dupFromSync = current.interactions.contains {
-                            $0.postId == post.id && $0.kind == 1 && $0.fromUsername == person.username
+                            $0.postId == post.id && $0.action == .like && $0.fromUsername == person.username
                         }
                         if !dupFromSync {
                             existingIds.insert(tlID)
@@ -2542,12 +3004,21 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             for comment in post.comments where comment.username != owner {
                 let involvesMe = post.publisher == owner || comment.replyUsername == owner
                 guard involvesMe else { continue }
-                let cid = comment.id.map(String.init) ?? "\(comment.createdAt)"
+                let legacyID = comment.id.map(String.init) ?? String(comment.createdAt)
+                let cid = comment.id2.map { "wide-\($0)" } ?? legacyID
                 let tlID = "tl-cmt-\(post.id)-\(cid)-\(comment.username)"
+                // Migrate the old baseline without alerting again on historical comments.
+                if comment.id2 != nil,
+                   current.knownTimelineInteractionIds.remove("tl-cmt-\(post.id)-\(legacyID)-\(comment.username)") != nil {
+                    current.knownTimelineInteractionIds.insert(tlID)
+                    continue
+                }
                 if current.knownTimelineInteractionIds.insert(tlID).inserted && initialized && !existingIds.contains(tlID) {
                     let dupFromSync = current.interactions.contains {
-                        $0.postId == post.id && $0.kind == 2 && $0.fromUsername == comment.username &&
-                        ((comment.id != nil && $0.commentId == comment.id) || ($0.createdAt == comment.createdAt && $0.content == comment.content))
+                        guard $0.postId == post.id, $0.action == .comment, $0.fromUsername == comment.username else { return false }
+                        if let wide = comment.id2, let seen = $0.commentId2 { return seen == wide }
+                        if let id = comment.id, let seen = $0.commentId { return seen == id }
+                        return $0.createdAt == comment.createdAt && $0.content == comment.content
                     }
                     if !dupFromSync {
                         existingIds.insert(tlID)
@@ -2563,7 +3034,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                             createdAt: comment.createdAt,
                             commentId: comment.id,
                             replyCommentId: comment.replyCommentId,
-                            refContent: nil
+                            refContent: nil,
+                            commentId2: comment.id2,
+                            replyCommentId2: comment.replyCommentId2
                         ))
                     }
                 }
@@ -2572,24 +3045,95 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
         if !initialized {
             current.timelineBaselineInitialized = true
-            storeLedger.write(current)
+            guard storeLedger.write(current) else { return }
             momentsFeed.interactionsState = current
             return
         }
 
-        guard !newlyObserved.isEmpty else { return }
+        guard !newlyObserved.isEmpty else {
+            if current.knownTimelineInteractionIds != previousBaseline, storeLedger.write(current) {
+                momentsFeed.interactionsState = current
+            }
+            return
+        }
         for item in newlyObserved {
             current.unreadIds.insert(item.id)
         }
         let sortedNew = newlyObserved.sorted { $0.createdAt > $1.createdAt }
         current.interactions = Array((sortedNew + current.interactions).prefix(300))
-        storeLedger.write(current)
+        current.reconcileRead(through: inbox?.snapshot.momentReadThrough, reset: inbox?.snapshot.momentReadReset)
+        current.unreadIds.formIntersection(current.interactions.map(\.id))
+        guard storeLedger.write(current) else { return }
         momentsFeed.interactionsState = current
         #if os(iOS)
         if notify {
-            deliverMomentsInteractionNotice(sortedNew)
+            deliverMomentsInteractionNotice(sortedNew.filter { current.unreadIds.contains($0.id) })
         }
         #endif
+    }
+
+    func sendTypingIndicator(threadID: String, active: Bool, mode: TypingIndicatorMode) {
+        guard phase == .connected, appInForeground, let owner = link, receptionGeneration != 0 else { return }
+        guard isTypingSupportedThread(threadID, ownUsername: account) else { return }
+        let generation = receptionGeneration
+        Task {
+            _ = try? await owner.callForwarded([
+                "action": "send_typing",
+                "generation": generation,
+                "thread_id": threadID,
+                "active": active,
+                "mode": mode.rawValue
+            ])
+        }
+    }
+
+    func remoteTypingMode(for threadID: String) -> TypingIndicatorMode? {
+        _ = remoteTypingVersion
+        return remoteTyping.activeMode(for: threadID)
+    }
+
+    func applyRemoteTyping(_ events: [InboundTypingEvent]) {
+        guard !events.isEmpty else { return }
+        remoteTyping.apply(events)
+        remoteTypingVersion &+= 1
+        scheduleRemoteTypingExpiry()
+    }
+
+    func clearRemoteTyping(for threadID: String) {
+        guard remoteTyping.activeMode(for: threadID) != nil else { return }
+        remoteTyping.clear(threadID: threadID)
+        remoteTypingVersion &+= 1
+        scheduleRemoteTypingExpiry()
+    }
+
+    func resetRemoteTyping() {
+        remoteTypingExpiry?.cancel()
+        remoteTypingExpiry = nil
+        remoteTyping.clearAll()
+        remoteTypingVersion &+= 1
+    }
+
+    private func scheduleRemoteTypingExpiry() {
+        remoteTypingExpiry?.cancel()
+        remoteTypingExpiry = nil
+        guard let next = remoteTyping.nextExpiry() else { return }
+        remoteTypingExpiry = Task { @MainActor [weak self] in
+            do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
+            guard let self else { return }
+            self.remoteTyping.prune()
+            self.remoteTypingVersion &+= 1
+            self.scheduleRemoteTypingExpiry()
+        }
+    }
+
+    func loadCallDropDiagnostics() async -> [String: Int] {
+        guard phase == .connected, let owner = link, receptionGeneration != 0 else { return [:] }
+        let generation = receptionGeneration
+        guard let reply = try? await owner.callForwarded([
+            "action": "call_diagnostics",
+            "generation": generation
+        ]), reply.kind == "call_diagnostics" else { return [:] }
+        return reply.callDropped ?? [:]
     }
 
     func issue(_ code: String?) -> String {
@@ -2610,6 +3154,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         case "rejected": AppLanguage.text("微信未完成本次授权，请重新扫码")
         case "lan_configuration": AppLanguage.text("Wi-Fi 地址变更或不可用，请重新核对扫码设备地址")
         case "lan_confirmation_failed": AppLanguage.text("局域网确认未完成，请核对 Wi-Fi 和扫码设备地址后重新扫码")
+        case "login_poll_failed": AppLanguage.text("无法核对登录状态，本次登录已停止。请重新发起登录。")
+        case "invalid_configuration": AppLanguage.text("登录选项无效，请检查后重试。")
+        case "needs_login": AppLanguage.text("没有可用的设备授权。请改用扫码登录，或允许自动回退到扫码。")
         case "expired": AppLanguage.text("授权已过期")
         case "qr_refresh_failed": AppLanguage.text("未能换码，请重新发起扫码授权")
         case "vault_missing": AppLanguage.text("本机没有可恢复的授权，请扫码")

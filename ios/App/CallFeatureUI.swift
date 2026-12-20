@@ -4,10 +4,255 @@ import UIKit
 import PhotosUI
 import AVKit
 import AVFoundation
+import CallKit
 import ImageIO
 import QuickLook
 import UniformTypeIdentifiers
 import UserNotifications
+
+@MainActor
+@Observable
+final class LocalCallKitCoordinator: NSObject, CXProviderDelegate {
+    static let shared = LocalCallKitCoordinator()
+
+    private static let enabledDefaultsKey = "xm.callkit.enabled"
+
+    var enabled: Bool = UserDefaults.standard.object(forKey: enabledDefaultsKey) as? Bool ?? false {
+        didSet {
+            UserDefaults.standard.set(enabled, forKey: Self.enabledDefaultsKey)
+            if !enabled, let active = activeCallUUID {
+                reportEnded(uuid: active)
+            }
+        }
+    }
+
+    @ObservationIgnored var onAnswerCall: ((UUID) -> Void)?
+    @ObservationIgnored var onEndCall: ((UUID) -> Void)?
+    @ObservationIgnored var onSetMuted: ((UUID, Bool) -> Void)?
+    @ObservationIgnored var onAudioSessionActivated: ((AVAudioSession) -> Void)?
+
+    @ObservationIgnored private let provider: CXProvider
+    @ObservationIgnored private let callController = CXCallController()
+    @ObservationIgnored private(set) var activeCallUUID: UUID?
+    @ObservationIgnored private var outgoingCallUUIDs: Set<UUID> = []
+    @ObservationIgnored private var pendingAppAnswerUUIDs: Set<UUID> = []
+    @ObservationIgnored private var pendingAppEndUUIDs: Set<UUID> = []
+    @ObservationIgnored private var pendingAppMuteUUIDs: Set<UUID> = []
+
+    private override init() {
+        let config = CXProviderConfiguration()
+        config.supportsVideo = true
+        config.maximumCallGroups = 1
+        config.maximumCallsPerCallGroup = 1
+        config.supportedHandleTypes = [.generic]
+        config.includesCallsInRecents = false
+        self.provider = CXProvider(configuration: config)
+        super.init()
+        self.provider.setDelegate(self, queue: .main)
+    }
+
+    func reportIncomingCall(uuid: UUID, handle: String, displayName: String, hasVideo: Bool) {
+        guard enabled else { return }
+        if activeCallUUID == uuid { return }
+        if let existing = activeCallUUID {
+            reportEnded(uuid: existing)
+        }
+        let update = CXCallUpdate()
+        let safeHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        update.remoteHandle = CXHandle(type: .generic, value: safeHandle.isEmpty ? "wechat" : safeHandle)
+        let safeName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        update.localizedCallerName = safeName.isEmpty ? AppLanguage.text("微信来电") : safeName
+        update.hasVideo = hasVideo
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        update.supportsHolding = false
+        update.supportsDTMF = false
+        activeCallUUID = uuid
+        outgoingCallUUIDs.remove(uuid)
+        provider.reportNewIncomingCall(with: uuid, update: update) { [weak self] error in
+            guard error != nil else { return }
+            Task { @MainActor in
+                guard let self, self.activeCallUUID == uuid else { return }
+                self.activeCallUUID = nil
+            }
+        }
+    }
+
+    func reportOutgoingCall(uuid: UUID, handle: String, displayName: String, hasVideo: Bool) {
+        guard enabled else { return }
+        if activeCallUUID == uuid { return }
+        if let existing = activeCallUUID {
+            reportEnded(uuid: existing)
+        }
+        let safeHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handleValue = safeHandle.isEmpty ? "wechat" : safeHandle
+        let cxHandle = CXHandle(type: .generic, value: handleValue)
+        let safeName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = safeName.isEmpty ? handleValue : safeName
+        let startAction = CXStartCallAction(call: uuid, handle: cxHandle)
+        startAction.isVideo = hasVideo
+        startAction.contactIdentifier = resolvedName
+        activeCallUUID = uuid
+        outgoingCallUUIDs.insert(uuid)
+        callController.request(CXTransaction(action: startAction)) { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                if error != nil {
+                    if self.activeCallUUID == uuid {
+                        self.activeCallUUID = nil
+                    }
+                    self.outgoingCallUUIDs.remove(uuid)
+                    return
+                }
+                let update = CXCallUpdate()
+                update.remoteHandle = CXHandle(type: .generic, value: handleValue)
+                update.localizedCallerName = resolvedName
+                update.hasVideo = hasVideo
+                update.supportsGrouping = false
+                update.supportsUngrouping = false
+                update.supportsHolding = false
+                update.supportsDTMF = false
+                self.provider.reportCall(with: uuid, updated: update)
+                self.provider.reportOutgoingCall(with: uuid, startedConnectingAt: Date())
+            }
+        }
+    }
+
+    func reportConnected(uuid: UUID) {
+        guard enabled, activeCallUUID == uuid else { return }
+        if outgoingCallUUIDs.contains(uuid) {
+            provider.reportOutgoingCall(with: uuid, connectedAt: Date())
+        }
+    }
+
+    func reportEnded(uuid: UUID) {
+        outgoingCallUUIDs.remove(uuid)
+        pendingAppAnswerUUIDs.remove(uuid)
+        pendingAppEndUUIDs.remove(uuid)
+        pendingAppMuteUUIDs.remove(uuid)
+        guard activeCallUUID == uuid else { return }
+        activeCallUUID = nil
+        provider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+    }
+
+    func requestAnswerCall(uuid: UUID) {
+        guard enabled, activeCallUUID == uuid, !outgoingCallUUIDs.contains(uuid) else { return }
+        pendingAppAnswerUUIDs.insert(uuid)
+        let answerAction = CXAnswerCallAction(call: uuid)
+        callController.request(CXTransaction(action: answerAction)) { [weak self] error in
+            if error != nil {
+                Task { @MainActor in
+                    self?.pendingAppAnswerUUIDs.remove(uuid)
+                }
+            }
+        }
+    }
+
+    func requestEndCall(uuid: UUID) {
+        guard activeCallUUID == uuid else { return }
+        pendingAppEndUUIDs.insert(uuid)
+        let endAction = CXEndCallAction(call: uuid)
+        callController.request(CXTransaction(action: endAction)) { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                if error != nil {
+                    self.pendingAppEndUUIDs.remove(uuid)
+                    self.reportEnded(uuid: uuid)
+                }
+            }
+        }
+    }
+
+    func reportMuted(_ muted: Bool, uuid: UUID) {
+        guard enabled, activeCallUUID == uuid else { return }
+        pendingAppMuteUUIDs.insert(uuid)
+        let muteAction = CXSetMutedCallAction(call: uuid, muted: muted)
+        callController.request(CXTransaction(action: muteAction)) { [weak self] error in
+            if error != nil {
+                Task { @MainActor in
+                    self?.pendingAppMuteUUIDs.remove(uuid)
+                }
+            }
+        }
+    }
+
+    // MARK: - CXProviderDelegate
+
+    nonisolated private static func configureCallKitAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+    }
+
+    nonisolated func providerDidReset(_ provider: CXProvider) {
+        Task { @MainActor in
+            self.activeCallUUID = nil
+            self.outgoingCallUUIDs.removeAll()
+            self.pendingAppAnswerUUIDs.removeAll()
+            self.pendingAppEndUUIDs.removeAll()
+            self.pendingAppMuteUUIDs.removeAll()
+        }
+    }
+
+    nonisolated func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        Self.configureCallKitAudioSession()
+        action.fulfill()
+    }
+
+    nonisolated func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        Self.configureCallKitAudioSession()
+        let uuid = action.callUUID
+        Task { @MainActor in
+            let fromApp = self.pendingAppAnswerUUIDs.remove(uuid) != nil
+            if !fromApp {
+                self.onAnswerCall?(uuid)
+            }
+        }
+        action.fulfill()
+    }
+
+    nonisolated func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        let uuid = action.callUUID
+        Task { @MainActor in
+            let fromApp = self.pendingAppEndUUIDs.remove(uuid) != nil
+            self.outgoingCallUUIDs.remove(uuid)
+            self.pendingAppAnswerUUIDs.remove(uuid)
+            self.pendingAppMuteUUIDs.remove(uuid)
+            if self.activeCallUUID == uuid {
+                self.activeCallUUID = nil
+            }
+            if !fromApp {
+                self.onEndCall?(uuid)
+            }
+        }
+        action.fulfill()
+    }
+
+    nonisolated func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        let uuid = action.callUUID
+        let muted = action.isMuted
+        Task { @MainActor in
+            let fromApp = self.pendingAppMuteUUIDs.remove(uuid) != nil
+            if !fromApp {
+                self.onSetMuted?(uuid, muted)
+            }
+        }
+        action.fulfill()
+    }
+
+    nonisolated func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        Task { @MainActor in
+            self.onAudioSessionActivated?(audioSession)
+        }
+    }
+
+    nonisolated func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        // No-op: CallDeviceAudio stops when the call ends.
+    }
+
+    nonisolated func provider(_ provider: CXProvider, timedOutPerforming action: CXAction) {
+        action.fail()
+    }
+}
 
 struct IncomingCallBanner: View {
     let name: String
@@ -69,6 +314,33 @@ struct IncomingConferenceBanner: View {
                                          hint: "确认后加入，麦克风默认静音", emphasis: .primary,
                                          expanded: expanded, action: join)
             }
+        }
+    }
+}
+
+struct IncomingMobileMigrationBanner: View {
+    let subtitle: String
+    let phoneIP: String?
+    let accept: () -> Void
+    let decline: () -> Void
+    let hide: () -> Void
+
+    var body: some View {
+        IncomingInvitationCard(symbol: "iphone.and.arrow.right.inward",
+                               hideLabel: "隐藏迁移提示", hideHint: "稍后处理，不会拒绝手机端请求",
+                               hide: hide, hasActions: true) {
+            Text(AppLanguage.text("手机请求导出聊天记录")).font(.subheadline.weight(.semibold))
+            Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+            if let ip = phoneIP, !ip.isEmpty {
+                Text(AppLanguage.text("来源局域网：\(ip)")).font(.caption2).foregroundStyle(.tertiary)
+            }
+        } actions: { expanded in
+            IncomingInvitationAction(title: "拒绝", symbol: "xmark",
+                                     hint: "拒绝本次手机导出请求", emphasis: .destructive,
+                                     expanded: expanded, action: decline)
+            IncomingInvitationAction(title: "接收", symbol: "arrow.down.circle",
+                                     hint: "开始从手机接收聊天记录", emphasis: .primary,
+                                     expanded: expanded, action: accept)
         }
     }
 }
@@ -183,6 +455,7 @@ struct LiveVoiceBar: View {
     let playback: () -> Void
     let roster: (() -> Void)?
     let invite: (() -> Void)?
+    var speaker: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -214,6 +487,13 @@ struct LiveVoiceBar: View {
                     ProgressView().accessibilityLabel("正在核对邀请结果")
                 }
                 if call.phase == .ready {
+                    if let speaker {
+                        Button(action: speaker) {
+                            Image(systemName: call.speakerSymbol).frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel(call.speakerTitle)
+                        .accessibilityHint(call.speakerHint)
+                    }
                     Button(action: playback) {
                         Image(systemName: call.playbackSymbol).frame(width: 44, height: 44)
                     }
@@ -246,6 +526,9 @@ struct LiveVoiceBar: View {
 private extension VoiceCallDisplay {
     var playbackAction: String { playbackMuted ? AppLanguage.text("恢复通话播放") : AppLanguage.text("静音通话播放") }
     var playbackSymbol: String { playbackMuted ? "speaker.slash.fill" : "speaker.wave.2.fill" }
+    var speakerTitle: String { speakerEnabled ? AppLanguage.text("免提") : AppLanguage.text("听筒") }
+    var speakerHint: String { speakerEnabled ? AppLanguage.text("切换为听筒") : AppLanguage.text("切换为免提") }
+    var speakerSymbol: String { speakerEnabled ? "speaker.wave.3.fill" : "ear.fill" }
 }
 
 @MainActor
@@ -588,6 +871,7 @@ struct FullscreenVideoCall: View {
     let dock: () -> Void
     let roster: () -> Void
     let invite: (() -> Void)?
+    var onSwitchCamera: (() -> Void)? = nil
     @State private var pictureInPictureSource = CallPiPSource()
 
     var body: some View {
@@ -654,7 +938,8 @@ struct FullscreenVideoCall: View {
     }
 
     private var callControls: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 8) {
+            control(call.speakerTitle, symbol: call.speakerSymbol) { native.toggleCallSpeaker(for: call.id) }
             control(call.playbackAction, symbol: call.playbackSymbol) { native.toggleCallPlayback(for: call.id) }
             control(call.muted ? AppLanguage.text("打开麦克风") : AppLanguage.text("静音麦克风"),
                     symbol: call.muted ? "mic.slash.fill" : "mic.fill") {
@@ -664,6 +949,15 @@ struct FullscreenVideoCall: View {
                 if native.voiceDisplay?.id == call.id { native.toggleCallCamera() }
             }
             .disabled(native.callCameraStatus == .unavailable)
+            if native.callCameraStatus == .on {
+                control(AppLanguage.text("翻转镜头"), symbol: "camera.rotate.fill") {
+                    if let onSwitchCamera {
+                        onSwitchCamera()
+                    } else if native.voiceDisplay?.id == call.id {
+                        native.switchCallCamera()
+                    }
+                }
+            }
             if let invite { control(AppLanguage.text("邀请群成员"), symbol: "person.badge.plus", action: invite) }
             control(call.conference ? AppLanguage.text("离开群通话") : AppLanguage.text("结束通话"), symbol: "phone.down.fill", destructive: true) {
                 if native.voiceDisplay?.id == call.id { native.endIncomingVoice() }
@@ -675,8 +969,8 @@ struct FullscreenVideoCall: View {
     private func control(_ label: String, symbol: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 19, weight: .semibold))
-                .frame(width: 52, height: 52)
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 44, height: 44)
                 .background(destructive ? Color.red : Color(white: 0.19), in: Circle())
                 .contentShape(Circle())
         }
@@ -730,6 +1024,7 @@ struct ConferenceVideoStage: View {
     let camera: CallCameraStatus
     let preview: AVCaptureVideoPreviewLayer?
     let toggleCamera: () -> Void
+    var onSwitchCamera: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 5) {
@@ -750,7 +1045,7 @@ struct ConferenceVideoStage: View {
             }
             .frame(height: 162)
             .clipShape(RoundedRectangle(cornerRadius: 14))
-            .modifier(CallCameraOverlay(camera: camera, preview: preview, toggle: toggleCamera))
+            .modifier(CallCameraOverlay(camera: camera, preview: preview, toggle: toggleCamera, onSwitchCamera: onSwitchCamera))
             ConferenceVideoTabs(choices: choices, selected: selected, select: select)
         }
         .padding(.horizontal, 14)
@@ -765,6 +1060,7 @@ struct LiveVideoStage: View {
     let camera: CallCameraStatus
     let preview: AVCaptureVideoPreviewLayer?
     let toggleCamera: () -> Void
+    var onSwitchCamera: (() -> Void)? = nil
 
     var body: some View {
         ZStack {
@@ -781,7 +1077,7 @@ struct LiveVideoStage: View {
         }
         .frame(height: 166)
         .clipShape(RoundedRectangle(cornerRadius: 14))
-        .modifier(CallCameraOverlay(camera: camera, preview: preview, toggle: toggleCamera))
+        .modifier(CallCameraOverlay(camera: camera, preview: preview, toggle: toggleCamera, onSwitchCamera: onSwitchCamera))
         .padding(.horizontal, 14)
     }
 }
@@ -791,6 +1087,7 @@ private struct CallCameraOverlay: ViewModifier {
     let camera: CallCameraStatus
     let preview: AVCaptureVideoPreviewLayer?
     let toggle: () -> Void
+    var onSwitchCamera: (() -> Void)? = nil
 
     func body(content: Content) -> some View {
         content
@@ -805,17 +1102,31 @@ private struct CallCameraOverlay: ViewModifier {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            Button(action: toggle) {
-                Label(camera.title, systemImage: camera == .on ? "video.fill" : "video.slash")
-                    .font(.caption2.weight(.medium))
-                    .padding(.horizontal, 10).frame(minHeight: 44)
-                    .background(.black.opacity(0.76), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint(camera == .on || camera == .waiting ? AppLanguage.text("关闭本机镜头") : AppLanguage.text("开启本机镜头"))
-            .disabled(camera == .unavailable)
+            HStack(spacing: 6) {
+                if camera == .on, let onSwitchCamera {
+                    Button(action: onSwitchCamera) {
+                        Label(AppLanguage.text("翻转镜头"), systemImage: "camera.rotate.fill")
+                            .labelStyle(.iconOnly)
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(.black.opacity(0.76), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(AppLanguage.text("翻转镜头"))
+                    .foregroundStyle(.white)
+                }
+                Button(action: toggle) {
+                    Label(camera.title, systemImage: camera == .on ? "video.fill" : "video.slash")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 10).frame(minHeight: 44)
+                        .background(.black.opacity(0.76), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(camera == .on || camera == .waiting ? AppLanguage.text("关闭本机镜头") : AppLanguage.text("开启本机镜头"))
+                .disabled(camera == .unavailable)
                 .foregroundStyle(.white)
-                .padding(8)
+            }
+            .padding(8)
         }
     }
 
@@ -978,6 +1289,9 @@ struct VoiceDialButton: View {
                 Button(AppLanguage.text("取消"), role: .cancel) { selection = nil }
             } message: { confirmed in
                 Text(AppLanguage.text("call.dial.confirm", defaultValue: "呼叫\(confirmed.name)（\(confirmed.peer)）。麦克风和本机镜头默认关闭。"))
+            }
+            .onAppear {
+                workspace.ensureCallKitObserver()
             }
         }
     }

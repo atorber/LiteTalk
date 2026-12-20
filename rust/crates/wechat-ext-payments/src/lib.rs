@@ -1,12 +1,13 @@
-//! Red Packet (`receivewxhb`/`openwxhb`/`qrydetailwxhb`) and Transfer (`tenpay`) RPCs.
+//! Transfer (tenpay) compatibility for custom signing keys.
 //! Transfer signing (`WCPaySign`) uses `DEFAULT_WCPAY_SIGN_KEY` by default unless overridden.
 use anyhow::{bail, ensure, Result};
-use md5::{Digest, Md5};
+use des::cipher::{BlockEncrypt, KeyInit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use wechat_ext_rpc::{ExtensionRpcSession, ExtensionService, ExtensionServiceRejected};
 use wechat_protocol::{protobuf as p, wire, AccountState};
+use zeroize::Zeroizing;
 
 pub const DEFAULT_WCPAY_SIGN_KEY: &str = "3ECA2F6FFA6D4952ABBACA5A7B067D23";
 
@@ -38,7 +39,7 @@ fn form_query(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-/// Decoded `RetText` JSON from `HongBaoRes` or `TenPayResponse`.
+/// Decoded `RetText` JSON from `TenPayResponse`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaymentJsonReply {
     pub service_code: i32,
@@ -116,81 +117,6 @@ fn decode_pay_res(raw: &[u8]) -> Result<PaymentJsonReply> {
         serde_json::json!({ "retcode": plat_ret, "retmsg": if text.is_empty() { fallback_msg } else { text } })
     };
     Ok(PaymentJsonReply { service_code, json })
-}
-
-/// Build `HongBaoReq` for `/cgi-bin/mmpay-bin/receivewxhb` (CGI 1581, CgiCmd 3).
-pub fn hongbao_receive_request(
-    state: &AccountState,
-    send_id: &str,
-    channel_id: &str,
-    native_url: &str,
-    session_username: &str,
-    group_name: Option<&str>,
-) -> Result<Vec<u8>> {
-    let group_opt = group_name.filter(|g| !g.is_empty());
-    let in_way = if group_opt.is_some() { "1" } else { "0" };
-    let mut pairs = vec![
-        ("msgType", "1"),
-        ("sendId", send_id),
-        ("channelId", channel_id),
-        ("nativeUrl", native_url),
-        ("sessionUserName", session_username),
-        ("inWay", in_way),
-        ("agreeDuty", "0"),
-        ("union_source", "0"),
-    ];
-    if let Some(group) = group_opt {
-        pairs.push(("group_name", group));
-    }
-    encode_pay_req(state, 3, &form_query(&pairs))
-}
-
-/// Build `HongBaoReq` for `/cgi-bin/mmpay-bin/openwxhb` (CGI 1685, CgiCmd 4).
-pub fn hongbao_open_request(
-    state: &AccountState,
-    send_id: &str,
-    channel_id: &str,
-    native_url: &str,
-    session_username: &str,
-    timing_identifier: &str,
-) -> Result<Vec<u8>> {
-    ensure!(
-        !timing_identifier.trim().is_empty(),
-        "missing_timing_identifier"
-    );
-    let pairs = [
-        ("msgType", "1"),
-        ("sendId", send_id),
-        ("channelId", channel_id),
-        ("nativeUrl", native_url),
-        ("sessionUserName", session_username),
-        ("timingIdentifier", timing_identifier),
-        ("headImg", ""),
-        ("nickName", ""),
-    ];
-    encode_pay_req(state, 4, &form_query(&pairs))
-}
-
-/// Build `HongBaoReq` for `/cgi-bin/mmpay-bin/qrydetailwxhb` (CGI 1585, CgiCmd 5).
-pub fn hongbao_detail_request(
-    state: &AccountState,
-    send_id: &str,
-    channel_id: &str,
-    native_url: &str,
-) -> Result<Vec<u8>> {
-    let pairs = [
-        ("sendId", send_id),
-        ("channelId", channel_id),
-        ("nativeUrl", native_url),
-        ("limit", "11"),
-        ("offset", "0"),
-        ("union_source", "0"),
-    ];
-    encode_pay_req(state, 5, &form_query(&pairs))
-}
-
-pub fn decode_hongbao_response(raw: &[u8]) -> Result<PaymentJsonReply> {
-    decode_pay_res(raw)
 }
 
 /// Build `TenPayRequest` for `/cgi-bin/micromsg-bin/tenpay` (CGI 385, CgiCmd 84 = query).
@@ -284,168 +210,34 @@ pub fn wcpay_sign(params: &str, key_hex: &str) -> Result<String> {
         key_hex.len() == 32 && key_hex.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid_signing_key"
     );
-    let mut key_bytes = [0u8; 16];
-    for (i, slot) in key_bytes.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16)?;
+    // The standard path belongs to NativeClient. The protocol's signing
+    // helper is private and fixed-key; use its same EDE2 backend only for
+    // the explicitly configured key. Never pad the 32-byte hex digest.
+    let mut key = Zeroizing::new([0u8; 16]);
+    hex::decode_to_slice(key_hex, &mut *key)?;
+    let cipher =
+        des::TdesEde2::new_from_slice(&*key).map_err(|_| anyhow::anyhow!("invalid_signing_key"))?;
+    let mut blocks =
+        hex::encode_upper(wechat_protocol::crypto::md5(params.as_bytes())).into_bytes();
+    for block in blocks.chunks_exact_mut(8) {
+        cipher.encrypt_block(block.into());
     }
-    let k1 = u64::from_be_bytes(key_bytes[0..8].try_into().unwrap());
-    let k2 = u64::from_be_bytes(key_bytes[8..16].try_into().unwrap());
-    let md5: [u8; 16] = Md5::digest(params.as_bytes()).into();
-    let mut md5_hex = [0u8; 32];
-    for (i, byte) in md5.iter().enumerate() {
-        let upper = b"0123456789ABCDEF";
-        md5_hex[i * 2] = upper[(byte >> 4) as usize];
-        md5_hex[i * 2 + 1] = upper[(byte & 0xF) as usize];
-    }
-    let mut out = String::with_capacity(64);
-    for chunk in md5_hex.as_chunks::<8>().0 {
-        let block = u64::from_be_bytes(*chunk);
-        let enc = des3_ede_ecb_block(block, k1, k2, k1, true);
-        for b in enc.to_be_bytes() {
-            let upper = b"0123456789ABCDEF";
-            out.push(char::from(upper[(b >> 4) as usize]));
-            out.push(char::from(upper[(b & 0xF) as usize]));
-        }
-    }
-    Ok(out)
+    Ok(hex::encode_upper(blocks))
 }
 
-// --- Pure-Rust FIPS 46-3 DES & 3DES-EDE block cipher (no external crate deps) ---
-
-const IP: [u8; 64] = [
-    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6,
-    64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61,
-    53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
-];
-const FP: [u8; 64] = [
-    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30,
-    37, 5, 45, 13, 53, 21, 61, 29, 36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
-    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
-];
-const E_BIT: [u8; 48] = [
-    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18,
-    19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
-];
-const P_BOX: [u8; 32] = [
-    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19,
-    13, 30, 6, 22, 11, 4, 25,
-];
-const PC1: [u8; 56] = [
-    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60,
-    52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29,
-    21, 13, 5, 28, 20, 12, 4,
-];
-const PC2: [u8; 48] = [
-    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41, 52,
-    31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
-];
-const SHIFTS: [u8; 16] = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
-const SBOX: [[[u8; 16]; 4]; 8] = [
-    [
-        [14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7],
-        [0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8],
-        [4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0],
-        [15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13],
-    ],
-    [
-        [15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10],
-        [3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5],
-        [0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15],
-        [13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9],
-    ],
-    [
-        [10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8],
-        [13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1],
-        [13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7],
-        [1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12],
-    ],
-    [
-        [7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15],
-        [13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9],
-        [10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4],
-        [3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14],
-    ],
-    [
-        [2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9],
-        [14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6],
-        [4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14],
-        [11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3],
-    ],
-    [
-        [12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11],
-        [10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8],
-        [9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6],
-        [4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13],
-    ],
-    [
-        [4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1],
-        [13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6],
-        [1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2],
-        [6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12],
-    ],
-    [
-        [13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7],
-        [1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2],
-        [7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8],
-        [2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11],
-    ],
-];
-
-fn permute(input: u64, src_bits: usize, table: &[u8]) -> u64 {
-    let mut out = 0u64;
-    for &pos in table {
-        out = (out << 1) | ((input >> (src_bits - pos as usize)) & 1);
-    }
-    out
-}
-
-fn des_subkeys(key: u64) -> [u64; 16] {
-    let permuted = permute(key, 64, &PC1);
-    let mut c = ((permuted >> 28) as u32) & 0x0FFF_FFFF;
-    let mut d = (permuted as u32) & 0x0FFF_FFFF;
-    let mut keys = [0u64; 16];
-    for i in 0..16 {
-        let s = SHIFTS[i] as u32;
-        c = ((c << s) | (c >> (28 - s))) & 0x0FFF_FFFF;
-        d = ((d << s) | (d >> (28 - s))) & 0x0FFF_FFFF;
-        let cd = (u64::from(c) << 28) | u64::from(d);
-        keys[i] = permute(cd, 56, &PC2);
-    }
-    keys
-}
-
-fn des_feistel(r: u32, subkey: u64) -> u32 {
-    let expanded = permute(u64::from(r), 32, &E_BIT) ^ subkey;
-    let mut s_out = 0u32;
-    for (box_idx, sbox) in SBOX.iter().enumerate() {
-        let six = ((expanded >> (42 - box_idx * 6)) & 0x3F) as usize;
-        let row = ((six & 0x20) >> 4) | (six & 1);
-        let col = (six >> 1) & 0xF;
-        s_out = (s_out << 4) | u32::from(sbox[row][col]);
-    }
-    permute(u64::from(s_out), 32, &P_BOX) as u32
-}
-
-fn des_block(block: u64, key: u64, encrypt: bool) -> u64 {
-    let subkeys = des_subkeys(key);
-    let init = permute(block, 64, &IP);
-    let mut l = (init >> 32) as u32;
-    let mut r = init as u32;
-    for i in 0..16 {
-        let k = if encrypt { subkeys[i] } else { subkeys[15 - i] };
-        let next_r = l ^ des_feistel(r, k);
-        l = r;
-        r = next_r;
-    }
-    let pre = (u64::from(r) << 32) | u64::from(l);
-    permute(pre, 64, &FP)
-}
-
-fn des3_ede_ecb_block(block: u64, k1: u64, k2: u64, k3: u64, encrypt: bool) -> u64 {
-    if encrypt {
-        des_block(des_block(des_block(block, k1, true), k2, false), k3, true)
-    } else {
-        des_block(des_block(des_block(block, k3, false), k2, true), k1, false)
+// Upstream's raw status decoder is private. Only the explicit iOS key
+// path needs this adapter; never trust a server-supplied pay_sub_type.
+fn custom_transfer_state(json: &Value) -> wechat_protocol::payments::TransferState {
+    use wechat_protocol::payments::TransferState::*;
+    let status = &json["trans_status"];
+    match status.as_u64().or_else(|| status.as_str()?.parse().ok()) {
+        Some(2000) => Pending,
+        Some(2001) => Accepted,
+        Some(2002) => Refused,
+        Some(2003) => Expired,
+        Some(2004) => AcceptedDelayed,
+        Some(2005) => Closed,
+        _ => Unknown,
     }
 }
 
@@ -459,7 +251,7 @@ impl<'a> PaymentRpcClient<'a> {
         Self { rpc }
     }
 
-    pub async fn payment_rpc_guarded<F>(
+    async fn payment_rpc_guarded<F>(
         &self,
         cgi: u16,
         path: &'static str,
@@ -478,149 +270,278 @@ impl<'a> PaymentRpcClient<'a> {
             .await
     }
 
-    pub async fn red_packet_receive<F>(
+    /// Select the implementation before admission. Never retry a write using
+    /// another implementation, including after an ambiguous network result.
+    pub async fn guarded_transfer<F: FnOnce() -> Result<()>>(
         &self,
-        send_id: &str,
-        channel_id: &str,
-        native_url: &str,
-        session_username: &str,
-        group_name: Option<&str>,
+        transfer: wechat_protocol::payments::TransferRef,
+        op: Option<TransferActionOp>,
+        signing_key: &str,
         before_submit: F,
-    ) -> Result<PaymentJsonReply>
-    where
-        F: FnOnce() -> Result<()>,
-    {
-        self.payment_rpc_guarded(
-            1581,
-            "/cgi-bin/mmpay-bin/receivewxhb",
-            |state| {
-                hongbao_receive_request(
-                    state,
-                    send_id,
-                    channel_id,
-                    native_url,
-                    session_username,
-                    group_name,
+    ) -> Result<PaymentJsonReply> {
+        use wechat_protocol::payments::TransferAction;
+        transfer.validate()?;
+        if !signing_key.eq_ignore_ascii_case(DEFAULT_WCPAY_SIGN_KEY) {
+            // The upstream client does not take an explicit, non-default iOS key.
+            let chat = transfer.chat.as_str();
+            let group =
+                (chat.ends_with("@chatroom") || chat.ends_with("@im.chatroom")).then_some(chat);
+            let mut reply = self
+                .payment_rpc_guarded(
+                    385,
+                    "/cgi-bin/micromsg-bin/tenpay",
+                    |state| match op {
+                        None => tenpay_transfer_query_request(
+                            state,
+                            &transfer.transfer_id,
+                            transfer.invalid_time,
+                            group,
+                            transfer.attach.as_deref(),
+                            signing_key,
+                        ),
+                        Some(action) => tenpay_transfer_action_request(
+                            state,
+                            &transfer.transfer_id,
+                            transfer.invalid_time,
+                            &state.own_username,
+                            group,
+                            transfer.attach.as_deref(),
+                            action,
+                            signing_key,
+                        ),
+                    },
+                    before_submit,
                 )
-            },
-            before_submit,
-        )
-        .await
+                .await?;
+            if op.is_none() && reply.json.is_object() {
+                reply.json["pay_sub_type"] = if reply.service_code == 0 {
+                    custom_transfer_state(&reply.json).pay_sub_type().into()
+                } else {
+                    Value::Null
+                };
+            }
+            return Ok(reply);
+        }
+        self.rpc
+            .run_guarded(before_submit, |client| async move {
+                let mut json = serde_json::json!({});
+                let result = if let Some(action) = op {
+                    let action = match action {
+                        TransferActionOp::Confirm => TransferAction::Accept,
+                        TransferActionOp::Refuse => TransferAction::Refuse,
+                    };
+                    client.act_on_transfer(&transfer, action).await?.result
+                } else {
+                    let query = client.query_transfer(&transfer).await?;
+                    if query.succeeded() {
+                        json["trans_status"] = query.status_code.into();
+                        json["pay_sub_type"] = query.state.pay_sub_type().into();
+                        json["fee"] = query.fee.into();
+                        json["modify_time"] = query.modified_at.into();
+                    }
+                    query.result
+                };
+                let code = if result.succeeded() {
+                    0
+                } else if result.service_code != 0 {
+                    result.service_code
+                } else {
+                    result
+                        .retcode
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|code| *code != 0)
+                        .unwrap_or(-1)
+                };
+                json["retcode"] = code.into();
+                json["retmsg"] = if result.error_message.is_empty() {
+                    result.retmsg
+                } else {
+                    result.error_message
+                }
+                .into();
+                Ok(PaymentJsonReply {
+                    service_code: result.service_code,
+                    json,
+                })
+            })
+            .await
     }
 
-    pub async fn red_packet_open<F>(
+    pub async fn guarded_group_aa_detail<F: FnOnce() -> Result<()>>(
         &self,
-        send_id: &str,
-        channel_id: &str,
-        native_url: &str,
-        session_username: &str,
-        timing_identifier: &str,
+        bill_no: &str,
+        group_id: &str,
+        scene: u32,
+        sign: Option<&str>,
+        ver: Option<u32>,
         before_submit: F,
-    ) -> Result<PaymentJsonReply>
-    where
-        F: FnOnce() -> Result<()>,
-    {
-        self.payment_rpc_guarded(
-            1685,
-            "/cgi-bin/mmpay-bin/openwxhb",
-            |state| {
-                hongbao_open_request(
-                    state,
-                    send_id,
-                    channel_id,
-                    native_url,
-                    session_username,
-                    timing_identifier,
-                )
-            },
-            before_submit,
-        )
-        .await
+    ) -> Result<GroupAADetailReply> {
+        let bill = bill_no.trim().to_owned();
+        let group = group_id.trim().to_owned();
+        let sign_owned = sign.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        ensure!(!bill.is_empty() && bill.len() <= 256, "invalid_aa_bill_no");
+        ensure!(!group.is_empty() && group.len() <= 256, "invalid_aa_group_id");
+        self.rpc
+            .call_cgi_guarded(
+                |state| {
+                    let body = encode_aa_query_detail_req(
+                        state,
+                        &bill,
+                        &group,
+                        scene,
+                        sign_owned.as_deref(),
+                        ver,
+                    )?;
+                    Ok((
+                        GROUP_AA_QUERY_DETAIL_CGI,
+                        Cow::Borrowed(GROUP_AA_QUERY_DETAIL_PATH),
+                        body,
+                    ))
+                },
+                |_state, raw| decode_aa_query_detail_res(raw),
+                before_submit,
+            )
+            .await
     }
+}
 
-    pub async fn red_packet_detail<F>(
-        &self,
-        send_id: &str,
-        channel_id: &str,
-        native_url: &str,
-        before_submit: F,
-    ) -> Result<PaymentJsonReply>
-    where
-        F: FnOnce() -> Result<()>,
-    {
-        self.payment_rpc_guarded(
-            1585,
-            "/cgi-bin/mmpay-bin/qrydetailwxhb",
-            |state| hongbao_detail_request(state, send_id, channel_id, native_url),
-            before_submit,
-        )
-        .await
-    }
+pub const GROUP_AA_QUERY_DETAIL_CGI: u16 = 1695;
+pub const GROUP_AA_QUERY_DETAIL_PATH: &str = "/cgi-bin/mmpay-bin/newaaquerydetail";
 
-    pub async fn transfer_query<F>(
-        &self,
-        trans_id: &str,
-        invalid_time: u64,
-        group_username: Option<&str>,
-        transfer_attach: Option<&str>,
-        signing_key_hex: &str,
-        before_submit: F,
-    ) -> Result<PaymentJsonReply>
-    where
-        F: FnOnce() -> Result<()>,
-    {
-        self.payment_rpc_guarded(
-            385,
-            "/cgi-bin/micromsg-bin/tenpay",
-            |state| {
-                tenpay_transfer_query_request(
-                    state,
-                    trans_id,
-                    invalid_time,
-                    group_username,
-                    transfer_attach,
-                    signing_key_hex,
-                )
-            },
-            before_submit,
-        )
-        .await
-    }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupAAPayerItem {
+    pub payer_username: String,
+    pub total_pay_amount: u64,
+    pub refund_amount: u64,
+    pub pay_state: u32,
+    pub pay_reason: String,
+    pub solitaire_content: String,
+}
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn transfer_action<F>(
-        &self,
-        trans_id: &str,
-        invalid_time: u64,
-        group_username: Option<&str>,
-        transfer_attach: Option<&str>,
-        op: TransferActionOp,
-        signing_key_hex: &str,
-        before_submit: F,
-    ) -> Result<PaymentJsonReply>
-    where
-        F: FnOnce() -> Result<()>,
-    {
-        self.payment_rpc_guarded(
-            385,
-            "/cgi-bin/micromsg-bin/tenpay",
-            |state| {
-                let self_username = state.own_username.clone();
-                tenpay_transfer_action_request(
-                    state,
-                    trans_id,
-                    invalid_time,
-                    &self_username,
-                    group_username,
-                    transfer_attach,
-                    op,
-                    signing_key_hex,
-                )
-            },
-            before_submit,
-        )
-        .await
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupAADetailReply {
+    pub retcode: i32,
+    pub retmsg: String,
+    pub bill_no: String,
+    pub title: String,
+    pub aa_type: u32,
+    pub launcher_username: String,
+    pub launcher_real_name: String,
+    pub plan_amount: u64,
+    pub plan_num: u32,
+    pub paid_amount: u64,
+    pub paid_num: u32,
+    pub state: u32,
+    pub overtime_days: u32,
+    pub is_launcher: u32,
+    pub role: u32,
+    pub role_state: u32,
+    pub role_total_amount: u64,
+    pub role_finish_amount: u64,
+    pub role_refund_amount: u64,
+    pub out_trade_no: String,
+    pub payers: Vec<GroupAAPayerItem>,
+}
+
+fn pb_opt_bytes<'a>(fields: &'a [p::Field], number: u32) -> Option<&'a [u8]> {
+    fields.iter().rev().find_map(|f| match (f.number == number, &f.value) {
+        (true, p::Value::Bytes(b)) => Some(b.as_slice()),
+        _ => None,
+    })
+}
+
+fn pb_opt_str(fields: &[p::Field], number: u32) -> String {
+    pb_opt_bytes(fields, number)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn pb_opt_u64(fields: &[p::Field], number: u32) -> u64 {
+    fields
+        .iter()
+        .rev()
+        .find_map(|f| match (f.number == number, &f.value) {
+            (true, p::Value::Varint(v)) => Some(*v),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+pub fn encode_aa_query_detail_req(
+    state: &AccountState,
+    bill_no: &str,
+    group_id: &str,
+    scene: u32,
+    sign: Option<&str>,
+    ver: Option<u32>,
+) -> Result<Vec<u8>> {
+    let base = wire::base_request(&state.device, state.uin, 0)?;
+    let mut fields = vec![
+        p::bytes(1, &base),
+        p::bytes(2, bill_no.as_bytes()),
+        p::uint(3, u64::from(scene.max(1))),
+        p::bytes(4, group_id.as_bytes()),
+    ];
+    if let Some(sign) = sign.filter(|s| !s.is_empty()) {
+        fields.push(p::bytes(5, sign.as_bytes()));
     }
+    if let Some(ver) = ver.filter(|&v| v > 0) {
+        fields.push(p::uint(6, u64::from(ver)));
+    }
+    p::message(&fields)
+}
+
+pub fn decode_aa_query_detail_res(raw: &[u8]) -> Result<GroupAADetailReply> {
+    ensure!(raw.len() <= MAX_BODY, "aa_detail_response_too_large");
+    let f = p::decode(raw)?;
+    let service_code = p::base_code(&f)?;
+    ExtensionServiceRejected::check(ExtensionService::NativeEnvelope, service_code)?;
+    let retcode = pb_opt_u64(&f, 2) as i32;
+    let retmsg = pb_opt_str(&f, 3);
+    let payers = f
+        .iter()
+        .filter(|field| field.number == 22)
+        .filter_map(|field| match &field.value {
+            p::Value::Bytes(b) => p::decode(b).ok(),
+            _ => None,
+        })
+        .map(|pf| GroupAAPayerItem {
+            payer_username: pb_opt_str(&pf, 1),
+            total_pay_amount: pb_opt_u64(&pf, 2),
+            refund_amount: pb_opt_u64(&pf, 3),
+            pay_state: pb_opt_u64(&pf, 4) as u32,
+            pay_reason: pb_opt_str(&pf, 5),
+            solitaire_content: pb_opt_str(&pf, 6),
+        })
+        .collect();
+    Ok(GroupAADetailReply {
+        retcode,
+        retmsg,
+        bill_no: pb_opt_str(&f, 4),
+        title: pb_opt_str(&f, 5),
+        aa_type: pb_opt_u64(&f, 6) as u32,
+        launcher_username: pb_opt_str(&f, 7),
+        plan_amount: pb_opt_u64(&f, 8),
+        plan_num: pb_opt_u64(&f, 9) as u32,
+        paid_amount: pb_opt_u64(&f, 10),
+        paid_num: pb_opt_u64(&f, 11) as u32,
+        state: pb_opt_u64(&f, 12) as u32,
+        overtime_days: pb_opt_u64(&f, 13) as u32,
+        is_launcher: pb_opt_u64(&f, 14) as u32,
+        role: pb_opt_u64(&f, 15) as u32,
+        role_state: pb_opt_u64(&f, 16) as u32,
+        role_total_amount: pb_opt_u64(&f, 17),
+        role_finish_amount: pb_opt_u64(&f, 18),
+        role_refund_amount: pb_opt_u64(&f, 19),
+        out_trade_no: pb_opt_str(&f, 21),
+        payers,
+        launcher_real_name: pb_opt_str(&f, 29),
+    })
 }
 
 #[cfg(test)]
@@ -628,20 +549,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn des_and_3des_match_nist_known_answer_vectors() {
-        // FIPS 46-3 / NIST SP 800-67 standard DES known-answer test vector:
-        let key = 0x0E329232EA6D0D73u64;
-        let pt = 0x8787878787878787u64;
-        let ct = des_block(pt, key, true);
-        assert_eq!(ct, 0x0000000000000000u64);
-        assert_eq!(des_block(ct, key, false), pt);
-
-        // NIST 2-key 3DES-EDE round trip
-        let k1 = 0x0123456789ABCDEFu64;
-        let k2 = 0xFEDCBA9876543210u64;
-        let sample = 0x3031323334353637u64;
-        let enc = des3_ede_ecb_block(sample, k1, k2, k1, true);
-        assert_eq!(des3_ede_ecb_block(enc, k1, k2, k1, false), sample);
+    fn custom_sign_matches_independent_ede2_no_padding_vector() {
+        // Synthetic key; fixture generated with OpenSSL from the uppercase
+        // MD5 text. A round trip alone would not detect an encoding change.
+        let signature = "3D84175FC63760A46F47287D3ACA0EA736D22903E97626F942B4E340240D17A1";
+        for key in [
+            "0123456789abcdeffedcba9876543210",
+            "0123456789ABCDEFFEDCBA9876543210",
+        ] {
+            assert_eq!(wcpay_sign("a=1&b=2", key).unwrap(), signature);
+        }
+        assert!(wcpay_sign("a=1&b=2", "0123456789abcdeffedcba987654321x").is_err());
     }
 
     #[test]
@@ -673,6 +591,24 @@ mod tests {
             auth_snapshot: wechat_protocol::AuthSnapshot::default(),
             long_host: "long.weixin.qq.com".into(),
             short_host: "szshort.weixin.qq.com".into(),
+        }
+    }
+
+    #[test]
+    fn ios_custom_query_projects_upstream_transfer_subtypes() {
+        for (code, subtype) in [
+            (2000, 1),
+            (2001, 3),
+            (2002, 4),
+            (2003, 2),
+            (2004, 5),
+            (2005, 6),
+            (9999, 0),
+        ] {
+            for status in [serde_json::json!(code), serde_json::json!(code.to_string())] {
+                let json = serde_json::json!({"trans_status":status, "pay_sub_type":99});
+                assert_eq!(custom_transfer_state(&json).pay_sub_type(), subtype);
+            }
         }
     }
 
@@ -712,44 +648,5 @@ mod tests {
         assert!(a_text.starts_with(
             "group_username=12345%40chatroom&invalid_time=1700000000&op=confirm&trans_id=tf_200&transfer_attach=att_1&username=wxid_self&WCPaySign="
         ));
-    }
-
-    #[test]
-    fn hongbao_receive_sets_inway_and_decode_surfaces_error_msg() {
-        let state = fixture_state();
-        let direct =
-            hongbao_receive_request(&state, "s1", "1", "wxpay://hb", "wxid_peer", None).unwrap();
-        let df = p::decode(&direct).unwrap();
-        let d_buf = p::decode(p::data(&df, 4).unwrap()).unwrap();
-        let d_text = std::str::from_utf8(p::data(&d_buf, 2).unwrap()).unwrap();
-        assert!(d_text.contains("inWay=0"));
-        assert!(d_text.contains("union_source=0"));
-
-        let grp = hongbao_receive_request(
-            &state,
-            "s1",
-            "1",
-            "wxpay://hb",
-            "123@chatroom",
-            Some("123@chatroom"),
-        )
-        .unwrap();
-        let gf = p::decode(&grp).unwrap();
-        let g_buf = p::decode(p::data(&gf, 4).unwrap()).unwrap();
-        let g_text = std::str::from_utf8(p::data(&g_buf, 2).unwrap()).unwrap();
-        assert!(g_text.contains("inWay=1"));
-        assert!(g_text.contains("group_name=123%40chatroom"));
-
-        let base_ok = p::message(&[p::uint(1, 0)]).unwrap();
-        let reply_bytes = p::message(&[
-            p::bytes(1, &base_ok),
-            p::uint(6, 2),
-            p::bytes(7, b"param invalid"),
-        ])
-        .unwrap();
-        let decoded = decode_hongbao_response(&reply_bytes).unwrap();
-        assert_eq!(decoded.service_code, 0);
-        assert_eq!(decoded.json["retcode"], 2);
-        assert_eq!(decoded.json["retmsg"], "param invalid");
     }
 }

@@ -237,7 +237,7 @@ final class LocalArchiveReader {
     var scopeRevision: Set<String> { isAuthorized ? Set(currentThreads().keys) : [] }
     var recalls: Set<MessageKey> {
         guard isAuthorized else { return [] }
-        return Set((store.snapshot.recalled ?? []).filter { allowedThreads.contains($0.threadID) })
+        return Set(store.effectiveRecalls.filter { allowedThreads.contains($0.threadID) })
     }
 
     func revoke() {
@@ -335,7 +335,8 @@ final class LocalArchiveReader {
         if Task.isCancelled { return .init(chats: [:], offsets: [:], order: []) }
         matched.sort {
             let left = rows[$0], right = rows[$1]
-            return (left.timestamp, left.threadID, left.id) > (right.timestamp, right.threadID, right.id)
+            return (left.timelineTime, left.threadID, left.timelineTie, left.id) >
+                (right.timelineTime, right.threadID, right.timelineTie, right.id)
         }
         return .init(chats: chats, offsets: offsets, order: matched.map { rows[$0].key })
     }
@@ -506,7 +507,7 @@ final class LocalArchiveReader {
                 guard let kind = MediaFilter.classify(row), filter == .all || kind == filter else { return false }
                 return term.isEmpty || kind.title(for: row).localizedStandardContains(term) ||
                     row.attachedLink?.destinationLabel?.localizedStandardContains(term) == true
-            }.sorted { ($0.timestamp, $0.id) > ($1.timestamp, $1.id) }.map { .message($0.key) }
+            }.sorted { DemoStore.messageBefore($1, $0) }.map { .message($0.key) }
         } project: { key in
             guard case .message(let id) = key, let row = indexed[id],
                   let kind = MediaFilter.classify(row) else { return nil }
@@ -732,7 +733,8 @@ final class LocalArchiveReader {
             rows.lazy.filter { row in
                 term.map { LocalConversationReader.searchableBody(row, in: self.store).localizedStandardContains($0) } ?? true
             }.sorted {
-                ($0.timestamp, $0.threadID, $0.id) > ($1.timestamp, $1.threadID, $1.id)
+                ($0.timelineTime, $0.threadID, $0.timelineTie, $0.id) >
+                    ($1.timelineTime, $1.threadID, $1.timelineTie, $1.id)
             }.map { .message($0.key) }
         } project: { key in
             guard case .message(let id) = key, let row = byKey[id], let chat = chats[id.threadID] else { return nil }

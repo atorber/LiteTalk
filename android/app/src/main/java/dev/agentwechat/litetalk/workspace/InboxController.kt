@@ -931,13 +931,14 @@ internal class InboxController(context: Context, private val saved: SavedAccount
 
     /**
      * 1:1「正在输入」指示（`send_typing`，见 session_ffi.rs）：best-effort，绝不阻塞输入与发送。
-     * Rust 只接受普通个人会话，返回 unsupported / no_ticket 时静默；失败只影响指示本身。
+     * Rust 只接受普通个人会话；回复 kind=typing_status，status 为 unsupported_thread /
+     * ticket_unavailable / disconnected 时静默；失败只影响指示本身。
      */
     fun sendTyping(thread: String, active: Boolean) {
         if (disposed || !foreground || state !is InboxState.Connected) return
         scope.launch {
             try {
-                featureCall(request("send_typing").put("thread", thread).put("active", active).put("mode", "typing"))
+                featureCall(request("send_typing").put("thread_id", thread).put("active", active).put("mode", "typing"))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

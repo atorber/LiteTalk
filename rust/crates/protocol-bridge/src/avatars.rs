@@ -8,18 +8,24 @@ use wechat_protocol::wire::RoomRoster;
 pub(crate) const MAX_SOURCE: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_PREVIEW: usize = 128 * 1024;
 
-pub(crate) fn valid_target(peer: &str, room: Option<&str>, own: &str) -> bool {
+pub(crate) fn valid_target(peer: &str, room: Option<&str>, _own: &str) -> bool {
     let ordinary = |id: &str| {
         wechat_protocol::ordinary_identity(id).is_ok()
             && !id
                 .chars()
                 .any(|c| matches!(c, ':' | '/' | '\\' | '?' | '#' | '@'))
     };
-    !peer.eq_ignore_ascii_case(own)
+    !peer.is_empty()
         && peer.len() <= 128
-        && !wechat_ext_compat::peer_identity::is_builtin_peer(peer)
-        && (if let Some(openim) = peer.strip_suffix("@openim") {
+        && (!wechat_ext_compat::peer_identity::is_builtin_peer(peer)
+            || (room.is_none()
+                && wechat_ext_compat::peer_identity::is_server_avatar_builtin_peer(peer)))
+        && (if let Some(kefu) = peer.strip_suffix("@kefu.openim") {
+            room.is_none() && ordinary(kefu)
+        } else if let Some(openim) = peer.strip_suffix("@openim") {
             ordinary(openim)
+        } else if let Some(app) = peer.strip_suffix("@app") {
+            room.is_none() && ordinary(app)
         } else if peer.contains('@') {
             room.is_none() && crate::group_management::valid_room(peer)
         } else {
@@ -104,7 +110,24 @@ mod tests {
         assert!(!proof.contains("peer", room, 8, now));
         assert!(!proof.contains("peer", room, 7, now + Duration::from_secs(30)));
         assert!(valid_target("peer@openim", Some(room), "own"));
-        assert!(!valid_target("OWN", None, "own"));
+        assert!(valid_target("25984990263409911@kefu.openim", None, "own"));
+        assert!(!valid_target(
+            "25984990263409911@kefu.openim",
+            Some(room),
+            "own"
+        ));
+        assert!(valid_target("weixin", None, "own"));
+        assert!(valid_target("filehelper", None, "own"));
+        assert!(valid_target("wxzhifu", None, "own"));
+        assert!(valid_target("gh_3dfda90e39d6", None, "own"));
+        assert!(!valid_target("weixin", Some(room), "own"));
+        assert!(!valid_target("filehelper", Some(room), "own"));
+        assert!(!valid_target("@placeholder_foldgroup", None, "own"));
+        assert!(!valid_target("@opencustomerservicemsg", None, "own"));
+        assert!(valid_target("gh_06be731fcc47@app", None, "own"));
+        assert!(!valid_target("gh_06be731fcc47@app", Some(room), "own"));
+        assert!(valid_target("OWN", None, "own"));
+        assert!(valid_target("own", Some(room), "own"));
         assert!(!valid_target(room, Some(room), "own"));
         assert!(!valid_target("https://example.test", None, "own"));
     }

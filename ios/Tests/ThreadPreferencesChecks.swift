@@ -55,6 +55,21 @@ private enum ThreadPreferencesChecks {
             .init(cursor: [1], hasMore: false, messages: inboxMessages, deferred: [])
         }
         let base = state()
+        do {
+            let otherDisk = PreferenceDisk()
+            let guarded = DemoStore(liveAccount: account, disk: otherDisk)
+            let probe = PreferenceDriver(guarded, otherDisk)
+            await guarded.refreshDirectory(authorized: { true }) { _ in
+                .init(contacts: 1, rooms: 0, more: false, identities: [direct])
+            }
+            precondition(guarded.rememberThreadPreferences(base, requested: direct))
+            let proof = DirectoryToolSnapshot(peer: direct, version: base.version, labels: [],
+                profile: .init(id: direct, displayName: "同事", starred: false, blocked: false), assigned: [])
+            let held = guarded.reserveDirectoryEdit(.init(kind: .star, enabled: true), from: proof)!
+            let blocked = await guarded.changeThreadPreference(.pin, to: true, from: base, using: probe)
+            precondition(blocked.status == .notSubmitted && probe.calls == 0)
+            precondition(guarded.releaseDirectoryReview(held))
+        }
         let folded = state(group, muted: true, folded: true)
         precondition(store.matchingChats("").first?.id == group)
         precondition(!store.rememberThreadPreferences(state(group), requested: direct))
@@ -97,6 +112,22 @@ private enum ThreadPreferencesChecks {
         next.response = { .init(.confirmed, operation: $0.operation, observed: noticeMuted) }
         let setMute = await reopened.changeThreadPreference(.mute, to: true, from: pinned, using: next)
         precondition(setMute.status == .confirmed && reopened.isMuted(direct) && reopened.isPinned(direct))
+        var beforeFold = done
+        beforeFold.canFold = true
+        precondition(reopened.rememberThreadPreferences(beforeFold, requested: group))
+        var afterFold = state(group, stamp:"d", pinned:false, muted:true, folded:true)
+        afterFold.canFold = true
+        next.response = { .init(.confirmed, operation: $0.operation, observed: afterFold) }
+        let fold = await reopened.changeThreadPreference(.fold, to: true, from: beforeFold, using: next)
+        precondition(fold.status == .confirmed && reopened.isFolded(group) && !reopened.isPinned(group))
+        precondition(!reopened.isFolded(direct))
+        let listing = reopened.conversationListing("", categories: [])
+        precondition(listing.totalUnread == reopened.unread(in: direct))
+        precondition(ThreadPreferences.validThread("p@openim") && !ThreadPreferences.validThread("a@b@openim"))
+        var directFold = state(stamp:"e", pinned:false, muted:false)
+        directFold.directFolded = false
+        directFold.canFold = true
+        precondition(!directFold.valid(for: direct, own: account) && !directFold.supports(.fold))
         print("Thread preference checks passed: account scope, verified list sorting, fold consent, ambiguous receipts, and no replay.")
     }
 }

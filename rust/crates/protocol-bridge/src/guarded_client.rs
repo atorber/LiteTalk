@@ -15,9 +15,9 @@ use wechat_protocol::{
     file_upload::FileUploadReservation,
     group_mutation_requests,
     media::{CdnConfig, LargeCdnRoute, UploadedImage, UploadedMedia, UploadedVideo},
-    media_send::MediaSendResult,
+    media_send::{MediaQuote, MediaSendOptions, MediaSendResult},
     pat::{pat_client_id, SendPatResponse},
-    sticker_send::{decode_sticker_send_acknowledgement, StickerSendChunk},
+    sticker_send::{decode_sticker_send_acknowledgement, StickerChunkSize, StickerSendChunk},
     sticker_upload::StickerUploadAcknowledgement,
     wire::ContactRecord,
     AcceptContactRequest, AppAttachChunk, AppAttachRequest, AsyncPushConnection, ChannelsMedia,
@@ -84,7 +84,8 @@ pub trait NativeClientGuardedExt {
         &self,
         cursor: &[u8],
         message_cursor: &[u8],
-        continuation: bool,
+        scene: wechat_protocol::openim::ContactSyncScene,
+        notify: u64,
         before_submit: F,
     ) -> Result<ContactSyncBatch>;
     async fn cdn_config_guarded<F: FnOnce() -> Result<()>>(
@@ -177,6 +178,14 @@ pub trait NativeClientGuardedExt {
         gif: &[u8],
         before_submit: F,
     ) -> Result<String>;
+    async fn send_sticker_with_quote_guarded<F: FnMut() -> Result<()>>(
+        &self,
+        recipient: &str,
+        client_id: &str,
+        gif: &[u8],
+        quote: Option<MediaQuote>,
+        before_submit: F,
+    ) -> Result<String>;
     async fn send_ordinary_file_guarded<F: FnOnce() -> Result<()>>(
         &self,
         destination: &str,
@@ -201,12 +210,29 @@ pub trait NativeClientGuardedExt {
         upload: &UploadedImage,
         before_submit: F,
     ) -> Result<MediaSendResult>;
+    async fn send_image_with_options_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &UploadedImage,
+        options: MediaSendOptions,
+        before_submit: F,
+    ) -> Result<MediaSendResult>;
     async fn send_video_guarded<F: FnOnce() -> Result<()>>(
         &self,
         destination: &str,
         client_id: &str,
         upload: &UploadedVideo,
         play_seconds: u32,
+        before_submit: F,
+    ) -> Result<MediaSendResult>;
+    async fn send_video_with_options_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &UploadedVideo,
+        play_seconds: u32,
+        options: MediaSendOptions,
         before_submit: F,
     ) -> Result<MediaSendResult>;
     async fn send_voice_guarded<F: FnOnce() -> Result<()>>(
@@ -216,6 +242,16 @@ pub trait NativeClientGuardedExt {
         created_at: u32,
         duration_ms: u32,
         encoded: &[u8],
+        before_submit: F,
+    ) -> Result<MediaSendResult>;
+    async fn send_voice_with_quote_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        duration_ms: u32,
+        encoded: &[u8],
+        quote: Option<MediaQuote>,
         before_submit: F,
     ) -> Result<MediaSendResult>;
     async fn send_share_guarded<F: FnOnce() -> Result<()>>(
@@ -262,6 +298,11 @@ pub trait NativeClientGuardedExt {
     async fn notify_read_session_guarded<F: FnOnce() -> Result<()>>(
         &self,
         notification: &SessionReadNotification,
+        before_submit: F,
+    ) -> Result<SessionReadReply>;
+    async fn notify_moment_notices_read_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        notification: &wechat_protocol::MomentNoticesReadNotification,
         before_submit: F,
     ) -> Result<SessionReadReply>;
     async fn search_contact_guarded<F: FnOnce() -> Result<()>>(
@@ -392,20 +433,22 @@ impl NativeClientGuardedExt for NativeClient {
         &self,
         cursor: &[u8],
         message_cursor: &[u8],
-        continuation: bool,
+        scene: wechat_protocol::openim::ContactSyncScene,
+        notify: u64,
         before_submit: F,
     ) -> Result<ContactSyncBatch> {
         let state = self.export_account_state().map_err(tag_not_submitted)?;
-        let scene = if continuation {
-            wechat_protocol::openim::ContactSyncScene::Continuation
-        } else {
-            wechat_protocol::openim::ContactSyncScene::Notified
-        };
-        let rpc =
-            wechat_protocol::contact_sync::sync_request(&state, scene, 0, cursor, message_cursor)
-                .map_err(tag_not_submitted)?;
-        check_guard(self, before_submit)?;
-        let raw = self.contact_rpc_raw(&rpc).await?;
+        let request = wechat_protocol::contact_sync::sync_request(
+            &state,
+            scene,
+            notify,
+            cursor,
+            message_cursor,
+        )
+        .map_err(tag_not_submitted)?;
+        let raw = self
+            .contact_rpc_raw_guarded(&request, before_submit)
+            .await?;
         wechat_protocol::contact_sync::decode(&raw)
     }
 
@@ -561,12 +604,27 @@ impl NativeClientGuardedExt for NativeClient {
         recipient: &str,
         client_id: &str,
         gif: &[u8],
+        before_submit: F,
+    ) -> Result<String> {
+        self.send_sticker_with_quote_guarded(recipient, client_id, gif, None, before_submit)
+            .await
+    }
+
+    async fn send_sticker_with_quote_guarded<F: FnMut() -> Result<()>>(
+        &self,
+        recipient: &str,
+        client_id: &str,
+        gif: &[u8],
+        quote: Option<MediaQuote>,
         mut before_submit: F,
     ) -> Result<String> {
         use md5::{Digest, Md5};
         ensure!(
-            wechat_media::inspect_image(gif)?.content_type == "image/gif",
-            "Expected an original GIF sticker"
+            matches!(
+                wechat_media::inspect_image(gif)?.content_type.as_str(),
+                "image/gif" | "image/png" | "image/jpeg" | "image/x-wxgf"
+            ),
+            "Expected an original GIF, PNG, JPEG, or WXGF sticker"
         );
         let md5 = hex::encode(Md5::digest(gif));
         let mut offset = 0u32;
@@ -582,12 +640,13 @@ impl NativeClientGuardedExt for NativeClient {
                 offset,
                 probe,
             };
-            let raw = self.send_sticker_chunk_raw(&chunk).await?;
+            let raw = self.send_sticker_chunk_with_quote_raw(&chunk, quote).await?;
             let ack = decode_sticker_send_acknowledgement(&raw, &chunk)?;
             if let Some(id) = ack.server_id {
                 last_server_id = id;
             }
-            if ack.next_offset as usize >= gif.len() && !probe {
+            if ack.next_offset as usize >= gif.len() {
+                ensure!(!last_server_id.is_empty(), "Missing sticker receipt");
                 return Ok(last_server_id);
             }
             probe = false;
@@ -640,6 +699,19 @@ impl NativeClientGuardedExt for NativeClient {
         self.send_image(destination, client_id, upload).await
     }
 
+    async fn send_image_with_options_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &UploadedImage,
+        options: MediaSendOptions,
+        before_submit: F,
+    ) -> Result<MediaSendResult> {
+        check_guard(self, before_submit)?;
+        self.send_image_with_options(destination, client_id, upload, options)
+            .await
+    }
+
     async fn send_video_guarded<F: FnOnce() -> Result<()>>(
         &self,
         destination: &str,
@@ -650,6 +722,20 @@ impl NativeClientGuardedExt for NativeClient {
     ) -> Result<MediaSendResult> {
         check_guard(self, before_submit)?;
         self.send_video(destination, client_id, upload, play_seconds)
+            .await
+    }
+
+    async fn send_video_with_options_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &UploadedVideo,
+        play_seconds: u32,
+        options: MediaSendOptions,
+        before_submit: F,
+    ) -> Result<MediaSendResult> {
+        check_guard(self, before_submit)?;
+        self.send_video_with_options(destination, client_id, upload, play_seconds, options)
             .await
     }
 
@@ -664,6 +750,21 @@ impl NativeClientGuardedExt for NativeClient {
     ) -> Result<MediaSendResult> {
         check_guard(self, before_submit)?;
         self.send_voice(destination, client_id, created_at, duration_ms, encoded)
+            .await
+    }
+
+    async fn send_voice_with_quote_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        duration_ms: u32,
+        encoded: &[u8],
+        quote: Option<MediaQuote>,
+        before_submit: F,
+    ) -> Result<MediaSendResult> {
+        check_guard(self, before_submit)?;
+        self.send_voice_with_quote(destination, client_id, created_at, duration_ms, encoded, quote)
             .await
     }
 
@@ -750,6 +851,15 @@ impl NativeClientGuardedExt for NativeClient {
         self.notify_read_session(notification).await
     }
 
+    async fn notify_moment_notices_read_guarded<F: FnOnce() -> Result<()>>(
+        &self,
+        notification: &wechat_protocol::MomentNoticesReadNotification,
+        before_submit: F,
+    ) -> Result<SessionReadReply> {
+        check_guard(self, before_submit)?;
+        self.notify_moment_notices_read(notification).await
+    }
+
     async fn search_contact_guarded<F: FnOnce() -> Result<()>>(
         &self,
         query: &str,
@@ -774,6 +884,15 @@ impl NativeClientGuardedExt for NativeClient {
         before_submit: F,
     ) -> Result<ContactRequestReply> {
         check_guard(self, before_submit)?;
+        if input.target.username.ends_with("@openim") {
+            let hide = input.privacy.as_ref().is_some_and(|p| p.hide_their_posts);
+            ensure!(input.privacy.as_ref().is_none_or(|p| !p.chats_only && !p.hide_my_posts),
+                tag_not_submitted(anyhow!("unsupported_wecom_privacy")));
+            let request = wechat_protocol::openim::accept_request(
+                &input.target.username, &input.target.ticket, hide,
+            ).map_err(tag_not_submitted)?;
+            return wechat_protocol::decode_contact_request(&self.contact_rpc_raw(&request).await?);
+        }
         self.accept_contact_request(input).await
     }
 
@@ -815,7 +934,21 @@ impl NativeClientGuardedExt for NativeClient {
         before_submit: F,
     ) -> Result<GroupMutationReply> {
         let state = self.export_account_state().map_err(tag_not_submitted)?;
-        let requests = group_mutation_requests(&state, action, false).map_err(tag_not_submitted)?;
+        let requests = if let GroupMutation::SetAnnouncement { group_id, .. } = action {
+            let build = || -> Result<_> {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                let source = wechat_protocol::group_announcement_source_id(
+                    group_id, &state.own_username, now.as_micros().try_into()?,
+                );
+                let data = hex::encode(wechat_protocol::crypto::random::<16>()?);
+                wechat_protocol::group_announcement_request(
+                    &state, action, now.as_secs().try_into()?, &source, &data,
+                )
+            };
+            vec![build().map_err(tag_not_submitted)?]
+        } else {
+            group_mutation_requests(&state, action, false).map_err(tag_not_submitted)?
+        };
         ensure!(
             requests.len() == 1,
             tag_not_submitted(anyhow!("unexpected_edit_steps"))
@@ -859,25 +992,57 @@ impl NativeClientGuardedExt for NativeClient {
         before_step: F,
     ) -> Result<GroupMutationReply> {
         let state = self.export_account_state().map_err(tag_not_submitted)?;
-        let _flags = thread_preference_flags(record).map_err(tag_not_submitted)?;
-        let requests = if record.username.ends_with("@chatroom") {
-            group_mutation_requests(&state, action, false).map_err(tag_not_submitted)?
-        } else {
-            match action {
-                GroupMutation::Pin { pinned, .. } => {
-                    contact_pinning_requests(record, *pinned).map_err(tag_not_submitted)?
+        let flags = thread_preference_flags(record).map_err(tag_not_submitted)?;
+        let requests = match action {
+            GroupMutation::Fold { folded, .. } => {
+                if *folded && flags.muted != Some(true) {
+                    return Err(anyhow!("fold_requires_mute").context(NativeRequestNotSubmitted));
                 }
-                GroupMutation::Mute { muted, .. } => {
-                    vec![contact_notification_request(record, *muted).map_err(tag_not_submitted)?]
-                }
-                _ => group_mutation_requests(&state, action, false).map_err(tag_not_submitted)?,
+                wechat_protocol::contact_folding_requests(record, *folded)
+                    .map_err(tag_not_submitted)?
             }
+            GroupMutation::Pin { pinned, .. } => {
+                contact_pinning_requests(record, *pinned).map_err(tag_not_submitted)?
+            }
+            GroupMutation::Mute { muted, .. } if !record.username.ends_with("@chatroom") => {
+                vec![contact_notification_request(record, *muted).map_err(tag_not_submitted)?]
+            }
+            GroupMutation::Mute { .. } => {
+                group_mutation_requests(&state, action, flags.group_folded == Some(true))
+                    .map_err(tag_not_submitted)?
+            }
+            _ => return Err(anyhow!("invalid_preference").context(NativeRequestNotSubmitted)),
         };
         let mut last = None;
         for rpc in &requests {
-            check_guard(self, &before_step)?;
-            let raw = self.group_mutation_raw(rpc).await?;
-            last = Some(decode_group_mutation(rpc, &raw, &[])?);
+            // After step one was accepted, any failure remains unconfirmed.
+            // Do not submit a dependent step on an uncertain/rejected reply.
+            if let Err(error) = check_guard(self, &before_step) {
+                return Err(if last.is_some() {
+                    anyhow!("partial_thread_preference")
+                } else {
+                    error
+                });
+            }
+            let raw = self.group_mutation_raw(rpc).await.map_err(|error| {
+                if last.is_some() && error.is::<NativeRequestNotSubmitted>() {
+                    anyhow!("partial_thread_preference")
+                } else {
+                    error
+                }
+            })?;
+            let reply = decode_group_mutation(rpc, &raw, &[])?;
+            if reply.uncertain
+                || !reply.accepted
+                || reply.service_code != 0
+                || reply.command_results.iter().any(|code| *code != 0)
+            {
+                if last.is_some() {
+                    return Err(anyhow!("partial_thread_preference"));
+                }
+                return Ok(reply);
+            }
+            last = Some(reply);
         }
         last.ok_or_else(|| anyhow!("thread_preference_no_steps"))
     }
@@ -946,6 +1111,13 @@ pub trait AsyncPushConnectionGuardedExt {
         chunk: &StickerSendChunk<'_>,
         before_submit: F,
     ) -> Result<Vec<u8>>;
+    async fn send_sticker_chunk_with_quote_raw_guarded<F: FnOnce() -> Result<()>>(
+        &mut self,
+        chunk: &StickerSendChunk<'_>,
+        size: StickerChunkSize,
+        quote: Option<MediaQuote>,
+        before_submit: F,
+    ) -> Result<Vec<u8>>;
 }
 
 impl AsyncPushConnectionGuardedExt for AsyncPushConnection {
@@ -975,5 +1147,17 @@ impl AsyncPushConnectionGuardedExt for AsyncPushConnection {
     ) -> Result<Vec<u8>> {
         before_submit().map_err(tag_not_submitted)?;
         self.send_sticker_chunk_raw(chunk).await
+    }
+
+    async fn send_sticker_chunk_with_quote_raw_guarded<F: FnOnce() -> Result<()>>(
+        &mut self,
+        chunk: &StickerSendChunk<'_>,
+        size: StickerChunkSize,
+        quote: Option<MediaQuote>,
+        before_submit: F,
+    ) -> Result<Vec<u8>> {
+        before_submit().map_err(tag_not_submitted)?;
+        self.send_sticker_chunk_with_quote_raw(chunk, size, quote)
+            .await
     }
 }

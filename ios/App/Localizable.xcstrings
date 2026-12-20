@@ -1,6 +1,5194 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "通话音频已暂停，恢复后请手动取消静音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call audio paused. Unmute manually after recovery."
+          }
+        }
+      }
+    },
+    "点麦克风恢复通话音频，再点一次取消静音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap the microphone to resume audio. Tap again to unmute."
+          }
+        }
+      }
+    },
+    "音频已恢复，麦克风仍静音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio resumed. The microphone is still muted."
+          }
+        }
+      }
+    },
+    "切到后台时继续语音通话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue voice calls in the background"
+          }
+        }
+      }
+    },
+    "仅本次使用期间有效。后台仍会收听并保持原有麦克风状态，锁定设备时停止。视频通话需开启系统画中画。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For this session only. Audio continues with your current microphone setting until the device locks. Video calls require Picture in Picture."
+          }
+        }
+      }
+    },
+    "请在通话前完成授权。接通后默认静音和关闭镜头。权限也可在系统设置中修改。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grant access before calling. Calls start muted with the camera off. You can change permissions in Settings."
+          }
+        }
+      }
+    },
+    "已在本机退出，未向微信发送退出请求。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signed out on this iPhone. No sign-out request was sent to WeChat."
+          }
+        }
+      }
+    },
+    "登录正在进行或登录记录不可用，请稍后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in is in progress or its record is unavailable. Try again later."
+          }
+        }
+      }
+    },
+    "登录记录已改变，请重新登录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The sign-in record changed. Sign in again."
+          }
+        }
+      }
+    },
+    "未能保存登录结果，不会自动重发请求。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the sign-in result. The request will not be sent again automatically."
+          }
+        }
+      }
+    },
+    "正在验证已保存的会话…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the saved session…"
+          }
+        }
+      }
+    },
+    "正在请求另一台设备确认…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Requesting confirmation on another device…"
+          }
+        }
+      }
+    },
+    "正在更新会话授权…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Renewing the session…"
+          }
+        }
+      }
+    },
+    "上次登录已中断，请重新发起登录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The last sign-in was interrupted. Start again."
+          }
+        }
+      }
+    },
+    "断开连接": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect"
+          }
+        }
+      }
+    },
+    "退出与授权": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-out and Authorization"
+          }
+        }
+      }
+    },
+    "仅在本机退出": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign Out on This iPhone Only"
+          }
+        }
+      }
+    },
+    "断开连接后仍可恢复。仅在本机退出会停用自动恢复；退出微信登录还会向微信提交一次退出请求。两者都保留聊天记录和已保存的设备授权。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can reconnect after disconnecting. Signing out locally turns off automatic restoration. Signing out of WeChat also sends one sign-out request to WeChat. Both keep chat history and saved device authorization."
+          }
+        }
+      }
+    },
+    "自动恢复已停用。可重新扫码登录，或在下方删除本机授权。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic restoration is off. Scan a new QR code to sign in or delete the saved authorization below."
+          }
+        }
+      }
+    },
+    "授权仅保存在这台 iPhone 的钥匙串中。如需移除，请单独删除本机授权记录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorization is saved only in this iPhone’s Keychain. Delete the saved authorization separately to remove it."
+          }
+        }
+      }
+    },
+    "仅在这台 iPhone 上退出？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign out only on this iPhone?"
+          }
+        }
+      }
+    },
+    "不向微信发送退出请求。自动恢复将停用，聊天记录和已保存的授权会保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No sign-out request will be sent to WeChat. Automatic restoration will be turned off. Chat history and saved authorization will be kept."
+          }
+        }
+      }
+    },
+    "当前网络不可用，请联网后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No network connection. Connect and try again."
+          }
+        }
+      }
+    },
+    "重试登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Sign-in"
+          }
+        }
+      }
+    },
+    "自动恢复不会发起扫码或设备确认。取消登录不会删除本机授权。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic recovery never starts QR sign-in or device approval. Cancelling sign-in does not delete saved authorization."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动恢复不会发起扫码或设备确认。取消登录不会删除本机授权。"
+          }
+        }
+      }
+    },
+    "无法核对登录状态，本次登录已停止。请重新发起登录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not verify sign-in status. Start a new sign-in attempt."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核对登录状态，本次登录已停止。请重新发起登录。"
+          }
+        }
+      }
+    },
+    "登录选项无效，请检查后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the sign-in options and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录选项无效，请检查后重试。"
+          }
+        }
+      }
+    },
+    "没有可用的设备授权。请改用扫码登录，或允许自动回退到扫码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No saved authorization is available. Choose QR sign-in or allow QR fallback."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有可用的设备授权。请改用扫码登录，或允许自动回退到扫码。"
+          }
+        }
+      }
+    },
+    "取消本次登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel sign-in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消本次登录"
+          }
+        }
+      }
+    },
+    "登录方式": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in method"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录方式"
+          }
+        }
+      }
+    },
+    "自动": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动"
+          }
+        }
+      }
+    },
+    "仅设备确认": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅设备确认"
+          }
+        }
+      }
+    },
+    "扫码登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "QR code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫码登录"
+          }
+        }
+      }
+    },
+    "允许回退到扫码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow QR fallback"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许回退到扫码"
+          }
+        }
+      }
+    },
+    "先恢复已保存的会话。只有授权缺失或失效时才切换登录方式。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore the saved session first. Switch methods only if authorization is missing or no longer valid."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先恢复已保存的会话。只有授权缺失或失效时才切换登录方式。"
+          }
+        }
+      }
+    },
+    "仅请求另一台设备确认，不会显示二维码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request approval on another device only. No QR code will be displayed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅请求另一台设备确认，不会显示二维码。"
+          }
+        }
+      }
+    },
+    "跳过会话恢复，直接请求新二维码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip session recovery and request a new QR code."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳过会话恢复，直接请求新二维码。"
+          }
+        }
+      }
+    },
+    "登录选项": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录选项"
+          }
+        }
+      }
+    },
+    "登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录"
+          }
+        }
+      }
+    },
+    "登录时限（秒）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in timeout (seconds)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录时限（秒）"
+          }
+        }
+      }
+    },
+    "请输入 10 到 900 秒。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a value between 10 and 900 seconds."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入 10 到 900 秒。"
+          }
+        }
+      }
+    },
+    "换码不会延长本次登录时限。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replacing a QR code does not extend this sign-in time limit."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "换码不会延长本次登录时限。"
+          }
+        }
+      }
+    },
+    "登录设备名称": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录设备名称"
+          }
+        }
+      }
+    },
+    "请使用不超过 100 字节的名称，不能只含空格或包含控制字符。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a nonblank name of up to 100 bytes without control characters."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请使用不超过 100 字节的名称，不能只含空格或包含控制字符。"
+          }
+        }
+      }
+    },
+    "登录剩余时间": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Time left to sign in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录剩余时间"
+          }
+        }
+      }
+    },
+    "二维码剩余时间": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "QR code expires in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "二维码剩余时间"
+          }
+        }
+      }
+    },
+    "应用选项并重新扫码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apply and request a new QR code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用选项并重新扫码"
+          }
+        }
+      }
+    },
+    "10–900": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "10–900"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "10–900"
+          }
+        }
+      }
+    },
+    "XiaoeMei": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "XiaoeMei"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "XiaoeMei"
+          }
+        }
+      }
+    },
+    "重试加载更多动态": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry loading more posts"
+          }
+        }
+      }
+    },
+    "正在加载更多动态…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading more posts…"
+          }
+        }
+      }
+    },
+    "分页未推进，请下拉刷新。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No new page was returned. Pull down to refresh."
+          }
+        }
+      }
+    },
+    "请刷新后继续查看动态。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh to continue browsing posts."
+          }
+        }
+      }
+    },
+    "已达本机显示上限，保留已读动态；可刷新重新读取。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Display limit reached. Existing posts are preserved. Refresh to reload."
+          }
+        }
+      }
+    },
+    "正在加载领取明细…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading claim details…"
+          }
+        }
+      }
+    },
+    "还没有人领取这个红包。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No one has claimed this red packet yet."
+          }
+        }
+      }
+    },
+    "此消息不是可在这里拆开的普通红包。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This message is not a standard red packet that can be opened here."
+          }
+        }
+      }
+    },
+    "登录已失效，请重新登录后查看红包。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in again to view this red packet."
+          }
+        }
+      }
+    },
+    "账号已断开，请重新连接后刷新红包状态。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account disconnected. Reconnect, then refresh the red packet status."
+          }
+        }
+      }
+    },
+    "暂时无法核验红包，请稍后刷新状态。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not check the red packet. Refresh the status later."
+          }
+        }
+      }
+    },
+    "查看领取明细": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View claim details"
+          }
+        }
+      }
+    },
+    "未领取": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unclaimed"
+          }
+        }
+      }
+    },
+    "已领完": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All claimed"
+          }
+        }
+      }
+    },
+    "好友": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Friend"
+          }
+        }
+      }
+    },
+    "发送人": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sender"
+          }
+        }
+      }
+    },
+    "已领取": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claimed"
+          }
+        }
+      }
+    },
+    "红包已结束": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This red packet has ended."
+          }
+        }
+      }
+    },
+    "当前不可领取": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not available to claim"
+          }
+        }
+      }
+    },
+    "服务端拒绝了红包请求。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The service declined the red packet request."
+          }
+        }
+      }
+    },
+    "请在微信中完成实名认证。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Complete identity verification in WeChat."
+          }
+        }
+      }
+    },
+    "红包领取受限，请在微信中核实。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claim restricted. Check in WeChat."
+          }
+        }
+      }
+    },
+    "请在手机微信中继续处理。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue in WeChat on your phone."
+          }
+        }
+      }
+    },
+    "未能核验红包，未提交领取请求。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not verify the red packet. No claim was submitted."
+          }
+        }
+      }
+    },
+    "领取结果待核实，请刷新状态，不要重复领取。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claim unconfirmed. Refresh the status instead of claiming again."
+          }
+        }
+      }
+    },
+    "领取明细": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claim details"
+          }
+        }
+      }
+    },
+    "领取份数": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Packets claimed"
+          }
+        }
+      }
+    },
+    "已领金额 / 总额": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claimed / Total"
+          }
+        }
+      }
+    },
+    "加载更多领取记录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load more claims"
+          }
+        }
+      }
+    },
+    "暂时无法加载领取明细。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claim details are temporarily unavailable."
+          }
+        }
+      }
+    },
+    "拆红包": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Red Packet"
+          }
+        }
+      }
+    },
+    "正在拆红包…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opening red packet…"
+          }
+        }
+      }
+    },
+    "正在核验红包状态…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking red packet status…"
+          }
+        }
+      }
+    },
+    "红包状态": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Red packet status"
+          }
+        }
+      }
+    },
+    "刷新红包状态": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh red packet status"
+          }
+        }
+      }
+    },
+    "已领取金额": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Amount claimed"
+          }
+        }
+      }
+    },
+    "媒体上传结果未知，未发送动态发布请求。请先核对，避免重复上传。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Media upload status is unknown. No post request was sent. Check before uploading again."
+          }
+        }
+      }
+    },
+    "微信拒绝了媒体上传，未发送动态发布请求。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat declined the media upload. No post request was sent."
+          }
+        }
+      }
+    },
+    "未取得明确发布回执，请在官方微信核对。不会自动重发。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No confirmed posting receipt. Check in the official WeChat app. This won’t be sent again automatically."
+          }
+        }
+      }
+    },
+    "请在官方微信核对本次发布或上传的结果，确认后再解除锁定。不会自动重发。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the post or upload in the official WeChat app before unlocking. Nothing will be sent again automatically."
+          }
+        }
+      }
+    },
+    "［未识别的附件］": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[Unrecognized attachment]"
+          }
+        }
+      }
+    },
+    "［附件不可用］": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[Attachment unavailable]"
+          }
+        }
+      }
+    },
+    "选中的标签和联系人可见": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the selected contacts and tags can see the post."
+          }
+        }
+      }
+    },
+    "选中的标签和联系人不可见": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected contacts and tags can’t see the post."
+          }
+        }
+      }
+    },
+    "请至少选择一个不可见的标签或联系人。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose at least one tag or contact to exclude."
+          }
+        }
+      }
+    },
+    "微信已无法提供此资源，可能已过期、被移除或无权读取。请重新同步收藏。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file has expired, was removed, or is no longer accessible. Sync Favorites again."
+          }
+        }
+      }
+    },
+    "微信暂时无法提供此资源，请稍后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat can’t provide this file right now. Try again later."
+          }
+        }
+      }
+    },
+    "无法安全读取内容，请刷新收藏详情后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t verify the content. Refresh the favorite and try again."
+          }
+        }
+      }
+    },
+    "笔记正文": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Note Content"
+          }
+        }
+      }
+    },
+    "编辑笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Note"
+          }
+        }
+      }
+    },
+    "此格式仅支持阅读，已保留原笔记。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This format is read-only. The original note is unchanged."
+          }
+        }
+      }
+    },
+    "读取正文…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading note…"
+          }
+        }
+      }
+    },
+    "媒体与文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Media and Files"
+          }
+        }
+      }
+    },
+    "附件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attachments"
+          }
+        }
+      }
+    },
+    "收藏图片": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite Photo"
+          }
+        }
+      }
+    },
+    "收藏视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite Video"
+          }
+        }
+      }
+    },
+    "收藏文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite File"
+          }
+        }
+      }
+    },
+    "存储到文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save to Files"
+          }
+        }
+      }
+    },
+    "查看原图": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Original"
+          }
+        }
+      }
+    },
+    "查看封面": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Cover"
+          }
+        }
+      }
+    },
+    "此视频号卡片没有可播放的视频。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Channels card has no playable video."
+          }
+        }
+      }
+    },
+    "文件大小超出可下载范围": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file exceeds the download limit."
+          }
+        }
+      }
+    },
+    "收藏暂不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorites Unavailable"
+          }
+        }
+      }
+    },
+    "暂无笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Notes"
+          }
+        }
+      }
+    },
+    "请先在「微信收藏」中同步笔记。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync notes in WeChat Favorites first."
+          }
+        }
+      }
+    },
+    "收藏笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite Note"
+          }
+        }
+      }
+    },
+    "搜索已同步笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search synced notes"
+          }
+        }
+      }
+    },
+    "选择收藏笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a Note"
+          }
+        }
+      }
+    },
+    "添加到朋友圈草稿": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add to Moments Draft"
+          }
+        }
+      }
+    },
+    "无法完整预览这篇笔记的原文或附件，已停用分享。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sharing is unavailable because the full note or its attachments can’t be previewed."
+          }
+        }
+      }
+    },
+    "分享将包含笔记原文及全部附件。请核对内容，添加到草稿后仍需选择可见范围并确认发表。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This shares the full note and all attachments. Review the content first. You’ll still choose an audience and confirm before posting."
+          }
+        }
+      }
+    },
+    "此笔记暂不可分享": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t Share This Note"
+          }
+        }
+      }
+    },
+    "仅支持当前账号创建且内容完整的笔记。请在微信收藏同步后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only complete notes created by this account can be shared. Sync WeChat Favorites and try again."
+          }
+        }
+      }
+    },
+    "核对笔记版本…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking note version…"
+          }
+        }
+      }
+    },
+    "核对分享内容": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Before Sharing"
+          }
+        }
+      }
+    },
+    "账号或连接已变化": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account or Connection Changed"
+          }
+        }
+      }
+    },
+    "请关闭后重新打开。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close this screen and reopen it."
+          }
+        }
+      }
+    },
+    "收藏编号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite ID"
+          }
+        }
+      }
+    },
+    "正在核对并提交…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying and submitting…"
+          }
+        }
+      }
+    },
+    "重命名或删除标签会影响这个账号下使用它的所有收藏，不会删除收藏内容。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Renaming or deleting a tag affects every favorite with that tag in this account. It won’t delete the favorites."
+          }
+        }
+      }
+    },
+    "只修改这条收藏的标签。移除标签不会影响其他收藏。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This changes only this favorite. Removing a tag here won’t affect other favorites."
+          }
+        }
+      }
+    },
+    "全部云端标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Cloud Tags"
+          }
+        }
+      }
+    },
+    "选择标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Tags"
+          }
+        }
+      }
+    },
+    "还没有云端标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No cloud tags yet"
+          }
+        }
+      }
+    },
+    "无法核对云端标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t Verify Cloud Tags"
+          }
+        }
+      }
+    },
+    "请确认已同步收藏，或关闭后重新读取详情。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync Favorites or close and reopen the details."
+          }
+        }
+      }
+    },
+    "读取云端标签…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading cloud tags…"
+          }
+        }
+      }
+    },
+    "管理云端标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage Cloud Tags"
+          }
+        }
+      }
+    },
+    "收藏标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite Tags"
+          }
+        }
+      }
+    },
+    "确认修改微信云端标签？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Tags in WeChat?"
+          }
+        }
+      }
+    },
+    "确认修改": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm Changes"
+          }
+        }
+      }
+    },
+    "添加": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add"
+          }
+        }
+      }
+    },
+    "原标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current Tag"
+          }
+        }
+      }
+    },
+    "新标签名称": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New tag name"
+          }
+        }
+      }
+    },
+    "新建并添加到此收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create and Add to This Favorite"
+          }
+        }
+      }
+    },
+    "名称须唯一，最多 28 个字符和 80 字节。每条收藏最多 12 个标签。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Names must be unique and fit within 28 characters and 80 bytes. Each favorite can have up to 12 tags."
+          }
+        }
+      }
+    },
+    "标签状态已变化，请重新读取。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These tags have changed. Reload them first."
+          }
+        }
+      }
+    },
+    "将所有收藏中的「%@」重命名为「%@」。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename “%@” to “%@” across all favorites."
+          }
+        }
+      }
+    },
+    "删除「%@」并从所有收藏移除该标签。不会删除收藏本身。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete “%@” and remove it from all favorites. No favorites will be deleted."
+          }
+        }
+      }
+    },
+    "为收藏 %@ 添加标签「%@」。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add the tag “%2$@” to favorite %1$@."
+          }
+        }
+      }
+    },
+    "从收藏 %@ 移除标签「%@」。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove the tag “%2$@” from favorite %1$@."
+          }
+        }
+      }
+    },
+    "新建标签「%@」并添加到收藏 %@。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create the tag “%@” and add it to favorite %@."
+          }
+        }
+      }
+    },
+    "微信账号：%@（%@）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat account: %@ (%@)"
+          }
+        }
+      }
+    },
+    "新建收藏或管理云端标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a Favorite or Manage Cloud Tags"
+          }
+        }
+      }
+    },
+    "请在官方微信核对云端标签（编号 %@）及关联收藏。解除锁定不会重新提交。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check cloud tag %@ and its favorites in the official WeChat app. Unlocking won’t resubmit the change."
+          }
+        }
+      }
+    },
+    "请在官方微信核对收藏 %@ 的标签。解除锁定不会重新提交。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the tags on favorite %@ in the official WeChat app. Unlocking won’t resubmit the change."
+          }
+        }
+      }
+    },
+    "微信收藏空间": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat Favorites Storage"
+          }
+        }
+      }
+    },
+    "搜索已同步收藏的标题、摘要和标签。笔记正文和附件仅在打开时读取。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search synced titles, summaries, and tags. Notes and attachments load only when opened."
+          }
+        }
+      }
+    },
+    "已保存的分页中暂无收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Favorites on Saved Pages"
+          }
+        }
+      }
+    },
+    "暂无可显示的收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Favorites to Show"
+          }
+        }
+      }
+    },
+    "添加或移除云端标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add or Remove Cloud Tags"
+          }
+        }
+      }
+    },
+    "按顺序编辑全部标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit All Tags in Order"
+          }
+        }
+      }
+    },
+    "笔记暂不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Note Unavailable"
+          }
+        }
+      }
+    },
+    "新建收藏笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Favorite Note"
+          }
+        }
+      }
+    },
+    "编辑收藏笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Favorite Note"
+          }
+        }
+      }
+    },
+    "预览": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview"
+          }
+        }
+      }
+    },
+    "另存副本": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save a Copy"
+          }
+        }
+      }
+    },
+    "放弃尚未保存的笔记更改？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard Unsaved Note Changes?"
+          }
+        }
+      }
+    },
+    "放弃更改": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard Changes"
+          }
+        }
+      }
+    },
+    "继续编辑": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep Editing"
+          }
+        }
+      }
+    },
+    "账号：%@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account: %@"
+          }
+        }
+      }
+    },
+    "只创建冲突副本，不覆盖云端笔记。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This saves a separate copy without replacing the cloud note."
+          }
+        }
+      }
+    },
+    "所列文字和附件将保存至此账号的微信收藏。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The text and attachments shown here will be saved to this account’s WeChat Favorites."
+          }
+        }
+      }
+    },
+    "将更新当前笔记，未列出的原附件会从这篇笔记移除。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This updates the existing note. Any original attachments not listed here will be removed from it."
+          }
+        }
+      }
+    },
+    "正在提交并回读…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving and verifying…"
+          }
+        }
+      }
+    },
+    "确认保存到微信收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save to WeChat Favorites"
+          }
+        }
+      }
+    },
+    "确认另存为冲突副本": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save as a Conflict Copy"
+          }
+        }
+      }
+    },
+    "确认笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Note"
+          }
+        }
+      }
+    },
+    "写下文字…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Write something…"
+          }
+        }
+      }
+    },
+    "正文 · %lld/30 个附件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Content · %lld/30 attachments"
+          }
+        }
+      }
+    },
+    "%lld / 100000 字": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld / 100000 characters"
+          }
+        }
+      }
+    },
+    "请保留文字或附件；每行最多一万字，图片与文件共最多 30 项。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep some text or an attachment. Each line can have up to 10,000 characters, and each note can have up to 30 attachments."
+          }
+        }
+      }
+    },
+    "内容尚未更改。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No changes yet."
+          }
+        }
+      }
+    },
+    "添加文字段落": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Text"
+          }
+        }
+      }
+    },
+    "从相册添加照片或视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Photos or Videos"
+          }
+        }
+      }
+    },
+    "从文件添加附件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attach from Files"
+          }
+        }
+      }
+    },
+    "准备附件…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing attachments…"
+          }
+        }
+      }
+    },
+    "点“编辑”可排序或移除内容。相册素材使用适配副本；保留原件请从文件选择。单个附件最多 200 MB，新增附件共最多 512 MB。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap Edit to reorder or remove content. Photos uses converted copies. Choose Files to keep originals. Each file can be up to 200 MB, with a 512 MB total for new files."
+          }
+        }
+      }
+    },
+    "每篇笔记最多 30 个附件、61 个内容块。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A note can have up to 30 attachments and 61 content blocks."
+          }
+        }
+      }
+    },
+    "未添加附件。请检查文件格式、大小和读取权限。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No attachment was added. Check the file type, size, and read access."
+          }
+        }
+      }
+    },
+    "原附件 %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original attachment %lld"
+          }
+        }
+      }
+    },
+    "保留云端原件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep Cloud Original"
+          }
+        }
+      }
+    },
+    "未提交，请检查附件或重新读取笔记。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not submitted. Check the attachments or reload the note."
+          }
+        }
+      }
+    },
+    "云端已修改。原笔记未被覆盖，可在 10 分钟内另存此版本。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The cloud note changed and wasn’t overwritten. You can save this version as a copy within 10 minutes."
+          }
+        }
+      }
+    },
+    "结果待核对，请回到收藏列表确认。不要重复提交。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the result in Favorites. Don’t submit again."
+          }
+        }
+      }
+    },
+    "微信拒绝了本次保存。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat declined this save."
+          }
+        }
+      }
+    },
+    "未提交，请检查文件并刷新笔记后再试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not submitted. Check the files and refresh the note before trying again."
+          }
+        }
+      }
+    },
+    "冲突副本已失效，请重新读取笔记。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The conflict copy expired. Reload the note."
+          }
+        }
+      }
+    },
+    "原图及预览图": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original Photo and Preview"
+          }
+        }
+      }
+    },
+    "另存内容": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Content to Save"
+          }
+        }
+      }
+    },
+    "已收藏的消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved Message"
+          }
+        }
+      }
+    },
+    "这条消息已收藏。确认后只更新现有收藏的时间，不会重复上传、新建或修改内容。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This message is already in Favorites. Confirming updates only its timestamp. Nothing will be uploaded, duplicated, or edited."
+          }
+        }
+      }
+    },
+    "将保留来源会话和消息编号。图片或视频需先读取核验，再上传至当前账号的微信收藏。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The source chat and message ID will be kept. Photos and videos are verified before upload to this account’s WeChat Favorites."
+          }
+        }
+      }
+    },
+    "仅新建一条文字或网页收藏，不保留原消息、发送者、聊天来源或附件。不会访问网页或加载缩略图。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the text or link will be saved. The original message, sender, chat, and attachments won’t be kept. The page and thumbnail won’t be loaded."
+          }
+        }
+      }
+    },
+    "原收藏编号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Existing Favorite ID"
+          }
+        }
+      }
+    },
+    "消息时间": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message Time"
+          }
+        }
+      }
+    },
+    "已核对并更新原收藏的时间。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updated and verified the existing favorite’s timestamp."
+          }
+        }
+      }
+    },
+    "另存到微信云端收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save to WeChat Favorites"
+          }
+        }
+      }
+    },
+    "更新微信收藏时间": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Favorite Time"
+          }
+        }
+      }
+    },
+    "确认另存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save Copy"
+          }
+        }
+      }
+    },
+    "更新时间": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Time"
+          }
+        }
+      }
+    },
+    "上次写入待确认，请先在「收藏」核对。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify the previous change in Favorites first."
+          }
+        }
+      }
+    },
+    "无法核对已有收藏，请先同步微信收藏。不会重复保存。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t verify the existing favorite. Sync WeChat Favorites first. No duplicate will be saved."
+          }
+        }
+      }
+    },
+    "更新原收藏时间？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update the Existing Favorite’s Time?"
+          }
+        }
+      }
+    },
+    "仅更新时间": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Time Only"
+          }
+        }
+      }
+    },
+    "微信账号 %@，收藏编号 %@。不会增加新收藏。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat account: %@. Favorite ID: %@. No new favorite will be created."
+          }
+        }
+      }
+    },
+    "未提交：该消息已有收藏记录或已变化，请先核对原收藏。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not submitted. The message changed or was already saved. Check the existing favorite first."
+          }
+        }
+      }
+    },
+    "打开原网页": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Original Page"
+          }
+        }
+      }
+    },
+    "阅读文章": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read Article"
+          }
+        }
+      }
+    },
+    "已关闭": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closed"
+          }
+        }
+      }
+    },
+    "发布群公告": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Post Group Notice"
+          }
+        }
+      }
+    },
+    "企业微信媒体需在确认后复制到微信，单项上限 25 MB。无法完整复制时不发送合并卡片。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After confirmation, WeCom media will be copied to WeChat. Each item can be up to 25 MB. The combined message won’t be sent if any item can’t be copied in full."
+          }
+        }
+      }
+    },
+    "逐条发送会读取完整媒体，未缓存时需要下载。图片和视频按本机发送格式处理，不会用缩略图或单帧替代原内容。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forwarding separately uses the complete media and downloads uncached files. Photos and videos are converted for sending, never replaced with thumbnails or still frames."
+          }
+        }
+      }
+    },
+    "确认转发后，仅有企业微信来源的图片、视频或文件会先下载并重新上传到微信。原链接及凭据不会随卡片转发。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After confirmation, only photos, videos, and files from WeCom will be downloaded and uploaded to WeChat. Original links and credentials won’t be forwarded."
+          }
+        }
+      }
+    },
+    "企业微信会先尝试直接添加，仅在对方需要验证时发送验证消息。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeCom tries to add the contact directly. A request message is sent only if verification is required."
+          }
+        }
+      }
+    },
+    "微信已确认添加，联系人资料以通讯录同步为准。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat confirmed the new contact. Details will update when Contacts syncs."
+          }
+        }
+      }
+    },
+    "请先刷新群公告": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh the group notice first"
+          }
+        }
+      }
+    },
+    "请刷新后再编辑": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh before editing"
+          }
+        }
+      }
+    },
+    "仅群主和管理员可以发布群公告": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the group owner and admins can post notices."
+          }
+        }
+      }
+    },
+    "发布": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Post"
+          }
+        }
+      }
+    },
+    "确认向全体群成员发布公告？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Post This Notice to All Group Members?"
+          }
+        }
+      }
+    },
+    "确认发布": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm Post"
+          }
+        }
+      }
+    },
+    "选择一张图集封面": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an Album Cover"
+          }
+        }
+      }
+    },
+    "继续添加图片（最多 9 张）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Photos (Up to 9)"
+          }
+        }
+      }
+    },
+    "添加图片或视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Photos or Video"
+          }
+        }
+      }
+    },
+    "分享收藏笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share a Favorite Note"
+          }
+        }
+      }
+    },
+    "将分享笔记全文及所列附件。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The full note and all listed attachments will be shared."
+          }
+        }
+      }
+    },
+    "可见范围：%@%@%@ · 类型：%@。%@提交一次，结果不明时不会自动重发。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audience: %@%@%@ · Type: %@. %@ This post will be submitted once. It won’t be sent again automatically if the result is unknown."
+          }
+        }
+      }
+    },
+    " · 提醒 %lld 人": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " · Notify %lld"
+          }
+        }
+      }
+    },
+    " · 位置：%@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " · Location: %@"
+          }
+        }
+      }
+    },
+    "会话已变化，请移除后重新选择笔记。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The session changed. Remove the note and select it again."
+          }
+        }
+      }
+    },
+    "图集仅使用一张静态封面。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose one still image as the album cover."
+          }
+        }
+      }
+    },
+    "公众号图集": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Official Account Album"
+          }
+        }
+      }
+    },
+    "图集标题（必填）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Album title (required)"
+          }
+        }
+      }
+    },
+    "公众号文章链接": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Official Account article URL"
+          }
+        }
+      }
+    },
+    "原文图片数量：%lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos in the original article: %lld"
+          }
+        }
+      }
+    },
+    "公众号名称": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Official Account name"
+          }
+        }
+      }
+    },
+    "公众号原始 ID": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original Official Account ID"
+          }
+        }
+      }
+    },
+    "保存卡片后，还需从照片中选择一张图集封面。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After saving the card, select an album cover from Photos."
+          }
+        }
+      }
+    },
+    "轻应用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lite App"
+          }
+        }
+      }
+    },
+    "标题（必填）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Title (required)"
+          }
+        }
+      }
+    },
+    "轻应用 ID（必填）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lite App ID (required)"
+          }
+        }
+      }
+    },
+    "页面路径": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Page path"
+          }
+        }
+      }
+    },
+    "查询参数（请勿填写凭据）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Query parameters (no credentials)"
+          }
+        }
+      }
+    },
+    "说明": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Description"
+          }
+        }
+      }
+    },
+    "备用网页地址": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fallback URL"
+          }
+        }
+      }
+    },
+    "赞了你的朋友圈": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "liked your Moments post"
+          }
+        }
+      }
+    },
+    "在朋友圈提到了你": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mentioned you in Moments"
+          }
+        }
+      }
+    },
+    "未提交：收藏笔记已变更或暂不可读。请重新选择并核对正文及附件。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not posted. The favorite note changed or can’t be read. Select it again and check the text and attachments."
+          }
+        }
+      }
+    },
+    "小程序": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mini Program"
+          }
+        }
+      }
+    },
+    "收藏笔记 · 正文及 %lld 个附件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite note · Full text and %lld attachments"
+          }
+        }
+      }
+    },
+    "轻应用 · %@ %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lite App · %@ %@"
+          }
+        }
+      }
+    },
+    "%@ · %lld 张": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · %lld photos"
+          }
+        }
+      }
+    },
+    "请填写图集标题、图片数量和不含凭据的公众号文章链接。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter the album title, photo count, and an Official Account article URL without credentials."
+          }
+        }
+      }
+    },
+    "请检查轻应用标题、ID、页面路径和链接。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the Lite App title, ID, page path, and URL."
+          }
+        }
+      }
+    },
+    "笔记信息无效，请从微信收藏重新选择。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invalid note details. Select the note again from WeChat Favorites."
+          }
+        }
+      }
+    },
+    "小程序卡片无效，请重新打开小程序后分享。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invalid Mini Program card. Reopen the Mini Program before sharing."
+          }
+        }
+      }
+    },
+    "请选择一张图集封面。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose one album cover."
+          }
+        }
+      }
+    },
+    "微信拒绝读取该动态，操作未提交。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat denied access to this post. Nothing was submitted."
+          }
+        }
+      }
+    },
+    "朋友圈互动保存失败，稍后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t save Moments activity. Try again later."
+          }
+        }
+      }
+    },
+    "同步进度未保存，稍后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync progress wasn’t saved. Try again later."
+          }
+        }
+      }
+    },
+    "待处理转账": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending Transfers"
+          }
+        }
+      }
+    },
+    "方向": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Direction"
+          }
+        }
+      }
+    },
+    "按本机已同步的消息列出最近 200 笔。仅查看，不会发起收款、退款或状态查询。点按可定位到原消息。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows the latest 200 transfers in synced messages on this device. Viewing this list won’t accept, refund, or query a transfer. Tap to find the original message."
+          }
+        }
+      }
+    },
+    "读取失败，点按重试": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t Load. Tap to Retry."
+          }
+        }
+      }
+    },
+    "暂无待处理转账": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Pending Transfers"
+          }
+        }
+      }
+    },
+    "已发出 · 待对方处理": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sent · Awaiting Recipient"
+          }
+        }
+      }
+    },
+    "已收到 · 待核对": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Received · Review Needed"
+          }
+        }
+      }
+    },
+    "正在读取本机消息…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reading local messages…"
+          }
+        }
+      }
+    },
+    "已退还": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Returned"
+          }
+        }
+      }
+    },
+    "已过期": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expired"
+          }
+        }
+      }
+    },
+    "已收款（延迟到账）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accepted (Delayed Deposit)"
+          }
+        }
+      }
+    },
+    "操作结果待确认，请刷新转账状态。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Result unknown. Refresh the transfer status to check."
+          }
+        }
+      }
+    },
+    "企业微信同步返回异常": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unexpected WeCom sync response"
+          }
+        }
+      }
+    },
+    "群备注最多 256 字节，不能包含换行或控制字符。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The group remark can be up to 256 bytes, without line breaks or control characters."
+          }
+        }
+      }
+    },
+    "删除会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Chat"
+          }
+        }
+      }
+    },
+    "会话设置": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat Settings"
+          }
+        }
+      }
+    },
+    "暂时无法在线播放，请稍后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Streaming is unavailable. Try again later."
+          }
+        }
+      }
+    },
+    "查看配图 %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Image %lld"
+          }
+        }
+      }
+    },
+    "阅读模式": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reader"
+          }
+        }
+      }
+    },
+    "原网页": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original Page"
+          }
+        }
+      }
+    },
+    "标准字号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standard Text"
+          }
+        }
+      }
+    },
+    "放大字号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Larger Text"
+          }
+        }
+      }
+    },
+    "已复制": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied"
+          }
+        }
+      }
+    },
+    "复制 Markdown": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Markdown"
+          }
+        }
+      }
+    },
+    "暂无可读正文": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Article Text Found"
+          }
+        }
+      }
+    },
+    "返回网页": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to Page"
+          }
+        }
+      }
+    },
+    "请确认文章已加载，或在原网页完成验证。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wait for the article to load or complete verification on the original page."
+          }
+        }
+      }
+    },
+    "微信账号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat Account"
+          }
+        }
+      }
+    },
+    "公众号文章": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Official Account Article"
+          }
+        }
+      }
+    },
+    "网页链接": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web Link"
+          }
+        }
+      }
+    },
+    "视频号直播": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Channels Live"
+          }
+        }
+      }
+    },
+    "音乐分享": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Music Share"
+          }
+        }
+      }
+    },
+    "听一听音频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listen Audio"
+          }
+        }
+      }
+    },
+    "听一听歌单": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listen Playlist"
+          }
+        }
+      }
+    },
+    "分享卡片": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share Card"
+          }
+        }
+      }
+    },
+    "%@ · 分享卡片": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · Share Card"
+          }
+        }
+      }
+    },
+    "待对方收款": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Awaiting Recipient"
+          }
+        }
+      }
+    },
+    "待你确认收款": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Awaiting Your Confirmation"
+          }
+        }
+      }
+    },
+    "已收款": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accepted"
+          }
+        }
+      }
+    },
+    "已被接收": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accepted"
+          }
+        }
+      }
+    },
+    "对方已收款": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accepted by Recipient"
+          }
+        }
+      }
+    },
+    "你发起了一笔转账": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You sent a transfer"
+          }
+        }
+      }
+    },
+    "请收款": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfer received"
+          }
+        }
+      }
+    },
+    "查看大图": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Full Image"
+          }
+        }
+      }
+    },
+    "分享": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share"
+          }
+        }
+      }
+    },
+    "确认发表": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Post"
+          }
+        }
+      }
+    },
+    "只发表一次这条朋友圈？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Post to Moments Once?"
+          }
+        }
+      }
+    },
+    "确认后将提交一次朋友圈": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm to submit this post once."
+          }
+        }
+      }
+    },
+    "移除分享卡片": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Share Card"
+          }
+        }
+      }
+    },
+    "朋友圈正文": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Post text"
+          }
+        }
+      }
+    },
+    "网页": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Webpage"
+          }
+        }
+      }
+    },
+    "可以发表文字、最多 9 张照片、单个视频或分享卡片。公众号图集需选一张封面，收藏笔记将分享全文和附件。草稿只保留在当前账号会话中。确认后仅提交一次。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Post text, up to 9 photos, one video, or a share card. An Official Account album needs a cover. A favorite note includes its full text and attachments. Drafts last only for this account session. Confirming submits once."
+          }
+        }
+      }
+    },
+    "回复 %@：": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "replied to %@:"
+          }
+        }
+      }
+    },
+    "评论了你的朋友圈：": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "commented on your post:"
+          }
+        }
+      }
+    },
+    "与你的朋友圈互动": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "interacted with your post"
+          }
+        }
+      }
+    },
+    "公开": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Friends"
+          }
+        }
+      }
+    },
+    "私密": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Private"
+          }
+        }
+      }
+    },
+    "部分可见": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share With"
+          }
+        }
+      }
+    },
+    "不给谁看": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Don’t Share With"
+          }
+        }
+      }
+    },
+    "所有朋友可见": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Visible to all friends"
+          }
+        }
+      }
+    },
+    "仅自己可见": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Visible only to you"
+          }
+        }
+      }
+    },
+    "请至少选择一个可见的标签或联系人。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose at least one tag or contact to share with."
+          }
+        }
+      }
+    },
+    "公开（所有朋友）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All friends"
+          }
+        }
+      }
+    },
+    "仅自己": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only me"
+          }
+        }
+      }
+    },
+    "部分可见 · %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share only with: %@"
+          }
+        }
+      }
+    },
+    "不给谁看 · %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide from: %@"
+          }
+        }
+      }
+    },
+    "%lld 个标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld tags"
+          }
+        }
+      }
+    },
+    " 等%lld个标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " (%lld tags in all)"
+          }
+        }
+      }
+    },
+    "%lld 位联系人": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld contacts"
+          }
+        }
+      }
+    },
+    "未选择": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "None selected"
+          }
+        }
+      }
+    },
+    "%@ · %lld 项媒体": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · %lld media"
+          }
+        }
+      }
+    },
+    "空白": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Empty"
+          }
+        }
+      }
+    },
+    "图文": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text and photos"
+          }
+        }
+      }
+    },
+    "视频与文字": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Video and text"
+          }
+        }
+      }
+    },
+    "图片与视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos and video"
+          }
+        }
+      }
+    },
+    "图文视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text, photos, and video"
+          }
+        }
+      }
+    },
+    "网页链接（https://...）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web link (https://...)"
+          }
+        }
+      }
+    },
+    "文章链接（https://mp.weixin.qq.com/s/...）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Article URL (https://mp.weixin.qq.com/s/...)"
+          }
+        }
+      }
+    },
+    "播放页链接（webUrl）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Player URL (webUrl)"
+          }
+        }
+      }
+    },
+    "音频流链接（dataUrl）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio stream URL (dataUrl)"
+          }
+        }
+      }
+    },
+    "卡片类型": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Card Type"
+          }
+        }
+      }
+    },
+    "编辑朋友圈": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compose Post"
+          }
+        }
+      }
+    },
+    "清空草稿": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Draft"
+          }
+        }
+      }
+    },
+    "操作记录不可用，已停用发表功能。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t save the operation record. Posting is disabled."
+          }
+        }
+      }
+    },
+    "这一刻的想法…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What’s on your mind?"
+          }
+        }
+      }
+    },
+    "清空当前草稿？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear This Draft?"
+          }
+        }
+      }
+    },
+    "清空文字和媒体": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Text and Media"
+          }
+        }
+      }
+    },
+    "音乐": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Music"
+          }
+        }
+      }
+    },
+    "朋友圈": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moments"
+          }
+        }
+      }
+    },
+    "标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tags"
+          }
+        }
+      }
+    },
+    "文件大小": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File Size"
+          }
+        }
+      }
+    },
+    "试试备注、昵称、拼音或账号标识。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try a contact name, nickname, Pinyin or WeChat ID."
+          }
+        }
+      }
+    },
+    "备注、昵称、拼音或账号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contact Name, Nickname, Pinyin or ID"
+          }
+        }
+      }
+    },
+    "请先在联系人设置中核对上次更改。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check your last change in Contact Settings first."
+          }
+        }
+      }
+    },
+    "请重新连接微信": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnect to WeChat"
+          }
+        }
+      }
+    },
+    "本机聊天记录已保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your chat history is still on this device."
+          }
+        }
+      }
+    },
+    "正在核对微信端设置…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking settings with WeChat…"
+          }
+        }
+      }
+    },
+    "管理标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage Tags"
+          }
+        }
+      }
+    },
+    "联系人设置": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contact Settings"
+          }
+        }
+      }
+    },
+    "确认更改微信端设置？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change these settings in WeChat?"
+          }
+        }
+      }
+    },
+    "已在微信核对结果？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Have you checked the result in WeChat?"
+          }
+        }
+      }
+    },
+    "仅解除本机锁定": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock on This Device Only"
+          }
+        }
+      }
+    },
+    "不会重新提交，也不会把未确认的更改标成成功。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This won’t resubmit the change or mark an unconfirmed change as successful."
+          }
+        }
+      }
+    },
+    "更改结果待核对": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Awaiting Verification"
+          }
+        }
+      }
+    },
+    "重新核对": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Again"
+          }
+        }
+      }
+    },
+    "已在微信核对，解除锁定": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I Checked in WeChat. Unlock"
+          }
+        }
+      }
+    },
+    "重新核对只读取微信端结果，不会再次提交。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking only reads the result from WeChat. It won’t submit the change again."
+          }
+        }
+      }
+    },
+    "标签名称": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tag Name"
+          }
+        }
+      }
+    },
+    "新建标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Tag"
+          }
+        }
+      }
+    },
+    "保存新名称": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save New Name"
+          }
+        }
+      }
+    },
+    "取消重命名": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel Rename"
+          }
+        }
+      }
+    },
+    "重命名「%@」": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename “%@”"
+          }
+        }
+      }
+    },
+    "标签名称过长，请缩短后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The tag name is too long. Try a shorter name."
+          }
+        }
+      }
+    },
+    "标签名称不能包含逗号、顿号、分号或换行。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tag names can’t contain commas, semicolons or line breaks."
+          }
+        }
+      }
+    },
+    "已有同名标签。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A tag with this name already exists."
+          }
+        }
+      }
+    },
+    "搜索标签名称": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Tags"
+          }
+        }
+      }
+    },
+    "还没有标签，可在上方新建。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No tags yet. Create one above."
+          }
+        }
+      }
+    },
+    "暂无匹配的标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Matching Tags"
+          }
+        }
+      }
+    },
+    "重命名": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename"
+          }
+        }
+      }
+    },
+    "删除标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Tag"
+          }
+        }
+      }
+    },
+    "管理标签 %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage Tag %@"
+          }
+        }
+      }
+    },
+    "全部标签（%lld）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Tags (%lld)"
+          }
+        }
+      }
+    },
+    "企业微信备注": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeCom Contact Name"
+          }
+        }
+      }
+    },
+    "备注名": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contact Name"
+          }
+        }
+      }
+    },
+    "星标朋友": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starred Contacts"
+          }
+        }
+      }
+    },
+    "加入黑名单": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Block Contact"
+          }
+        }
+      }
+    },
+    "确认后仅修改这位联系人，开关以微信端核对结果为准。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only this contact will change. Switches show the settings confirmed by WeChat."
+          }
+        }
+      }
+    },
+    "标签归属不完整，暂时不能覆盖。请刷新后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some tags are missing. Refresh before replacing this contact’s tags."
+          }
+        }
+      }
+    },
+    "还没有标签，请先到通讯录的标签页新建。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a tag in Contacts → Tags first."
+          }
+        }
+      }
+    },
+    "保存所选标签（%lld）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save Selected Tags (%lld)"
+          }
+        }
+      }
+    },
+    "联系人标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contact Tags"
+          }
+        }
+      }
+    },
+    "保存将替换这位联系人的全部标签，包括搜索未显示的选项。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving replaces all tags for this contact, including those hidden by your search."
+          }
+        }
+      }
+    },
+    "移出企业微信通讯录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove from WeCom Contacts"
+          }
+        }
+      }
+    },
+    "不会删除本机聊天记录。只有收到联系人移除通知后才会更新列表。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your local chats will be kept. The list will update once WeCom confirms removal."
+          }
+        }
+      }
+    },
+    "新建标签「%@」。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create the tag “%@”."
+          }
+        }
+      }
+    },
+    "将「%@」改名为「%@」。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename “%@” to “%@”."
+          }
+        }
+      }
+    },
+    "删除标签「%@」，这会影响使用该标签的所有联系人，不会删除联系人。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove the tag “%@” from all contacts. No contacts will be deleted."
+          }
+        }
+      }
+    },
+    "清空 %@ 的标签。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear all tags for %@."
+          }
+        }
+      }
+    },
+    "将 %@ 的标签替换为：%@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replace the tags for %@ with: %@"
+          }
+        }
+      }
+    },
+    "将 %@ 设为星标朋友。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Star %@."
+          }
+        }
+      }
+    },
+    "取消 %@ 的星标。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unstar %@."
+          }
+        }
+      }
+    },
+    "将 %@ 加入微信黑名单。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Block %@ in WeChat."
+          }
+        }
+      }
+    },
+    "将 %@ 移出微信黑名单。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unblock %@ in WeChat."
+          }
+        }
+      }
+    },
+    "清除 %@ 的备注。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear the contact name for %@."
+          }
+        }
+      }
+    },
+    "将 %@ 的备注修改为「%@」。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change the contact name for %@ to “%@”."
+          }
+        }
+      }
+    },
+    "将 %@ 移出企业微信通讯录，保留本机记录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove %@ from WeCom Contacts and keep the chat history on this device."
+          }
+        }
+      }
+    },
+    "暂时无法核对微信端资料，未提交更改。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t verify the contact details in WeChat. No changes were sent."
+          }
+        }
+      }
+    },
+    "已核对，更改已生效。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change confirmed in WeChat."
+          }
+        }
+      }
+    },
+    "资料已在别处修改，请检查新内容后再操作。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The details changed elsewhere. Review the latest information before editing."
+          }
+        }
+      }
+    },
+    "没有提交，请重新读取当前设置。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing was sent. Reload the current settings."
+          }
+        }
+      }
+    },
+    "在线播放 · 未保存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Streaming · Not Saved"
+          }
+        }
+      }
+    },
+    "停止播放": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Playback"
+          }
+        }
+      }
+    },
+    "正在准备播放…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing Video…"
+          }
+        }
+      }
+    },
+    "暂时无法在线播放，可重试或下载完整视频。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Streaming is unavailable. Try again or download the full video."
+          }
+        }
+      }
+    },
+    "在线播放": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stream Video"
+          }
+        }
+      }
+    },
+    "下载完整视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download Full Video"
+          }
+        }
+      }
+    },
+    "开启消息免打扰后，才可以折叠会话。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mute this chat before moving it to Folded Chats."
+          }
+        }
+      }
+    },
+    "会话已收进消息页的折叠会话。关闭免打扰也会将它移出。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This chat is in Folded Chats. Unmuting it will move it back to the main list."
+          }
+        }
+      }
+    },
+    "当前资料不足以核对折叠状态，请稍后重新读取。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t verify the fold setting. Reload it later."
+          }
+        }
+      }
+    },
+    "设置同步到微信。折叠不会删除聊天记录，已置顶的会话会同时取消置顶。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folding syncs to WeChat and keeps your chat history. Pinned chats will be unpinned."
+          }
+        }
+      }
+    },
+    "折叠后会同时取消这条会话的置顶，聊天记录保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folding will also unpin the chat. Your chat history will be kept."
+          }
+        }
+      }
+    },
+    "此会话将移入消息页的折叠会话，聊天记录保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This chat will move to Folded Chats. Your chat history will be kept."
+          }
+        }
+      }
+    },
+    "黑名单": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked Contacts"
+          }
+        }
+      }
+    },
+    "名称、拼音、账号、标签或描述": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Name, Pinyin, ID, Tag or Description"
+          }
+        }
+      }
+    },
+    "已加入黑名单": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked"
+          }
+        }
+      }
+    },
+    "已星标": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starred"
+          }
+        }
+      }
+    },
+    "企业微信联系人设置": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeCom Contact Settings"
+          }
+        }
+      }
+    },
+    "标签、星标与黑名单": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tags, Stars & Blocking"
+          }
+        }
+      }
+    },
+    "联系人描述": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Description"
+          }
+        }
+      }
+    },
+    "通过右上角的标签按钮新建或管理标签，也可以刷新微信上的列表。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the tag button at the top right to create or manage tags, or refresh the list from WeChat."
+          }
+        }
+      }
+    },
+    "请选择 25 MiB 以内的静态图片。JPEG 和 PNG 最长边为 32,768 像素，超限时可按原文件添加。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a still image up to 25 MiB. JPEG and PNG images can be up to 32,768 pixels per side. Add larger images as files."
+          }
+        }
+      }
+    },
+    "无法准备第 %lld 张原图。JPEG、PNG 最长边为 32,768 像素，原图须在 25 MiB 以内。也可改用压缩图片。未提交任何照片。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t prepare original photo %lld. JPEG and PNG images can be up to 32,768 pixels per side. Originals must be 25 MiB or smaller. Try a compressed image instead. No photos were sent."
+          }
+        }
+      }
+    },
+    "通过当前微信账户加载，支持 512 MiB 以内的单个视频。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loads one video up to 512 MiB using your current WeChat account."
+          }
+        }
+      }
+    },
+    "新": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New"
+          }
+        }
+      }
+    },
+    "折叠会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folded Chats"
+          }
+        }
+      }
+    },
+    "%lld 条未读": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld unread"
+          }
+        }
+      }
+    },
+    "%lld 个折叠会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld folded chats"
+          }
+        }
+      }
+    },
+    "暂无折叠会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Folded Chats"
+          }
+        }
+      }
+    },
+    "未能保存已读状态，请稍后再试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t save the read status. Try again later."
+          }
+        }
+      }
+    },
+    "已读状态已同步": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read status synced"
+          }
+        }
+      }
+    },
+    "已在本机标为已读，其他设备尚未确认。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Marked as read on this device. Sync to other devices hasn’t been confirmed."
+          }
+        }
+      }
+    },
+    "正在同步已读状态…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing read status…"
+          }
+        }
+      }
+    },
+    "全部已读": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark All as Read"
+          }
+        }
+      }
+    },
+    "同时同步到其他设备，不删除互动记录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncs read status to your other devices without deleting any interactions"
+          }
+        }
+      }
+    },
+    "移出折叠会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move Out of Folded Chats"
+          }
+        }
+      }
+    },
+    "未接听": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Missed Call"
+          }
+        }
+      }
+    },
+    "语音/视频通话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice or Video Call"
+          }
+        }
+      }
+    },
+    "企业微信联系人未能保存，请稍后刷新。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t save WeCom contacts. Refresh to try again."
+          }
+        }
+      }
+    },
     "先查看实际地址，再选择是否打开": {
       "extractionState": "manual",
       "localizations": {
@@ -4724,13 +9912,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Account: %@\nThis closes the local session, removes saved authorization, and sends one sign-out request. Chat history is kept. The sign-in status of other devices is not verified."
+            "value": "Account: %@\nThis turns off automatic restoration and sends one sign-out request to WeChat. Chat history and saved authorization are kept. The sign-in status of other devices is not verified."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "账户：%@\n将停止本机会话、清理本机恢复凭据，并提交一次退出请求。保留聊天记录；不会确认其他设备的登录状态。"
+            "value": "账户：%@\n将停用自动恢复并向微信提交一次退出请求。保留聊天记录和已保存的授权，不会确认其他设备的登录状态。"
           }
         }
       }
@@ -4792,13 +9980,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Replacements left (unscanned QR codes only): %lld"
+            "value": "Up to %lld replacements for unscanned codes within this sign-in time limit"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未扫码到期后还可换码 %lld 次"
+            "value": "本次登录时限内，未扫码到期后最多还可换码 %lld 次"
           }
         }
       }
@@ -7030,13 +12218,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "“%@” will also be moved out of Folded Group Chats."
+            "value": "“%@” will also be moved out of Folded Chats."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "「%@」也将从折叠的群聊移出。"
+            "value": "「%@」也将移出折叠会话。"
           }
         }
       }
@@ -15017,6 +20205,17 @@
         }
       }
     },
+    "主动登录时，如本机授权缺失或设备信任已失效，将转为扫码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When you start sign-in, a QR code will appear if the saved login is missing or this device is no longer trusted."
+          }
+        }
+      }
+    },
     "改用扫码授权": {
       "extractionState": "manual",
       "localizations": {
@@ -15479,13 +20678,13 @@
         }
       }
     },
-    "无法生成合规 GIF。试试缩短片段、降低帧率或选更小的边长（最多 60 帧、512 KiB）。": {
+    "无法生成 GIF。请缩短片段、降低帧率或缩小尺寸。上限为 1 MiB、60 帧，所有帧合计不超过 1200 万像素。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Couldn't create a valid GIF. Shorten the clip or reduce frame rate or size. Limits: 60 frames and 512 KiB."
+            "value": "Couldn't create a GIF. Shorten the clip, lower the frame rate, or reduce the dimensions. Limits: 1 MiB, 60 frames, and 12 million pixels across all frames."
           }
         }
       }
@@ -23476,13 +28675,13 @@
         }
       }
     },
-    "请选择 512 KiB 以内、每边不超过 512 像素且不超过 60 帧的 GIF。": {
+    "请选择不超过 1 MiB、每边不超过 512 像素的 GIF、PNG 或 JPEG。动画最多 60 帧，所有帧合计不超过 1200 万像素。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose a GIF no larger than 512 KiB, with edges no longer than 512 pixels and at most 60 frames."
+            "value": "Choose a GIF, PNG, or JPEG up to 1 MiB and 512 pixels per side. Animations are limited to 60 frames and 12 million pixels across all frames."
           }
         }
       }

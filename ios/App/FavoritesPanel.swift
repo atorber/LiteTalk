@@ -3,22 +3,30 @@ import SwiftUI
 import UIKit
 import AVKit
 
-/// An inert copy of the selected content. Message identity is only a local
-/// freshness check; none of it is included in the cloud write.
+/// Text/link copies omit the source. A native picture, video or pin keeps
+/// its chat source only after an explicit, item-specific confirmation.
 struct ChatCloudFavoriteCopy {
     enum Content {
         case text(String)
         case link(title: String, address: String)
 
-        var command: CloudFavoriteCommand {
+        case image(AttachedPicture)
+        case video(AttachedVideo, VideoCopy)
+        case location(StaticLocationCard)
+
+        var command: CloudFavoriteCommand? {
             switch self {
             case .text(let value): .saveText(value)
             case .link(let title, let address): .saveLink(title: title, address: address)
+            case .image, .video, .location: nil
             }
         }
 
         func matches(_ other: Self) -> Bool {
             switch (self, other) {
+            case (.image(let a), .image(let b)): a == b
+            case (.video(let a, let ca), .video(let b, let cb)): a == b && ca == cb
+            case (.location(let a), .location(let b)): a == b
             case (.text(let original), .text(let current)):
                 original.utf8.elementsEqual(current.utf8)
             case (.link(let originalTitle, let originalAddress), .link(let currentTitle, let currentAddress)):
@@ -32,17 +40,40 @@ struct ChatCloudFavoriteCopy {
     let key: MessageKey
     let serviceKey: MessageKey
     let content: Content
-    private let timestamp: TimeInterval
-    private let outgoing: Bool
+    let timestamp: TimeInterval
+    let outgoing: Bool
+    let sender: String?
 
     init?(row: ChatMessage, plainText: @autoclosure () -> String?) {
         guard !row.isLocal, TextDelivery.validServerID(row.serviceKey.serverOrLocalID), !row.isSystemNotice,
               row.callHistory == nil, row.applicationMessage == nil, row.quoteServerID == nil,
               row.embeddedQuote == nil, row.localPicture != true, row.originalPhotoSource == nil,
-              row.attachedImage == nil, row.attachedVideo == nil, row.attachedFile == nil, row.attachedVoice == nil,
-              row.attachedSticker == nil, row.attachedForward == nil, !row.hasStaticCard,
-              row.protectedAttachmentBytes == 0 else { return nil }
-        if let card = row.attachedLink {
+              row.attachedFile == nil, row.attachedVoice == nil, row.attachedSticker == nil, row.attachedForward == nil,
+              row.attachedContact == nil else { return nil }
+        let structured = row.attachedLocation != nil || row.attachedImage != nil || row.attachedVideo != nil
+        if structured {
+            let isRoom = GroupCreationDraft.validRoom(row.threadID)
+            guard row.key == row.serviceKey, row.attachedLink == nil,
+                  isRoom || ContactRemarkSnapshot.validPeer(row.threadID) || DirectoryCache.validOpenIM(row.threadID),
+                  !isRoom || row.outgoing || row.groupSenderID != nil else { return nil }
+            sender = isRoom && !row.outgoing ? row.groupSenderID : nil
+        } else {
+            guard row.protectedAttachmentBytes == 0 else { return nil }
+            sender = nil
+        }
+        if let picture = row.attachedImage {
+            guard row.attachedVideo == nil, row.attachedLocation == nil, picture.isValid,
+                  picture.variants.contains(.original), picture.protectedPacket != nil else { return nil }
+            content = .image(picture)
+        } else if let video = row.attachedVideo {
+            guard row.attachedLocation == nil, video.isValid, video.protectedPacket != nil,
+                  let version = video.copies.first(where: { $0.kind == .original }) ?? video.copies.first(where: { $0.kind == .standard }),
+                  version.byteCount <= 200 << 20 else { return nil }
+            content = .video(video, version)
+        } else if let pin = row.attachedLocation {
+            guard pin.isValid, (0...30).contains(pin.scale ?? 15) else { return nil }
+            content = .location(pin)
+        } else if let card = row.attachedLink {
             guard card.kind == .link, let title = card.title, Self.validText(title, max: 256),
                   let raw = card.url, !raw.unicodeScalars.contains(where: { $0.properties.generalCategory == .format }),
                   let address = LinkCard.webAddress(raw)?.absoluteString else { return nil }
@@ -59,7 +90,7 @@ struct ChatCloudFavoriteCopy {
 
     func matches(_ other: Self) -> Bool {
         key == other.key && serviceKey == other.serviceKey && timestamp == other.timestamp &&
-            outgoing == other.outgoing && content.matches(other.content)
+            outgoing == other.outgoing && sender == other.sender && content.matches(other.content)
     }
 
     private static func validText(_ value: String, max: Int) -> Bool {
@@ -125,17 +156,29 @@ struct ChatCloudFavoriteCopyReview: View {
     let account: String
     let copy: ChatCloudFavoriteCopy
     let permitted: @MainActor () -> Bool
-    let submit: @MainActor () async throws -> CloudFavoriteReceipt
+    let submit: @MainActor (CloudFavoriteChatTouch?) async throws -> CloudFavoriteReceipt
     @Environment(\.dismiss) private var dismiss
     @State private var task: Task<Void, Never>?
     @State private var status: LocalizedStringKey?
     @State private var receipt: CloudFavoriteReceipt?
+    @State private var reviewed = false
+    @State private var touch: CloudFavoriteChatTouch?
+    @State private var confirmTouch = false
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     switch copy.content {
+                    case .image:
+                        Label("原图及预览图", systemImage: "photo")
+                    case .video(_, let selected):
+                        LabeledContent(selected.kind == .original ? "原始视频" : "标准视频") {
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(selected.byteCount), countStyle: .file))
+                        }
+                    case .location(let place):
+                        Label(place.headline, systemImage: "mappin")
+                        Text(verbatim: "\(place.latitude), \(place.longitude)").font(.caption.monospaced())
                     case .text(let value):
                         Text(verbatim: value)
                     case .link(let title, let address):
@@ -150,27 +193,71 @@ struct ChatCloudFavoriteCopyReview: View {
                         }
                     }
                 } header: {
-                    Text("另存内容")
+                    Text(touch == nil ? "另存内容" : "已收藏的消息")
                 } footer: {
-                    Text("仅新建一条文字或网页收藏，不保留原消息、发送者、聊天来源或附件。不会访问网页或加载缩略图。")
+                    if touch != nil {
+                        Text("这条消息已收藏。确认后只更新现有收藏的时间，不会重复上传、新建或修改内容。")
+                    } else if copy.content.command == nil {
+                        Text("将保留来源会话和消息编号。图片或视频需先读取核验，再上传至当前账号的微信收藏。")
+                    } else {
+                        Text("仅新建一条文字或网页收藏，不保留原消息、发送者、聊天来源或附件。不会访问网页或加载缩略图。")
+                    }
                 }
                 Section("保存目标") {
                     LabeledContent("微信账号") { Text(verbatim: account) }
+                    if let touch { LabeledContent("原收藏编号", value: String(touch.version.id)) }
+                    if copy.content.command == nil {
+                        LabeledContent("来源会话") { Text(verbatim: copy.key.threadID) }
+                        LabeledContent("消息时间") {
+                            Text(Date(timeIntervalSince1970: copy.timestamp), format: .dateTime.month().day().hour().minute().second())
+                        }
+                    }
                 }
                 if task != nil { ProgressView("正在保存并核对微信收藏…") }
                 if let status { Text(status) }
-                else if let receipt { CloudFavoriteInlineSaveResultView(receipt: receipt) }
+                else if let receipt {
+                    if touch != nil && receipt.outcome == .accepted { Text("已核对并更新原收藏的时间。") }
+                    else { CloudFavoriteInlineSaveResultView(receipt: receipt) }
+                }
             }
-            .navigationTitle("另存到微信云端收藏")
+            .navigationTitle(touch == nil ? "另存到微信云端收藏" : "更新微信收藏时间")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(status == nil && receipt == nil ? "取消" : "关闭") { dismiss() }.disabled(task != nil)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("确认另存", action: save).disabled(task != nil || status != nil || receipt != nil || !permitted())
+                    Button(touch == nil ? "确认另存" : "更新时间") {
+                        if touch != nil { confirmTouch = true } else { save() }
+                    }.disabled(!reviewed || task != nil || status != nil || receipt != nil || !permitted())
                 }
             }
+        }
+        .task {
+            guard permitted(), !reviewed, status == nil, !Task.isCancelled else { return }
+            do {
+                if copy.content.command == nil {
+                    guard let id = UInt64(copy.serviceKey.serverOrLocalID), id > 0 else { throw CloudFavoritesCache.Issue.changed }
+                    let type: Int32
+                    switch copy.content {
+                    case .image: type = 2
+                    case .video: type = 4
+                    case .location: type = 6
+                    default: throw CloudFavoritesCache.Issue.changed
+                    }
+                    touch = try CloudFavoritesCache(account: account).knownChatFavorite(
+                        serverID: id, type: type, peer: copy.key.threadID, sender: copy.sender, outgoing: copy.outgoing)
+                }
+                reviewed = true
+            } catch CloudFavoritesCache.Issue.pendingWrite {
+                status = "上次写入待确认，请先在「收藏」核对。"
+            } catch { status = "无法核对已有收藏，请先同步微信收藏。不会重复保存。" }
+        }
+        .confirmationDialog("更新原收藏时间？", isPresented: $confirmTouch, titleVisibility: .visible, presenting: touch) { _ in
+            Button("仅更新时间") { save() }
+            Button("取消", role: .cancel) {}
+        } message: { pinned in
+            Text("微信账号 \(account)，收藏编号 \(String(pinned.version.id))。不会增加新收藏。")
         }
         .interactiveDismissDisabled(task != nil)
         .onDisappear { task?.cancel() }
@@ -178,7 +265,7 @@ struct ChatCloudFavoriteCopyReview: View {
     }
 
     private func save() {
-        guard task == nil, status == nil, receipt == nil else { return }
+        guard reviewed, task == nil, status == nil, receipt == nil else { return }
         task = Task {
             defer { task = nil }
             guard !Task.isCancelled, permitted() else {
@@ -186,11 +273,13 @@ struct ChatCloudFavoriteCopyReview: View {
                 return
             }
             do {
-                let result = try await submit()
+                let result = try await submit(touch)
                 guard !Task.isCancelled, permitted() else { return }
                 receipt = result
             } catch CloudFavoritesCache.Issue.pendingWrite {
                 if !Task.isCancelled, permitted() { status = "未提交：上次写入待确认。请先在「微信收藏」核对，不要重复保存。" }
+            } catch CloudFavoritesCache.Issue.changed {
+                if !Task.isCancelled, permitted() { status = "未提交：该消息已有收藏记录或已变化，请先核对原收藏。" }
             } catch {
                 if !Task.isCancelled, permitted() { status = "未提交：无法保存本次操作状态。" }
             }

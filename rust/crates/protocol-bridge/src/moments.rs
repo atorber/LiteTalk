@@ -72,6 +72,8 @@ pub(crate) struct Intent {
     #[serde(default)]
     pub reply_comment_id: Option<i32>,
     #[serde(default)]
+    pub reply_comment_id2: Option<String>,
+    #[serde(default)]
     pub reply_username: Option<String>,
 }
 
@@ -167,7 +169,7 @@ pub(crate) struct PublishLocation {
 pub(crate) struct PublishIntent {
     pub account: String,
     pub operation: String,
-    pub client_id: String,
+    pub created_at: u32,
     pub visibility: String,
     #[serde(default)]
     pub visible_users: Vec<String>,
@@ -211,26 +213,11 @@ fn default_media_kind() -> String {
     "none".into()
 }
 
-pub(crate) fn hex_32_lower(value: &str) -> bool {
-    value.len() == 32
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 pub(crate) fn decode_hex_bytes(hex: &str, max_bytes: usize) -> Option<Vec<u8>> {
-    if hex.is_empty()
-        || !hex.len().is_multiple_of(2)
-        || hex.len() / 2 > max_bytes
-        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() / 2 > max_bytes {
         return None;
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        out.push(u8::from_str_radix(&hex[i..i + 2], 16).ok()?);
-    }
-    Some(out)
+    hex::decode(hex).ok()
 }
 #[derive(Clone, Default)]
 pub(crate) struct State {
@@ -247,6 +234,8 @@ pub(crate) struct State {
     /// Posts deleted remotely (either via DeleteFlag != 0, detail error, or refresh-window absence).
     pub remote_deleted: HashSet<u64>,
     pub sync_wire_mode: Option<wechat_ext_moments::MomentsSyncWireMode>,
+    pub last_notice_read: u32,
+    pub last_publish_time: u32,
 }
 impl State {
     pub fn request_cursor(&self, mode: ReadMode) -> Option<TimelineCursor> {
@@ -520,18 +509,15 @@ impl State {
                 .filter(|(_, p)| p.publisher == username)
                 .map(|(id, _)| *id)
                 .collect();
-            let min_id = fresh_ids.iter().min().copied();
+            let min_id = page.oldest_regular;
             for id in cached_ids {
                 if fresh_ids.contains(&id) {
                     continue;
                 }
-                let in_window = if max_id == 0 && page.reached_end {
-                    true
-                } else if max_id == 0 {
-                    min_id.is_some_and(|m| id > m)
-                } else {
-                    min_id.is_some_and(|m| id > m && id < max_id)
-                };
+                // Ending pagination alone does not authorize purging older history.
+                // Pinned rows and mobile gap pages never widen the regular window.
+                let in_window = (max_id == 0 || id < max_id)
+                    && (page.prunes_older || min_id.is_some_and(|m| id >= m));
                 if in_window {
                     if username == own {
                         if self.posts.contains_key(&id) {
@@ -578,7 +564,8 @@ impl State {
             .rev()
             .map(|post| self.view_post(post))
             .collect();
-        json!({"account":account,"posts":posts,"canLoadMore":self.can_load_more,"limited":self.limited})
+        json!({"account":account,"posts":posts,"canLoadMore":self.can_load_more,
+            "nextMaxId":self.cursor.max_id.to_string(),"limited":self.limited})
     }
     pub fn insert(&mut self, post: MomentPost) -> bool {
         if let Ok(id) = post.id.parse::<u64>() {
@@ -604,7 +591,7 @@ impl State {
         intent.account == own
             && id != 0
             && id.to_string() == intent.post
-            && operation_id(&intent.operation)
+            && crate::text_send::canonical_operation(intent.operation.as_bytes())
             && !self.attempts.contains(&intent.operation)
             && self.attempts.len() < 1024
             && !self.delete_accepted.contains(&id)
@@ -617,28 +604,29 @@ impl State {
                     intent.content.is_empty()
                         && intent.comment.is_none()
                         && intent.reply_comment_id.is_none()
+                        && intent.reply_comment_id2.is_none()
                         && intent.reply_username.is_none()
                 }
                 "comment" => {
                     !intent.content.trim().is_empty()
                         && intent.content.len() <= 2000
                         && intent.comment.is_none()
-                        && match (intent.reply_comment_id, intent.reply_username.as_deref()) {
-                            (None, None) => true,
-                            (Some(cid), Some(user)) => cid != 0 && !user.trim().is_empty(),
-                            _ => false,
-                        }
+                        && self
+                            .get_post(id)
+                            .is_some_and(|post| reply_selection(intent, post).is_ok())
                 }
                 "delete_comment" => {
                     intent.content.is_empty()
                         && intent.comment.is_some_and(|v| v != 0)
                         && intent.reply_comment_id.is_none()
+                        && intent.reply_comment_id2.is_none()
                         && intent.reply_username.is_none()
                 }
                 "delete_post" => {
                     intent.content.is_empty()
                         && intent.comment.is_none()
                         && intent.reply_comment_id.is_none()
+                        && intent.reply_comment_id2.is_none()
                         && intent.reply_username.is_none()
                         && self.get_post(id).is_some_and(|p| p.publisher == own)
                 }
@@ -653,8 +641,8 @@ impl State {
         own: &str,
     ) -> Result<(), &'static str> {
         if intent.account != own
-            || !operation_id(&intent.operation)
-            || !hex_32_lower(&intent.client_id)
+            || !crate::text_send::canonical_operation(intent.operation.as_bytes())
+            || intent.created_at <= self.last_publish_time
             || self.attempts.contains(&intent.operation)
             || self.attempts.len() >= 1024
         {
@@ -722,6 +710,11 @@ impl State {
         {
             return Err("invalid_content");
         }
+        if intent.share_card.is_some()
+            && !matches!(intent.media_kind.as_str(), "share_card" | "photo_article")
+        {
+            return Err("invalid_share_card");
+        }
         let has_text = !intent.content.trim().is_empty();
         match intent.media_kind.as_str() {
             "none" => {
@@ -740,14 +733,21 @@ impl State {
                     return Err("invalid_media_payload");
                 }
             }
-            "share_card" => {
-                if media_count != 0 {
+            "share_card" | "photo_article" => {
+                let photo_set = intent.media_kind == "photo_article";
+                if media_count != usize::from(photo_set) {
                     return Err("invalid_media_payload");
                 }
                 let Some(card) = intent.share_card.as_ref() else {
                     return Err("invalid_share_card");
                 };
-                if wechat_ext_moments::validate_share_card(card).is_err() {
+                if photo_set
+                    != matches!(
+                        card,
+                        wechat_ext_moments::MomentPostShareCard::PhotoArticle { .. }
+                    )
+                    || wechat_ext_moments::validate_share_card(card).is_err()
+                {
                     return Err("invalid_share_card");
                 }
             }
@@ -758,15 +758,34 @@ impl State {
     }
 }
 
-fn operation_id(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
-            }
-        })
+/// A reply must match a unique row by author and all available IDs. Never
+/// downgrade an incomplete or stale reply into a top-level comment.
+fn reply_selection<'a>(
+    intent: &Intent,
+    post: &'a MomentPost,
+) -> Result<Option<&'a wechat_ext_moments::MomentComment>, &'static str> {
+    let wide = intent.reply_comment_id2.as_deref();
+    if intent.reply_comment_id.is_none() && wide.is_none() && intent.reply_username.is_none() {
+        return Ok(None);
+    }
+    let user = intent
+        .reply_username
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("reply_target_missing")?;
+    if intent.reply_comment_id == Some(0)
+        || (intent.reply_comment_id.is_none() && wide.is_none())
+        || wide.is_some_and(|s| !s.parse::<u64>().is_ok_and(|v| v != 0 && v.to_string() == s))
+    {
+        return Err("reply_target_missing");
+    }
+    let mut found = post.comments.iter().filter(|c| {
+        c.username == user && c.id == intent.reply_comment_id && c.id2.as_deref() == wide
+    });
+    match (found.next(), found.next()) {
+        (Some(c), None) => Ok(Some(c)),
+        _ => Err("reply_target_missing"),
+    }
 }
 
 /// Fresh detail, not a cached UI flag, authorizes a state-changing request.
@@ -774,7 +793,7 @@ pub(crate) fn write_preflight(
     intent: &Intent,
     fresh: &MomentPost,
     own: &str,
-) -> Result<(), &'static str> {
+) -> Result<Option<wechat_ext_moments::MomentReplyTarget>, &'static str> {
     if fresh.id != intent.post {
         return Err("target_changed");
     }
@@ -783,7 +802,7 @@ pub(crate) fn write_preflight(
         "delete_post" if !intent.content.is_empty() || intent.comment.is_some() => {
             Err("invalid_action")
         }
-        "delete_post" => Ok(()),
+        "delete_post" => Ok(None),
         "like" if fresh.liked != Some(false) => Err("like_state_changed"),
         "unlike" if fresh.liked != Some(true) => Err("like_state_changed"),
         "delete_comment" => {
@@ -793,26 +812,15 @@ pub(crate) fn write_preflight(
                     if (comment.username == own || fresh.publisher == own)
                         && comment.id.is_some() =>
                 {
-                    Ok(())
+                    Ok(None)
                 }
                 _ => Err("comment_not_owned_or_missing"),
             }
         }
-        "comment" => {
-            if let (Some(reply_id), Some(reply_user)) =
-                (intent.reply_comment_id, intent.reply_username.as_deref())
-            {
-                if !fresh
-                    .comments
-                    .iter()
-                    .any(|c| c.id == Some(reply_id) && c.username == reply_user)
-                {
-                    return Err("reply_target_missing");
-                }
-            }
-            Ok(())
-        }
-        "like" | "unlike" => Ok(()),
+        "comment" => reply_selection(intent, fresh)?
+            .map(|comment| comment.reply_target().map_err(|_| "reply_target_missing"))
+            .transpose(),
+        "like" | "unlike" => Ok(None),
         _ => Err("invalid_action"),
     }
 }
@@ -837,8 +845,25 @@ pub(crate) fn reconciled(
                 .filter(|c| {
                     c.username == own
                         && c.content == intent.content
-                        && c.id.is_some()
-                        && !before.comments.iter().any(|old| old.id == c.id)
+                        && (c.id.is_some() || c.id2.is_some())
+                        && !before.comments.iter().any(|old| {
+                            (old.id.is_some() && old.id == c.id)
+                                || (old.id2.is_some() && old.id2 == c.id2)
+                        })
+                        && match intent.reply_comment_id2.as_ref() {
+                            Some(wide) => {
+                                c.reply_comment_id2.as_ref() == Some(wide)
+                                    && c.reply_comment_id
+                                        .is_none_or(|id| Some(id) == intent.reply_comment_id)
+                            }
+                            None => {
+                                c.reply_comment_id == intent.reply_comment_id
+                                    && c.reply_comment_id2.is_none()
+                            }
+                        }
+                        && c.reply_username
+                            .as_ref()
+                            .is_none_or(|user| Some(user) == intent.reply_username.as_ref())
                 })
                 .count()
                 == 1

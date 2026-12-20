@@ -14,6 +14,10 @@ private final class LiveMemoryDisk: InboxPersistence {
 @main
 private enum LiveBridgeChecks {
     static func main() async throws {
+        if CommandLine.arguments.contains("--logout-only") {
+            try await checkLogoutJournal()
+            return
+        }
         if CommandLine.arguments.contains("--foreground-only") {
             try checkForegroundPlan()
             await checkForegroundWake()
@@ -23,7 +27,7 @@ private enum LiveBridgeChecks {
         precondition(NativeWorkspace(profile: Data("{}".utf8)) == nil)
         let malformed = NativeWorkspace(profile: Data(#"{"account":"isolated_test"}"#.utf8))!
         malformed.setForeground(true)
-        await malformed.begin()
+        await malformed.signIn(NativeLoginBudget(options: .init(strategy: .qr))!)
         precondition(malformed.phase == .failed("无法启动授权连接") && malformed.inbox == nil)
         let deviceLocal = NativeWorkspace(profile: Data(#"{"account":"isolated_test"}"#.utf8), installation: UUID())!
         deviceLocal.setForeground(true)
@@ -392,8 +396,10 @@ private enum LiveBridgeChecks {
         precondition(obsolete == nil)
         let confirmed = try journal.settle(second,
             reply: .init(account: account, operation: second.operation, outcome: .confirmed,
-                         credentialsCleared: true, serviceCode: 0))
-        precondition(confirmed?.outcome == .confirmed)
+                         credentialsCleared: false, serviceCode: 0))
+        precondition(confirmed?.outcome == .confirmed && confirmed?.credentialsCleared == false)
+        let retained = try journal.load()
+        precondition(retained == confirmed)
 
         let other = AccountLogoutJournal(account: "foreign", disk: disk)
         do {
@@ -403,6 +409,12 @@ private enum LiveBridgeChecks {
         let removed = try journal.allowNewRecord(after: confirmed!)
         let final = try journal.load()
         precondition(removed && final == nil)
+        let local = try journal.signOutLocally(retained: true)
+        precondition(local.outcome == .localOnly && !local.credentialsCleared)
+        let repeated = try journal.signOutLocally(retained: true)
+        precondition(repeated == local)
+        let deleted = try journal.markCredentialsCleared(for: local)
+        precondition(deleted?.credentialsCleared == true)
         print("Logout journal checks passed: durable fence, no replay, foreign/stale receipts and verified confirmation.")
     }
 }

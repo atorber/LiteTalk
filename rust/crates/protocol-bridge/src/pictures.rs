@@ -6,6 +6,7 @@ use crate::attachments::DownloadPlan;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{
     codecs::{gif::GifDecoder, jpeg::JpegEncoder, png::PngEncoder, webp::WebPDecoder},
+    imageops,
     metadata::LoopCount,
     AnimationDecoder, DynamicImage, Frames, ImageDecoder, ImageEncoder, ImageFormat, ImageReader,
     Limits, Rgb, RgbImage, RgbaImage,
@@ -14,11 +15,12 @@ use roxmltree::{Document, Node, ParsingOptions};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Cursor;
+use wechat_ext_compat::xml_read::child;
 use wechat_protocol::{
     media::{
         validate_tp_auth_key, validate_tp_media_url, DownloadReceipt, DownloadedMedia,
-        MediaDescriptor, MediaQuality, PreparedImageUpload, TpMediaDescriptor,
-        MAX_CDN_TRANSFER_BYTES,
+        MediaDescriptor, MediaQuality, PreparedImageUpload, PreparedStandardImageUpload,
+        TpMediaDescriptor, MAX_CDN_TRANSFER_BYTES,
     },
     wire::{self, AddMessage},
 };
@@ -105,14 +107,6 @@ impl Variant {
     }
 }
 
-fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
-    let mut found = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let first = found.next()?;
-    (found.next().is_none() && first.tag_name().namespace().is_none()).then_some(first)
-}
-
 fn from_xml(text: &str) -> Option<Document<'_>> {
     if text.len() > MAX_PACKET {
         return None;
@@ -168,6 +162,7 @@ fn plan(img: Node<'_, '_>, variant: Variant) -> Option<DownloadPlan> {
     };
     let length = |field| {
         img.attribute(field)
+            .filter(|value| !value.is_empty() && !(variant != Variant::Original && *value == "0"))
             .map(|value| num(value).filter(|&n| n <= limit as u64).ok_or(()))
             .transpose()
             .ok()
@@ -274,7 +269,99 @@ fn offer_from_doc(packet: &[u8], doc: &Document<'_>) -> Option<Value> {
     if variants.is_empty() {
         return None;
     }
-    Some(json!({"variants":variants,"protectedPacket":STANDARD.encode(packet)}))
+    let dim = |keys: &[&str]| -> Option<u32> {
+        keys.iter()
+            .filter_map(|k| img.attribute(*k))
+            .filter_map(|v| v.parse::<u32>().ok())
+            .find(|&n| (1..=16_384).contains(&n))
+    };
+    let thumb_width = dim(&["cdnthumbwidth", "imgwidth"]);
+    let thumb_height = dim(&["cdnthumbheight", "imgheight"]);
+    let content_digest = img
+        .attribute("md5")
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| {
+            let source_id = img
+                .attribute("cdnbigimgurl")
+                .or_else(|| img.attribute("cdnmidimgurl"))
+                .or_else(|| img.attribute("cdnthumburl"))
+                .filter(|s| !s.is_empty())?;
+            use sha2::Digest;
+            let hash = sha2::Sha256::digest(source_id.as_bytes());
+            Some(hex::encode(&hash[..16]))
+        });
+    let mut obj = serde_json::Map::new();
+    obj.insert("variants".into(), json!(variants));
+    obj.insert(
+        "protectedPacket".into(),
+        json!(STANDARD.encode(packet)),
+    );
+    if let Some(w) = thumb_width {
+        obj.insert("thumbWidth".into(), json!(w));
+    }
+    if let Some(h) = thumb_height {
+        obj.insert("thumbHeight".into(), json!(h));
+    }
+    if let Some(digest) = content_digest {
+        obj.insert("contentDigest".into(), json!(digest));
+    }
+    Some(Value::Object(obj))
+}
+
+pub(crate) fn mini_program_cover_thumbnail_for(
+    payload: &[u8],
+    account: &str,
+    thread: &str,
+    id: &str,
+) -> Option<MediaDescriptor> {
+    if payload.len() > MAX_PACKET {
+        return None;
+    }
+    let msg = wire::decode_add_message(payload, account).ok()?;
+    if msg.message_type != 49 || msg.peer != thread || msg.server_message_id.as_deref() != Some(id)
+    {
+        return None;
+    }
+    let doc = crate::message_projection::message_xml(&msg, account)?;
+    let app = crate::message_projection::link_app(doc.root_element())?;
+    let subtype = child(app, "type")
+        .and_then(|n| n.text())
+        .and_then(|t| t.trim().parse::<i32>().ok())?;
+    if !matches!(subtype, 33 | 36 | 44 | 46 | 48) {
+        return None;
+    }
+    let attach = child(app, "appattach")?;
+    let file_id = child(attach, "cdnthumburl")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 8192
+                && v.is_ascii()
+                && !v
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                && !v.contains("://")
+        })?;
+    let key_hex = child(attach, "cdnthumbaeskey")
+        .and_then(|n| n.text())
+        .map(str::trim)?;
+    let aes_key = aes(key_hex)?;
+    let expected_bytes = child(attach, "cdnthumblength")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .and_then(num)
+        .filter(|&n| n <= MAX_SOURCE as u64);
+    Some(MediaDescriptor {
+        file_id: file_id.into(),
+        aes_key,
+        quality: MediaQuality::Thumbnail,
+        expected_bytes,
+        expected_md5: None,
+        strict_size: false,
+        expires_at: None,
+    })
 }
 
 pub(crate) fn plan_for(
@@ -299,6 +386,9 @@ pub(crate) fn plan_for(
             if let Some(thumb) = crate::stickers::thumbnail_for(payload, account, thread, id) {
                 return Some(DownloadPlan::Cdn(thumb));
             }
+            if let Some(thumb) = mini_program_cover_thumbnail_for(payload, account, thread, id) {
+                return Some(DownloadPlan::Cdn(thumb));
+            }
         }
         let content = crate::message_projection::quoted_media_content(&msg, account, 3)?;
         plan(image_node(&from_xml(&content)?)?, variant)
@@ -320,6 +410,7 @@ pub(crate) fn original_plan(
 pub(crate) fn preview_reservation(plan: &DownloadPlan, variant: Variant) -> Option<u64> {
     match plan.expected_bytes() {
         Some(size) if (1..=MAX_SOURCE as u64).contains(&size) => Some(size),
+        None if variant == Variant::Standard => Some(2 * 1024 * 1024),
         None if matches!(variant, Variant::Thumbnail | Variant::VideoPoster) => Some(512 * 1024),
         _ => None,
     }
@@ -789,6 +880,7 @@ fn decode_still(input: &[u8]) -> Option<DynamicImage> {
 
 /// Build independent, metadata-free JPEG copies using mobile bounds, then
 /// pass them to the upstream image upload preparer unchanged.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prepare_upload(input: &[u8], recipient: &str) -> Option<PreparedImageUpload> {
     if input.len() > MAX_UPLOAD_JPEG || !input.starts_with(&[0xff, 0xd8, 0xff]) {
         return None;
@@ -801,15 +893,141 @@ pub(crate) fn prepare_upload(input: &[u8], recipient: &str) -> Option<PreparedIm
     prepare_copies(&original, &pixels, recipient)
 }
 
+/// Official-client standard image copies without an unused original copy
+/// (`filetype = 2`): <=1080 short edge JPEG q60 (or clean PNG when resizing isn't
+/// needed and JPEG saves <10%) + <=180 px thumbnail JPEG.
+pub(crate) fn prepare_standard_upload(
+    input: &[u8],
+    recipient: &str,
+) -> Option<PreparedStandardImageUpload> {
+    if input.is_empty() || input.len() > MAX_SOURCE {
+        return None;
+    }
+    let format = image::guess_format(input).ok()?;
+    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
+        return None;
+    }
+    let upright = decode_still(input)?;
+    let flat = on_white_rgb(&upright);
+    let (std_w, std_h) = official_standard_dimensions(flat.width(), flat.height());
+    let (standard, file_name) = if (std_w, std_h) != flat.dimensions() {
+        let resized = DynamicImage::ImageRgb8(imageops::thumbnail(&flat, std_w, std_h));
+        (encode_rgb_jpeg(&resized.to_rgb8(), 60)?, "photo.jpg")
+    } else {
+        let jpeg = encode_rgb_jpeg(&flat, 60)?;
+        if format == ImageFormat::Png && input.len() <= 3_135_488 {
+            if let Some(png) = clean_png_bytes(&upright) {
+                let saved = png.len().saturating_sub(jpeg.len());
+                if saved * 100 < 10 * png.len() && png.len() <= 3_135_488 {
+                    let thumb = official_thumbnail_jpeg(&flat)?;
+                    return PreparedStandardImageUpload::prepare(&png, &thumb, "photo.png", recipient)
+                        .ok();
+                }
+            }
+        }
+        (jpeg, "photo.jpg")
+    };
+    let thumbnail = official_thumbnail_jpeg(&flat)?;
+    PreparedStandardImageUpload::prepare(&standard, &thumbnail, file_name, recipient).ok()
+}
+
 pub(crate) fn prepare_original_upload(
     original: &[u8],
     display: &[u8],
     recipient: &str,
 ) -> Option<PreparedImageUpload> {
-    if display.len() > MAX_UPLOAD_JPEG || !display.starts_with(&[0xff, 0xd8, 0xff]) {
+    if display.is_empty()
+        || display.len() > MAX_UPLOAD_JPEG
+        || !matches!(
+            image::guess_format(display),
+            Ok(ImageFormat::Jpeg | ImageFormat::Png)
+        )
+    {
         return None;
     }
     prepare_copies(original, &decode_still(display)?, recipient)
+}
+
+fn on_white_rgb(image: &DynamicImage) -> RgbImage {
+    if !image.color().has_alpha() {
+        return image.to_rgb8();
+    }
+    let rgba = image.to_rgba8();
+    RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let a = u16::from(a);
+        let blend = |c: u8| ((u16::from(c) * a + 255 * (255 - a) + 127) / 255) as u8;
+        Rgb([blend(r), blend(g), blend(b)])
+    })
+}
+
+fn official_standard_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let short = width.min(height);
+    let mut scale = if short > 1080 {
+        1080.0 / f64::from(short)
+    } else {
+        1.0
+    };
+    let pixels = f64::from(width) * f64::from(height) * scale * scale;
+    if pixels > 10_240_000.0 {
+        scale *= (10_240_000.0 / pixels).sqrt();
+    }
+    let edge = |n: u32| ((f64::from(n) * scale).floor() as u32).clamp(1, n);
+    (edge(width), edge(height))
+}
+
+fn clean_png_bytes(image: &DynamicImage) -> Option<Vec<u8>> {
+    let clean = match image {
+        DynamicImage::ImageLuma8(_)
+        | DynamicImage::ImageLumaA8(_)
+        | DynamicImage::ImageRgb8(_)
+        | DynamicImage::ImageRgba8(_) => image.clone(),
+        other if other.color().has_alpha() => DynamicImage::ImageRgba8(other.to_rgba8()),
+        other => DynamicImage::ImageRgb8(other.to_rgb8()),
+    };
+    let mut out = Cursor::new(Vec::new());
+    clean.write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+fn official_thumbnail_jpeg(flat: &RgbImage) -> Option<Vec<u8>> {
+    let (w, h) = flat.dimensions();
+    let (long, short) = (w.max(h), w.min(h));
+    let (x, y, cw, ch) = if f64::from(long) <= 2.2 * f64::from(short) {
+        (0, 0, w, h)
+    } else {
+        let kept = (u64::from(short) * 16 / 9).min(u64::from(long)) as u32;
+        if w > h {
+            ((w - kept) / 2, 0, kept, h)
+        } else {
+            (0, (h - kept) / 2, w, kept)
+        }
+    };
+    let fit_long = cw.max(ch);
+    let (tw, th) = if fit_long <= 180 {
+        (cw, ch)
+    } else {
+        let scale = |n: u32| ((u64::from(n) * 180 / u64::from(fit_long)) as u32).max(1);
+        (scale(cw), scale(ch))
+    };
+    let cropped = imageops::crop_imm(flat, x, y, cw, ch);
+    let thumb = imageops::thumbnail(&*cropped, tw, th);
+    for quality in [70u8, 55, 40] {
+        if let Some(jpeg) = encode_rgb_jpeg(&thumb, quality) {
+            if jpeg.len() <= 32_768 {
+                return Some(jpeg);
+            }
+        }
+    }
+    None
+}
+
+fn encode_rgb_jpeg(pixels: &RgbImage, quality: u8) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, quality)
+        .encode_image(pixels)
+        .ok()?;
+    Some(bytes)
 }
 
 fn prepare_copies(

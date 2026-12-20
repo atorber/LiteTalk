@@ -1,6 +1,8 @@
 //! Decoupled authenticated CGI & MMTLS short-link RPC layer built solely on
 //! upstream `wechat-protocol` public APIs.
 
+mod mmtls_ext;
+
 use anyhow::{anyhow, ensure, Context, Result};
 use std::borrow::Cow;
 use std::fmt;
@@ -17,6 +19,18 @@ use wechat_protocol::{
 const SHORT_SESSION_TTL_MS: u64 = 15 * 60 * 1000;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Shared H5 authorization envelope. Callers retain their own base-request
+/// profiles, credential handling, and response policies.
+pub const H5_AUTH_CGI: u16 = 5805;
+pub const H5_AUTH_PATH: &str = "/cgi-bin/micromsg-bin/h5auth";
+pub const H5_AUTH_CONTEXT: u64 = 0xe100_1000;
+
+pub fn h5_auth_body(base: &[u8]) -> Result<Vec<u8>> {
+    use wechat_protocol::protobuf as p;
+    ensure!(!base.is_empty(), "Missing H5 base request");
+    p::message(&[p::bytes(1, base), p::uint(2, H5_AUTH_CONTEXT)])
+}
+
 /// Extension-owned service boundary for non-upstream CGIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExtensionService {
@@ -26,6 +40,12 @@ pub enum ExtensionService {
     Payments,
     ContactLabels,
     WebView,
+    MiniProgram,
+    Profile,
+    GroupAdvanced,
+    VoiceTranslate,
+    Location,
+    Ecosystem,
 }
 
 impl ExtensionService {
@@ -37,6 +57,12 @@ impl ExtensionService {
             Self::Payments => "Payments service",
             Self::ContactLabels => "Contact labels service",
             Self::WebView => "WebView A8Key service",
+            Self::MiniProgram => "Mini Program service",
+            Self::Profile => "Profile service",
+            Self::GroupAdvanced => "Group management service",
+            Self::VoiceTranslate => "Voice and translation service",
+            Self::Location => "Location service",
+            Self::Ecosystem => "Ecosystem service",
         }
     }
 }
@@ -101,6 +127,16 @@ fn ensure_not_submitted(error: anyhow::Error) -> anyhow::Error {
     } else {
         error.context(NativeRequestNotSubmitted)
     }
+}
+
+/// Overwrite the client version (big-endian, bytes 3..7) in a packed business header.
+fn patch_packet_client_version(packet: &mut [u8], client_version: u32) -> Result<()> {
+    ensure!(
+        packet.len() >= 7 && packet[0] == 0xbf,
+        "Unexpected business packet header"
+    );
+    packet[3..7].copy_from_slice(&client_version.to_be_bytes());
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -236,6 +272,29 @@ impl ExtensionRpcSession {
         DecFn: FnOnce(&AccountState, &[u8]) -> Result<T>,
         GuardFn: FnOnce() -> Result<()>,
     {
+        self.call_cgi_guarded_with_client_version(
+            None,
+            build_request,
+            decode_response,
+            before_submit,
+        )
+        .await
+    }
+
+    /// Like [`Self::call_cgi_guarded`], optionally overwriting the outer business packet's
+    /// client version (bytes 3..7 of the packed header).
+    pub async fn call_cgi_guarded_with_client_version<ReqFn, DecFn, GuardFn, T>(
+        &self,
+        client_version_override: Option<u32>,
+        build_request: ReqFn,
+        decode_response: DecFn,
+        before_submit: GuardFn,
+    ) -> Result<T>
+    where
+        ReqFn: FnOnce(&AccountState) -> Result<(u16, Cow<'static, str>, Vec<u8>)>,
+        DecFn: FnOnce(&AccountState, &[u8]) -> Result<T>,
+        GuardFn: FnOnce() -> Result<()>,
+    {
         let lease = self.client.account_lease().map_err(ensure_not_submitted)?;
         ensure!(
             lease.current(),
@@ -250,8 +309,17 @@ impl ExtensionRpcSession {
             .unwrap_or_else(|_| state.cookie.clone());
 
         let (cgi_id, path, plain_req) = build_request(&state).map_err(ensure_not_submitted)?;
-        let packet = AuthenticatedPacket::prepare(&state, cgi_id, &plain_req)
+        // Check the destination before reserving a submission or opening a session.
+        wechat_protocol::mmtls::validate_host(&state.short_host).map_err(ensure_not_submitted)?;
+        let extended = mmtls_ext::is_extended_route(&path);
+        if extended {
+            mmtls_ext::validate_extended_route(&path).map_err(ensure_not_submitted)?;
+        }
+        let mut packet = AuthenticatedPacket::prepare(&state, cgi_id, &plain_req)
             .map_err(ensure_not_submitted)?;
+        if let Some(ver) = client_version_override {
+            patch_packet_client_version(&mut packet.packet, ver).map_err(ensure_not_submitted)?;
+        }
 
         let short = self
             .ensure_short_session(&state.long_host)
@@ -264,20 +332,57 @@ impl ExtensionRpcSession {
         );
         before_submit().map_err(ensure_not_submitted)?;
 
-        let raw_reply = short_exchange_async(
-            &short,
-            &state.short_host,
-            &path,
-            &packet.packet,
-            self.timeout,
-            &*self.transport.http,
-            &*self.transport.clock,
-        )
-        .await?;
+        let raw_reply = if extended {
+            mmtls_ext::short_exchange_ext_async(
+                &short,
+                &state.short_host,
+                &path,
+                &packet.packet,
+                self.timeout,
+                &*self.transport.http,
+                &*self.transport.clock,
+            )
+            .await?
+        } else {
+            short_exchange_async(
+                &short,
+                &state.short_host,
+                &path,
+                &packet.packet,
+                self.timeout,
+                &*self.transport.http,
+                &*self.transport.clock,
+            )
+            .await?
+        };
 
         let (plain_reply, new_cookie) = packet.decode_verified_transport_reply(&raw_reply)?;
         self.record_cookie(base_cookie, new_cookie);
         decode_response(&state, &plain_reply)
+    }
+
+    /// The upstream typed CDN client does not expose the raw route tables
+    /// required by the mobile Moments and legacy Favorite selectors.
+    pub async fn cdn_bootstrap_guarded<T>(
+        &self,
+        decode: impl FnOnce(&AccountState, &[u8]) -> Result<T>,
+        before_submit: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
+        self.call_cgi_guarded(
+            |state| {
+                Ok((
+                    379,
+                    Cow::Borrowed("/cgi-bin/micromsg-bin/getcdndns"),
+                    wechat_protocol::protobuf::bytes(
+                        1,
+                        &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?,
+                    ),
+                ))
+            },
+            decode,
+            before_submit,
+        )
+        .await
     }
 
     /// Run an upstream `NativeClient` operation with a pre-submit guard and
@@ -322,6 +427,15 @@ mod tests {
         let non_session =
             ExtensionServiceRejected::check(ExtensionService::Favorites, -1).unwrap_err();
         assert!(!is_session_rejected_any(&non_session));
+    }
+
+    #[test]
+    fn patch_packet_client_version_overwrites_header_bytes() {
+        let mut pkt = vec![0xbf, 0, 0, 1, 2, 3, 4, 9, 9];
+        patch_packet_client_version(&mut pkt, 0xf264_2109).unwrap();
+        assert_eq!(&pkt[3..7], &[0xf2, 0x64, 0x21, 0x09]);
+        assert!(patch_packet_client_version(&mut [0u8; 4], 1).is_err());
+        assert!(patch_packet_client_version(&mut [0u8; 8], 1).is_err());
     }
 
     #[test]

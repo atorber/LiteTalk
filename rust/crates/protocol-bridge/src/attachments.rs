@@ -47,6 +47,7 @@ struct Offer {
     download: Option<DownloadPlan>,
 }
 
+#[derive(Clone)]
 pub(crate) enum DownloadPlan {
     Cdn(MediaDescriptor),
     Tp(TpMediaDescriptor),
@@ -226,14 +227,21 @@ fn download_plan(app: Node<'_, '_>, metadata: Node<'_, '_>, bytes: u64) -> Optio
 pub(crate) fn project(message: &AddMessage, account: &str) -> Option<(Value, bool)> {
     let offer = offer(message, account)?;
     let supported = offer.download.is_some();
-    Some((
-        json!({
-            "name": offer.name,
-            "byteCount": offer.bytes,
-            "protectedPacket": supported.then(|| STANDARD.encode(&message.raw))
-        }),
-        supported,
-    ))
+    let content_digest = offer.download.as_ref().and_then(|plan| match plan {
+        DownloadPlan::Cdn(desc) => desc.expected_md5.as_deref(),
+        DownloadPlan::Tp(desc) => desc.expected_md5.as_deref(),
+    });
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), json!(offer.name));
+    obj.insert("byteCount".into(), json!(offer.bytes));
+    obj.insert(
+        "protectedPacket".into(),
+        json!(supported.then(|| STANDARD.encode(&message.raw))),
+    );
+    if let Some(digest) = content_digest {
+        obj.insert("contentDigest".into(), json!(digest));
+    }
+    Some((Value::Object(obj), supported))
 }
 
 pub(crate) fn overwrite_new_msg_id(message: &AddMessage, account: &str) -> Option<String> {

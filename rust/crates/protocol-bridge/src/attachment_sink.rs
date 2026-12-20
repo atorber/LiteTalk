@@ -58,6 +58,23 @@ impl AttachmentSink {
         let _ = self.file.set_len(0).await;
     }
 
+    pub(crate) async fn clone_std_file_for_streaming(&mut self) -> anyhow::Result<std::fs::File> {
+        use std::io::{Seek, SeekFrom};
+        AsyncWriteExt::flush(&mut self.file).await?;
+        let mut cloned = self.file.try_clone().await?.into_std().await;
+        cloned.seek(SeekFrom::Start(0))?;
+        Ok(cloned)
+    }
+
+    pub(crate) async fn confirm_streamed(&mut self, length: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=self.limit).contains(&length) && self.file.metadata().await?.len() == length,
+            "Incomplete streamed attachment file"
+        );
+        self.written = length;
+        Ok(())
+    }
+
     pub(crate) async fn inspect_movie(&mut self, expected: u64) -> anyhow::Result<&'static str> {
         anyhow::ensure!(
             (1..=self.limit).contains(&expected) && self.written == expected,

@@ -4,6 +4,31 @@ use super::*;
 #[path = "native_session_moments_tests.rs"]
 mod tests;
 
+// A rejection is neither a deletion receipt nor permission to repeat a write.
+fn moments_rejection(error: &anyhow::Error) -> Option<i32> {
+    if let Some(rejected) = wechat_protocol::ServiceRejected::find(error) {
+        return (rejected.service == wechat_protocol::Service::Moments).then_some(rejected.code);
+    }
+    wechat_ext_rpc::ExtensionServiceRejected::find(error)
+        .filter(|r| r.service == wechat_ext_rpc::ExtensionService::Moments)
+        .map(|r| r.code)
+}
+
+// Only the authenticated, pinned direct transport has the required SNS TLS
+// capability. Explicit iOS wire options never fall through to the standard path.
+fn standard_moments_upload(intent: &crate::moments::PublishIntent, direct: bool) -> bool {
+    direct
+        && matches!(
+            intent.media_kind.as_str(),
+            "images" | "photo_article" | "video"
+        )
+        && intent.cdn_rsa_key.is_none()
+        && intent.upload_scene.is_none()
+        && intent.upload_file_type.is_none()
+        && intent.header_selector.is_none()
+        && !intent.file_encrypted
+}
+
 impl NativeSession {
     pub(crate) fn prepare_moments_media(
         &self,
@@ -75,8 +100,10 @@ impl NativeSession {
         if !input.preview {
             if let Some(channels) = media.channels_post() {
                 return Ok(crate::moments_media::Job::channels(
+                    self.channel_tickets.clone(),
                     channels.clone(),
                     self.client.clone(),
+                    self.rpc.clone(),
                     self.transport.clone(),
                     self.client.account_lease().map_err(classify)?,
                     self.moments_http_profile.clone(),
@@ -86,12 +113,32 @@ impl NativeSession {
         let source = media
             .material(input.preview)
             .ok_or(SessionError::MediaNoSource)?;
-        Ok(crate::moments_media::Job::new(
+        let mut job = crate::moments_media::Job::new(
             source.clone(),
             input.preview,
             self.client.account_lease().map_err(classify)?,
             self.moments_http_profile.clone(),
-        ))
+        );
+        if input.preview {
+            if let Some(thumb_src) = media.video_thumb_source() {
+                job = job.with_sns_cdn(
+                    thumb_src,
+                    wechat_protocol::moments::SnsDownloadTarget::VideoThumb,
+                    self.rpc.clone(),
+                    self.transport.clone(),
+                    self.direct_cdn.clone(),
+                );
+            }
+        } else if let Some(video_src) = media.video_range_source() {
+            job = job.with_sns_cdn(
+                video_src,
+                wechat_protocol::moments::SnsDownloadTarget::Video,
+                self.rpc.clone(),
+                self.transport.clone(),
+                self.direct_cdn.clone(),
+            );
+        }
+        Ok(job)
     }
 
     pub(crate) fn moments_account(&self) -> &str {
@@ -261,12 +308,10 @@ impl NativeSession {
         let page = match page {
             Ok(page) => page,
             Err(error) => {
-                if let Some(rejected) = wechat_ext_rpc::ExtensionServiceRejected::find(&error)
-                    .filter(|e| e.service == wechat_ext_rpc::ExtensionService::Moments)
-                {
+                if let Some(code) = moments_rejection(&error) {
                     return Ok(
                         serde_json::json!({"kind":"moments_error","account":self.expected_account,
-                        "momentsReadError":{"reason":"service_rejected","code":rejected.code}}),
+                        "momentsReadError":{"reason":"service_rejected","code":code}}),
                     );
                 }
                 return Err(classify(error));
@@ -340,12 +385,10 @@ impl NativeSession {
             let fetched = match result {
                 Ok(page) => page,
                 Err(error) => {
-                    if let Some(rejected) = wechat_ext_rpc::ExtensionServiceRejected::find(&error)
-                        .filter(|e| e.service == wechat_ext_rpc::ExtensionService::Moments)
-                    {
+                    if let Some(code) = moments_rejection(&error) {
                         return Ok(
                             serde_json::json!({"kind":"moments_error","account":self.expected_account,
-                            "momentsReadError":{"reason":"service_rejected","code":rejected.code}}),
+                            "momentsReadError":{"reason":"service_rejected","code":code}}),
                         );
                     }
                     return Err(classify(error));
@@ -387,14 +430,10 @@ impl NativeSession {
                     current_page = match next_result {
                         Ok(next_page) => next_page,
                         Err(error) => {
-                            if let Some(rejected) =
-                                wechat_ext_rpc::ExtensionServiceRejected::find(&error).filter(|e| {
-                                    e.service == wechat_ext_rpc::ExtensionService::Moments
-                                })
-                            {
+                            if let Some(code) = moments_rejection(&error) {
                                 return Ok(
                                     serde_json::json!({"kind":"moments_error","account":self.expected_account,
-                                    "momentsReadError":{"reason":"service_rejected","code":rejected.code}}),
+                                    "momentsReadError":{"reason":"service_rejected","code":code}}),
                                 );
                             }
                             return Err(classify(error));
@@ -429,6 +468,26 @@ impl NativeSession {
                 }
             }
         }
+        let mut cover_post_view = None;
+        if requested_max_id == 0 && page.cover_url.is_none() {
+            if let Some(oid) = page
+                .cover_object_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&id| id != 0)
+            {
+                let g = current.clone();
+                if let Ok(Some(post)) = wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
+                    .moments_detail_or_deleted_guarded(oid, move || {
+                        anyhow::ensure!(g(), "Moments scope ended");
+                        Ok(())
+                    })
+                    .await
+                {
+                    cover_post_view = Some(self.moments.view_post(&post));
+                }
+            }
+        }
         let can_load_more = !page.reached_end
             && !page.unchanged
             && page.cursor.max_id != 0
@@ -447,12 +506,62 @@ impl NativeSession {
                 "md5": page.cursor.md5,
                 "retTips": page.ret_tips,
                 "unchanged": page.unchanged,
+                "coverUrl": page.cover_url,
+                "coverObjectId": page.cover_object_id,
+                "coverPost": cover_post_view,
             }
         });
         if feed_changed {
             reply["moments"] = self.moments.view(&self.expected_account);
         }
         Ok(reply)
+    }
+
+    /// A user action only, never triggered by a received read marker. Claim
+    /// this boundary before the network handoff, including ambiguous receipts.
+    pub(crate) async fn read_moment_notices(
+        &mut self,
+        expected: &str,
+        through: u32,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if expected != self.expected_account {
+            return Err(SessionError::AccountMismatch);
+        }
+        let now = call_notifications::unix_seconds().ok_or(SessionError::InvalidPage)?;
+        if through == 0
+            || u64::from(through) > now.saturating_add(300)
+            || through <= self.moments.last_notice_read
+        {
+            return Err(SessionError::InvalidPage);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current =
+            || lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire);
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let notification = wechat_protocol::MomentNoticesReadNotification {
+            max_create_time: through,
+            client_message_id: format!("MomentsUnreadMsgStatus:{through}"),
+        };
+        self.moments.last_notice_read = through;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.client
+                .notify_moment_notices_read_guarded(&notification, || {
+                    anyhow::ensure!(current(), "Moments read scope ended");
+                    Ok(())
+                }),
+        )
+        .await;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let accepted = matches!(result, Ok(Ok(ref r)) if r.accepted);
+        Ok(serde_json::json!({"kind":"moment_notices_read","account":expected,"accepted":accepted}))
     }
 
     pub(crate) async fn moments_sync(
@@ -463,7 +572,6 @@ impl NativeSession {
         scene_scope: Arc<AtomicBool>,
     ) -> Result<serde_json::Value, SessionError> {
         use base64::Engine as _;
-        use sha2::{Digest as _, Sha256};
 
         self.ensure_identity()?;
         let key = if key_b64.is_empty() {
@@ -489,32 +597,15 @@ impl NativeSession {
         if !current() {
             return Err(SessionError::Terminal);
         }
-        let mut attempts = Vec::new();
-        if let Some(cached) = self.moments.sync_wire_mode {
-            attempts.push((key.clone(), cached));
-        } else {
-            use wechat_ext_moments::MomentsSyncWireMode::*;
-            for mode in [
-                StandardEmptyKey,
-                StandardCountZeroKey,
-                SwappedEmptyKey,
-                SwappedCountZeroKey,
-            ] {
-                attempts.push((key.clone(), mode));
-            }
-        }
-        if !key.is_empty() {
-            use wechat_ext_moments::MomentsSyncWireMode::*;
-            attempts.push((Vec::new(), StandardEmptyKey));
-            attempts.push((Vec::new(), SwappedEmptyKey));
-        }
-
+        let attempts =
+            wechat_ext_moments::MomentsSyncWireMode::attempts(&key, self.moments.sync_wire_mode);
+        // An existing cursor must never silently become a fresh bootstrap.
         let mut last_err = None;
         let mut batch = None;
-        for (attempt_key, mode) in attempts {
+        for mode in attempts {
             let guard = current.clone();
             let res = wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
-                .moments_sync_with_mode_guarded(attempt_key, mode, move || {
+                .moments_sync_with_mode_guarded(&key, mode, move || {
                     anyhow::ensure!(guard(), "Moments scope ended");
                     Ok(())
                 })
@@ -530,10 +621,7 @@ impl NativeSession {
                     break;
                 }
                 Err(error) => {
-                    let is_arg_err = wechat_ext_rpc::ExtensionServiceRejected::find(&error)
-                        .is_some_and(|e| {
-                            e.service == wechat_ext_rpc::ExtensionService::Moments && e.code == -2
-                        });
+                    let is_arg_err = moments_rejection(&error) == Some(-2);
                     last_err = Some(error);
                     if !is_arg_err {
                         break;
@@ -545,51 +633,76 @@ impl NativeSession {
             Some(batch) => batch,
             None => {
                 let error = last_err.unwrap_or_else(|| anyhow::anyhow!("Moments sync failed"));
-                if let Some(rejected) = wechat_ext_rpc::ExtensionServiceRejected::find(&error)
-                    .filter(|e| e.service == wechat_ext_rpc::ExtensionService::Moments)
-                {
+                if let Some(code) = moments_rejection(&error) {
                     return Ok(
                         serde_json::json!({"kind":"moments_error","account":self.expected_account,
-                        "momentsReadError":{"reason":"service_rejected","code":rejected.code}}),
+                        "momentsReadError":{"reason":"service_rejected","code":code}}),
                     );
                 }
                 return Err(classify(error));
             }
         };
-        let next_key = batch.merged_key().unwrap_or_else(|_| {
-            if !batch.returned_key.is_empty() {
-                batch.returned_key.clone()
-            } else {
-                batch.prior_key.clone()
-            }
-        });
+        self.apply_moments_sync(batch, current)
+    }
+
+    fn apply_moments_sync(
+        &mut self,
+        batch: wechat_ext_moments::MomentsSyncBatch,
+        current: impl Fn() -> bool,
+    ) -> Result<serde_json::Value, SessionError> {
+        use base64::Engine as _;
+        use sha2::{Digest as _, Sha256};
+        let next_key = batch.merged_key().map_err(|_| SessionError::InvalidPage)?;
+        if next_key.len() > MAX_CURSOR {
+            return Err(SessionError::InvalidPage);
+        }
         let next_key_b64 = base64::engine::general_purpose::STANDARD.encode(&next_key);
         let mut interactions = Vec::new();
-        let mut moments_changed = false;
+        let mut observed = std::collections::HashSet::new();
+        // Validate the whole batch before changing the cache or exposing a cursor.
+        let mut deletions = Vec::new();
         for cmd in &batch.commands {
-            if let Ok(Some(obj)) = cmd.object(&self.expected_account) {
+            if let Some(obj) = cmd
+                .object(&self.expected_account)
+                .map_err(|_| SessionError::InvalidPage)?
+            {
                 if obj.delete_flag != 0 {
-                    if let Ok(id) = obj.id.parse::<u64>() {
-                        if obj.publisher == self.expected_account {
-                            self.moments.remove_post(id);
-                        } else if self.moments.posts.contains_key(&id) {
-                            self.moments.mark_remote_deleted(id);
-                        } else {
-                            self.moments.put_user_post(obj);
-                            self.moments.mark_remote_deleted(id);
-                        }
-                        moments_changed = true;
+                    let id = obj
+                        .id
+                        .parse::<u64>()
+                        .map_err(|_| SessionError::InvalidPage)?;
+                    if self
+                        .moments
+                        .get_post(id)
+                        .is_some_and(|cached| cached.publisher != obj.publisher)
+                    {
+                        return Err(SessionError::InvalidPage);
                     }
+                    deletions.push((id, obj));
                 }
+                continue;
             }
-            if let Ok(Some(group)) = cmd.action_group() {
+            if cmd.id == wechat_protocol::moments::SYNC_CMD_OBJECT {
+                continue; // Explicit no-change object.
+            }
+            if let Some(group) = cmd.action_group().map_err(|_| SessionError::InvalidPage)? {
+                use wechat_protocol::moments::SnsActionKind;
+                let category = match SnsActionKind::from_wire(group.action.kind) {
+                    Some(SnsActionKind::Like) => "like",
+                    Some(SnsActionKind::Comment) => "comment",
+                    Some(SnsActionKind::Mention) => "mention",
+                    None if group.action.kind == 5 => "mention", // legacy iOS
+                    // Ads and deletion controls are not ordinary inbox events.
+                    // Only a validated object can authorize a change to the post.
+                    Some(SnsActionKind::DeleteComment | SnsActionKind::DeletePost) => continue,
+                    Some(kind) if kind.is_advertising() => continue,
+                    _ => return Err(SessionError::InvalidPage),
+                };
                 let id = format!("{:x}", Sha256::digest(&group.raw));
-                let ref_content = group
-                    .reference_action()
-                    .ok()
-                    .flatten()
-                    .map(|r| r.content)
-                    .filter(|s| !s.is_empty());
+                if !observed.insert(id.clone()) {
+                    continue;
+                }
+                let ref_content = group.reference.map(|r| r.content).filter(|s| !s.is_empty());
                 interactions.push(serde_json::json!({
                     "id": id,
                     "post_id": group.object_id,
@@ -598,12 +711,32 @@ impl NativeSession {
                     "to_username": group.action.to_username,
                     "to_nickname": group.action.to_nickname,
                     "kind": group.action.kind,
+                    "category": category,
                     "content": group.action.content,
                     "created_at": group.action.created_at.unwrap_or(0),
                     "comment_id": group.action.comment_id,
                     "reply_comment_id": group.action.reply_comment_id,
+                    "comment_id2": group.action.comment_id2.map(|v| v.to_string()),
+                    "reply_comment_id2": group.action.reply_comment_id2.map(|v| v.to_string()),
                     "ref_content": ref_content,
                 }));
+            } else {
+                // Unknown commands have no durable receipt on iOS. Do not acknowledge them.
+                return Err(SessionError::InvalidPage);
+            }
+        }
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let moments_changed = !deletions.is_empty();
+        for (id, obj) in deletions {
+            if obj.publisher == self.expected_account {
+                self.moments.remove_post(id);
+            } else {
+                if !self.moments.posts.contains_key(&id) {
+                    self.moments.put_user_post(obj);
+                }
+                self.moments.mark_remote_deleted(id);
             }
         }
         let has_more = batch.continuation_flags.is_some_and(|f| f != 0);
@@ -692,23 +825,11 @@ impl NativeSession {
                 }));
             }
             Err(error) => {
-                if let Some(rejected) = wechat_ext_rpc::ExtensionServiceRejected::find(&error)
-                    .filter(|e| e.service == wechat_ext_rpc::ExtensionService::Moments)
-                {
-                    let is_own = self
-                        .moments
-                        .get_post(id)
-                        .is_some_and(|p| p.publisher == self.expected_account);
-                    if is_own {
-                        self.moments.remove_post(id);
-                    } else if self.moments.get_post(id).is_some() {
-                        self.moments.mark_remote_deleted(id);
-                    }
+                if let Some(code) = moments_rejection(&error) {
                     return Ok(serde_json::json!({
                         "kind": "moments_error",
                         "account": self.expected_account,
-                        "momentDeleted": true,
-                        "momentsReadError": {"reason": "service_rejected", "code": rejected.code},
+                        "momentsReadError": {"reason": "service_rejected", "code": code},
                         "moments": self.moments.view(&self.expected_account),
                     }));
                 }
@@ -821,29 +942,8 @@ impl NativeSession {
             }
             Ok(_) => return result("not_submitted", "readback_unavailable"),
             Err(err) => {
-                if current()
-                    && wechat_ext_rpc::ExtensionServiceRejected::find(&err)
-                        .is_some_and(|e| e.service == wechat_ext_rpc::ExtensionService::Moments)
-                {
-                    let is_own = self
-                        .moments
-                        .get_post(id)
-                        .is_some_and(|p| p.publisher == self.expected_account);
-                    if is_own {
-                        self.moments.remove_post(id);
-                    } else {
-                        self.moments.mark_remote_deleted(id);
-                    }
-                    let mut outcome = result(
-                        "not_submitted",
-                        if is_own {
-                            "own_post_deleted"
-                        } else {
-                            "post_deleted"
-                        },
-                    );
-                    outcome["moments"] = self.moments.view(&self.expected_account);
-                    return outcome;
+                if current() && moments_rejection(&err).is_some() {
+                    return result("not_submitted", "service_rejected");
                 }
                 return result("not_submitted", "readback_unavailable");
             }
@@ -855,11 +955,11 @@ impl NativeSession {
         {
             return result("not_submitted", "target_changed");
         }
-        if let Err(reason) =
-            crate::moments::write_preflight(&intent, &fresh, &self.expected_account)
-        {
-            return result("not_submitted", reason);
-        }
+        let reply_target =
+            match crate::moments::write_preflight(&intent, &fresh, &self.expected_account) {
+                Ok(target) => target,
+                Err(reason) => return result("not_submitted", reason),
+            };
         let mut display = String::new();
         if matches!(intent.kind.as_str(), "like" | "comment") {
             let card = match self
@@ -898,50 +998,34 @@ impl NativeSession {
             Ok(())
         };
         let reply: Result<Option<MomentPost>, anyhow::Error> = match intent.kind.as_str() {
-            "like" => wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
-                .moments_action_guarded(
-                    id,
-                    fresh.publisher.clone(),
-                    display,
-                    intent.content.clone(),
-                    1,
-                    created_at,
-                    sequence,
-                    before,
-                )
-                .await
-                .map(Some),
+            "like" => {
+                wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
+                    .moments_action_guarded(
+                        id,
+                        fresh.publisher.clone(),
+                        display,
+                        intent.content.clone(),
+                        1,
+                        created_at,
+                        sequence,
+                        before,
+                    )
+                    .await
+            }
             "comment" => {
-                if let (Some(reply_id), Some(reply_user)) =
-                    (intent.reply_comment_id, intent.reply_username.as_deref())
-                {
-                    let reply_display = fresh
-                        .comments
-                        .iter()
-                        .find(|c| c.id == Some(reply_id) && c.username == reply_user)
-                        .map(|c| {
-                            if c.nickname.trim().is_empty() {
-                                c.username.clone()
-                            } else {
-                                c.nickname.clone()
-                            }
-                        })
-                        .unwrap_or_else(|| reply_user.to_owned());
+                if let Some(target) = reply_target {
                     wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
                         .moments_reply_comment_guarded(
                             id,
                             fresh.publisher.clone(),
                             display,
                             intent.content.clone(),
-                            reply_user.to_owned(),
-                            reply_display,
-                            reply_id,
+                            target,
                             created_at,
                             sequence,
                             before,
                         )
                         .await
-                        .map(Some)
                 } else {
                     wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
                         .moments_action_guarded(
@@ -955,7 +1039,6 @@ impl NativeSession {
                             before,
                         )
                         .await
-                        .map(Some)
                 }
             }
             "unlike" => wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
@@ -998,9 +1081,7 @@ impl NativeSession {
                     || error.is::<wechat_protocol::NativeRequestNotSubmitted>()
                 {
                     "not_submitted"
-                } else if wechat_ext_rpc::ExtensionServiceRejected::find(&error)
-                    .is_some_and(|e| e.service == wechat_ext_rpc::ExtensionService::Moments)
-                {
+                } else if moments_rejection(&error).is_some() {
                     "rejected"
                 } else {
                     "needs_review"
@@ -1131,9 +1212,11 @@ impl NativeSession {
             return result("not_submitted", "clock_unavailable", None, None);
         };
         let now_secs = now_duration.as_secs();
-        let Some(created_at) = u32::try_from(now_secs).ok().filter(|&ts| ts != 0) else {
+        let created_at = intent.created_at;
+        if now_secs.abs_diff(u64::from(created_at)) > 60 {
             return result("not_submitted", "clock_unavailable", None, None);
-        };
+        }
+        let upload_token = intent.operation.replace('-', "");
         let now_micros = now_duration.subsec_micros().clamp(1, 999_999);
 
         // Fresh platform report: use explicit override when given, otherwise build from
@@ -1222,7 +1305,13 @@ impl NativeSession {
         };
 
         // Pre-validate media & config prerequisites BEFORE reserving attempt or touching network.
-        let rsa_key = if matches!(intent.media_kind.as_str(), "images" | "video") {
+        use wechat_protocol::moments as up;
+        let standard = standard_moments_upload(&intent, self.direct_cdn.is_some());
+        let rsa_key = if !standard
+            && matches!(
+                intent.media_kind.as_str(),
+                "images" | "photo_article" | "video"
+            ) {
             if let Some(raw_key) = intent.cdn_rsa_key.as_ref() {
                 let Some(modulus_be) = crate::moments::decode_hex_bytes(&raw_key.modulus_hex, 512)
                 else {
@@ -1272,7 +1361,7 @@ impl NativeSession {
 
         let mut image_dims: Vec<(u32, u32)> = Vec::new();
         let mut video_dims: Option<(u32, u32)> = None;
-        if intent.media_kind == "images" {
+        if matches!(intent.media_kind.as_str(), "images" | "photo_article") {
             for blob in media_blobs {
                 if blob.len() < 4
                     || blob.len() > 4 * 1024 * 1024
@@ -1300,7 +1389,7 @@ impl NativeSession {
             if movie.is_empty()
                 || movie.len() > 16 * 1024 * 1024
                 || poster.len() < 4
-                || poster.len() > 2 * 1024 * 1024
+                || poster.len() > wechat_protocol::moments::MAX_SNS_COVER_BYTES
                 || !poster.starts_with(&[0xff, 0xd8, 0xff])
                 || !poster.ends_with(&[0xff, 0xd9])
             {
@@ -1321,6 +1410,7 @@ impl NativeSession {
         }
 
         // Reserve one-shot operation before starting any network traffic.
+        self.moments.last_publish_time = created_at;
         self.moments.attempts.insert(intent.operation.clone());
 
         let file_mode = if intent.file_encrypted {
@@ -1333,16 +1423,40 @@ impl NativeSession {
             "none" => MomentPostPayload::PlainText {
                 content: intent.content.clone(),
             },
-            "images" => {
-                let scene = intent.upload_scene.unwrap_or(116);
-                let file_type = intent.upload_file_type.unwrap_or(20201);
-                let header_selector = intent
-                    .header_selector
-                    .unwrap_or_else(|| sns_upload_header_selector(scene, file_type));
+            "images" | "photo_article" | "video" => {
+                let video = intent.media_kind == "video";
+                let scene = intent.upload_scene.unwrap_or(if video {
+                    up::SNS_VIDEO_APP_TYPE
+                } else if standard {
+                    up::SNS_PHOTO_APP_TYPE
+                } else {
+                    116
+                });
+                let file_type = intent.upload_file_type.unwrap_or(if video {
+                    up::SNS_VIDEO_FILE_TYPE
+                } else {
+                    up::SNS_PHOTO_FILE_TYPE
+                });
+                let selector = if video {
+                    SnsNormalCdnRoute::ordinary_video_upload(scene, file_type)
+                } else {
+                    SnsNormalCdnRoute::ordinary_image_upload(scene, file_type)
+                };
                 let guard = current.clone();
-                let cdn_config = match wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
-                    .moments_sns_cdn_config_guarded(
-                        SnsNormalCdnRoute::ordinary_image_upload(scene, file_type),
+                // One authenticated response supplies both the stricter iOS IP
+                // allowlist and the upstream typed routes. No fallback after I/O.
+                let (cdn_config, routes) = match self
+                    .rpc
+                    .cdn_bootstrap_guarded(
+                        move |state, reply| {
+                            let cfg = wechat_ext_moments::decode_sns_normal_cdn_config(
+                                reply, state, selector,
+                            )?;
+                            let routes = standard
+                                .then(|| up::decode_sns_cdn_routes(reply, state))
+                                .transpose()?;
+                            Ok((cfg, routes))
+                        },
                         move || {
                             anyhow::ensure!(guard(), "Moments scope ended");
                             Ok(())
@@ -1382,200 +1496,205 @@ impl NativeSession {
                     return result("not_submitted", "cdn_config_unavailable", None, None);
                 };
 
-                let rsa_key = rsa_key.unwrap();
-                let mut uploaded = Vec::with_capacity(media_blobs.len());
-                for (index, (blob, (width, height))) in media_blobs
-                    .iter()
-                    .zip(image_dims.iter().copied())
-                    .enumerate()
-                {
-                    let upload_req = SnsUploadRequest {
-                        task_id: format!("sns_img_{}_{}", intent.client_id, index),
-                        file_type,
-                        app_type: scene,
-                        header_selector,
-                        file_mode,
-                        rsa_key: rsa_key.clone(),
-                        data: blob.to_vec(),
-                        thumb_data: None,
-                        thumb_file_type: None,
-                        image_dimensions: Some((width, height)),
-                        wx_msg_signature: None,
-                        timeout: Duration::from_secs(30),
+                let mut uploaded = Vec::with_capacity(image_dims.len());
+                let mut uploaded_video = None;
+                let dims = image_dims.into_iter().chain(video_dims);
+                for (index, (width, height)) in dims.enumerate() {
+                    if !current() {
+                        return result("not_submitted", "scope_ended", None, None);
+                    }
+                    let blob = media_blobs[index];
+                    let timeout = Duration::from_secs(if video { 60 } else { 30 });
+                    let cover = video.then(|| media_blobs[1].to_vec());
+                    let md5_hex = format!("{:x}", Md5::digest(blob));
+                    let uploaded_urls = if let Some(routes) = &routes {
+                        let asset = up::SnsUpload {
+                            kind: if video {
+                                up::SnsUploadKind::Video
+                            } else {
+                                up::SnsUploadKind::Photo
+                            },
+                            data: blob.to_vec(),
+                            file_key: if video {
+                                format!("sns_vid_{}", upload_token)
+                            } else {
+                                up::sns_photo_file_key(now_duration.as_millis() as u64, index)
+                            },
+                            width,
+                            height,
+                            cover,
+                        };
+                        up::upload_sns(routes, &asset, streams.as_ref(), timeout)
+                            .await
+                            .and_then(|r| {
+                                wechat_ext_moments::standard_upload_urls(r, blob.len(), &md5_hex)
+                            })
+                    } else {
+                        let Some(rsa_key) = &rsa_key else {
+                            return result(
+                                "not_submitted",
+                                "upload_config_unavailable",
+                                None,
+                                None,
+                            );
+                        };
+                        let upload_req = SnsUploadRequest {
+                            task_id: if video {
+                                format!("sns_vid_{}", upload_token)
+                            } else {
+                                format!("sns_img_{}_{}", upload_token, index)
+                            },
+                            file_type,
+                            app_type: scene,
+                            header_selector: intent
+                                .header_selector
+                                .unwrap_or_else(|| sns_upload_header_selector(scene, file_type)),
+                            file_mode,
+                            rsa_key: rsa_key.clone(),
+                            data: blob.to_vec(),
+                            thumb_data: cover,
+                            thumb_file_type: None,
+                            image_dimensions: (!video).then_some((width, height)),
+                            wx_msg_signature: None,
+                            timeout,
+                        };
+                        upload_sns_media_async(
+                            &cdn_config,
+                            &upload_req,
+                            streams.as_ref(),
+                            self.transport.clock.as_ref(),
+                            |_, _| {
+                                anyhow::ensure!(current(), "Moments upload cancelled");
+                                Ok(())
+                            },
+                        )
+                        .await
+                        .map(|r| (r.file_url, r.thumb_url))
                     };
-                    let check_chunk = current.clone();
-                    let receipt = match upload_sns_media_async(
-                        &cdn_config,
-                        &upload_req,
-                        streams.as_ref(),
-                        self.transport.clock.as_ref(),
-                        move |_, _| {
-                            anyhow::ensure!(check_chunk(), "Moments upload cancelled");
-                            Ok(())
-                        },
-                    )
-                    .await
-                    {
-                        Ok(r) if current() => r,
-                        Ok(_) => return result("not_submitted", "scope_ended", None, None),
+                    if !current() {
+                        return result("needs_review", "media_upload_uncertain", None, None);
+                    }
+                    let (file_url, thumb_url) = match uploaded_urls {
+                        Ok(pair) => pair,
                         Err(error) => {
-                            let diag_code = error
+                            let diag = error
                                 .downcast_ref::<SnsUploadError>()
                                 .map(|e| e.diagnostic_code());
-                            return result("not_submitted", "media_upload_failed", diag_code, None);
+                            let (status, reason) = upload_outcome(&error);
+                            return result(status, reason, diag, None);
                         }
                     };
-                    let thumb_url = receipt
-                        .thumb_url
-                        .unwrap_or_else(|| receipt.file_url.clone());
-                    uploaded.push(MomentUploadedImage {
-                        url: receipt.file_url,
-                        thumb_url,
-                        width,
-                        height,
-                        total_size: blob.len() as u64,
-                    });
+                    if video {
+                        let Some(thumb_url) = thumb_url else {
+                            return result(
+                                "needs_review",
+                                "media_upload_uncertain",
+                                Some(SnsUploadError::Incomplete.diagnostic_code()),
+                                None,
+                            );
+                        };
+                        uploaded_video = Some(MomentUploadedVideo {
+                            url: file_url,
+                            thumb_url,
+                            md5: md5_hex,
+                            width,
+                            height,
+                            total_size: blob.len() as u64,
+                            duration_seconds: intent.video_duration_seconds,
+                        });
+                    } else {
+                        uploaded.push(MomentUploadedImage {
+                            thumb_url: thumb_url.unwrap_or_else(|| file_url.clone()),
+                            url: file_url,
+                            width,
+                            height,
+                            total_size: blob.len() as u64,
+                        });
+                    }
                 }
-                let has_text = !intent.content.trim().is_empty();
-                match (uploaded.len(), has_text) {
-                    (1, false) => MomentPostPayload::SingleImage {
-                        image: uploaded.into_iter().next().unwrap(),
-                    },
-                    (1, true) => MomentPostPayload::SingleImageText {
+                if video {
+                    let Some(video) = uploaded_video else {
+                        return result("not_submitted", "media_upload_failed", None, None);
+                    };
+                    let multi_spec = video_multi_spec;
+                    if intent.content.trim().is_empty() {
+                        MomentPostPayload::SingleVideo { video, multi_spec }
+                    } else {
+                        MomentPostPayload::SingleVideoText {
+                            content: intent.content.clone(),
+                            video,
+                            multi_spec,
+                        }
+                    }
+                } else if intent.media_kind == "photo_article" {
+                    let Some(mut card) = intent.share_card.clone() else {
+                        return result("not_submitted", "invalid_share_card", None, None);
+                    };
+                    let wechat_ext_moments::MomentPostShareCard::PhotoArticle {
+                        uploaded: cover,
+                        ..
+                    } = &mut card
+                    else {
+                        return result("not_submitted", "invalid_share_card", None, None);
+                    };
+                    let [image] = uploaded.as_slice() else {
+                        return result("not_submitted", "media_upload_failed", None, None);
+                    };
+                    let Ok(media) = image.as_post_media() else {
+                        return result("not_submitted", "media_upload_failed", None, None);
+                    };
+                    *cover = Some(Box::new(media));
+                    MomentPostPayload::ShareCard {
                         content: intent.content.clone(),
-                        image: uploaded.into_iter().next().unwrap(),
-                    },
-                    (_, false) => MomentPostPayload::Images { images: uploaded },
-                    (_, true) => MomentPostPayload::ImagesText {
-                        content: intent.content.clone(),
-                        images: uploaded,
-                    },
-                }
-            }
-            "video" => {
-                let scene = intent.upload_scene.unwrap_or(102);
-                let file_type = intent.upload_file_type.unwrap_or(20202);
-                let header_selector = intent
-                    .header_selector
-                    .unwrap_or_else(|| sns_upload_header_selector(scene, file_type));
-                let guard = current.clone();
-                let cdn_config = match wechat_ext_moments::MomentsRpcClient::new(&self.rpc)
-                    .moments_sns_cdn_config_guarded(
-                        SnsNormalCdnRoute::ordinary_video_upload(scene, file_type),
-                        move || {
-                            anyhow::ensure!(guard(), "Moments scope ended");
-                            Ok(())
+                        card,
+                    }
+                } else {
+                    let has_text = !intent.content.trim().is_empty();
+                    match (uploaded.len(), has_text) {
+                        (1, false) => MomentPostPayload::SingleImage {
+                            image: uploaded.into_iter().next().unwrap(),
                         },
-                    )
-                    .await
-                {
-                    Ok(cfg) if current() => cfg,
-                    Ok(_) => return result("not_submitted", "scope_ended", None, None),
-                    Err(error) => {
-                        if is_session_rejected(&error) {
-                            let mut outcome =
-                                result("not_submitted", "authorization_ended", None, None);
-                            outcome["error"] = serde_json::json!("approval_required");
-                            return outcome;
-                        }
-                        return result("not_submitted", "cdn_config_unavailable", None, None);
-                    }
-                };
-                let direct_scope = if let Some(direct) = self.direct_cdn.clone() {
-                    let lease_for_cdn = match self.client.account_lease() {
-                        Ok(l) => l,
-                        Err(_) => return result("not_submitted", "account_ended", None, None),
-                    };
-                    let check_cur = current.clone();
-                    Some(Arc::new(move || {
-                        lease_for_cdn.current() && direct.load(Ordering::Acquire) && check_cur()
-                    }) as CdnFence)
-                } else {
-                    None
-                };
-                let Ok(streams) = crate::native_transport::bind_sns_cdn_streams(
-                    &cdn_config,
-                    &self.transport,
-                    direct_scope,
-                ) else {
-                    return result("not_submitted", "cdn_config_unavailable", None, None);
-                };
-
-                let movie = media_blobs[0];
-                let poster = media_blobs[1];
-                let (width, height) = video_dims.unwrap();
-                let md5_hex = format!("{:x}", Md5::digest(movie));
-                let upload_req = SnsUploadRequest {
-                    task_id: format!("sns_vid_{}", intent.client_id),
-                    file_type,
-                    app_type: scene,
-                    header_selector,
-                    file_mode,
-                    rsa_key: rsa_key.unwrap(),
-                    data: movie.to_vec(),
-                    thumb_data: Some(poster.to_vec()),
-                    thumb_file_type: None,
-                    image_dimensions: None,
-                    wx_msg_signature: None,
-                    timeout: Duration::from_secs(60),
-                };
-                let check_chunk = current.clone();
-                let receipt = match upload_sns_media_async(
-                    &cdn_config,
-                    &upload_req,
-                    streams.as_ref(),
-                    self.transport.clock.as_ref(),
-                    move |_, _| {
-                        anyhow::ensure!(check_chunk(), "Moments upload cancelled");
-                        Ok(())
-                    },
-                )
-                .await
-                {
-                    Ok(r) if current() => r,
-                    Ok(_) => return result("not_submitted", "scope_ended", None, None),
-                    Err(error) => {
-                        let diag_code = error
-                            .downcast_ref::<SnsUploadError>()
-                            .map(|e| e.diagnostic_code());
-                        return result("not_submitted", "media_upload_failed", diag_code, None);
-                    }
-                };
-                let Some(thumb_url) = receipt.thumb_url else {
-                    return result(
-                        "not_submitted",
-                        "media_upload_failed",
-                        Some(SnsUploadError::Incomplete.diagnostic_code()),
-                        None,
-                    );
-                };
-                let uploaded_video = MomentUploadedVideo {
-                    url: receipt.file_url,
-                    thumb_url,
-                    md5: md5_hex,
-                    width,
-                    height,
-                    total_size: movie.len() as u64,
-                    duration_seconds: intent.video_duration_seconds,
-                };
-                let multi_spec = video_multi_spec;
-                if intent.content.trim().is_empty() {
-                    MomentPostPayload::SingleVideo {
-                        video: uploaded_video,
-                        multi_spec,
-                    }
-                } else {
-                    MomentPostPayload::SingleVideoText {
-                        content: intent.content.clone(),
-                        video: uploaded_video,
-                        multi_spec,
+                        (1, true) => MomentPostPayload::SingleImageText {
+                            content: intent.content.clone(),
+                            image: uploaded.into_iter().next().unwrap(),
+                        },
+                        (_, false) => MomentPostPayload::Images { images: uploaded },
+                        (_, true) => MomentPostPayload::ImagesText {
+                            content: intent.content.clone(),
+                            images: uploaded,
+                        },
                     }
                 }
             }
             "share_card" => {
-                let Some(card) = intent.share_card.clone() else {
+                let Some(mut card) = intent.share_card.clone() else {
                     return result("not_submitted", "invalid_share_card", None, None);
                 };
+                if let wechat_ext_moments::MomentPostShareCard::FavoriteNote {
+                    id,
+                    sequence,
+                    revision,
+                    material,
+                } = &mut card
+                {
+                    let pinned = super::favorite_notes::Version {
+                        id: *id,
+                        sequence: *sequence,
+                        revision: revision.clone(),
+                    };
+                    let Ok(detail) = self.fresh_favorite(*id, current.clone()).await else {
+                        return result("not_submitted", "favorite_unavailable", None, None);
+                    };
+                    if !current() || !pinned.matches(&detail) {
+                        return result("not_submitted", "favorite_changed", None, None);
+                    }
+                    let Some(note) =
+                        super::favorite_assets::post_note(&detail, &self.expected_account)
+                    else {
+                        return result("not_submitted", "invalid_share_card", None, None);
+                    };
+                    *material = Some(Box::new(note));
+                }
                 MomentPostPayload::ShareCard {
                     content: intent.content.clone(),
                     card,
@@ -1601,7 +1720,6 @@ impl NativeSession {
 
         let post_intent = MomentPostIntent {
             created_at,
-            client_id: intent.client_id.clone(),
             visibility,
             with_users: intent.remind_users.clone(),
             location,
@@ -1614,7 +1732,7 @@ impl NativeSession {
         let guard = current.clone();
         let before = move || {
             anyhow::ensure!(guard(), "Moments scope ended");
-            marker.store(true, Ordering::Release);
+            anyhow::ensure!(!marker.swap(true, Ordering::AcqRel), "duplicate post");
             Ok(())
         };
 
@@ -1667,13 +1785,237 @@ impl NativeSession {
                         None,
                     );
                 }
-                if let Some(rejected) = wechat_ext_rpc::ExtensionServiceRejected::find(&error)
-                    .filter(|e| e.service == wechat_ext_rpc::ExtensionService::Moments)
-                {
-                    return result("rejected", "service_rejected", Some(rejected.code), None);
+                if let Some(code) = moments_rejection(&error) {
+                    return result("rejected", "service_rejected", Some(code), None);
                 }
                 result("needs_review", "submission_result_unavailable", None, None)
             }
         }
     }
+
+    pub(crate) async fn moments_update_cover<F>(
+        &self,
+        data: &[u8],
+        current: F,
+    ) -> anyhow::Result<(String, Option<String>)>
+    where
+        F: Fn() -> bool + Clone + Send + Sync + 'static,
+    {
+        use md5::{Digest as _, Md5};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use wechat_ext_moments::{
+            sns_upload_header_selector, upload_sns_media_async, SnsCdnFileMode, SnsCdnRsaPublicKey,
+            SnsNormalCdnRoute, SnsUploadRequest,
+        };
+        use wechat_protocol::moments as up;
+        anyhow::ensure!(
+            !data.is_empty() && data.len() <= wechat_media::MAX_PROFILE_IMAGE_INPUT_BYTES,
+            "invalid_cover_size"
+        );
+        anyhow::ensure!(current(), "Moments scope ended");
+        let prepared = wechat_media::prepare_moments_cover_image(data)
+            .map_err(|_| anyhow::anyhow!("invalid_cover_image"))?;
+
+        let now_duration = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_else(|_| Duration::from_secs(1));
+        let created_at = u32::try_from(now_duration.as_secs()).unwrap_or(1).max(1);
+        let scene = up::SNS_PHOTO_APP_TYPE;
+        let file_type = up::SNS_PHOTO_FILE_TYPE;
+        let selector = SnsNormalCdnRoute::ordinary_image_upload(scene, file_type);
+        let direct = self.direct_cdn.is_some();
+
+        let guard_cfg = current.clone();
+        let (cdn_config, routes) = self
+            .rpc
+            .cdn_bootstrap_guarded(
+                move |state, reply| {
+                    let cfg =
+                        wechat_ext_moments::decode_sns_normal_cdn_config(reply, state, selector)?;
+                    let routes = direct
+                        .then(|| up::decode_sns_cdn_routes(reply, state))
+                        .transpose()?;
+                    Ok((cfg, routes))
+                },
+                move || {
+                    anyhow::ensure!(guard_cfg(), "Moments scope ended");
+                    Ok(())
+                },
+            )
+            .await?;
+        anyhow::ensure!(current(), "Moments scope ended");
+
+        let direct_scope = if let Some(direct_flag) = self.direct_cdn.clone() {
+            let lease_for_cdn = self.client.account_lease()?;
+            let check_cur = current.clone();
+            Some(Arc::new(move || {
+                lease_for_cdn.current() && direct_flag.load(Ordering::Acquire) && check_cur()
+            }) as CdnFence)
+        } else {
+            None
+        };
+        let streams =
+            crate::native_transport::bind_sns_cdn_streams(&cdn_config, &self.transport, direct_scope)?;
+
+        let timeout = Duration::from_secs(30);
+        let mut uploaded_medias = Vec::with_capacity(2);
+        for (idx, item) in [&prepared.thumb, &prepared.cover].into_iter().enumerate() {
+            anyhow::ensure!(current(), "Moments scope ended");
+            let md5_hex = format!("{:x}", Md5::digest(&item.bytes));
+            let (file_url, thumb_url) = if let Some(routes) = &routes {
+                let asset = up::SnsUpload {
+                    kind: up::SnsUploadKind::Photo,
+                    data: item.bytes.clone(),
+                    file_key: up::sns_photo_file_key(now_duration.as_millis() as u64, idx),
+                    width: item.width,
+                    height: item.height,
+                    cover: None,
+                };
+                let receipt = up::upload_sns(routes, &asset, streams.as_ref(), timeout).await?;
+                wechat_ext_moments::standard_upload_urls(receipt, item.bytes.len(), &md5_hex)?
+            } else {
+                let rsa_key = SnsCdnRsaPublicKey::default_sns_v1()?;
+                let guard_up = current.clone();
+                let upload_req = SnsUploadRequest {
+                    task_id: format!("sns_bg_{}_{idx}", now_duration.as_millis()),
+                    file_type,
+                    app_type: scene,
+                    header_selector: sns_upload_header_selector(scene, file_type),
+                    file_mode: SnsCdnFileMode::Plaintext,
+                    rsa_key,
+                    data: item.bytes.clone(),
+                    thumb_data: None,
+                    thumb_file_type: None,
+                    image_dimensions: Some((item.width, item.height)),
+                    wx_msg_signature: None,
+                    timeout,
+                };
+                let receipt = upload_sns_media_async(
+                    &cdn_config,
+                    &upload_req,
+                    streams.as_ref(),
+                    self.transport.clock.as_ref(),
+                    |_, _| {
+                        anyhow::ensure!(guard_up(), "Moments scope ended");
+                        Ok(())
+                    },
+                )
+                .await?;
+                (receipt.file_url, receipt.thumb_url)
+            };
+            uploaded_medias.push(up::PostMedia::new(
+                file_url.clone(),
+                thumb_url.unwrap_or_else(|| file_url.clone()),
+                md5_hex,
+                (item.width, item.height),
+                item.bytes.len() as u64,
+            ));
+        }
+        anyhow::ensure!(current() && uploaded_medias.len() == 2, "Moments scope ended");
+        let cover_media = uploaded_medias.pop().unwrap();
+        let thumb_media = uploaded_medias.pop().unwrap();
+        let cover_url = cover_media.url.clone();
+        let content = up::PostContent::Cover {
+            thumb: thumb_media,
+            cover: cover_media,
+            offset: 0,
+        };
+        let client_id = up::post_client_id(created_at, &content);
+        let guard_post = current.clone();
+        let cover_object_id = self
+            .rpc
+            .call_cgi_guarded(
+                move |state| {
+                    let obj = up::PostObject::new(
+                        state.own_username.clone(),
+                        created_at,
+                        String::new(),
+                        content,
+                    );
+                    let req = up::PostRequest::new(
+                        obj,
+                        client_id,
+                        up::PostVisibility::Everyone,
+                        Vec::new(),
+                    );
+                    Ok((
+                        up::POST_CGI,
+                        std::borrow::Cow::Borrowed(up::POST_PATH),
+                        up::post_request(state, &req)?,
+                    ))
+                },
+                |_, reply| wechat_ext_moments::decode_cover_post_response(reply),
+                move || {
+                    anyhow::ensure!(guard_post(), "Moments scope ended");
+                    Ok(())
+                },
+            )
+            .await?;
+
+        Ok((cover_url, cover_object_id))
+    }
+}
+
+fn upload_outcome(error: &anyhow::Error) -> (&'static str, &'static str) {
+    use wechat_ext_moments::SnsUploadError;
+    use wechat_protocol::{CdnHttpStatus, Service, ServiceRejected};
+    if CdnHttpStatus::find(error).is_some_and(|s| s.is_refusal())
+        || ServiceRejected::find(error).is_some_and(|s| s.service == Service::CdnUpload)
+        || matches!(
+            error.downcast_ref::<SnsUploadError>(),
+            Some(SnsUploadError::ServerRejected(_))
+        )
+    {
+        ("rejected", "media_upload_rejected")
+    } else if matches!(
+        error.downcast_ref::<SnsUploadError>(),
+        Some(SnsUploadError::ConnectFailed)
+    ) || error.is::<wechat_protocol::NativeRequestNotSubmitted>()
+    {
+        ("not_submitted", "media_upload_failed")
+    } else {
+        ("needs_review", "media_upload_uncertain")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn moments_upload_classification_keeps_ambiguous_writes_locked() {
+    for (status, expected) in [
+        (400, "rejected"),
+        (499, "rejected"),
+        (500, "needs_review"),
+        (503, "needs_review"),
+    ] {
+        let err = anyhow::Error::new(wechat_protocol::CdnHttpStatus { status }).context("upload");
+        assert_eq!(upload_outcome(&err).0, expected);
+    }
+    let service = |s| anyhow::Error::new(wechat_protocol::ServiceRejected::new(s, -1));
+    assert_eq!(
+        upload_outcome(&service(wechat_protocol::Service::CdnUpload)).0,
+        "rejected"
+    );
+    assert_eq!(
+        upload_outcome(&service(wechat_protocol::Service::CdnDownload)).0,
+        "needs_review"
+    );
+    use wechat_ext_moments::SnsUploadError::*;
+    for e in [
+        Timeout,
+        StreamClosed,
+        Incomplete,
+        InvalidResponse,
+        ControlSignal,
+    ] {
+        assert_eq!(
+            upload_outcome(&anyhow::Error::new(e).context("upload")).0,
+            "needs_review"
+        );
+    }
+    assert_eq!(upload_outcome(&ConnectFailed.into()).0, "not_submitted");
+    assert_eq!(upload_outcome(&ServerRejected(-1).into()).0, "rejected");
+    assert_eq!(
+        upload_outcome(&anyhow::anyhow!("HTTP 403")).0,
+        "needs_review"
+    );
 }

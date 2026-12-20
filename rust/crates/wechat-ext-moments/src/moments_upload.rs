@@ -13,7 +13,7 @@ use std::{
 };
 use wechat_protocol::{
     crypto,
-    media::CdnConfig,
+    media::{adler32_zero, CdnConfig},
     transport::{AsyncByteStream, Clock, ReadOutcome, StreamTransport, TransportError},
 };
 use zeroize::Zeroize;
@@ -24,12 +24,12 @@ pub const SNS_CDN_HEADER_BYTES: usize = 25;
 pub const SNS_CDN_CHUNK_BYTES: usize = 256 * 1024;
 /// AES-128 block size for the conditional ECB upload branch.
 pub const SNS_CDN_AES_BLOCK_BYTES: usize = 16;
-const MAX_SNS_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SNS_UPLOAD_BYTES: usize = wechat_protocol::moments::MAX_SNS_VIDEO_UPLOAD_BYTES;
 const MAX_SNS_KV_HEADER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SNS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SNS_FRAME_BYTES: usize = MAX_SNS_UPLOAD_BYTES + MAX_SNS_KV_HEADER_BYTES;
 const MAX_SNS_KV_FIELDS: usize = 256;
-const MAX_SNS_THUMB_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SNS_THUMB_BYTES: usize = wechat_protocol::moments::MAX_SNS_COVER_BYTES;
 const MAX_SNS_URL_BYTES: usize = 2048;
 const MAX_SNS_RESPONSE_FRAMES: usize = 8192;
 
@@ -616,6 +616,25 @@ fn validate_request(req: &SnsUploadRequest) -> Result<()> {
     req.rsa_key.validate()
 }
 
+/// Keep the iOS receipt constraints after the standard uploader checks
+/// protocol progress, its final reply, and any server-provided length.
+pub fn standard_upload_urls(
+    receipt: wechat_protocol::moments::SnsUploaded,
+    expected_len: usize,
+    expected_md5: &str,
+) -> Result<(String, Option<String>)> {
+    ensure!(
+        expected_len > 0
+            && receipt.total_size == expected_len as u64
+            && receipt.md5 == expected_md5,
+        SnsUploadError::InvalidResponse
+    );
+    Ok((
+        validate_returned_locator(receipt.url.as_bytes())?,
+        Some(validate_returned_locator(receipt.thumb_url.as_bytes())?),
+    ))
+}
+
 fn validate_returned_locator(raw: &[u8]) -> Result<String> {
     let text = std::str::from_utf8(raw)?;
     ensure!(
@@ -681,21 +700,6 @@ fn encode_chunk_payload(
             }
         }
     }
-}
-
-fn adler32_zero(bytes: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    let mut s1: u32 = 0;
-    let mut s2: u32 = 0;
-    for chunk in bytes.chunks(5552) {
-        for &b in chunk {
-            s1 += u32::from(b);
-            s2 += s1;
-        }
-        s1 %= MOD;
-        s2 %= MOD;
-    }
-    (s2 << 16) | s1
 }
 
 fn next_sns_seq() -> u32 {
@@ -1844,4 +1848,28 @@ mod tests {
         );
         assert_eq!(receipt.received_bytes, 256);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn moments_standard_upload_checks_receipt_before_building_post() {
+    let receipt = wechat_protocol::moments::SnsUploaded {
+        url: "https://mmsns.qpic.cn/file".into(),
+        thumb_url: "https://mmsns.qpic.cn/cover".into(),
+        md5: "a".repeat(32),
+        total_size: 123,
+    };
+    let md5 = receipt.md5.clone();
+    assert!(standard_upload_urls(receipt.clone(), 123, &md5).is_ok());
+    assert!(standard_upload_urls(receipt.clone(), 124, &md5).is_err());
+    assert!(standard_upload_urls(receipt.clone(), 123, &"b".repeat(32)).is_err());
+    assert!(standard_upload_urls(
+        wechat_protocol::moments::SnsUploaded {
+            thumb_url: String::new(),
+            ..receipt
+        },
+        123,
+        &md5
+    )
+    .is_err());
 }

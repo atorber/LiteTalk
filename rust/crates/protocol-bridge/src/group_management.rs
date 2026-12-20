@@ -35,6 +35,7 @@ impl Intent {
         let valid_input = match &self.change {
             GroupMutation::Rename { name, .. } => crate::group_creation::valid_display(name),
             GroupMutation::MyName { display_name, .. } => valid_my_name(display_name),
+            GroupMutation::SetAnnouncement { text, .. } => valid_announcement(text),
             GroupMutation::ClearAnnouncement { .. } | GroupMutation::Leave { .. } => true,
             GroupMutation::AddMembers { members, .. } => {
                 members
@@ -260,6 +261,7 @@ impl Snapshot {
                 GroupMutation::MyName { display_name, .. } => {
                     self.my_name.as_ref() == Some(display_name)
                 }
+                GroupMutation::SetAnnouncement { text, .. } => self.announcement.as_ref() == Some(text),
                 GroupMutation::ClearAnnouncement { .. } => self.announcement.as_deref() == Some(""),
                 GroupMutation::AddMembers { members, .. } => {
                     members.iter().all(|id| self.ids.contains(id))
@@ -279,6 +281,7 @@ impl Snapshot {
             GroupMutation::Rename { .. }
             | GroupMutation::MyName { .. }
             | GroupMutation::Leave { .. } => true,
+            GroupMutation::SetAnnouncement { .. } => self.privileged(own) && self.announcement.is_some(),
             GroupMutation::ClearAnnouncement { .. } => {
                 self.privileged(own)
                     && self
@@ -650,6 +653,12 @@ mod tests {
         assert!(!read("owner", None).matches(&clear));
         let displayed = read("owner", Some("第一行\n第二行"));
         assert!(displayed.permits(&clear, "owner"));
+        let publish = GroupMutation::SetAnnouncement { group_id: ROOM.into(), text: "新公告".into() };
+        assert!(displayed.permits(&publish, "owner"));
+        assert!(!read("member", Some("")).permits(&publish, "member"));
+        assert!(!read("owner", None).permits(&publish, "owner"));
+        assert!(read("owner", Some("新公告")).matches(&publish));
+        assert!(!read("owner", Some("新公告")).permits(&publish, "owner"));
         assert!(!read("member", Some("不可清空")).permits(&clear, "member"));
         assert!(read("owner", Some("")).matches(&clear));
         assert!(displayed.matches(&GroupMutation::MyName {

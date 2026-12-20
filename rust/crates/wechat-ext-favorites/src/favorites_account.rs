@@ -2,7 +2,8 @@ use crate as fav;
 use anyhow::Result;
 use std::borrow::Cow;
 use wechat_ext_rpc::ExtensionRpcSession;
-use wechat_protocol::{transport::MaybeSend, AccountState, NativeRequestNotSubmitted};
+use wechat_protocol::favorites as upstream;
+use wechat_protocol::{transport::MaybeSend, NativeRequestNotSubmitted};
 
 pub struct FavoritesRpcClient<'a> {
     rpc: &'a ExtensionRpcSession,
@@ -21,13 +22,18 @@ impl<'a> FavoritesRpcClient<'a> {
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
-        let request = fav::sync_request(&key)?;
+        anyhow::ensure!(key.len() <= 8192, "Favorite cursor too large");
         self.rpc
-            .call_cgi_guarded(
-                move |_| Ok((fav::SYNC_CGI, Cow::Borrowed(fav::SYNC_PATH), request)),
-                move |_, reply| fav::sync_response(reply, &key),
-                before_submit,
-            )
+            .run_guarded(before_submit, |client| async move {
+                let page = client
+                    .favorites_sync_page(
+                        upstream::FavoriteSyncSelector::Items,
+                        &key,
+                        upstream::FavoriteSyncScene::Opened,
+                    )
+                    .await?;
+                fav::project_page(page, &key)
+            })
             .await
     }
 
@@ -40,20 +46,17 @@ impl<'a> FavoritesRpcClient<'a> {
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
-        let request_ids = ids.clone();
+        anyhow::ensure!(
+            !ids.is_empty()
+                && ids.len() <= fav::BATCH_LIMIT
+                && !ids.contains(&0)
+                && ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len(),
+            "Invalid favorite batch"
+        );
         self.rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-                    Ok((
-                        fav::GET_CGI,
-                        Cow::Borrowed(fav::GET_PATH),
-                        fav::batch_request(&base, &request_ids)?,
-                    ))
-                },
-                move |_, reply| fav::batch_response(reply, &ids),
-                before_submit,
-            )
+            .run_guarded(before_submit, |client| async move {
+                fav::project_batch(client.favorites_batch_get(&ids).await?, &ids)
+            })
             .await
     }
 
@@ -78,19 +81,12 @@ impl<'a> FavoritesRpcClient<'a> {
             }
             let result = self
                 .rpc
-                .call_cgi_guarded(
-                    move |state| {
-                        let base =
-                            wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-                        Ok((
-                            fav::GET_CGI,
-                            Cow::Borrowed(fav::GET_PATH),
-                            fav::batch_request(&base, &[id])?,
-                        ))
-                    },
-                    move |_, reply| fav::registration_readback_response(reply, id),
-                    current.clone(),
-                )
+                .run_guarded(current.clone(), |client| async move {
+                    fav::registration_readback_response(
+                        client.favorites_batch_get(&[id]).await?,
+                        id,
+                    )
+                })
                 .await;
             if current().is_err() {
                 break;
@@ -128,17 +124,7 @@ impl<'a> FavoritesRpcClient<'a> {
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
         self.rpc
-            .call_cgi_guarded(
-                |state| {
-                    Ok((
-                        379,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/getcdndns"),
-                        wechat_protocol::protobuf::bytes(
-                            1,
-                            &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?,
-                        ),
-                    ))
-                },
+            .cdn_bootstrap_guarded(
                 |state, raw| fav::upload_profile::decode(raw, state),
                 before_submit,
             )
@@ -171,17 +157,7 @@ impl<'a> FavoritesRpcClient<'a> {
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
         self.rpc
-            .call_cgi_guarded(
-                |state| {
-                    Ok((
-                        379,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/getcdndns"),
-                        wechat_protocol::protobuf::bytes(
-                            1,
-                            &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?,
-                        ),
-                    ))
-                },
+            .cdn_bootstrap_guarded(
                 move |state, raw| fav::safe_route::decode_upload(raw, state, video),
                 before_submit,
             )
@@ -211,11 +187,12 @@ impl<'a> FavoritesRpcClient<'a> {
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
-        self.favorite_read_bootstrap_guarded(
-            move |state, raw| fav::safe_route::decode_read(raw, state, video),
-            before_submit,
-        )
-        .await
+        self.rpc
+            .cdn_bootstrap_guarded(
+                move |state, raw| fav::safe_route::decode_read(raw, state, video),
+                before_submit,
+            )
+            .await
     }
 
     /// Read only the exact authenticated Safe HTTP Pipeline profile for an
@@ -228,35 +205,9 @@ impl<'a> FavoritesRpcClient<'a> {
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
-        self.favorite_read_bootstrap_guarded(
-            |state, raw| fav::safe_route::decode_sight_read(raw, state),
-            before_submit,
-        )
-        .await
-    }
-
-    async fn favorite_read_bootstrap_guarded<F, D>(
-        &self,
-        decode: D,
-        before_submit: F,
-    ) -> Result<fav::FavoriteReadRoute>
-    where
-        F: FnOnce() -> Result<()> + MaybeSend + 'static,
-        D: FnOnce(&AccountState, &[u8]) -> Result<fav::FavoriteReadRoute> + MaybeSend + 'static,
-    {
         self.rpc
-            .call_cgi_guarded(
-                |state| {
-                    Ok((
-                        379,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/getcdndns"),
-                        wechat_protocol::protobuf::bytes(
-                            1,
-                            &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?,
-                        ),
-                    ))
-                },
-                decode,
+            .cdn_bootstrap_guarded(
+                |state, raw| fav::safe_route::decode_sight_read(raw, state),
                 before_submit,
             )
             .await
@@ -283,21 +234,126 @@ impl<'a> FavoritesRpcClient<'a> {
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
-        let encoding = operation.clone();
-        let (cgi, path) = operation.route();
-        self.rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-                    Ok((
-                        cgi,
-                        Cow::Borrowed(path),
-                        encoding.encode(&base, &state.own_username)?,
-                    ))
+        match operation.as_ref() {
+            fav::Write::Delete { id } => {
+                let id = *id;
+                let result = self.delete_exact(vec![id], before_submit).await?;
+                anyhow::ensure!(result == [(id, true)], "Favorite delete rejected");
+                Ok(id)
+            }
+            fav::Write::EditText { id, revised_xml } | fav::Write::EditLink { id, revised_xml } => {
+                anyhow::ensure!(
+                    *id != 0
+                        && revised_xml.len() <= 32 * 1024
+                        && revised_xml.starts_with("<favitem"),
+                    "Invalid favorite edit"
+                );
+                let reply = self
+                    .rpc
+                    .run_guarded(before_submit, |client| async move {
+                        client.favorites_edit(*id, revised_xml).await
+                    })
+                    .await?;
+                wechat_ext_rpc::ExtensionServiceRejected::check(
+                    wechat_ext_rpc::ExtensionService::Favorites,
+                    reply.ret,
+                )?;
+                Ok(*id)
+            }
+            fav::Write::SaveLink { .. } | fav::Write::SaveText { .. } | fav::Write::SaveNote(_) => {
+                self.add_guarded(before_submit, |owner| match operation.as_ref() {
+                    fav::Write::SaveNote(note) => note.registration(owner),
+                    _ => operation.inline_request(owner),
+                })
+                .await
+                .map(|(id, _)| id)
+            }
+            fav::Write::Tags { .. } => {
+                let encoding = operation.clone();
+                self.rpc
+                    .call_cgi_guarded(
+                        move |state| {
+                            let base =
+                                wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
+                            Ok((
+                                426,
+                                Cow::Borrowed("/cgi-bin/micromsg-bin/modfavitem"),
+                                encoding.encode_tags(&base)?,
+                            ))
+                        },
+                        move |_, reply| operation.decode_tags(reply),
+                        before_submit,
+                    )
+                    .await
+            }
+        }
+    }
+
+    // The native client owns the envelope and reply. Keep the lease used to
+    // construct the iOS XML until the last pre-submission guard.
+    async fn add_guarded(
+        &self,
+        before_submit: impl FnOnce() -> Result<()>,
+        build: impl FnOnce(&str) -> Result<upstream::FavoriteAddRequest>,
+    ) -> Result<(u32, String)> {
+        let lease = self.rpc.client().account_lease()?;
+        let owner = self.rpc.export_account_state()?.own_username.clone();
+        let request = build(&owner)?;
+        let reply = self
+            .rpc
+            .run_guarded(
+                move || {
+                    anyhow::ensure!(lease.current(), "Favorite account changed");
+                    before_submit()?;
+                    anyhow::ensure!(lease.current(), "Favorite account changed");
+                    Ok(())
                 },
-                move |_, reply| operation.decode(reply),
-                before_submit,
+                |client| async move { client.favorites_add(&request).await },
             )
+            .await?;
+        wechat_ext_rpc::ExtensionServiceRejected::check(
+            wechat_ext_rpc::ExtensionService::Favorites,
+            reply.ret,
+        )?;
+        anyhow::ensure!(
+            reply.applied() && reply.failed_file_ids.is_empty(),
+            "Incomplete favorite registration"
+        );
+        Ok((reply.id, owner))
+    }
+
+    async fn delete_exact<F: FnOnce() -> Result<()>>(
+        &self,
+        ids: Vec<u32>,
+        before_submit: F,
+    ) -> Result<Vec<(u32, bool)>> {
+        anyhow::ensure!(
+            !ids.is_empty()
+                && ids.len() <= fav::BATCH_DELETE_LIMIT
+                && ids[0] != 0
+                && ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "Invalid favorite delete selection"
+        );
+        self.rpc
+            .run_guarded(before_submit, |client| async move {
+                let reply = client.favorites_delete(&ids).await?;
+                anyhow::ensure!(
+                    reply.results.len() == ids.len(),
+                    "Incomplete favorite delete reply"
+                );
+                reply
+                    .results
+                    .into_iter()
+                    .zip(ids)
+                    .map(|(result, id)| {
+                        anyhow::ensure!(
+                            result.id == id && result.ret.is_some(),
+                            "Unconfirmed favorite delete result"
+                        );
+                        Ok((id, result.applied()))
+                    })
+                    .collect()
+            })
             .await
     }
 
@@ -397,25 +453,12 @@ impl<'a> FavoritesRpcClient<'a> {
             return Ok(None);
         }
         check()?;
-        let wire_ids = ids.clone();
         let write_check = check.clone();
         let result = self
-            .rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-                    Ok((
-                        fav::Write::DELETE_CGI,
-                        Cow::Borrowed(fav::Write::DELETE_PATH),
-                        fav::batch_request(&base, &wire_ids)?,
-                    ))
-                },
-                move |_, raw| fav::Write::decode_batch_delete(raw, &ids),
-                move || {
-                    write_check()?;
-                    before_submit()
-                },
-            )
+            .delete_exact(ids, move || {
+                write_check()?;
+                before_submit()
+            })
             .await?;
         check()?;
         Ok(Some(result))
@@ -589,29 +632,15 @@ impl<'a> FavoritesRpcClient<'a> {
             "Expected an inline favorite registration"
         );
         let lease = self.rpc.client().account_lease()?;
-        let encoding = operation.clone();
-        let decoding = operation.clone();
-        let (cgi, path) = operation.route();
+        let owner = self.rpc.export_account_state()?.own_username.clone();
         let write_lease = lease.clone();
         let write_current = current.clone();
-        let (id, owner) = self
-            .rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-                    Ok((
-                        cgi,
-                        Cow::Borrowed(path),
-                        encoding.encode(&base, &state.own_username)?,
-                    ))
-                },
-                move |state, raw| Ok((decoding.decode(raw)?, state.own_username.clone())),
-                move || {
-                    anyhow::ensure!(write_lease.current(), "Favorite account changed");
-                    write_current()?;
-                    before_submit()
-                },
-            )
+        let id = self
+            .favorite_write_shared_guarded(operation.clone(), move || {
+                anyhow::ensure!(write_lease.current(), "Favorite account changed");
+                write_current()?;
+                before_submit()
+            })
             .await?;
         let check = move || {
             anyhow::ensure!(lease.current(), "Favorite account changed");
@@ -621,6 +650,39 @@ impl<'a> FavoritesRpcClient<'a> {
             .favorite_confirm_registration(id, check, |detail| {
                 operation.matches_inline_readback(detail, id, &owner)
             })
+            .await)
+    }
+
+    // No mobile FFI for uploaded notes/media yet. Keep the distinct receipt
+    // checks, but share one guarded AddFav and exact-ID readback path.
+    async fn register_uploaded<C>(
+        &self,
+        current: C,
+        before_submit: impl FnOnce() -> Result<()>,
+        build: impl FnOnce(&str) -> Result<upstream::FavoriteAddRequest>,
+        matches: impl FnOnce(&fav::Detail, u32, &str) -> bool,
+    ) -> Result<fav::NoteRegistration>
+    where
+        C: Fn() -> Result<()> + Clone + MaybeSend + 'static,
+    {
+        let lease = self.rpc.client().account_lease()?;
+        let check = move || {
+            anyhow::ensure!(lease.current(), "Favorite account changed");
+            current()
+        };
+        check()?;
+        let before = check.clone();
+        let (id, owner) = self
+            .add_guarded(
+                move || {
+                    before()?;
+                    before_submit()
+                },
+                build,
+            )
+            .await?;
+        Ok(self
+            .favorite_confirm_registration(id, check, |detail| matches(detail, id, &owner))
             .await)
     }
 
@@ -637,38 +699,14 @@ impl<'a> FavoritesRpcClient<'a> {
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
         C: Fn() -> Result<()> + Clone + MaybeSend + 'static,
     {
-        let lease = self.rpc.client().account_lease()?;
-        let check = move || {
-            anyhow::ensure!(lease.current(), "Favorite chat media account changed");
-            current()
-        };
-        check()?;
         let asset = asset.into();
-        let encoding = asset.clone();
-        let before = check.clone();
-        let (id, owner) = self
-            .rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-                    Ok((
-                        401,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/addfavitem"),
-                        encoding.encode_registration(&base, &state.own_username)?,
-                    ))
-                },
-                |state, raw| Ok((fav::add_reply(raw)?, state.own_username.clone())),
-                move || {
-                    before()?;
-                    before_submit()
-                },
-            )
-            .await?;
-        Ok(self
-            .favorite_confirm_registration(id, check, |detail| {
-                asset.matches_readback(detail, id, &owner)
-            })
-            .await)
+        self.register_uploaded(
+            current,
+            before_submit,
+            |owner| asset.registration(owner),
+            |detail, id, owner| asset.matches_readback(detail, id, owner),
+        )
+        .await
     }
 
     /// Commit an already-uploaded text-note document to the signed-in account,
@@ -683,40 +721,14 @@ impl<'a> FavoritesRpcClient<'a> {
     where
         F: Fn() -> Result<()> + Clone + MaybeSend + 'static,
     {
-        let lease = self.rpc.client().account_lease()?;
         let note = note.into();
-        let operation = std::sync::Arc::new(fav::Write::SaveNote(note.clone()));
-        let encoding = operation.clone();
-        let (cgi, path) = operation.route();
-        let check = {
-            let lease = lease.clone();
-            let current = current.clone();
-            move || {
-                anyhow::ensure!(lease.current(), "Favorite note account changed");
-                current()
-            }
-        };
-        let (id, owner) = self
-            .rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-                    Ok((
-                        cgi,
-                        Cow::Borrowed(path),
-                        encoding.encode(&base, &state.own_username)?,
-                    ))
-                },
-                move |state, raw| Ok((operation.decode(raw)?, state.own_username.clone())),
-                check.clone(),
-            )
-            .await?;
-
-        Ok(self
-            .favorite_confirm_registration(id, check, |detail| {
-                note.matches_readback(detail, id, &owner)
-            })
-            .await)
+        self.register_uploaded(
+            current,
+            || Ok(()),
+            |owner| note.registration(owner),
+            |detail, id, owner| note.matches_readback(detail, id, owner),
+        )
+        .await
     }
 
     /// Commit one already reconciled mixed note to the current account.
@@ -733,41 +745,14 @@ impl<'a> FavoritesRpcClient<'a> {
     where
         F: Fn() -> Result<()> + Clone + MaybeSend + 'static,
     {
-        let lease = self.rpc.client().account_lease()?;
         let note = note.into();
-        let encoding = note.clone();
-        let guard = {
-            let lease = lease.clone();
-            let current = current.clone();
-            move || {
-                anyhow::ensure!(lease.current(), "Favorite note account changed");
-                current()
-            }
-        };
-        let (id, owner) = self
-            .rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-                    let request = encoding.encode_registration(
-                        wechat_protocol::protobuf::bytes(1, &base),
-                        &state.own_username,
-                    )?;
-                    Ok((
-                        401,
-                        Cow::Borrowed("/cgi-bin/micromsg-bin/addfavitem"),
-                        request,
-                    ))
-                },
-                move |state, raw| Ok((fav::add_reply(raw)?, state.own_username.clone())),
-                guard.clone(),
-            )
-            .await?;
-        Ok(self
-            .favorite_confirm_registration(id, guard, |detail| {
-                note.matches_readback(detail, id, &owner)
-            })
-            .await)
+        self.register_uploaded(
+            current,
+            || Ok(()),
+            |owner| note.registration(owner),
+            |detail, id, owner| note.matches_readback(detail, id, owner),
+        )
+        .await
     }
 
     /// Replace an owned legacy note in place, only after rereading precisely
@@ -796,28 +781,25 @@ impl<'a> FavoritesRpcClient<'a> {
             matches!(prior.as_slice(), [detail] if replacement.matches_prior(detail)),
             "Favorite note changed before edit submission"
         );
-        let replacement = std::sync::Arc::new(replacement);
-        let encoding = replacement.clone();
-        let (owner, device) = self
+        let (owner, device) = {
+            let state = self.rpc.export_account_state()?;
+            (state.own_username.clone(), state.device.device_id.clone())
+        };
+        let xml = replacement.revised_xml(&owner, &device)?;
+        let reply = self
             .rpc
-            .call_cgi_guarded(
-                move |state| {
-                    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-                    let request =
-                        encoding.encode(&base, &state.own_username, &state.device.device_id)?;
-                    Ok((
-                        fav::note_revision::CGI,
-                        Cow::Borrowed(fav::note_revision::PATH),
-                        request,
-                    ))
-                },
-                |state, reply| {
-                    fav::note_revision::decode_ack(reply)?;
-                    Ok((state.own_username.clone(), state.device.device_id.clone()))
-                },
-                guard.clone(),
-            )
+            .run_guarded(guard.clone(), |client| async move {
+                client.favorites_edit(id, &xml).await
+            })
             .await?;
+        wechat_ext_rpc::ExtensionServiceRejected::check(
+            wechat_ext_rpc::ExtensionService::Favorites,
+            reply.ret,
+        )?;
+        anyhow::ensure!(
+            reply.applied() && reply.failed_file_ids.is_empty(),
+            "Incomplete favorite edit"
+        );
         let awaiting = NoteRegistration::AwaitingReadback { id };
         if guard().is_err() {
             return Ok(awaiting);

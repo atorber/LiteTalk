@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use wechat_protocol::{protobuf as p, AccountState};
 
 const MAX_BODY: usize = 1024 * 1024;
-const MAX_OBJECTS: usize = 512;
+const MAX_OBJECTS: usize = wechat_protocol::moments::MAX_PAGE_OBJECTS;
 
 #[cfg(test)]
 #[path = "moments_tests.rs"]
@@ -28,9 +28,10 @@ pub use sync::{
 #[path = "moments_post.rs"]
 mod post;
 pub use post::{
-    decode_post_response, post_request, validate_share_card, MomentPostIntent, MomentPostLocation,
-    MomentPostPayload, MomentPostShareCard, MomentPostVisibility, MomentUploadedImage,
-    MomentUploadedVideo, MomentVideoMultiSpec, MAX_MOMENT_POST_IMAGES,
+    cover_post_request, decode_cover_post_response, decode_post_response, post_request,
+    validate_share_card, MomentPostIntent, MomentPostLocation, MomentPostPayload,
+    MomentPostShareCard, MomentPostVisibility, MomentUploadedImage, MomentUploadedVideo,
+    MomentVideoMultiSpec, MAX_MOMENT_POST_IMAGES,
 };
 
 #[path = "moments_report.rs"]
@@ -44,9 +45,10 @@ pub use report::{
 mod upload;
 pub use upload::{
     encode_sns_kv, sns_declared_upload_bytes, sns_rsa_wrap, sns_upload_header_selector,
-    upload_sns_media_async, SnsCdnFileMode, SnsCdnHeader, SnsCdnKvBody, SnsCdnKvEntry,
-    SnsCdnRsaPublicKey, SnsCdnUploadKey, SnsCdnUploadResponse, SnsUploadError, SnsUploadReceipt,
-    SnsUploadRequest, SNS_CDN_AES_BLOCK_BYTES, SNS_CDN_CHUNK_BYTES, SNS_CDN_HEADER_BYTES,
+    standard_upload_urls, upload_sns_media_async, SnsCdnFileMode, SnsCdnHeader, SnsCdnKvBody,
+    SnsCdnKvEntry, SnsCdnRsaPublicKey, SnsCdnUploadKey, SnsCdnUploadResponse, SnsUploadError,
+    SnsUploadReceipt, SnsUploadRequest, SNS_CDN_AES_BLOCK_BYTES, SNS_CDN_CHUNK_BYTES,
+    SNS_CDN_HEADER_BYTES,
 };
 
 /// Account-owned continuation data. Do not log or reuse across accounts.
@@ -64,21 +66,6 @@ pub struct TimelineCursor {
     pub secondary_session: Vec<u8>,
 }
 
-/// Explicit inputs for an ordinary first page or refresh, scoped by the host to
-/// the same account/device generation as its BaseRequest. No defaults or I/O.
-/// Empty caches are a caller decision, not evidence of server acceptance.
-pub struct TimelineFirstPageInput<'a> {
-    /// Same-account first-page hash; never computed or loaded by this encoder.
-    pub cached_first_page_md5: &'a str,
-    /// Inner timeline continuation bytes, not a serialized buffer wrapper.
-    pub timeline_session_data: &'a [u8],
-    /// Complete host-owned UTF-8 advertising profile JSON. The encoder preserves
-    /// it verbatim; the host must validate JSON and platform feature eligibility.
-    pub ad_request_data_json: &'a str,
-    /// Inner secondary continuation bytes; independent of the timeline buffer.
-    pub weishang_session_data: &'a [u8],
-}
-
 /// A displayed person, not a contact authorization.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MomentPerson {
@@ -92,6 +79,16 @@ pub struct MomentPerson {
 pub struct MomentComment {
     /// Signed, full-width deletion identifier; absent IDs are not deletable.
     pub id: Option<i32>,
+    /// Full-width keys cross the JSON boundary as decimal strings only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_comment_id2: Option<String>,
+    // Only the fresh authenticated post supplies reply metadata.
+    #[serde(skip)]
+    pub source: u32,
+    #[serde(skip)]
+    pub kind: u32,
     /// Author identifier.
     pub username: String,
     /// Author display name.
@@ -189,6 +186,14 @@ pub struct MomentsUserPage {
     pub reached_end: bool,
     /// True when the server returned a privacy/visibility restriction code (2001, 2003, 2004, 2005).
     pub visibility_restricted: bool,
+    /// Independent of whether pagination ends (e.g. 203).
+    pub prunes_older: bool,
+    /// Lower bound of the ordinary response window, excluding pinned items.
+    pub oldest_regular: Option<u64>,
+    /// Cover image URL parsed from `SnsUserPageResponse.snsUserInfo.snsBgimgId`.
+    pub cover_url: Option<String>,
+    /// Background post object ID (`SnsUserPageResponse.snsUserInfo.snsBgobjectId`) when non-zero.
+    pub cover_object_id: Option<String>,
 }
 /// Verified-return-code timeline response, before host cache policy.
 pub struct MomentsPage {
@@ -207,19 +212,31 @@ fn scalar32(fields: &[p::Field], n: u32) -> Result<Option<u32>> {
         _ => anyhow::bail!("Invalid Moments scalar"),
     }
 }
-fn text(fields: &[p::Field], n: u32, limit: usize) -> Result<String> {
-    let bytes = p::optional_data(fields, n)?.unwrap_or_default();
-    ensure!(bytes.len() <= limit, "Moments text too large");
-    Ok(std::str::from_utf8(bytes)?.to_owned())
+// Upstream accepts lossy UTF-8 and last-value-wins fields. Identities and
+// display text in the iOS projection must have one exact bounded representation.
+fn check_text(fields: &[p::Field], n: u32, value: &str, limit: usize) -> Result<()> {
+    ensure!(
+        value.len() <= limit
+            && p::optional_data(fields, n)?.unwrap_or_default() == value.as_bytes(),
+        "Invalid Moments text"
+    );
+    Ok(())
+}
+
+fn signed_id(fields: &[p::Field], n: u32) -> Result<Option<i32>> {
+    match p::optional(fields, n)? {
+        Some(p::Value::Varint(v)) => Ok(Some(i32::try_from(*v as i64)?).filter(|v| *v != 0)),
+        None => Ok(None),
+        _ => anyhow::bail!("Invalid Moments comment ID"),
+    }
 }
 fn buffer(bytes: &[u8]) -> Result<Vec<u8>> {
-    let fields = p::decode(bytes)?;
-    let data = p::data(&fields, 2)?;
-    ensure!(
-        p::scalar(&fields, 1)? == data.len() as u64,
-        "Moments buffer length mismatch"
-    );
-    Ok(data.to_vec())
+    let data = p::unbuffer(bytes)?;
+    // A missing field must not silently clear an existing page session.
+    if data.is_empty() {
+        p::data(&p::decode(bytes)?, 2)?;
+    }
+    Ok(data)
 }
 fn optional_buffer(fields: &[p::Field], n: u32) -> Result<Option<Vec<u8>>> {
     p::optional_data(fields, n)?.map(buffer).transpose()
@@ -227,70 +244,13 @@ fn optional_buffer(fields: &[p::Field], n: u32) -> Result<Option<Vec<u8>>> {
 fn ret(fields: &[p::Field]) -> Result<()> {
     let base = p::decode(p::data(fields, 1)?)?;
     let code = i32::try_from(p::scalar(&base, 1)? as i64)?;
-    wechat_ext_rpc::ExtensionServiceRejected::check(wechat_ext_rpc::ExtensionService::Moments, code)
+    if code != 0 {
+        return Err(
+            wechat_protocol::ServiceRejected::new(wechat_protocol::Service::Moments, code).into(),
+        );
+    }
+    Ok(())
 }
-/// Encode only an ordinary first page/refresh with both cursors fixed to zero.
-/// The nonempty BaseRequest is structurally checked, not authenticated here.
-/// This is an offline wire builder, not proof of iOS/server compatibility.
-pub fn timeline_first_page_request(
-    base_request: &[u8],
-    input: &TimelineFirstPageInput<'_>,
-) -> Result<Vec<u8>> {
-    encode_timeline_request(base_request, input, 0, 0)
-}
-
-fn encode_timeline_request(
-    base_request: &[u8],
-    input: &TimelineFirstPageInput<'_>,
-    max_id: u64,
-    filter_id: u64,
-) -> Result<Vec<u8>> {
-    ensure!(!base_request.is_empty(), "Missing Moments BaseRequest");
-    ensure!(
-        input.cached_first_page_md5.len() <= 4096,
-        "Moments hash too large"
-    );
-    ensure!(
-        !input.ad_request_data_json.trim().is_empty()
-            && input.ad_request_data_json.len() <= 64 * 1024,
-        "Invalid Moments feature profile"
-    );
-    // Budget before decoding/cloning payloads. Wire wrappers add overhead, so the
-    // completed body is checked separately as well. This is a local limit.
-    let size = [
-        input.cached_first_page_md5.as_bytes(),
-        input.timeline_session_data,
-        input.ad_request_data_json.as_bytes(),
-        input.weishang_session_data,
-    ]
-    .iter()
-    .try_fold(base_request.len(), |size, bytes| {
-        size.checked_add(bytes.len())
-    })
-    .ok_or_else(|| anyhow::anyhow!("Moments request size overflow"))?;
-    ensure!(size <= MAX_BODY, "Moments request input too large");
-    p::decode(base_request)?;
-    let body = p::message(&[
-        p::bytes(1, base_request),
-        p::bytes(2, input.cached_first_page_md5.as_bytes()),
-        p::uint(3, max_id),
-        p::uint(4, filter_id),
-        p::uint(5, 0),
-        p::uint(6, 0),
-        p::bytes(7, &p::buffer(input.timeline_session_data)),
-        p::uint(8, 1),
-        p::uint(11, 0),
-        p::uint(13, 0),
-        p::uint(14, 0),
-        p::uint(15, 0),
-        p::uint(16, 0),
-        p::bytes(20, &p::buffer(input.ad_request_data_json.as_bytes())),
-        p::bytes(29, &p::buffer(input.weishang_session_data)),
-    ])?;
-    ensure!(body.len() <= MAX_BODY, "Moments encoded request too large");
-    Ok(body)
-}
-
 /// Build an account actor's ordinary first/next-page body. The supplied JSON
 /// receives structural validation, not validation of platform feature gates.
 pub fn timeline_request(
@@ -311,48 +271,84 @@ pub fn timeline_request(
         cursor.max_id != 0 || cursor.filter_id == 0,
         "Invalid Moments first-page boundary"
     );
-    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-    let input = TimelineFirstPageInput {
-        cached_first_page_md5: if cursor.max_id == 0 { &cursor.md5 } else { "" },
-        timeline_session_data: &cursor.session,
-        ad_request_data_json: ad_json,
-        weishang_session_data: &cursor.secondary_session,
+    ensure!(
+        cursor.session.len() <= 64 * 1024
+            && cursor.secondary_session.len() <= 64 * 1024
+            && cursor.md5.len() <= 4096,
+        "Moments request input too large"
+    );
+    let request = wechat_protocol::moments::TimelineRequest {
+        max_id: cursor.max_id,
+        min_filter_id: cursor.filter_id,
+        first_page_md5: if cursor.max_id == 0 {
+            cursor.md5.clone()
+        } else {
+            String::new()
+        },
+        session: cursor.session.clone(),
+        weishang_session: cursor.secondary_session.clone(),
+        network_type: 1,
+        ..Default::default()
     };
-    if cursor.max_id == 0 {
-        timeline_first_page_request(&base, &input)
-    } else {
-        encode_timeline_request(&base, &input, cursor.max_id, cursor.filter_id)
-    }
+    let mut body = wechat_protocol::moments::timeline_request(state, &request)?;
+    // Upstream deliberately omits the host's feature profile (field 20).
+    body.extend(p::bytes(20, &p::buffer(ad_json.as_bytes())));
+    ensure!(body.len() <= MAX_BODY, "Moments encoded request too large");
+    Ok(body)
 }
-/// Decode one successful timeline page. Empty objects do not by themselves prove EOF.
+// Keep the raw iOS fields for the projection, but never advance a cursor past
+// a skipped, reordered or inconsistent upstream object.
+fn page_posts(
+    fields: &[p::Field],
+    objects: &[wechat_protocol::moments::SnsObject],
+    own: &str,
+) -> Result<Vec<MomentPost>> {
+    let raw = fields.iter().filter(|f| f.number == 4);
+    ensure!(
+        objects.len() <= MAX_OBJECTS && raw.clone().count() == objects.len(),
+        "Moments object count mismatch"
+    );
+    raw.zip(objects)
+        .map(|(field, object)| {
+            let p::Value::Bytes(bytes) = &field.value else {
+                anyhow::bail!("Invalid Moments object");
+            };
+            project_post(bytes, object, own)
+        })
+        .collect()
+}
+
+/// Decode the standard page plus the second iOS session.
 pub fn decode_timeline(raw: &[u8], prior: &TimelineCursor, own: &str) -> Result<MomentsPage> {
     ensure!(raw.len() <= MAX_BODY, "Moments page too large");
     let fields = p::decode(raw)?;
     ret(&fields)?;
-    let objects: Vec<_> = fields.iter().filter(|f| f.number == 4).collect();
-    ensure!(objects.len() <= MAX_OBJECTS, "Too many Moments objects");
+    let page = wechat_protocol::moments::decode_timeline(raw)?;
     ensure!(
-        scalar32(&fields, 3)? == Some(objects.len() as u32),
+        page.skipped.is_empty() && scalar32(&fields, 3)? == Some(page.objects.len() as u32),
         "Moments object count mismatch"
     );
-    let mut posts = Vec::new();
-    for object in objects {
-        let p::Value::Bytes(bytes) = &object.value else {
-            anyhow::bail!("Invalid Moments object");
-        };
-        posts.push(decode_post(bytes, own)?);
-    }
-    let md5 = text(&fields, 2, 4096)?;
+    let posts = page_posts(&fields, &page.objects, own)?;
+    let md5 = page.first_page_md5;
+    ensure!(
+        scalar32(&fields, 6)?.unwrap_or_default() == page.object_count_for_same_md5
+            && p::optional_data(&fields, 2)?.unwrap_or_default() == md5.as_bytes(),
+        "Invalid Moments timeline metadata"
+    );
+    ensure!(
+        md5.len() <= 4096 && optional_buffer(&fields, 11)? == page.session,
+        "Invalid Moments page metadata"
+    );
     let unchanged = prior.max_id == 0
         && posts.is_empty()
         && !prior.md5.is_empty()
         && md5 == prior.md5
-        && scalar32(&fields, 6)?.unwrap_or(0) != 0;
+        && page.object_count_for_same_md5 != 0;
     let mut cursor = prior.clone();
     if prior.max_id == 0 {
         cursor.md5 = md5;
     }
-    if let Some(v) = optional_buffer(&fields, 11)? {
+    if let Some(v) = page.session {
         cursor.session = v;
     }
     if let Some(v) = optional_buffer(&fields, 25)? {
@@ -376,59 +372,37 @@ pub fn user_page_request(
 ) -> Result<Vec<u8>> {
     wechat_protocol::ordinary_identity(username)?;
     ensure!(cursor.md5.len() <= 4096, "Moments hash too large");
-    let base = wechat_protocol::wire::base_request(&state.device, state.uin, 0)?;
-    let first_page_md5 = if cursor.max_id == 0 {
-        cursor.md5.as_bytes()
-    } else {
-        b""
-    };
-    let pull_type = 0u64;
-    let body = p::message(&[
-        p::bytes(1, &base),
-        p::bytes(2, first_page_md5),
-        p::bytes(3, username.as_bytes()),
-        p::uint(4, cursor.max_id),
-        p::uint(5, 0),
-        p::uint(6, 0),
-        p::uint(7, 0),
-        p::uint(8, 0),
-        p::uint(9, pull_type),
-    ])?;
-    ensure!(
-        body.len() <= MAX_BODY,
-        "Moments user page request too large"
-    );
-    Ok(body)
+    wechat_protocol::moments::user_page_request(
+        state,
+        &wechat_protocol::moments::UserPageRequest {
+            username: username.into(),
+            max_id: cursor.max_id,
+            first_page_md5: if cursor.max_id == 0 {
+                cursor.md5.clone()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        },
+    )
 }
 /// Decode one `mmsnsuserpage` response.
 pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result<MomentsUserPage> {
     ensure!(raw.len() <= MAX_BODY, "Moments user page too large");
     let fields = p::decode(raw)?;
-    let base = p::decode(p::data(&fields, 1)?)?;
-    let code = i32::try_from(p::scalar(&base, 1)? as i64)?;
-    let visibility_restricted = matches!(code, 2001 | 2003 | 2004 | 2005);
-    let reached_end = matches!(code, 202 | 203 | 207) || visibility_restricted;
-    if !reached_end {
-        wechat_ext_rpc::ExtensionServiceRejected::check(
-            wechat_ext_rpc::ExtensionService::Moments,
-            code,
-        )?;
-    }
-    let objects: Vec<_> = fields.iter().filter(|f| f.number == 4).collect();
-    ensure!(objects.len() <= MAX_OBJECTS, "Too many Moments objects");
+    use wechat_protocol::moments::{self, UserPageStatus};
+    let page = moments::decode_user_page(raw)?;
+    ensure!(page.skipped.is_empty(), "Incomplete Moments user page");
     if let Some(declared) = scalar32(&fields, 3)? {
         ensure!(
-            declared == objects.len() as u32,
+            declared as usize == page.objects.len(),
             "Moments user page object count mismatch"
         );
     }
-    let mut regular_posts = Vec::with_capacity(objects.len());
-    for object in objects {
-        let p::Value::Bytes(bytes) = &object.value else {
-            anyhow::bail!("Invalid Moments object");
-        };
-        regular_posts.push(decode_post(bytes, own)?);
-    }
+    let visibility_restricted = matches!(page.status, UserPageStatus::Limited);
+    let prunes_older = page.prunes_older();
+    let oldest_regular = page.objects.iter().map(|post| post.id).min();
+    let regular_posts = page_posts(&fields, &page.objects, own)?;
     let top_objects: Vec<_> = fields.iter().filter(|f| f.number == 19).collect();
     ensure!(
         top_objects.len() <= MAX_OBJECTS,
@@ -452,10 +426,20 @@ pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result
     }
     let last_regular_id = regular_posts.last().map(|p| p.id.clone());
     posts.extend(regular_posts);
-    let md5 = text(&fields, 2, 4096)?;
-    let total_count = scalar32(&fields, 5)?;
+    let md5 = page.first_page_md5;
+    ensure!(
+        md5.len() <= 4096 && page.ret_tips.len() <= 1024,
+        "Invalid Moments album metadata"
+    );
+    ensure!(
+        scalar32(&fields, 5)? == page.object_total_count
+            && p::optional_data(&fields, 2)?.unwrap_or_default() == md5.as_bytes()
+            && p::optional_data(&fields, 12)?.unwrap_or_default() == page.ret_tips.as_bytes(),
+        "Ambiguous Moments album metadata"
+    );
+    let total_count = page.object_total_count;
     let primary_continue_id = match p::optional(&fields, 11)? {
-        Some(p::Value::Varint(v)) => Some(*v),
+        Some(p::Value::Varint(v)) if *v == page.continue_id => Some(page.continue_id),
         None => None,
         _ => anyhow::bail!("Invalid Moments continue ID"),
     };
@@ -468,13 +452,10 @@ pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result
         .filter(|&v| v != 0)
         .or_else(|| secondary_continue_id.filter(|&v| v != 0))
         .or(primary_continue_id);
-    let ret_tips = p::optional_data(&fields, 12)?
-        .map(|b| {
-            ensure!(b.len() <= 1024, "Moments tips too large");
-            Ok(std::str::from_utf8(b)?.to_owned())
-        })
-        .transpose()?
-        .filter(|s| !s.is_empty());
+    // Mobile gap pages may be empty but provide a continuation cursor.
+    let reached_end =
+        page.status.ends() && !(page.code == 0 && continue_id.is_some_and(|v| v != 0));
+    let ret_tips = (!page.ret_tips.is_empty()).then_some(page.ret_tips);
     let unchanged =
         prior.max_id == 0 && posts.is_empty() && !prior.md5.is_empty() && md5 == prior.md5;
     let mut cursor = prior.clone();
@@ -486,6 +467,31 @@ pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result
     } else if let Some(cid) = continue_id.filter(|&v| v != 0) {
         cursor.max_id = cid;
     }
+    let (cover_url, cover_object_id) = match p::optional_data(&fields, 6)? {
+        Some(raw_info) if !raw_info.is_empty() => {
+            if let Ok(info_fields) = p::decode(raw_info) {
+                let raw_bg = p::optional_data(&info_fields, 2)?
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                    .map(|s| {
+                        if let Some(rest) = s.strip_prefix("http://mmsns.qpic.cn/") {
+                            format!("https://mmsns.qpic.cn/{rest}")
+                        } else {
+                            s.to_owned()
+                        }
+                    });
+                let obj_id = match p::optional(&info_fields, 3)? {
+                    Some(p::Value::Varint(v)) if *v != 0 => Some(v.to_string()),
+                    _ => None,
+                };
+                (raw_bg, obj_id)
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
+    };
     Ok(MomentsUserPage {
         posts,
         cursor,
@@ -495,6 +501,10 @@ pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result
         unchanged,
         reached_end,
         visibility_restricted,
+        prunes_older,
+        oldest_regular,
+        cover_url,
+        cover_object_id,
     })
 }
 fn parse_location_element(doc: &roxmltree::Document<'_>) -> Option<MomentLocation> {
@@ -534,22 +544,45 @@ fn parse_location_element(doc: &roxmltree::Document<'_>) -> Option<MomentLocatio
 /// Decode a post, including bounded plain text and separately typed comments.
 pub fn decode_post(raw: &[u8], own: &str) -> Result<MomentPost> {
     ensure!(raw.len() <= MAX_BODY, "Moments object too large");
+    let object = wechat_protocol::moments::SnsObject::decode(raw)?;
+    project_post(raw, &object, own)
+}
+
+fn project_post(
+    raw: &[u8],
+    object: &wechat_protocol::moments::SnsObject,
+    own: &str,
+) -> Result<MomentPost> {
+    ensure!(raw.len() <= MAX_BODY, "Moments object too large");
     let fields = p::decode(raw)?;
-    let id = p::scalar(&fields, 1)?;
-    ensure!(id != 0, "Missing Moments object ID");
-    let publisher = text(&fields, 2, 256)?;
-    wechat_protocol::ordinary_identity(&publisher)?;
-    let nickname = text(&fields, 3, 1024)?;
+    ensure!(
+        p::scalar(&fields, 1)? == object.id && object.id != 0,
+        "Moments object identity mismatch"
+    );
+    check_text(&fields, 2, &object.username, 256)?;
+    check_text(&fields, 3, &object.nickname, 1024)?;
+    wechat_protocol::ordinary_identity(&object.username)?;
+    let publisher = object.username.clone();
+    let nickname = object.nickname.clone();
+    let id = object.id;
+    scalar32(&fields, 4)?;
+    scalar32(&fields, 25)?;
     let mut content = String::new();
     let mut location = None;
     let mut media_count = 0;
     let mut media = Vec::new();
     let mut media_issue = None;
     let mut share = None;
-    if let Some(xml) = optional_buffer(&fields, 5)? {
+    if let Some(buffer) = p::optional_data(&fields, 5)? {
+        let envelope = p::decode(buffer)?;
+        let xml = object.object_desc.as_slice();
+        ensure!(
+            p::scalar(&envelope, 1)? == xml.len() as u64 && p::data(&envelope, 2)? == xml,
+            "Moments buffer mismatch"
+        );
         ensure!(xml.len() <= 256 * 1024, "Moments description too large");
         if !xml.is_empty() {
-            let doc = roxmltree::Document::parse(std::str::from_utf8(&xml)?)?;
+            let doc = roxmltree::Document::parse(std::str::from_utf8(xml)?)?;
             if let Some(author) = doc
                 .descendants()
                 .find(|n| n.has_tag_name("username"))
@@ -577,67 +610,90 @@ pub fn decode_post(raw: &[u8], own: &str) -> Result<MomentPost> {
             }
         }
     }
-    let mut comments = Vec::new();
-    let mut likes = Vec::new();
-    for field in fields.iter().filter(|f| f.number == 9 || f.number == 12) {
-        ensure!(
-            comments.len() + likes.len() < 4096,
-            "Too many Moments interactions"
-        );
+    ensure!(
+        object.comments.len() + object.likes.len() <= 4096,
+        "Too many Moments interactions"
+    );
+    let mut comments = Vec::with_capacity(object.comments.len());
+    let mut likes = Vec::with_capacity(object.likes.len());
+    let mut like_items = object.likes.iter();
+    let mut comment_items = object.comments.iter();
+    for field in fields.iter().filter(|f| matches!(f.number, 9 | 12)) {
         let p::Value::Bytes(bytes) = &field.value else {
             anyhow::bail!("Invalid Moments interaction");
         };
+        let entry = if field.number == 9 {
+            like_items.next()
+        } else {
+            comment_items.next()
+        }
+        .ok_or_else(|| anyhow::anyhow!("Missing Moments interaction"))?;
         let item = p::decode(bytes)?;
-        let username = text(&item, 1, 256)?;
-        wechat_protocol::ordinary_identity(&username)?;
-        let nickname = text(&item, 2, 1024)?;
+        check_text(&item, 1, &entry.username, 256)?;
+        check_text(&item, 2, &entry.nickname, 1024)?;
+        wechat_protocol::ordinary_identity(&entry.username)?;
+        let username = entry.username.clone();
+        let nickname = entry.nickname.clone();
         if field.number == 9 {
             likes.push(MomentPerson { username, nickname });
             continue;
         }
-        if scalar32(&item, 13)?.unwrap_or(0) != 0 {
+        scalar32(&item, 13)?;
+        if entry.delete_flag != 0 {
             continue;
         }
-        let id = match p::optional(&item, 7)? {
-            Some(p::Value::Varint(v)) => Some(i32::try_from(*v as i64)?).filter(|v| *v != 0),
-            None => None,
-            _ => anyhow::bail!("Invalid Moments comment ID"),
-        };
-        let reply_comment_id = match p::optional(&item, 8)? {
-            Some(p::Value::Varint(v)) => Some(i32::try_from(*v as i64)?).filter(|v| *v != 0),
-            None => None,
-            _ => anyhow::bail!("Invalid Moments reply comment ID"),
-        };
-        let reply_username = {
-            let raw = text(&item, 9, 256)?;
-            if raw.is_empty() {
-                None
-            } else {
-                Some(raw)
-            }
-        };
-        let mut emojis = Vec::new();
-        for (idx, ef) in item.iter().filter(|f| f.number == 15).take(16).enumerate() {
-            if let p::Value::Bytes(eb) = &ef.value {
-                if let Ok(parsed) = media::parse_comment_emoji(idx as u32, eb) {
-                    emojis.push(parsed);
+        check_text(&item, 5, &entry.content, 16 * 1024)?;
+        check_text(&item, 9, &entry.reply_username, 256)?;
+        scalar32(&item, 6)?;
+        // Upstream decodes the values; reject ambiguous or truncated wire representations.
+        scalar32(&item, 3)?;
+        scalar32(&item, 4)?;
+        let wide = |number, value: u64| -> Result<Option<String>> {
+            match p::optional(&item, number)? {
+                None => Ok(None),
+                Some(p::Value::Varint(v)) if *v == value => {
+                    Ok((value != 0).then(|| value.to_string()))
                 }
+                _ => anyhow::bail!("Invalid Moments wide comment ID"),
             }
-        }
-        let mut images = Vec::new();
-        for (idx, imf) in item.iter().filter(|f| f.number == 21).take(16).enumerate() {
-            if let p::Value::Bytes(imb) = &imf.value {
-                if let Ok(parsed) = media::parse_comment_image(idx as u32, imb) {
-                    images.push(parsed);
-                }
-            }
-        }
+        };
+        let id = signed_id(&item, 7)?;
+        let reply_comment_id = signed_id(&item, 8)?;
+        let reply_username =
+            (!entry.reply_username.is_empty()).then(|| entry.reply_username.clone());
+        // Pair the upstream entries with their exact raw bytes, in wire
+        // order. The raw records bind cache keys and mobile-only aliases.
+        let attachments = |number| {
+            item.iter()
+                .filter_map(move |field| match &field.value {
+                    p::Value::Bytes(raw) if field.number == number => Some(raw.as_slice()),
+                    _ => None,
+                })
+                .take(16)
+                .enumerate()
+        };
+        let emojis = attachments(15)
+            .zip(&entry.emojis)
+            .filter_map(|((index, raw), info)| {
+                media::parse_comment_emoji(index as u32, raw, info).ok()
+            })
+            .collect();
+        let images = attachments(21)
+            .zip(&entry.images)
+            .filter_map(|((index, raw), info)| {
+                media::parse_comment_image(index as u32, raw, info).ok()
+            })
+            .collect();
         comments.push(MomentComment {
             id,
+            id2: wide(12, entry.comment_id2)?,
+            reply_comment_id2: wide(11, entry.reply_comment_id2)?,
+            kind: entry.kind,
+            source: entry.source,
             username,
             nickname,
-            content: text(&item, 5, 16 * 1024)?,
-            created_at: scalar32(&item, 6)?.unwrap_or(0),
+            content: entry.content.clone(),
+            created_at: entry.create_time,
             reply_username,
             reply_comment_id,
             images,
@@ -656,7 +712,7 @@ pub fn decode_post(raw: &[u8], own: &str) -> Result<MomentPost> {
         id: id.to_string(),
         publisher,
         nickname,
-        created_at: scalar32(&fields, 4)?.unwrap_or(0),
+        created_at: object.create_time,
         content,
         location,
         media_count,
@@ -668,64 +724,79 @@ pub fn decode_post(raw: &[u8], own: &str) -> Result<MomentPost> {
         comment_count: scalar32(&fields, 10)?,
         likes,
         comments,
-        delete_flag: scalar32(&fields, 25)?.unwrap_or(0),
+        delete_flag: object.delete_flag,
         raw: raw.to_vec(),
     })
 }
 /// Build a read of one object; no mutation.
-pub fn detail_request(state: &AccountState, id: u64) -> Result<Vec<u8>> {
-    ensure!(id != 0, "Missing Moments object ID");
-    p::message(&[
-        p::bytes(
-            1,
-            &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?,
-        ),
-        p::uint(2, id),
-        p::uint(3, 0),
-    ])
-}
+pub use wechat_protocol::moments::object_detail_request as detail_request;
 /// Decode an object reply, returning `Ok(None)` when the server returns `Ret == 0`
 /// with an absent, empty, or zero-ID object (indicating the post was deleted).
 pub fn decode_detail_or_deleted(raw: &[u8], id: u64, own: &str) -> Result<Option<MomentPost>> {
     ensure!(raw.len() <= MAX_BODY, "Moments detail too large");
     let fields = p::decode(raw)?;
     ret(&fields)?;
-    let Some(object_bytes) = p::optional_data(&fields, 2)? else {
+    let bytes = p::optional_data(&fields, 2)?.unwrap_or_default();
+    match wechat_protocol::moments::decode_object_detail(raw, id)? {
+        Some(object) => project_post(bytes, &object, own).map(Some),
+        None => {
+            if !bytes.is_empty() {
+                ensure!(
+                    p::scalar(&p::decode(bytes)?, 1)? == 0,
+                    "Invalid deletion marker"
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// An accepted write may omit the object. Trigger only a readback, never a resubmit.
+pub(crate) fn decode_comment_reply(raw: &[u8], id: u64, own: &str) -> Result<Option<MomentPost>> {
+    ensure!(raw.len() <= MAX_BODY, "Moments comment reply too large");
+    let fields = p::decode(raw)?;
+    ret(&fields)?;
+    let Some(object) = wechat_protocol::moments::decode_comment(raw, id)? else {
         return Ok(None);
     };
-    if object_bytes.is_empty() {
-        return Ok(None);
-    }
-    let obj_fields = p::decode(object_bytes)?;
-    let obj_id = match p::optional(&obj_fields, 1)? {
-        Some(p::Value::Varint(v)) => *v,
-        _ => 0,
-    };
-    if obj_id == 0 {
-        return Ok(None);
-    }
-    let create_time = scalar32(&obj_fields, 4)?.unwrap_or(0);
-    let publisher = p::optional_data(&obj_fields, 2)?.unwrap_or_default();
-    if create_time == 0 && publisher.is_empty() {
-        return Ok(None);
-    }
-    let post = decode_post(object_bytes, own)?;
-    ensure!(post.id == id.to_string(), "Moments reply target mismatch");
-    Ok(Some(post))
+    Ok(p::data(&fields, 2)
+        .and_then(|bytes| project_post(bytes, &object, own))
+        .ok())
 }
 /// Decode an object reply and require the complete intended target ID.
 pub fn decode_detail(raw: &[u8], id: u64, own: &str) -> Result<MomentPost> {
     decode_detail_or_deleted(raw, id, own)?
         .ok_or_else(|| anyhow::anyhow!("Moments object deleted or missing"))
 }
-/// Target comment metadata when replying to an existing comment.
-pub struct MomentReplyTarget<'a> {
-    /// Target comment author username.
-    pub username: &'a str,
-    /// Target comment author display name.
-    pub display_name: &'a str,
-    /// Target signed comment ID.
-    pub comment_id: i32,
+pub use wechat_protocol::moments::ReplyTarget as MomentReplyTarget;
+
+impl MomentComment {
+    /// Use only after matching the selected identity against the fresh server post.
+    pub fn reply_target(&self) -> Result<MomentReplyTarget> {
+        let comment_id2 = self
+            .id2
+            .as_deref()
+            .map(str::parse::<u64>)
+            .transpose()?
+            .unwrap_or(0);
+        ensure!(
+            self.id.unwrap_or(0) != 0 || comment_id2 != 0,
+            "Missing Moments reply ID"
+        );
+        Ok(MomentReplyTarget {
+            comment_id: self.id.unwrap_or(0),
+            comment_id2,
+            username: self.username.clone(),
+            nickname: if self.nickname.trim().is_empty() {
+                self.username.clone()
+            } else {
+                self.nickname.clone()
+            },
+            kind: if self.kind == 0 { 2 } else { self.kind },
+            source: self.source,
+            create_time: self.created_at,
+        })
+    }
 }
 /// Frozen action data owned by the submitting account actor.
 pub struct MomentAction<'a> {
@@ -744,7 +815,7 @@ pub struct MomentAction<'a> {
     /// Reserved preincrement sequence; not a promise of server deduplication.
     pub sequence: u64,
     /// Optional reply target (only valid when `action_type == 2`).
-    pub reply_to: Option<MomentReplyTarget<'a>>,
+    pub reply_to: Option<MomentReplyTarget>,
 }
 /// Build a single like, plain comment, or reply to an existing comment.
 pub fn action_request(state: &AccountState, action: &MomentAction<'_>) -> Result<Vec<u8>> {
@@ -765,66 +836,137 @@ pub fn action_request(state: &AccountState, action: &MomentAction<'_>) -> Result
                 && action.content.len() <= 2000),
         "Invalid Moments action"
     );
-    let mut actor_fields = vec![
-        p::bytes(1, state.own_username.as_bytes()),
-        p::bytes(
-            2,
-            action
-                .reply_to
-                .as_ref()
-                .map_or(action.publisher, |r| r.username)
-                .as_bytes(),
-        ),
-        p::bytes(3, action.own_display_name.as_bytes()),
-        p::bytes(
-            4,
-            action
-                .reply_to
-                .as_ref()
-                .map_or(action.publisher, |r| r.display_name)
-                .as_bytes(),
-        ),
-        p::uint(5, action.action_type as u64),
-        p::uint(6, 0),
-        p::uint(7, action.created_at as u64),
-        p::bytes(8, action.content.as_bytes()),
-    ];
-    let mut group_fields = vec![p::uint(1, action.object_id)];
-    if let Some(reply) = &action.reply_to {
-        wechat_protocol::ordinary_identity(reply.username)?;
+    use wechat_protocol::moments::{
+        comment_client_id, comment_request, CommentKind, CommentRequest,
+    };
+    let reply = action.reply_to.clone();
+    if let Some(target) = &reply {
+        wechat_protocol::ordinary_identity(&target.username)?;
         ensure!(
-            !reply.display_name.is_empty() && reply.display_name.len() <= 1024,
-            "Missing Moments reply target display name"
+            !target.nickname.is_empty()
+                && target.nickname.len() <= 1024
+                && (target.comment_id != 0 || target.comment_id2 != 0),
+            "Invalid Moments reply target"
         );
-        ensure!(reply.comment_id != 0, "Missing Moments reply comment ID");
-        actor_fields.push(p::int32(9, reply.comment_id));
-        actor_fields.push(p::int32(23, 0));
-        let actor = p::message(&actor_fields)?;
-        let refer_actor = p::message(&[
-            p::bytes(1, state.own_username.as_bytes()),
-            p::bytes(3, action.own_display_name.as_bytes()),
-            p::uint(5, 2),
-            p::uint(6, 0),
-        ])?;
-        group_fields.push(p::bytes(3, &actor));
-        group_fields.push(p::bytes(4, &refer_actor));
-    } else {
-        actor_fields.push(p::int32(23, 0));
-        let actor = p::message(&actor_fields)?;
-        group_fields.push(p::bytes(3, &actor));
     }
-    let group = p::message(&group_fields)?;
-    let client = format!(
-        "sns_comment:{}_{}_{}",
-        action.object_id, action.created_at, action.sequence
+    let client_id = comment_client_id(
+        action.object_id,
+        action.created_at,
+        action.sequence,
+        reply.as_ref().map(|value| value.comment_id),
     );
+    comment_request(
+        state,
+        &CommentRequest {
+            id: action.object_id,
+            author: action.publisher.into(),
+            own_nickname: action.own_display_name.into(),
+            create_time: action.created_at,
+            kind: if action.action_type == 1 {
+                CommentKind::Like
+            } else {
+                CommentKind::Comment
+            },
+            content: action.content.into(),
+            reply,
+            client_id,
+        },
+    )
+}
+
+/// Optional sticker metadata when posting a Moments emoji/sticker comment.
+pub struct MomentCommentEmojiInput<'a> {
+    pub md5: &'a str,
+    pub desc: &'a str,
+    pub width: i32,
+    pub height: i32,
+    pub size: i32,
+}
+
+/// Build an `SnsCommentRequest` carrying an attached `SnsEmojiInfo` sticker.
+pub fn emoji_comment_request(
+    state: &AccountState,
+    action: &MomentAction<'_>,
+    emoji: &MomentCommentEmojiInput<'_>,
+) -> Result<Vec<u8>> {
+    ensure!(action.action_type == 2, "Emoji comment requires comment action_type");
+    ensure!(!emoji.md5.trim().is_empty() && emoji.md5.len() <= 128, "Invalid emoji md5");
+    ensure!(
+        action.object_id != 0 && action.created_at != 0,
+        "Missing Moments action identity"
+    );
+    wechat_protocol::ordinary_identity(action.publisher)?;
+    wechat_protocol::ordinary_identity(&state.own_username)?;
+    ensure!(
+        !action.own_display_name.is_empty() && action.own_display_name.len() <= 1024,
+        "Missing Moments sender display name"
+    );
+    let reply = action.reply_to.as_ref();
+    let create_time = reply.map_or(action.created_at, |r| r.create_time);
+    let client_id = wechat_protocol::moments::comment_client_id(
+        action.object_id,
+        action.created_at,
+        action.sequence,
+        reply.map(|v| v.comment_id),
+    );
+    let content = if action.content.trim().is_empty() {
+        if emoji.desc.trim().is_empty() {
+            "[表情]"
+        } else {
+            emoji.desc.trim()
+        }
+    } else {
+        action.content.trim()
+    };
+    let mut emoji_fields = vec![p::bytes(1, emoji.md5.trim().as_bytes())];
+    if emoji.width > 0 {
+        emoji_fields.push(p::int32(3, emoji.width));
+    }
+    if emoji.height > 0 {
+        emoji_fields.push(p::int32(4, emoji.height));
+    }
+    if emoji.size > 0 {
+        emoji_fields.push(p::int32(5, emoji.size));
+    }
+    if !emoji.desc.trim().is_empty() {
+        emoji_fields.push(p::bytes(6, emoji.desc.trim().as_bytes()));
+    }
+    let emoji_msg = p::message(&emoji_fields)?;
+
+    let mut action_fields = vec![
+        p::bytes(1, state.own_username.as_bytes()),
+        p::bytes(2, action.publisher.as_bytes()),
+        p::bytes(3, action.own_display_name.as_bytes()),
+        p::bytes(4, action.publisher.as_bytes()),
+        p::uint(5, 2),
+        p::uint(6, 0),
+        p::uint(7, u64::from(create_time)),
+        p::bytes(8, content.as_bytes()),
+    ];
+    if let Some(r) = reply {
+        action_fields.push(p::int32(9, r.comment_id));
+        action_fields.push(p::uint(12, r.comment_id2));
+    }
+    action_fields.push(p::bytes(17, &emoji_msg));
+    action_fields.push(p::uint(18, 1));
+    action_fields.push(p::int32(23, 2));
+
+    let mut group = vec![p::uint(1, action.object_id), p::bytes(3, &p::message(&action_fields)?)];
+    if let Some(r) = reply {
+        group.push(p::bytes(
+            4,
+            &p::message(&[
+                p::bytes(1, r.username.as_bytes()),
+                p::bytes(3, r.nickname.as_bytes()),
+                p::uint(5, u64::from(r.kind)),
+                p::uint(6, u64::from(r.source)),
+            ])?,
+        ));
+    }
     p::message(&[
-        p::bytes(
-            1,
-            &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?,
-        ),
-        p::bytes(2, &group),
-        p::bytes(3, client.as_bytes()),
+        p::bytes(1, &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, &p::message(&group)?),
+        p::bytes(3, client_id.as_bytes()),
     ])
 }
 /// Build deletion of one explicitly selected own post, not an unlike or a
@@ -842,44 +984,30 @@ pub fn delete_own_post_request(state: &AccountState, selected: &MomentPost) -> R
         "Moments post is not owned by this account"
     );
     let id = original.id.parse::<u64>()?;
-    let operation = p::message(&[p::uint(1, id), p::uint(2, 1)])?;
-    p::message(&[
-        p::bytes(
-            1,
-            &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?,
-        ),
-        p::uint(2, 1),
-        p::bytes(3, &operation),
-    ])
+    wechat_protocol::moments::object_op_request(
+        state,
+        id,
+        wechat_protocol::moments::ObjectOp::Delete,
+    )
 }
 
-/// Build unlike (None) or delete-own-comment (Some signed ID), never a truncated u64.
 pub fn operation_request(state: &AccountState, id: u64, comment: Option<i32>) -> Result<Vec<u8>> {
+    use wechat_protocol::moments::ObjectOp;
     ensure!(
         id != 0 && comment != Some(0),
         "Missing Moments operation identity"
     );
-    let mut op = vec![
-        p::uint(1, id),
-        p::uint(2, if comment.is_some() { 4 } else { 5 }),
-    ];
-    if let Some(comment) = comment {
-        op.push(p::bytes(3, &p::buffer(&p::int32(1, comment))));
-    }
-    p::message(&[
-        p::bytes(
-            1,
-            &wechat_protocol::wire::base_request(&state.device, state.uin, 0)?,
-        ),
-        p::uint(2, 1),
-        p::bytes(3, &p::message(&op)?),
-    ])
+    let op = match comment {
+        Some(comment_id) => ObjectOp::DeleteComment { comment_id },
+        None => ObjectOp::Unlike,
+    };
+    wechat_protocol::moments::object_op_request(state, id, op)
 }
 /// Verify a one-operation response, including valid explicit zero-result acknowledgements.
 pub fn decode_operation(raw: &[u8]) -> Result<()> {
     ensure!(raw.len() <= MAX_BODY, "Moments operation reply too large");
     let fields = p::decode(raw)?;
-    ret(&fields)?;
+    wechat_protocol::moments::decode_object_op(raw)?;
     let declared =
         scalar32(&fields, 2)?.ok_or_else(|| anyhow::anyhow!("Missing Moments result count"))?;
     let mut values = Vec::new();
@@ -901,11 +1029,9 @@ pub fn decode_operation(raw: &[u8]) -> Result<()> {
         "Moments operation rejected"
     );
     if let Some(&code) = values.iter().find(|&&v| v != 0) {
-        return Err(wechat_ext_rpc::ExtensionServiceRejected::new(
-            wechat_ext_rpc::ExtensionService::Moments,
-            code,
-        )
-        .into());
+        return Err(
+            wechat_protocol::ServiceRejected::new(wechat_protocol::Service::Moments, code).into(),
+        );
     }
     Ok(())
 }

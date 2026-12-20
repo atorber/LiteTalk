@@ -91,7 +91,7 @@ struct PlainForwardPanel: View {
                 Text("合并转发").tag(ManualForwardMode.combine)
             }.pickerStyle(.segmented)
             if requiresCombine && mode == .separate { Text("所选应用卡片只能以公开内容收入合并转发，请选择合并转发。").font(.caption) }
-            if includesMedia { Text(mode == .combine ? "合并卡片只包含可分享的媒体。" : "逐条发送会读取完整媒体，未缓存时需要下载。图片和视频按本机发送格式处理，不会用缩略图或单帧替代原内容。").font(.caption) }
+            if includesMedia { Text(mode == .combine ? "企业微信媒体需在确认后复制到微信，单项上限 25 MB。无法完整复制时不发送合并卡片。" : "逐条发送会读取完整媒体，未缓存时需要下载。图片和视频按本机发送格式处理，不会用缩略图或单帧替代原内容。").font(.caption) }
             if mode == .combine { TextField("聊天记录标题", text: $title) }
             TextField("附言（选填，最后单独发送）", text: $note, axis: .vertical)
             Button("选择收件人") { choosingRecipient = true }
@@ -141,6 +141,12 @@ struct PlainForwardPanel: View {
                         if r.mode == .combine, let q = item.quote { Text(verbatim: "引用 · \(q.name) · #\(q.id)\n\(q.content)").font(.caption) }
                         else { Text("只发送回复正文，不附带引用内容。").font(.caption) }
                     }
+                }
+            }
+            if r.mode == .combine, r.items.contains(where: { $0.media != nil }) {
+                Section {
+                    Label("确认转发后，仅有企业微信来源的图片、视频或文件会先下载并重新上传到微信。原链接及凭据不会随卡片转发。",
+                          systemImage: "arrow.up.doc").font(.footnote).foregroundStyle(.secondary)
                 }
             }
             if !r.note.isEmpty { Section("附言") { Text(verbatim: r.note) } }
@@ -408,6 +414,8 @@ struct ForwardedItemsListView: View {
                     store: store,
                     workspace: workspace
                 )
+                .id(ForwardedMediaKey(account: store.snapshot.account,
+                    message: .init(threadID: peer, serverOrLocalID: messageID), variant: item.path))
                 if index + 1 < items.count {
                     Divider()
                         .opacity(0.35)
@@ -419,29 +427,8 @@ struct ForwardedItemsListView: View {
 }
 
 @MainActor
-final class ForwardedMediaCache {
-    static let shared = ForwardedMediaCache()
-    private var images: [String: UIImage] = [:]
-    private var order: [String] = []
-    private let limit = 120
-
-    func image(for key: String) -> UIImage? { images[key] }
-
-    func store(_ image: UIImage, for key: String) {
-        if images[key] == nil {
-            order.append(key)
-            if order.count > limit, let oldest = order.first {
-                order.removeFirst()
-                images.removeValue(forKey: oldest)
-            }
-        }
-        images[key] = image
-    }
-
-    func clear() {
-        images.removeAll()
-        order.removeAll()
-    }
+enum ForwardedMediaCache {
+    static let shared = ForwardedMediaMemory<UIImage>()
 }
 
 private actor ForwardedMediaGate {
@@ -610,17 +597,7 @@ private struct ForwardedItemRow: View {
         }
         .fullScreenCover(item: Binding(get: { openLinkURL.map(ForwardedLinkTarget.init) },
                                       set: { if $0 == nil { openLinkURL = nil } })) { target in
-            WeChatWebViewer(
-                initialURL: target.url,
-                accountID: workspace?.account,
-                accountDisplayName: workspace?.accountDisplayName,
-                resolver: workspace.map { workspace in
-                    { url, reason, referer, cookie in
-                        await workspace.resolveWeChatWebPage(url: url, scene: .directChat, reason: reason,
-                                                             referer: referer, cookieBase64: cookie)
-                    }
-                }
-            )
+            WeChatWebViewerSheet(initialURL: target.url, workspace: workspace)
         }
     }
 
@@ -819,8 +796,19 @@ private struct ForwardedItemRow: View {
         }
     }
 
-    private var thumbCacheKey: String { "\(peer)|\(messageID)|\(item.path)|thumb" }
-    private var fullCacheKey: String { "\(peer)|\(messageID)|\(item.path)|full" }
+    private func cacheKey(_ variant: String) -> ForwardedMediaKey {
+        .init(account: store.snapshot.account, message: .init(threadID: peer, serverOrLocalID: messageID),
+              variant: variant)
+    }
+    private var thumbCacheKey: ForwardedMediaKey { cacheKey("thumb-\(item.path)") }
+    private var fullCacheKey: ForwardedMediaKey { cacheKey("full-\(item.path)") }
+
+    private func current(_ revision: UUID) -> Bool {
+        guard !Task.isCancelled, let workspace, workspace.account == store.snapshot.account,
+              workspace.foregroundInboxScope(store: store) != nil, !workspace.cleaningLocalStorage,
+              revision == ForwardedMediaCache.shared.revision else { return false }
+        return store.snapshot.deletedConversations?.contains(peer) != true
+    }
 
     private func persistentSlot(account: String, variant: String) -> AccountMediaCache.Slot? {
         guard let packet else { return nil }
@@ -836,7 +824,9 @@ private struct ForwardedItemRow: View {
         guard avatarImage == nil, let workspace, let raw = item.senderAvatarURL else { return }
         let url = raw.hasPrefix("http://") ? "https://" + raw.dropFirst(7) : raw
         guard url.hasPrefix("https://") else { return }
-        let cacheKey = "avatar|\(url)"
+        let revision = ForwardedMediaCache.shared.revision
+        guard current(revision) else { return }
+        let cacheKey = self.cacheKey("avatar-\(url)")
         if let cached = ForwardedMediaCache.shared.image(for: cacheKey) {
             avatarImage = cached
             return
@@ -848,12 +838,12 @@ private struct ForwardedItemRow: View {
             packet: Data(url.utf8)
         )
         if let diskData = await AccountMediaCache.shared.loadPersistent(diskSlot, format: "jpg", maximum: 4 * 1024 * 1024),
-           let diskImg = UIImage(data: diskData) {
+           current(revision), let diskImg = UIImage(data: diskData) {
             ForwardedMediaCache.shared.store(diskImg, for: cacheKey)
             avatarImage = diskImg
             return
         }
-        if let img = try? await workspace.loadForwardedAvatar(url: url) {
+        if current(revision), let img = try? await workspace.loadForwardedAvatar(url: url), current(revision) {
             ForwardedMediaCache.shared.store(img, for: cacheKey)
             avatarImage = img
             if let encoded = img.jpegData(compressionQuality: 0.90) ?? img.pngData() {
@@ -863,7 +853,8 @@ private struct ForwardedItemRow: View {
     }
 
     private func loadThumb() async {
-        guard let workspace, let packet, !loadingThumb else { return }
+        let revision = ForwardedMediaCache.shared.revision
+        guard let workspace, let packet, !loadingThumb, current(revision) else { return }
         if let cached = ForwardedMediaCache.shared.image(for: thumbCacheKey) {
             thumbImage = cached
             mediaError = nil
@@ -877,7 +868,7 @@ private struct ForwardedItemRow: View {
         let diskSlot = persistentSlot(account: workspace.account, variant: "forwarded-thumb-\(item.path)")
         if let diskSlot,
            let diskData = await AccountMediaCache.shared.loadPersistent(diskSlot, format: "img", maximum: 16 * 1024 * 1024),
-           let diskImg = UIImage(data: diskData) {
+           current(revision), let diskImg = UIImage(data: diskData) {
             ForwardedMediaCache.shared.store(diskImg, for: thumbCacheKey)
             thumbImage = diskImg
             mediaError = nil
@@ -890,10 +881,10 @@ private struct ForwardedItemRow: View {
         let m = messageID
         let path = item.path
         for attempt in 0..<2 {
-            if Task.isCancelled { return }
+            guard current(revision) else { return }
             if let res = try? await ForwardedMediaGate.shared.run({
                 try await workspace.loadForwardedMedia(peer: p, messageID: m, packet: packet, itemPath: path, thumbnail: useThumb)
-            }), let img = res.image {
+            }), current(revision), let img = res.image {
                 ForwardedMediaCache.shared.store(img, for: thumbCacheKey)
                 thumbImage = img
                 mediaError = nil
@@ -909,7 +900,8 @@ private struct ForwardedItemRow: View {
     }
 
     private func loadFullImage() async {
-        guard let workspace, let packet, !loadingFullImage else { return }
+        let revision = ForwardedMediaCache.shared.revision
+        guard let workspace, let packet, !loadingFullImage, current(revision) else { return }
         if let cached = ForwardedMediaCache.shared.image(for: fullCacheKey) {
             fullImage = cached
             mediaError = nil
@@ -918,7 +910,7 @@ private struct ForwardedItemRow: View {
         let diskSlot = persistentSlot(account: workspace.account, variant: "forwarded-full-\(item.path)")
         if let diskSlot,
            let diskData = await AccountMediaCache.shared.loadPersistent(diskSlot, format: "img", maximum: 24 * 1024 * 1024),
-           let diskImg = UIImage(data: diskData) {
+           current(revision), let diskImg = UIImage(data: diskData) {
             ForwardedMediaCache.shared.store(diskImg, for: fullCacheKey)
             fullImage = diskImg
             mediaError = nil
@@ -933,11 +925,12 @@ private struct ForwardedItemRow: View {
         let path = item.path
         var lastError: Error?
         for attempt in 0..<3 {
-            if Task.isCancelled { return }
+            guard current(revision) else { return }
             do {
                 let res = try await ForwardedMediaGate.shared.run {
                     try await workspace.loadForwardedMedia(peer: p, messageID: m, packet: packet, itemPath: path, thumbnail: useThumb)
                 }
+                guard current(revision) else { return }
                 if let img = res.image {
                     ForwardedMediaCache.shared.store(img, for: fullCacheKey)
                     fullImage = img
@@ -965,7 +958,8 @@ private struct ForwardedItemRow: View {
     }
 
     private func downloadMediaFile(extFallback: String, isVideo: Bool) async {
-        guard let workspace, let packet, !loadingMedia else { return }
+        let revision = ForwardedMediaCache.shared.revision
+        guard let workspace, let packet, !loadingMedia, current(revision) else { return }
         loadingMedia = true
         mediaError = nil
         defer { loadingMedia = false }
@@ -973,6 +967,7 @@ private struct ForwardedItemRow: View {
         let diskSlot = persistentSlot(account: workspace.account, variant: "forwarded-file-\(item.path)")
         if let diskSlot,
            let diskData = await AccountMediaCache.shared.loadPersistent(diskSlot, format: ext, maximum: 24 * 1024 * 1024) {
+            guard current(revision) else { return }
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("forwarded-\(UUID().uuidString).\(ext)")
             if (try? diskData.write(to: url, options: .atomic)) != nil {
@@ -982,7 +977,9 @@ private struct ForwardedItemRow: View {
             }
         }
         do {
+            guard current(revision) else { return }
             let res = try await workspace.loadForwardedMedia(peer: peer, messageID: messageID, packet: packet, itemPath: item.path, thumbnail: false)
+            guard current(revision) else { return }
             guard let bytes = res.data else {
                 mediaError = "未获取到媒体内容"
                 return
@@ -990,6 +987,7 @@ private struct ForwardedItemRow: View {
             let resolvedExt = (res.fileExt?.isEmpty == false ? res.fileExt! : extFallback).replacingOccurrences(of: "/", with: "")
             if let diskSlot {
                 await AccountMediaCache.shared.savePersistent(diskSlot, data: bytes, format: resolvedExt)
+                guard current(revision) else { return }
             }
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("forwarded-\(UUID().uuidString).\(resolvedExt)")

@@ -3,11 +3,11 @@ use image::{
     codecs::gif::{GifEncoder, Repeat},
     Delay, Frame, Rgba, RgbaImage,
 };
-use md5::{Digest, Md5};
 use roxmltree::{Document, ParsingOptions};
 use serde_json::{json, Value};
 use std::{sync::OnceLock, time::Duration};
 use wechat_ext_compat::media_ext::validate_ios_sticker_url;
+use wechat_ext_compat::xml_read::{child as unique_child, optional_child};
 use wechat_protocol::{
     media::{self, MediaDescriptor, MediaQuality, StickerDescriptor, TpMediaDescriptor},
     protobuf,
@@ -17,8 +17,9 @@ use wechat_protocol::{
 use zeroize::Zeroizing;
 
 pub(crate) const MAX_PACKET: usize = 24 * 1024;
-pub(crate) const MAX_GIF: usize = 1024 * 1024;
-pub(crate) const MAX_DOWNLOAD: usize = 16 * 1024 * 1024;
+pub(crate) use wechat_media::MAX_STICKER_BYTES as MAX_GIF;
+pub(crate) const MAX_DOWNLOAD: usize = wechat_media::MAX_IMAGE_BYTES;
+pub(crate) const MAX_SEND_BYTES: usize = MAX_DOWNLOAD;
 /// The verified original limit excludes the final AES-PKCS#7 block.
 pub(crate) const MAX_WIRE_DOWNLOAD: usize = MAX_DOWNLOAD + 16;
 pub(crate) const BUILTIN_COUNT: usize = 3;
@@ -37,37 +38,76 @@ impl wechat_protocol::transport::HttpTransport for BoundedRead<'_> {
         'a,
         anyhow::Result<wechat_protocol::transport::HttpResponse>,
     > {
-        request.max_response_bytes = request.max_response_bytes.min(self.exact_length);
+        let cap = request.max_response_bytes.min(self.exact_length);
+        request.max_response_bytes = cap;
         Box::pin(async move {
             let response = self.inner.send(request).await?;
             if let Some(issue) = ReadError::http_status(response.status) {
                 anyhow::bail!(issue);
             }
+            anyhow::ensure!(response.body.len() <= cap, ReadError::Integrity);
             Ok(response)
         })
     }
 }
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Md5::digest(bytes))
+    hex::encode(wechat_protocol::crypto::md5(bytes))
 }
 
-pub(crate) fn valid_image(bytes: &[u8], sending: bool) -> bool {
-    let limit = if sending { MAX_GIF } else { MAX_DOWNLOAD };
-    if bytes.is_empty()
-        || bytes.len() > limit
-        || !(bytes.starts_with(b"GIF87a")
+fn image_header_allowed(bytes: &[u8], sending: bool) -> bool {
+    let limit = if sending { MAX_SEND_BYTES } else { MAX_DOWNLOAD };
+    !bytes.is_empty()
+        && bytes.len() <= limit
+        && (bytes.starts_with(b"GIF87a")
             || bytes.starts_with(b"GIF89a")
             || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
             || bytes.starts_with(&[0xff, 0xd8, 0xff])
             || (!sending && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
             || bytes.starts_with(b"wxgf"))
-    {
-        return false;
+}
+
+pub(crate) fn valid_image(bytes: &[u8], sending: bool) -> bool {
+    image_header_allowed(bytes, sending)
+        && wechat_ext_compat::still_image::inspect_still_image(bytes)
+            .is_ok_and(|info| permitted_image(&info, sending))
+}
+
+/// Maker and Saved-upload stickers remain bound to the 1 MiB / 512px / 60-frame cap.
+pub(crate) fn valid_maker_image(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= MAX_GIF
+        && image_header_allowed(bytes, true)
+        && wechat_ext_compat::still_image::inspect_still_image(bytes)
+            .is_ok_and(|info| permitted_maker_image(&info))
+}
+
+/// The maker returns the inspection for these exact bytes. Apply the
+/// tighter phone limits without decoding all GIF frames a second time.
+pub(crate) fn valid_prepared(image: &wechat_media::PreparedStickerImage) -> bool {
+    image.duration_ms <= 10_000
+        && !image.bytes.is_empty()
+        && image.bytes.len() <= MAX_GIF
+        && image_header_allowed(&image.bytes, true)
+        && permitted_maker_image(&image.inspection)
+}
+
+fn permitted_maker_image(info: &wechat_media::ImageInspection) -> bool {
+    if info.content_type == "image/x-wxgf" {
+        return (1..=4096).contains(&info.width)
+            && (1..=4096).contains(&info.height)
+            && u64::from(info.width) * u64::from(info.height) <= 16_000_000;
     }
-    let Ok(info) = wechat_ext_compat::still_image::inspect_still_image(bytes) else {
-        return false;
-    };
+    matches!(
+        info.content_type.as_str(),
+        "image/gif" | "image/png" | "image/jpeg"
+    ) && (1..=512).contains(&info.width)
+        && (1..=512).contains(&info.height)
+        && (1..=60).contains(&info.frames)
+        && u64::from(info.width) * u64::from(info.height) * u64::from(info.frames) <= 12_000_000
+}
+
+fn permitted_image(info: &wechat_media::ImageInspection, sending: bool) -> bool {
     if info.content_type == "image/x-wxgf" {
         return (1..=4096).contains(&info.width)
             && (1..=4096).contains(&info.height)
@@ -80,10 +120,9 @@ pub(crate) fn valid_image(bytes: &[u8], sending: bool) -> bool {
         matches!(
             info.content_type.as_str(),
             "image/gif" | "image/png" | "image/jpeg"
-        ) && (1..=512).contains(&info.width)
-            && (1..=512).contains(&info.height)
-            && (1..=60).contains(&info.frames)
-            && u64::from(info.width) * u64::from(info.height) * u64::from(info.frames) <= 12_000_000
+        ) && (1..=4096).contains(&info.width)
+            && (1..=4096).contains(&info.height)
+            && u64::from(info.width) * u64::from(info.height) <= 16_000_000
     } else {
         // The shared inspector already verifies the complete GIF/WebP
         // and bounds the decoded animation. Playback has its own limits.
@@ -134,8 +173,10 @@ impl ReadError {
                 ReadError::Download => 3,
                 ReadError::Busy => 4,
                 ReadError::Timeout => 5,
-                ReadError::Integrity => 6,
-                ReadError::Format => 7,
+                ReadError::Format => 6,
+                // A later decoder failure must not re-enable a preview
+                // with no identity after any digest/length mismatch.
+                ReadError::Integrity => 7,
                 ReadError::Cancelled => 8,
             }
         }
@@ -453,6 +494,249 @@ pub(crate) enum OriginalPlan {
     Enterprise(TpMediaDescriptor),
 }
 
+/// Upstream owns standard request/expiry/length/MD5 validation. The iOS
+/// adapter additionally caps each read at its reservation and preserves the
+/// typed failure that the protocol's generic transport error would discard.
+#[derive(Default)]
+struct StickerOutcome {
+    issue: Option<ReadError>,
+    mobile_payload: Option<Vec<u8>>,
+}
+
+struct StickerHttp<'a> {
+    http: &'a dyn HttpTransport,
+    limit: usize,
+    may_be_encrypted: bool,
+    outcome: std::sync::Mutex<StickerOutcome>,
+}
+
+impl HttpTransport for StickerHttp<'_> {
+    fn send<'a>(
+        &'a self,
+        mut request: HttpRequest,
+    ) -> wechat_protocol::transport::TransportFuture<
+        'a,
+        anyhow::Result<wechat_protocol::transport::HttpResponse>,
+    > {
+        request.max_response_bytes = request.max_response_bytes.min(self.limit);
+        request.timeout = request.timeout.min(Duration::from_secs(12));
+        Box::pin(async move {
+            let reply = self.http.send(request).await;
+            let mut outcome = self.outcome.lock().map_err(|_| ReadError::Cancelled)?;
+            match &reply {
+                Err(error) => outcome.issue = Some(transport_error(error)),
+                Ok(response) => {
+                    outcome.issue = ReadError::http_status(response.status);
+                    // Retain only a plausible phone-only payload. Never
+                    // retry an unchecked URL after standard validation.
+                    let bytes = &response.body;
+                    if response.status == 200
+                        && !bytes.is_empty()
+                        && bytes.len() <= self.limit
+                        && ((bytes.starts_with(b"wxgf")
+                            && wechat_media::inspect_image(bytes).is_err())
+                            || (self.may_be_encrypted
+                                && bytes.len().is_multiple_of(16)
+                                && !image_header_allowed(bytes, false)))
+                    {
+                        outcome.mobile_payload = Some(bytes.clone());
+                    }
+                }
+            }
+            reply
+        })
+    }
+}
+
+pub(crate) fn valid_original(bytes: &[u8]) -> bool {
+    valid_image(bytes, false)
+        || (bytes.len() <= MAX_DOWNLOAD
+            && bytes.starts_with(b"wxgf")
+            && wechat_ext_compat::wxgf_ext::wxgf_hevc_still(bytes).is_ok())
+}
+
+/// Only return metadata for the requested identities, and never publish a
+/// result from a revoked read. The upstream decoder rejects duplicate IDs.
+pub(crate) async fn metadata(
+    client: &wechat_protocol::NativeClient,
+    ids: &[String],
+    current: &impl Fn() -> bool,
+) -> Result<Vec<wechat_protocol::custom_stickers::CustomStickerMetadata>, ReadError> {
+    use wechat_protocol::custom_stickers::{
+        custom_sticker_metadata_request, decode_custom_stickers,
+    };
+    if !current() {
+        return Err(ReadError::Cancelled);
+    }
+    let request = custom_sticker_metadata_request(ids).map_err(|_| ReadError::NoSource)?;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.custom_stickers_raw(&request),
+    )
+    .await;
+    if !current() {
+        return Err(ReadError::Cancelled);
+    }
+    let raw = reply
+        .map_err(|_| ReadError::Timeout)?
+        .map_err(|_| ReadError::Download)?;
+    let page = decode_custom_stickers(&raw).map_err(|_| ReadError::Download)?;
+    Ok(page
+        .metadata
+        .into_iter()
+        .filter(|row| ids.contains(&row.id))
+        .collect())
+}
+
+/// Bound to one asset, across cached, refreshed and pack metadata. Never
+/// retry an address as an unverified preview after a failed identity check.
+#[derive(Default)]
+pub(crate) struct SourceAttempts {
+    seen: std::collections::HashSet<Vec<u8>>,
+    pub(crate) integrity_failed: bool,
+}
+
+impl SourceAttempts {
+    pub(crate) fn admit(&mut self, url: &str, expected: Option<&str>) -> bool {
+        !(self.integrity_failed && expected.is_none())
+            && self
+                .seen
+                .insert(wechat_protocol::crypto::sha256(url.as_bytes()))
+    }
+}
+
+pub(crate) enum PlainSticker<'a> {
+    Message(&'a StickerDescriptor, &'a dyn Clock),
+    Saved {
+        url: &'a str,
+        id: &'a str,
+        compatibility_key: Option<&'a str>,
+    },
+}
+
+impl PlainSticker<'_> {
+    pub(crate) async fn fetch(
+        &self,
+        transport: &dyn HttpTransport,
+        current: &impl Fn() -> bool,
+    ) -> Result<Vec<u8>, ReadError> {
+        if !current() {
+            return Err(ReadError::Cancelled);
+        }
+        let (url, id, length) = match self {
+            Self::Message(desc, _) => (
+                desc.url.as_str(),
+                desc.expected_md5.as_str(),
+                Some(desc.expected_bytes),
+            ),
+            Self::Saved { url, id, .. } => (*url, *id, None),
+        };
+        if matches!(self, Self::Message(..)) {
+            validate_ios_sticker_url(url).map_err(|_| ReadError::AddressNotApproved)?;
+        }
+        let http = StickerHttp {
+            http: transport,
+            may_be_encrypted: matches!(
+                self,
+                Self::Saved {
+                    compatibility_key: Some(_),
+                    ..
+                }
+            ),
+            limit: length
+                .unwrap_or(MAX_DOWNLOAD as u64)
+                .min(MAX_DOWNLOAD as u64) as usize,
+            outcome: Default::default(),
+        };
+        let mut checked_body = false;
+        let progress = |received: u64, _: Option<u64>| {
+            anyhow::ensure!(current(), ReadError::Cancelled);
+            // Upstream reports nonzero progress only after HTTP status,
+            // content-encoding and advertised length were accepted.
+            checked_body = received != 0;
+            Ok(())
+        };
+        let result = HTTP_CHECKS_IDENTITY
+            .scope(true, async {
+                match self {
+                    Self::Message(desc, clock) => {
+                        media::fetch_sticker_async(desc, &http, *clock, progress).await
+                    }
+                    Self::Saved { .. } => {
+                        wechat_ext_compat::media_ext::fetch_ios_sticker_original_async(
+                            url, id, &http, progress,
+                        )
+                        .await
+                    }
+                }
+            })
+            .await;
+        if !current() {
+            return Err(ReadError::Cancelled);
+        }
+        match result {
+            Ok((data, info)) => {
+                if !image_header_allowed(&data, false) || !permitted_image(&info, false) {
+                    return Err(ReadError::Format);
+                }
+                Ok(data)
+            }
+            Err(error) => {
+                let observed = http
+                    .outcome
+                    .into_inner()
+                    .map_err(|_| ReadError::Cancelled)?;
+                if let Some(issue) = observed.issue {
+                    return Err(issue);
+                }
+                let issue = transport_error(&error);
+                if !checked_body {
+                    return Err(issue);
+                }
+                if issue == ReadError::Integrity {
+                    // A legacy original URL can serve the encrypted copy.
+                    // Never accept the rejected bytes. Only the decrypted
+                    // original with the exact authenticated ID is usable.
+                    let Self::Saved {
+                        compatibility_key: Some(key),
+                        ..
+                    } = self
+                    else {
+                        return Err(issue);
+                    };
+                    let raw = observed.mobile_payload.ok_or(issue)?;
+                    let key = Zeroizing::new(aes_key(key).ok_or(issue)?);
+                    let plain = decrypt_variants(&raw, &key, true, |bytes| {
+                        digest(&bytes).eq_ignore_ascii_case(id).then_some(bytes)
+                    })
+                    .ok_or(issue)?;
+                    if !current() {
+                        return Err(ReadError::Cancelled);
+                    }
+                    return valid_original(&plain)
+                        .then_some(plain)
+                        .ok_or(ReadError::Format);
+                }
+                if issue != ReadError::Download {
+                    return Err(issue);
+                }
+                let raw = observed
+                    .mobile_payload
+                    .filter(|data| data.starts_with(b"wxgf"))
+                    .ok_or(ReadError::Format)?;
+                if length.is_some_and(|n| n != raw.len() as u64)
+                    || !digest(&raw).eq_ignore_ascii_case(id)
+                {
+                    return Err(ReadError::Integrity);
+                }
+                wechat_ext_compat::wxgf_ext::wxgf_hevc_still(&raw)
+                    .map_err(|_| ReadError::Format)?;
+                Ok(raw)
+            }
+        }
+    }
+}
+
 impl OriginalPlan {
     fn wire_budget(&self) -> usize {
         let n = self.length() as usize;
@@ -488,7 +772,18 @@ impl OriginalPlan {
         }
         let bytes = match self {
             Self::Http {
-                descriptor, key, ..
+                descriptor,
+                key: None,
+                ..
+            } => {
+                return PlainSticker::Message(descriptor, clock)
+                    .fetch(transport, &current)
+                    .await;
+            }
+            Self::Http {
+                descriptor,
+                key: Some(key),
+                ..
             } => {
                 if let Some(expiry) = descriptor.expires_at {
                     if expiry <= u64::from(clock.unix_time_secs().map_err(|_| ReadError::Download)?)
@@ -508,20 +803,13 @@ impl OriginalPlan {
                 // only usable if it already proves the exact original.
                 if self.matches_identity(&raw) {
                     raw
-                } else if let Some(key) = key {
+                } else {
                     // The desktop accepts CBC and ECB. The phone requires
                     // the decrypted exact length and MD5 before using it.
-                    let decoded = wechat_protocol::crypto::cbc_decrypt(&raw, key.as_slice())
-                        .ok()
-                        .filter(|bytes| self.matches_identity(bytes))
-                        .or_else(|| {
-                            media::decrypt_cdn(&raw, key.as_slice())
-                                .ok()
-                                .filter(|bytes| self.matches_identity(bytes))
-                        });
+                    let decoded = decrypt_variants(&raw, key.as_slice(), false, |plain| {
+                        self.matches_identity(&plain).then_some(plain)
+                    });
                     decoded.ok_or(ReadError::Integrity)?
-                } else {
-                    return Err(ReadError::Integrity);
                 }
             }
             Self::Enterprise(value) => {
@@ -556,11 +844,7 @@ impl OriginalPlan {
         if !self.matches_identity(&bytes) {
             return Err(ReadError::Integrity);
         }
-        if !valid_image(&bytes, false)
-            && !(bytes.len() <= MAX_DOWNLOAD
-                && bytes.starts_with(b"wxgf")
-                && wechat_ext_compat::wxgf_ext::wxgf_hevc_still(&bytes).is_ok())
-        {
+        if !valid_original(&bytes) {
             return Err(ReadError::Format);
         }
         Ok(bytes)
@@ -571,7 +855,7 @@ impl OriginalPlan {
     }
 }
 
-async fn fetch_http(
+pub(crate) async fn fetch_http(
     url: &str,
     cap: usize,
     http: &dyn HttpTransport,
@@ -599,6 +883,13 @@ async fn fetch_http(
     if !current() {
         return Err(ReadError::Cancelled);
     }
+    checked_body(response, cap)
+}
+
+pub(crate) fn checked_body(
+    response: wechat_protocol::transport::HttpResponse,
+    cap: usize,
+) -> Result<Vec<u8>, ReadError> {
     if let Some(issue) = ReadError::http_status(response.status) {
         return Err(issue);
     }
@@ -903,16 +1194,10 @@ impl Thumbnails {
                         let Some(key) = key else {
                             return Err(ReadError::Format);
                         };
-                        let decode = |data: Vec<u8>| still_preview(&data).ok();
-                        return wechat_protocol::crypto::cbc_decrypt(&raw, key.as_slice())
-                            .ok()
-                            .and_then(decode)
-                            .or_else(|| {
-                                media::decrypt_cdn(&raw, key.as_slice())
-                                    .ok()
-                                    .and_then(decode)
-                            })
-                            .ok_or(ReadError::Format);
+                        return decrypt_variants(&raw, key.as_slice(), false, |plain| {
+                            still_preview(&plain).ok()
+                        })
+                        .ok_or(ReadError::Format);
                     }
                     PreviewHttp::BoundedStill {
                         digest: expected,
@@ -926,15 +1211,10 @@ impl Thumbnails {
                         if matches(&raw) {
                             raw
                         } else if let Some(key) = key {
-                            wechat_protocol::crypto::cbc_decrypt(&raw, key.as_slice())
-                                .ok()
-                                .filter(|bytes| matches(bytes))
-                                .or_else(|| {
-                                    media::decrypt_cdn(&raw, key.as_slice())
-                                        .ok()
-                                        .filter(|bytes| matches(bytes))
-                                })
-                                .ok_or(ReadError::Integrity)?
+                            decrypt_variants(&raw, key.as_slice(), false, |plain| {
+                                matches(&plain).then_some(plain)
+                            })
+                            .ok_or(ReadError::Integrity)?
                         } else {
                             return Err(ReadError::Integrity);
                         }
@@ -1040,37 +1320,84 @@ fn offer(message: &AddMessage, account: &str) -> Option<Offer> {
     }
 }
 
-fn unique_child<'a, 'i>(
-    parent: roxmltree::Node<'a, 'i>,
-    tag: &str,
-) -> Option<roxmltree::Node<'a, 'i>> {
-    let mut matches = parent
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == tag);
-    let node = matches.next()?;
-    (matches.next().is_none() && node.tag_name().namespace().is_none()).then_some(node)
-}
-
-fn aes_key(value: &str) -> Option<Vec<u8>> {
-    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+pub(crate) fn aes_key(value: &str) -> Option<Vec<u8>> {
+    if value.len() != 32 {
         return None;
     }
-    (0..32)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&value[i..i + 2], 16).ok())
-        .collect()
+    hex::decode(value).ok()
+}
+
+/// The upstream primitives own CBC (IV=key) and CDN ECB padding checks.
+/// Only the mobile library and comment carriers also admit a zero IV.
+pub(crate) fn decrypt_variants<T>(
+    ciphertext: &[u8],
+    key: &[u8],
+    allow_zero_iv: bool,
+    mut accept: impl FnMut(Vec<u8>) -> Option<T>,
+) -> Option<T> {
+    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    if key.len() != 16
+        || ciphertext.is_empty()
+        || ciphertext.len() > MAX_WIRE_DOWNLOAD
+        || !ciphertext.len().is_multiple_of(16)
+    {
+        return None;
+    }
+    if let Some(value) = wechat_protocol::crypto::cbc_decrypt(ciphertext, key)
+        .ok()
+        .and_then(&mut accept)
+    {
+        return Some(value);
+    }
+    if allow_zero_iv {
+        let zero = cbc::Decryptor::<aes::Aes128>::new_from_slices(key, &[0; 16]).ok()?;
+        if let Some(value) = zero
+            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+            .ok()
+            .and_then(&mut accept)
+        {
+            return Some(value);
+        }
+    }
+    media::decrypt_cdn(ciphertext, key).ok().and_then(accept)
+}
+
+/// The bytes being verified are the original, never a converted preview.
+/// A signed encrypted locator can also serve a plaintext copy.
+pub(crate) fn decode_mobile_source<T>(
+    raw: Vec<u8>,
+    key: Option<&str>,
+    expected: Option<&str>,
+    decode: impl Fn(Vec<u8>) -> Option<T>,
+) -> Result<T, ReadError> {
+    let matches = |data: &[u8]| expected.is_none_or(|id| digest(data).eq_ignore_ascii_case(id));
+    let mut verified = false;
+    if let Some(key) = key.and_then(aes_key).map(Zeroizing::new) {
+        if let Some(value) = decrypt_variants(&raw, &key, true, |plain| {
+            if matches(&plain) {
+                verified = expected.is_some();
+                decode(plain)
+            } else {
+                None
+            }
+        }) {
+            return Ok(value);
+        }
+    }
+    if !matches(&raw) {
+        return Err(if verified {
+            ReadError::Format
+        } else {
+            ReadError::Integrity
+        });
+    }
+    decode(raw).ok_or(ReadError::Format)
 }
 
 fn optional_field<'a, 'i>(node: roxmltree::Node<'a, 'i>, tag: &str) -> Option<Option<&'a str>> {
-    let mut matches = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == tag);
-    let Some(first) = matches.next() else {
+    let Some(first) = optional_child(node, tag)? else {
         return Some(None);
     };
-    if matches.next().is_some() || first.tag_name().namespace().is_some() {
-        return None;
-    }
     let mut values = first.children();
     let Some(value) = values.next() else {
         return Some(None);
@@ -1105,15 +1432,16 @@ fn shared_thumbnail(attach: roxmltree::Node<'_, '_>) -> Option<MediaDescriptor> 
         None => None,
     };
     let expected_md5 = optional_field(attach, "cdnthumbmd5")?;
-    if expected_md5.is_some_and(|s| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit())) {
-        return None;
-    }
+    let expected_md5 = expected_md5
+        .map(wechat_protocol::StickerId::parse)
+        .transpose()
+        .ok()?;
     Some(MediaDescriptor {
         file_id: id.into(),
         aes_key,
         quality: MediaQuality::Thumbnail,
         expected_bytes,
-        expected_md5: expected_md5.map(str::to_ascii_lowercase),
+        expected_md5: expected_md5.map(String::from),
         strict_size: true,
         expires_at: None,
     })
@@ -1363,8 +1691,9 @@ fn shared_offer(input: &str) -> Option<Offer> {
 }
 
 fn checked_digest(value: &str) -> Option<String> {
-    (value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| value.to_ascii_lowercase())
+    wechat_protocol::StickerId::parse(value)
+        .ok()
+        .map(String::from)
 }
 
 fn checked_length(value: Option<&str>) -> Option<Option<u64>> {
@@ -1845,7 +2174,8 @@ mod tests {
         };
         for sample in [gif(640, 2), gif(8, 61), gif(8, 121)] {
             assert!(valid_image(&sample, false));
-            assert!(!valid_image(&sample, true));
+            assert!(valid_image(&sample, true));
+            assert!(!valid_maker_image(&sample));
             let still = still_preview(&sample).unwrap();
             assert_eq!(
                 wechat_ext_compat::still_image::inspect_still_image(&still)
@@ -1856,6 +2186,24 @@ mod tests {
             assert!(!valid_image(&sample[..sample.len() - 1], false));
             assert!(still_preview(&sample[..sample.len() - 1]).is_err());
         }
+
+        // Valid GIF exceeding 1 MiB maker cap can still be sent in chat, while maker rejects it.
+        let mut oversized_maker = gif(8, 2);
+        let trailer = oversized_maker.pop().unwrap();
+        assert_eq!(trailer, 0x3b);
+        let mut remaining = (MAX_GIF + 1024).saturating_sub(oversized_maker.len());
+        oversized_maker.extend_from_slice(&[0x21, 0xfe]);
+        while remaining > 0 {
+            let chunk = remaining.min(250);
+            oversized_maker.push(chunk as u8);
+            oversized_maker.extend(std::iter::repeat_n(b'A', chunk));
+            remaining -= chunk;
+        }
+        oversized_maker.push(0);
+        oversized_maker.push(0x3b);
+        assert!(oversized_maker.len() > MAX_GIF);
+        assert!(valid_image(&oversized_maker, true));
+        assert!(!valid_maker_image(&oversized_maker));
     }
 
     #[test]
@@ -2592,6 +2940,10 @@ mod tests {
         assert_eq!(
             transport_error(&crate::native_transport::EndpointError::NotApproved.into()),
             ReadError::AddressNotApproved
+        );
+        assert_eq!(
+            ReadError::Integrity.combine(ReadError::Format),
+            ReadError::Integrity
         );
         assert_eq!(
             ReadError::AddressNotApproved.combine(ReadError::Integrity),

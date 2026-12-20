@@ -13,6 +13,25 @@ private final class RestoreFixtureDisk: InboxPersistence {
 @main @MainActor
 private enum ForegroundRestoreChecks {
     static func main() {
+        var renewal = SessionRenewalEvidence()
+        precondition(renewal.claim("newSync"))
+        renewal.accepted("heartbeat")
+        precondition(!renewal.claim("newSync"))
+        precondition(renewal.claim("heartbeat"))
+        renewal.accepted("newSync")
+        precondition(renewal.claim("newSync") && !renewal.claim("heartbeat"))
+        var live = SessionRenewalEvidence()
+        precondition(live.claim("sync"))
+        precondition(live.resolve("accepted", source: "sync") == .reconnect)
+        precondition(!live.claim("sync"))
+        live.accepted("sync")
+        for result in ["not_submitted", "stale"] {
+            precondition(live.claim("sync"))
+            precondition(live.resolve(result, source: "sync") == .stop)
+        }
+        for result in ["failed", "rejected", "unchanged"] {
+            precondition(live.resolve(result, source: "sync") == .requireLogin)
+        }
         var gate = ForegroundReturnRestore()
         precondition(!gate.claim(permitted: true, blockedByLocalWork: false), "never restore before foreground")
         gate.foreground()
@@ -30,24 +49,29 @@ private enum ForegroundRestoreChecks {
         gate.clear() // Explicit close, logout, forgetting or another workspace.
         precondition(!gate.claim(permitted: true, blockedByLocalWork: false))
 
-        precondition(DirectRestorePolicy.retryDelay(after: 0, error: "transport_unavailable") == .seconds(2))
-        precondition(DirectRestorePolicy.retryDelay(after: 1, error: "transport_unavailable") == .seconds(6))
-        precondition(DirectRestorePolicy.retryDelay(after: 2, error: "transport_unavailable") == nil)
         for unchanged in ["transport_unavailable", "rejected", "account_mismatch", "vault_unavailable", "cancelled", "expired", "approval_required"] {
             precondition(DirectRestorePolicy.recovery(for: unchanged, phoneDirect: true) == .keep)
-            if unchanged != "transport_unavailable" {
-                precondition(DirectRestorePolicy.retryDelay(after: 0, error: unchanged) == nil)
-            }
         }
         precondition(DirectRestorePolicy.recovery(for: "saved_device_approval_required", phoneDirect: true) == .confirmOnAnotherDevice)
         precondition(DirectRestorePolicy.recovery(for: "approval_required", phoneDirect: false) == .scan)
         let confirmation = "saved_device_approval_required"
-        precondition(DirectRestorePolicy.shouldContinueLogin(error: confirmation, phoneDirect: true, userInitiated: true))
-        precondition(!DirectRestorePolicy.shouldContinueLogin(error: confirmation, phoneDirect: true, userInitiated: false))
-        precondition(!DirectRestorePolicy.shouldContinueLogin(error: confirmation, phoneDirect: false, userInitiated: true))
-        for error in ["transport_unavailable", "rejected", "vault_missing", "saved_device_trust_rejected"] {
-            precondition(!DirectRestorePolicy.shouldContinueLogin(error: error, phoneDirect: true, userInitiated: true))
+        typealias Policy = DirectRestorePolicy
+        precondition(Policy.loginContinuation(error: confirmation, phoneDirect: true, userInitiated: true) == .confirmOnAnotherDevice)
+        for error in ["vault_missing", "saved_device_trust_rejected"] {
+            precondition(Policy.loginContinuation(error: error, phoneDirect: true, userInitiated: true) == .scan)
         }
+        for error in [confirmation, "vault_missing", "saved_device_trust_rejected"] {
+            precondition(Policy.loginContinuation(error: error, phoneDirect: true, userInitiated: false) == .keep)
+            precondition(Policy.loginContinuation(error: error, phoneDirect: false, userInitiated: true) == .keep)
+        }
+        for error in ["transport_unavailable", "rejected", "account_mismatch", "vault_unavailable",
+                      "vault_invalid", "cancelled", "expired", "approval_required"] {
+            precondition(Policy.loginContinuation(error: error, phoneDirect: true, userInitiated: true) == .keep)
+        }
+        precondition(Policy.reuseQRContext(saved: true, discovering: false, blockedByLogout: false))
+        precondition(!Policy.reuseQRContext(saved: true, discovering: true, blockedByLogout: false))
+        precondition(!Policy.reuseQRContext(saved: true, discovering: false, blockedByLogout: true))
+        precondition(!Policy.reuseQRContext(saved: false, discovering: false, blockedByLogout: false))
         precondition(DirectRestorePolicy.offersManualDeviceApproval(phoneDirect: true, discovering: false,
             hasSavedDevice: true, blockedByLogout: false))
         precondition(!DirectRestorePolicy.offersManualDeviceApproval(phoneDirect: true, discovering: false,
@@ -58,7 +82,6 @@ private enum ForegroundRestoreChecks {
             hasSavedDevice: false, blockedByLogout: false))
         for invalid in ["saved_device_trust_rejected", "vault_missing", "vault_invalid"] {
             precondition(DirectRestorePolicy.recovery(for: invalid, phoneDirect: true) == .scan)
-            precondition(DirectRestorePolicy.retryDelay(after: 0, error: invalid) == nil)
         }
 
         let disk = RestoreFixtureDisk()
@@ -77,6 +100,6 @@ private enum ForegroundRestoreChecks {
         let foreign = DemoStore(liveAccount: "different_fixture", disk: disk)
         precondition(!foreign.allowsForegroundRestore(for: current))
         precondition(reopened.setForegroundRestore(false, for: current) && !reopened.allowsForegroundRestore(for: current))
-        print("Foreground restore checks passed: bounded transport retry, authorization and cancellation fences.")
+        print("Foreground restore checks passed: authorization, recovery and cancellation fences.")
     }
 }

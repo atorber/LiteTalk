@@ -1,4 +1,5 @@
 use super::*;
+use wechat_protocol::chat_history::MAX_ITEMS;
 
 fn escape(value: &str) -> String {
     value
@@ -247,18 +248,18 @@ fn utf8_output_and_fallback_title_limits_have_explicit_markers() {
 
 #[test]
 fn total_xml_parse_budget_is_bounded() {
-    let xml = format!(
-        "<recorditem>{}</recorditem>",
-        escape(&record(&item("Alice", "text")))
-    );
-    let document = parse(&xml).unwrap();
-    let mut renderer = Renderer {
-        parsed_bytes: MAX_PARSED_BYTES,
-        ..Default::default()
-    };
-    assert!(renderer.embedded_record(document.root_element(), 0));
-    assert!(renderer.truncated);
-    assert!(renderer.output.ends_with(TRUNCATED));
+    // Each level fits by itself; nested decoding must debit a shared budget.
+    let mut nested = record(&item("Alice", "text"));
+    for _ in 0..3 {
+        nested = record(&format!(
+            r#"<dataitem datatype="17"><recordxml>{}</recordxml></dataitem>"#,
+            escape(&nested)
+        ));
+    }
+    let padded = nested.replace("text", &"x".repeat(550_000));
+    let content = outer(&padded);
+    assert!(content.len() < MAX_XML_BYTES);
+    assert!(render(&content).unwrap().ends_with(TRUNCATED));
     assert!(parse(&" ".repeat(MAX_XML_BYTES + 1)).is_none());
 }
 
@@ -370,4 +371,64 @@ fn expansion_accepts_only_complete_forwarded_content_with_app_siblings() {
     .is_none());
     assert!(expanded(payload.replace("recordinfo", "unrecognized").as_bytes()).is_none());
     assert!(expanded(&[0xff, 0xfe]).is_none());
+}
+
+#[test]
+fn forwarded_media_uses_listed_paths_and_supports_expanded_xml() {
+    let inner = record("<dataitem datatype='2'><cdndataurl>full</cdndataurl><cdnthumburl>thumb</cdnthumburl><cdndatakey>key</cdndatakey><datasize>78</datasize></dataitem>");
+    let raw = record(&nested(&inner, true));
+    for xml in [
+        outer(&raw),
+        raw.clone(),
+        format!("<appmsg><recorditem>{raw}</recorditem></appmsg>"),
+    ] {
+        let loc = media_locators(&xml, "0.0");
+        assert_eq!(loc.len(), 2);
+        assert_eq!(loc[0].file_id.as_deref(), Some("thumb"));
+        assert_eq!(loc[0].aes_key.as_deref(), Some("key"));
+        assert_eq!(loc[1].file_id.as_deref(), Some("full"));
+        assert_eq!(loc[1].expected_bytes, Some(78));
+        for invalid in ["0_0", "0.1", "0..0", "0.+0"] {
+            assert!(media_locators(&xml, invalid).is_empty());
+        }
+    }
+    assert!(media_locators(&outer(&inner).replace("<type>19", "<type>6"), "0").is_empty());
+    assert!(media_locators(
+        &outer(&inner).replace("<recorditem>", "<recorditem/><recorditem>"),
+        "0"
+    )
+    .is_empty());
+}
+
+#[test]
+fn forwarded_items_follow_upstream_text_budget_even_inside_nested_records() {
+    let text = format!(
+        "<dataitem datatype='1'><datadesc>{}</datadesc></dataitem>",
+        "x".repeat(65536)
+    );
+    let image = "<dataitem datatype='2'><cdndataurl>fixture</cdndataurl><cdndatakey>fixture</cdndatakey></dataitem>";
+    for n in [1, 4] {
+        let body = record(&format!("{}{image}", text.repeat(n)));
+        for wrap in [false, true] {
+            let xml = if wrap {
+                outer(&record(&nested(&body, false)))
+            } else {
+                outer(&body)
+            };
+            let view = expanded(xml.as_bytes()).unwrap();
+            let items = if wrap {
+                &view.items[0].nested_items
+            } else {
+                &view.items
+            };
+            let path = if wrap {
+                format!("0.{n}")
+            } else {
+                n.to_string()
+            };
+            assert_eq!(items.len(), if n == 1 { 2 } else { 4 });
+            assert_eq!(items.iter().any(|i| i.has_media && i.path == path), n == 1);
+            assert_eq!(media_locator(&xml, &path, false).is_some(), n == 1);
+        }
+    }
 }

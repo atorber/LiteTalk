@@ -142,4 +142,9 @@ struct LocalStorageFootprint: Equatable, Sendable {
         guard info.st_size >= 0, bytes >= 0, !overflow else { partial = true; return }
         merge(.init(logicalBytes: info.st_size, allocatedBytes: bytes, fileCount: 1))
     }
+
+    static func estimated(bytes: Int64, files: Int = 1) -> Self {
+        let clamped = max(0, bytes)
+        return .init(logicalBytes: clamped, allocatedBytes: clamped, fileCount: clamped > 0 ? max(1, files) : 0)
+    }
 }

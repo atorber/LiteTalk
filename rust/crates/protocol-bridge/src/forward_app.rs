@@ -1,6 +1,7 @@
 //! Public fields of an explicitly reviewed app card. The original app XML is
 //! not retained. Combined records use the same representation as upstream;
 //! individual sends require a complete representable card, not a summary.
+use crate::message_projection::CHANNELS_POST;
 use anyhow::{ensure, Result};
 use quick_xml::{events::BytesText, Writer};
 use roxmltree::Node;
@@ -55,7 +56,7 @@ fn positive(v: &str) -> bool {
 fn child_kind(k: u32) -> Option<&'static str> {
     match k {
         33 | 36 => Some("weappinfo"),
-        51 => Some("finderFeed"),
+        CHANNELS_POST => Some("finderFeed"),
         63 => Some("finderLive"),
         _ => None,
     }
@@ -90,7 +91,8 @@ fn valid_field(kind: u32, k: &str, v: &str) -> bool {
     }
     match k {
         "title" | "des" => {
-            (!public_fallback(kind) && !matches!(kind, 24 | 33 | 36 | 51 | 63)) || public_text(v)
+            (!public_fallback(kind) && !matches!(kind, 24 | 33 | 36 | CHANNELS_POST | 63))
+                || public_text(v)
         }
         "url" if kind == 87 || public_fallback(kind) => public_url(v),
         "url" => matches!(kind, 3 | 4) && crate::message_projection::canonical_web(v).is_some(),
@@ -114,11 +116,10 @@ fn valid_identity(kind: u32, k: &str, v: &str) -> bool {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
         }),
-        (33 | 36, "sourcedisplayname") | (51 | 63, "nickname" | "bizNickname" | "desc") => {
-            public_text(v)
-        }
+        (33 | 36, "sourcedisplayname")
+        | (CHANNELS_POST | 63, "nickname" | "bizNickname" | "desc") => public_text(v),
         (33 | 36, "type" | "version") => v.parse::<u32>().is_ok(),
-        (51, "objectId") | (63, "objectId" | "feedId" | "liveId") => positive(v),
+        (CHANNELS_POST, "objectId") | (63, "objectId" | "feedId" | "liveId") => positive(v),
         // Do not acquire a parameterized page path, nonce, ticket or playback key on
         // receipt just to make a private deep link newly forwardable.
         _ => false,
@@ -175,7 +176,7 @@ impl Share {
             3 | 4 => f.contains_key("url"),
             24 => !self.separate && (f.contains_key("title") || f.contains_key("des")),
             33 | 36 => id.contains_key("appid") && id.contains_key("username"),
-            51 => id.contains_key("objectId") && id.contains_key("desc"),
+            CHANNELS_POST => id.contains_key("objectId") && id.contains_key("desc"),
             63 => {
                 (id.contains_key("feedId") || id.contains_key("liveId")) && id.contains_key("desc")
             }
@@ -234,7 +235,7 @@ impl Share {
                 4 => 5,
                 24 => 21,
                 33 | 36 => 19,
-                51 => 22,
+                CHANNELS_POST => 22,
                 63 => 23,
                 _ => unreachable!(),
             };
@@ -386,7 +387,7 @@ pub(super) fn project_message(msg: &AddMessage, own: &str) -> Option<Share> {
     if public_fallback(kind) {
         return fallback_from_node(app);
     }
-    if !matches!(kind, 1 | 3 | 4 | 24 | 33 | 36 | 51 | 63 | 87) {
+    if !matches!(kind, 1 | 3 | 4 | 24 | 33 | 36 | CHANNELS_POST | 63 | 87) {
         return None;
     }
     let mut out = Share {

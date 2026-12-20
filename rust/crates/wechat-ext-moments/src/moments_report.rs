@@ -6,8 +6,6 @@
 
 use crate::crypto_helpers::aes_128_cbc_encrypt;
 use anyhow::{ensure, Result};
-use flate2::{write::ZlibEncoder, Compression};
-use std::io::Write;
 use wechat_protocol::protobuf as p;
 use zeroize::Zeroize;
 
@@ -346,9 +344,7 @@ pub fn build_moment_platform_report(
 ) -> Result<Vec<u8>> {
     let body = encode_moment_platform_report_body(input)?;
     let wrapper = encode_moment_platform_report_wrapper(&body, input.collection_seconds)?;
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&wrapper)?;
-    let compressed = encoder.finish()?;
+    let compressed = wechat_protocol::crypto::deflate(&wrapper)?;
     let cipher = aes_128_cbc_encrypt(&key.aes_key, &key.aes_iv, &compressed)?;
     let outer = p::message(&[
         p::bytes(1, &key.key_id),

@@ -5,6 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use wechat_ext_compat::forwarded::{self, ForwardedPreview, MAX_FORWARDED_XML_BYTES};
+use wechat_ext_compat::xml_read::optional_child as expansion_child;
 use wechat_protocol::{wire, AppAttachChunk, AppAttachRequest};
 
 pub(crate) const MAX_PACKET: usize = 32 * 1024;
@@ -44,20 +45,21 @@ fn has_any_media(items: &[forwarded::ForwardedItem]) -> bool {
 
 pub(crate) fn project(message: &wire::AddMessage, account: &str) -> Option<Value> {
     let item = preview(message, account)?;
+    let raw = message.content_text.as_deref()?;
+    let xml = crate::message_projection::group_sender(message, account)
+        .and_then(|s| raw.strip_prefix(s)?.strip_prefix(":\n"))
+        .unwrap_or(raw);
     let share = (!item.truncated
         && item.transcript.is_some()
         && matches!(
             crate::message_projection::permitted_app_type(message, account),
             Some(19 | 40)
         ))
-    .then(|| {
-        let raw = message.content_text.as_deref()?;
-        let xml = crate::message_projection::group_sender(message, account)
-            .and_then(|s| raw.strip_prefix(s)?.strip_prefix(":\n"))
-            .unwrap_or(raw);
-        crate::forward_record::from_app(xml)
-    })
+    .then(|| crate::forward_record::from_app(xml))
     .flatten();
+    let history_digest = (message.outgoing && !item.truncated && item.download.is_none())
+        .then(|| crate::forward_record::history_digest(xml))
+        .flatten();
     let needs_expansion = item.download.is_some();
     let has_media = has_any_media(&item.items);
     let has_locator = (needs_expansion || has_media)
@@ -66,6 +68,7 @@ pub(crate) fn project(message: &wire::AddMessage, account: &str) -> Option<Value
         && message.raw.len() <= MAX_PACKET;
     Some(json!({
         "title":visible(item.title),
+        "historyDigest":history_digest,
         "summary":visible(item.summary),
         "transcript":visible(item.transcript),
         "items":item.items,
@@ -150,6 +153,8 @@ impl Transfer {
         let has_media = has_any_media(&result.items);
         Some(json!({
             "transcript":visible(result.transcript)?,
+            "historyDigest": (!result.truncated).then(|| crate::forward_record::expanded_envelope(&bytes)
+                .and_then(|xml|crate::forward_record::history_digest(&xml))).flatten(),
             "items":result.items,
             "truncated":result.truncated,
             "hasMedia":has_media,
@@ -225,8 +230,15 @@ pub(crate) fn media_download_plans(
             return None;
         }
     };
-    let thumb_loc = forwarded::media_locator(&xml, item_path, true);
-    let full_loc = forwarded::media_locator(&xml, item_path, false);
+    let mut thumb_loc = None;
+    let mut full_loc = None;
+    for locator in forwarded::media_locators(&xml, item_path) {
+        if locator.is_thumb {
+            thumb_loc = Some(locator);
+        } else {
+            full_loc = Some(locator);
+        }
+    }
     let primary = if thumbnail {
         thumb_loc.as_ref().or(full_loc.as_ref())?
     } else {
@@ -462,17 +474,6 @@ mod tests {
     }
 }
 
-fn expansion_child<'a, 'i>(
-    node: roxmltree::Node<'a, 'i>,
-    name: &str,
-) -> Option<Option<roxmltree::Node<'a, 'i>>> {
-    let mut values = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let found = values.next();
-    (values.next().is_none() && found.is_none_or(|n| n.tag_name().namespace().is_none()))
-        .then_some(found)
-}
 fn expansion_leaf<'a, 'i>(node: roxmltree::Node<'a, 'i>) -> Option<&'a str> {
     (!node.children().any(|n| n.is_element())).then(|| node.text().unwrap_or(""))
 }
@@ -666,7 +667,7 @@ pub(crate) fn expanded_message(
         id: 5,
         payload: p::message(&parts).ok()?,
     };
-    let (mut messages, ..) = crate::project_commands(vec![cmd], own)?;
+    let (mut messages, ..) = crate::project_commands(vec![cmd], own).ok()?;
     if messages.len() != 1 {
         return None;
     }

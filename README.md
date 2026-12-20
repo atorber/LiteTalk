@@ -6,11 +6,63 @@ English | [简体中文](README.zh-CN.md)
 
 | iOS build | Changes | What it means for you |
 | --- | --- | --- |
+| **143 (2026-12-18)** | **Call audio & CallKit fixes** (default unmute on connect, CallKit audio/answer lifecycle + opt-in default, `AVAudioEngine` configuration-change recovery, persistent acknowledgement of interrupted call notices), **Channels/Top Story streaming video playback** (on-the-fly prefix decryption + cache pruning), **Text Status composer/history & profile sync**, **service-push/invoice parsing**, and **Mini Program route fallback**. | Calls transmit your voice immediately upon connecting without CallKit audio conflicts; interrupted-call prompts no longer repeat on every launch; Channels and Top Story videos stream directly without waiting for full download. |
+| **142 (2026-12-18)** | Upstream 4.10.1; **HD image auto-download & background media recovery**, **Mark-as-Unread**, **New Friends + OpenIM (WeCom)**, **Red Packets / Transfers / Group Split Bill (AA)**, **LAN Chat History Import (macOS receiver protocol)**, **Moments/Ting/TopStory/Card IPA parity**, **Mini Program/Mini Game & built-in Mini Programs**, **full PiliPlus iOS port with Quick Share**, plus **Share & Widget Extensions** and crash fixes. | Photos load HD originals automatically and recover cleanly after returning from background; chats open directly at the latest message; mobile chat history can be imported over LAN; Bilibili browsing and one-tap video card sharing are available in the PiliPlus tab. |
+| **141 (2026-12-14)** | Upstream 4.7.2; more reliable message storage and read sync, login recovery, call audio handling and Mini Program rendering. | Existing photos and stickers no longer reload when you send a message. Background voice calls are opt-in. |
 | **112 (2026-12-08)** | Standalone decoupled iOS repository & modular Rust extension crates, **built-in authenticated WeChat WebViewer** (`GetA8Key`), **chat timeline scrolling & memory optimization** (`UITableView` cell recycling + O(1) media caches), **music & Ting cards**, **Moments rich-type parsing & publishing**, plus **sticker & concurrent media download fixes**. | Clicking links or Official Account articles anywhere in Chat, Moments, Favorites, or Forwarded records now opens inside LiteTalk's authenticated WebViewer instead of an external browser, enabling in-page reading, liking, and commenting. |
 | **2026-12-03** | Major feature update: **Favorites & Notes** (cloud sync/search/originals/note editing + local favorites/drafts), **Moments** (timeline, archive, media, interactions, publishing), **Chat & Payments** (Markdown/LaTeX rendering, Red Packets & Transfers, Pat, Contact Card picker, Forwarded media loading, 250 ms visible-read tracking), **Stickers & Contacts** (grid sticker library, opaque cursor fix, Contact Labels), and **Calls/Background/Alpha sync**. | See the full breakdown below. Most new cloud write flows (Favorites, Moments, Payments, Pat) and Silent Mode sounds still require on-device verification against a live WeChat account. |
 | **111** | New icon, English and Simplified Chinese language options, and system-controlled message and incoming-call sounds. | Choose a language in **Settings → Language**. The Home Screen name follows the language assigned by iOS. Silent Mode controls sound, not banners or badges. |
 | **110** | Restored the server-scheduled heartbeat on an existing connection while iOS still allows background execution. | The connection can keep receiving message hints without short-link polling. The app does not reconnect in the background, and delivery is not guaranteed after iOS suspends it. |
 | **109** | Added a chat settings shortcut for switching modes and Face ID–authorized removal of local private chat data. | Removal deletes this device's private chat data and pairing credentials, then returns the chat to Standard mode. It does not remove the other person's copy. |
+
+### Build 143 (2026-12-18) Detailed Changelog
+
+- **Calls, Audio & CallKit:**
+  - Automatically unmute the microphone when a call enters `.ready` (including video-call `cameraPort.updateMic(true)`), matching upstream behavior.
+  - Increased Rust `CAPTURE_CAPACITY` (`4 → 12`) and iOS `CallCaptureConverter.inputCapacity` (`4096 → 8192`), enabled `.allowBluetoothA2DP`, explicitly cleared `isVoiceProcessingInputMuted`, and added `AVAudioEngineConfigurationChange` auto-recovery.
+  - Fixed CallKit `CXStartCallAction`/`CXAnswerCallAction` audio configuration, `provider(_:didActivate:)` engine resume, and in-app `requestAnswerCall`, while changing `LocalCallKitCoordinator.enabled` default to `false` (opt-in in Settings).
+- **Call Recovery Persistence:**
+  - Added `CallDeclineJournal.acknowledgeInterrupted(now:)` so historical unconfirmed/interrupted call notices display at most once (while keeping the replay fence), and ensured `requestCallEnd` persists terminal receipts even if the call UI has already dismissed.
+- **Channels & Top Story Streaming Playback:**
+  - Added encrypted prefix keystream derivation (`finder_prefix_keystream_info`) and cache pruning (`prune_finder_video_cache`) in `protocol-bridge`, paired with `FinderVideoStreamLoader` (`AVAssetResourceLoaderDelegate`) in Channels and Top Story for direct streaming video playback.
+- **Text Status, Service Push, Invoice & Mini Programs:**
+  - Upgraded Text Status topic grid, composer sheet, and history loading (`TextStatusAndTingPanels.swift`) plus own-profile refresh (`DiscoverAndMeTabs.swift`).
+  - Improved bank/service-push template summary & URL projection (`message_projection.rs`), invoice title KV parsing (`cat1_ext.rs`), link/Official Account panels, and Mini Program missing-route entry-page fallback while preserving query parameters (`wxapkg.rs`, `launch.rs`).
+
+### Build 142 (2026-12-18) Detailed Changelog
+
+- **Upstream Sync (4.10.1) & Stability:**
+  - Synced `wechat-protocol`, `wechat-media`, and `wechat-calls` to upstream `4.10.1` (`c6e6c61e`), porting call routing updates, typing indicators, recall re-edit support, and message backfill.
+  - Fixed app startup crash, composer input editing crash, and Release stack-frame pressure (`DemoStore` / `SyncPage`).
+- **Chat, Media & Read State:**
+  - Automatically download HD original images (instead of thumbnails only) and cleanly recover in-flight/cached media when returning from the background.
+  - Entering a conversation now jumps directly to the latest message by default.
+  - Added **Mark as Unread** (`StatusNotify`), fixed SILK voice message playback/decoding, improved media deduplication/streaming, and expanded AppMsg/template card parsing against the native WeChat IPA.
+- **Contacts, New Friends & WeCom (OpenIM):**
+  - Implemented the full **New Friends** flow (view requests, accept, reject, live status updates, and automatic post-accept greeting session).
+  - Fixed detail-page bounce-back when tapping already-added friends, fixed enterprise/WeCom contact parsing, and expanded `openim_ext` to 18 OpenIM CGIs.
+- **Payments & Financial Notices:**
+  - Adapted native WeChat handling for **Red Packets**, **Transfers**, and **Group Split Bills (AA)** including reception, detail querying, status updates, and claimed/receipt notices.
+- **LAN Chat History Import:**
+  - Implemented macOS WeChat receiver-compatible **LAN Chat History Import** (`chat_migration.rs`) with full UI, QR inspection, and automatic local SQLite conversation/message import upon transfer completion.
+- **Moments, Ting, Top Story & Ecosystem:**
+  - Fixed Moments pull-to-refresh failure; aligned **Ting (听一听)** friend recommendations and audio hub against the native WeChat IPA; added **Top Story (看一看)** (`TopStoryPanel`).
+  - Expanded iOS/macOS cross-protocol coverage across `cat1_ext` and `ecosystem_ext` (Text Status, Channels, Global Search, WeRun, CardPack, RingBack, Message Reminders, Batch Revoke, Deep Remarks, Friend Permissions, Receipt Address, and Invoice Title).
+- **Mini Programs, Mini Games & Built-ins:**
+  - Fixed recent Mini Programs persistence across app restarts, large package downloads & CDN fallback, lazy-load boot, dynamic script loading (`loadJsFiles`) & WebSocket handling, and Mini Game `UnityPlugin` / `qq-wxa-plugin` WebGL canvas boot.
+  - Added built-in Chinese-translated Mini Programs (**Silent Earth / 寂静地球** and **HowToLiveBetter / 更好生活指南**).
+- **PiliPlus Tab & iOS Extensions:**
+  - Added a complete native SwiftUI port of **PiliPlus** (Bilibili) in the bottom tab bar with video/live/PGC/bangumi/article/dynamics/messages/history/favorites/watch-later/offline cache/danmaku/SponsorBlock/search/account/settings, landscape-default fullscreen playback with orientation switching, gesture & pull-to-refresh fixes, and one-tap video card sharing to WeChat contacts/groups with customizable Quick Share groups (selectable from recent chats).
+  - Added `XiaoeMeiShareExtension` (iOS Share Sheet) and `XiaoeMeiWidgetExtension` (iOS Widgets).
+
+### Build 141 (2026-12-14) Detailed Changelog
+
+- **Chat and media:** Keep visible photos and stickers in cache while a message is queued, submitted, or acknowledged. New attachments no longer invalidate unrelated previews. Recall and deletion still remove the affected media from view.
+- **Message sync:** Move pending inbox records and read-sync tasks into SQLite tables. Persist read results, deduplicate by message ID and timestamp, and recover from concurrent writes. Opening an active conversation marks it read; incoming messages in that conversation are also marked read.
+- **Login and authorization:** Align recovery and renewal with upstream 4.7.2, protect Keychain writes against stale sessions, and distinguish disconnecting, signing out locally, signing out of WeChat, and deleting saved authorization. Optional QR confirmation on the local network is scoped to the chosen Wi-Fi address and scanner.
+- **Calls:** Recover audio after supported interruptions or headset changes, with the microphone muted after recovery. Background voice is opt-in; background video still requires Picture in Picture.
+- **Mini Programs:** Improve subpackage and page-script loading, tab navigation, image and icon rendering, and notification preference handling. Extend Mini Game and cloud compatibility; Mini Program-specific behavior still depends on the host APIs and service.
+- **Upgrade and verification:** New authorization and pending-record formats can be migrated on write; older builds may not be able to read migrated data. Focused offline media and SQLite checks passed, and the development build was installed on an iPhone. Live-account behavior was not exhaustively verified.
 
 ### Build 112 (2026-12-08) Detailed Changelog
 
@@ -55,15 +107,41 @@ English | [简体中文](README.zh-CN.md)
 
 **An independent SwiftUI chat client for iPhone that connects directly to WeChat.** It does not require a Mac, Hub, or desktop service to stay online. LiteTalk is not affiliated with or endorsed by WeChat or Tencent.
 
-## What it does
+## Supported Features
 
-- Sign in by scanning a QR code with another device already signed into WeChat. LiteTalk stores device authorization in the iPhone Keychain.
-- Send and receive messages, browse contacts, search local chat history, and download or cache media. The inbox uses SQLite; cached media lives in the filesystem.
-- Use voice and video calls where supported. Message sounds and incoming call rings follow iPhone Silent Mode; visual banners and badges have separate settings.
-- Start an optional one-to-one private chat between LiteTalk devices. This is a LiteTalk-specific encrypted-file format, **not** a change to the encryption of ordinary WeChat messages. Keep a copy of anything important elsewhere; private keys are device-bound and not recoverable.
-- Choose **Settings → Language → Follow System / 简体中文 / English**. The app's Home Screen name follows the language assigned by iOS: **LiteTalk** in English, **小而美** in Simplified Chinese.
+- **Account, Login & Devices:** Sign in by scanning a QR code from another logged-in WeChat device (Keychain-persisted authorization), optional LAN QR confirmation, online device list, cross-device login confirmation (`extdeviceloginconfirm*`), profile editing (`profile_ext`), QR scanner, and personal QR code.
+- **Core Messaging & Local SQLite Storage:** 1:1 chats, group chats, Official Accounts, Service Notifications, File Transfer Helper; SQLite inbox & pending outbox/read-sync persistence; read-status sync (`StatusNotify`, 250 ms visibility threshold), **Mark as Unread**, recall & recall re-edit, batch revoke, message reminders (`MsgRemind`), typing indicators, quoting, pat/tickle, jump-to-latest on open, and local history search.
+- **Media & Rich Message Cards:** Automatic HD original image download & background recovery; WXGF/HEVC/GIF/WebP image decoding; SILK voice recording, playback, export, and voice-to-text; video & file download/sending; custom & store stickers/emojis + Sticker Maker; location & real-time location sharing; message translation; Markdown & LaTeX rendering; forwarded chat history viewer; Music/Ting cards, link/article cards, Mini Program cards, Channels cards, and AppMsg/template cards.
+- **Contacts, Groups & WeCom (OpenIM):** Friend search, add/remove, New Friends (view/accept/reject/status sync/post-accept greeting), deep remarks (description, multiple phones, remark photos), contact labels, friend permissions (chat-only / hide Moments / don't see Moments), mobile contacts & radar search; full group management (details, announcements, nicknames, QR & revoke QR, invite approval, admin-only group name, group to-dos, special attention, group notes/接龙, facing chatroom); 18 WeCom/OpenIM CGIs for enterprise contacts & groups.
+- **Moments:** Timeline & personal album browsing, incremental sync, Keychain-sealed SQLite retained archive (including deleted posts), 1–9 image/video/WXGF decryption & playback, posting (text/images/video/links/articles/Channels/music/Ting/Mini Program), likes, comments, deletion, visibility labels, shared memories, BGM, and album cover.
+- **Favorites & Notes (Cloud & Local):** Full cloud Favorites sync, tag/type/date/summary filtering, on-demand note body search, verified original attachment downloads, guarded cloud writes (text/webpage/chat save, single & batch deletion, tags, structured cloud note editing with revisions), plus device-only Local Favorites & Local Note Drafts.
+- **Payments & Financial Notices:** Receiving, querying, and opening Red Packets (`tenpay`), querying/accepting/refunding Transfers, Group Split Bill (AA) detail querying (`newaaquerydetail`), claim/receipt/expiry status updates, red packet covers, receipt addresses CRUD/parsing, and invoice titles.
+- **Mini Programs, Mini Games & Built-ins:** 26 Mini Program CGIs, `wxapkg` unpacking/decryption/caching, public base library & subpackage/plugin resolution, WebView host runtime with JSAPI bridge, `wx.cloud.callFunction`, RTMP/video/picker/storage/network APIs, recent list persistence, diagnostic logs, experimental WebGL Mini Game runtime (`UnityPlugin` / `qq-wxa-plugin`), and built-in Mini Programs (**Silent Earth** & **HowToLiveBetter**).
+- **WeChat Ecosystem Modules:** Official Accounts hub (`BizProfileV2`) & built-in authenticated WebViewer (`GetA8Key`), Channels (browsing, recommendation feeds, search, likes, comments, follows, favorites), Ting audio hub (playlists, custom playlists, song comments, stars, friend recommendations), Text Status (view/publish/likes/stats), Top Story (看一看) & global search, WeRun, read-only CardPack, WeChat call RingBack, Subscribe Messages, MassSend, and ForcePush.
+- **VoIP Calls:** 1:1 voice & video calls (`wechat-calls`), audio interruption & headset recovery (muted on recovery), opt-in background voice, and iOS Picture-in-Picture (PiP) video.
+- **LAN Chat History Migration:** Mac WeChat receiver-compatible LAN import from mobile WeChat (QR inspection, LAN transfer, and local SQLite conversation/message import).
+- **PiliPlus Tab & Quick Share:** Complete SwiftUI Bilibili client in the bottom tab (home, hot/rank, PGC/bangumi, live streams, articles, dynamics, private/system messages, history, favorites, watch later, offline cache, danmaku, SponsorBlock, search, login/account, settings, landscape fullscreen player) with one-tap sharing of video cards to WeChat contacts/groups and Quick Share groups selectable from recent chats.
+- **Local Private Chat, Languages & Extensions:** Optional device-bound encrypted 1:1 private chat between LiteTalk devices (`Settings` / chat settings, Face ID removal), English / Simplified Chinese switching (`Follow System / 简体中文 / English`), `XiaoeMeiShareExtension` (iOS Share Sheet), and `XiaoeMeiWidgetExtension` (iOS Widgets).
 
-iOS can suspend the app when it is not in use. LiteTalk may receive messages in the background while iOS lets it run and the existing connection remains available; it does not offer always-on background delivery. History available on another device is not necessarily available to import from WeChat.
+## Known Gaps & Partial Support
+
+- **Live-Account & Automated CI Coverage Across 200+ Reverse-Engineered CGIs:** Many iOS/macOS reverse-engineered CGIs (especially cloud writes in `cat1_ext`, `ecosystem_ext`, Moments edge cases, Favorites cloud writes, and OpenIM mutations) still lack automated integration tests and exhaustive verification across diverse live accounts and regions.
+- **Mini Program & Mini Game Compatibility:** Production Mini Programs using **Skyline** native rendering, complex async subpackages with dynamic external pageframe chunks (`loadJsFiles`), long-polling cloud functions, and heavy Unity/WebGL Mini Games still have host-API and rendering compatibility gaps compared to official WeChat.
+- **Chat History Migration Scope:** Currently implements one-way LAN import from mobile WeChat (acting as a macOS receiver); uncommon attachment/AppMsg record formats and edge-case transfer resume flows need broader live-device testing.
+- **WeCom (OpenIM) & Ecosystem Parity:** Some OpenIM friend-acceptance/sync edge cases, Ting friend-recommendation nuances, and uncommon native WeChat template/card schemas still have partial parity.
+- **Payments Limited to Receive & Query:** Payment support only covers receiving, querying, opening/accepting/refunding, and status notifications; there is no active payment initiation.
+- **iOS Background Execution Limits:** Because iOS suspends background apps and third-party clients do not have Tencent APNs/PushKit certificates, background delivery only works while iOS permits the existing connection to stay alive; missed history relies on sync/backfill windows.
+
+## Unsupported Features
+
+- **Outgoing Financial Transactions & Wallet Management:** Initiating/sending Red Packets, Transfers, or Group Split Bills (AA), scanning merchant QR codes to pay, and managing WeChat Pay wallet balance, bank cards, or biometric/signing-protected Tenpay write flows.
+- **Multi-Party / Group VoIP Calls:** Group voice and video calls are not supported (1:1 calls only).
+- **Publishing Channels Videos & Hosting Live Streams:** Posting Channels feeds or broadcasting live video via Channels is not supported (Channels is read/interact only).
+- **Account Registration & Security Lifecycle:** Registering new WeChat accounts, changing passwords, unfreezing accounts, real-name verification, and high-risk security recovery flows.
+- **Always-On Background Push Notifications:** System-level locked-screen remote push notifications via Tencent APNs/PushKit when the app is terminated or suspended by iOS.
+- **Automatic Full Cloud History Backfill from Servers:** Downloading arbitrary years-old history directly from WeChat servers without using LAN Chat History Migration from another device.
+- **Bidirectional PC/Mac Chat Backup & Legacy LBS Features:** Exporting LiteTalk history back to mobile/desktop WeChat backups, Nearby People, Shake, and Drift Bottle.
+- **App Store / TestFlight Distribution:** Distributed only as source or unsigned IPA requiring your own Apple signing identity and provisioning profile.
 
 ## Build on a Mac
 

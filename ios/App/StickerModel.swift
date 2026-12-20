@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -102,7 +103,7 @@ struct VerifiedStickerCache: Sendable {
     static let maxAge: TimeInterval = 14 * 24 * 3600
 
     let root: URL
-    private let legacyRoot: URL?
+    let legacyRoot: URL?
 
     init(root: URL, legacyRoot: URL? = nil) {
         self.root = root
@@ -130,22 +131,32 @@ struct VerifiedStickerCache: Sendable {
             .appendingPathExtension("xms")
     }
 
+    private func contentURL(digest: String, under base: URL? = nil) -> URL {
+        (base ?? root)
+            .appendingPathComponent("by-md5", isDirectory: true)
+            .appendingPathComponent(digest)
+            .appendingPathExtension("xms")
+    }
+
     func load(_ key: MessageKey, digest: String, length: UInt64, now: Date = .now) -> Data? {
         guard AttachedSticker.validDigest(digest), (1...UInt64(StickerFrames.receiveLimit)).contains(length) else { return nil }
         for base in [root, legacyRoot].compactMap({ $0 }) {
-            let file = url(key, under: base)
-            let fd = file.withUnsafeFileSystemRepresentation { path in
-                path.map { Darwin.open($0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) } ?? -1
-            }
-            guard fd >= 0 else { continue }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            defer { try? handle.close() }
-            var info = stat()
-            guard Darwin.fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-                  info.st_size == Int64(length) else { continue }
-            if let bytes = try? handle.read(upToCount: Int(length) + 1), bytes.count == Int(length),
-               AttachedSticker.identity(bytes) == digest {
-                return bytes
+            for file in [url(key, under: base), contentURL(digest: digest, under: base)] {
+                let fd = file.withUnsafeFileSystemRepresentation { path in
+                    path.map { Darwin.open($0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) } ?? -1
+                }
+                guard fd >= 0 else { continue }
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                defer { try? handle.close() }
+                var info = stat()
+                guard Darwin.fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                      info.st_size == Int64(length) else { continue }
+                let written = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+                guard (0...Self.maxAge).contains(now.timeIntervalSince1970 - written) else { continue }
+                if let bytes = try? handle.read(upToCount: Int(length) + 1), bytes.count == Int(length),
+                   AttachedSticker.identity(bytes) == digest {
+                    return bytes
+                }
             }
         }
         return nil
@@ -157,18 +168,39 @@ struct VerifiedStickerCache: Sendable {
             throw StickerDownloadIssue.integrity
         }
         let fm = FileManager.default
+        let byMd5Dir = root.appendingPathComponent("by-md5", isDirectory: true)
         #if os(iOS)
-        try fm.createDirectory(at: root, withIntermediateDirectories: true,
+        try fm.createDirectory(at: byMd5Dir, withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700, .protectionKey: FileProtectionType.complete])
         var parent = root.deletingLastPathComponent()
         var rv = URLResourceValues()
         rv.isExcludedFromBackup = true
         try? parent.setResourceValues(rv)
-        try bytes.write(to: url(key), options: [.atomic, .completeFileProtection])
         #else
-        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try bytes.write(to: url(key), options: .atomic)
+        try fm.createDirectory(at: byMd5Dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         #endif
+        let sharedFile = contentURL(digest: digest)
+        if !fm.fileExists(atPath: sharedFile.path) {
+            let sharedTemp = byMd5Dir.appendingPathComponent(".pending-" + UUID().uuidString)
+            defer { try? fm.removeItem(at: sharedTemp) }
+            #if os(iOS)
+            try bytes.write(to: sharedTemp, options: [.withoutOverwriting, .completeFileProtection])
+            #else
+            try bytes.write(to: sharedTemp, options: .withoutOverwriting)
+            #endif
+            _ = Darwin.rename(sharedTemp.path, sharedFile.path)
+        }
+        let temporary = root.appendingPathComponent(".pending-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: temporary) }
+        #if os(iOS)
+        try bytes.write(to: temporary, options: [.withoutOverwriting, .completeFileProtection])
+        #else
+        try bytes.write(to: temporary, options: .withoutOverwriting)
+        #endif
+        try MediaPublication.shared.publish(accountHash: root.lastPathComponent, marker: temporary) {
+            guard Darwin.rename(temporary.path, url(key).path) == 0 else { throw InboxError.invalidSnapshot }
+        }
+        prune(now: Date())
     }
 
     func remove(_ key: MessageKey) throws {
@@ -188,19 +220,21 @@ struct VerifiedStickerCache: Sendable {
     private func prune(now: Date) {
         let fm = FileManager.default
         let fields: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
-        let urls = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: fields)) ?? []
-        let entries = urls.compactMap { file -> (URL, Date, Int)? in
-            guard file.pathExtension == "xms", let values = try? file.resourceValues(forKeys: Set(fields)),
-                  values.isRegularFile == true, let date = values.contentModificationDate,
-                  let bytes = values.fileSize, (1...StickerFrames.receiveLimit).contains(bytes) else { return nil }
-            return (file, date, bytes)
-        }.sorted { $0.1 > $1.1 }
-        var remaining = Self.maxBytes
-        for (index, entry) in entries.enumerated() {
-            if index < Self.maxFiles, entry.2 <= remaining, now.timeIntervalSince(entry.1) <= Self.maxAge {
-                remaining -= entry.2
-            } else {
-                try? fm.removeItem(at: entry.0)
+        for dir in [root, root.appendingPathComponent("by-md5", isDirectory: true)] {
+            let urls = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: fields)) ?? []
+            let entries = urls.compactMap { file -> (URL, Date, Int)? in
+                guard file.pathExtension == "xms", let values = try? file.resourceValues(forKeys: Set(fields)),
+                      values.isRegularFile == true, let date = values.contentModificationDate,
+                      let bytes = values.fileSize, (1...StickerFrames.receiveLimit).contains(bytes) else { return nil }
+                return (file, date, bytes)
+            }.sorted { $0.1 > $1.1 }
+            var remaining = Self.maxBytes
+            for (index, entry) in entries.enumerated() {
+                if index < Self.maxFiles, entry.2 <= remaining, now.timeIntervalSince(entry.1) <= Self.maxAge {
+                    remaining -= entry.2
+                } else {
+                    try? fm.removeItem(at: entry.0)
+                }
             }
         }
     }
@@ -224,6 +258,20 @@ struct StickerFrames: @unchecked Sendable {
     }
 
     static let receiveLimit = 16 * 1024 * 1024
+
+    static func fileExtension(for bytes: Data) -> String? {
+        if isWXGF(bytes) { return "wxgf" }
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let type = CGImageSourceGetType(source) as String? else { return nil }
+        switch type {
+        case UTType.gif.identifier: return "gif"
+        case UTType.png.identifier: return "png"
+        case UTType.jpeg.identifier: return "jpg"
+        case UTType.webP.identifier: return "webp"
+        default: return nil
+        }
+    }
 
     static func decode(_ bytes: Data, onlyGIF: Bool, maxDisplayEdge: Int = 512) throws -> StickerFrames {
         guard !bytes.isEmpty, bytes.count <= receiveLimit,
@@ -325,22 +373,31 @@ struct StickerFrames: @unchecked Sendable {
 }
 
 struct OutgoingSticker: Identifiable, Sendable {
-    static let maxBytes = 1024 * 1024
+    static let maxBytes = StickerFrames.receiveLimit
+    static let makerMaxBytes = 1024 * 1024
     let id: String
     let original: Data
     let frames: StickerFrames
 
-    static func prepare(_ bytes: Data) async throws -> OutgoingSticker {
-        guard !bytes.isEmpty, bytes.count <= Self.maxBytes else {
-            throw StickerIssue.unsupported
-        }
-        if StickerFrames.isWXGF(bytes) {
-            let frames = try await StickerFrames.presentation(bytes)
+    private static func validateForSend(_ bytes: Data) throws {
+        guard (1...maxBytes).contains(bytes.count), bytes.withUnsafeBytes({ raw in
+            xm_sticker_can_send(raw.bindMemory(to: UInt8.self).baseAddress, raw.count) == 1
+        }) else { throw StickerIssue.unsupported }
+    }
+
+    static func prepare(_ bytes: Data, frames existingFrames: StickerFrames? = nil) async throws -> OutgoingSticker {
+        let worker = Task.detached(priority: .userInitiated) { () throws -> OutgoingSticker in
+            try Task.checkCancellation()
+            try validateForSend(bytes)
+            let frames: StickerFrames
+            if let existingFrames {
+                frames = existingFrames
+            } else {
+                frames = try await StickerFrames.presentation(bytes)
+            }
             return OutgoingSticker(id: AttachedSticker.identity(bytes), original: bytes, frames: frames)
         }
-        return try await Task.detached(priority: .userInitiated) {
-            try OutgoingSticker(bytes)
-        }.value
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
     }
 
     private init(id: String, original: Data, frames: StickerFrames) {
@@ -350,12 +407,8 @@ struct OutgoingSticker: Identifiable, Sendable {
     }
 
     init(_ bytes: Data) throws {
-        let isGIF = (bytes.starts(with: Data("GIF87a".utf8)) || bytes.starts(with: Data("GIF89a".utf8))) && bytes.last == 0x3b
-        let isPNG = bytes.starts(with: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
-        let isJPEG = bytes.starts(with: Data([0xFF, 0xD8, 0xFF]))
-        guard !bytes.isEmpty, bytes.count <= Self.maxBytes, isGIF || isPNG || isJPEG else {
-            throw StickerIssue.unsupported
-        }
+        // Preview decoding is intentionally more permissive than sending.
+        try Self.validateForSend(bytes)
         frames = try StickerFrames.decode(bytes, onlyGIF: false)
         id = AttachedSticker.identity(bytes)
         original = bytes
@@ -375,6 +428,8 @@ struct StickerSubmission {
     let delivery: TextDelivery
     let sticker: OutgoingSticker
     let confirmedRecipient: String
+    var quoteServerID: String? = nil
+    var quoteCreatedAt: UInt32? = nil
 }
 
 @MainActor

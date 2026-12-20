@@ -115,7 +115,7 @@ struct CallPlaybackOutput {
 /// Converts hardware PCM off the audio tap. Conversion can produce any
 /// number of samples; only complete 20 ms frames go to Rust.
 final class CallCaptureConverter: @unchecked Sendable {
-    static let inputCapacity: AVAudioFrameCount = 4096
+    static let inputCapacity: AVAudioFrameCount = 8192
 
     private final class Input: @unchecked Sendable {
         let pcm: AVAudioPCMBuffer
@@ -241,16 +241,66 @@ final class CallDeviceAudio {
     private var port: CallAudioPort?
     private var hasTap = false
     private var sessionActive = false
+    private var capturingVoice = false
+    private var lastPlaybackMuted = false
+    private var routeObserver: NSObjectProtocol?
+    private var configObserver: NSObjectProtocol?
+    private(set) var interrupted = false
+    private(set) var paused = false
+    private(set) var speakerEnabled = false
+
+    // Keep the room and its audio port; drop the old format, tap and converter.
+    func pauseForRecovery(interruption: Bool) -> Bool {
+        guard let port, port.active, port.mute(true) else { return false }
+        interrupted = interrupted || interruption
+        paused = true
+        detachGraph()
+        return true
+    }
+
+    func interruptionEnded() { interrupted = false }
+
+    func recover(playbackMuted: Bool) throws {
+        guard paused, !interrupted, let port, port.active else { throw CallAudioIssue.unavailable }
+        try startDuplex(using: port, playbackMuted: playbackMuted)
+        paused = false
+        reapplySpeakerRouteIfActive()
+    }
     private var playback: CallPlaybackOutput?
+
+    func setSpeakerEnabled(_ enabled: Bool) {
+        speakerEnabled = enabled
+        reapplySpeakerRouteIfActive(forceReset: !enabled)
+    }
+
+    private func reapplySpeakerRouteIfActive(forceReset: Bool = false) {
+        guard sessionActive, capturingVoice, !paused, !interrupted else { return }
+        if speakerEnabled {
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker)
+        } else if forceReset {
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
+        }
+    }
+
+    func handleCallKitAudioActivated(playbackMuted: Bool) {
+        lastPlaybackMuted = playbackMuted
+        guard let activePort = port, activePort.active, !paused, !interrupted else { return }
+        if engine?.isRunning == true {
+            reapplySpeakerRouteIfActive()
+            return
+        }
+        detachGraph()
+        try? startDuplex(using: activePort, playbackMuted: playbackMuted)
+    }
 
     func startPreview() throws {
         let port = try CallAudioPort.preview()
         try start(port, capture: false)
     }
 
-    func startDuplex(using port: CallAudioPort) throws {
+    func startDuplex(using port: CallAudioPort, playbackMuted: Bool = false) throws {
         guard AVAudioApplication.shared.recordPermission == .granted else { throw CallAudioIssue.permission }
-        try start(port, capture: true)
+        try start(port, capture: true, playbackMuted: playbackMuted)
     }
 
     func mute(_ muted: Bool) -> Bool { port?.mute(muted) ?? false }
@@ -261,28 +311,72 @@ final class CallDeviceAudio {
         return true
     }
 
-    private func start(_ audio: CallAudioPort, capture: Bool) throws {
+    private func start(_ audio: CallAudioPort, capture: Bool, playbackMuted: Bool = false) throws {
         guard engine == nil, audio.active else { throw CallAudioIssue.unavailable }
+        lastPlaybackMuted = playbackMuted
         let engine = AVAudioEngine()
         self.engine = engine
         port = audio
         do {
             let session = AVAudioSession.sharedInstance()
+            var options: AVAudioSession.CategoryOptions = capture ? [.allowBluetooth, .allowBluetoothA2DP] : []
+            if capture && speakerEnabled {
+                options.insert(.defaultToSpeaker)
+            }
             try session.setCategory(capture ? .playAndRecord : .ambient,
-                                    mode: capture ? .voiceChat : .default, options: [])
+                                    mode: capture ? .voiceChat : .default, options: options)
             try session.setActive(true)
             sessionActive = true
+            capturingVoice = capture
+            if capture {
+                if speakerEnabled {
+                    try? session.overrideOutputAudioPort(.speaker)
+                }
+                if routeObserver == nil {
+                    routeObserver = NotificationCenter.default.addObserver(
+                        forName: AVAudioSession.routeChangeNotification,
+                        object: session,
+                        queue: .main
+                    ) { [weak self] notification in
+                        let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                        let reason = raw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+                        Task { @MainActor [weak self] in
+                            guard let self, reason != .override else { return }
+                            self.reapplySpeakerRouteIfActive()
+                        }
+                    }
+                }
+                configObserver = NotificationCenter.default.addObserver(
+                    forName: .AVAudioEngineConfigurationChange,
+                    object: engine,
+                    queue: .main
+                ) { [weak self, weak engine] _ in
+                    Task { @MainActor [weak self, weak engine] in
+                        guard let self, let engine, self.engine === engine,
+                              self.capturingVoice, !self.paused, !self.interrupted,
+                              let activePort = self.port, activePort.active,
+                              !engine.isRunning else { return }
+                        self.detachGraph()
+                        try? self.startDuplex(using: activePort, playbackMuted: self.lastPlaybackMuted)
+                    }
+                }
+            }
             if capture {
                 let node = engine.inputNode
                 try node.setVoiceProcessingEnabled(true)
+                node.isVoiceProcessingInputMuted = false
                 let format = node.outputFormat(forBus: 0)
                 let tap = try CallCaptureTap(format: format, port: audio)
                 node.installTap(onBus: 0, bufferSize: 960, format: format) { buffer, _ in tap.input(buffer) }
                 hasTap = true
             }
             playback = try CallAudioGraph.installPlayback(audio, on: engine)
+            playback?.setMuted(playbackMuted)
             engine.prepare()
             try engine.start()
+            if capture && speakerEnabled {
+                try? session.overrideOutputAudioPort(.speaker)
+            }
         } catch {
             stop()
             throw error
@@ -290,15 +384,31 @@ final class CallDeviceAudio {
     }
 
     func stop() {
+        if let routeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
+            self.routeObserver = nil
+        }
         port?.stop()
+        detachGraph()
+        port = nil
+        interrupted = false
+        paused = false
+        speakerEnabled = false
+        if sessionActive { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+        sessionActive = false
+    }
+
+    private func detachGraph() {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
         if hasTap { engine?.inputNode.removeTap(onBus: 0) }
         engine?.stop()
         engine = nil
-        port = nil
         playback = nil
         hasTap = false
-        if sessionActive { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
-        sessionActive = false
+        capturingVoice = false
     }
 }
 #endif

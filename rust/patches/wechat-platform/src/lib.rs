@@ -8,6 +8,8 @@ use std::{
     process::Command,
 };
 mod network;
+#[cfg(unix)]
+pub use network::current_wifi_pair;
 #[cfg(windows)]
 mod windows;
 pub use network::local_ipv4_addresses;
@@ -574,6 +576,7 @@ mod tests {
         assert!(stage.is_dir() && destination.is_dir());
     }
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn process_identity_includes_creation_time_and_executable() {
         let (created, executable) = process_identity(std::process::id()).unwrap();
         assert!(!created.is_empty());
