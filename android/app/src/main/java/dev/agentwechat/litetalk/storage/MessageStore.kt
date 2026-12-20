@@ -274,6 +274,15 @@ internal class MessageStore(
         "SELECT body FROM drafts WHERE account=? AND thread=?", arrayOf(account, threadID),
     ).use { if (it.moveToFirst()) it.getString(0) else "" }
 
+    @Synchronized fun allDrafts(): Map<String, String> = helper.readableDatabase.rawQuery(
+        "SELECT thread, body FROM drafts WHERE account=? AND TRIM(body)!=''",
+        arrayOf(account),
+    ).use { rows ->
+        buildMap {
+            while (rows.moveToNext()) put(rows.getString(0), rows.getString(1))
+        }
+    }
+
     @Synchronized override fun close() = helper.close()
 
     private fun queryMessages(thread: String?, before: MessagePosition?, limit: Int, search: String?): MessagePage {

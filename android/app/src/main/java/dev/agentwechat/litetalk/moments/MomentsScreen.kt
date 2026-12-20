@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -45,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
 import dev.agentwechat.litetalk.pyui.PyGroupedCard
@@ -128,7 +130,28 @@ internal fun MomentsScreen(
     val selected = state.selected
     Column(modifier.fillMaxSize()) {
         if (selected == null) {
-            PyLargeTitle(title = "朋友圈", subtitle = account)
+            PyLargeTitle(
+                title = "朋友圈",
+                actions = {
+                    if (state.busy) {
+                        IconButton(onClick = state::cancel) {
+                            Icon(
+                                imageVector = PyIcons.close,
+                                contentDescription = "停止读取",
+                                tint = colors.accent,
+                            )
+                        }
+                    } else {
+                        IconButton(onClick = { state.refresh(scope) { latestCall(it) } }) {
+                            Icon(
+                                imageVector = PyIcons.refresh,
+                                contentDescription = "刷新",
+                                tint = colors.accent,
+                            )
+                        }
+                    }
+                },
+            )
         } else {
             PyInlineTopBar(title = "动态详情", onBack = ::back)
         }
@@ -274,20 +297,6 @@ internal fun MomentsScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     item {
-                        PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
-                            MomentActionRow(
-                                title = "刷新",
-                                onClick = { state.refresh(scope) { latestCall(it) } },
-                                enabled = !state.busy,
-                                icon = PyIcons.refresh,
-                            )
-                            if (state.busy) {
-                                PyRowDivider()
-                                MomentActionRow(title = "停止读取", onClick = state::cancel, icon = PyIcons.close, chevron = false)
-                            }
-                        }
-                    }
-                    item {
                         Column(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -300,33 +309,124 @@ internal fun MomentsScreen(
                     }
                     if (snapshot?.posts.isNullOrEmpty()) item {
                         PyEmptyState(
-                            icon = PyIcons.moments,
+                            icon = PyIcons.momentsAperture,
                             title = if (state.busy) "正在读取动态…" else "本次尚未返回动态。可刷新重试；空结果不代表朋友圈为空。",
                         )
                     }
                     items(snapshot?.posts.orEmpty(), key = { it.id }) { post ->
                         MomentCard(modifier = Modifier.padding(horizontal = PyDim.pagePadding)) {
-                            Column(
+                            Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .clickable(enabled = !state.busy) { state.loadDetail(scope, { latestCall(it) }, post) }
-                                    .padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    .padding(PyDim.pagePadding),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.Top,
                             ) {
-                                MomentBody(post, expanded = false)
-                                Text(
-                                    "${post.likeCount?.toString() ?: "未知"} 赞 · ${post.commentCount?.toString() ?: "未知"} 评论 · 查看详情",
-                                    style = type.footnote,
-                                    color = colors.accent,
+                                PyAvatar(
+                                    id = post.publisher,
+                                    label = post.author,
+                                    size = 40.dp,
+                                    modifier = Modifier.clickable(enabled = !state.busy) { openAuthor(post) },
                                 )
+                                Column(
+                                    Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = post.author,
+                                        style = type.headline,
+                                        color = colors.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.clickable(enabled = !state.busy) { openAuthor(post) },
+                                    )
+                                    if (post.deleted) {
+                                        Text(
+                                            "该动态已被服务端标记删除，以下为已读取的内容。",
+                                            style = type.footnote,
+                                            color = colors.destructive,
+                                        )
+                                    }
+                                    if (post.content.isNotBlank()) {
+                                        Text(
+                                            post.content,
+                                            style = type.body,
+                                            color = colors.primaryText,
+                                            maxLines = 6,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (post.shareTitle.isNotBlank() || post.mediaCount > 0) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(PyDim.smallCorner))
+                                                .background(colors.groupedBackground)
+                                                .padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            if (post.shareTitle.isNotBlank()) {
+                                                Text(
+                                                    text = "分享 · ${post.shareTitle}",
+                                                    style = type.subheadline,
+                                                    color = colors.primaryText,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (post.shareSource.isNotBlank()) {
+                                                    Text(post.shareSource, style = type.caption, color = colors.secondaryText)
+                                                }
+                                            }
+                                            if (post.mediaCount > 0) {
+                                                Text(
+                                                    "包含 ${post.mediaCount} 项媒体（暂不可查看）",
+                                                    style = type.caption,
+                                                    color = colors.secondaryText,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (post.content.isBlank() && post.shareTitle.isBlank() && post.mediaCount == 0) {
+                                        Text("该动态没有可展示的文字或媒体。", style = type.footnote, color = colors.secondaryText)
+                                    }
+                                    if (post.location.isNotBlank()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = PyIcons.location,
+                                                contentDescription = null,
+                                                tint = colors.secondaryText,
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                            Text(post.location, style = type.caption, color = colors.secondaryText)
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            momentDate(post.createdAt),
+                                            style = type.caption,
+                                            color = colors.tertiaryText,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            "${post.likeCount?.toString() ?: "?"} 赞 · ${post.commentCount?.toString() ?: "?"} 评",
+                                            style = type.caption2,
+                                            color = colors.secondaryText,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(percent = 50))
+                                                .background(colors.groupedBackground)
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                }
                             }
-                            PyRowDivider()
-                            MomentActionRow(
-                                title = "查看作者朋友圈",
-                                onClick = { openAuthor(post) },
-                                enabled = !state.busy,
-                                icon = PyIcons.moments,
-                            )
                         }
                     }
                     item {

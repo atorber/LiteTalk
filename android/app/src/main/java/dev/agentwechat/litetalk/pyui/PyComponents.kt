@@ -1,7 +1,10 @@
 package dev.agentwechat.litetalk.pyui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,11 +14,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -27,12 +35,23 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -105,6 +124,8 @@ internal fun PyInlineTopBar(
     title: String,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
+    subtitle: String? = null,
+    onTitleClick: (() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val colors = PyTheme.colors
@@ -132,18 +153,42 @@ internal fun PyInlineTopBar(
                 )
             }
         }
-        Text(
-            text = title,
-            style = type.navTitle,
-            color = colors.primaryText,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
+        Column(
             modifier = Modifier
                 .align(Alignment.Center)
                 .fillMaxWidth()
-                .padding(horizontal = 52.dp),
-        )
+                .padding(horizontal = 52.dp)
+                .then(
+                    if (onTitleClick != null) {
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onTitleClick)
+                            .padding(vertical = 2.dp)
+                    } else {
+                        Modifier
+                    },
+                ),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = title,
+                style = type.navTitle,
+                color = colors.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = type.caption2,
+                    color = colors.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
         Row(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
@@ -156,11 +201,11 @@ internal fun PyInlineTopBar(
 }
 
 /**
- * 占位头像（无网络头像时使用）。
+ * 头像组件：已注入 [LocalPyAvatarLoader] 且未指定 [symbol] 时，自动从内存/磁盘缓存与
+ * 低优先级网络通道加载真实微信头像；未加载完成或无头像时平滑回退为彩色首字占位。
  *
- * 底色 = tint × 0.14，圆角 = 边长 × 0.29；tint 由 [id] 稳定散列到
- * indigo / blue / orange / teal 四色之一。传 [symbol] 显示图标，
- * 否则显示 [id] 首个字符（大写）。装饰性元素，不设 contentDescription。
+ * 底色 = tint × 0.15，圆角 = 边长 × 0.29；tint 由 [id] 稳定散列到
+ * indigo / blue / orange / teal 四色之一。装饰性元素，不设 contentDescription。
  */
 @Composable
 internal fun PyAvatar(
@@ -168,14 +213,32 @@ internal fun PyAvatar(
     modifier: Modifier = Modifier,
     size: Dp = PyDim.avatar,
     symbol: ImageVector? = null,
+    label: String = id,
+    room: String? = null,
 ) {
     val colors = PyTheme.colors
     val tint = colors.avatarTint(id)
+    val shape = RoundedCornerShape(size * PyDim.avatarCornerRatio)
+    val loader = if (symbol == null) LocalPyAvatarLoader.current else null
+    val memBitmap = remember(loader, id, room, loader?.revision) { loader?.peek(id, room) }
+    var asyncBitmap by remember(loader, id, room) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(loader, id, room, loader?.epoch) {
+        if (loader != null) {
+            val loaded = loader.load(id, room)
+            if (loaded != null) asyncBitmap = loaded
+        }
+    }
+    val displayBitmap = memBitmap ?: asyncBitmap
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(size * PyDim.avatarCornerRatio))
-            .background(tint.copy(alpha = 0.14f)),
+            .clip(shape)
+            .background(if (displayBitmap != null) colors.groupedBackground else tint.copy(alpha = 0.15f))
+            .border(
+                width = 0.5.dp,
+                color = if (displayBitmap != null) colors.separator else tint.copy(alpha = 0.24f),
+                shape = shape,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         if (symbol != null) {
@@ -185,9 +248,16 @@ internal fun PyAvatar(
                 tint = tint,
                 modifier = Modifier.size(size * 0.38f),
             )
+        } else if (displayBitmap != null) {
+            Image(
+                bitmap = displayBitmap.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
         } else {
             Text(
-                text = avatarInitial(id),
+                text = avatarInitial(label.ifBlank { id }),
                 style = PyTheme.type.headline,
                 color = tint,
                 fontSize = (size.value * 0.42f).sp,
@@ -198,23 +268,159 @@ internal fun PyAvatar(
 }
 
 /**
- * 未读胶囊：iOS 的 `.teal.opacity(0.23)` 底 + primary 字，caption2 bold，
- * 横 7 纵 3，超过 99 显示 "99+"。count <= 0 时不渲染。
+ * 未读标记：未静音时用语义未读色胶囊（> 99 显示 "99+"）；免打扰时降级为小圆点。
+ * count <= 0 时不渲染。两种形态均提供读屏描述。
  */
 @Composable
-internal fun PyUnreadBadge(count: Int, modifier: Modifier = Modifier) {
+internal fun PyUnreadBadge(
+    count: Int,
+    modifier: Modifier = Modifier,
+    muted: Boolean = false,
+) {
     if (count <= 0) return
     val colors = PyTheme.colors
+    if (muted) {
+        Box(
+            modifier = modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(colors.tertiaryText)
+                .semantics { contentDescription = "$count 条未读（免打扰）" },
+        )
+        return
+    }
     Text(
         text = if (count > 99) "99+" else count.toString(),
         style = PyTheme.type.unread,
-        color = colors.onUnreadBadge,
+        color = colors.tokenWhite,
         maxLines = 1,
         modifier = modifier
             .clip(RoundedCornerShape(percent = 50))
-            .background(colors.unreadBadge)
-            .padding(horizontal = 7.dp, vertical = 3.dp),
+            .background(colors.destructive)
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+            .semantics { contentDescription = "$count 条未读" },
     )
+}
+
+/**
+ * 统一筛选胶囊（多选/单选通用，对齐 PyTheme 语义色与 44dp 最小触控高度）。
+ */
+@Composable
+internal fun PyFilterPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    role: Role = Role.Checkbox,
+    badgeCount: Int = 0,
+) {
+    val colors = PyTheme.colors
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = modifier
+            .heightIn(min = 34.dp)
+            .clip(shape)
+            .background(if (selected) colors.accent.copy(alpha = 0.14f) else colors.cardBackground)
+            .border(if (selected) 1.dp else 0.5.dp, if (selected) colors.accent else colors.separator, shape)
+            .toggleable(
+                value = selected,
+                role = role,
+                onValueChange = { onClick() },
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = PyIcons.check,
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            text = label,
+            style = if (selected) PyTheme.type.footnote.copy(fontWeight = FontWeight.Medium) else PyTheme.type.footnote,
+            color = if (selected) colors.accent else colors.secondaryText,
+            maxLines = 1,
+        )
+        if (badgeCount > 0) {
+            Text(
+                text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                style = PyTheme.type.caption2.copy(fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
+                color = if (selected) colors.accentContentColor() else colors.tokenWhite,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(percent = 50))
+                    .background(if (selected) colors.accent else colors.destructive)
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 分段控件（iOS UISegmentedControl 风格）：用于外观、字号等互斥选项，压缩垂直空间。
+ */
+@Composable
+internal fun PySegmentedControl(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = PyTheme.colors
+    val trackShape = RoundedCornerShape(10.dp)
+    val thumbShape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .selectableGroup()
+            .clip(trackShape)
+            .background(colors.groupedBackground)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEachIndexed { index, option ->
+            val selected = index == selectedIndex
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 38.dp)
+                    .clip(thumbShape)
+                    .then(
+                        if (selected) {
+                            Modifier
+                                .background(colors.cardBackground)
+                                .border(0.5.dp, colors.separator, thumbShape)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .selectable(
+                        selected = selected,
+                        role = Role.RadioButton,
+                        onClick = { onSelect(index) },
+                    )
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = option,
+                    style = if (selected) {
+                        PyTheme.type.footnote.copy(fontWeight = FontWeight.SemiBold)
+                    } else {
+                        PyTheme.type.footnote
+                    },
+                    color = if (selected) colors.primaryText else colors.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
 }
 
 /**
@@ -234,10 +440,10 @@ internal fun PySearchField(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 36.dp)
+            .heightIn(min = PyDim.minTouch)
             .clip(RoundedCornerShape(PyDim.composerCorner))
             .background(colors.cardBackground)
-            .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = 10.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -276,7 +482,7 @@ internal fun PySearchField(
         if (value.isNotEmpty()) {
             Box(
                 modifier = Modifier
-                    .size(24.dp)
+                    .size(PyDim.minTouch)
                     .clip(RoundedCornerShape(percent = 50))
                     .clickable { onValueChange("") },
                 contentAlignment = Alignment.Center,
@@ -459,11 +665,28 @@ internal fun PyColors.avatarTint(id: String): Color {
     }
 }
 
-/** 头像文字：取 id 首个字符并大写；空串返回 "?"。 */
-internal fun avatarInitial(id: String): String {
-    val trimmed = id.trim()
-    if (trimmed.isEmpty()) {
-        return "?"
+/**
+ * 头像文字：剥离内部 ID 常见前后缀后，2～4 个纯中文姓名取末字（避免满屏同姓），
+ * 其余取首个字符大写；空串返回 "?"。
+ */
+internal fun avatarInitial(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return "?"
+    val stripped = trimmed
+        .removePrefix("wxid_")
+        .removePrefix("gh_")
+        .removeSuffix("@chatroom")
+        .removeSuffix("@im.chatroom")
+        .removeSuffix("@openim")
+        .removeSuffix("@qy_g")
+        .trim()
+    val display = stripped.ifEmpty { trimmed }
+    val groupSuffixes = setOf('群', '组', '部', '号', '室')
+    if (display.length in 2..4 &&
+        display.all { it in '\u4E00'..'\u9FFF' } &&
+        display.last() !in groupSuffixes
+    ) {
+        return display.last().toString()
     }
-    return String(Character.toChars(trimmed.codePointAt(0))).uppercase()
+    return String(Character.toChars(display.codePointAt(0))).uppercase()
 }

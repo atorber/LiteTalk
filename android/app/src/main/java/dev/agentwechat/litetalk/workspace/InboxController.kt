@@ -2,6 +2,7 @@ package dev.agentwechat.litetalk.workspace
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -30,6 +31,13 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+
+internal sealed interface AvatarWireOutcome {
+    class Pixels(val bytes: ByteArray) : AvatarWireOutcome
+    data object Unavailable : AvatarWireOutcome
+    data object Transient : AvatarWireOutcome
+}
 
 internal sealed interface InboxState {
     data object Idle : InboxState
@@ -47,6 +55,10 @@ internal class Conversation(
     val title: String = id,
     /** 本机未读数（[MessageStore.conversations] 已算好）；0 表示没有未读。 */
     val unreadCount: Int = 0,
+    /** 未读入站消息中是否提及当前账号或全体成员。 */
+    val hasMention: Boolean = false,
+    /** 群聊最新入站消息发送者昵称（来自本地目录缓存）。 */
+    val latestSenderName: String? = null,
 )
 
 /** One foreground connection; page data and its cursor commit together before publication. */
@@ -55,6 +67,8 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val store = MessageStore(app, saved.account)
     private val wire = Mutex()
+    private val avatarSerial = Mutex()
+    private val priorityCalls = AtomicInteger(0)
     private var operation: Job? = null
     private var owner: RustSession? = null
     private var generation = 0L
@@ -90,6 +104,12 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     var canSend by mutableStateOf(false)
         private set
     var notice: String? by mutableStateOf(null)
+        private set
+    /** 各会话未发送草稿快照（供会话列表展示 `[草稿]` 前缀）。 */
+    var draftPreviews: Map<String, String> by mutableStateOf(emptyMap())
+        private set
+    /** 当前会话内群成员发送者 ID → 缓存显示名称映射（无网络请求）。 */
+    var senderNames: Map<String, String> by mutableStateOf(emptyMap())
         private set
     /** 分类筛选（空 = 全部）；持久化在 [WorkspacePreferences]，只过滤显示，不改任何数据。 */
     var filter by mutableStateOf(emptySet<ConversationCategory>())
@@ -534,11 +554,83 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         }
     }
 
+    /**
+     * 单条会话本地标为已读，并尽力发送一次已读回执（若当前会话可构建边界）。
+     */
+    fun markThreadRead(threadId: String) {
+        if (disposed) return
+        val thread = threads.firstOrNull { it.id == threadId } ?: return
+        val cutoff = if (thread.timestamp >= 10_000_000_000L) thread.timestamp / 1_000L else thread.timestamp
+        if (cutoff !in 1L..0xffff_ffffL) return
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { store.markRead(threadId, cutoff) }
+                publishLocal()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w(TAG, "单条已读清零失败：$threadId", failure)
+                return@launch
+            }
+            val candidateRows = if (selectedThread == threadId) {
+                messages
+            } else {
+                withContext(Dispatchers.IO) {
+                    store.messages(threadId, limit = 10).rows.asReversed().map(::chatRow)
+                }
+            }
+            val boundary = selectReadBoundary(threadId, candidateRows) ?: return@launch
+            if (!readReceipts.claim(boundary)) return@launch
+            try {
+                featureCall(
+                    request("notify_conversation_read").put(
+                        "intent",
+                        readReceiptIntent(saved.account, boundary, UUID.randomUUID().toString()),
+                    ),
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w(TAG, "已读回执发送失败：$threadId/${boundary.serverId}", failure)
+            }
+        }
+    }
+
+    /**
+     * 批量将当前可见未读会话本地标为已读。
+     */
+    fun markAllVisibleRead() {
+        if (disposed) return
+        val targets = visibleThreads.mapNotNull { thread ->
+            if (thread.unreadCount <= 0) return@mapNotNull null
+            val cutoff = if (thread.timestamp >= 10_000_000_000L) thread.timestamp / 1_000L else thread.timestamp
+            if (cutoff in 1L..0xffff_ffffL) thread.id to cutoff else null
+        }
+        if (targets.isEmpty()) return
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    targets.forEach { (id, cutoff) -> store.markRead(id, cutoff) }
+                }
+                publishLocal()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w(TAG, "全部已读清零失败", failure)
+            }
+        }
+    }
+
+    fun dismissNotice() {
+        notice = null
+    }
+
     fun updateDraft(text: String) {
         if (disposed) return
         val thread = selectedThread ?: return
         draft = text
         draftCache[thread] = text
+        draftPreviews = draftCache.filterValues { it.isNotBlank() }.toMap()
         synchronized(pendingDrafts) { pendingDrafts[thread] = text }
         draftWrites.trySend(Unit)
     }
@@ -560,17 +652,98 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val session = owner ?: error("连接尚未就绪")
         val lease = nativeGeneration
         check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
-        return wire.withLock {
-            check(ticket == generation && foreground && owner === session) { "连接已切换" }
-            val bound = bindFeatureRequest(input, saved.account, lease)
-            val reply = checked(session, bound, 30_000)
-            check(ticket == generation && foreground && owner === session) { "连接已切换" }
-            if (input.optString("action") == "directory" && reply.optString("kind") == "directory") {
-                val ids = reply.getJSONObject("directory").getJSONArray("identities")
-                val peers = List(ids.length()) { ids.getString(it) }
-                withContext(Dispatchers.IO) { store.rememberPeers(peers) }
+        priorityCalls.incrementAndGet()
+        return try {
+            wire.withLock {
+                check(ticket == generation && foreground && owner === session) { "连接已切换" }
+                val bound = bindFeatureRequest(input, saved.account, lease)
+                val reply = checked(session, bound, 30_000)
+                check(ticket == generation && foreground && owner === session) { "连接已切换" }
+                if (input.optString("action") == "directory" && reply.optString("kind") == "directory") {
+                    val ids = reply.getJSONObject("directory").getJSONArray("identities")
+                    val peers = List(ids.length()) { ids.getString(it) }
+                    withContext(Dispatchers.IO) { store.rememberPeers(peers) }
+                }
+                reply
             }
-            reply
+        } finally {
+            priorityCalls.decrementAndGet()
+        }
+    }
+
+    private fun shouldYieldAvatar(): Boolean =
+        sending ||
+            refreshing ||
+            (state as? InboxState.Connected)?.loading == true ||
+            directoryLoad?.isActive == true ||
+            preferenceLoad?.isActive == true ||
+            priorityCalls.get() > 0
+
+    /**
+     * 低优先级串行头像通道：全应用同一时刻最多 1 个头像网络请求在途，主动礼让发信、
+     * 同步、目录读取与媒体下载。Rust 侧内部已有 8 秒超时，不会触发 30 秒看门狗销毁会话。
+     */
+    suspend fun fetchAvatarBytes(peer: String, room: String? = null): AvatarWireOutcome {
+        if (disposed || !foreground || state !is InboxState.Connected || owner == null || nativeGeneration == 0L) {
+            return AvatarWireOutcome.Transient
+        }
+        return avatarSerial.withLock {
+            var waited = 0
+            while (shouldYieldAvatar()) {
+                currentCoroutineContext().ensureActive()
+                if (disposed || !foreground || state !is InboxState.Connected || owner == null || nativeGeneration == 0L) {
+                    return@withLock AvatarWireOutcome.Transient
+                }
+                if (waited >= 100) return@withLock AvatarWireOutcome.Transient
+                delay(120)
+                waited++
+            }
+            val ticket = generation
+            val session = owner ?: return@withLock AvatarWireOutcome.Transient
+            val lease = nativeGeneration
+            if (disposed || !foreground || state !is InboxState.Connected || lease == 0L) {
+                return@withLock AvatarWireOutcome.Transient
+            }
+            try {
+                wire.withLock {
+                    if (ticket != generation || !foreground || owner !== session || state !is InboxState.Connected || nativeGeneration == 0L) {
+                        return@withLock AvatarWireOutcome.Transient
+                    }
+                    val command = request("avatar_preview")
+                        .put("generation", nativeGeneration)
+                        .put("peer", peer)
+                    if (room != null) command.put("room", room)
+                    val reply = session.call(command, 30_000)
+                    if (ticket != generation || owner !== session) return@withLock AvatarWireOutcome.Transient
+                    val kind = reply.optString("kind")
+                    if (kind == "avatar_preview") {
+                        val avatar = reply.optJSONObject("avatar") ?: return@withLock AvatarWireOutcome.Unavailable
+                        val roomMatches = if (room == null) avatar.isNull("room") else avatar.optString("room") == room
+                        if (avatar.optString("peer") != peer || !roomMatches) {
+                            return@withLock AvatarWireOutcome.Unavailable
+                        }
+                        val encoded = avatar.optString("pixels")
+                        if (encoded.length !in 1..180_000) return@withLock AvatarWireOutcome.Unavailable
+                        val bytes = runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull()
+                            ?: return@withLock AvatarWireOutcome.Unavailable
+                        return@withLock if (bytes.size in 1..131_072) {
+                            AvatarWireOutcome.Pixels(bytes)
+                        } else {
+                            AvatarWireOutcome.Unavailable
+                        }
+                    }
+                    val err = reply.optString("error")
+                    if (err in setOf("busy", "transport_unavailable", "cancelled", "invalid_state")) {
+                        AvatarWireOutcome.Transient
+                    } else {
+                        AvatarWireOutcome.Unavailable
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                AvatarWireOutcome.Transient
+            }
         }
     }
 
@@ -579,22 +752,27 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val session = owner ?: error("连接尚未就绪")
         val thread = selectedThread ?: error("会话已关闭")
         check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
-        return wire.withLock {
-            check(ticket == generation && owner === session && foreground && selectedThread == thread)
-            // Resolve the current stored row: never trust a stale UI attachment after a recall.
-            val stored = withContext(Dispatchers.IO) {
-                store.message(thread, row.id)
-            } ?: error("消息已不在本机")
-            currentCoroutineContext().ensureActive()
-            check(ticket == generation && owner === session && foreground && selectedThread == thread)
-            val kind = mediaKindOf(stored)
-            // 视频要先落成本机临时文件（[MediaReader.Video] 的 close 会删掉它），所以这里也要给缓存目录。
-            val result = MediaReader.read(session, stored, saved.account, kind, app.cacheDir)
-            try {
+        priorityCalls.incrementAndGet()
+        return try {
+            wire.withLock {
+                check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                // Resolve the current stored row: never trust a stale UI attachment after a recall.
+                val stored = withContext(Dispatchers.IO) {
+                    store.message(thread, row.id)
+                } ?: error("消息已不在本机")
                 currentCoroutineContext().ensureActive()
                 check(ticket == generation && owner === session && foreground && selectedThread == thread)
-                result
-            } catch (failure: Throwable) { result.close(); throw failure }
+                val kind = mediaKindOf(stored)
+                // 视频要先落成本机临时文件（[MediaReader.Video] 的 close 会删掉它），所以这里也要给缓存目录。
+                val result = MediaReader.read(session, stored, saved.account, kind, app.cacheDir)
+                try {
+                    currentCoroutineContext().ensureActive()
+                    check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                    result
+                } catch (failure: Throwable) { result.close(); throw failure }
+            }
+        } finally {
+            priorityCalls.decrementAndGet()
         }
     }
 
@@ -607,18 +785,23 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val session = owner ?: return null
         val thread = selectedThread ?: return null
         if (!foreground || state !is InboxState.Connected) return null
-        return wire.withLock {
-            check(ticket == generation && owner === session && foreground && selectedThread == thread)
-            val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) } ?: return@withLock null
-            currentCoroutineContext().ensureActive()
-            try {
-                MediaReader.readThumbnail(session, stored, saved.account)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                Log.w(TAG, "缩略图读取失败：${row.id}", failure)
-                null
+        priorityCalls.incrementAndGet()
+        return try {
+            wire.withLock {
+                check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) } ?: return@withLock null
+                currentCoroutineContext().ensureActive()
+                try {
+                    MediaReader.readThumbnail(session, stored, saved.account)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Log.w(TAG, "缩略图读取失败：${row.id}", failure)
+                    null
+                }
             }
+        } finally {
+            priorityCalls.decrementAndGet()
         }
     }
 
@@ -718,18 +901,23 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val session = owner ?: error("连接尚未就绪")
         val thread = selectedThread ?: error("会话已关闭")
         check(foreground && state is InboxState.Connected)
-        return wire.withLock {
-            check(ticket == generation && owner === session && foreground && selectedThread == thread)
-            val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) }
-                ?: error("消息已不在本机")
-            currentCoroutineContext().ensureActive()
-            check(ticket == generation && owner === session && foreground && selectedThread == thread)
-            val result = MessageFileReader.read(session, stored, saved.account, app.cacheDir, onProgress)
-            try {
+        priorityCalls.incrementAndGet()
+        return try {
+            wire.withLock {
+                check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) }
+                    ?: error("消息已不在本机")
                 currentCoroutineContext().ensureActive()
                 check(ticket == generation && owner === session && foreground && selectedThread == thread)
-                result
-            } catch (failure: Throwable) { result.close(); throw failure }
+                val result = MessageFileReader.read(session, stored, saved.account, app.cacheDir, onProgress)
+                try {
+                    currentCoroutineContext().ensureActive()
+                    check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                    result
+                } catch (failure: Throwable) { result.close(); throw failure }
+            }
+        } finally {
+            priorityCalls.decrementAndGet()
         }
     }
 
@@ -831,57 +1019,111 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val local = withContext(Dispatchers.IO) {
             var windowFull = false
             var oldest: MessageStore.MessagePosition? = null
-            val summaries = ContactDirectoryStore(app, saved.account).use { directory ->
+            var resolvedSenderNames: Map<String, String> = emptyMap()
+            val storedDrafts = store.allDrafts()
+            val summaries: List<Conversation>
+            val rows: List<ChatRow>
+            ContactDirectoryStore(app, saved.account).use { directory ->
                 // 公众号 / 服务号只能靠已缓存联系人资料里的 businessKind 推导，不新增网络请求。
                 kinds = directory.snapshot().rows.mapNotNull { row ->
                     row.profile?.optString("businessKind")?.takeIf { it.isNotEmpty() }?.let { row.id to it }
                 }.toMap()
-                store.conversations().map {
-                Conversation(it.threadID, it.latest.optString("body").replace('\n', ' ').take(80), it.latest.optLong("timestamp"), it.latest.optBoolean("outgoing"),
-                    runCatching { directory.name(it.threadID) }.getOrNull() ?: it.threadID, it.unreadCount)
-            }
-            }
-            val rows = if (thread == null) emptyList() else {
-                val page = store.messages(thread)
-                val stored = if (boundary == null) page.rows else store.messagesThrough(thread, boundary, MESSAGE_WINDOW_LIMIT)
-                oldest = stored.lastOrNull()?.let { MessageStore.MessagePosition(it.optLong("timestamp"), it.getString("id")) }
-                val outbox = store.outbox(thread)
-                val acceptedByServerId = outbox.mapNotNull { entry ->
-                    val serverID = entry.receipt?.optString("serverID")?.takeIf { it.isNotEmpty() }
-                    if (entry.phase == "accepted" && serverID != null) serverID to entry else null
-                }.toMap()
-                val history = stored.map { row ->
-                    val matched = acceptedByServerId[row.getString("id")]
-                    if (matched != null && row.optBoolean("outgoing") && !row.has("operation")) {
-                        val enriched = JSONObject(row.toString())
-                            .put("operation", matched.operationID)
-                            .put("client_id", matched.clientID)
-                        chatRow(enriched)
+                summaries = store.conversations().map {
+                    val latest = it.latest
+                    val outgoing = latest.optBoolean("outgoing")
+                    val hasMention = if (it.unreadCount > 0 && !outgoing) {
+                        val mentions = latest.optJSONArray("mentionIDs")
+                        if (mentions != null) {
+                            (0 until mentions.length()).any { idx ->
+                                val target = mentions.optString(idx)
+                                target == saved.account || target == "@all" || target == "notify@all"
+                            }
+                        } else {
+                            false
+                        }
                     } else {
-                        chatRow(row)
+                        false
                     }
-                }
-                val ids = history.map { it.id }.toSet()
-                val pending = outbox.filter { it.receipt?.optString("serverID") !in ids }.map { entry ->
-                    val serverID = entry.receipt?.optString("serverID")?.takeIf { it.isNotEmpty() }
-                    val payload = if (entry.phase == "accepted" && serverID != null && !entry.payload.has("serverMessageID")) {
-                        JSONObject(entry.payload.toString()).put("serverMessageID", serverID)
+                    val senderId = if (!outgoing && !latest.isNull("groupSenderID")) {
+                        latest.optString("groupSenderID").takeIf { s -> s.isNotBlank() }
                     } else {
-                        entry.payload
+                        null
                     }
-                    ChatRow("outbox:${entry.operationID}", entry.payload.optString("body"), true, entry.createdAt, entry.phase, payload.toString())
+                    val senderName = senderId?.let { id -> runCatching { directory.name(id) }.getOrNull() ?: id }
+                    Conversation(
+                        id = it.threadID,
+                        preview = latest.optString("body").replace('\n', ' ').take(80),
+                        timestamp = latest.optLong("timestamp"),
+                        outgoing = outgoing,
+                        title = runCatching { directory.name(it.threadID) }.getOrNull() ?: it.threadID,
+                        unreadCount = it.unreadCount,
+                        hasMention = hasMention,
+                        latestSenderName = senderName,
+                    )
                 }
-                val combined = (history + pending).sortedWith(compareBy<ChatRow> { it.timestamp }.thenBy { it.id })
-                windowFull = combined.size >= MESSAGE_WINDOW_LIMIT
-                combined.takeLast(MESSAGE_WINDOW_LIMIT)
+                rows = if (thread == null) emptyList() else {
+                    val page = store.messages(thread)
+                    val stored = if (boundary == null) page.rows else store.messagesThrough(thread, boundary, MESSAGE_WINDOW_LIMIT)
+                    oldest = stored.lastOrNull()?.let { MessageStore.MessagePosition(it.optLong("timestamp"), it.getString("id")) }
+                    resolvedSenderNames = stored.mapNotNull { row ->
+                        if (row.isNull("groupSenderID")) null
+                        else row.optString("groupSenderID").takeIf { s -> s.isNotBlank() }
+                    }.distinct().associateWith { senderId ->
+                        runCatching { directory.name(senderId) }.getOrNull() ?: senderId
+                    }
+                    val outbox = store.outbox(thread)
+                    val acceptedByServerId = outbox.mapNotNull { entry ->
+                        val serverID = entry.receipt?.optString("serverID")?.takeIf { it.isNotEmpty() }
+                        if (entry.phase == "accepted" && serverID != null) serverID to entry else null
+                    }.toMap()
+                    val history = stored.map { row ->
+                        val matched = acceptedByServerId[row.getString("id")]
+                        if (matched != null && row.optBoolean("outgoing") && !row.has("operation")) {
+                            val enriched = JSONObject(row.toString())
+                                .put("operation", matched.operationID)
+                                .put("client_id", matched.clientID)
+                            chatRow(enriched)
+                        } else {
+                            chatRow(row)
+                        }
+                    }
+                    val ids = history.map { it.id }.toSet()
+                    val pending = outbox.filter { it.receipt?.optString("serverID") !in ids }.map { entry ->
+                        val serverID = entry.receipt?.optString("serverID")?.takeIf { it.isNotEmpty() }
+                        val payload = if (entry.phase == "accepted" && serverID != null && !entry.payload.has("serverMessageID")) {
+                            JSONObject(entry.payload.toString()).put("serverMessageID", serverID)
+                        } else {
+                            entry.payload
+                        }
+                        ChatRow("outbox:${entry.operationID}", entry.payload.optString("body"), true, entry.createdAt, entry.phase, payload.toString())
+                    }
+                    val combined = (history + pending).sortedWith(compareBy<ChatRow> { it.timestamp }.thenBy { it.id })
+                    windowFull = combined.size >= MESSAGE_WINDOW_LIMIT
+                    combined.takeLast(MESSAGE_WINDOW_LIMIT)
+                }
             }
             val page = thread?.let { store.messages(it) }
-            LocalSnapshot(summaries, rows, thread != null && store.canMessage(thread), oldest,
-                !windowFull && (if (boundary == null) page?.hasOlder == true else more), windowFull, kinds)
+            LocalSnapshot(
+                threads = summaries,
+                rows = rows,
+                allowed = thread != null && store.canMessage(thread),
+                oldest = oldest,
+                more = !windowFull && (if (boundary == null) page?.hasOlder == true else more),
+                windowFull = windowFull,
+                kinds = kinds,
+                drafts = storedDrafts,
+                senderNames = resolvedSenderNames,
+            )
         }
         if (revision == messagesRevision && selection == selectionRevision && selectedThread == thread) {
             threads = local.threads
             messages = local.rows
+            senderNames = local.senderNames
+            val mergedDrafts = local.drafts.toMutableMap()
+            draftCache.forEach { (k, v) ->
+                if (v.isNotBlank()) mergedDrafts[k] = v else mergedDrafts.remove(k)
+            }
+            draftPreviews = mergedDrafts
             olderBoundary = local.oldest
             hasOlder = local.more
             if (local.windowFull) notice = HISTORY_WINDOW_NOTICE
@@ -898,9 +1140,17 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         }
     }
 
-    private data class LocalSnapshot(val threads: List<Conversation>, val rows: List<ChatRow>, val allowed: Boolean,
-        val oldest: MessageStore.MessagePosition?, val more: Boolean, val windowFull: Boolean,
-        val kinds: Map<String, String>)
+    private data class LocalSnapshot(
+        val threads: List<Conversation>,
+        val rows: List<ChatRow>,
+        val allowed: Boolean,
+        val oldest: MessageStore.MessagePosition?,
+        val more: Boolean,
+        val windowFull: Boolean,
+        val kinds: Map<String, String>,
+        val drafts: Map<String, String>,
+        val senderNames: Map<String, String>,
+    )
 
     fun pause() {
         retire()

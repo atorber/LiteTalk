@@ -1,53 +1,62 @@
 package dev.agentwechat.litetalk.workspace
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import dev.agentwechat.litetalk.chat.ChatActionHost
 import dev.agentwechat.litetalk.chat.ActionNotice
 import dev.agentwechat.litetalk.chat.ChatScreen
 import dev.agentwechat.litetalk.chat.ChatRow
 import dev.agentwechat.litetalk.native.MediaNative
+import dev.agentwechat.litetalk.pyui.PyAvatar
+import dev.agentwechat.litetalk.pyui.PyDialog
+import dev.agentwechat.litetalk.pyui.PyDialogSize
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
+import dev.agentwechat.litetalk.pyui.PyFilterPill
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyLargeTitle
+import dev.agentwechat.litetalk.pyui.PyPrimaryButton
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySearchField
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
@@ -73,13 +82,33 @@ internal fun InboxScreen(
     active: Boolean,
     modifier: Modifier = Modifier,
     onSwitchAccount: () -> Unit = {},
+    unreadJumpTick: Int = 0,
 ) {
     var searching by remember(saved.account) { mutableStateOf(false) }
+    var unreadOnly by rememberSaveable(saved.account) { mutableStateOf(false) }
     val state = controller.state
     val selected = controller.selectedThread
     val colors = PyTheme.colors
     val type = PyTheme.type
     val filter = controller.filter
+    val listState = rememberLazyListState()
+    var unreadCursor by remember(saved.account) { mutableIntStateOf(-1) }
+    val totalUnread = controller.threads.sumOf { if (it.unreadCount > 0) it.unreadCount else 0 }
+    val displayThreads = if (unreadOnly) controller.visibleThreads.filter { it.unreadCount > 0 } else controller.visibleThreads
+
+    LaunchedEffect(unreadJumpTick) {
+        if (unreadJumpTick <= 0 || selected != null) return@LaunchedEffect
+        val unreadIndices = displayThreads.indices.filter { displayThreads[it].unreadCount > 0 }
+        if (unreadIndices.isEmpty()) {
+            if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                listState.animateScrollToItem(0)
+            }
+            return@LaunchedEffect
+        }
+        val next = unreadIndices.firstOrNull { it > unreadCursor } ?: unreadIndices.first()
+        unreadCursor = next
+        listState.animateScrollToItem(next)
+    }
 
     // 长按消息的「转发」需要一个目标会话：弹宿主自己的选择框，用一次性 Deferred 把结果交回
     // ChatScreen 的协程（取消/离开页面时协程被取消，finally 里把弹框状态一起清掉）。
@@ -115,6 +144,13 @@ internal fun InboxScreen(
                 searching = false
                 controller.openThread(thread, id)
             },
+            onOpenThread = { thread ->
+                searching = false
+                controller.openThread(thread)
+            },
+            conversations = remember(controller.threads) {
+                controller.threads.map { it.id to it.title }
+            },
             modifier = modifier,
         )
         return
@@ -122,7 +158,30 @@ internal fun InboxScreen(
 
     if (selected != null) {
         Column(modifier.fillMaxSize()) {
-            controller.notice?.let { Text(it, Modifier.padding(12.dp), color = colors.destructive) }
+            controller.notice?.let { noticeText ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.destructive.copy(alpha = 0.08f))
+                        .padding(start = PyDim.pagePadding, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = noticeText,
+                        style = type.footnote,
+                        color = colors.destructive,
+                        modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                    )
+                    IconButton(onClick = controller::dismissNotice) {
+                        Icon(
+                            imageVector = PyIcons.close,
+                            contentDescription = "关闭提示",
+                            tint = colors.destructive,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
             ChatScreen(
                 threadId = selected,
                 title = controller.threads.firstOrNull { it.id == selected }?.title ?: selected,
@@ -146,6 +205,7 @@ internal fun InboxScreen(
                 mediaLease = if (state is InboxState.Connected && active) controller.connectionLease else 0L,
                 actionHost = actionHost,
                 typingEnabled = active,
+                senderNames = controller.senderNames,
             )
         }
         forwardRequest?.let { request ->
@@ -159,13 +219,35 @@ internal fun InboxScreen(
         return
     }
 
-    // 消息标签的根页面：系统返回键不做任何事（不退出应用）。
-    BackHandler { }
+    val headerSubtitle = when (state) {
+        is InboxState.Connected -> if (state.loading) "同步中…" else null
+        is InboxState.Restoring -> "连接中…"
+        is InboxState.Paused -> "已暂停"
+        is InboxState.Failed -> "连接失败"
+        InboxState.Idle -> "准备中…"
+    }
 
     Column(modifier.fillMaxSize()) {
         PyLargeTitle(
             title = "消息",
+            subtitle = headerSubtitle,
             actions = {
+                if (totalUnread > 0) {
+                    IconButton(onClick = controller::markAllVisibleRead) {
+                        Icon(
+                            imageVector = PyIcons.doneAll,
+                            contentDescription = "全部标为已读",
+                            tint = colors.accent,
+                        )
+                    }
+                }
+                IconButton(onClick = { searching = true }) {
+                    Icon(
+                        imageVector = PyIcons.search,
+                        contentDescription = "搜索",
+                        tint = colors.accent,
+                    )
+                }
                 if (state is InboxState.Connected) {
                     IconButton(onClick = { controller.restore() }) {
                         Icon(
@@ -178,37 +260,35 @@ internal fun InboxScreen(
             },
         )
 
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        // 纯展示搜索入口按钮：无底层不可编辑 BasicTextField，避免读屏/键盘焦点冲突。
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = PyDim.pagePadding)
+                .heightIn(min = PyDim.minTouch)
+                .clip(RoundedCornerShape(PyDim.composerCorner))
+                .background(colors.cardBackground)
+                .clickable { searching = true }
+                .semantics {
+                    role = Role.Button
+                    contentDescription = "搜索联系人、群聊、消息"
+                }
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // 只读的搜索入口：点击或提交后进入现有的 MessageSearchScreen（真正的输入在那里）。
-            Box(Modifier.fillMaxWidth()) {
-                PySearchField(
-                    value = "",
-                    onValueChange = {},
-                    placeholder = "搜索联系人、群聊、消息",
-                    modifier = Modifier.fillMaxWidth(),
-                    onSubmit = { searching = true },
-                )
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .clickable { searching = true }
-                        .semantics { contentDescription = "搜索联系人、群聊、消息" },
-                )
-            }
-            Text(saved.account, style = type.subheadline, color = colors.secondaryText)
+            Icon(
+                imageVector = PyIcons.search,
+                contentDescription = null,
+                tint = colors.secondaryText,
+                modifier = Modifier.size(18.dp),
+            )
             Text(
-                "已保存账号 · " + when (state) {
-                    is InboxState.Connected -> if (state.loading) "同步中" else "本次同步完成"
-                    is InboxState.Restoring -> "连接中"
-                    is InboxState.Paused -> "已暂停"
-                    is InboxState.Failed -> "连接失败"
-                    InboxState.Idle -> "准备中"
-                },
-                style = type.footnote,
-                color = colors.tertiaryText,
+                text = "搜索联系人、群聊、消息",
+                style = type.body,
+                color = colors.secondaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
 
@@ -217,18 +297,27 @@ internal fun InboxScreen(
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(top = 4.dp)
+                .padding(top = 8.dp, bottom = 4.dp)
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = PyDim.pagePadding),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            FilterPill(
+            PyFilterPill(
                 label = "全部",
-                selected = filter.isEmpty(),
-                onClick = { controller.clearFilter() },
+                selected = filter.isEmpty() && !unreadOnly,
+                onClick = {
+                    unreadOnly = false
+                    controller.clearFilter()
+                },
+            )
+            PyFilterPill(
+                label = "未读",
+                selected = unreadOnly,
+                badgeCount = totalUnread,
+                onClick = { unreadOnly = !unreadOnly },
             )
             ConversationCategory.values().forEach { category ->
-                FilterPill(
+                PyFilterPill(
                     label = category.label,
                     selected = category in filter,
                     onClick = { controller.toggleFilter(category) },
@@ -243,14 +332,7 @@ internal fun InboxScreen(
 
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (state) {
-                is InboxState.Restoring, InboxState.Idle -> Row(
-                    Modifier.fillMaxWidth().padding(start = PyDim.pagePadding, top = 24.dp, end = PyDim.pagePadding),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CircularProgressIndicator(Modifier.size(24.dp), color = colors.accent)
-                    Text("正在恢复会话并同步消息…", style = type.body, color = colors.secondaryText)
-                }
+                is InboxState.Restoring, InboxState.Idle -> InboxSkeletonList()
                 is InboxState.Paused -> Column(
                     Modifier.fillMaxWidth().padding(start = PyDim.pagePadding, top = 24.dp, end = PyDim.pagePadding),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -280,61 +362,71 @@ internal fun InboxScreen(
                     }
                 }
                 is InboxState.Connected -> {
-                    val threads = controller.visibleThreads
+                    val threads = displayThreads
                     when {
-                        // 列表还没同步下来：维持原有的同步空态。
-                        state.threads.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            // PyEmptyState 自带左右留白（PyDim.pagePadding）。
-                            PyEmptyState(
-                                icon = PyIcons.messages,
-                                title = if (state.loading) "正在同步…" else "暂无可显示的消息。",
-                            )
+                        // 列表还没同步下来：加载中用骨架行，否则维持空态。
+                        state.threads.isEmpty() -> if (state.loading) {
+                            InboxSkeletonList()
+                        } else {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                PyEmptyState(
+                                    icon = PyIcons.messages,
+                                    title = "暂无可显示的消息。",
+                                )
+                            }
                         }
-                        // 有会话但当前分类筛不进任何一条：筛选空态（清掉筛选即恢复）。
+                        // 有会话但当前分类或未读筛选筛不进任何一条：筛选空态。
                         threads.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             PyEmptyState(
                                 icon = PyIcons.messages,
-                                title = "该分类下暂无会话。",
+                                title = if (unreadOnly) "暂无未读会话。" else "该分类下暂无会话。",
                             )
                         }
                         else -> {
-                            // 下拉刷新：复用 controller.refresh()（内部走既有同步循环，不新建请求）；
-                            // 刷新中保留旧列表，失败显示可重试的错误行而不清空。
-                            RefreshFailureRow(
-                                notice = controller.refreshNotice,
-                                onRetry = { controller.refresh() },
-                            )
-                            @OptIn(ExperimentalMaterial3Api::class)
-                            PullToRefreshBox(
-                                isRefreshing = controller.refreshing,
-                                onRefresh = { controller.refresh() },
-                                modifier = Modifier.fillMaxSize(),
-                            ) {
-                                LazyColumn(Modifier.fillMaxSize()) {
-                                    itemsIndexed(threads, key = { _, thread -> thread.id }) { index, thread ->
-                                        val entry = controller.threadPreference(thread.id)
-                                        Column(Modifier.fillMaxWidth()) {
-                                            ConversationRow(
-                                                thread = thread,
-                                                onClick = { controller.openThread(thread.id) },
-                                                pinned = entry?.effectivePinned == true,
-                                                muted = entry?.effectiveMuted == true,
-                                                canPin = entry?.canPin ?: true,
-                                                canMute = entry?.canMute ?: true,
-                                                onTogglePin = {
-                                                    val current = controller.threadPreference(thread.id)
-                                                    val next = !(current?.effectivePinned ?: false)
-                                                    controller.setThreadPreference(thread.id, ThreadPreferenceKind.PIN, next)
-                                                },
-                                                onToggleMute = {
-                                                    val current = controller.threadPreference(thread.id)
-                                                    val next = !(current?.effectiveMuted ?: false)
-                                                    controller.setThreadPreference(thread.id, ThreadPreferenceKind.MUTE, next)
-                                                },
-                                            )
-                                            if (index < threads.lastIndex) {
-                                                // 行间分隔线（0.5dp / separator）：左侧与行内容对齐，右侧贴边。
-                                                PyRowDivider(Modifier.padding(start = PyDim.pagePadding))
+                            // 外层 Column 避免刷新失败行与 PullToRefreshBox 重叠。
+                            Column(Modifier.fillMaxSize()) {
+                                RefreshFailureRow(
+                                    notice = controller.refreshNotice,
+                                    onRetry = { controller.refresh() },
+                                )
+                                @OptIn(ExperimentalMaterial3Api::class)
+                                PullToRefreshBox(
+                                    isRefreshing = controller.refreshing,
+                                    onRefresh = { controller.refresh() },
+                                    modifier = Modifier.fillMaxWidth().weight(1f),
+                                ) {
+                                    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                                        itemsIndexed(threads, key = { _, thread -> thread.id }) { index, thread ->
+                                            val entry = controller.threadPreference(thread.id)
+                                            Column(Modifier.fillMaxWidth()) {
+                                                ConversationRow(
+                                                    thread = thread,
+                                                    onClick = { controller.openThread(thread.id) },
+                                                    pinned = entry?.effectivePinned == true,
+                                                    muted = entry?.effectiveMuted == true,
+                                                    canPin = entry?.canPin ?: true,
+                                                    canMute = entry?.canMute ?: true,
+                                                    draftPreview = controller.draftPreviews[thread.id],
+                                                    onMarkRead = { controller.markThreadRead(thread.id) },
+                                                    onTogglePin = {
+                                                        val current = controller.threadPreference(thread.id)
+                                                        val next = !(current?.effectivePinned ?: false)
+                                                        controller.setThreadPreference(thread.id, ThreadPreferenceKind.PIN, next)
+                                                    },
+                                                    onToggleMute = {
+                                                        val current = controller.threadPreference(thread.id)
+                                                        val next = !(current?.effectiveMuted ?: false)
+                                                        controller.setThreadPreference(thread.id, ThreadPreferenceKind.MUTE, next)
+                                                    },
+                                                )
+                                                if (index < threads.lastIndex) {
+                                                    // 行间分隔线（0.5dp / separator）：左侧与文字首列对齐，右侧贴边。
+                                                    PyRowDivider(
+                                                        Modifier
+                                                            .background(colors.cardBackground)
+                                                            .padding(start = PyDim.pagePadding + PyDim.avatar + PyDim.rowSpacing),
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -345,12 +437,49 @@ internal fun InboxScreen(
                 }
             }
         }
+    }
+}
 
-        PySecondaryButton(
-            text = "切换账号",
-            onClick = onSwitchAccount,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
-        )
+/** 首屏同步时的骨架占位行，避免单调的转圈+文字。 */
+@Composable
+private fun InboxSkeletonList() {
+    val placeholder = PyTheme.colors.separator.copy(alpha = 0.45f)
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        repeat(6) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(PyDim.rowSpacing),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(PyDim.avatar)
+                        .clip(RoundedCornerShape(PyDim.avatar * PyDim.avatarCornerRatio))
+                        .background(placeholder),
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(0.45f)
+                            .height(14.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(placeholder),
+                    )
+                    Box(
+                        Modifier
+                            .fillMaxWidth(0.8f)
+                            .height(12.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(placeholder.copy(alpha = 0.35f)),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -362,8 +491,7 @@ private class ForwardRequest(
 )
 
 /**
- * 转发目标选择框（仅宿主提供「选谁」；请求体与派发由 chat 包的 ChatRequests 完成）。
- * 样式沿用 PyTheme 令牌，不引入新的硬编码色值。
+ * 转发目标选择框（基于 PyDialog，支持搜索过滤 + 头像展示 + 二次确认防误发）。
  */
 @Composable
 private fun ForwardTargetDialog(
@@ -374,112 +502,137 @@ private fun ForwardTargetDialog(
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
-    Dialog(onDismissRequest = onCancel) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(PyDim.cardCorner))
-                .background(colors.cardBackground)
-                .padding(vertical = 12.dp),
-        ) {
-            Text(
-                text = "转发到",
-                style = type.headline,
-                color = colors.primaryText,
-                modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
-            )
-            Text(
-                text = summary,
-                style = type.footnote,
-                color = colors.secondaryText,
-                modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
-            )
-            if (threads.isEmpty()) {
-                Text(
-                    text = "暂无可转发的会话。",
-                    style = type.body,
-                    color = colors.secondaryText,
-                    modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 16.dp),
-                )
-            } else {
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-                    items(threads, key = { it.id }) { thread ->
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { onPick(thread.id) }
-                                .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical + 4.dp),
-                        ) {
-                            Text(thread.title, style = type.body, color = colors.primaryText)
-                            if (thread.preview.isNotEmpty()) {
-                                Text(
-                                    text = thread.preview,
-                                    style = type.footnote,
-                                    color = colors.secondaryText,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        PyRowDivider(Modifier.padding(start = PyDim.pagePadding))
+    var query by remember { mutableStateOf("") }
+    var confirming by remember { mutableStateOf<Conversation?>(null) }
+    val filtered = remember(threads, query) {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) threads
+        else threads.filter { it.title.lowercase().contains(needle) || it.id.lowercase().contains(needle) }
+    }
+
+    PyDialog(
+        title = if (confirming == null) "转发到" else "确认转发",
+        onDismiss = onCancel,
+        size = PyDialogSize.Md,
+        padded = false,
+    ) {
+        val target = confirming
+        if (target != null) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(PyDim.pagePadding),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(PyDim.rowSpacing),
+                ) {
+                    PyAvatar(id = target.id, label = target.title, size = 40.dp)
+                    Column(Modifier.weight(1f)) {
+                        Text(target.title, style = type.headline, color = colors.primaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("发送给此会话", style = type.caption, color = colors.secondaryText)
                     }
                 }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(PyDim.smallCorner))
+                        .background(colors.groupedBackground)
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = summary,
+                        style = type.footnote,
+                        color = colors.secondaryText,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PySecondaryButton(
+                        text = "重选",
+                        onClick = { confirming = null },
+                        modifier = Modifier.weight(1f),
+                    )
+                    PyPrimaryButton(
+                        text = "发送",
+                        onClick = { onPick(target.id) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
-            Text(
-                text = "取消",
-                style = type.body,
-                color = colors.accent,
-                modifier = Modifier
-                    .align(Alignment.End)
-                    .clickable(onClick = onCancel)
-                    .padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
-            )
+        } else {
+            Column(Modifier.fillMaxWidth()) {
+                Text(
+                    text = summary,
+                    style = type.footnote,
+                    color = colors.secondaryText,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
+                )
+                PySearchField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = "搜索会话",
+                    modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
+                )
+                if (filtered.isEmpty()) {
+                    Text(
+                        text = if (threads.isEmpty()) "暂无可转发的会话。" else "没有匹配的会话。",
+                        style = type.body,
+                        color = colors.secondaryText,
+                        modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 16.dp),
+                    )
+                } else {
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                        items(filtered, key = { it.id }) { thread ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { confirming = thread }
+                                    .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical + 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(PyDim.rowSpacing),
+                            ) {
+                                PyAvatar(id = thread.id, label = thread.title, size = 36.dp)
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        thread.title,
+                                        style = type.body,
+                                        color = colors.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (thread.preview.isNotEmpty()) {
+                                        Text(
+                                            text = thread.preview,
+                                            style = type.footnote,
+                                            color = colors.secondaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            PyRowDivider(Modifier.padding(start = PyDim.pagePadding + 36.dp + PyDim.rowSpacing))
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                PySecondaryButton(
+                    text = "取消",
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
+                )
+            }
         }
-    }
-}
-
-/**
- * 筛选胶囊（对齐 client-ui conversation-filter-bar 的 aria-pressed 多选语义：
- * Compose 的 [Modifier.toggleable] 会把 [Role.Checkbox] 状态映射到 selected 语义）。
- * 颜色全部取 [PyTheme.colors]（选中态用 accent 派生的浅色底，与 PyComponents 的
- * 做法 `tint.copy(alpha = 0.14f)` 一致），不引入任何新的硬编码色值。
- */
-@Composable
-private fun FilterPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = PyTheme.colors
-    val shape = RoundedCornerShape(percent = 50)
-    Row(
-        modifier
-            .clip(shape)
-            .background(
-                if (selected) colors.accent.copy(alpha = 0.14f) else colors.cardBackground,
-            )
-            .border(1.dp, if (selected) colors.accent else colors.separator, shape)
-            .toggleable(
-                value = selected,
-                role = Role.Checkbox,
-                onValueChange = { onClick() },
-            )
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        if (selected) {
-            Icon(
-                imageVector = PyIcons.check,
-                contentDescription = null,
-                tint = colors.accent,
-                modifier = Modifier.size(14.dp),
-            )
-        }
-        Text(
-            text = label,
-            style = PyTheme.type.footnote,
-            color = if (selected) colors.accent else colors.secondaryText,
-        )
     }
 }
 
@@ -499,7 +652,7 @@ private fun RefreshFailureRow(
     Row(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
+            .padding(start = PyDim.pagePadding, end = 4.dp, top = 4.dp, bottom = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -515,13 +668,19 @@ private fun RefreshFailureRow(
             color = colors.destructive,
             modifier = Modifier.weight(1f),
         )
-        Text(
-            text = "重试",
-            style = type.footnote,
-            color = colors.accent,
+        Box(
             modifier = Modifier
+                .heightIn(min = PyDim.minTouch)
+                .clip(RoundedCornerShape(percent = 50))
                 .clickable(onClick = onRetry)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        )
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "重试",
+                style = type.footnote,
+                color = colors.accent,
+            )
+        }
     }
 }

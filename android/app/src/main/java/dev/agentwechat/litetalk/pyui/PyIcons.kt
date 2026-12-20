@@ -2,29 +2,42 @@ package dev.agentwechat.litetalk.pyui
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBackIos
+import androidx.compose.material.icons.automirrored.filled.Forward
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LocalOffer
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.ui.graphics.vector.ImageVector
 
@@ -115,4 +128,47 @@ internal object PyIcons {
 
     /** `trash`（删除） */
     val delete: ImageVector = Icons.Filled.Delete
+
+    /** 微信风格朋友圈光圈 */
+    val momentsAperture: ImageVector
+        get() = PyMomentsAperture
+
+    /** 转发 */
+    val forward: ImageVector = Icons.AutoMirrored.Filled.Forward
+
+    /** 回复 / 引用 */
+    val reply: ImageVector = Icons.AutoMirrored.Filled.Reply
+
+    /** 复制 */
+    val copy: ImageVector = Icons.Filled.ContentCopy
+
+    /** 撤回 / 撤销 */
+    val undo: ImageVector = Icons.AutoMirrored.Filled.Undo
+
+    /** 多选 */
+    val select: ImageVector = Icons.Filled.SelectAll
+
+    /** 位置 */
+    val location: ImageVector = Icons.Filled.Place
+
+    /** 链接 */
+    val link: ImageVector = Icons.Filled.Link
+
+    /** 音乐 */
+    val music: ImageVector = Icons.Filled.MusicNote
+
+    /** 视频 */
+    val video: ImageVector = Icons.Filled.Videocam
+
+    /** 通话 */
+    val call: ImageVector = Icons.Filled.Call
+
+    /** 红包 / 转账 / 支付 */
+    val payment: ImageVector = Icons.Filled.AccountBalanceWallet
+
+    /** 向下箭头 */
+    val arrowDown: ImageVector = Icons.Filled.KeyboardArrowDown
+
+    /** 全部已读 */
+    val doneAll: ImageVector = Icons.Filled.DoneAll
 }

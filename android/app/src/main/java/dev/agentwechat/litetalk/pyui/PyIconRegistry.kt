@@ -8,13 +8,21 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FormatQuote
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -36,7 +44,7 @@ import androidx.compose.ui.unit.dp
 private const val PyMomentsAperturePath =
     "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM14.08 8.4l5.17 8.95M9.92 8.4h10.33M7.84 12l5.17-8.95M9.92 15.6l-5.17-8.95M14.08 15.6H3.75M16.16 12l-5.17 8.95"
 
-private val PyMomentsAperture: ImageVector by lazy {
+internal val PyMomentsAperture: ImageVector by lazy {
     ImageVector.Builder(
         name = "PyMomentsAperture",
         defaultWidth = 24.dp,
@@ -109,6 +117,15 @@ internal object PyIconRegistry {
         "chevronLeft" to Icons.AutoMirrored.Filled.KeyboardArrowLeft,
         "reply" to Icons.AutoMirrored.Filled.Reply,
         "send" to Icons.AutoMirrored.Filled.Send,
+        // —— 富内容与快捷操作语义图标 ——
+        "location" to Icons.Filled.Place,
+        "link" to Icons.Filled.Link,
+        "music" to Icons.Filled.MusicNote,
+        "video" to Icons.Filled.Videocam,
+        "call" to Icons.Filled.Call,
+        "payment" to Icons.Filled.AccountBalanceWallet,
+        "arrowDown" to Icons.Filled.KeyboardArrowDown,
+        "doneAll" to Icons.Filled.DoneAll,
     )
 
     /** 未命中时的默认图标（client-ui 回退到 `chat`）。 */

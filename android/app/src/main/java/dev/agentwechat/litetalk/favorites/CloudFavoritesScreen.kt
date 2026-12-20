@@ -7,7 +7,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,11 +26,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,8 +54,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.agentwechat.litetalk.pyui.PyDialog
+import dev.agentwechat.litetalk.pyui.PyDialogSize
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
+import dev.agentwechat.litetalk.pyui.PyFilterPill
 import dev.agentwechat.litetalk.pyui.PyGroupedCard
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyInlineTopBar
@@ -130,11 +135,13 @@ internal fun CloudFavoritesScreen(
     // 标签根页面（列表）不拦截系统返回；只有推入的二级状态（详情 / 新建表单）才返回上一层。
     if (onBack != null || creating || state.selectedId != null) BackHandler(onBack = ::back)
     if (confirmingDelete) {
-        AlertDialog(
-            onDismissRequest = { if (!state.busy) confirmingDelete = false },
-            title = { Text("删除此收藏？") },
-            text = { Text("将从云端删除「${state.detail?.title?.ifBlank { "收藏 ${state.selectedId}" }}」。此操作不可撤销。") },
-            confirmButton = {
+        PyDialog(
+            onDismiss = { if (!state.busy) confirmingDelete = false },
+            title = "删除此收藏？",
+            size = PyDialogSize.Sm,
+            closeDisabled = state.busy,
+            actions = {
+                TextButton(onClick = { confirmingDelete = false }, enabled = !state.busy) { Text("取消") }
                 TextButton(
                     onClick = {
                         confirmingDelete = false
@@ -149,8 +156,13 @@ internal fun CloudFavoritesScreen(
                     enabled = !state.busy,
                 ) { Text("删除", color = PyTheme.colors.destructive) }
             },
-            dismissButton = { TextButton(onClick = { confirmingDelete = false }, enabled = !state.busy) { Text("取消") } },
-        )
+        ) {
+            Text(
+                text = "将从云端删除「${state.detail?.title?.ifBlank { "收藏 ${state.selectedId}" }}」。此操作不可撤销。",
+                style = PyTheme.type.body,
+                color = PyTheme.colors.secondaryText,
+            )
+        }
     }
 
     val colors = PyTheme.colors
@@ -165,7 +177,31 @@ internal fun CloudFavoritesScreen(
     }
     Column(modifier.fillMaxSize()) {
         if (selectedId == null && !creating) {
-            PyLargeTitle(title = "云端收藏", subtitle = account)
+            PyLargeTitle(
+                title = "收藏",
+                actions = {
+                    IconButton(
+                        enabled = !state.busy && !creator.busy,
+                        onClick = { creating = !creating },
+                    ) {
+                        Icon(
+                            imageVector = PyIcons.add,
+                            contentDescription = "新建文字收藏",
+                            tint = if (!state.busy && !creator.busy) colors.accent else colors.tertiaryText,
+                        )
+                    }
+                    IconButton(
+                        enabled = !state.busy,
+                        onClick = { state.refresh(scope) { latestCall(it) } },
+                    ) {
+                        Icon(
+                            imageVector = PyIcons.refresh,
+                            contentDescription = "刷新",
+                            tint = if (!state.busy) colors.accent else colors.tertiaryText,
+                        )
+                    }
+                },
+            )
         } else {
             PyInlineTopBar(title = if (selectedId != null) "收藏详情" else "新建文字收藏", onBack = ::back)
         }
@@ -404,24 +440,6 @@ internal fun CloudFavoritesScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 16.dp),
                 ) {
-                    item {
-                        Text(
-                            "支持读取、新建纯文字收藏，以及在详情页修改文字、编辑标签与删除；笔记编辑与收藏内媒体下载/播放尚未移植。",
-                            style = type.footnote,
-                            color = colors.secondaryText,
-                            modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
-                        )
-                    }
-                    item {
-                        PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
-                            FavoriteActionRow(
-                                title = if (creating) "收起新建表单" else "新建文字收藏",
-                                onClick = { creating = !creating },
-                                enabled = !state.busy && !creator.busy,
-                                icon = if (creating) PyIcons.close else PyIcons.compose,
-                            )
-                        }
-                    }
                     if (state.busy) {
                         item {
                             PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp)) {
@@ -481,14 +499,36 @@ internal fun CloudFavoritesScreen(
                         PySearchField(
                             value = query,
                             onValueChange = { query = it },
-                            placeholder = "搜索已读取的标题、摘要、类型与标签",
+                            placeholder = "搜索标题、摘要、类型或标签",
                             modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
                         )
                     }
-                    item {
-                        Column(Modifier.padding(horizontal = PyDim.pagePadding), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            PySearchField(value = tag, onValueChange = { tag = it }, placeholder = "精确标签筛选")
-                            Text("精确标签筛选（未读取标签的条目不匹配）", style = type.footnote, color = colors.secondaryText)
+                    if (tag.isNotBlank()) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .padding(horizontal = PyDim.pagePadding, vertical = 2.dp)
+                                    .clip(RoundedCornerShape(percent = 50))
+                                    .background(colors.accent.copy(alpha = 0.14f))
+                                    .clickable { tag = "" }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "标签：$tag",
+                                    style = type.footnote,
+                                    color = colors.accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    imageVector = PyIcons.close,
+                                    contentDescription = "清除标签筛选",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                         }
                     }
                     item {
@@ -497,8 +537,20 @@ internal fun CloudFavoritesScreen(
                             Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            FilterChip(selectedType == null, { selectedType = null }, label = { Text("全部类型") })
-                            types.forEach { type -> FilterChip(selectedType == type, { selectedType = type }, label = { Text(favoriteTypeTitle(type)) }) }
+                            PyFilterPill(
+                                label = "全部类型",
+                                selected = selectedType == null,
+                                onClick = { selectedType = null },
+                                role = androidx.compose.ui.semantics.Role.RadioButton,
+                            )
+                            types.forEach { type ->
+                                PyFilterPill(
+                                    label = favoriteTypeTitle(type),
+                                    selected = selectedType == type,
+                                    onClick = { selectedType = type },
+                                    role = androidx.compose.ui.semantics.Role.RadioButton,
+                                )
+                            }
                         }
                     }
                     item {
@@ -521,8 +573,10 @@ internal fun CloudFavoritesScreen(
                         FavoriteCardRow(
                             title = row.title.ifBlank { row.typeTitle },
                             preview = row.preview,
-                            meta = "${row.typeTitle} · #${row.id} · ${favoriteDate(row.date ?: row.updated)}",
-                            tags = row.tags?.takeIf { it.isNotEmpty() }?.joinToString(" · "),
+                            meta = "${row.typeTitle} · ${favoriteDate(row.date ?: row.updated)}",
+                            typeIcon = favoriteTypeIcon(row.type),
+                            rawTags = row.tags?.takeIf { it.isNotEmpty() },
+                            onTagClick = { clicked -> tag = if (tag == clicked) "" else clicked },
                             isFirst = index == 0,
                             isLast = index == visible.lastIndex,
                             modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -623,13 +677,16 @@ private fun FavoriteActionRow(
     }
 }
 
-/** 收藏列表的一行：整张卡片视觉连续（首行上圆角、末行下圆角），行间 [PyRowDivider]。 */
+/** 收藏列表的一行：左侧类型图标徽标 + 标题摘要 + 可点选 `#标签` 芯片，行间 [PyRowDivider]。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FavoriteCardRow(
     title: String,
     preview: String,
     meta: String,
-    tags: String?,
+    typeIcon: ImageVector,
+    rawTags: List<String>?,
+    onTagClick: (String) -> Unit,
     isFirst: Boolean,
     isLast: Boolean,
     modifier: Modifier = Modifier,
@@ -644,20 +701,74 @@ private fun FavoriteCardRow(
         bottomEnd = if (isLast) PyDim.cardCorner else 0.dp,
     )
     Column(modifier.fillMaxWidth().clip(shape).background(colors.cardBackground)) {
-        Column(
+        Row(
             Modifier
                 .fillMaxWidth()
                 .clickable(onClick = onClick)
-                .padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+                .padding(horizontal = PyDim.pagePadding, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(PyDim.rowSpacing),
+            verticalAlignment = Alignment.Top,
         ) {
-            Text(title, style = type.headline, color = colors.primaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (preview.isNotBlank()) Text(preview, style = type.subheadline, color = colors.primaryText, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            Text(meta, style = type.caption, color = colors.secondaryText)
-            tags?.let { Text(it, style = type.footnote, color = colors.secondaryText) }
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(colors.accent.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = typeIcon,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Column(
+                Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(title, style = type.headline, color = colors.primaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (preview.isNotBlank()) {
+                    Text(preview, style = type.subheadline, color = colors.secondaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                Text(meta, style = type.caption, color = colors.tertiaryText)
+                if (!rawTags.isNullOrEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        rawTags.forEach { tagText ->
+                            Text(
+                                text = "#$tagText",
+                                style = type.caption2,
+                                color = colors.accent,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(percent = 50))
+                                    .background(colors.accent.copy(alpha = 0.10f))
+                                    .clickable { onTagClick(tagText) }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
+            }
         }
-        if (!isLast) PyRowDivider()
+        if (!isLast) PyRowDivider(Modifier.padding(start = PyDim.pagePadding + 40.dp + PyDim.rowSpacing))
     }
+}
+
+private fun favoriteTypeIcon(type: Int): ImageVector = when (type) {
+    2 -> PyIcons.image
+    3 -> PyIcons.voice
+    4, 16, 20, 21 -> PyIcons.video
+    5, 19, 24 -> PyIcons.link
+    6 -> PyIcons.location
+    7, 32, 33 -> PyIcons.music
+    8 -> PyIcons.file
+    13, 17 -> PyIcons.contacts
+    14 -> PyIcons.messages
+    else -> PyIcons.favorites
 }
 
 private fun favoriteDate(seconds: Long): String = if (seconds > 0) DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(seconds * 1000)) else "日期未知"

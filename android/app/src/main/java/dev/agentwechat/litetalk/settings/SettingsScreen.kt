@@ -7,8 +7,10 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -33,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -49,6 +53,7 @@ import dev.agentwechat.litetalk.pyui.PyInlineTopBar
 import dev.agentwechat.litetalk.pyui.PyLargeTitle
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySectionHeader
+import dev.agentwechat.litetalk.pyui.PySegmentedControl
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.workspace.RouteStore
 import dev.agentwechat.litetalk.workspace.SavedAccount
@@ -66,6 +71,7 @@ internal fun SettingsScreen(
     modifier: Modifier = Modifier,
     onSelectAccount: ((SavedAccount) -> Unit)? = null,
     account: String? = null,
+    footer: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val preferences = rememberAppPreferences()
@@ -108,27 +114,47 @@ internal fun SettingsScreen(
         }
         Column(Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding)) {
             SettingsSection("外观", footer = "跟随系统会随设备的深浅色设置切换。") {
-                Column(Modifier.selectableGroup()) {
-                    AppAppearance.entries.forEachIndexed { index, option ->
-                        if (index > 0) PyRowDivider()
-                        ChoiceRow(option.title, value.appearance == option) { preferences.setAppearance(option) }
-                    }
-                }
-            }
-            SettingsSection("字号", footer = "以系统字号为基础调整，应用于这台设备。") {
-                Column(Modifier.selectableGroup()) {
-                    AppTextSize.entries.forEachIndexed { index, option ->
-                        if (index > 0) PyRowDivider()
-                        ChoiceRow(option.title, value.textSize == option) { preferences.setTextSize(option) }
-                    }
-                }
-                PyRowDivider()
-                Text(
-                    "周末见，记得带上好心情。",
-                    style = type.body,
-                    color = colors.primaryText,
-                    modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                PySegmentedControl(
+                    options = AppAppearance.entries.map { it.title },
+                    selectedIndex = AppAppearance.entries.indexOf(value.appearance).coerceAtLeast(0),
+                    onSelect = { preferences.setAppearance(AppAppearance.entries[it]) },
+                    modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
                 )
+            }
+            SettingsSection("字号", footer = "以系统字号为基础调整，实时应用于所有页面。") {
+                PySegmentedControl(
+                    options = AppTextSize.entries.map { it.title },
+                    selectedIndex = AppTextSize.entries.indexOf(value.textSize).coerceAtLeast(0),
+                    onSelect = { preferences.setTextSize(AppTextSize.entries[it]) },
+                    modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
+                )
+                PyRowDivider()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.chatCanvas)
+                        .padding(horizontal = PyDim.pagePadding, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Start)
+                            .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 14.dp, bottomEnd = 14.dp, bottomStart = 14.dp))
+                            .background(colors.incomingBubble)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("周末见，记得带上好心情。", style = type.body, color = colors.onIncomingBubble)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 4.dp, bottomEnd = 14.dp, bottomStart = 14.dp))
+                            .background(colors.outgoingBubble)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("好呀，到时候见！", style = type.body, color = colors.onOutgoingBubble)
+                    }
+                }
             }
             SettingsSection("账号与授权", footer = "本机保存状态不代表账号当前在线。可在账号连接页面查看连接结果。") {
                 Row(
@@ -219,6 +245,10 @@ internal fun SettingsScreen(
                     Text("小而美", style = type.body, color = colors.primaryText)
                     Text("版本 ${BuildConfig.VERSION_NAME}", style = type.footnote, color = colors.secondaryText)
                 }
+            }
+            if (footer != null) {
+                Spacer(Modifier.height(16.dp))
+                footer()
             }
             Spacer(Modifier.height(24.dp))
         }

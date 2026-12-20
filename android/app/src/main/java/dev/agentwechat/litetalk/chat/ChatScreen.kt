@@ -3,26 +3,36 @@ package dev.agentwechat.litetalk.chat
 import android.graphics.Bitmap
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -35,24 +45,38 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import dev.agentwechat.litetalk.native.MediaReader
 import dev.agentwechat.litetalk.native.MessageFileReader
+import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
 import dev.agentwechat.litetalk.pyui.PyIcons
@@ -60,6 +84,8 @@ import dev.agentwechat.litetalk.pyui.PyInlineTopBar
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.accentContentColor
+import dev.agentwechat.litetalk.pyui.tokenWhite
+import dev.agentwechat.litetalk.workspace.conversationPeerFamily
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -108,6 +134,7 @@ internal fun ChatScreen(
     readVideo: (suspend (ChatRow) -> MediaReader.Result)? = null,
     readThumbnail: (suspend (ChatRow) -> Bitmap?)? = null,
     readFileWithProgress: (suspend (ChatRow, (Float) -> Unit) -> MessageFileReader.Result)? = null,
+    senderNames: Map<String, String> = emptyMap(),
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -184,30 +211,53 @@ internal fun ChatScreen(
     val selecting = selection != null
     // 待发引用（网页端 PendingQuote）：发送成功后清空，取消时丢弃。
     var pendingQuote by remember(threadId) { mutableStateOf<QuoteTarget?>(null) }
+    val composerFocus = remember(threadId) { FocusRequester() }
+    LaunchedEffect(pendingQuote) {
+        if (pendingQuote != null) {
+            runCatching { composerFocus.requestFocus() }
+        }
+    }
     // 长按菜单当前指向的消息；菜单随会话切换自动关闭。
     var sheetRowID by remember(threadId) { mutableStateOf<String?>(null) }
     // 引用条跳转用的定位目标；与外部 targetMessageId 共用同一套定位逻辑。
     var quotedJumpID by remember(threadId) { mutableStateOf<String?>(null) }
     val locateID = quotedJumpID ?: targetMessageId
+    // 跳转定位后的短暂脉冲高亮（1.5s 后自动消退）。
+    var highlightedID by remember(threadId) { mutableStateOf<String?>(null) }
+    // 不在底部时累计新到的消息条数，供「↓ N 条新消息」浮标展示。
+    var unseenNewCount by remember(threadId) { mutableIntStateOf(0) }
+    var lastSeenCount by remember(threadId) { mutableIntStateOf(messages.size) }
     // 即时反馈（复制/撤回/收藏结果），2.5s 后自动消失；不确定态保留到下一次操作。
     var notice by remember(threadId) { mutableStateOf<String?>(null) }
+    val persistentNotice = notice?.let { it.contains("待确认") || it.contains("结果未知") } == true
     LaunchedEffect(notice) {
         val text = notice ?: return@LaunchedEffect
         if (text.contains("待确认") || text.contains("结果未知")) return@LaunchedEffect
         delay(NOTICE_MILLIS)
         notice = null
     }
-
-    LaunchedEffect(threadId, latestId) {
+    LaunchedEffect(nearLatest) {
+        if (nearLatest) unseenNewCount = 0
+    }
+    LaunchedEffect(threadId, messages.size, latestId) {
+        val delta = messages.size - lastSeenCount
+        lastSeenCount = messages.size
+        if (delta > 0 && !nearLatest && !selecting && locateID == null) {
+            unseenNewCount += delta
+        }
         // 多选态下不做自动定位，避免把用户正在挑选的时间线拽走。
         if (latestId != null && nearLatest && !selecting && locateID == null) listState.scrollToItem(0)
     }
     LaunchedEffect(threadId, locateID, reversedMessages.any { it.id == locateID }) {
-        val index = reversedMessages.indexOfFirst { it.id == locateID }
+        val target = locateID ?: return@LaunchedEffect
+        val index = reversedMessages.indexOfFirst { it.id == target }
         if (index >= 0) {
             listState.scrollToItem(index)
+            highlightedID = target
             // 引用条的跳转是一次性定位：滚完就释放，恢复「回到最新」的自动跟随。
             if (quotedJumpID != null) quotedJumpID = null
+            delay(HIGHLIGHT_MILLIS)
+            if (highlightedID == target) highlightedID = null
         }
     }
 
@@ -272,6 +322,11 @@ internal fun ChatScreen(
     BackHandler(onBack = onBack)
 
     val threadTitle = title.ifBlank { threadId }
+    val isGroupThread = remember(threadId) { conversationPeerFamily(threadId) == 2 }
+    val selectableIds = remember(messages) {
+        messages.filter { MessageActionRules.canSelect(it).enabled }.map { it.id }
+    }
+    val allSelected = selectableIds.isNotEmpty() && selectableIds.all { selection?.contains(it) == true }
     val selectedRows = selection.rows(messages)
     val selectionCanForward = actionHost != null && selectedRows.isNotEmpty() &&
         selectedRows.all {
@@ -280,7 +335,10 @@ internal fun ChatScreen(
     val selectionCanFavorite = selectedRows.isNotEmpty() &&
         actionHost != null &&
         selectedRows.all { MessageActionRules.canFavorite(it, threadId).enabled }
-    val selectionCanCopy = selectedRows.any { MessageActionRules.canCopy(it).enabled }
+    val copyableSelected = selectedRows.filter { MessageActionRules.canCopy(it).enabled }
+    val selectionCanCopy = copyableSelected.isNotEmpty()
+    val haptic = LocalHapticFeedback.current
+    val canSwipeQuote = actionHost?.sendQuote != null
 
     /** 转发：选目标 → 纯函数生成请求体 → 经宿主 call 派发；结果按回执词提示。 */
     fun forwardRows(rows: List<ChatRow>) {
@@ -308,43 +366,47 @@ internal fun ChatScreen(
     }
 
     Column(modifier.fillMaxSize().background(colors.chatCanvas).imePadding()) {
-        // PyInlineTopBar 自带左右 4dp 与 44dp 返回点击区，调用方不再加横向留白。
+        // PyInlineTopBar 自带左右 4dp 与 44dp 返回点击区；多选操作栏移到底部替代输入框。
         if (selecting) {
             PyInlineTopBar(
                 title = "已选择 ${selection?.count ?: 0} 条",
                 onBack = { selection = null },
                 actions = {
-                    SelectionTopBarActions(
-                        canForward = selectionCanForward,
-                        canFavorite = selectionCanFavorite,
-                        canCopy = selectionCanCopy,
-                        onForward = { if (selectionCanForward) forwardRows(selectedRows) },
-                        onFavorite = {
-                            val rows = selectedRows
-                            actionHost?.let { host ->
-                                if (selectionCanFavorite) {
-                                    scope.launch {
-                                        val outcomes = rows.map { runFavorite(host, threadId, it) }
-                                        selection = null
-                                        notice = favoriteSummary(outcomes)
+                    if (selectableIds.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = PyDim.minTouch)
+                                .clip(RoundedCornerShape(percent = 50))
+                                .clickable {
+                                    selection = if (allSelected) {
+                                        null
+                                    } else {
+                                        MessageSelection(threadId, selectableIds.take(MAX_SELECTED_MESSAGES))
                                     }
                                 }
-                            }
-                        },
-                        onCopy = {
-                            val text = selectedRows.filter { MessageActionRules.canCopy(it).enabled }
-                                .map { it.body }
-                            if (text.isNotEmpty()) {
-                                clipboard.setText(AnnotatedString(text.joinToString("\n")))
-                                notice = "已复制 ${text.size} 条消息"
-                            }
-                        },
-                        onCancel = { selection = null },
-                    )
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (allSelected) "清空" else "全选",
+                                style = PyTheme.type.subheadline,
+                                color = colors.accent,
+                            )
+                        }
+                    }
                 },
             )
         } else {
-            PyInlineTopBar(title = threadTitle, onBack = onBack)
+            PyInlineTopBar(
+                title = threadTitle,
+                subtitle = if (isGroupThread) "群聊" else null,
+                onBack = onBack,
+                onTitleClick = {
+                    if (messages.isNotEmpty()) {
+                        scope.launch { listState.animateScrollToItem(0) }
+                    }
+                },
+            )
         }
         PyRowDivider()
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -353,78 +415,161 @@ internal fun ChatScreen(
                 reverseLayout = true,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(PyDim.messageSpacing),
+                verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
                 itemsIndexed(reversedMessages, key = { _, item -> "message:${item.id}" }) { index, message ->
                     val selected = selection?.contains(message.id) == true
                     val selectable = MessageActionRules.canSelect(message).enabled
+                    val noticeRow = remember(message.body, message.payload) { isCenteredNotice(message) }
+                    val isMedia = remember(message.payload) { hasPreviewAttachment(message) }
+                    val isFile = remember(message.payload) { hasFileAttachment(message) }
+                    val canQuickQuote = !selecting && !noticeRow && canSwipeQuote &&
+                        MessageActionRules.canReply(message, threadId, actionHost?.account).enabled
+                    val highlighted = message.id == highlightedID || (highlightedID == null && message.id == locateID)
+                    val older = reversedMessages.getOrNull(index + 1)
+                    val newer = reversedMessages.getOrNull(index - 1)
+                    val showDay = needsDaySeparator(older?.timestamp, message.timestamp)
+                    val isClusterStart = showDay || noticeRow || !sameCluster(older, message)
+                    val isClusterEnd = noticeRow || !sameCluster(message, newer)
+                    val topGap = when {
+                        showDay -> 0.dp
+                        noticeRow -> 10.dp
+                        isClusterStart -> 12.dp
+                        else -> 3.dp
+                    }
+                    val quoteTargetID = remember(message.payload) { quoteTargetIdOf(message) }
+                    val canJumpQuote = !selecting && quoteTargetID != null && messages.any { it.id == quoteTargetID }
+                    val senderId = if (isGroupThread && !message.outgoing && !noticeRow) {
+                        remember(message.payload) { messageSenderID(message) } ?: threadId
+                    } else null
+                    val senderLabel = senderId?.let { senderNames[it] ?: it }
+
                     Column(Modifier.fillMaxWidth()) {
-                        // 时间线最旧一条必显示；其余在与「更早一条」不在同一自然日时显示。
-                        val older = reversedMessages.getOrNull(index + 1)
-                        if (needsDaySeparator(older?.timestamp, message.timestamp)) {
-                            DaySeparator(message.timestamp)
+                        if (showDay) {
+                            DaySeparator(message.timestamp, Modifier.padding(top = 12.dp, bottom = 10.dp))
                         }
-                        if (message.id == locateID) {
-                            Text(
-                                text = "搜索定位",
-                                style = PyTheme.type.caption,
-                                color = colors.accent,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
-                            )
-                        }
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = if (message.outgoing) Alignment.End else Alignment.Start,
-                        ) {
-                            MessageBubble(
-                                message = message,
-                                selected = selected,
-                                onClick = {
-                                    if (selecting && selectable) {
-                                        selection = selection.toggle(threadId, message.id)
-                                    }
-                                },
-                                onLongClick = {
-                                    // 多选态下不再弹长按菜单，避免与点选冲突。
-                                    if (!selecting) sheetRowID = message.id
-                                },
-                            )
-                            // 多选态下隐藏行内动作，让点选区域保持干净。
-                            if (!selecting && message.outgoing && message.id.startsWith("outbox:")) {
-                                if (message.delivery == "not_submitted" || message.delivery == "rejected") {
-                                    MessageAction(text = "恢复为草稿", onClick = { onRestoreDraft(message) })
-                                } else if (message.delivery == "needs_review") {
-                                    Text(
-                                        text = "发送结果待确认，请先核对聊天记录，不要重试。",
-                                        style = PyTheme.type.footnote,
-                                        color = colors.secondaryText,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                        if (noticeRow) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = topGap),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                SystemNoticePill(
+                                    message = message,
+                                    onLongClick = { if (!selecting) sheetRowID = message.id },
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = topGap)
+                                    .then(
+                                        if (selecting && selectable) {
+                                            Modifier.clickable {
+                                                selection = selection.toggle(threadId, message.id)
+                                            }
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .then(
+                                        if (highlighted) {
+                                            Modifier
+                                                .clip(RoundedCornerShape(PyDim.bubbleCorner))
+                                                .background(colors.accent.copy(alpha = 0.14f))
+                                                .padding(vertical = 4.dp)
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                if (selecting) {
+                                    SelectionCheckCircle(
+                                        selected = selected,
+                                        enabled = selectable,
+                                        modifier = Modifier.padding(top = 10.dp, end = 10.dp),
                                     )
                                 }
-                            }
-                            val media = remember(message.payload) {
-                                hasPreviewAttachment(message)
-                            }
-                            if (!selecting && media && readMedia != null) {
-                                MessageAction(
-                                    text = "查看图片 / 语音",
-                                    icon = PyIcons.image,
-                                    enabled = mediaLease != 0L,
-                                    onClick = {
-                                        if (mediaLease != 0L) { fileID = null; previewID = message.id }
-                                    },
-                                )
-                            }
-                            if (!selecting && hasFileAttachment(message) && readFile != null) {
-                                MessageAction(
-                                    text = "下载文件",
-                                    icon = PyIcons.download,
-                                    enabled = mediaLease != 0L,
-                                    onClick = {
-                                        if (mediaLease != 0L) { previewID = null; fileID = message.id }
-                                    },
-                                )
+                                if (isGroupThread && !message.outgoing && senderId != null && senderLabel != null) {
+                                    if (isClusterStart) {
+                                        PyAvatar(
+                                            id = senderId,
+                                            label = senderLabel,
+                                            size = 34.dp,
+                                            room = if (threadId.endsWith("@chatroom")) threadId else null,
+                                            modifier = Modifier.padding(end = 8.dp),
+                                        )
+                                    } else {
+                                        Spacer(Modifier.width(42.dp))
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalAlignment = if (message.outgoing) Alignment.End else Alignment.Start,
+                                ) {
+                                    if (isGroupThread && !message.outgoing && isClusterStart && senderLabel != null) {
+                                        Text(
+                                            text = senderLabel,
+                                            style = PyTheme.type.caption,
+                                            color = colors.secondaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(start = 2.dp, bottom = 3.dp),
+                                        )
+                                    }
+                                    MessageBubble(
+                                        message = message,
+                                        selected = selected,
+                                        isClusterStart = isClusterStart,
+                                        isClusterEnd = isClusterEnd,
+                                        mediaInteractive = (isMedia && readMedia != null && mediaLease != 0L) ||
+                                            (isFile && readFile != null && mediaLease != 0L),
+                                        onQuoteClick = if (canJumpQuote && quoteTargetID != null) {
+                                            { quotedJumpID = quoteTargetID }
+                                        } else null,
+                                        swipeToQuoteEnabled = canQuickQuote,
+                                        onSwipeToQuote = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            pendingQuote = quoteTargetOf(message, threadId, actionHost?.account)
+                                            quotedJumpID = null
+                                        },
+                                        onClick = {
+                                            when {
+                                                selecting && selectable -> {
+                                                    selection = selection.toggle(threadId, message.id)
+                                                }
+                                                !selecting && isMedia && readMedia != null && mediaLease != 0L -> {
+                                                    fileID = null
+                                                    previewID = message.id
+                                                }
+                                                !selecting && isFile && readFile != null && mediaLease != 0L -> {
+                                                    previewID = null
+                                                    fileID = message.id
+                                                }
+                                            }
+                                        },
+                                        onLongClick = {
+                                            // 多选态下不再弹长按菜单，避免与点选冲突。
+                                            if (!selecting) sheetRowID = message.id
+                                        },
+                                    )
+                                    // 多选态下隐藏异常重试提示，保持点选区域干净。
+                                    if (!selecting && message.outgoing && message.id.startsWith("outbox:")) {
+                                        if (message.delivery == "not_submitted" || message.delivery == "rejected") {
+                                            MessageAction(text = "恢复为草稿", onClick = { onRestoreDraft(message) })
+                                        } else if (message.delivery == "needs_review") {
+                                            Text(
+                                                text = "发送结果待确认，请先核对聊天记录，不要重试。",
+                                                style = PyTheme.type.footnote,
+                                                color = colors.secondaryText,
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -455,61 +600,102 @@ internal fun ChatScreen(
             }
             if (!nearLatest && messages.isNotEmpty() && !selecting) {
                 ReturnToLatestButton(
-                    onClick = { scope.launch { listState.animateScrollToItem(0) } },
+                    newCount = unseenNewCount,
+                    onClick = {
+                        unseenNewCount = 0
+                        scope.launch { listState.animateScrollToItem(0) }
+                    },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 6.dp),
+                )
+            }
+            if (notice != null && !persistentNotice) {
+                FloatingToast(
+                    text = notice!!,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
                 )
             }
         }
         PyRowDivider()
-        Column(Modifier.fillMaxWidth().background(colors.cardBackground)) {
-            notice?.let { text ->
-                ActionNotice(text)
-                PyRowDivider()
-            }
-            pendingQuote?.let { quote ->
-                PendingQuoteBar(
-                    target = quote,
-                    threadTitle = threadTitle,
-                    // 多选态下点击气泡是选中/取消选中，引用条不抢定位（与长按菜单同一约束）。
-                    onJump = { if (!selecting) quotedJumpID = quote.messageID },
-                    onCancel = { pendingQuote = null },
-                )
-                PyRowDivider()
-            }
-            ChatComposer(
-                draft = draft,
-                onDraftChange = submitDraftChange,
-                canSend = canSend,
-                sending = sending,
-                onSend = {
-                    if (canSend && !sending && draft.isNotBlank()) {
-                        val quote = pendingQuote
-                        val sendQuote = actionHost?.sendQuote
-                        var sent = true
-                        when {
-                            quote != null && sendQuote != null -> {
-                                // 引用发送必须走宿主的出站队列（幂等键 + 持久化），不在 UI 层直连。
-                                sendQuote(draft, quote)
-                                typing.onMessageSent(true)
-                                pendingQuote = null
-                                submitDraftChange("")
-                                notice = "引用已加入发送队列"
-                            }
-                            quote != null -> {
-                                // 协议支持引用（send_text 的 quote 字段），但宿主还没接出站通道：
-                                // 宁可拦住也不把引用悄悄丢掉，待发引用条与草稿都保留。
-                                notice = "引用发送尚未接入宿主通道，消息未发送"
-                                sent = false
-                            }
-                            else -> {
-                                onSend(draft)
-                                typing.onMessageSent(true)
+        if (selecting) {
+            SelectionBottomBar(
+                canForward = selectionCanForward,
+                canFavorite = selectionCanFavorite,
+                canCopy = selectionCanCopy,
+                copyCount = copyableSelected.size,
+                onForward = { if (selectionCanForward) forwardRows(selectedRows) },
+                onFavorite = {
+                    val rows = selectedRows
+                    actionHost?.let { host ->
+                        if (selectionCanFavorite) {
+                            scope.launch {
+                                val outcomes = rows.map { runFavorite(host, threadId, it) }
+                                selection = null
+                                notice = favoriteSummary(outcomes)
                             }
                         }
-                        if (sent) scope.launch { listState.scrollToItem(0) }
+                    }
+                },
+                onCopy = {
+                    val text = copyableSelected.map { it.body }
+                    if (text.isNotEmpty()) {
+                        clipboard.setText(AnnotatedString(text.joinToString("\n")))
+                        notice = "已复制 ${text.size} 条消息"
+                        selection = null
                     }
                 },
             )
+        } else {
+            Column(Modifier.fillMaxWidth().background(colors.cardBackground)) {
+                if (persistentNotice && notice != null) {
+                    ActionNotice(notice!!)
+                    PyRowDivider()
+                }
+                pendingQuote?.let { quote ->
+                    PendingQuoteBar(
+                        target = quote,
+                        threadTitle = threadTitle,
+                        // 多选态下点击气泡是选中/取消选中，引用条不抢定位（与长按菜单同一约束）。
+                        onJump = { if (!selecting) quotedJumpID = quote.messageID },
+                        onCancel = { pendingQuote = null },
+                    )
+                    PyRowDivider()
+                }
+                ChatComposer(
+                    draft = draft,
+                    onDraftChange = submitDraftChange,
+                    canSend = canSend,
+                    sending = sending,
+                    focusRequester = composerFocus,
+                    onSend = {
+                        if (canSend && !sending && draft.isNotBlank()) {
+                            val quote = pendingQuote
+                            val sendQuote = actionHost?.sendQuote
+                            var sent = true
+                            when {
+                                quote != null && sendQuote != null -> {
+                                    // 引用发送必须走宿主的出站队列（幂等键 + 持久化），不在 UI 层直连。
+                                    sendQuote(draft, quote)
+                                    typing.onMessageSent(true)
+                                    pendingQuote = null
+                                    submitDraftChange("")
+                                    notice = "引用已加入发送队列"
+                                }
+                                quote != null -> {
+                                    notice = "引用发送尚未接入宿主通道，消息未发送"
+                                    sent = false
+                                }
+                                else -> {
+                                    onSend(draft)
+                                    typing.onMessageSent(true)
+                                }
+                            }
+                            if (sent) scope.launch { listState.scrollToItem(0) }
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -579,6 +765,7 @@ internal fun ChatScreen(
 }
 
 private const val NOTICE_MILLIS = 2_500L
+private const val HIGHLIGHT_MILLIS = 1_500L
 
 /** 自动加载的结算等待：宿主从本地库读一页远快于这个时间，避免把「还没回来」误判为失败。 */
 private const val AUTO_LOAD_SETTLE_MILLIS = 800L
@@ -629,9 +816,9 @@ private fun buildActionSheetItems(
         } else rule
     }
     val reply = MessageActionRules.canReply(row, threadID, host?.account).let { rule ->
-        // 引用回复的可用性只看协议/消息本身：待发引用条与本地状态始终可用；
-        // 宿主没接 sendQuote 时由发送处的守卫拦截并提示，不在这里置灰。
-        rule
+        if (rule.enabled && host?.sendQuote == null) {
+            ActionAvailability.unavailable("未接入引用发送通道，暂时无法引用")
+        } else rule
     }
     val favorite = MessageActionRules.canFavorite(row, threadID).let { rule ->
         if (rule.enabled && host == null) ActionAvailability.unavailable("未接入收藏通道，暂时无法收藏") else rule
@@ -642,11 +829,11 @@ private fun buildActionSheetItems(
     val select = MessageActionRules.canSelect(row)
 
     val items = mutableListOf<MessageActionMenuItem>()
-    items += item("复制", copy, onClick = callbacks.onCopy)
-    items += item("转发", forward, onClick = callbacks.onForward)
-    items += item("引用回复", reply, onClick = callbacks.onReply)
-    items += item("收藏", favorite, onClick = callbacks.onFavorite)
-    if (row.outgoing) items += item("撤回", recall, onClick = callbacks.onRecall)
+    items += item("复制", copy, icon = PyIcons.copy, onClick = callbacks.onCopy)
+    items += item("转发", forward, icon = PyIcons.forward, onClick = callbacks.onForward)
+    items += item("引用回复", reply, icon = PyIcons.reply, onClick = callbacks.onReply)
+    items += item("收藏", favorite, icon = PyIcons.favorites, onClick = callbacks.onFavorite)
+    if (row.outgoing) items += item("撤回", recall, icon = PyIcons.undo, onClick = callbacks.onRecall)
     if (hasPreviewAttachment(row)) {
         val availability = when {
             !canReadMedia -> ActionAvailability.unavailable("当前版本不支持查看媒体")
@@ -663,7 +850,7 @@ private fun buildActionSheetItems(
         }
         items += item("下载文件", availability, icon = PyIcons.download, onClick = callbacks.onOpenFile)
     }
-    items += item("多选", select, onClick = callbacks.onSelect)
+    items += item("多选", select, icon = PyIcons.select, onClick = callbacks.onSelect)
     return items
 }
 
@@ -720,79 +907,263 @@ private fun favoriteSummary(outcomes: List<ChatSendOutcome>): String {
 }
 
 /**
- * iOS 气泡：圆角 17、内边距 14 / 10、最大宽度 = 行宽 × 0.82，时间戳在气泡下方。
- *
- * 长按由气泡自身的手势承载（多选态下只响应点选），选中态用 accent 描边 + 勾标，
- * 不改气泡几何，因此进入多选时文字不会重排。
+ * 居中系统通知 / 拍一拍 / 已撤回消息胶囊（不再塞进左侧聊天气泡）。
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun SystemNoticePill(
+    message: ChatRow,
+    onLongClick: () -> Unit,
+) {
+    val colors = PyTheme.colors
+    val text = message.body.ifBlank { "系统通知" }
+    Text(
+        text = text,
+        style = PyTheme.type.caption,
+        color = colors.secondaryText,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .widthIn(max = 300.dp)
+            .clip(RoundedCornerShape(percent = 50))
+            .background(colors.secondaryText.copy(alpha = 0.10f))
+            .combinedClickable(onClick = {}, onLongClick = onLongClick)
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+    )
+}
+
+/**
+ * 多选态行首圆形复选框指示器。
+ */
+@Composable
+private fun SelectionCheckCircle(
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val colors = PyTheme.colors
+    Box(
+        modifier = modifier
+            .size(22.dp)
+            .clip(CircleShape)
+            .background(
+                when {
+                    selected -> colors.accent
+                    else -> colors.cardBackground.copy(alpha = if (enabled) 0.9f else 0.4f)
+                },
+            )
+            .border(
+                width = if (selected) 0.dp else 1.5.dp,
+                color = when {
+                    selected -> colors.accent
+                    enabled -> colors.separator
+                    else -> colors.tertiaryText
+                },
+                shape = CircleShape,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = PyIcons.check,
+                contentDescription = "已选中",
+                tint = colors.accentContentColor(),
+                modifier = Modifier.size(14.dp),
+            )
+        }
+    }
+}
+
+/**
+ * iOS 气泡：簇首带方向性尾角（4dp / 17dp），簇内去重时间戳，
+ * 横滑快捷引用带平滑回弹与侧边 reply 图标徽标。
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
     message: ChatRow,
     selected: Boolean = false,
+    isClusterStart: Boolean = true,
+    isClusterEnd: Boolean = true,
+    mediaInteractive: Boolean = false,
+    onQuoteClick: (() -> Unit)? = null,
+    swipeToQuoteEnabled: Boolean = false,
+    onSwipeToQuote: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
+    val haptic = LocalHapticFeedback.current
     val bubbleColor = if (message.outgoing) colors.outgoingBubble else colors.incomingBubble
     val ink = if (message.outgoing) colors.onOutgoingBubble else colors.onIncomingBubble
-    val shape = RoundedCornerShape(PyDim.bubbleCorner)
+    val shape = when {
+        isClusterStart && message.outgoing -> RoundedCornerShape(
+            topStart = PyDim.bubbleCorner,
+            topEnd = 4.dp,
+            bottomEnd = PyDim.bubbleCorner,
+            bottomStart = PyDim.bubbleCorner,
+        )
+        isClusterStart && !message.outgoing -> RoundedCornerShape(
+            topStart = 4.dp,
+            topEnd = PyDim.bubbleCorner,
+            bottomEnd = PyDim.bubbleCorner,
+            bottomStart = PyDim.bubbleCorner,
+        )
+        else -> RoundedCornerShape(PyDim.bubbleCorner)
+    }
+    val density = LocalDensity.current
+    val swipeThresholdPx = with(density) { 48.dp.toPx() }
+    val swipeMaxPx = with(density) { 64.dp.toPx() }
+    val swipeHintStartPx = with(density) { 4.dp.toPx() }
+    var rawSwipeOffsetX by remember(message.id) { mutableFloatStateOf(0f) }
+    var swiping by remember(message.id) { mutableStateOf(false) }
+    var hapticFired by remember(message.id) { mutableStateOf(false) }
+    val animatedSwipeX by animateFloatAsState(
+        targetValue = rawSwipeOffsetX,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "bubbleSwipe",
+    )
+    val displaySwipeX = if (swiping) rawSwipeOffsetX else animatedSwipeX
+    val swipeDirection = if (message.outgoing) -1f else 1f
+    val swipeProgress = (abs(displaySwipeX) / swipeThresholdPx).coerceIn(0f, 1f)
+    val thresholdReached = abs(displaySwipeX) >= swipeThresholdPx
+
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val bubbleWidth = maxWidth * PyDim.bubbleMaxWidth
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = if (message.outgoing) Alignment.End else Alignment.Start,
-        ) {
-            Box(
-                modifier = Modifier
-                    .widthIn(max = bubbleWidth)
-                    .clip(shape)
-                    .background(bubbleColor)
-                    .border(
-                        width = if (selected) 1.5.dp else 1.dp,
-                        color = if (selected) colors.accent else colors.primaryText.copy(alpha = 0.07f),
-                        shape = shape,
-                    )
-                    .then(
-                        if (onClick != null || onLongClick != null) {
-                            Modifier.combinedClickable(
-                                onClick = { onClick?.invoke() },
-                                onLongClick = onLongClick,
-                            )
-                        } else {
-                            Modifier
-                        },
-                    )
-                    .padding(
-                        horizontal = PyDim.bubblePaddingHorizontal,
-                        vertical = PyDim.bubblePaddingVertical,
-                    ),
-            ) {
-                MessageContent(message, ink = ink)
-            }
-            val timestamp = remember(message.timestamp) { formatMessageTime(message.timestamp) }
-            val status = message.delivery?.takeIf { message.outgoing && it.isNotBlank() }?.let(::deliveryLabel)
-            val caption = listOfNotNull(timestamp.takeIf { it.isNotEmpty() }, status).joinToString(" · ")
-            if (caption.isNotEmpty() || selected) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        Box(modifier = Modifier.fillMaxWidth()) {
+            if (abs(displaySwipeX) > swipeHintStartPx) {
+                Box(
+                    modifier = Modifier
+                        .align(if (message.outgoing) Alignment.CenterEnd else Alignment.CenterStart)
+                        .padding(horizontal = 4.dp)
+                        .size(28.dp)
+                        .scale(0.6f + 0.4f * swipeProgress)
+                        .alpha(swipeProgress)
+                        .clip(CircleShape)
+                        .background(if (thresholdReached) colors.accent else colors.cardBackground)
+                        .border(0.5.dp, if (thresholdReached) colors.accent else colors.separator, CircleShape),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    if (selected) {
-                        Icon(
-                            imageVector = PyIcons.check,
-                            contentDescription = "已选中",
-                            tint = colors.accent,
-                            modifier = Modifier.size(12.dp),
+                    Icon(
+                        imageVector = PyIcons.reply,
+                        contentDescription = null,
+                        tint = if (thresholdReached) colors.accentContentColor() else colors.secondaryText,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .offset { IntOffset(displaySwipeX.roundToInt(), 0) }
+                    .draggable(
+                        enabled = swipeToQuoteEnabled && onSwipeToQuote != null,
+                        orientation = Orientation.Horizontal,
+                        state = rememberDraggableState { delta ->
+                            val next = rawSwipeOffsetX + delta
+                            rawSwipeOffsetX = if (swipeDirection < 0f) {
+                                next.coerceIn(-swipeMaxPx, 0f)
+                            } else {
+                                next.coerceIn(0f, swipeMaxPx)
+                            }
+                            if (!hapticFired && abs(rawSwipeOffsetX) >= swipeThresholdPx) {
+                                hapticFired = true
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } else if (hapticFired && abs(rawSwipeOffsetX) < swipeThresholdPx * 0.8f) {
+                                hapticFired = false
+                            }
+                        },
+                        onDragStarted = {
+                            swiping = true
+                            hapticFired = false
+                        },
+                        onDragStopped = {
+                            val triggered = abs(rawSwipeOffsetX) >= swipeThresholdPx
+                            swiping = false
+                            hapticFired = false
+                            rawSwipeOffsetX = 0f
+                            if (triggered) onSwipeToQuote?.invoke()
+                        },
+                    ),
+                horizontalAlignment = if (message.outgoing) Alignment.End else Alignment.Start,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = bubbleWidth)
+                        .clip(shape)
+                        .background(bubbleColor)
+                        .border(
+                            width = if (selected) 1.5.dp else 0.5.dp,
+                            color = if (selected) colors.accent else colors.primaryText.copy(alpha = 0.08f),
+                            shape = shape,
                         )
-                    }
-                    if (caption.isNotEmpty()) {
-                        Text(
-                            text = caption,
-                            style = PyTheme.type.caption2.copy(fontFeatureSettings = "tnum"),
-                            color = colors.secondaryText,
+                        .then(
+                            if (onClick != null || onLongClick != null) {
+                                Modifier.combinedClickable(
+                                    onClick = { onClick?.invoke() },
+                                    onLongClick = onLongClick,
+                                )
+                            } else {
+                                Modifier
+                            },
                         )
+                        .padding(
+                            horizontal = PyDim.bubblePaddingHorizontal,
+                            vertical = PyDim.bubblePaddingVertical,
+                        ),
+                ) {
+                    MessageContent(
+                        message = message,
+                        ink = ink,
+                        selectable = false,
+                        mediaInteractive = mediaInteractive,
+                        onQuoteClick = onQuoteClick,
+                    )
+                }
+                val delivery = message.delivery?.takeIf { message.outgoing && it.isNotBlank() }
+                val abnormalDelivery = delivery != null && delivery != "accepted"
+                val showMeta = isClusterEnd || selected || abnormalDelivery
+                val timestamp = if (showMeta) remember(message.timestamp) { formatMessageTime(message.timestamp) } else ""
+                if (showMeta && (timestamp.isNotEmpty() || selected || abnormalDelivery)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        if (selected) {
+                            Icon(
+                                imageVector = PyIcons.check,
+                                contentDescription = "已选中",
+                                tint = colors.accent,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                        if (delivery == "queued" || delivery == "submitting") {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(10.dp),
+                                strokeWidth = 1.5.dp,
+                                color = colors.secondaryText,
+                            )
+                        } else if (delivery == "rejected" || delivery == "not_submitted") {
+                            Icon(
+                                imageVector = PyIcons.warning,
+                                contentDescription = deliveryLabel(delivery),
+                                tint = colors.destructive,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        } else if (delivery == "needs_review") {
+                            Text(
+                                text = "待确认",
+                                style = PyTheme.type.caption2,
+                                color = colors.warning,
+                            )
+                        }
+                        if (timestamp.isNotEmpty()) {
+                            Text(
+                                text = timestamp,
+                                style = PyTheme.type.caption2.copy(fontFeatureSettings = "tnum"),
+                                color = colors.secondaryText,
+                            )
+                        }
                     }
                 }
             }
@@ -802,11 +1173,11 @@ private fun MessageBubble(
 
 /** 居中日期分隔：caption Medium + secondaryText，10% 胶囊底，无描边（iOS 723-729）。 */
 @Composable
-private fun DaySeparator(timestamp: Long) {
+private fun DaySeparator(timestamp: Long, modifier: Modifier = Modifier) {
     val colors = PyTheme.colors
     val label = remember(timestamp) { formatDayHeader(timestamp) }
     if (label.isEmpty()) return
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Text(
             text = label,
             style = PyTheme.type.caption.copy(fontWeight = FontWeight.Medium),
@@ -863,25 +1234,39 @@ private fun LoadOlderButton(onClick: () -> Unit) {
     }
 }
 
-/** 「回到最新」浮标：胶囊、footnote 半粗、teal 前景（iOS ReturnToLatestOverlay）。 */
+/** 「回到最新」浮标：有新消息时显示「N 条新消息」，否则显示「回到最新」。 */
 @Composable
-private fun ReturnToLatestButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun ReturnToLatestButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    newCount: Int = 0,
+) {
     val colors = PyTheme.colors
     val shape = RoundedCornerShape(percent = 50)
-    Box(
+    val label = if (newCount > 0) "$newCount 条新消息" else "回到最新"
+    val tint = if (newCount > 0) colors.accentContentColor() else colors.tintTeal
+    Row(
         modifier = modifier
+            .shadow(3.dp, shape)
             .heightIn(min = PyDim.minTouch)
             .clip(shape)
-            .background(colors.cardBackground)
-            .border(0.5.dp, colors.separator, shape)
+            .background(if (newCount > 0) colors.accent else colors.cardBackground)
+            .border(0.5.dp, if (newCount > 0) colors.accent else colors.separator, shape)
             .clickable(onClick = onClick)
             .padding(horizontal = 13.dp),
-        contentAlignment = Alignment.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        Icon(
+            imageVector = PyIcons.arrowDown,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(16.dp),
+        )
         Text(
-            text = "回到最新 ↓",
+            text = label,
             style = PyTheme.type.footnote.copy(fontWeight = FontWeight.SemiBold),
-            color = colors.tintTeal,
+            color = tint,
         )
     }
 }
@@ -893,6 +1278,7 @@ private fun ChatComposer(
     onDraftChange: (String) -> Unit,
     canSend: Boolean,
     sending: Boolean,
+    focusRequester: FocusRequester,
     onSend: () -> Unit,
 ) {
     val colors = PyTheme.colors
@@ -923,7 +1309,7 @@ private fun ChatComposer(
                 BasicTextField(
                     value = draft,
                     onValueChange = onDraftChange,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     enabled = canSend,
                     textStyle = type.body.copy(color = if (canSend) colors.primaryText else colors.secondaryText),
                     minLines = 1,
@@ -1005,8 +1391,8 @@ private fun deliveryLabel(delivery: String): String = when (delivery) {
 
 private fun formatMessageTime(timestamp: Long): String {
     if (timestamp <= 0) return ""
-    // iOS ConversationTimestamp：yyyy-MM-dd HH:mm:ss + en_US_POSIX（公历），数字用等宽。
-    return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(normalizeMillis(timestamp)))
+    // 日期已在 DaySeparator 展示，气泡下仅保留紧凑的 HH:mm（等宽数字）。
+    return SimpleDateFormat("HH:mm", Locale.US).format(Date(normalizeMillis(timestamp)))
 }
 
 /** iOS `setLocalizedDateFormatFromTemplate("MMMdEEEE")` 的安卓等价写法，不写死语言。 */
@@ -1031,3 +1417,32 @@ private fun dayKey(timestamp: Long): Long {
 /** Rows may carry seconds or milliseconds; the threshold matches the previous formatting. */
 private fun normalizeMillis(timestamp: Long): Long =
     if (timestamp < 10_000_000_000L) timestamp * 1_000 else timestamp
+
+private fun isCenteredNotice(message: ChatRow): Boolean {
+    if (message.body == "消息已撤回") return true
+    val payload = message.payloadObject()
+    return (payload.has("systemNoticeType") && !payload.isNull("systemNoticeType")) ||
+        (payload.has("patNotice") && !payload.isNull("patNotice"))
+}
+
+private fun messageSenderID(message: ChatRow): String? {
+    if (message.outgoing) return null
+    val payload = message.payloadObject()
+    return if (payload.isNull("groupSenderID")) null
+    else payload.optString("groupSenderID").takeIf { it.isNotBlank() }
+}
+
+private fun quoteTargetIdOf(message: ChatRow): String? {
+    val payload = message.payloadObject()
+    return if (payload.isNull("quoteServerID")) null
+    else payload.optString("quoteServerID").takeIf { it.isNotBlank() }
+}
+
+private fun sameCluster(older: ChatRow?, current: ChatRow?): Boolean {
+    if (older == null || current == null) return false
+    if (isCenteredNotice(older) || isCenteredNotice(current)) return false
+    if (older.outgoing != current.outgoing) return false
+    if (messageSenderID(older) != messageSenderID(current)) return false
+    if (dayKey(older.timestamp) != dayKey(current.timestamp)) return false
+    return abs(normalizeMillis(current.timestamp) - normalizeMillis(older.timestamp)) <= 180_000L
+}

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -32,7 +33,9 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -55,21 +58,24 @@ import dev.agentwechat.litetalk.contacts.ContactsScreen
 import dev.agentwechat.litetalk.favorites.CloudFavoritesScreen
 import dev.agentwechat.litetalk.moments.MomentsScreen
 import dev.agentwechat.litetalk.native.XmNative
+import dev.agentwechat.litetalk.pyui.LocalPyAvatarLoader
 import dev.agentwechat.litetalk.pyui.PyEmptyState
 import dev.agentwechat.litetalk.pyui.PyGroupedCard
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyPrimaryButton
+import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.pyui.PyUnreadBadge
 import dev.agentwechat.litetalk.settings.SettingsScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** 底部五栏：与 iOS `workspaceTabs` 的顺序和文案一致；没有任何未读角标数据，因此不显示角标。 */
+/** 底部五栏：与 iOS `workspaceTabs` 的顺序和文案一致；消息栏显示未静音未读总数或免打扰圆点。 */
 private enum class WorkspaceTab(val label: String, val icon: ImageVector) {
     Messages("消息", PyIcons.messages),
     Contacts("通讯录", PyIcons.contacts),
-    Moments("朋友圈", PyIcons.moments),
+    Moments("朋友圈", PyIcons.momentsAperture),
     Favorites("收藏", PyIcons.favorites),
     Settings("设置", PyIcons.settings),
 }
@@ -125,31 +131,51 @@ internal fun WorkspaceShell(
     }
 
     var tab by remember(saved.account) { mutableStateOf(WorkspaceTab.Messages) }
+    var unreadJumpTick by remember(saved.account) { mutableStateOf(0) }
     val state = controller.state
     val colors = PyTheme.colors
+    val avatarLoader = remember(saved.account, controller) {
+        AccountAvatarLoader(context.applicationContext, saved.account, controller::fetchAvatarBytes)
+    }
+    SideEffect {
+        avatarLoader.epoch = controller.connectionLease
+    }
     // 聊天页保留标签栏（iOS 未隐藏），但键盘弹出时让内容区延伸到窗口底部，
     // 使 ChatScreen 的 imePadding() 恰好把输入条顶到键盘上沿（不额外留出标签栏高度）。
     val chatting = tab == WorkspaceTab.Messages && controller.selectedThread != null
     val imeVisible = WindowInsets.ime.asPaddingValues().calculateBottomPadding() > 0.dp
+    val unmutedUnreadTotal = controller.threads.sumOf { thread ->
+        val muted = controller.threadPreference(thread.id)?.effectiveMuted == true
+        if (!muted && thread.unreadCount > 0) thread.unreadCount else 0
+    }
+    val hasMutedUnread = controller.threads.any { thread ->
+        val muted = controller.threadPreference(thread.id)?.effectiveMuted == true
+        muted && thread.unreadCount > 0
+    }
 
-    // 标签根页面的系统返回键不做任何事（不退出应用）。各页面内部的二级页会注册自己的
-    // BackHandler（后注册者优先），所以这里只在“非消息标签、且页面自己没有拦截”时兜底。
-    // 消息标签根页面由 InboxScreen 自己注册 `BackHandler { }`。
-    BackHandler(enabled = tab != WorkspaceTab.Messages) { }
+    // 非消息标签根页面按系统返回键：先切回「消息」标签（符合安卓导航直觉）。
+    // 消息标签根页面不拦截返回键，交还系统退到桌面。
+    BackHandler(enabled = tab != WorkspaceTab.Messages) { tab = WorkspaceTab.Messages }
 
-    Scaffold(
+    CompositionLocalProvider(LocalPyAvatarLoader provides avatarLoader) {
+        Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = colors.groupedBackground,
         bottomBar = {
             if (!(chatting && imeVisible)) {
                 WorkspaceBottomBar(
                     selected = tab,
+                    messagesUnreadCount = unmutedUnreadTotal,
+                    messagesMutedDot = unmutedUnreadTotal == 0 && hasMutedUnread,
                     onSelect = { next ->
                         if (next != tab) {
                             tab = next
                         } else if (next == WorkspaceTab.Messages && controller.selectedThread != null) {
                             // 再点一次当前"消息"标签 = 回到消息列表（iOS 再点当前 tab 回到根页的行为）。
                             controller.closeThread()
+                        } else if (next == WorkspaceTab.Messages) {
+                            // 在消息列表根页再点一次「消息」标签 = 跳到下一条未读会话（微信/飞书效率交互）。
+                            unreadJumpTick++
                         }
                     },
                 )
@@ -164,6 +190,7 @@ internal fun WorkspaceShell(
                     active = active,
                     modifier = Modifier.fillMaxSize(),
                     onSwitchAccount = onSwitchAccount,
+                    unreadJumpTick = unreadJumpTick,
                 )
                 WorkspaceTab.Contacts -> key(saved.account, controller.connectionLease) {
                     ContactsScreen(
@@ -211,23 +238,27 @@ internal fun WorkspaceShell(
                         description = if (state is InboxState.Paused) "回到消息标签点『立即恢复』即可继续。" else "连接当前账号后，才能查看云收藏。",
                     )
                 }
-                WorkspaceTab.Settings -> Column(Modifier.fillMaxSize()) {
-                    SettingsScreen(
-                        onBack = null, // 标签根页面：不显示返回、不注册返回
-                        modifier = Modifier.fillMaxWidth().weight(1f),
-                        onSelectAccount = { onSwitchAccount() },
-                        // 自动下载阈值按账号存；多账号时必须显式给出当前账号，否则设置页会隐藏该分组。
-                        account = saved.account,
-                    )
-                    // 开发者自检原先在登录页；现在由壳层追加在设置标签底部（可折叠）。
-                    DeveloperSelfCheck(
-                        modifier = Modifier.fillMaxWidth(),
-                        // 与 SettingsScreen 正文列一致：PyDim.pagePadding = 16dp。
-                        edgePadding = 16.dp,
-                    )
-                }
+                WorkspaceTab.Settings -> SettingsScreen(
+                    onBack = null, // 标签根页面：不显示返回、不注册返回
+                    modifier = Modifier.fillMaxSize(),
+                    onSelectAccount = { onSwitchAccount() },
+                    // 自动下载阈值按账号存；多账号时必须显式给出当前账号，否则设置页会隐藏该分组。
+                    account = saved.account,
+                    // 开发者自检放进设置页自身滚动流末尾，且仅 Debug 包展示，避免钉死在底部或嵌套滚动。
+                    footer = if (BuildConfig.DEBUG) {
+                        {
+                            DeveloperSelfCheck(
+                                modifier = Modifier.fillMaxWidth(),
+                                edgePadding = 0.dp,
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                )
             }
         }
+    }
     }
 }
 
@@ -243,33 +274,59 @@ private fun LockedTab(icon: ImageVector, title: String, description: String) {
 }
 
 @Composable
-private fun WorkspaceBottomBar(selected: WorkspaceTab, onSelect: (WorkspaceTab) -> Unit) {
+private fun WorkspaceBottomBar(
+    selected: WorkspaceTab,
+    messagesUnreadCount: Int,
+    messagesMutedDot: Boolean,
+    onSelect: (WorkspaceTab) -> Unit,
+) {
     val colors = PyTheme.colors
-    NavigationBar(
-        containerColor = colors.cardBackground,
-        tonalElevation = 0.dp,
-    ) {
-        WorkspaceTab.entries.forEach { tab ->
-            NavigationBarItem(
-                selected = selected == tab,
-                onClick = { onSelect(tab) },
-                icon = {
-                    Icon(
-                        imageVector = tab.icon,
-                        contentDescription = tab.label,
-                        modifier = Modifier.size(24.dp),
-                    )
-                },
-                label = { Text(tab.label, style = PyTheme.type.caption) },
-                alwaysShowLabel = true,
-                colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = colors.accent,
-                    selectedTextColor = colors.accent,
-                    indicatorColor = colors.accent.copy(alpha = 0.12f),
-                    unselectedIconColor = colors.secondaryText,
-                    unselectedTextColor = colors.secondaryText,
-                ),
-            )
+    Column(Modifier.fillMaxWidth()) {
+        PyRowDivider()
+        NavigationBar(
+            containerColor = colors.cardBackground,
+            tonalElevation = 0.dp,
+        ) {
+            WorkspaceTab.entries.forEach { tab ->
+                NavigationBarItem(
+                    selected = selected == tab,
+                    onClick = { onSelect(tab) },
+                    icon = {
+                        if (tab == WorkspaceTab.Messages && (messagesUnreadCount > 0 || messagesMutedDot)) {
+                            BadgedBox(
+                                badge = {
+                                    if (messagesUnreadCount > 0) {
+                                        PyUnreadBadge(count = messagesUnreadCount)
+                                    } else {
+                                        PyUnreadBadge(count = 1, muted = true)
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = tab.label,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    },
+                    label = { Text(tab.label, style = PyTheme.type.caption) },
+                    alwaysShowLabel = true,
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = colors.accent,
+                        selectedTextColor = colors.accent,
+                        indicatorColor = colors.accent.copy(alpha = 0.12f),
+                        unselectedIconColor = colors.secondaryText,
+                        unselectedTextColor = colors.secondaryText,
+                    ),
+                )
+            }
         }
     }
 }

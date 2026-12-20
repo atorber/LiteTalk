@@ -1,42 +1,59 @@
 package dev.agentwechat.litetalk.workspace
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.pyui.PyUnreadBadge
+import dev.agentwechat.litetalk.pyui.accentContentColor
 import dev.agentwechat.litetalk.pyui.tokenWhite
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * 会话行，视觉层次对齐 iOS `ChatRow`（ios/App/XiaoeMeiApp.swift:1740）。
@@ -70,31 +87,139 @@ internal fun ConversationRow(
     canMute: Boolean = true,
     onTogglePin: (() -> Unit)? = null,
     onToggleMute: (() -> Unit)? = null,
+    draftPreview: String? = null,
+    onMarkRead: (() -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
+    val density = LocalDensity.current
     var menuOpen by remember(thread.id) { mutableStateOf(false) }
+    val showMarkRead = thread.unreadCount > 0 && onMarkRead != null
+    val swipeActionsEnabled = (canPin && onTogglePin != null) || (canMute && onToggleMute != null) || showMarkRead
+    val actionWidthDp = 72.dp
+    val actionCount = (if (showMarkRead) 1 else 0) + 2
+    val maxRevealPx = with(density) { (actionWidthDp * actionCount).toPx() }
+    var rawOffsetX by remember(thread.id) { mutableFloatStateOf(0f) }
+    var dragging by remember(thread.id) { mutableStateOf(false) }
+    val animatedOffsetX by animateFloatAsState(
+        targetValue = rawOffsetX,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "conversationRowSwipe",
+    )
+    val displayOffsetX = if (dragging) rawOffsetX else animatedOffsetX
+    val rowBackground = if (pinned) {
+        colors.accent.copy(alpha = if (colors.isDark) 0.10f else 0.055f).compositeOver(colors.cardBackground)
+    } else {
+        colors.cardBackground
+    }
 
-    Box(modifier) {
+    Box(modifier.fillMaxWidth()) {
+        if (displayOffsetX < -1f && swipeActionsEnabled) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .matchParentSize(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                if (showMarkRead) {
+                    Box(
+                        modifier = Modifier
+                            .width(actionWidthDp)
+                            .fillMaxHeight()
+                            .background(colors.tintBlue)
+                            .clickable {
+                                rawOffsetX = 0f
+                                onMarkRead?.invoke()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "标为已读",
+                            style = type.footnote,
+                            color = colors.tokenWhite,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .width(actionWidthDp)
+                        .fillMaxHeight()
+                        .background(colors.accent)
+                        .clickable(enabled = canPin && onTogglePin != null) {
+                            rawOffsetX = 0f
+                            onTogglePin?.invoke()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (pinned) "取消置顶" else "置顶",
+                        style = type.footnote,
+                        color = colors.accentContentColor(),
+                        maxLines = 1,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .width(actionWidthDp)
+                        .fillMaxHeight()
+                        .background(colors.warning)
+                        .clickable(enabled = canMute && onToggleMute != null) {
+                            rawOffsetX = 0f
+                            onToggleMute?.invoke()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (muted) "提醒" else "免打扰",
+                        style = type.footnote,
+                        color = colors.tokenWhite,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
         Row(
             modifier = Modifier
+                .offset { IntOffset(displayOffsetX.roundToInt(), 0) }
                 .fillMaxWidth()
+                .background(rowBackground)
+                .draggable(
+                    enabled = swipeActionsEnabled,
+                    orientation = Orientation.Horizontal,
+                    state = rememberDraggableState { delta ->
+                        rawOffsetX = (rawOffsetX + delta).coerceIn(-maxRevealPx, 0f)
+                    },
+                    onDragStarted = { dragging = true },
+                    onDragStopped = {
+                        dragging = false
+                        rawOffsetX = if (rawOffsetX < -maxRevealPx * 0.35f) -maxRevealPx else 0f
+                    },
+                )
                 .combinedClickable(
-                    onClick = onClick,
+                    onClick = {
+                        if (rawOffsetX < -1f) {
+                            rawOffsetX = 0f
+                        } else {
+                            onClick()
+                        }
+                    },
                     onLongClick = { menuOpen = true },
                 )
-                .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical + 3.dp),
             horizontalArrangement = Arrangement.spacedBy(PyDim.rowSpacing),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PyAvatar(id = thread.id, size = PyDim.avatar)
+            PyAvatar(id = thread.id, label = thread.title, size = PyDim.avatar)
             Column(
                 modifier = Modifier.weight(1f),
-                // iOS VStack(alignment: .leading, spacing: 5)
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                // 第一行：标题 + 时间（iOS HStack(alignment: .firstTextBaseline, spacing: 5)）。
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                // 第一行：标题 + 日历感知时间（严格右对齐边缘）。
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
                         text = thread.title,
                         style = type.headline,
@@ -104,7 +229,7 @@ internal fun ConversationRow(
                         modifier = Modifier.weight(1f).alignByBaseline(),
                     )
                     Text(
-                        text = formatTime(thread.timestamp),
+                        text = formatConversationTime(thread.timestamp),
                         style = type.caption2.copy(fontFeatureSettings = "tnum"),
                         color = colors.secondaryText,
                         maxLines = 1,
@@ -112,40 +237,67 @@ internal fun ConversationRow(
                         modifier = Modifier.alignByBaseline(),
                     )
                 }
-                // 第二行：摘要。
-                Text(
-                    text = if (thread.outgoing) "我：${thread.preview}" else thread.preview,
-                    style = type.subheadline,
-                    color = colors.secondaryText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            // 状态区（对齐 client-ui thread-row-status）：未读标记 + 置顶 / 免打扰小图标。
-            // 图标用 tertiaryText，不抢标题的视觉层级；预览值即可，回执失败会回滚。
-            if (thread.unreadCount > 0 || pinned || muted) {
+                // 第二行：摘要（[有人@我] > [草稿] > 我： > 群发送者： > 正文） + 状态角标区。
+                val draftText = draftPreview?.trim().orEmpty()
+                val senderPrefix = thread.latestSenderName?.takeIf { !thread.outgoing && it.isNotBlank() }
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (thread.unreadCount > 0) {
-                        UnreadBadge(count = thread.unreadCount, muted = muted)
-                    }
-                    if (pinned) {
-                        Icon(
-                            imageVector = PyIcons.pin,
-                            contentDescription = "已置顶",
-                            tint = colors.tertiaryText,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                    if (muted) {
-                        Icon(
-                            imageVector = PyIcons.muted,
-                            contentDescription = "消息免打扰",
-                            tint = colors.tertiaryText,
-                            modifier = Modifier.size(14.dp),
-                        )
+                    Text(
+                        text = buildAnnotatedString {
+                            when {
+                                thread.hasMention -> {
+                                    withStyle(
+                                        SpanStyle(
+                                            color = colors.destructive,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                    ) { append("[有人@我] ") }
+                                    if (senderPrefix != null) append("$senderPrefix：")
+                                    append(thread.preview)
+                                }
+                                draftText.isNotEmpty() -> {
+                                    withStyle(SpanStyle(color = colors.destructive)) { append("[草稿] ") }
+                                    append(draftText)
+                                }
+                                thread.outgoing -> append("我：${thread.preview}")
+                                senderPrefix != null -> append("$senderPrefix：${thread.preview}")
+                                else -> append(thread.preview)
+                            }
+                        },
+                        style = type.subheadline,
+                        color = colors.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (muted || pinned || thread.unreadCount > 0) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (muted) {
+                                Icon(
+                                    imageVector = PyIcons.muted,
+                                    contentDescription = "消息免打扰",
+                                    tint = colors.tertiaryText,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                            if (pinned) {
+                                Icon(
+                                    imageVector = PyIcons.pin,
+                                    contentDescription = "已置顶",
+                                    tint = colors.tertiaryText,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                            if (thread.unreadCount > 0) {
+                                PyUnreadBadge(count = thread.unreadCount, muted = muted)
+                            }
+                        }
                     }
                 }
             }
@@ -156,6 +308,16 @@ internal fun ConversationRow(
             expanded = menuOpen,
             onDismissRequest = { menuOpen = false },
         ) {
+            if (showMarkRead) {
+                DropdownMenuItem(
+                    text = { Text("标为已读") },
+                    leadingIcon = { Icon(PyIcons.doneAll, contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        onMarkRead?.invoke()
+                    },
+                )
+            }
             DropdownMenuItem(
                 text = { Text(if (pinned) "取消置顶该会话" else "置顶该会话") },
                 leadingIcon = { Icon(PyIcons.pin, contentDescription = null) },
@@ -178,44 +340,25 @@ internal fun ConversationRow(
     }
 }
 
-/**
- * 未读标记。
- *
- * - 未静音：[PyColors.destructive] 底 + [tokenWhite] 文字的胶囊，超过 99 显示 `99+`；
- * - 静音（免打扰）：只留一个 [PyColors.tertiaryText] 小圆点，不抢视觉。
- *
- * 两种形态都带 contentDescription（读屏可读），文字与底色都走 [PyTheme]，不新增硬编码色值或字号。
- */
-@Composable
-private fun UnreadBadge(count: Int, muted: Boolean) {
-    val colors = PyTheme.colors
-    if (muted) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(colors.tertiaryText)
-                .semantics { contentDescription = "$count 条未读（免打扰）" },
-        )
-        return
-    }
-    Text(
-        text = if (count > 99) "99+" else count.toString(),
-        style = PyTheme.type.caption2,
-        color = colors.tokenWhite,
-        maxLines = 1,
-        modifier = Modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(colors.destructive)
-            .padding(horizontal = 6.dp, vertical = 2.dp)
-            .semantics { contentDescription = "$count 条未读" },
-    )
-}
-
-/** 会话时间：今天显示 HH:mm，否则 MM-dd（语义与改造前一致）。 */
-private fun formatTime(seconds: Long): String {
+/** 日历感知会话时间：今天 HH:mm · 昨天 · 7 天内本地星期 · 同年 MM-dd · 跨年 yyyy/MM/dd。 */
+private fun formatConversationTime(seconds: Long): String {
     if (seconds <= 0L) return ""
     val millis = if (seconds < 10_000_000_000L) seconds * 1_000L else seconds
-    val format = if (System.currentTimeMillis() - millis < 86_400_000L) "HH:mm" else "MM-dd"
-    return SimpleDateFormat(format, Locale.getDefault()).format(Date(millis))
+    val now = Calendar.getInstance()
+    val target = Calendar.getInstance().apply { timeInMillis = millis }
+    val sameYear = now.get(Calendar.YEAR) == target.get(Calendar.YEAR)
+    val sameDay = sameYear && now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
+    if (sameDay) {
+        return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(millis))
+    }
+    val yesterday = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+    val isYesterday = yesterday.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+        yesterday.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
+    if (isYesterday) return "昨天"
+    val diffDays = (now.timeInMillis - millis) / 86_400_000L
+    if (diffDays in 0L..6L) {
+        return SimpleDateFormat("EEE", Locale.getDefault()).format(Date(millis))
+    }
+    val pattern = if (sameYear) "MM-dd" else "yyyy/MM/dd"
+    return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(millis))
 }

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -28,6 +30,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.pyui.PyDim
+import dev.agentwechat.litetalk.pyui.PyIcons
+import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PyTheme
 
 /**
@@ -63,16 +67,94 @@ internal fun MessageActionSheet(
                 .navigationBarsPadding()
                 .padding(bottom = 8.dp),
         ) {
-            Text(
-                text = summary,
-                style = PyTheme.type.caption2,
-                color = colors.secondaryText,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 6.dp),
-            )
-            items.forEach { item -> ActionSheetRow(item, onDismiss) }
+            SelectionContainer {
+                Text(
+                    text = summary,
+                    style = PyTheme.type.footnote,
+                    color = colors.secondaryText,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
+                )
+            }
+            val gridItems = items.filter {
+                it.availability.enabled &&
+                    it.icon != null &&
+                    it.label != "查看图片 / 语音" &&
+                    it.label != "下载文件"
+            }
+            val listItems = items.filter { it !in gridItems }
+            if (gridItems.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PyDim.pagePadding, vertical = 6.dp)
+                        .clip(RoundedCornerShape(PyDim.cardCorner))
+                        .background(colors.groupedBackground)
+                        .padding(vertical = 6.dp, horizontal = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    gridItems.chunked(4).forEach { rowItems ->
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            rowItems.forEach { item ->
+                                ActionSheetGridCell(
+                                    item = item,
+                                    onDismiss = onDismiss,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            repeat(4 - rowItems.size) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+            if (listItems.isNotEmpty()) {
+                if (gridItems.isNotEmpty()) {
+                    PyRowDivider(Modifier.padding(vertical = 4.dp))
+                }
+                listItems.forEach { item -> ActionSheetRow(item, onDismiss) }
+            }
         }
+    }
+}
+
+@Composable
+private fun ActionSheetGridCell(
+    item: MessageActionMenuItem,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = PyTheme.colors
+    Column(
+        modifier = modifier
+            .heightIn(min = PyDim.minTouch + 16.dp)
+            .clip(RoundedCornerShape(PyDim.smallCorner))
+            .clickable {
+                onDismiss()
+                item.onClick()
+            }
+            .padding(vertical = 10.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = item.icon!!,
+            contentDescription = null,
+            tint = colors.primaryText,
+            modifier = Modifier.size(22.dp),
+        )
+        Text(
+            text = item.label,
+            style = PyTheme.type.caption,
+            color = colors.primaryText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 
@@ -120,58 +202,96 @@ private fun ActionSheetRow(item: MessageActionMenuItem, onDismiss: () -> Unit) {
 }
 
 /**
- * 多选态顶栏右侧操作：转发所选 / 收藏所选 / 复制所选 / 取消。
- *
- * 放进 [dev.agentwechat.litetalk.pyui.PyInlineTopBar] 的 `actions` 槽位，
- * 因此保持 44dp 触控高度与 4dp 间距；文案用 footnote，形状沿用胶囊。
+ * 多选态底部操作栏：替代输入框区域（转发 / 收藏 / 复制），单手拇指更易触及，
+ * 同时彻底避免顶栏按钮与标题重叠。
  */
 @Composable
-internal fun RowScope.SelectionTopBarActions(
+internal fun SelectionBottomBar(
     canForward: Boolean,
     canFavorite: Boolean,
     canCopy: Boolean,
+    copyCount: Int,
     onForward: () -> Unit,
     onFavorite: () -> Unit,
     onCopy: () -> Unit,
-    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    TopBarTextAction(text = "转发", enabled = canForward, onClick = onForward)
-    TopBarTextAction(text = "收藏", enabled = canFavorite, onClick = onFavorite)
-    TopBarTextAction(text = "复制", enabled = canCopy, onClick = onCopy)
     val colors = PyTheme.colors
-    Box(
-        modifier = Modifier
-            .size(PyDim.minTouch)
-            .clip(RoundedCornerShape(percent = 50))
-            .clickable(onClick = onCancel),
-        contentAlignment = Alignment.Center,
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(colors.cardBackground)
+            .navigationBarsPadding()
+            .padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            imageVector = dev.agentwechat.litetalk.pyui.PyIcons.close,
-            contentDescription = "退出多选",
-            tint = colors.accent,
-            modifier = Modifier.size(17.dp),
+        SelectionBarAction(
+            text = "转发",
+            icon = PyIcons.forward,
+            enabled = canForward,
+            onClick = onForward,
+            modifier = Modifier.weight(1f),
+        )
+        SelectionBarAction(
+            text = "收藏",
+            icon = PyIcons.favorites,
+            enabled = canFavorite,
+            onClick = onFavorite,
+            modifier = Modifier.weight(1f),
+        )
+        SelectionBarAction(
+            text = if (copyCount > 0) "复制 ($copyCount)" else "复制",
+            icon = PyIcons.copy,
+            enabled = canCopy,
+            onClick = onCopy,
+            modifier = Modifier.weight(1f),
         )
     }
 }
 
 @Composable
-private fun TopBarTextAction(text: String, enabled: Boolean, onClick: () -> Unit) {
+private fun SelectionBarAction(
+    text: String,
+    icon: ImageVector,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = PyTheme.colors
+    val tint = if (enabled) colors.accent else colors.tertiaryText
+    Column(
+        modifier = modifier
+            .heightIn(min = PyDim.minTouch)
+            .clip(RoundedCornerShape(PyDim.smallCorner))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+        Text(text = text, style = PyTheme.type.caption, color = tint, maxLines = 1)
+    }
+}
+
+/**
+ * 悬浮轻提示（不占布局高度，不顶动聊天消息列表），用于「已复制 / 已受理」等瞬时反馈。
+ */
+@Composable
+internal fun FloatingToast(text: String, modifier: Modifier = Modifier) {
     val colors = PyTheme.colors
     Box(
-        modifier = Modifier
-            .heightIn(min = PyDim.minTouch)
+        modifier = modifier
             .clip(RoundedCornerShape(percent = 50))
-            .background(if (enabled) colors.groupedBackground else colors.groupedBackground.copy(alpha = 0.5f))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center,
+            .background(colors.primaryText.copy(alpha = 0.88f))
+            .padding(horizontal = 14.dp, vertical = 8.dp),
     ) {
         Text(
             text = text,
             style = PyTheme.type.footnote,
-            color = if (enabled) colors.accent else colors.tertiaryText,
-            textAlign = TextAlign.Center,
+            color = colors.cardBackground,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

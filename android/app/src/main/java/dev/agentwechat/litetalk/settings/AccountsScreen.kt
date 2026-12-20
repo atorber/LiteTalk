@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -28,6 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.pyui.PyAvatar
+import dev.agentwechat.litetalk.pyui.PyDialog
+import dev.agentwechat.litetalk.pyui.PyDialogSize
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
 import dev.agentwechat.litetalk.pyui.PyGroupedCard
@@ -142,22 +143,13 @@ internal fun AccountsScreen(
 
     val account = editing
     if (account != null) {
-        AlertDialog(
-            onDismissRequest = { editing = null },
-            title = { Text("账号备注") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(account)
-                    OutlinedTextField(
-                        value = alias,
-                        onValueChange = { alias = it.take(40) },
-                        singleLine = true,
-                        label = { Text("本机备注") },
-                        supportingText = { Text("最多 40 字；留空恢复账号标识") },
-                    )
-                }
-            },
-            confirmButton = {
+        PyDialog(
+            onDismiss = { editing = null },
+            title = "账号备注",
+            subtitle = account,
+            size = PyDialogSize.Sm,
+            actions = {
+                TextButton(onClick = { editing = null }) { Text("取消") }
                 TextButton(
                     onClick = {
                         preferences.setAlias(account, alias)
@@ -166,8 +158,16 @@ internal fun AccountsScreen(
                     },
                 ) { Text("保存") }
             },
-            dismissButton = { TextButton(onClick = { editing = null }) { Text("取消") } },
-        )
+        ) {
+            OutlinedTextField(
+                value = alias,
+                onValueChange = { alias = it.take(40) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("本机备注") },
+                supportingText = { Text("最多 40 字；留空恢复账号标识") },
+            )
+        }
     }
 }
 
@@ -185,7 +185,7 @@ private fun AccountRow(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            PyAvatar(id = saved.account, size = 36.dp)
+            PyAvatar(id = saved.account, label = title, size = 40.dp)
             Spacer(Modifier.width(PyDim.rowSpacing))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(title, style = type.body, color = colors.primaryText)

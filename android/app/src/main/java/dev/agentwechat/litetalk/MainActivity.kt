@@ -4,15 +4,22 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -22,13 +29,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.login.LoginScreen
 import dev.agentwechat.litetalk.pyui.PyDim
-import dev.agentwechat.litetalk.pyui.PySecondaryButton
+import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.settings.AccountsScreen
 import dev.agentwechat.litetalk.settings.SettingsScreen
@@ -125,50 +135,98 @@ private fun LoginLanding(
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
+    val pillShape = RoundedCornerShape(percent = 50)
     Column(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = PyDim.pagePadding, vertical = 24.dp),
+            .padding(horizontal = PyDim.pagePadding, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text("小而美 · Android", style = type.largeTitle, color = colors.primaryText)
-        PySecondaryButton(
-            text = "选择已保存账号",
-            onClick = onOpenAccounts,
+        Row(
             modifier = Modifier.fillMaxWidth(),
-        )
-        PySecondaryButton(
-            text = "设置",
-            onClick = onOpenSettings,
-            modifier = Modifier.fillMaxWidth(),
-        )
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "小而美",
+                style = type.largeTitle,
+                color = colors.primaryText,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "已保存账号",
+                style = type.footnote,
+                color = colors.accent,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(colors.cardBackground)
+                    .border(0.5.dp, colors.separator, pillShape)
+                    .clickable(onClick = onOpenAccounts)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+            Text(
+                text = "设置",
+                style = type.footnote,
+                color = colors.secondaryText,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(colors.cardBackground)
+                    .border(0.5.dp, colors.separator, pillShape)
+                    .clickable(onClick = onOpenSettings)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
         Text(
             "扫码添加账号，使用与 iOS 共享的 Rust 协议核心。",
-            style = type.body,
+            style = type.subheadline,
             color = colors.secondaryText,
         )
 
         if (selected != null) {
-            PySecondaryButton(
-                text = "返回已保存账号：${selected.account}",
-                onClick = onBackToSaved,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(PyDim.smallCorner))
+                    .background(colors.accent.copy(alpha = 0.12f))
+                    .border(0.5.dp, colors.accent.copy(alpha = 0.35f), RoundedCornerShape(PyDim.smallCorner))
+                    .clickable(onClick = onBackToSaved)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = PyIcons.back,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "返回当前账号：${selected.account}",
+                    style = type.subheadline,
+                    color = colors.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
         LoginScreen(
             modifier = Modifier.fillMaxWidth(),
             onAccepted = onAccepted,
         )
 
-        // 开发者自检（原生层自检入口）：登录页底部默认展开，设置标签底部默认折叠。
-        DeveloperSelfCheck(modifier = Modifier.fillMaxWidth(), initiallyExpanded = true)
+        if (BuildConfig.DEBUG) {
+            DeveloperSelfCheck(modifier = Modifier.fillMaxWidth(), initiallyExpanded = false)
+        }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
         Text(
             "合规提示：这是第三方微信客户端，使用非官方协议，存在账号风险；不要公开发布。",
-            style = type.footnote,
-            color = colors.secondaryText,
+            style = type.caption,
+            color = colors.tertiaryText,
             textAlign = TextAlign.Start,
         )
     }

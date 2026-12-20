@@ -1,18 +1,38 @@
 package dev.agentwechat.litetalk.chat
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.agentwechat.litetalk.pyui.PyIcons
+import dev.agentwechat.litetalk.pyui.PyPlayBadge
+import dev.agentwechat.litetalk.pyui.PyPlayBadgeSize
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.pyui.tokenWhite
 import java.net.URI
 import java.util.Locale
 import org.json.JSONArray
@@ -29,39 +49,519 @@ internal data class MessageContentProjection(
 
 /**
  * 气泡内的富内容展示；[ink] 由气泡给出（onIncomingBubble / onOutgoingBubble），
- * 缺省沿用外层 LocalContentColor。所有内容可选择复制。
+ * 缺省沿用外层 LocalContentColor。默认不套 [SelectionContainer]，避免吞掉外层
+ * 气泡的点击预览、多选点按与长按呼出菜单手势。
  */
 @Composable
 internal fun MessageContent(
     message: ChatRow,
     modifier: Modifier = Modifier,
     ink: Color = LocalContentColor.current,
+    selectable: Boolean = false,
+    mediaInteractive: Boolean = false,
+    onQuoteClick: (() -> Unit)? = null,
 ) {
-    val type = PyTheme.type
     val content = remember(message.body, message.payload) { projectMessageContent(message) }
-    SelectionContainer(modifier) {
-        // 气泡自带 14 / 10 内边距与最大宽度，这里只负责内容排版。
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            content.title?.let {
-                Text(it, style = type.headline, color = ink)
-            }
-            content.quote?.let {
-                Text(
-                    it,
-                    style = type.footnote,
-                    color = ink.copy(alpha = 0.75f),
-                    modifier = Modifier.padding(start = 8.dp, top = 2.dp, bottom = 2.dp),
+    val raw = remember(message.payload) { runCatching { JSONObject(message.payload) }.getOrElse { JSONObject() } }
+    val inner: @Composable () -> Unit = {
+        MessageContentBody(
+            message = message,
+            content = content,
+            raw = raw,
+            ink = ink,
+            mediaInteractive = mediaInteractive,
+            onQuoteClick = onQuoteClick,
+        )
+    }
+    if (selectable) {
+        SelectionContainer(modifier) { inner() }
+    } else {
+        Box(modifier) { inner() }
+    }
+}
+
+@Composable
+private fun MessageContentBody(
+    message: ChatRow,
+    content: MessageContentProjection,
+    raw: JSONObject,
+    ink: Color,
+    mediaInteractive: Boolean,
+    onQuoteClick: (() -> Unit)?,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // 引用块：左侧 3dp accent 竖条 + 柔和衬底，可点击跳回原消息。
+        content.quote?.let { quoteText ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ink.copy(alpha = 0.06f))
+                    .then(
+                        if (onQuoteClick != null) Modifier.clickable(onClick = onQuoteClick)
+                        else Modifier,
+                    )
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    Modifier
+                        .width(3.dp)
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(colors.accent),
                 )
-                HorizontalDivider(color = ink.copy(alpha = 0.15f))
+                Text(
+                    text = quoteText,
+                    style = type.footnote,
+                    color = ink.copy(alpha = 0.78f),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // 撤回或系统通知保持克制纯文本。
+        if (content.notice || message.body == "消息已撤回") {
+            content.title?.let {
+                Text(it, style = type.footnote.copy(fontWeight = FontWeight.Medium), color = ink.copy(alpha = 0.8f))
             }
             content.body?.let {
-                Text(it, style = if (content.notice) type.subheadline else type.body, color = ink)
+                Text(it, style = type.subheadline, color = ink)
             }
-            content.details.forEach {
-                Text(it, style = type.footnote, color = ink.copy(alpha = 0.8f))
+            return@Column
+        }
+
+        // 按消息载荷形态选择主流 IM 卡片化布局（仍严格只展示安全投影字段）。
+        val voice = raw.optJSONObject("attachedVoice")
+        val file = raw.optJSONObject("attachedFile")
+        val video = raw.optJSONObject("attachedVideo")
+        val image = raw.optJSONObject("attachedImage")
+        val forward = raw.optJSONObject("attachedForward")
+        val payment = raw.optJSONObject("applicationMessage")?.optJSONObject("paymentCard")
+        val call = raw.optJSONObject("callHistory")
+        val link = raw.optJSONObject("attachedLink")
+        val location = raw.optJSONObject("attachedLocation")
+        val contact = raw.optJSONObject("attachedContact")
+        val rich = raw.optJSONObject("forwardRich")
+
+        when {
+            voice != null -> VoiceBubbleContent(voice, content, ink, mediaInteractive)
+            file != null -> FileCardContent(file, content, ink, mediaInteractive)
+            video != null -> MediaPlaceholderCard(
+                isVideo = true,
+                badge = video.positiveLong("seconds")?.let(::formatDurationSeconds),
+                caption = if (mediaInteractive) "点击播放" else content.details.firstOrNull(),
+                ink = ink,
+            )
+            image != null -> {
+                val groupCount = raw.positiveLong("imageGroupCount")
+                val badge = when {
+                    groupCount != null -> "${groupCount}张"
+                    content.body?.contains("原图") == true -> "原图"
+                    else -> null
+                }
+                MediaPlaceholderCard(
+                    isVideo = false,
+                    badge = badge,
+                    caption = if (mediaInteractive) "点击查看" else content.details.firstOrNull(),
+                    ink = ink,
+                )
+            }
+            payment != null -> PaymentCardContent(content, ink)
+            forward != null -> ForwardRecordCardContent(content, ink)
+            call != null -> CallHistoryContent(content, ink)
+            link != null -> {
+                val icon = when (link.text("kind")) {
+                    "music" -> PyIcons.music
+                    "video", "channels" -> PyIcons.video
+                    else -> PyIcons.link
+                }
+                StructuredCardContent(icon = icon, content = content, ink = ink)
+            }
+            location != null -> StructuredCardContent(icon = PyIcons.location, content = content, ink = ink)
+            contact != null -> StructuredCardContent(icon = PyIcons.contacts, content = content, ink = ink)
+            rich != null -> StructuredCardContent(icon = PyIcons.link, content = content, ink = ink)
+            else -> {
+                content.title?.let {
+                    Text(it, style = type.headline, color = ink)
+                }
+                content.body?.let {
+                    Text(it, style = type.body, color = ink)
+                }
+                content.details.forEach {
+                    Text(it, style = type.footnote, color = ink.copy(alpha = 0.8f))
+                }
             }
         }
     }
+}
+
+@Composable
+private fun VoiceBubbleContent(
+    voice: JSONObject,
+    content: MessageContentProjection,
+    ink: Color,
+    mediaInteractive: Boolean,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    val durationMs = voice.positiveLong("durationMS") ?: 2_000L
+    val seconds = (durationMs / 1000.0).coerceAtLeast(1.0)
+    val barWidth = (72f + (seconds.coerceAtMost(60.0) / 60.0 * 96.0).toFloat()).dp
+    val streamState = voice.text("streamState")
+    val subText = when (streamState) {
+        "pending" -> "语音接收中"
+        "incomplete" -> "语音不完整"
+        "cancelled" -> "语音已取消"
+        else -> if (mediaInteractive) "点击播放" else content.details.firstOrNull()
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.widthIn(min = barWidth),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = PyIcons.voice,
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(18.dp),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                val heights = listOf(8.dp, 14.dp, 10.dp, 18.dp, 12.dp, 16.dp, 9.dp)
+                heights.forEach { h ->
+                    Box(
+                        Modifier
+                            .width(2.5.dp)
+                            .height(h)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(ink.copy(alpha = 0.45f)),
+                    )
+                }
+            }
+            Text(
+                text = content.body ?: String.format(Locale.ROOT, "%.1f\"", seconds),
+                style = type.subheadline.copy(fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                color = ink,
+            )
+        }
+        if (!subText.isNullOrBlank()) {
+            Text(
+                text = subText,
+                style = type.caption2,
+                color = ink.copy(alpha = 0.65f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun FileCardContent(
+    file: JSONObject,
+    content: MessageContentProjection,
+    ink: Color,
+    mediaInteractive: Boolean,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    val fileName = file.text("name") ?: content.body ?: "未命名文件"
+    val ext = fileName.substringAfterLast('.', "").uppercase(Locale.ROOT).takeIf {
+        it.isNotEmpty() && it != fileName.uppercase(Locale.ROOT) && it.length <= 4
+    }
+    val sizeText = file.positiveLong("byteCount")?.let(::byteLabel)
+    val uploading = file.optBoolean("uploading")
+    val meta = listOfNotNull(
+        sizeText,
+        when {
+            uploading -> "发送端上传中"
+            mediaInteractive -> "点击查看"
+            else -> content.details.firstOrNull { it != sizeText }
+        },
+    ).joinToString(" · ")
+    Row(
+        modifier = Modifier.widthIn(min = 180.dp, max = 260.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(colors.accent.copy(alpha = 0.14f)),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = PyIcons.file,
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(if (ext != null) 16.dp else 20.dp),
+            )
+            if (ext != null) {
+                Text(
+                    text = ext,
+                    style = type.caption2.copy(fontWeight = FontWeight.Bold),
+                    color = colors.accent,
+                    maxLines = 1,
+                )
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = fileName,
+                style = type.subheadline.copy(fontWeight = FontWeight.SemiBold),
+                color = ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (meta.isNotEmpty()) {
+                Text(
+                    text = meta,
+                    style = type.caption2,
+                    color = ink.copy(alpha = 0.68f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaPlaceholderCard(
+    isVideo: Boolean,
+    badge: String?,
+    caption: String?,
+    ink: Color,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            modifier = Modifier
+                .width(168.dp)
+                .height(104.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(ink.copy(alpha = 0.08f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isVideo) {
+                PyPlayBadge(size = PyPlayBadgeSize.Md)
+            } else {
+                Icon(
+                    imageVector = PyIcons.image,
+                    contentDescription = null,
+                    tint = ink.copy(alpha = 0.48f),
+                    modifier = Modifier.size(32.dp),
+                )
+            }
+            if (!badge.isNullOrBlank()) {
+                Text(
+                    text = badge,
+                    style = type.caption2.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+                    color = colors.tokenWhite,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(colors.primaryText.copy(alpha = 0.56f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+        if (!caption.isNullOrBlank()) {
+            Text(
+                text = caption,
+                style = type.caption2,
+                color = ink.copy(alpha = 0.65f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PaymentCardContent(content: MessageContentProjection, ink: Color) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    Row(
+        modifier = Modifier
+            .widthIn(min = 188.dp, max = 250.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.warning.copy(alpha = 0.14f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(colors.warning.copy(alpha = 0.22f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = PyIcons.payment,
+                contentDescription = null,
+                tint = colors.warning,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            content.body?.let {
+                Text(
+                    text = it,
+                    style = type.subheadline.copy(fontWeight = FontWeight.SemiBold),
+                    color = ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val meta = (listOfNotNull(content.title) + content.details).distinct().joinToString(" · ")
+            if (meta.isNotEmpty()) {
+                Text(
+                    text = meta,
+                    style = type.caption2,
+                    color = ink.copy(alpha = 0.72f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ForwardRecordCardContent(content: MessageContentProjection, ink: Color) {
+    val type = PyTheme.type
+    val excerptLines = content.details.flatMap { it.lines() }.filter { it.isNotBlank() }.take(4)
+    Column(
+        modifier = Modifier.widthIn(min = 184.dp, max = 260.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = content.body ?: "聊天记录",
+            style = type.subheadline.copy(fontWeight = FontWeight.SemiBold),
+            color = ink,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (excerptLines.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    Modifier
+                        .width(2.dp)
+                        .height((excerptLines.size * 16).coerceAtLeast(18).dp)
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(ink.copy(alpha = 0.25f)),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    excerptLines.forEach { line ->
+                        Text(
+                            text = line,
+                            style = type.caption,
+                            color = ink.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = ink.copy(alpha = 0.14f))
+        Text(
+            text = "聊天记录",
+            style = type.caption2,
+            color = ink.copy(alpha = 0.58f),
+        )
+    }
+}
+
+@Composable
+private fun CallHistoryContent(content: MessageContentProjection, ink: Color) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = PyIcons.call,
+            contentDescription = null,
+            tint = colors.accent,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = content.body ?: content.title ?: "语音/视频通话",
+            style = type.subheadline,
+            color = ink,
+        )
+    }
+}
+
+@Composable
+private fun StructuredCardContent(
+    icon: ImageVector,
+    content: MessageContentProjection,
+    ink: Color,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    Column(
+        modifier = Modifier.widthIn(min = 160.dp, max = 260.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        content.title?.let { label ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = label,
+                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                    color = ink.copy(alpha = 0.7f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        content.body?.let {
+            Text(
+                text = it,
+                style = type.subheadline.copy(fontWeight = FontWeight.SemiBold),
+                color = ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        content.details.take(3).forEach {
+            Text(
+                text = it,
+                style = type.caption,
+                color = ink.copy(alpha = 0.72f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+private fun formatDurationSeconds(seconds: Long): String {
+    val min = seconds / 60L
+    val sec = seconds % 60L
+    return String.format(Locale.US, "%d:%02d", min, sec)
 }
 
 /** Consumes the same top-level row serialized by protocol-bridge's sync projection. */
