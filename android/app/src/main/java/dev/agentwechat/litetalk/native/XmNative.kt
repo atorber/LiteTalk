@@ -64,4 +64,41 @@ object XmNative {
 
     @JvmStatic
     external fun vaultDelete(slot: ByteArray): Int
+
+    /**
+     * 发表一条朋友圈。request 是 {generation, intent} 的 JSON；media 是 0 项（纯文）、
+     * 1..9 张 JPEG，或 [mp4, 封面 JPEG]（视频）。transfer 来自 [transferNew]，可为 0。
+     * 回执仍是 JSON；媒体总量超过 64 MiB 时 Rust 侧直接拒绝。该调用会阻塞，勿在主线程调用。
+     */
+    @JvmStatic
+    external fun publishMoment(handle: Long, request: ByteArray, media: Array<ByteArray>, transfer: Long): ByteArray?
+
+    /** 单次传输的取消/进度能力；用完后必须 [transferFree]。 */
+    @JvmStatic external fun transferNew(): Long
+    @JvmStatic external fun transferCancel(transfer: Long)
+    @JvmStatic external fun transferProgress(transfer: Long): Long
+    @JvmStatic external fun transferFree(transfer: Long)
+
+    /**
+     * 发送一条图片消息（display JPEG，≤4 MiB）。request 是 PictureInput JSON。
+     * 回执 kind 为 accepted/rejected/not_submitted/needs_review。阻塞调用，勿在主线程使用。
+     */
+    @JvmStatic
+    external fun sendPicture(handle: Long, request: ByteArray, jpeg: ByteArray): ByteArray?
+
+    /** 发送一条文件消息（内容 ≤ 附件上限）。 */
+    @JvmStatic
+    external fun sendFile(handle: Long, request: ByteArray, file: ByteArray): ByteArray?
+
+    /** 发送一条视频消息：movie 为 MP4（≤16 MiB），poster 为 JPEG 封面（≤192 KiB）。 */
+    @JvmStatic
+    external fun sendVideo(handle: Long, request: ByteArray, movie: ByteArray, poster: ByteArray): ByteArray?
+
+    /** 发送一条语音消息：mono 16 kHz s16le PCM（Rust 侧做 SILK 编码）。 */
+    @JvmStatic
+    external fun sendVoice(handle: Long, request: ByteArray, pcm: ByteArray): ByteArray?
+
+    /** 发送一条表情消息：原始 GIF 字节（Rust 校验 xm_sticker_can_send 同一规则）。 */
+    @JvmStatic
+    external fun sendSticker(handle: Long, request: ByteArray, gif: ByteArray): ByteArray?
 }

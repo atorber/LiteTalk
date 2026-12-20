@@ -207,6 +207,11 @@ internal fun InboxScreen(
                 actionHost = actionHost,
                 typingEnabled = active,
                 senderNames = controller.senderNames,
+                mediaSending = controller.mediaSending,
+                onSendPictures = { uris -> controller.sendPictureGroup(uris) },
+                onSendVideo = controller::sendVideo,
+                onSendFile = controller::sendFile,
+                onSendVoice = controller::sendVoice,
             )
         }
         forwardRequest?.let { request ->

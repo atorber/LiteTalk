@@ -43,6 +43,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,6 +86,7 @@ internal fun MomentsScreen(
     call: suspend (JSONObject) -> JSONObject,
     onBack: (() -> Unit)? = null,
     interactions: MomentsInteractionsController? = null,
+    publish: MomentsPublishTransport? = null,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -92,6 +94,21 @@ internal fun MomentsScreen(
     val state = remember(account) { MomentsReadState(account) }
     var author by remember(account) { mutableStateOf<MomentsAuthorState?>(null) }
     val latestAuthor by rememberUpdatedState(author)
+    val context = LocalContext.current
+    var composerOpen by remember(account) { mutableStateOf(false) }
+    val ledger = remember(account) {
+        MomentsPublishLedger(account, PreferencesMomentsPublishJournal(context, account))
+    }
+    val publisher = remember(account, publish) {
+        publish?.let { transport ->
+            MomentsPublisher(
+                account = account,
+                ledger = ledger,
+                transport = transport,
+                platformContext = { MomentsPlatformContext.build(context, System.currentTimeMillis() / 1000) },
+            )
+        }
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(state, lifecycle, interactions) {
         val observer = LifecycleEventObserver { _, event ->
@@ -104,6 +121,22 @@ internal fun MomentsScreen(
         onDispose { lifecycle.removeObserver(observer); state.cancel(); interactions?.cancel(); latestAuthor?.setActive(false) }
     }
     LaunchedEffect(state) { state.loadFeed(scope, { latestCall(it) }, "refresh") }
+    val activePublisher = publisher
+    if (composerOpen && activePublisher != null) {
+        BackHandler(onBack = { if (!activePublisher.busy) { activePublisher.cancel(); composerOpen = false } })
+        MomentsComposerScreen(
+            ledger = ledger,
+            publisher = activePublisher,
+            onPublished = {
+                composerOpen = false
+                state.notePublished("朋友圈已发布（本机缓存稍后将自动同步）。")
+                state.loadFeed(scope, { latestCall(it) }, "force_refresh")
+            },
+            onClose = { activePublisher.cancel(); composerOpen = false },
+            modifier = modifier,
+        )
+        return
+    }
     var inboxOpen by remember(account) { mutableStateOf(false) }
     if (inboxOpen && interactions != null) {
         BackHandler(onBack = { inboxOpen = false })
@@ -167,6 +200,15 @@ internal fun MomentsScreen(
             PyLargeTitle(
                 title = "朋友圈",
                 actions = {
+                    if (publish != null) {
+                        IconButton(onClick = { composerOpen = true }) {
+                            Icon(
+                                imageVector = PyIcons.compose,
+                                contentDescription = "发表朋友圈",
+                                tint = colors.accent,
+                            )
+                        }
+                    }
                     if (interactions != null) {
                         BadgedBox(badge = { PyUnreadBadge(count = interactions.unreadCount) }) {
                             IconButton(onClick = { inboxOpen = true; interactions.sync() }) {
@@ -223,6 +265,9 @@ internal fun MomentsScreen(
             }
         }
         state.notice?.let {
+            Text(it, style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp))
+        }
+        state.publishNotice?.let {
             Text(it, style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp))
         }
         if (state.busy) {
@@ -829,6 +874,8 @@ internal class MomentsReadState(private val account: String) {
     var needsRefresh by mutableStateOf(false); private set
     var error by mutableStateOf<String?>(null); private set
     var notice by mutableStateOf<String?>(null); private set
+    /** 发表成功后的提示：独立于读取流程的 notice，避免被下一次读取清空。 */
+    var publishNotice by mutableStateOf<String?>(null); private set
     /** 最近一次失败的读取类型："refresh"（含 force_refresh）、"more" 或 "detail"。 */
     var failedMode by mutableStateOf<String?>(null); private set
     var lastAutoCursor by mutableStateOf<String?>(null); private set
@@ -861,6 +908,12 @@ internal class MomentsReadState(private val account: String) {
             writeLocked = true
             writeMessage = "写入已中断，结果未知；请重新读取详情确认，勿重复发送。"
         }
+    }
+
+    /** 发表成功后：记录提示并要求列表重新读取（服务端快照可能尚未同步）。 */
+    fun notePublished(message: String) {
+        publishNotice = message
+        needsRefresh = true
     }
 
     fun closeDetail() {

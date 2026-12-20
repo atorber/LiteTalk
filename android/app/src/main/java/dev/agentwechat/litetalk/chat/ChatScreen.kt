@@ -1,8 +1,12 @@
 package dev.agentwechat.litetalk.chat
 
 import android.graphics.Bitmap
+import android.net.Uri
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -136,6 +140,11 @@ internal fun ChatScreen(
     readThumbnail: (suspend (ChatRow) -> Bitmap?)? = null,
     readFileWithProgress: (suspend (ChatRow, (Float) -> Unit) -> MessageFileReader.Result)? = null,
     senderNames: Map<String, String> = emptyMap(),
+    mediaSending: Boolean = false,
+    onSendPictures: ((List<Uri>) -> Unit)? = null,
+    onSendVideo: ((Uri) -> Unit)? = null,
+    onSendFile: ((Uri) -> Unit)? = null,
+    onSendVoice: ((ByteArray) -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -242,6 +251,59 @@ internal fun ChatScreen(
         if (text.contains("待确认") || text.contains("结果未知")) return@LaunchedEffect
         delay(NOTICE_MILLIS)
         notice = null
+    }
+
+    // —— 出站媒体入口：四类附件 + 语音录制，全部经宿主注入；缺省 null 时入口不出现，
+    // 未接线的调用方行为保持不变（与 actionHost 的注入规则一致）。
+    val voiceCapture = remember(threadId) { VoiceCapture() }
+    var recording by remember(threadId) { mutableStateOf(false) }
+    var recordingSeconds by remember(threadId) { mutableIntStateOf(0) }
+    DisposableEffect(threadId) {
+        // 离开会话或组件销毁时必须释放 AudioRecord：系统只给一条录音通道。
+        onDispose { voiceCapture.cancel() }
+    }
+    val startVoice: () -> Unit = {
+        val failure = voiceCapture.start()
+        if (failure != null) {
+            notice = failure
+        } else {
+            recording = true
+            recordingSeconds = 0
+        }
+    }
+    val finishVoice: (Boolean) -> Unit = { send ->
+        val pcm = if (send) voiceCapture.stop() else voiceCapture.cancel()
+        recording = false
+        recordingSeconds = 0
+        if (send && onSendVoice != null) {
+            // 空采集本地直接拒绝；时长与长度校验在控制器侧（voiceBytesReason）。
+            if (pcm.isEmpty()) notice = "录音太短，未发送。" else onSendVoice(pcm)
+        }
+    }
+    val voicePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) startVoice() else notice = "需要麦克风权限才能发送语音。"
+    }
+    val picturePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(9),
+    ) { uris -> if (uris.isNotEmpty()) onSendPictures?.invoke(uris) }
+    val videoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia(),
+    ) { uri -> uri?.let { onSendVideo?.invoke(it) } }
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri -> uri?.let { onSendFile?.invoke(it) } }
+    // 到 60 秒上限自动收音并发送：继续录只会超限被拒，徒增一次失败提示。
+    LaunchedEffect(recording) {
+        while (recording) {
+            delay(1_000)
+            recordingSeconds += 1
+            if (recordingSeconds >= MediaSendRequests.MAX_VOICE_MS / 1000) {
+                finishVoice(true)
+                break
+            }
+        }
     }
     LaunchedEffect(nearLatest) {
         if (nearLatest) unseenNewCount = 0
@@ -686,6 +748,26 @@ internal fun ChatScreen(
                         onCancel = { pendingQuote = null },
                     )
                     PyRowDivider()
+                }
+                if (recording) {
+                    VoiceRecordingBar(
+                        seconds = recordingSeconds,
+                        maxSeconds = MediaSendRequests.MAX_VOICE_MS / 1000,
+                        onCancel = { finishVoice(false) },
+                        onSend = { finishVoice(true) },
+                    )
+                } else if (canSend && !mediaSending) {
+                    // 四入口各自独立接线：宿主未注入哪项就少哪项，未注入全部则整行不出现。
+                    AttachmentEntryRow(
+                        onPicture = onSendPictures?.let {
+                            { picturePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                        },
+                        onVideo = onSendVideo?.let {
+                            { videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+                        },
+                        onFile = onSendFile?.let { { filePicker.launch(arrayOf("*/*")) } },
+                        onVoice = onSendVoice?.let { { voicePermission.launch(android.Manifest.permission.RECORD_AUDIO) } },
+                    )
                 }
                 ChatComposer(
                     draft = draft,
@@ -1455,6 +1537,81 @@ private fun ReturnToLatestButton(
             style = PyTheme.type.footnote.copy(fontWeight = FontWeight.SemiBold),
             color = tint,
         )
+    }
+}
+
+/** 四类媒体入口一行；宿主只注入了哪几项就只显示哪几项。 */
+@Composable
+private fun AttachmentEntryRow(
+    onPicture: (() -> Unit)?,
+    onVideo: (() -> Unit)?,
+    onFile: (() -> Unit)?,
+    onVoice: (() -> Unit)?,
+) {
+    val colors = PyTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        onPicture?.let { AttachmentEntry("图片", PyIcons.image, it) }
+        onVideo?.let { AttachmentEntry("视频", PyIcons.video, it) }
+        onFile?.let { AttachmentEntry("文件", PyIcons.file, it) }
+        onVoice?.let { AttachmentEntry("语音", PyIcons.voice, it) }
+    }
+}
+
+@Composable
+private fun AttachmentEntry(label: String, icon: ImageVector, onClick: () -> Unit) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .size(PyDim.minTouch)
+            .clip(RoundedCornerShape(PyDim.cardCorner))
+            .clickable(onClick = onClick),
+    ) {
+        Box(
+            modifier = Modifier.size(32.dp).clip(RoundedCornerShape(PyDim.cardCorner))
+                .background(colors.groupedBackground),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(imageVector = icon, contentDescription = label, tint = colors.primaryText,
+                modifier = Modifier.size(18.dp))
+        }
+        Text(text = label, style = type.caption, color = colors.secondaryText,
+            modifier = Modifier.padding(top = 2.dp))
+    }
+}
+
+/** 录音条：计秒 + 取消 / 发送；到达上限由调用方（LaunchedEffect）自动收音。 */
+@Composable
+private fun VoiceRecordingBar(seconds: Int, maxSeconds: Int, onCancel: () -> Unit, onSend: () -> Unit) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "录音中 " + seconds + "″ / " + maxSeconds + "″",
+            style = type.footnote,
+            color = colors.secondaryText,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier = Modifier.heightIn(min = 32.dp).clip(RoundedCornerShape(PyDim.composerCorner))
+                .background(colors.groupedBackground).clickable(onClick = onCancel)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text("取消", style = type.footnote, color = colors.primaryText) }
+        Box(
+            modifier = Modifier.heightIn(min = 32.dp).clip(RoundedCornerShape(PyDim.composerCorner))
+                .background(colors.accent).clickable(onClick = onSend)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text("发送", style = type.footnote, color = colors.accentContentColor()) }
     }
 }
 

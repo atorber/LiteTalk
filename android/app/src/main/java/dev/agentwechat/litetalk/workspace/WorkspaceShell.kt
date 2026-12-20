@@ -50,6 +50,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import org.json.JSONObject
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -57,6 +58,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.agentwechat.litetalk.BuildConfig
 import dev.agentwechat.litetalk.contacts.ContactsScreen
 import dev.agentwechat.litetalk.favorites.CloudFavoritesScreen
+import dev.agentwechat.litetalk.moments.MomentsPublishTransport
 import dev.agentwechat.litetalk.moments.MomentsScreen
 import dev.agentwechat.litetalk.native.XmNative
 import dev.agentwechat.litetalk.pyui.LocalPyAvatarLoader
@@ -218,6 +220,10 @@ internal fun WorkspaceShell(
                             call = controller::featureCall,
                             onBack = null, // 标签根页面：不显示返回、不注册返回
                             interactions = interactions,
+                            publish = object : MomentsPublishTransport {
+                                override suspend fun publish(intent: JSONObject, media: List<ByteArray>): JSONObject? =
+                                    controller.publishMoment(intent, media)
+                            },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }

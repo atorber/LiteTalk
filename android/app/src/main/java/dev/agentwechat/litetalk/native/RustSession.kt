@@ -75,6 +75,69 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
     }
 
     /**
+     * Binary submissions never travel through [call]: the control JSON is already final and the
+     * payload is passed to its own ABI. A null reply means the native side refused the call
+     * outright, which callers must treat as "not submitted" and never retry blindly.
+     *
+     * The deadline closes the session exactly like [call] with a timeout, so a hung upload can
+     * never keep the call lock forever. The session is unusable afterwards.
+     */
+    private suspend fun <T> native(timeoutMillis: Long, block: () -> T?): T? = coroutineScope {
+        require(timeoutMillis > 0) { "Timeout must be positive" }
+        val timedOut = AtomicBoolean(false)
+        val watchdog = launch(Dispatchers.IO) {
+            delay(timeoutMillis)
+            timedOut.set(true)
+            close()
+        }
+        try {
+            val reply = withContext(Dispatchers.IO) {
+                calls.lock()
+                try {
+                    lifetime.read {
+                        check(!closed.get()) { "Session closed" }
+                        block()
+                    }
+                } finally {
+                    calls.unlock()
+                }
+            }
+            if (timedOut.get()) throw TimedOut()
+            reply
+        } catch (failure: Exception) {
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+            throw if (timedOut.get()) TimedOut() else failure
+        } finally {
+            watchdog.cancel()
+        }
+    }
+
+    /** request = {"generation": lease, "intent": {...}}; media = 0..9 JPEGs or [mp4, poster]. */
+    internal suspend fun publishMoment(
+        request: ByteArray, media: Array<ByteArray>, transfer: Long, timeoutMillis: Long = 180_000
+    ): ByteArray? = native(timeoutMillis) { XmNative.publishMoment(handle, request, media, transfer) }
+
+    internal suspend fun sendPicture(
+        request: ByteArray, jpeg: ByteArray, timeoutMillis: Long = 60_000
+    ): ByteArray? = native(timeoutMillis) { XmNative.sendPicture(handle, request, jpeg) }
+
+    internal suspend fun sendFile(
+        request: ByteArray, file: ByteArray, timeoutMillis: Long = 120_000
+    ): ByteArray? = native(timeoutMillis) { XmNative.sendFile(handle, request, file) }
+
+    internal suspend fun sendVideo(
+        request: ByteArray, movie: ByteArray, poster: ByteArray, timeoutMillis: Long = 120_000
+    ): ByteArray? = native(timeoutMillis) { XmNative.sendVideo(handle, request, movie, poster) }
+
+    internal suspend fun sendVoice(
+        request: ByteArray, pcm: ByteArray, timeoutMillis: Long = 60_000
+    ): ByteArray? = native(timeoutMillis) { XmNative.sendVoice(handle, request, pcm) }
+
+    internal suspend fun sendSticker(
+        request: ByteArray, gif: ByteArray, timeoutMillis: Long = 60_000
+    ): ByteArray? = native(timeoutMillis) { XmNative.sendSticker(handle, request, gif) }
+
+    /**
      * A blocking JNI call cannot be interrupted by coroutine cancellation, so
      * the deadline closes the session, which revokes the in-flight native call.
      * The session is unusable afterwards.

@@ -2,6 +2,7 @@ package dev.agentwechat.litetalk.workspace
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import androidx.compose.runtime.getValue
@@ -16,10 +17,15 @@ import dev.agentwechat.litetalk.chat.hasFileAttachment
 import dev.agentwechat.litetalk.chat.hasPreviewAttachment
 import dev.agentwechat.litetalk.chat.isCanonicalServerID
 import dev.agentwechat.litetalk.chat.isMemberIdentity
+import dev.agentwechat.litetalk.chat.ChatOutgoingMedia
+import dev.agentwechat.litetalk.chat.MediaReady
+import dev.agentwechat.litetalk.chat.MediaSendControl
+import dev.agentwechat.litetalk.chat.MediaSendRequests
 import dev.agentwechat.litetalk.chat.MediaViewerItems
 import dev.agentwechat.litetalk.login.installationID
 import dev.agentwechat.litetalk.moments.MomentsInteractionsController
 import dev.agentwechat.litetalk.moments.MomentsInteractionsHost
+import dev.agentwechat.litetalk.moments.MomentsPublish
 import dev.agentwechat.litetalk.native.RustSession
 import dev.agentwechat.litetalk.native.XmNative
 import dev.agentwechat.litetalk.native.MediaReader
@@ -42,6 +48,19 @@ internal sealed interface AvatarWireOutcome {
     class Pixels(val bytes: ByteArray) : AvatarWireOutcome
     data object Unavailable : AvatarWireOutcome
     data object Transient : AvatarWireOutcome
+}
+/** 媒体提交结果：分组发送只在 ACCEPTED 时继续下一张（半组宁可停，也不猜）。 */
+internal enum class MediaSendOutcome {
+    ACCEPTED, REJECTED, NOT_SUBMITTED, NEEDS_REVIEW, SKIPPED, INVALID;
+
+    companion object {
+        fun forPhase(phase: String) = when (phase) {
+            "accepted" -> ACCEPTED
+            "rejected" -> REJECTED
+            "not_submitted" -> NOT_SUBMITTED
+            else -> NEEDS_REVIEW
+        }
+    }
 }
 
 internal sealed interface InboxState {
@@ -105,6 +124,10 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     var messages: List<ChatRow> by mutableStateOf(emptyList())
         private set
     var sending by mutableStateOf(false)
+        private set
+
+    /** 媒体发送独立于文字发送的忙碌位：附件大文件耗时，不该锁住文字通道。 */
+    var mediaSending by mutableStateOf(false)
         private set
     var canSend by mutableStateOf(false)
         private set
@@ -699,6 +722,23 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     }
 
     /**
+     * 朋友圈发表（P06）：一次同步 native 调用，control = {generation, intent}，媒体字节内联传入。
+     *
+     * 发表不进 outbox（未决记录由 MomentsPublishLedger 负责），这里只做三件事：拿前台租约 →
+     * 调一次 RustSession.publishMoment → 把原始回执交回，绝不重试或补发。
+     * 返回 null = 根本没有提交（会话/租约不可用）；拿不到回执或回执无法解码一律抛异常，
+     * 由调用方按「结果未知」锁定入口（可能已发表，不能当成未提交）。
+     */
+    internal suspend fun publishMoment(intent: JSONObject, media: List<ByteArray>): JSONObject? {
+        val reply = withNativeLease { session, lease ->
+            val control = MomentsPublish.envelope(lease, intent).toString().toByteArray(Charsets.UTF_8)
+            session.publishMoment(control, media.toTypedArray(), 0L)
+                ?: throw IllegalStateException("发表未取得回执")
+        } ?: return null
+        return JSONObject(String(reply, Charsets.UTF_8))
+    }
+
+    /**
      * 朋友圈互动收件箱的宿主桥接。
      *
      * moments_sync 的 Rust 变体没有 account 字段（只有 generation），moment_notices_read 两者都有；
@@ -1084,6 +1124,240 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 sending = false
                 if (ticket == generation) publishLocal()
             }
+        }
+    }
+
+    // —— 出站媒体：与 submitText 同一条出站队列、同一套回执规则（不重放、不猜回执）。
+    // 差别只在载荷：控制 JSON + 二进制经 RustSession 的 send* 包装提交；
+    // 媒体字节绝不落 SQLite，outbox 气泡只存 body 元数据（"[图片]" 等）。
+
+    /** 单张图片（无分组字段）。 */
+    fun sendPicture(uri: Uri) = sendPictureGroup(listOf(uri))
+
+    /**
+     * 多图：N≥2 时整组共享 image_group_id/count，逐张顺序提交；
+     * 任一张非 accepted（拒绝/不确定/失败）即停——继续发会制造半组，重发会制造重复。
+     */
+    fun sendPictureGroup(uris: List<Uri>) {
+        val thread = selectedThread ?: return
+        if (uris.isEmpty() || disposed || !foreground || !canSend || mediaSending) return
+        val ticket = generation
+        scope.launch {
+            mediaSending = true
+            notice = null
+            try {
+                // 先把整组在本地准备好：任何一张不可读/压不动就整组不发。
+                val prepared = ArrayList<ByteArray>(uris.size)
+                for (uri in uris) {
+                    val picture = ChatOutgoingMedia.preparePicture(app.contentResolver, uri)
+                    if (picture is MediaReady.Failed) {
+                        if (ticket == generation) notice = picture.reason
+                        return@launch
+                    }
+                    if (picture !is MediaReady.Picture) return@launch
+                    prepared += picture.jpeg
+                }
+                val groupID = if (prepared.size >= 2) UUID.randomUUID().toString() else null
+                val total = prepared.size
+                for (jpeg in prepared) {
+                    val outcome = submitPictureItem(thread, jpeg, groupID, total)
+                    if (outcome != MediaSendOutcome.ACCEPTED) break
+                }
+            } finally {
+                mediaSending = false
+                if (ticket == generation) publishLocal()
+            }
+        }
+    }
+
+    private suspend fun submitPictureItem(
+        thread: String,
+        jpeg: ByteArray,
+        groupID: String?,
+        total: Int,
+    ): MediaSendOutcome {
+        when (val reason = MediaSendRequests.pictureBytesReason(jpeg)) {
+            null -> Unit
+            else -> {
+                notice = reason
+                return MediaSendOutcome.INVALID
+            }
+        }
+        return submitMediaOperation(
+            thread = thread,
+            body = "[图片]",
+            build = { operation, clientId, createdAt ->
+                MediaSendRequests.pictureControl(
+                    operation, saved.account, thread, clientId, createdAt,
+                    groupID,
+                    if (groupID != null) total else null,
+                )
+            },
+            submit = { session, control -> session.sendPicture(control, jpeg) },
+        )
+    }
+
+    fun sendVideo(uri: Uri) {
+        val thread = selectedThread ?: return
+        if (disposed || !foreground || !canSend || mediaSending) return
+        val ticket = generation
+        scope.launch {
+            mediaSending = true
+            notice = null
+            try {
+                when (val video = ChatOutgoingMedia.prepareVideo(app, uri)) {
+                    is MediaReady.Failed -> if (ticket == generation) notice = video.reason
+                    is MediaReady.Video -> submitMediaOperation(
+                        thread = thread,
+                        body = "[视频]",
+                        build = { operation, clientId, createdAt ->
+                            MediaSendRequests.videoControl(
+                                operation, saved.account, thread, clientId, createdAt, video.seconds)
+                        },
+                        submit = { session, control -> session.sendVideo(control, video.movie, video.poster) },
+                    )
+                    else -> Unit
+                }
+            } finally {
+                mediaSending = false
+                if (ticket == generation) publishLocal()
+            }
+        }
+    }
+
+    fun sendFile(uri: Uri) {
+        val thread = selectedThread ?: return
+        if (disposed || !foreground || !canSend || mediaSending) return
+        val ticket = generation
+        scope.launch {
+            mediaSending = true
+            notice = null
+            try {
+                when (val attachment = ChatOutgoingMedia.prepareFile(app.contentResolver, uri)) {
+                    is MediaReady.Failed -> if (ticket == generation) notice = attachment.reason
+                    is MediaReady.File -> submitMediaOperation(
+                        thread = thread,
+                        body = "[文件] " + attachment.name,
+                        build = { operation, clientId, createdAt ->
+                            MediaSendRequests.fileControl(
+                                operation, saved.account, thread, clientId, createdAt, attachment.name)
+                        },
+                        submit = { session, control -> session.sendFile(control, attachment.bytes) },
+                    )
+                    else -> Unit
+                }
+            } finally {
+                mediaSending = false
+                if (ticket == generation) publishLocal()
+            }
+        }
+    }
+
+    fun sendVoice(pcm: ByteArray) {
+        val thread = selectedThread ?: return
+        if (disposed || !foreground || !canSend || mediaSending) return
+        when (val reason = MediaSendRequests.voiceBytesReason(pcm)) {
+            null -> Unit
+            else -> {
+                notice = reason
+                return
+            }
+        }
+        // 32000 字节/秒（16 kHz × s16le）；不足 1 秒按 1 秒展示。
+        val seconds = ((pcm.size + 31_999) / 32_000).coerceIn(1, MediaSendRequests.MAX_VOICE_MS / 1000)
+        val ticket = generation
+        scope.launch {
+            mediaSending = true
+            notice = null
+            try {
+                submitMediaOperation(
+                    thread = thread,
+                    body = "[语音] " + seconds + "″",
+                    build = { operation, clientId, createdAt ->
+                        MediaSendRequests.voiceControl(operation, saved.account, thread, clientId, createdAt)
+                    },
+                    submit = { session, control -> session.sendVoice(control, pcm) },
+                )
+            } finally {
+                mediaSending = false
+                if (ticket == generation) publishLocal()
+            }
+        }
+    }
+
+    /**
+     * 媒体出站公共流水：enqueue（只存元数据）→ publishLocal → [withNativeLease] 拿前台会话
+     * → canMessage/begin → RustSession send* → settle。绝不重试；不确定一律 needs_review。
+     * 与 [submitText] 的区别只有：提交通道是 RustSession 包装而非 session.call，且载荷是二进制。
+     */
+    private suspend fun submitMediaOperation(
+        thread: String,
+        body: String,
+        build: (String, Long, Long) -> MediaSendControl,
+        submit: suspend (RustSession, ByteArray) -> ByteArray?,
+    ): MediaSendOutcome {
+        val ticket = generation
+        val operationID = UUID.randomUUID().toString()
+        val clientID = XmNative.textClientId(operationID.toByteArray(Charsets.UTF_8))
+        if (clientID == 0L) {
+            notice = "无法生成消息标识。"
+            return MediaSendOutcome.INVALID
+        }
+        val createdAt = System.currentTimeMillis() / 1000
+        val control = build(operationID, clientID, createdAt)
+        if (control !is MediaSendControl.Ok) {
+            notice = (control as MediaSendControl.Invalid).reason
+            return MediaSendOutcome.INVALID
+        }
+        val controlBytes = control.json.toString().toByteArray(Charsets.UTF_8)
+        if (controlBytes.size > MediaSendRequests.MAX_CONTROL_BYTES) {
+            notice = "消息头过长，无法发送。"
+            return MediaSendOutcome.INVALID
+        }
+        val payload = JSONObject(control.json.toString()).put("body", body)
+        var persisted = false
+        var submitted = false
+        try {
+            withContext(Dispatchers.IO) { store.enqueue(operationID, thread, clientID, createdAt, payload) }
+            persisted = true
+            publishLocal()
+            val outcome = withNativeLease { session, leaseTicket ->
+                if (leaseTicket != generation || !foreground || owner !== session ||
+                    !withContext(Dispatchers.IO) { store.canMessage(thread) }
+                ) {
+                    withContext(Dispatchers.IO) { store.settle(operationID, "not_submitted") }
+                    return@withNativeLease MediaSendOutcome.NOT_SUBMITTED
+                }
+                if (!withContext(Dispatchers.IO) { store.begin(operationID) }) {
+                    return@withNativeLease MediaSendOutcome.SKIPPED
+                }
+                submitted = true
+                // Never retry this call: a missing receipt may still mean delivery succeeded.
+                val reply = submit(session, controlBytes)
+                val phase = MediaSendRequests.receiptPhase(reply)
+                val receipt = MediaSendRequests.receiptJson(reply)
+                withContext(NonCancellable + Dispatchers.IO) { store.settle(operationID, phase, receipt) }
+                MediaSendOutcome.forPhase(phase)
+            }
+            if (outcome == null) {
+                // 无前台连接：已入队条目落为未提交，不盲目补发。
+                withContext(NonCancellable + Dispatchers.IO) { store.settle(operationID, "not_submitted") }
+                notice = "消息尚未发送。"
+                return MediaSendOutcome.NOT_SUBMITTED
+            }
+            when (outcome) {
+                MediaSendOutcome.NEEDS_REVIEW -> notice = "发送结果待确认，请勿重复发送。"
+                MediaSendOutcome.NOT_SUBMITTED -> notice = "消息尚未发送。"
+                else -> Unit
+            }
+            return outcome
+        } catch (failure: Exception) {
+            if (persisted) withContext(NonCancellable + Dispatchers.IO) {
+                store.settle(operationID, if (submitted) "needs_review" else "not_submitted")
+            }
+            notice = if (submitted) "发送结果待确认，请勿重复发送。" else "消息尚未发送。"
+            if (failure is CancellationException) throw failure
+            return if (submitted) MediaSendOutcome.NEEDS_REVIEW else MediaSendOutcome.NOT_SUBMITTED
         }
     }
 
