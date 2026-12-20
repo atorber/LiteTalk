@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.agentwechat.litetalk.native.RustSession
+import dev.agentwechat.litetalk.workspace.AccountLogoutJournal
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -183,6 +184,9 @@ internal class LoginController(context: Context) {
                 val reply = checked(boundedCall(pending, request("accept_discovered").put("account", account), 30_000))
                 require(reply.getString("kind") == "connected" && reply.getString("account") == account)
                 withContext(Dispatchers.IO) { saveBinding(account, requireNotNull(pending.profile), true) }
+                // The QR flow re-approved this account: the earlier logout record no longer
+                // blocks restoration and nothing from that intent is ever submitted again.
+                withContext(Dispatchers.IO) { AccountLogoutJournal.open(app, account).clearAfterReapproval() }
                 ensureActive()
                 if (generation == ticket) state = LoginState.Accepted(account)
             } catch (_: TimeoutCancellationException) {
@@ -244,7 +248,13 @@ internal class LoginController(context: Context) {
         val preferences = app.getSharedPreferences("discovered_routes", Context.MODE_PRIVATE)
         val key = "account.${account.lowercase(java.util.Locale.ROOT)}"
         if (!accepted && preferences.contains(key)) {
-            throw LoginFailure(LoginState.Failed("此账号已有本机授权记录，请返回已保存账号恢复连接。"))
+            // A logged-out account keeps its binding until it is removed; a fresh QR
+            // approval of that same account is the way back in, so only a live
+            // (record-free) enrollment refuses to be paired twice.
+            val signedOut = runCatching { AccountLogoutJournal.open(app, account).load() != null }.getOrDefault(false)
+            if (!signedOut) {
+                throw LoginFailure(LoginState.Failed("此账号已有本机授权记录，请返回已保存账号恢复连接。"))
+            }
         }
         val binding = JSONObject().put("version", 1).put("account", account)
             .put("pairedProfile", profile).put("accepted", accepted)

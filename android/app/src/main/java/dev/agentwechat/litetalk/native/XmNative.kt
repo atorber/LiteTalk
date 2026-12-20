@@ -21,6 +21,18 @@ object XmNative {
     @JvmStatic
     external fun sessionNewDirectRoute(route: ByteArray, vault: ByteArray, installation: ByteArray): Long
 
+    /** Re-resolves the bootstrap addresses of a stored route; a `direct_profile` envelope or a problem. */
+    @JvmStatic external fun refreshDirectProfile(route: ByteArray): ByteArray?
+
+    /** XM_DIRECT_ROUTE_* bits of a stored route; 0 when the profile cannot be decoded. */
+    @JvmStatic external fun directRouteCoverage(route: ByteArray): Int
+
+    /** True when [route] and [vault] describe the same enrollment. */
+    @JvmStatic external fun directProfilesMatch(route: ByteArray, vault: ByteArray): Boolean
+
+    /** One short and one long bootstrap connect-and-close probe; a `direct_route_probe` reply. */
+    @JvmStatic external fun probeDirectRoutes(route: ByteArray): ByteArray?
+
     @JvmStatic external fun sessionCall(handle: Long, request: ByteArray): ByteArray?
     @JvmStatic external fun sessionCancel(handle: Long)
     @JvmStatic external fun sessionFree(handle: Long)

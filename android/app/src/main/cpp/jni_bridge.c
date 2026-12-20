@@ -40,6 +40,11 @@ extern void xm_session_reply_free(XMNativeReply);
 extern void xm_session_cancel(XMNativeSession *);
 extern void xm_session_free(XMNativeSession *);
 extern uint64_t xm_session_push_foreground(const XMNativeSession *, uint8_t);
+extern XMNativeReply xm_session_refresh_direct_profile(const uint8_t *, size_t);
+extern uint32_t xm_session_direct_route_coverage(const uint8_t *, size_t);
+extern uint8_t xm_session_direct_profiles_match(const uint8_t *, size_t,
+                                                 const uint8_t *, size_t);
+extern XMNativeReply xm_session_probe_direct_routes(const uint8_t *, size_t);
 
 typedef struct XMFileTransfer XMFileTransfer;
 extern XMFileTransfer *xm_file_transfer_new(void);
@@ -196,6 +201,75 @@ XM_JNI(jlong, sessionNewDirectRoute)(JNIEnv *env, jclass clazz, jbyteArray route
   free(route_bytes);
   free(vault_bytes);
   return (jlong)(intptr_t)session;
+}
+
+/// Copy one bounded profile buffer; NULL when the array is missing or oversized.
+static uint8_t *profile_bytes(JNIEnv *env, jbyteArray array, size_t *len) {
+  if (array == NULL) return NULL;
+  jsize size = (*env)->GetArrayLength(env, array);
+  if (size <= 0 || size > 16384) return NULL;
+  uint8_t *bytes = malloc((size_t)size);
+  if (bytes == NULL) return NULL;
+  (*env)->GetByteArrayRegion(env, array, 0, size, (jbyte *)bytes);
+  if ((*env)->ExceptionCheck(env)) {
+    free(bytes);
+    return NULL;
+  }
+  *len = (size_t)size;
+  return bytes;
+}
+
+/// Re-resolve the bootstrap addresses of a stored route; the reply is a
+/// direct_profile envelope or a problem, exactly like prepareDiscovery.
+XM_JNI(jbyteArray, refreshDirectProfile)(JNIEnv *env, jclass clazz, jbyteArray route) {
+  (void)clazz;
+  size_t len = 0;
+  uint8_t *bytes = profile_bytes(env, route, &len);
+  if (bytes == NULL) return NULL;
+  XMNativeReply reply = xm_session_refresh_direct_profile(bytes, len);
+  free(bytes);
+  return session_reply(env, reply);
+}
+
+/// XM_DIRECT_ROUTE_* bits; 0 means the profile could not be decoded.
+XM_JNI(jint, directRouteCoverage)(JNIEnv *env, jclass clazz, jbyteArray route) {
+  (void)clazz;
+  size_t len = 0;
+  uint8_t *bytes = profile_bytes(env, route, &len);
+  if (bytes == NULL) return 0;
+  uint32_t coverage = xm_session_direct_route_coverage(bytes, len);
+  free(bytes);
+  return (jint)coverage;
+}
+
+/// 1 when [route] and [vault] describe the same enrollment (account, label,
+/// bootstrap hosts, device identity), 0 otherwise.
+XM_JNI(jboolean, directProfilesMatch)(JNIEnv *env, jclass clazz, jbyteArray route,
+                                      jbyteArray vault) {
+  (void)clazz;
+  size_t route_len = 0, vault_len = 0;
+  uint8_t *route_bytes = profile_bytes(env, route, &route_len);
+  uint8_t *vault_bytes = profile_bytes(env, vault, &vault_len);
+  if (route_bytes == NULL || vault_bytes == NULL) {
+    free(route_bytes);
+    free(vault_bytes);
+    return JNI_FALSE;
+  }
+  uint8_t matches = xm_session_direct_profiles_match(route_bytes, route_len, vault_bytes, vault_len);
+  free(route_bytes);
+  free(vault_bytes);
+  return matches ? JNI_TRUE : JNI_FALSE;
+}
+
+/// One short and one long bootstrap connect-and-close; no login, no data.
+XM_JNI(jbyteArray, probeDirectRoutes)(JNIEnv *env, jclass clazz, jbyteArray route) {
+  (void)clazz;
+  size_t len = 0;
+  uint8_t *bytes = profile_bytes(env, route, &len);
+  if (bytes == NULL) return NULL;
+  XMNativeReply reply = xm_session_probe_direct_routes(bytes, len);
+  free(bytes);
+  return session_reply(env, reply);
 }
 
 XM_JNI(jbyteArray, sessionCall)(JNIEnv *env, jclass clazz, jlong handle,

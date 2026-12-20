@@ -147,6 +147,10 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     private var messagesRevision = 0L
     var state: InboxState by mutableStateOf(InboxState.Idle)
         private set
+    /** The saved account this controller belongs to. */
+    val account: String get() = saved.account
+    /** True while a foreground session can carry account-level requests (logout, forget). */
+    val liveSession: Boolean get() = foreground && state is InboxState.Connected && nativeGeneration != 0L
     var threads: List<Conversation> by mutableStateOf(emptyList())
         private set
     var selectedThread: String? by mutableStateOf(null)
@@ -347,6 +351,20 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             var session: RustSession? = null
             try {
                 publishLocal()
+                // A logout record (settled or not) is a durable local sign-out: the
+                // enrollment only comes back after the QR flow re-approves this account.
+                val journal = withContext(Dispatchers.IO) {
+                    runCatching { AccountLogoutJournal.open(app, saved.account).load() }
+                }
+                val blocked = journal.getOrNull()
+                if (blocked != null || journal.isFailure) {
+                    state = InboxState.Failed(
+                        saved.account,
+                        (blocked?.title ?: "本机退出记录无法读取。") + " 请重新扫码确认本机授权后再连接。",
+                        false,
+                    )
+                    return@launch
+                }
                 val installation = withContext(Dispatchers.IO) { installationID(app) }
                 session = RustSession.reopen(saved.profile, saved.vault, installation)
                 ensureActive()
@@ -820,6 +838,27 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             }
         } finally {
             priorityCalls.decrementAndGet()
+        }
+    }
+
+    /**
+     * Account-level logout on the live session. Rust bounds the exchange at 35 s and
+     * then shuts the session down, so this waits longer than a normal feature call;
+     * the journal must already hold the `submitting` intent before this is invoked.
+     */
+    suspend fun logoutCall(input: JSONObject): JSONObject {
+        val ticket = generation
+        val session = owner ?: error("连接尚未就绪")
+        val lease = nativeGeneration
+        check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
+        return try {
+            wire.withLock {
+                check(ticket == generation && foreground && owner === session) { "连接已切换" }
+                checked(session, bindFeatureRequest(input, saved.account, lease), 50_000)
+            }
+        } finally {
+            // The host closes the session after a logout; nothing else may reuse it.
+            if (owner === session) retire()
         }
     }
 

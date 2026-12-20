@@ -62,6 +62,7 @@ import dev.agentwechat.litetalk.pyui.PySegmentedControl
 import dev.agentwechat.litetalk.pyui.PySwitch
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.workspace.RouteStore
+import dev.agentwechat.litetalk.workspace.InboxController
 import dev.agentwechat.litetalk.workspace.SavedAccount
 
 /**
@@ -78,6 +79,12 @@ internal fun SettingsScreen(
     onSelectAccount: ((SavedAccount) -> Unit)? = null,
     account: String? = null,
     footer: (@Composable () -> Unit)? = null,
+    /** 当前账号的前台连接；为 null 时账号页只能做本机操作（不能向微信提交退出）。 */
+    controller: InboxController? = null,
+    /** 当前账号退出或被移除后调用，让宿主结束工作区。 */
+    onLoggedOut: (() -> Unit)? = null,
+    /** 路由刷新成功后回调，宿主据此替换当前账号的路由，供下次连接使用。 */
+    onRouteRefreshed: ((SavedAccount) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val preferences = rememberAppPreferences()
@@ -104,7 +111,14 @@ internal fun SettingsScreen(
         camera = permissionTitle(context, Manifest.permission.CAMERA)
     }
     if (accountsPage) {
-        AccountsScreen(onBack = { accountsPage = false }, onSelect = onSelectAccount, modifier = modifier)
+        AccountsScreen(
+            onBack = { accountsPage = false },
+            onSelect = onSelectAccount,
+            modifier = modifier,
+            controller = controller,
+            onLoggedOut = onLoggedOut,
+            onRouteRefreshed = onRouteRefreshed,
+        )
         return
     }
     // 标签根页面不拦截系统返回；只有被推入时才返回上一层。

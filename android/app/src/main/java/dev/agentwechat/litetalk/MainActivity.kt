@@ -121,6 +121,9 @@ private fun HomeScreen(pendingThread: String?, onThreadHandled: () -> Unit) {
             onSwitchAccount = { chooser = true },
             pendingThread = pendingThread,
             onThreadHandled = onThreadHandled,
+            // 账号页退出/移除当前账号后回到账号选择；路由刷新只替换保存的路由，不打断当前连接。
+            onLoggedOut = { selected = null },
+            onRouteRefreshed = { refreshed -> if (selected?.account == refreshed.account) selected = refreshed },
         )
         return
     }

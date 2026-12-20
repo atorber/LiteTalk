@@ -98,6 +98,10 @@ internal fun WorkspaceShell(
     /** 从通知点进来要打开的会话；打开后由 [onThreadHandled] 清掉，避免重复打开。 */
     pendingThread: String? = null,
     onThreadHandled: () -> Unit = {},
+    /** 当前账号退出或被移除后由账号页调用，宿主据此结束工作区。 */
+    onLoggedOut: () -> Unit = {},
+    /** 账号页刷新了当前账号的路由，宿主保存新路由供下次连接使用。 */
+    onRouteRefreshed: (SavedAccount) -> Unit = {},
 ) {
     val context = LocalContext.current
     val controller = remember(saved.account) { InboxController(context, saved) }
@@ -271,6 +275,10 @@ internal fun WorkspaceShell(
                     onSelectAccount = { onSwitchAccount() },
                     // 自动下载阈值按账号存；多账号时必须显式给出当前账号，否则设置页会隐藏该分组。
                     account = saved.account,
+                    // 只有当前账号的前台连接可以向微信提交退出；本机操作不需要连接。
+                    controller = controller,
+                    onLoggedOut = onLoggedOut,
+                    onRouteRefreshed = onRouteRefreshed,
                     // 开发者自检放进设置页自身滚动流末尾，且仅 Debug 包展示，避免钉死在底部或嵌套滚动。
                     footer = if (BuildConfig.DEBUG) {
                         {

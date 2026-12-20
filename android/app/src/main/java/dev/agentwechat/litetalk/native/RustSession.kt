@@ -275,5 +275,39 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
                 throw failure
             }
         }
+
+        /**
+         * Re-resolves the bootstrap addresses of a stored route without opening a session.
+         * Returns the refreshed profile, or null when the host answered a problem (offline,
+         * busy or an invalid profile); the caller keeps the previous route in that case.
+         */
+        suspend fun refreshRoute(route: ByteArray): ByteArray? = withContext(Dispatchers.IO) {
+            require(route.isNotEmpty() && route.size <= 16 * 1024)
+            val bytes = XmNative.refreshDirectProfile(route) ?: return@withContext null
+            val envelope = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
+                ?: return@withContext null
+            if (envelope.optString("kind") != "direct_profile") return@withContext null
+            val profile = runCatching { Base64.decode(envelope.getString("profile"), Base64.DEFAULT) }.getOrNull()
+            profile?.takeIf { it.isNotEmpty() && it.size <= 16 * 1024 }
+        }
+
+        /** XM_DIRECT_ROUTE_* bits of a stored route, 0 when it cannot be decoded. */
+        suspend fun routeCoverage(route: ByteArray): Int = withContext(Dispatchers.IO) {
+            if (route.isEmpty() || route.size > 16 * 1024) 0 else XmNative.directRouteCoverage(route)
+        }
+
+        /** True when [route] still describes the same enrollment as the [vault] binding. */
+        suspend fun routesMatch(route: ByteArray, vault: ByteArray): Boolean = withContext(Dispatchers.IO) {
+            route.isNotEmpty() && vault.isNotEmpty() && XmNative.directProfilesMatch(route, vault)
+        }
+
+        /**
+         * One short and one long bootstrap connect-and-close probe; never logs in.
+         * The Rust probe bounds each connect itself, so this only awaits the reply.
+         */
+        suspend fun probeRoutes(route: ByteArray): JSONObject? = withContext(Dispatchers.IO) {
+            if (route.isEmpty() || route.size > 16 * 1024) return@withContext null
+            XmNative.probeDirectRoutes(route)?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() }
+        }
     }
 }
