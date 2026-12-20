@@ -1,5 +1,7 @@
 # Android / iOS 功能对齐与验收清单
 
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」。第 1–14 节仍为 12-19 基线。
+
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
 ## 1. 状态与完成标准
@@ -289,3 +291,26 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 3. 链接、小程序、视频号直播等“可解析/可展示/可发布卡片”与“原生执行目标应用/直播播放”须分别验收；未支持动作应沿用 iOS 降级语义。
 4. 未把可行性报告提及的 App Intents 等系统能力视作已完成产品入口；若后续发现 entitlement、target 或独立入口，应补源码证据和验收项。
 5. 本文件基于盘点时 Android 源码快照。并行实现、后续新增模块或协议变更必须更新对应状态和验证记录，不能保留过时的“未接入”或仅靠开发口述改成“完成”。
+
+## 15. 2026-12-20 合并 dev2ios 后新增的 iOS 能力（增量缺口）
+
+2026-12-20 解决 PR #2 冲突并合并 `origin/dev2ios`（merge c8a98bdb；随后 aa85ad45 把 `Extensions/` 移入 `ios/` 以匹配 Xcode 工程路径）。合并后 iOS 非测试 Swift 201 文件 212,583 行（其中 `ios/App` 113 文件），Android 65 个 Kotlin 文件 20,827 行。dev2ios 新增 176 个非测试 Swift 文件（约 +148k 行）、13 个 protocol-bridge 新源文件和新 crate `rust/crates/wechat-ext-miniprogram`。合并后 `cargo test --workspace` 796 项通过；Android assembleDebug/assembleDebugAndroidTest 成功；34 套 351 项 instrument 在 RFCW70RX3VA 通过。Android 本轮唯一源码适配是 `send_typing` 契约（`thread_id` 字段、`typing_status` 回执）。
+
+本轮在 `android/app/src/main` 全量关键词检索（miniprogram、piliplus、send_picture、send_video、send_voice、send_sticker、red_packet、WebView、OCR、NotificationChannel 等均 0 命中），并对照 `session_ffi::Request`：合并新增 20 个 variant，Android 的 17 个 action 中 0 个引用它们。以下为新出现的功能面，状态均为「未接入」（尚无实现，不是验收失败）：
+
+| 增量领域 | iOS / 共享 Rust 新实现（合并后） | Android 现状 |
+| --- | --- | --- |
+| 小程序 / 小游戏运行时 | `ios/CoreModules/Sources/ChatCore` 下 MiniProgram* + MiniGame* 69 文件 42,093 行，另有 MiniProgramBuiltIns 内建小程序 55 文件；新 crate `rust/crates/wechat-ext-miniprogram`；`session_ffi_miniprogram.rs`、`miniprogram_card.rs`；`ios/App/MiniProgramPanels.swift` 2,298 行 | 未接入：0 命中；8 个 `mini_program_*` action 未包装（launch / asset / bridge / search / usage / attr 等） |
+| PiliPlus 页签 | `ios/App/PiliPlus*.swift` 17 文件 28,763 行（API、Protobuf/gRPC、播放器、PGC、动态、设置、分享） | 未接入 |
+| 视频号、看一看、听一听、微信状态、位置共享 | TextStatusAndTingPanels.swift 7,340 行、FinderAndUtilitiesPanels.swift 5,223 行、TopStoryPanel.swift 1,901 行、VideoStreaming.swift 446 行、LocationAndTrackRoomPanels.swift 512 行；`video_stream.rs`、`session_ffi_video.rs` | 未接入（只有消息卡片文字投影） |
+| 公众号 / 服务号 hub、文章阅读与搜索 | OfficialAccountsAndSearchPanels.swift 4,495 行、OfficialAccountsHub.swift 519 行；ChatCore 的 OfficialArticleReader.swift、WeChatWebViewerTools.swift | 未接入 |
+| 通讯录增强 | ContactsHome.swift 556 行、ContactLabelsUI.swift 442 行、DirectoryToolsPanel.swift 1,446 行；新 Rust `directory_tools` / `edit_directory` action | 未接入（Android 仅有只读目录） |
+| 个人资料 / 在线设备 / 扫码 | ProfileAndOnlineDevicesPanels.swift 2,531 行、QRScannerAndPersonalQR.swift 1,984 行 | 未接入 |
+| 翻译与 OCR | MessageTranslateAndOCR.swift 601 行；wechat-ext-compat 的 msg_translate.rs、voice_trans.rs | 未接入（只有纯文本消息） |
+| 云笔记 / 云收藏媒体 | CloudNoteEditor.swift 1,173 行、CloudFavoriteMedia.swift 418 行；favorite_assets.rs、favorite_chat.rs、favorite_notes.rs、favorite_tags.rs；`cloud_favorite_catalog` action | 未接入（Android 云收藏只有分页只读与文字新建） |
+| 发现页 / 工具 / 功能桥 | DiscoverAndMeTabs.swift 421 行、MobileFeaturesBridge.swift 1,927 行 | 未接入；20 个新 Request 中 cloud_favorite_catalog、moment_notices_read、mobile_feature、red_packet、renew_rejected、reject_incoming_friend、reply_incoming_friend、send_mini_program_card、take_typing_pushes、call_diagnostics 等 0 引用 |
+| 系统扩展 | `ios/Extensions/XiaoeMeiShareExtension`、`XiaoeMeiWidgetExtension`（分享扩展与小组件） | 无 Android 等价入口 |
+
+另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的通话、群管理、支付、私密会话、表情、媒体发送、后台通知仍未接入）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
+
+本节只核对新增的缺口规模，没有逐项改写第 1–14 节的既有状态（仍多为「未接入 / 部分」）；后续实现需各自补充证据后再更新。
