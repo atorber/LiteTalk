@@ -12,18 +12,21 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and first action forms
 
-Updated 2026-12-19. Android independently connects through the shared Rust core.
+Updated 2026-12-20. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
 drafts, local message search, read-only contacts/cloud favorites/Moments (including
 author pages), settings and account selection, inert rich-card text, explicit
 static-image/voice previews, and a bounded ordinary-file download/SAF export path.
 These are partial implementations; full iOS parity remains open. See the detailed
-[source and acceptance matrix](../docs/android/PARITY.md).
+[source and acceptance matrix](../docs/android/PARITY.md). After merging PR #2, the first
+action-porting batch adds real Chat menu forms for pat, group notes, contact cards, link
+sharing and music sharing (request construction and UI wiring only; online delivery is not
+verified; see PARITY sections 15-16).
 
 `assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
-current `androidTest` source tree (33 suites, 348 tests) has a device pass on
+current `androidTest` source tree (34 suites, 364 tests) has a device pass on
 Samsung RFCW70RX3VA:
 
 | Instrumented suite | Device-passed tests |
@@ -41,10 +44,10 @@ Samsung RFCW70RX3VA:
 | MediaReaderVideoTest | 7 |
 | MessageContentTest | 7 |
 | InboxControllerTest | 3 |
-| FeatureRequestBindingTest | 9 |
+| FeatureRequestBindingTest | 12 |
 | HostCallbackTest | 8 |
 | SessionBridgeTest | 2 |
-| chat/ChatActionRequestsTest | 25 |
+| chat/ChatActionRequestsTest | 35 |
 | chat/ChatActionRequestsBatch2Test | 14 |
 | chat/MessageActionStateTest | 30 |
 | chat/TypingIndicatorControllerTest | 8 |
@@ -61,27 +64,23 @@ Samsung RFCW70RX3VA:
 | workspace/ThreadPreferencesTest | 18 |
 | workspace/WorkspacePreferencesTest | 7 |
 | pyui/PyPrimitivesTest (Compose) | 19 |
-| **Total** | **348** |
+| **Total** | **364** |
 
-How the 348 were run, and what that evidence does not cover:
+How the 364 were run, and what that evidence does not cover:
 
-- The 32 non-Compose suites (329 tests) passed in one uninterrupted
+- The 33 non-Compose suites (345 tests) passed in one uninterrupted
   `am instrument` run.
 - `PyPrimitivesTest` uses `createComposeRule`, which needs the app in the
-  foreground. Its 19 tests passed in three segments (5 + 1 + 13) because two
-  whole-package runs were interrupted when another app took the foreground and
-  the app had to be released. No test failed; the split is foreground
-  contention, not a product result.
-- `cargo test --workspace` in `rust/` passes 536 tests (370 protocol bridge,
-  60 favorites, 52 compat, 48 moments, 4 payments, 2 rpc), 0 failed.
-- One test source was corrected in this round: `ReadReceiptTest` passed
-  positional arguments that landed in `ChatRow.delivery` after that field was
-  added, so it now uses named arguments. No production code was changed for it.
+  foreground. Its 19 tests passed in a separate run with instrumentation
+  timeout options.
+- `cargo test --workspace` in `rust/` passes 796 tests (470 protocol bridge,
+  92 compat, 62 favorites, 98 miniprogram, 65 moments, 4 payments, 5 rpc), 0 failed.
 
 Compilation is not a device pass, and no acceptance checkbox is marked complete
 on that basis. These suites exercise local state, request construction and
 boundary rejection; they do not prove any online send, forward, favorite write
-or typing delivery.
+or typing delivery. The new action forms cover request construction and seed
+validation only, without an online send receipt or animation test.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR

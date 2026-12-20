@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」。第 1–14 节仍为 12-19 基线。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -120,14 +120,14 @@
 | S06 | 文件 / 按原文件发送、大文件 FD 流式上传与 journal；AttachmentModel、[TaskActivity.swift](../../ios/App/TaskActivity.swift) | 未接入；只读FD桥已有，上传专用JNI/发送流程尚缺 | [ ] SAF URI 权限与临时副本生命周期；大文件不整体装入 JNI/内存 |
 | S07 | 录音、导入音频、试听、分段语音及剩余段续发；[VoiceModel.swift](../../ios/App/VoiceModel.swift)、[VoicePanels.swift](../../ios/App/VoicePanels.swift)、TaskActivity | 未接入 | [ ] 麦克风拒绝/中断；SILK 收发互通；取消只停止尚未提交段 |
 | S08 | 单表情、动图、导入文件与制作表情后发送；[StickerModel.swift](../../ios/App/StickerModel.swift)、[StickerMaker.swift](../../ios/App/StickerMaker.swift)、[StickerMakerPanel.swift](../../ios/App/StickerMakerPanel.swift) | 未接入 | [ ] 静图/动图/视频裁剪产物兼容；大小/帧率/时长限制与失败原因 |
-| S09 | 网页链接卡片构建、预览与发送；[LinkPanels.swift](../../ios/App/LinkPanels.swift) `LinkComposePanel` | 未接入 | [ ] 标题/摘要/缩略图/URL 保真；非法协议拒绝 |
-| S10 | 音乐卡片 subtype 3/76、封面与内置音频播放器；LinkPanels `MusicCardComposePanel` / `MusicCardView` | 部分：收到音乐卡片的标题/歌手/专辑/时长文字已有；封面/播放/发送未接入 | [ ] 两类卡片收发、播放/暂停、退出释放、原始信息查看与链接复制 |
-| S11 | 联系人名片选择发送、名片资料/添加好友；[ContactCardPickerSheet.swift](../../ios/App/ContactCardPickerSheet.swift) | 未接入 | [ ] 普通联系人/企业身份区分；确认接收方；名片凭据不复用到错误账号 |
-| S12 | 拍一拍发送、撤回、解析与头像/气泡动画；ChatConversationUI、NativeWorkspace | 部分：收到拍一拍显示系统通知文字；发送/撤回/动画未接入 | [ ] 单聊/群目标正确；动作回执、撤回与重复事件不重触发 |
-| S13 | 群接龙查看/编辑/发起；[GroupNotePanels.swift](../../ios/App/GroupNotePanels.swift)、NativeWorkspace `sendGroupNote` | 部分：收到群接龙标题/条目文字已有；编辑/发起未接入 | [ ] 条目、标题、参与者、原 noteID 保真；一次提交和失败核对 |
+| S09 | 网页链接卡片构建、预览与发送；[LinkPanels.swift](../../ios/App/LinkPanels.swift) `LinkComposePanel` | 部分：Chat 消息菜单「分享链接」表单（标题/URL/摘要/缩略图）构造 send_share，映射 accepted/rejected/not_submitted/needs_review；有构造单测，无在线发送验收 | [ ] 标题/摘要/缩略图/URL 保真；非法协议拒绝 |
+| S10 | 音乐卡片 subtype 3/76、封面与内置音频播放器；LinkPanels `MusicCardComposePanel` / `MusicCardView` | 部分：收到音乐卡片的标题/歌手/专辑/时长文字已有；新增「分享音乐」表单构造 send_music_card（封面/歌词/时长可选）；在线投递、封面/播放未验收 | [ ] 两类卡片收发、播放/暂停、退出释放、原始信息查看与链接复制 |
+| S11 | 联系人名片选择发送、名片资料/添加好友；[ContactCardPickerSheet.swift](../../ios/App/ContactCardPickerSheet.swift) | 部分：Chat 菜单「分享名片」从本地普通联系人目录筛选并构造 send_contact_card，映射 sent/rejected/needs_review；无在线发送验收 | [ ] 普通联系人/企业身份区分；确认接收方；名片凭据不复用到错误账号 |
+| S12 | 拍一拍发送、撤回、解析与头像/气泡动画；ChatConversationUI、NativeWorkspace | 部分：收到拍一拍显示系统通知文字；Chat 菜单「拍一拍」按 iOS 目标规则（出站自己/群发送者/私聊对端）构造 send_pat 并读 patReply.accepted；无在线回执、撤回或动画验收 | [ ] 单聊/群目标正确；动作回执、撤回与重复事件不重触发 |
+| S13 | 群接龙查看/编辑/发起；[GroupNotePanels.swift](../../ios/App/GroupNotePanels.swift)、NativeWorkspace `sendGroupNote` | 部分：收到群接龙标题/条目文字已有；群聊消息菜单可按 attachedGroupNote 解析种子并「参与接龙」或「发起接龙」，表单构造 send_group_note 并读 groupNoteReply.accepted；无在线发送验收 | [ ] 条目、标题、参与者、原 noteID 保真；一次提交和失败核对 |
 | S14 | 单条、逐条、合并转发，卡片/位置/名片/富消息/聊天记录与媒体来源核验；[ForwardedModel.swift](../../ios/App/ForwardedModel.swift)、[ForwardedPanels.swift](../../ios/App/ForwardedPanels.swift)、DemoStore | 部分：[ChatActionRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatActionRequests.kt) 的 forwardPlan 按条目类型选择 send_forward_text / send_saved_card_forward / send_saved_record_forward / send_saved_rich_forward / send_combined_forward；名片不可合并、kind 87 缺 url/title/des 的富卡片不可合并时直接拒绝；媒体条目须经 MediaNative.forwardSourceEligible 来源核验，失效来源给出原因而不盲转；目标会话由 InboxScreen 的宿主选择框提供。构造与判定有真机测试，但没有任何在线转发验收；逐条转发与部分提交处理未接入 | [ ] 预览目标和条目顺序；失效来源不可盲转；部分提交不整批重发 |
 | S15 | 合并聊天记录展开、头像、缩略图、原图/视频/文件按需读取；ForwardedPanels、NativeWorkspace `loadForwardedMedia` | 部分：合并转发标题/摘要/transcript文字与截断提示已有；完整展开/头像/媒体未接入 | [ ] 嵌套路径、原顺序、外链确认、直属媒体及下载限制 |
-| S16 | 撤回自己消息、撤回状态投影；ChatConversationUI、DemoStore、Rust recall | 部分：接收撤回落盘、清理附件和引用并防重放已有设备测试；主动 recall UI/发送尚未接入 | [ ] 可撤回边界正确；服务端拒绝不能显示成功；跨端回声一致 |
+| S16 | 撤回自己消息、撤回状态投影；ChatConversationUI、DemoStore、Rust recall | 部分：接收撤回落盘、清理附件和引用并防重放已有设备测试；主动撤回菜单经 outbox 凭据调用 recall 并映射回执的源码已接，尚无在线验收 | [ ] 可撤回边界正确；服务端拒绝不能显示成功；跨端回声一致 |
 | S17 | Markdown 标题/列表/代码/表格/引用与 LaTeX；[RichMessageContentView.swift](../../ios/App/RichMessageContentView.swift)、[MathFormulaView.swift](../../ios/App/MathFormulaView.swift) | 未接入 | [ ] 与纯文本复制/引用一致；长代码与公式不阻塞滚动 |
 | S18 | 位置、公众号、小程序/LiteApp、视频号视频/直播、系统/通话/支付卡与未知消息降级；[MessageCardTile.swift](../../ios/App/MessageCardTile.swift)、ChatDisplay、LinkPanels | 部分：MessageContent已有位置/链接/名片/小程序/接龙/通话/支付等安全文字投影和未知降级；业务动作/目标运行/鉴权网页未接入 | [ ] 已知卡片保真、支持动作可达；未知类型可看安全占位/原文；不声称任意小程序或直播可运行 |
 | S19 | 图片/文件/视频粘贴、拖入、系统 picker、多附件草稿与文字组合；AttachmentModel、ChatComposerLayout、ChatConversationUI | 未接入 | [ ] Android Photo Picker/SAF/剪贴板等价入口；顺序、撤销、选取中切账号和取消 |
@@ -314,3 +314,19 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的通话、群管理、支付、私密会话、表情、媒体发送、后台通知仍未接入）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
 
 本节只核对新增的缺口规模，没有逐项改写第 1–14 节的既有状态（仍多为「未接入 / 部分」）；后续实现需各自补充证据后再更新。
+
+## 16. 2026-12-20 首批消息动作适配
+
+本轮在合并后的 `main` 上接入五个消息动作，均为请求构造 + Chat 真实菜单/表单入口，**没有新的 Rust 协议实现，也没有在线发送或回执验收**：
+
+- 拍一拍：消息菜单按 iOS 规则选目标（出站自己、群入站发送者、私聊入站对端），调用 `send_pat`，只有 `patReply.accepted` 才显示成功。
+- 群接龙：群聊消息菜单提供「发起接龙」；消息有 `attachedGroupNote` 种子时提供「参与接龙」并带原 `note_id`/`author`，把原条目录入 `entries` 三元组后追加本次内容。种子不完整时禁用并给出原因。
+- 分享名片：`ContactCardPickerDialog` 从本地普通联系人目录加载/搜索，构造 `send_contact_card`；企业身份和自身不会进入候选。
+- 分享链接：表单字段标题/URL/摘要/缩略图，构造 `send_share` 并映射四种交付回执。
+- 分享音乐：表单字段标题/URL/歌手/专辑/封面/音频/歌词/时长，构造 `send_music_card`（`subtype` 由 Rust 默认）。
+
+实现位置：[ChatActionRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatActionRequests.kt)、[ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt)、[MessageActionDialogs.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/MessageActionDialogs.kt)、[MessageActionSheet.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/MessageActionSheet.kt)、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)、[InboxScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt)。
+
+同时修正功能请求 binding 白名单：`ACTIONS_WITH_ACCOUNT` 21 项、`ACTIONS_WITHOUT_GENERATION` 37 项；新增脚本 [check_feature_action_bindings.py](../../android/scripts/check_feature_action_bindings.py) 直接对照 `session_ffi.rs` 的 `Request` enum。
+
+2026-12-20 在 Samsung RFCW70RX3VA / Android 16 上实际执行：`assembleDebug` 与 `assembleDebugAndroidTest` 成功；`androidTest` **34 套 364 项** instrument 通过（33 套非 Compose 345 项一次通过，`PyPrimitivesTest` 19 项单独一次通过）；`cargo test --workspace` 796 项通过、0 失败。新增/更新测试：[ChatActionRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/chat/ChatActionRequestsTest.kt) 35 项（+10）、[FeatureRequestBindingTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/FeatureRequestBindingTest.kt) 12 项（+3）。没有在线发送、回执、动画、重试/核对 UI 或 UI 自动化截图证据，相关验收框保持未勾选；其余缺口仍见第 4–15 节。
