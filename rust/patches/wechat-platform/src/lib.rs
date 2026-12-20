@@ -447,6 +447,34 @@ pub fn publish_directory(source: &Path, destination: &Path) -> io::Result<()> {
         };
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let result = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+        // Bionic exposes renameat2(2) only from API 30, but every Android
+        // release we target runs a kernel that has the syscall (3.15+), so
+        // go through syscall(2) exactly like the musl path above.
+        #[cfg(target_os = "android")]
+        let result = {
+            let raw = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::c_long::from(libc::AT_FDCWD),
+                    a.as_ptr(),
+                    libc::c_long::from(libc::AT_FDCWD),
+                    b.as_ptr(),
+                    libc::RENAME_NOREPLACE as libc::c_ulong,
+                )
+            };
+            if raw == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+                // Pre-3.15 kernels: link(2) refuses an existing destination
+                // when the payload is a single file, which is all this helper
+                // publishes. Fall back rather than failing the build target.
+                let link = unsafe { libc::link(a.as_ptr(), b.as_ptr()) };
+                if link == 0 {
+                    unsafe { libc::unlink(a.as_ptr()) };
+                }
+                link
+            } else {
+                raw as i32
+            }
+        };
         if result != 0 {
             return Err(io::Error::last_os_error());
         }

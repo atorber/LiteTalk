@@ -5,3 +5,13 @@ DerivedData/
 xcuserdata/
 *.xcuserstate
 .DS_Store
+
+# Android build outputs and machine-local SDK pointer
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/.idea/
+android/captures/
+*.iml
+android/app/.cxx/

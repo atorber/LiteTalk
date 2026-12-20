@@ -101,7 +101,7 @@
 - **后台保活：**
   - `Info.plist` 新增 `processing` 与 `fetch` 后台模式，补充锁屏后台消息提示通知与低电量感知保活处理。
 
-<img src="App/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="小而美图标：双聊天气泡和字母 L">
+<img src="ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="小而美图标：双聊天气泡和字母 L">
 
 **一款用 SwiftUI 开发、由 iPhone 直接连接微信的独立聊天客户端。** 不需要 Mac、Hub 或桌面服务常驻。本项目不是腾讯或微信的官方产品。
 
@@ -144,7 +144,7 @@
 ## 在 Mac 上构建
 
 1. 安装 Xcode 和 Rustup，使用 [`rust-toolchain.toml`](rust-toolchain.toml) 指定的 Rust 版本，并添加 `aarch64-apple-ios` 目标。
-2. 打开 [`XiaoeMei.xcodeproj`](XiaoeMei.xcodeproj)，选中 **XiaoeMei** scheme，选择自己的签名团队和 iPhone。内部产品名和包标识保持不变，覆盖升级时保留本机数据。
+2. 打开 [`ios/XiaoeMei.xcodeproj`](ios/XiaoeMei.xcodeproj)，选中 **XiaoeMei** scheme，选择自己的签名团队和 iPhone。内部产品名和包标识保持不变，覆盖升级时保留本机数据。
 3. 在设备上构建。标准构建不需要打包账号凭据；只想离线预览或测试时，可用 **OfflineUI** 测试配置。
 
 开发架构说明与协议细节见 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)。

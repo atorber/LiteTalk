@@ -1525,13 +1525,25 @@ If you're reusing an isolated Rustup installation, set the Xcode build
 setting `XM_RUST_BUILD_ROOT` to its root (containing `cargo/` and `rustup/`).
 The scripts report missing tools and targets rather than installing them.
 
-Open `XiaoeMei.xcodeproj` or run the following from this directory:
+iOS commands run from the `ios/` directory that holds the Xcode project;
+the Rust workspace, `Fixtures/`, and this documentation stay at the
+repository root. Run the following from `ios/`:
 
 ```sh
 xcodebuild -project XiaoeMei.xcodeproj -scheme XiaoeMei \
   -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
-cargo test --locked --manifest-path ProtocolBridge/Cargo.toml
+cargo test --locked --manifest-path ../rust/Cargo.toml -p xiaomei-protocol-bridge
 ```
+
+The shared Rust toolchain check reads the repository root pin and is run
+from the repository root:
+
+```sh
+python3 ios/Tests/BuildToolchainChecks.py
+```
+
+For the Android port — Gradle project, JNI bridge, ABI matrix, and how the
+same Rust archive reaches both platforms — see `android/README.md`.
 
 The local `CoreModules` package contains framework-free timeline and
 receive/alert policies (`ChatCore`), SQLite connection and cache index code

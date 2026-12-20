@@ -2043,6 +2043,16 @@ impl XMNativeSession {
         file: std::fs::File,
         allowed: Arc<AtomicBool>,
     ) -> Value {
+        self.fetch_file_into_with_cap(input, file, allowed, None)
+    }
+
+    fn fetch_file_into_with_cap(
+        &self,
+        input: FileLookupInput,
+        file: std::fs::File,
+        allowed: Arc<AtomicBool>,
+        maximum: Option<u64>,
+    ) -> Value {
         if tokio::runtime::Handle::try_current().is_ok()
             || !self.is_allowed()
             || !allowed.load(Ordering::Acquire)
@@ -2067,14 +2077,35 @@ impl XMNativeSession {
                 Err(error) => return session_problem(error),
             }
         };
-        let outcome = self.runtime.block_on(media_session.download_file_into(
-            &input.thread,
-            &input.server_id,
-            &packet,
-            file,
-            self.allowed.clone(),
-            allowed.clone(),
-        ));
+        let outcome = self.runtime.block_on(async {
+            match maximum {
+                Some(cap) => {
+                    media_session
+                        .download_file_into_bounded(
+                            &input.thread,
+                            &input.server_id,
+                            &packet,
+                            file,
+                            self.allowed.clone(),
+                            allowed.clone(),
+                            cap,
+                        )
+                        .await
+                }
+                None => {
+                    media_session
+                        .download_file_into(
+                            &input.thread,
+                            &input.server_id,
+                            &packet,
+                            file,
+                            self.allowed.clone(),
+                            allowed.clone(),
+                        )
+                        .await
+                }
+            }
+        });
         if !self.is_allowed() || !allowed.load(Ordering::Acquire) {
             return problem("cancelled");
         }
@@ -7057,6 +7088,51 @@ pub unsafe extern "C" fn xm_session_fetch_file_into(
     envelope(crate::native_transport::with_media_downlink(
         &transfer.1,
         || handle.fetch_file_into(request, std::fs::File::from(owned), transfer.0.clone()),
+    ))
+}
+
+/// Bounded explicit Android file read; existing file ABI remains unchanged.
+/// # Safety
+/// Same live-pointer/private-FD contract as xm_session_fetch_file_into.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_fetch_file_into_bounded(
+    handle: *const XMNativeSession,
+    control: *const u8,
+    len: usize,
+    fd: i32,
+    transfer: *const XMFileTransfer,
+    maximum: u64,
+) -> XMNativeReply {
+    if maximum == 0 || maximum > 32 * 1024 * 1024 || fd < 0 {
+        return envelope(problem("invalid_request"));
+    }
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return envelope(problem("invalid_handle"));
+    };
+    let Some(transfer) = (unsafe { transfer.as_ref() }) else {
+        return envelope(problem("invalid_request"));
+    };
+    let Some(request) = (unsafe { checked_bytes(control, len, MAX_REQUEST) })
+        .and_then(|bytes| serde_json::from_slice::<FileLookupInput>(bytes).ok())
+    else {
+        return envelope(problem("invalid_request"));
+    };
+    if !transfer.0.load(Ordering::Acquire) {
+        return envelope(problem("cancelled"));
+    }
+    let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
+        return envelope(problem("invalid_request"));
+    };
+    envelope(crate::native_transport::with_media_downlink(
+        &transfer.1,
+        || {
+            handle.fetch_file_into_with_cap(
+                request,
+                owned.into(),
+                transfer.0.clone(),
+                Some(maximum),
+            )
+        },
     ))
 }
 

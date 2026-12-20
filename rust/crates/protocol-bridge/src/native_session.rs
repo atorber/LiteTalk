@@ -2944,6 +2944,35 @@ impl NativeSession {
         .map(|(receipt, _)| receipt)
     }
 
+    /// Android explicit file admission. Authenticate the stored packet and cap
+    /// its announced plaintext length before receive_media_into can bootstrap.
+    pub(crate) async fn download_file_into_bounded(
+        &self,
+        thread: &str,
+        id: &str,
+        packet: &[u8],
+        file: std::fs::File,
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+        maximum: u64,
+    ) -> Result<wechat_protocol::media::DownloadReceipt, SessionError> {
+        self.ensure_identity()?;
+        let plan =
+            attachments::bounded_plan_for(packet, &self.expected_account, thread, id, maximum)
+                .ok_or(SessionError::InvalidPage)?;
+        // ReceivedMedia::File uses plan.expected_bytes as AttachmentSink's
+        // checked plaintext write limit; transport progress also bounds padding.
+        self.receive_media_into(
+            &plan,
+            file,
+            authorized,
+            transfer_allowed,
+            ReceivedMedia::File,
+        )
+        .await
+        .map(|(receipt, _)| receipt)
+    }
+
     pub(crate) async fn download_video_into(
         &self,
         locator: (&str, &str, videos::CopyKind, &[u8]),

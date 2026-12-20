@@ -42,7 +42,7 @@ header="$SRCROOT/App/ProtocolBridge.h"
   # The validator executes on the Mac, not the selected iOS destination.
   unset IPHONEOS_DEPLOYMENT_TARGET MACOSX_DEPLOYMENT_TARGET CARGO_BUILD_TARGET
   export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-  cd "$SRCROOT/ProtocolBridge"
+  cd "$SRCROOT/../rust"
   xm_cargo build --lib --locked --target-dir "$host_root"
   if [[ ! -x "$validator" || "$archive" -nt "$validator" || "$source" -nt "$validator" || "$header" -nt "$validator" ]]; then
     xcrun --sdk macosx clang -Wall -Wextra -Werror -I "$SRCROOT/App" \

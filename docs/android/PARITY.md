@@ -1,0 +1,316 @@
+# Android / iOS 功能对齐与验收清单
+
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」。第 1–14 节仍为 12-19 基线。
+
+基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
+
+## 1. 状态与完成标准
+
+- **部分**：Android 有相关代码，但交互、持久化或端到端行为尚不齐全。
+- **已有基础**：Android 有平台实现，仍须按设备、版本与异常条件验收。
+- **未接入**：本次盘点未在 Android 源码发现对应产品 UI / 状态 / 平台适配；共享 Rust 实现不代表 Android 已完成。
+- **待确认**：只看到模型、文档或底层接口，不能确认存在可达且完整的 iOS 用户流程。
+- 表中验收项均为未勾选；只有代码审查、自动验证与相应真机证据齐备后才能勾选。不得因 iOS 已实现或 `.so` 已链接便标记通过。
+
+每个条目完成需要：可达入口、正常流程、取消/拒绝/超时/结果不确定处理、账号隔离、前后台切换、进程重启后恢复语义，以及与 iOS 相同的数据与协议语义。像素级平台控件不必相同，但不能以说明文字、诊断按钮或通用原始 JSON 面板替代功能。
+
+源码链接均相对本文件。iOS UI 基线为 [App](../../ios/App/)，模块基线为 [CoreModules](../../ios/CoreModules/)。[中文 README](../../README.zh-CN.md) 是产品与历史验证说明；[Android README](../../android/README.md) 记录已有里程碑；[可行性报告](FEASIBILITY.md) 是历史架构评估，其中早期“仅 iOS”或规模统计不能代替当前源码状态。
+
+## 2. 已核实的 Android 起点及证据边界
+
+| 编号 | 范围 | 当前证据 / 限制 | 待验收 |
+| --- | --- | --- | --- |
+| B01 | Kotlin → JNI → Rust | [XmNative.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/XmNative.kt)、[jni_bridge.c](../../android/app/src/main/cpp/jni_bridge.c) 包装 discovery、session call/cancel/free、foreground generation、text client ID、预览及诊断/保险库接口；并非完整 C ABI | [ ] 所有新增接口在目标 ABI 下链接；无悬挂句柄、越界或 UI 阻塞 |
+| B02 | 授权保险库 | [AndroidKeystoreVault.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/security/AndroidKeystoreVault.kt) 已有 Keystore 平台实现；README 记录 AES-256-GCM、分槽密文及真机往返测试 | [ ] 锁屏、密钥失效、数据损坏、升级、删除、跨账号隔离 |
+| B03 | WXGF 静态图 | [WxgfStillDecoder.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/media/WxgfStillDecoder.kt) 与 Rust 图片预览已接入；README 记录 32×24 fixture 使用软件 HEVC fallback | [ ] ≥1000px 图、硬件解码、多厂商与内存峰值；不能推论动态媒体已支持 |
+| B04 | 扫码登录 | [LoginController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/login/LoginController.kt)、[LoginScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/login/LoginScreen.kt) 有 discover→begin→poll→finish→人工 accept；拒绝覆盖已有授权 | [ ] 码过期、取消、锁屏、网络切换、同账号重复配对、保存失败 |
+| B05 | 已保存路由 | RouteStore与Settings/AccountsScreen已接真实账号列表、使用此账号、本机备注；移除/路由刷新仍缺 | [ ] 完整账号选择、别名、移除和路由刷新，不可将按钮名称等同完整多账号管理 |
+| B06 | resume → sync | [InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt) 已接入 [MessageStore.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/storage/MessageStore.kt)，分页消息与 cursor 同事务提交；前台保留 session，每批最多50页并继续追平，无更多时每3秒 sync；切后台关闭 | [ ] 有内容会话、超过页数上限续传、不漏页、不丢游标、重启恢复；实际有内容时间线与在线重启恢复仍需端到端验收；轮询不是推送唤醒 |
+| B07 | 会话列表 | InboxScreen已接Contacts/CloudFavorites/Moments只读及搜索；ChatScreen已有富卡片文字、受控SQLite草稿、keyset历史刷新/定位高亮与有限媒体预览，标题仍主要原始ID | [ ] 正确名称、头像、未读、点击详情；历史 README 只记录真实空 sync；新增详情已接线，实际有消息 UI 仍待真机验收 |
+| B08 | 构建与设备证据 | 历史README基础设备证据之外，本轮主代理实际执行：两个debug构建成功、33套348项instrument真机通过（含早期基础10项，见下）、Rust 536项通过 | [ ] populated inbox、在线实际发送与在线进程重启恢复仍待验证；本次构建/数据库测试不能替代完整产品验收 |
+
+### 2026-12-19 增量验证记录
+
+本轮由主代理实际执行（Samsung RFCW70RX3VA）：`assembleDebug` + `assembleDebugAndroidTest` 均成功；当前 `androidTest` 源码树全部 33 套 **348 项** instrument 真机通过（含早期基础 10 项）；`rust/` 下 `cargo test --workspace` 536 项通过、0 失败。
+
+| 测试套件（均位于 android/app/src/androidTest/java/dev/agentwechat/litetalk） | 数量 | 覆盖 |
+| --- | --- | --- |
+| [MessageStoreTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MessageStoreTest.kt) | 15 | 事务/真实ABORT回滚、隔离/去重、recall/quote replay、keyset、read cutoff、outbox恢复/取消终态、空poll journal，新增目录peer持久化/移除保护、窗口刷新/撤回、v1迁移、精确消息回查、按会话100条outbox窗口 |
+| [MomentsModelTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MomentsModelTest.kt) | 14 | 双层账号、累计/空/受限窗口、u64、可空计数、作者/回复/分享/位置/部分互动、旧评论、删除/错误形状；新增作者页6项：作者/账号/u64游标、独立分页/unchanged、刷新替换、重复游标、取消/后台晚回包、错误账号不替换 |
+| [ContactsModelTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/ContactsModelTest.kt) | 9 | 分页预算/续传/重复游标、名称对数及OpenIM单独请求、标签来源、部分群名单/去重、OpenIM身份、取消及错误不发布；目录缓存另有6项真机通过测试，见下 |
+| [CloudFavoritesModelTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/CloudFavoritesModelTest.kt) | 15 | 原有9项只读u32/cursor/防复活/账号详情/重试/取消/后台；新增纯文字create journal6项：先落盘后提交、重复/不确定恢复、仅明确未提交可新操作重试、离线/后台/无会话/非法文字阻断、日志失败不调用云端 |
+| [InboxControllerTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/InboxControllerTest.kt) | 3 | 每会话草稿actor保留最新值、dispose排空/重开；只从数据库可信not_submitted/rejected恢复草稿，不覆盖新输入；queued启动恢复不能变成重发；已受理outbox与已同步历史发布撤回凭据 |
+| [MediaBridgeTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MediaBridgeTest.kt) | 4 | 无效session/FD/transfer、control边界、本地offer、无符号progress |
+| [MediaReaderTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MediaReaderTest.kt) | 4 | 消息图片projection/精确ID、未完成媒体拒绝、canonical base64/内存界限、PCM WAVE |
+| [MessageContentTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MessageContentTest.kt) | 7 | 撤回/通知、引用、安全惰性链接、静态卡片/小程序、合并转发/接龙文字、媒体元数据、未知降级 |
+| [AppPreferencesTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/AppPreferencesTest.kt) | 5 | 系统默认、每种外观与字号跨实例保留、备注裁剪/长度/账号隔离、未知字符串独立回落不重写、错误类型回落并保留原值；不能推论设置UI已完成设备验收 |
+| [ContactDirectoryStoreTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/ContactDirectoryStoreTest.kt) | 6 | v1迁移保留peers并新增空v2表、标签与名单重开/隔离/替换/合并、账号隔离与投影白名单、完整快照删除缺失普通ID而OpenIM合并不删、非法快照原子且不推进时间戳、离线与失败的部分刷新保留持久快照 |
+| [MessageSearchTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MessageSearchTest.kt) | 5 | 账号/会话隔离、相同时间戳全局keyset、中文/ASCII/literal通配符、撤回排除与引用清理、重开 |
+| [MessageFileReaderTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MessageFileReaderTest.kt) | 5 | u64消息ID、大小/包/附件拒绝、文件名清理、回执长度/摘要、bounded JNI cap/FD边界 |
+| [MediaReaderVideoTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/MediaReaderVideoTest.kt) | 7 | 视频查找不带账号与标准上限、需packet与正副本数、标准优先回落原件、回执kind/长度/摘要/格式必须匹配、缩略图回执须为图片预览、缩略图缓存上限与最近最少使用淘汰、拒绝非正容量 |
+| [FeatureRequestBindingTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/FeatureRequestBindingTest.kt) | 9 | generation/账号绑定边界：目录绑generation、联系人两者都不绑、只读各自保留键、云收藏读写强制会话账号、调用方入参不被改写、未知动作只绑generation、目录名称保留peers、已读通知两者都不绑 |
+| [HostCallbackTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/HostCallbackTest.kt) | 8 | loopback自检、demo为真实静态图、WXGF经MediaCodec预览、未知字节不产出预览、Keystore按槽隔离往返、Kotlin与JNI保险库视图一致、只存密文 |
+| [SessionBridgeTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/SessionBridgeTest.kt) | 2 | 畸形profile/installation被拒、discovery串行且close幂等 |
+| [chat/ChatActionRequestsTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/chat/ChatActionRequestsTest.kt) | 25 | 引用/撤回/收藏/转发请求体与回执词基线 |
+| [chat/ChatActionRequestsBatch2Test.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/chat/ChatActionRequestsBatch2Test.kt) | 14 | 位置/网页/名片/富卡片/记录/媒体转发选择与wire、来源核验带combined与群发送者、位置与聊天媒体收藏字段名、收藏管理命令目标与排序、收藏判定覆盖支持与拒绝类型、媒体转发需eligible查询 |
+| [chat/MessageActionStateTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/chat/MessageActionStateTest.kt) | 30 | 复制/转发/引用/收藏/撤回/多选可用性判定与拒绝原因 |
+| [chat/TypingIndicatorControllerTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/chat/TypingIndicatorControllerTest.kt) | 8 | 仅个人单聊可发、5秒内节流、6秒空闲停止且输入刷新、空输入停止并取消定时器、切会话或账号停止旧目标、不支持或已禁用会话不发、发送文字跳过停止、发送失败被吞掉且dispose停止 |
+| [chat/MediaDownloadStateTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/chat/MediaDownloadStateTest.kt) | 12 | 下载状态机：初始可下载、无进度/有进度、进度钳制、verified回到ready、保存生命周期、保存失败可重试不重下、仅忙时可取消、失败保留可读错误、不可用时忽略开始、重复开始与失败被忽略、预检拒绝原因、文件对话框主动作随步骤变化 |
+| [chat/MediaViewerLogicTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/chat/MediaViewerLogicTest.kt) | 14 | 兄弟行收集去重与顺序、当前行恒在、邻接边界、索引钳制、视频需可播放副本与受保护packet、撤回行跳过、混合类型边界、触摸滑动方向/阈值/800ms/48px/1.5比率、减少动态效果时关闭翻页 |
+| [favorites/FavoritesAutoLoadTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/favorites/FavoritesAutoLoadTest.kt) | 16 | 自动加载守卫与预取窗口、合并保留最新sequence并拒绝陈旧复活、刷新替换条件、游标不重复、请求中跳过、失败保留行等待手动重试、标签列表校验、mutation用新的十六进制operation并按回执报告、回执不匹配仍重载、详情回执 |
+| [moments/MomentsAutoLoadTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/moments/MomentsAutoLoadTest.kt) | 12 | feed与作者页各自的游标与自动加载、刷新合并不重复ID、窗口增长续传、请求中跳过、失败保留旧内容、作者游标不被feed刷新影响、重复游标后停止并可刷新恢复 |
+| [settings/AppPreferencesAutoDownloadTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/settings/AppPreferencesAutoDownloadTest.kt) | 6 | 默认关闭且读取不写、跨实例持久与按账号隔离、越界写入与读取都钳制、类型错误回落为关且不重写、非法账号键被忽略、既有偏好不被改动 |
+| [settings/AutoDownloadPolicyTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/settings/AutoDownloadPolicyTest.kt) | 9 | 阈值为0全禁、等于阈值允许、超阈值拒绝、未知或非正大小不自动下载、仅Wi-Fi门控、越界钳制、选项与标题对应、按字节回落到不超过该值的最大选项 |
+| [workspace/AutoDownloadPrefetchTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/workspace/AutoDownloadPrefetchTest.kt) | 8 | 阈值过滤未知与超限附件、单文件上限优先、阈值为0不选、已见行与重复跳过、上限截断、最新行优先、撤回/上传中/流式行跳过、只信任附件对象上的正数字节数 |
+| [workspace/ConversationFilterTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/workspace/ConversationFilterTest.kt) | 11 | peer family与Rust规则一致、企业候选需合法gh后缀、群恒分类为群、直聊按family与business kind分类、空选择显示全部、选择过滤并隐藏不可分类项、未匹配显示空态、切换保持枚举声明顺序、编码往返、解码丢弃未知ID并容忍损坏 |
+| [workspace/DirectoryMetadataBatchTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/workspace/DirectoryMetadataBatchTest.kt) | 12 | 每轮最多两个peer且跳过非法目标、批次失败停止本轮、调用失败停止本轮、回执无目录名停止、缺失peer补一次查询、补查失败被忽略、批量上限、非法批量大小被拒、合并显示布尔不覆盖pending与版本、缺失布尔保留并跳过非法会话、无显示布尔的profile被忽略、未知目标被跳过 |
+| [workspace/ReadReceiptTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/workspace/ReadReceiptTest.kt) | 9 | 已读边界取最新合格入站行、跳过畸形serverId、优先payload内serverMessageID、回退serverMessageId键、无合格行返回null、已读意图形状与Rust一致、往返通过deny_unknown_fields、账本按会话与serverId去重、未读数默认与透传 |
+| [workspace/ThreadPreferencesTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/workspace/ThreadPreferencesTest.kt) | 18 | 乐观预览、确认回执采纳快照并清pending、拒绝回执回滚并给出可读提示、陈旧回执采纳服务端状态、确认但无匹配观测视为歧义不重发、他人operation回执视为歧义、需审批时回滚、合并已读保留在途尝试、置顶排序稳定、空置顶不变、非法版本整体拒绝、解析确认字段、回执信封严格、意图恰七个协议键、折叠群仅在需要的操作上要求展开、可编辑目标镜像Rust、operationId为规范小写UUID |
+| [workspace/WorkspacePreferencesTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/workspace/WorkspacePreferencesTest.kt) | 7 | 空存储用默认值且不写、筛选选择跨实例保留、损坏筛选回落空选择、确认偏好跨实例保留并为缺失字段保留默认、pending与未知版本不持久、损坏条目逐条丢弃、账号隔离 |
+| [pyui/PyPrimitivesTest.kt](../../android/app/src/androidTest/java/dev/agentwechat/litetalk/pyui/PyPrimitivesTest.kt) | 19 | Compose基元无障碍与交互：图标按钮标签/最小触控目标/禁用吞点击、开关角色与未知态、通知礼貌与断言live region、spinner与播放徽标隐藏、进度环中心内容可读、图标注册表覆盖与未知回落、横向滚动条箭头显隐与触摸默认 |
+
+运行方式与证据边界：
+
+- 32 套非 Compose（329 项）在一次不间断的 `am instrument` 运行中全部通过。
+- `PyPrimitivesTest` 依赖 `createComposeRule`，需要应用在前台；19 项分三段（5 + 1 + 13）通过，原因是两次整包运行被其他应用抢前台、必须释放设备。没有任何用例失败；分段是前台争用，不是产品结果。
+- Rust：370（protocol-bridge）+ 60（favorites）+ 52（compat）+ 48（moments）+ 4（payments）+ 2（rpc）= 536 项通过，0 失败。
+- 本轮修正一处测试源码：`ReadReceiptTest` 原用位置参数，在 `ChatRow` 新增 `delivery` 字段后落到该字段，改为具名参数；未改动生产代码。
+
+构建与离线/边界测试不证明真实发信、服务端回执/回声、在线重启恢复、网络媒体下载或朋友圈在线内容。联系人/云收藏/朋友圈不能从这 348 项推论网络验收通过。作者页与纯文字收藏 create 已接源码且模型/状态测试通过，但没有在线内容或 mutation 验收。本轮新增的转发、聊天另存收藏（文字/网页/位置/单聊图片视频）与「正在输入」只到请求构造、状态与宿主接线层，构造与状态测试已真机通过，但没有观察到任何在线转发、收藏写入或输入指示投递；收藏删除/编辑/标签命令已有构造器与测试，但没有 UI 入口。媒体发送、表情及其余收藏/朋友圈/好友/群/支付等写操作仍未移植；所有端到端验收框保持未勾选。
+
+## 3. 导航、外观、账号与连接
+
+| ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
+| --- | --- | --- | --- |
+| A01 | 五个主标签：消息、通讯录、朋友圈、收藏、设置；[XiaoeMeiApp.swift](../../ios/App/XiaoeMeiApp.swift) `RootView` | 部分：消息、通讯录、云收藏/朋友圈读取、有限文字收藏新建与设置入口均已集成；采用页面导航，模块尚未全齐 | [ ] 五入口可达；各页状态保留、返回/深链/账号切换正确 |
+| A02 | 简中 / English / 跟随系统；主屏幕应用名称；同上与 [AppAppearance.swift](../../ios/App/AppAppearance.swift) | 未接入：界面大量硬编码中文 | [ ] 全页面、错误、通知、本机标题语言一致；重启保留 |
+| A03 | 跟随系统、浅色/深色及外观面板；AppAppearance | 部分：SettingsScreen/AppPreferences已接主题/字号及错误存储类型回退；5项偏好测试已真机通过，真实多设备回归待验 | [ ] 外观即时应用；文字缩放、读屏、横竖屏与折叠屏可用 |
+| A04 | 直连发现、配对码刷新次数、可选 LAN 确认；[DirectPhoneSetup.swift](../../ios/App/DirectPhoneSetup.swift)、[NativePairingWindow.swift](../../ios/App/NativePairingWindow.swift)、[ConnectionSettingsUI.swift](../../ios/App/ConnectionSettingsUI.swift) | 部分：基本扫码 | [ ] 新码到期/刷新、扫描/批准/拒绝、LAN 开关、离开页面与锁屏取消 |
+| A05 | 本机授权状态读取、记住/删除、已保存设备重新确认；[AccountConnection.swift](../../ios/App/AccountConnection.swift)、ConnectionSettingsUI | 部分：Keystore 保存/恢复；设备确认错误只有提示 | [ ] saved_status / remember / forget / begin_saved_device 完整 UI 与状态；失败不丢原授权 |
+| A06 | 多账号目录、别名、选择、增加、移除当前配置；DirectPhoneSetup、NativeWorkspace | 部分：AccountsScreen真实账号选择、本机备注和新增登录入口已有；移除/完整授权管理尚缺 | [ ] 切换释放旧会话；聊天、媒体、提醒与任务完全按账号隔离 |
+| A07 | 路由刷新/覆盖检查/诊断；[NativeWorkspace.swift](../../ios/App/NativeWorkspace.swift)、DirectPhoneSetup | 未接入 | [ ] DNS/VPN/IPv4/IPv6/网络切换后刷新 route，同时保留原 vault binding |
+| A08 | 断开连接、本机移除、向微信提交退出的不同语义；NativeWorkspace / AccountLogoutJournal | 未接入产品流程 | [ ] 三种操作提示准确；退出一次提交，结果不确定持久记账，重入仅核对 |
+| A09 | 自动恢复、拒绝/过期/账号不匹配/授权不可用错误；NativeWorkspace | 部分：InboxController 处理部分错误且切后台关闭 | [ ] 临时错误可重试；永久错误进入正确恢复；不无限重配/覆盖凭据 |
+| A10 | 系统权限设置与能力状态；ConnectionSettingsUI | 部分：SettingsScreen展示通知/麦克风/相机状态并跳转系统应用设置；按功能运行时权限闭环尚缺 | [ ] 通知、麦克风、相机、相册/SAF 按操作申请；拒绝后可恢复 |
+
+## 4. 收信、持久化、搜索和时间线
+
+| ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
+| --- | --- | --- | --- |
+| R01 | 持续长连接推送、heartbeat、catch-up、联系人/朋友圈 pending 分流；[WorkspaceReception.swift](../../ios/App/WorkspaceReception.swift)、[ReceiveSchedule.swift](../../ios/CoreModules/Sources/ChatCore/ReceiveSchedule.swift)、[ForegroundReceiveWake.swift](../../ios/CoreModules/Sources/WeChatTransport/ForegroundReceiveWake.swift) | 部分：前台 session + 3秒 sync 轮询已接入；native foreground generation 已绑定，尚无完整推送唤醒/heartbeat 调度 | [ ] 在线收信/去重/游标推进；断线与回前台恢复；无忙轮询 |
+| R02 | SQLite 消息、会话摘要、原始包/延迟投影与迁移；[SQLiteInbox.swift](../../ios/App/SQLiteInbox.swift)、[SQLiteConnection.swift](../../ios/CoreModules/Sources/ChatStorage/SQLiteConnection.swift) | 部分：SQLite持久消息/cursor、journal/deferred、read cutoff、draft/outbox/目录peers；15项设备测试含v1迁移/回滚/重开/有界outbox；在线恢复/容量仍待验 | [ ] 消息与 cursor 原子提交；崩溃重放不漏/重；升级迁移、存储满处理 |
+| R03 | 稳定消息身份、outgoing 合并、撤回/收据/系统事件；[MessageIdentity.swift](../../ios/CoreModules/Sources/ChatCore/MessageIdentity.swift)、[ChatDisplay.swift](../../ios/App/ChatDisplay.swift)、Rust message_projection | 部分：按账号/会话/ID 去重、保留完整 payload、撤回及引用清理/重放防恢复已有设备测试；发送回声合并和完整事件消费者待验 | [ ] 同服务器 ID / 本机发送 ID 稳定；回声不重复；乱序与事件回放正确 |
+| R04 | 会话头像、名称、置顶、折叠群、未读与列表搜索；XiaoeMeiApp、[DemoStore.swift](../../ios/App/DemoStore.swift) | 部分：SQLite 摘要查询支持未读计数，但当前列表仍是原始 ID，未接入完整未读/头像/名称/置顶展示 | [ ] 私聊/群/公众号/服务号/企业微信分类正确；名称异步补全不抖动 |
+| R05 | 全局联系人/群/消息/其他检索、会话内历史检索与结果定位；XiaoeMeiApp、SQLiteInbox | 部分：MessageSearchScreen已接全局/会话本机消息搜索，每页50条、1000结果窗口；最近1000条命中定位高亮；完整联合联系人/群检索仍缺 | [ ] 中文/英文/关键词分页；结果跳转、前后页及返回最新正确 |
+| R06 | 高效窗口化时间线、上翻锚点、阅读位置、回到底部、未读数；[ChatConversationUI.swift](../../ios/App/ChatConversationUI.swift)、[TimelineWindow.swift](../../ios/CoreModules/Sources/ChatCore/TimelineWindow.swift) | 部分：反向列表、回到最新、keyset加载更早及已加载窗口刷新；最近1000条搜索目标定位高亮；历史窗口上限1000、每会话outbox窗口100；完整阅读位置与媒体布局仍待验 | [ ] 长会话快速滚动不丢锚点；图片高度变化不跳；内存保持有界 |
+| R07 | 前台消息可见满 250ms 才本机已读；单独微信已读同步及结果；ChatConversationUI、[DirectoryModel.swift](../../ios/App/DirectoryModel.swift)、Rust read_sync | 部分：数据库 markRead/readCutoff 单调隔离已测；250ms 可见判定与服务端 read intent 未接入 | [ ] 后台、屏外、快速掠过不误读；本机已读与服务端 read intent 分开 |
+| R08 | 本机归档离线查看、会话删除与清理媒体、撤回保留记录；[LocalArchiveReader.swift](../../ios/App/LocalArchiveReader.swift)、[LocalConversationReader.swift](../../ios/App/LocalConversationReader.swift)、[SyncActivity.swift](../../ios/App/SyncActivity.swift) | 部分：SQLite 与本机文字详情可复用，撤回落盘已测；独立离线归档入口、会话删除/媒体清理未接入 | [ ] 断网查本机内容；删除只作用所选范围；保留/撤回标识清晰 |
+| R09 | 同步活动与本机提及历史；SyncActivity、[LocalMentionHistory.swift](../../ios/App/LocalMentionHistory.swift) | 部分：同步事件/deferred journal 已持久，空 poll 不增长；事件查看、消费检查点与提及 UI 未接入 | [ ] 查看同步/撤回事件、定位提及源；事件不能伪装新未读 |
+| R10 | 草稿恢复、隔离与过期检查；ChatConversationUI、[ChatComposerLayout.swift](../../ios/App/ChatComposerLayout.swift) | 部分：控制器以conflated信号+每会话pending map持久草稿actor，dispose排空；enqueue后仅清匹配快照，可信终态可恢复草稿且不覆盖新输入；2项控制器真机测试通过，在线流程仍待验 | [ ] 切会话、旋转/进程重启草稿不串号；发送后只清提交快照 |
+
+## 5. 消息发送、富内容与转发
+
+| ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
+| --- | --- | --- | --- |
+| S01 | 文字发送、落盘 outbox、排队/取消/重试/结果不确定与回执；[TextOutbox.swift](../../ios/App/TextOutbox.swift)、DemoStore、NativeWorkspace | 部分：InboxController.sendText → 持久 outbox → send_text 已接入；queued/submitting/终态与 needs_review 恢复有设备测试，在线实际发送尚未验证，重试/任务核对 UI 未齐 | [ ] 会话与账号再次校验；断网/超时/杀进程后不自动重复发送 |
+| S02 | 引用、原文跳转、引用失效/撤回占位；ChatConversationUI、TextOutbox | 部分：接收引用文字/缺失提示与撤回清理已有；主动引用发送/原文跳转未齐 | [ ] 引用身份与服务端原消息匹配；离线摘录不假称已核验 |
+| S03 | 群 @成员 / @所有人、权限与名单刷新；ChatConversationUI、DirectoryModel | 未接入 | [ ] 文案与 mention IDs 一致；权限变化拒绝；普通联系人不出现群动作 |
+| S04 | 压缩图片、原图、多选预览/排序/逐项停止；[PictureModel.swift](../../ios/App/PictureModel.swift)、[AttachmentModel.swift](../../ios/App/AttachmentModel.swift)、ChatConversationUI | 未接入；独立 still preview 仅基础 | [ ] 接收方可看缩略/原图；HEIC 转换、顺序、部分成功结果准确 |
+| S05 | 压缩视频、原视频、封面、兼容转换；[VideoModel.swift](../../ios/App/VideoModel.swift)、ChatConversationUI | 未接入 | [ ] MOV→MP4、两分钟压缩路径限制、原件完整性、进度/停止与续发 |
+| S06 | 文件 / 按原文件发送、大文件 FD 流式上传与 journal；AttachmentModel、[TaskActivity.swift](../../ios/App/TaskActivity.swift) | 未接入；只读FD桥已有，上传专用JNI/发送流程尚缺 | [ ] SAF URI 权限与临时副本生命周期；大文件不整体装入 JNI/内存 |
+| S07 | 录音、导入音频、试听、分段语音及剩余段续发；[VoiceModel.swift](../../ios/App/VoiceModel.swift)、[VoicePanels.swift](../../ios/App/VoicePanels.swift)、TaskActivity | 未接入 | [ ] 麦克风拒绝/中断；SILK 收发互通；取消只停止尚未提交段 |
+| S08 | 单表情、动图、导入文件与制作表情后发送；[StickerModel.swift](../../ios/App/StickerModel.swift)、[StickerMaker.swift](../../ios/App/StickerMaker.swift)、[StickerMakerPanel.swift](../../ios/App/StickerMakerPanel.swift) | 未接入 | [ ] 静图/动图/视频裁剪产物兼容；大小/帧率/时长限制与失败原因 |
+| S09 | 网页链接卡片构建、预览与发送；[LinkPanels.swift](../../ios/App/LinkPanels.swift) `LinkComposePanel` | 未接入 | [ ] 标题/摘要/缩略图/URL 保真；非法协议拒绝 |
+| S10 | 音乐卡片 subtype 3/76、封面与内置音频播放器；LinkPanels `MusicCardComposePanel` / `MusicCardView` | 部分：收到音乐卡片的标题/歌手/专辑/时长文字已有；封面/播放/发送未接入 | [ ] 两类卡片收发、播放/暂停、退出释放、原始信息查看与链接复制 |
+| S11 | 联系人名片选择发送、名片资料/添加好友；[ContactCardPickerSheet.swift](../../ios/App/ContactCardPickerSheet.swift) | 未接入 | [ ] 普通联系人/企业身份区分；确认接收方；名片凭据不复用到错误账号 |
+| S12 | 拍一拍发送、撤回、解析与头像/气泡动画；ChatConversationUI、NativeWorkspace | 部分：收到拍一拍显示系统通知文字；发送/撤回/动画未接入 | [ ] 单聊/群目标正确；动作回执、撤回与重复事件不重触发 |
+| S13 | 群接龙查看/编辑/发起；[GroupNotePanels.swift](../../ios/App/GroupNotePanels.swift)、NativeWorkspace `sendGroupNote` | 部分：收到群接龙标题/条目文字已有；编辑/发起未接入 | [ ] 条目、标题、参与者、原 noteID 保真；一次提交和失败核对 |
+| S14 | 单条、逐条、合并转发，卡片/位置/名片/富消息/聊天记录与媒体来源核验；[ForwardedModel.swift](../../ios/App/ForwardedModel.swift)、[ForwardedPanels.swift](../../ios/App/ForwardedPanels.swift)、DemoStore | 部分：[ChatActionRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatActionRequests.kt) 的 forwardPlan 按条目类型选择 send_forward_text / send_saved_card_forward / send_saved_record_forward / send_saved_rich_forward / send_combined_forward；名片不可合并、kind 87 缺 url/title/des 的富卡片不可合并时直接拒绝；媒体条目须经 MediaNative.forwardSourceEligible 来源核验，失效来源给出原因而不盲转；目标会话由 InboxScreen 的宿主选择框提供。构造与判定有真机测试，但没有任何在线转发验收；逐条转发与部分提交处理未接入 | [ ] 预览目标和条目顺序；失效来源不可盲转；部分提交不整批重发 |
+| S15 | 合并聊天记录展开、头像、缩略图、原图/视频/文件按需读取；ForwardedPanels、NativeWorkspace `loadForwardedMedia` | 部分：合并转发标题/摘要/transcript文字与截断提示已有；完整展开/头像/媒体未接入 | [ ] 嵌套路径、原顺序、外链确认、直属媒体及下载限制 |
+| S16 | 撤回自己消息、撤回状态投影；ChatConversationUI、DemoStore、Rust recall | 部分：接收撤回落盘、清理附件和引用并防重放已有设备测试；主动 recall UI/发送尚未接入 | [ ] 可撤回边界正确；服务端拒绝不能显示成功；跨端回声一致 |
+| S17 | Markdown 标题/列表/代码/表格/引用与 LaTeX；[RichMessageContentView.swift](../../ios/App/RichMessageContentView.swift)、[MathFormulaView.swift](../../ios/App/MathFormulaView.swift) | 未接入 | [ ] 与纯文本复制/引用一致；长代码与公式不阻塞滚动 |
+| S18 | 位置、公众号、小程序/LiteApp、视频号视频/直播、系统/通话/支付卡与未知消息降级；[MessageCardTile.swift](../../ios/App/MessageCardTile.swift)、ChatDisplay、LinkPanels | 部分：MessageContent已有位置/链接/名片/小程序/接龙/通话/支付等安全文字投影和未知降级；业务动作/目标运行/鉴权网页未接入 | [ ] 已知卡片保真、支持动作可达；未知类型可看安全占位/原文；不声称任意小程序或直播可运行 |
+| S19 | 图片/文件/视频粘贴、拖入、系统 picker、多附件草稿与文字组合；AttachmentModel、ChatComposerLayout、ChatConversationUI | 未接入 | [ ] Android Photo Picker/SAF/剪贴板等价入口；顺序、撤销、选取中切账号和取消 |
+| S20 | 原始消息查看/复制、文本/链接复制、媒体共享；ChatConversationUI、LinkPanels | 部分：富卡片文字可选择复制；原始包不暴露UI，原始内容检查/媒体共享尚缺 | [ ] 复制内容准确；账号/私密信息与媒体临时文件不越权泄露 |
+
+## 6. 媒体下载、缓存、表情与任务中心
+
+| ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
+| --- | --- | --- | --- |
+| M01 | 图片预览/原图、图片组折叠/展开、画廊与原消息定位；PictureModel、ChatConversationUI、[ConversationMediaShelf.swift](../../ios/App/ConversationMediaShelf.swift) | 部分：MediaReader与MediaPreviewDialog已接消息绑定、显式静态缩略/标准图片读取/预览；原图/动态/图片组/画廊未齐，preview撤回/lease失效清理已修源码，尚无端到端验证；网络读取未验 | [ ] JPEG/PNG/HEIC/WXGF/GIF/WebP；静态/动态分开验收，切后台停止播放 |
+| M02 | 视频、本机缓存、视频号下载及播放；VideoModel、ChatConversationUI、Rust channels_playback | 未接入 | [ ] 封面、原件校验、拖动/暂停/后台、过期 URL 与不可导出状态 |
+| M03 | 语音接收/SILK 解码与播放；VoiceModel、VoicePanels、Rust voices | 部分：voice显式读取为有界PCM WAVE并有点击播放UI；本地WAVE边界已测，真实网络SILK/音频路由未验 | [ ] 时长、扬声器/听筒/蓝牙、并发播放互斥、中断恢复 |
+| M04 | 文件下载、校验、原件保留、预览/共享；AttachmentModel、TaskActivity | 部分：[MessageFileReader.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/MessageFileReader.kt) 已接32MiB有界普通文件下载、私有暂存、verifiedFile长度/独立SHA-256复核；[MessageFileDialog.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/MessageFileDialog.kt) 接SAF选目标后显式导出；5项测试已真机通过，真实网络/导出未验 | [ ] 文件名/长度/摘要一致；取消清理半成品；SAF 导出失败不误报 |
+| M05 | Wi-Fi/移动流量开关、按类型大小限制、自动预览与队列停止/重试；[WorkspaceMedia.swift](../../ios/App/WorkspaceMedia.swift)、ConnectionSettingsUI | 未接入 | [ ] 网络计费状态切换、额度预留、并发上限；不自动下载超限内容 |
+| M06 | O(1) 内存淘汰、磁盘索引/配额、保留原件与分类清理；[MediaCacheIndex.swift](../../ios/CoreModules/Sources/ChatStorage/MediaCacheIndex.swift)、WorkspaceMedia、[LocalPerformance.swift](../../ios/App/LocalPerformance.swift)、ConnectionSettingsUI | 未接入 | [ ] LRU/配额/缺文件重建；清缓存不删保留原件或消息；低内存回收 |
+| M07 | 发送/下载中心、凭据、诊断、取消、续发/重新选择原件；TaskActivity | 部分：文字 outbox 持久状态与 UI 气泡状态已有；媒体任务、取消/续发与完整核对中心未接入 | [ ] 任务可定位会话；pending/confirmed/rejected/uncertain 区分；进程重启后可核对 |
+| M08 | 保存相册、批量导出、系统共享与预览副本；[PhotosMediaExport.swift](../../ios/App/PhotosMediaExport.swift)、[BatchExportPanel.swift](../../ios/App/BatchExportPanel.swift) | 部分：普通文件MessageFileDialog已有SAF CreateDocument/显式导出及取消清理；照片/批量/共享等未齐；真实provider和端到端未验 | [ ] MediaStore/SAF 权限与容量失败；逐项结果；保留 MIME 与真实文件格式 |
+| M09 | 收藏表情分页、去重缓存、排序/删除、导入与诊断；[StickerLibrary.swift](../../ios/App/StickerLibrary.swift)、[StickerLibraryPanels.swift](../../ios/App/StickerLibraryPanels.swift)、[StickerPanels.swift](../../ios/App/StickerPanels.swift) | 未接入 | [ ] opaque-only cursor、终止循环；修改后读回；导入恶意/损坏文件可拒绝 |
+| M10 | 已添加表情包、按需下载/解包、网格与本机清理；[StickerPackCache.swift](../../ios/App/StickerPackCache.swift)、StickerLibraryPanels | 未接入 | [ ] 下载并发不阻塞收信；包损坏和路径穿越拒绝；清本机副本不等同云端移除 |
+
+## 7. 通讯录、好友和群管理
+
+| ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
+| --- | --- | --- | --- |
+| C01 | 私聊/群/企业微信/服务号/公众号目录分类、搜索、排序；[ContactsFeatureUI.swift](../../ios/App/ContactsFeatureUI.swift)、DirectoryModel、[WorkspaceDirectory.swift](../../ios/App/WorkspaceDirectory.swift) | 部分：Contacts只读分页/分类/搜索/名称补全已集成；ContactDirectoryStore按账号SQLite名录缓存、完整普通目录替换/OpenIM只合并与白名单字段已接，6项缓存测试已真机通过；不以缓存证明发送权限/当前群成员，在线未验 | [ ] 全量分页/增量联系人变更、OpenIM 同步、中文排序、删除投影 |
+| C02 | 资料详情、头像缓存、朋友/企业字段、共同群、发起会话；ContactsFeatureUI、DirectoryModel | 部分：Contacts只读资料/头像读取已接；共同群/完整缓存/角色及好友流程未齐 | [ ] 头像异步解码/过期、群成员缓存不完整标识；失联/移除联系人行为 |
+| C03 | 好友查找/请求、问候与权限草稿、确认及防重复 journal；[FriendRequestPanel.swift](../../ios/App/FriendRequestPanel.swift)、[FriendRequests.swift](../../ios/App/FriendRequests.swift) | 未接入 | [ ] 手机/微信号查询、多人歧义、拒绝与频控；超时先核对 |
+| C04 | 新朋友列表、接受、历史与本机删除；[IncomingFriendsPanel.swift](../../ios/App/IncomingFriendsPanel.swift)、FriendRequests | 未接入 | [ ] 请求过期/已处理、版本/身份变更、接受结果回读；本机删除语义明确 |
+| C05 | 备注修改、标签浏览/成员归属补全；[ContactRemarkPanel.swift](../../ios/App/ContactRemarkPanel.swift)、ContactsFeatureUI `ContactLabelsPanel` | 未接入 | [ ] 备注保存/清空、并发修改 stale；标签只浏览能力不擅称完整标签管理 |
+| C06 | 仅聊天 / 不看对方朋友圈 / 不让对方看；[ContactPrivacyPanel.swift](../../ios/App/ContactPrivacyPanel.swift) | 未接入 | [ ] fresh baseline 后确认写入；仅聊天时保留原限制；回读与待核对锁定 |
+| C07 | 删除联系人、状态核验、保留本机记录；[ContactRemovalPanel.swift](../../ios/App/ContactRemovalPanel.swift) | 未接入 | [ ] 明确对象和后果；重复点击不重复提交；重新添加不破坏旧记录 |
+| G01 | 创建群：选择成员、预览确认、结果核验；[GroupCreationPanel.swift](../../ios/App/GroupCreationPanel.swift)、DirectoryModel | 未接入 | [ ] 最小人数/非法成员、部分拒绝、名称、创建后跳转；不确定结果不自动重建 |
+| G02 | 群成员名单/搜索/角色、添加/移除成员；[GroupManagementPanel.swift](../../ios/App/GroupManagementPanel.swift) | 未接入 | [ ] 群主/管理员权限变化与不完整名单；确认对象、回读结果 |
+| G03 | 改群名称/我在群昵称、群备注、保存到通讯录；GroupManagementPanel | 未接入 | [ ] 允许清空字段按 iOS 行为；账号服务端状态与本机显示一致 |
+| G04 | 群公告查看/编辑/清空、群二维码；GroupManagementPanel、[GroupQRCodeSheet.swift](../../ios/App/GroupQRCodeSheet.swift) | 未接入 | [ ] 权限、公告更新失效、二维码过期/保存与重新读取 |
+| G05 | 退出群并保留本机历史；GroupManagementPanel | 未接入 | [ ] 清晰确认、一次提交与核验；退出后不允许发送或管理 |
+| G06 | 免打扰/置顶、折叠群联动；[ThreadPreferencesPanel.swift](../../ios/App/ThreadPreferencesPanel.swift) | 未接入 | [ ] 先读取微信端设置再改；pending 操作不重复；通知策略同步更新 |
+
+## 8. 朋友圈
+
+| ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
+| --- | --- | --- | --- |
+| P01 | 时间线、刷新/更多、详情、单人朋友圈；[MomentsPanel.swift](../../ios/App/MomentsPanel.swift)、[MomentsModel.swift](../../ios/App/MomentsModel.swift) | 部分：Moments只读feed/刷新/更多/详情及返回点赞评论文字已集成；作者朋友圈页已接独立精确游标/刷新/更多与账号校验，新增6项模型状态测试通过；真实在线内容未验 | [ ] cursor/maxId/MD5、刷新合并去重、无更多、不可见与删除状态 |
+| P02 | SQLite + 密封本机留存、500 活跃窗口、本机删除/核验；MomentsPanel、MomentsModel、SQLiteInbox | 未接入 | [ ] 账号隔离、重启/离线查看；本机删除不触发云端删除 |
+| P03 | 九宫格/展开全部、大图/视频/相册保存、WXGF/GIF/WebP/ISAAC64；[MomentsMedia.swift](../../ios/App/MomentsMedia.swift) | 未接入；通用 WXGF still 基础可复用 | [ ] 原件解密/校验、并发取消；解码失败不显示假成功 |
+| P04 | 网页/文章、视频号视频/直播、音乐/听一听、小程序/LiteApp 多类型解析与发布卡片；MomentsModel、MomentsPanel、[MomentsComposer.swift](../../ios/App/MomentsComposer.swift) | 部分：Moments分享/位置等元数据文字已有，离线模型测试覆盖部分类型；打开/播放/发布及全contentStyle未齐 | [ ] 每种 contentStyle 分别对照 fixture/真机；可解析卡片不等于可运行所有目标 |
+| P05 | 点赞/取消赞、评论/回复、删本人评论、删本人动态并保留标注副本；MomentsPanel、NativeWorkspace、Rust moments | 未接入 | [ ] 权属/状态回读、部分失败、提交后离线与重复点击；与官方客户端对照 |
+| P06 | 纯文、1–9 图、单视频发表、朋友/仅自己可见；MomentsComposer | 未接入 | [ ] 图片顺序/视频封面/文本编码/可见性正确；取消与发布待核对锁不误解锁 |
+| P07 | 互动收件箱、未读与全部已读/清空；MomentsPanel `MomentsInteractionsPanel`、NativeWorkspace | 未接入 | [ ] 点赞/评论事件增量不重复提醒；可定位详情，清空只按本机语义 |
+
+## 9. 云端收藏、本机收藏与笔记
+
+| ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
+| --- | --- | --- | --- |
+| F01 | 云收藏全量分页同步、停止/续传/防循环；[CloudFavoritesPanel.swift](../../ios/App/CloudFavoritesPanel.swift)、[FavoritesModel.swift](../../ios/App/FavoritesModel.swift) | 部分：CloudFavorites只读分页/详情已集成；持久续传未齐；纯文字create有journal接线和6项新增状态测试，在线内容/写入未验 | [ ] opaque cursor、断线重启续传、删除同步、重复页与全量核对 |
+| F02 | 类型/日期/标签/关键词筛选、摘要搜索、正文按需搜索最多12条且不持久化；同上 | 部分：已读取收藏的关键词/类型/标签筛选已有；日期筛选/正文按需搜索未齐 | [ ] 筛选组合与日期边界；正文读取数量/取消；未同步内容不冒充全量搜索 |
+| F03 | 缺失日期/标签/摘要批量补全；同上 | 未接入 | [ ] 批量边界与进度、停止/恢复、失败单项提示 |
+| F04 | 文字/网页/图片/视频/短视频/文件/SILK 原件校验下载与播放导出；CloudFavoritesPanel、FavoritesModel、WorkspaceMedia | 未接入 | [ ] 每类型源权限/摘要/长度、过期原件、流式大文件、正确 MIME |
+| F05 | 收藏聊天记录、原顺序/外链确认/直属媒体；CloudFavoritesPanel、ForwardedPanels | 未接入 | [ ] 嵌套记录与原件路径不串项；只下载用户选择项目 |
+| F06 | 新建/编辑文字网页收藏；聊天另存文字/网页/单聊原图原视频；[FavoritesPanel.swift](../../ios/App/FavoritesPanel.swift)、CloudFavoritesPanel | 部分：[CloudFavoriteCreate.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoriteCreate.kt) 已接纯文字新建、按账号持久journal、单次提交与不确定锁定；6项新增模型状态测试通过；聊天另存文字/网页/位置/单聊图片视频已由 [ChatScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatScreen.kt) 的 runFavorite 按 favoriteDecision 分发到对应 cloud_favorite_write 构造器（batch2 构造测试真机通过）；编辑与网页新建仍缺，且全部未做在线 mutation | [ ] 预览确认与 read-back；云端写入一次提交、未知结果锁定核对 |
+| F07 | 单条删除、批量 2–10 删除/追加标签；CloudFavoritesPanel、FavoritesModel | 部分：deleteFavorite / editFavoriteText / editFavoriteLink / setFavoriteTags / deleteFavorites / addFavoriteTagsBatch 构造器已实现并有真机构造测试，但没有 UI 入口，也没有在线写入验收 | [ ] 数量边界、每项回读、部分成功、不重复写入 |
+| F08 | 云笔记结构化编辑：段落、链接、待办、分隔线、PDF、同账号位置卡；云收藏原件适配 | 未接入 | [ ] 读取→编辑→预览→发布→回读；原结构和附件关系保留；HEIC/MOV→JPEG/MP4 |
+| F09 | 按账号本机收藏、笔记草稿；发布配置预检/预览确认；[FavoritesPanel.swift](../../ios/App/FavoritesPanel.swift)、FavoritesModel | 未接入 | [ ] 本机新增/编辑/删除/重启恢复；未点发布不写云端；切账号不串草稿 |
+
+## 10. 通话、通知、后台与安全
+
+| ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
+| --- | --- | --- | --- |
+| V01 | 单聊语音/视频呼出、来电横幅、确认接听/拒绝、结束与结果；[WorkspaceCalls.swift](../../ios/App/WorkspaceCalls.swift)、[CallFeatureUI.swift](../../ios/App/CallFeatureUI.swift) | 未接入 | [ ] 双真机互通；忙线、取消、超时、远端挂断与权限拒绝 |
+| V02 | 麦克风采集、音频播放、静音/扬声器/耳机路由；[CallDeviceAudio.swift](../../ios/App/CallDeviceAudio.swift)、Rust call_audio | 未接入 | [ ] AudioRecord/Track 或等效实时链路；回声、蓝牙、音频焦点、中断与 generation 隔离 |
+| V03 | 视频解码显示、摄像头采集编码/开关/切换与关键帧；[CallVideo.swift](../../ios/App/CallVideo.swift)、[CallVideoSender.swift](../../ios/App/CallVideoSender.swift) | 未接入 | [ ] MediaCodec/Camera 路径、旋转/镜像、前后台、重连关键帧、资源释放 |
+| V04 | 群语音/视频创建、加入、邀请成员、名册与多轨显示；CallFeatureUI、WorkspaceCalls | 未接入 | [ ] 多人不同版本、角色/成员变化、只语音/观看视频、个别轨失败 |
+| V05 | 应用内悬浮/全屏/停靠/系统画中画与通话中聊天；CallFeatureUI、WorkspaceCalls | 未接入 | [ ] Android PiP/前台服务等价行为；导航/旋转/锁屏不意外结束或泄漏画面 |
+| N01 | 前台横幅、声音开关、阅读中/静音会话/已读抑制、节流；[WorkspaceNotifications.swift](../../ios/App/WorkspaceNotifications.swift)、[MessageAlertPolicy.swift](../../ios/CoreModules/Sources/ChatCore/MessageAlertPolicy.swift)、SyncActivity | 未接入 | [ ] 已提交消息驱动提醒；不重复通知历史；Android channel/DND/音量策略实际验证 |
+| N02 | 系统权限面板/测试通知、角标、通知点击定位与快捷回复；[MessageNotificationsUI.swift](../../ios/App/MessageNotificationsUI.swift)、XiaoeMeiApp | 部分：设置页有通知权限状态/系统设置跳转；channel/测试通知/角标/点击定位/快捷回复未接入 | [ ] 权限拒绝/关闭 channel、锁屏隐藏内容、PendingIntent 账号隔离、回复再次确认目标 |
+| N03 | 后台现有连接 passive push/heartbeat、低电量/锁屏受保护数据处理；WorkspaceNotifications、WorkspaceReception、NativeWorkspace | 未接入：当前离开 RESUMED 关闭 session；Manifest 未注册 service | [ ] 前台服务类型/常驻通知与用户控制、Doze/省电/厂商限制/断网；不承诺无限后台收信 |
+| Q01 | 普通/私密模式、一对一公钥配对卡/QR/指纹、导入核验；[PrivateConversationUI.swift](../../ios/App/PrivateConversationUI.swift)、[PrivateMessageCodec.swift](../../ios/App/PrivateMessageCodec.swift) | 未接入；账号 Keystore 不等同私密聊天 | [ ] Android↔iOS 双向协议互通；错误对端、重置与旧卡拒绝 |
+| Q02 | 私密文字/图/视频/语音/表情/文件封装 `.xmepriv`；PrivateMessageCodec、[PrivateMessageVault.swift](../../ios/App/PrivateMessageVault.swift) | 未接入 | [ ] P256/封装/序列化精确兼容；maxEnvelope 16MiB、maxPayload 15MiB、256KiB chunk 边界；损坏/错误配对拒绝 |
+| Q03 | 私密本机密封、解锁/重锁、撤回/重试、生物识别销毁本机记录与配对；PrivateConversationUI、PrivateMessageVault | 未接入 | [ ] BiometricPrompt/Keystore；后台锁定；销毁失败一致性；不能删除对方副本 |
+| Q04 | App switcher 隐私遮罩、受保护数据不可用时暂停、账号隔离；[AppSwitcherPrivacy.swift](../../ios/App/AppSwitcherPrivacy.swift)、NativeWorkspace | 部分：登录与 inbox 锁屏暂停；无完整遮罩 | [ ] 最近任务缩略图/截屏策略；密钥/通知/临时预览与明文日志检查 |
+| Q05 | 网络目标、原件来源、句柄/取消与会话 lease 生命周期；[NativeLink.swift](../../ios/App/NativeLink.swift)、[RustSession.swift](../../ios/CoreModules/Sources/WeChatTransport/RustSession.swift)、[SpecializedOperations.swift](../../ios/CoreModules/Sources/WeChatTransport/SpecializedOperations.swift) | 部分：RustSession生命周期锁、generation/featureCall lease、MediaNative受控transfer与当前消息回查已有；推送/实时端口及长期并发仍待验 | [ ] 取消/close/回调并发压力；过期会话不能写入新账号；media 队列不阻塞控制链路 |
+
+## 11. 支付与鉴权网页
+
+| ID | iOS 功能与实现源 | Android 状态 | 验收清单 |
+| --- | --- | --- | --- |
+| W01 | 红包卡片、领取前检查、拆开、详情/刷新；[PaymentPanels.swift](../../ios/App/PaymentPanels.swift)、NativeWorkspace、Rust payments 扩展 | 部分：红包安全文字卡片已有；领取/拆开/详情业务动作未接入 | [ ] 已领取/过期/他人红包/群红包；真实授权账号一次操作与回读，明确待核对结果 |
+| W02 | 转账卡片、查询、收款、退还确认、事件驱动只读状态；PaymentPanels | 部分：转账安全文字卡片已有；在线查询/收款/退还未接入 | [ ] 接收方、金额和状态准确；已收款/过期/退还；不得把 UI 点击当服务端成功 |
+| W03 | 本机 WCPaySign 密钥设置/校验/恢复默认；PaymentPanels `WCPaySignKeySettingsRow` | 未接入 | [ ] 32位十六进制输入、安全存储、账号作用域核对、不出日志 |
+| W04 | 群收款说明和未知支付内容降级；PaymentPanels | 部分：支付类型文字降级已有；完整群收款说明/业务动作未齐 | [ ] 支持动作与只读说明明确；不外推“发红包/主动转账/完整钱包”能力 |
+| W05 | GetA8Key 五路由、鉴权 WebView、UA/重定向 headers/WeixinJSBridge；[WeChatWebViewerCore.swift](../../ios/CoreModules/Sources/ChatCore/WeChatWebViewerCore.swift) | 未接入 | [ ] minor/mp/pay/general/3rd 分别核验；Android WebView 登录态、跳转、TLS 与 cookie 范围 |
+| W06 | 聊天/朋友圈/本机收藏/云收藏/合并转发统一网页入口；LinkPanels、MomentsPanel、FavoritesPanel、CloudFavoritesPanel、ForwardedPanels | 未接入 | [ ] 默认站内打开；公众号阅读/点赞/评论真机验证；不支持链接有明确降级 |
+
+## 12. Rust / 平台桥接交付边界
+
+权威清单为 [ProtocolBridge.h](../../ios/App/ProtocolBridge.h)、[session_ffi.rs](../../rust/crates/protocol-bridge/src/session_ffi.rs)、[session_ffi_moments.rs](../../rust/crates/protocol-bridge/src/session_ffi_moments.rs) 和 iOS 的 SpecializedOperations。Android `XmNative` 的早期注释所说“通用 JSON 暴露完整协议”只覆盖 `Request` 控制面；以下专用接口必须独立绑定，不能把大文件、二进制音视频或回调塞进 2MiB JSON 回复路径。
+
+| 桥接族 | 必须保持的契约 | Android 现状 / 验收 |
+| --- | --- | --- |
+| JSON 控制请求 | `xm_session_call` / `xm_session_call_forwarded`、账号与 generation；普通 request 64KiB、reply 2MiB；转发等有独立上限 | 基本 call、foreground generation、text client ID 已有，forwarded 专用入口未包装；[ ] 按动作边界与错误码验证，不放宽全局大小掩盖问题 |
+| 路由/授权 | prepare/refresh/is_direct/coverage/probe/profiles_match、direct_route 的原 vault binding | discovery/new 已有；[ ] 补齐管理接口与原槽不变性 |
+| FD 传输 | `xm_file_transfer_new/cancel/progress/free`、`send_file_from_fd`、`send_original_picture/video`、各 `fetch_*_into` | MediaNative.Transfer及file/video/original-picture只读fetchInto已包装；上传接口与普通文件新增 `xm_session_fetch_file_into_bounded` 与MessageFileReader/SAF接线（32MiB上限），网络未验；视频/原图产品流程未齐；[ ] FD 所有权、取消、落盘 journal、短写/磁盘满、检查摘要 |
+| 图片/音频/表情 | send_picture/video/voice/sticker、fetch_voice/sticker/library/pack、decode_imported_silk、make/save_prepared_sticker、preview/reservation/eligibility | 已有picture/voice preview、offer与transfer取消/进度，MediaReader仅开放静态图/WAVE；表情与媒体发送仍缺；[ ] 二进制边界、状态/trace、临时内存释放 |
+| 朋友圈媒体 | prepare_moments_media → 独立 job_into → job_free、publish_moment | 未包装；[ ] admission 与独立下载队列、one-shot/job 生命周期 |
+| 收信唤醒 | push_foreground、set_push_wake、take_push_events、passive_push、network_path、update_push_cursor、scene_parked、drain_push | 仅 push_foreground generation 已包装，完整唤醒族未齐；[ ] 回调跨 JNI 线程 attach/detach、关闭后不回调、无电量忙轮询 |
+| 实时通话 | take_call_audio/video/conference_video；audio render/capture/mute/generation；video pop/free/watch/resync/camera 与 conference tracks/identity | 未包装；[ ] 端口生命周期和实时线程；native frame 确保一次释放 |
+| 宿主回调 | `xm_vault_*` 与 `xm_decode_wxgf_still` | 已有基础；[ ] 不能因为两个回调通过就宣称全部平台接口可用 |
+| 模型/本机逻辑 | ChatCore 的身份、提醒、窗口、接收调度；ChatStorage 的 SQLite/缓存索引 | Android 已有 SQLite MessageStore 与部分策略，尚无等价完整实现；[ ] 共用 Fixtures 的序列化/策略/投影金样对照 |
+
+## 13. 真机矩阵与发布门槛
+
+所有模块至少保存：commit / APK 版本、设备和 API、账号类别、操作步骤、期望/实际、脱敏日志或录屏、失败与未测项。测试账号不得把真实凭据、私密明文、支付密钥或扫码授权码写入文档。
+
+- [ ] Android 最低支持 API、当前 target/API、多厂商 arm64；x86_64 如宣称支持须单独运行，不能只看交叉编译。
+- [ ] iOS↔Android 与 Android↔官方微信互通；单聊、群、企业联系人、公众号分别覆盖。
+- [ ] 冷启动、force-stop 后手动启动、进程回收、覆盖升级、旋转/折叠/分屏、锁屏/解锁。
+- [ ] Wi-Fi↔蜂窝、VPN/Fake-IP、DNS 更新、飞行模式、限速/超时、流量计费变化。
+- [ ] 通知权限拒绝、channel 关闭、DND、铃声静音、锁屏隐私；蓝牙/有线耳机/音频焦点。
+- [ ] 大历史/高消息速率、长文本/富内容/大文件/多媒体组、内存压力/磁盘满、损坏与截断媒体。
+- [ ] 在线写入逐类核验：好友、群管理、发送/撤回/转发、朋友圈、云收藏、红包、收款/退还；必须比较服务端/官方端结果与本机回读。
+- [ ] 保留已有有效授权时使用覆盖安装；Android README 提醒 connected-test 任务可能卸载重装，验证优先独立测试应用 ID / 专用设备，不能损坏用户授权。
+- [ ] 端到端检查不能只用 fixture、空 sync 或原始 JSON 回包替代真实 UI、数据库与重启恢复。
+
+README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转账与拍一拍在线写入，以及静音声音行为仍待真机验收。移植这些代码后，Android 和 iOS 的相应结果都需要新证据；不能继承“iOS 已完全验收”的假设。Android 后台能力受系统和厂商约束，前台服务/推送 hint 是否采用须由实际实现与验收决定，声明权限或路线图不算实现。
+
+## 14. 源模块覆盖与尚未确认的边界
+
+本次 Android 增量源码入口（便于核对表内状态）：
+
+- 导航与只读页：[InboxScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxScreen.kt)、[ContactsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/contacts/ContactsScreen.kt)、[CloudFavoritesScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/favorites/CloudFavoritesScreen.kt)、[MomentsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsScreen.kt)。这些入口已接入；作者页由 [MomentsAuthorState.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsAuthorState.kt) 接只读分页，纯文字收藏新建由独立journal控制，均未通过在线内容/写入验收。
+- 本机聊天/搜索：[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)、[MessageStore.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/storage/MessageStore.kt)、[MessageSearchScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/search/MessageSearchScreen.kt)、[MessageContent.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/MessageContent.kt)。卡片文字是惰性展示，不能等同卡片关联媒体/业务能力完成。
+- 外观与账号：[SettingsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/settings/SettingsScreen.kt)、[AppPreferences.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/settings/AppPreferences.kt)、[AccountsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/settings/AccountsScreen.kt)。账号备注只在本机显示，不修改微信昵称。
+- 有限媒体读取：[MediaNative.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/MediaNative.kt)、[MediaReader.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/MediaReader.kt)、[MediaPreviewDialog.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/MediaPreviewDialog.kt)。图片只允许静态有界预览，语音只允许已完成的有界WAVE；读取前后校验当前账号/会话并回查数据库消息，弹窗退出/取消释放预算。普通文件另已接有界读取/SAF UI，相关回归已真机通过；原图/视频只读FD桥不等同产品流程完成，网络下载尚无本轮成功证据。
+- 聊天动作与输入指示：[ChatActionRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatActionRequests.kt)、[MessageActionState.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/MessageActionState.kt)、[TypingIndicatorController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/TypingIndicatorController.kt)。转发/收藏/撤回/引用的请求构造与可用性判定在此；「正在输入」走 Rust 核心的 `send_typing`，`ios/` 下没有对应产品 UI，因此它是 Android 端新增能力而非 iOS 对齐项，同样没有在线投递验收。
+
+上表逐组覆盖 `ios/App` 的产品源文件；以下辅助模型/模块已纳入相应编号，避免只清点可见页面：
+
+| 源文件或模块 | 对应编号 / 作用 |
+| --- | --- |
+| AccountConnection、DirectPhoneSetup、NativePairingWindow、ConnectionSettingsUI | A04–A10：配对、授权、路由、账号与存储/媒体设置 |
+| XiaoeMeiApp、AppAppearance、AppSwitcherPrivacy | A01–A03、N02、Q04：导航、外观、通知入口、隐私 |
+| DemoStore、SQLiteInbox、LocalConversationReader、LocalArchiveReader、OfflineTimelineFixture、LocalPerformance | R02–R10、M06：状态、历史/归档、离线测试数据与性能；fixture 不是在线功能 |
+| NativeWorkspace、NativeLink、WorkspaceReception、WorkspaceDirectory、WorkspaceMedia、WorkspaceNotifications、WorkspaceCalls | 各业务状态入口及 R01、N、V、Q05；Kotlin 需保留 lease / generation 安全边界 |
+| ChatConversationUI、ChatComposerLayout、ChatDisplay、MessageCardTile、RichMessageContentView、MathFormulaView、TextOutbox | R、S：时间线、输入、解析、展示、发送与回执 |
+| AttachmentModel、PictureModel、VideoModel、VoiceModel、VoicePanels、ConversationMediaShelf、PhotosMediaExport、BatchExportPanel | S04–S07、S19、M01–M08：选择/传输/浏览/导出 |
+| ForwardedModel、ForwardedPanels、LinkPanels、ContactCardPickerSheet、GroupNotePanels、PaymentPanels | S09–S15、W：卡片、转发、群接龙、支付和网页 |
+| DirectoryModel、ContactsFeatureUI、ContactRemarkPanel、ContactPrivacyPanel、ContactRemovalPanel、FriendRequests、FriendRequestPanel、IncomingFriendsPanel、GroupCreationPanel、GroupManagementPanel、GroupQRCodeSheet、ThreadPreferencesPanel | C、G：目录/好友/群与设置模型和页面 |
+| StickerModel、StickerPanels、StickerLibrary、StickerLibraryPanels、StickerPackCache、StickerMaker、StickerMakerPanel | S08、M09–M10：表情资产、制作与缓存 |
+| MomentsModel、MomentsPanel、MomentsMedia、MomentsComposer | P01–P07：动态/互动/媒体与发布 |
+| FavoritesModel、FavoritesPanel、CloudFavoritesPanel | F01–F09：云收藏、本机收藏和笔记 |
+| PrivateMessageCodec、PrivateMessageVault、PrivateConversationUI | Q01–Q03：跨端格式、密封与会话 UI |
+| CallDeviceAudio、CallVideo、CallVideoSender、CallFeatureUI | V01–V05：系统音视频和通话 UI |
+| MessageNotificationsUI、SyncActivity、TaskActivity、LocalMentionHistory | R09、M07、N：提醒、活动、任务及提及记录 |
+| CoreModules/ChatCore：MessageAlertPolicy、MessageIdentity、ReceiveSchedule、TimelineWindow、WeChatWebViewerCore | R01/R03/R06、N01、W05：纯策略及网页实现不能只绑定 Rust |
+| CoreModules/ChatStorage：SQLiteConnection、MediaCacheIndex；WeChatTransport：RustSession、ReceiveCommand、ForegroundReceiveWake、SpecializedOperations | R02、M06、Q05、第12节：数据库、缓存、接收与专用 ABI |
+
+尚未确认 / 不能外推的范围：
+
+1. TextOutbox / DemoStore 保留 `KeywordForwardRule`、Webhook receipt 等模型，Rust provisioning 也有 keyword webhook / summary URL 字段；本次没有找到完整可达的关键词自动转发、Webhook 或模型摘要产品 UI / 运行链路。记为**待确认**，不能据模型宣称 iOS 或 Android 有完整自动化功能，也不能擅自发送外部内容。
+2. 当前 iOS 支付主要是收到卡片后的领取/查询/收款/退还和群收款说明；未证明主动发红包、主动转账、钱包余额或银行卡管理属于当前可用功能。
+3. 链接、小程序、视频号直播等“可解析/可展示/可发布卡片”与“原生执行目标应用/直播播放”须分别验收；未支持动作应沿用 iOS 降级语义。
+4. 未把可行性报告提及的 App Intents 等系统能力视作已完成产品入口；若后续发现 entitlement、target 或独立入口，应补源码证据和验收项。
+5. 本文件基于盘点时 Android 源码快照。并行实现、后续新增模块或协议变更必须更新对应状态和验证记录，不能保留过时的“未接入”或仅靠开发口述改成“完成”。
+
+## 15. 2026-12-20 合并 dev2ios 后新增的 iOS 能力（增量缺口）
+
+2026-12-20 解决 PR #2 冲突并合并 `origin/dev2ios`（merge c8a98bdb；随后 aa85ad45 把 `Extensions/` 移入 `ios/` 以匹配 Xcode 工程路径）。合并后 iOS 非测试 Swift 201 文件 212,583 行（其中 `ios/App` 113 文件），Android 65 个 Kotlin 文件 20,827 行。dev2ios 新增 176 个非测试 Swift 文件（约 +148k 行）、13 个 protocol-bridge 新源文件和新 crate `rust/crates/wechat-ext-miniprogram`。合并后 `cargo test --workspace` 796 项通过；Android assembleDebug/assembleDebugAndroidTest 成功；34 套 351 项 instrument 在 RFCW70RX3VA 通过。Android 本轮唯一源码适配是 `send_typing` 契约（`thread_id` 字段、`typing_status` 回执）。
+
+本轮在 `android/app/src/main` 全量关键词检索（miniprogram、piliplus、send_picture、send_video、send_voice、send_sticker、red_packet、WebView、OCR、NotificationChannel 等均 0 命中），并对照 `session_ffi::Request`：合并新增 20 个 variant，Android 的 17 个 action 中 0 个引用它们。以下为新出现的功能面，状态均为「未接入」（尚无实现，不是验收失败）：
+
+| 增量领域 | iOS / 共享 Rust 新实现（合并后） | Android 现状 |
+| --- | --- | --- |
+| 小程序 / 小游戏运行时 | `ios/CoreModules/Sources/ChatCore` 下 MiniProgram* + MiniGame* 69 文件 42,093 行，另有 MiniProgramBuiltIns 内建小程序 55 文件；新 crate `rust/crates/wechat-ext-miniprogram`；`session_ffi_miniprogram.rs`、`miniprogram_card.rs`；`ios/App/MiniProgramPanels.swift` 2,298 行 | 未接入：0 命中；8 个 `mini_program_*` action 未包装（launch / asset / bridge / search / usage / attr 等） |
+| PiliPlus 页签 | `ios/App/PiliPlus*.swift` 17 文件 28,763 行（API、Protobuf/gRPC、播放器、PGC、动态、设置、分享） | 未接入 |
+| 视频号、看一看、听一听、微信状态、位置共享 | TextStatusAndTingPanels.swift 7,340 行、FinderAndUtilitiesPanels.swift 5,223 行、TopStoryPanel.swift 1,901 行、VideoStreaming.swift 446 行、LocationAndTrackRoomPanels.swift 512 行；`video_stream.rs`、`session_ffi_video.rs` | 未接入（只有消息卡片文字投影） |
+| 公众号 / 服务号 hub、文章阅读与搜索 | OfficialAccountsAndSearchPanels.swift 4,495 行、OfficialAccountsHub.swift 519 行；ChatCore 的 OfficialArticleReader.swift、WeChatWebViewerTools.swift | 未接入 |
+| 通讯录增强 | ContactsHome.swift 556 行、ContactLabelsUI.swift 442 行、DirectoryToolsPanel.swift 1,446 行；新 Rust `directory_tools` / `edit_directory` action | 未接入（Android 仅有只读目录） |
+| 个人资料 / 在线设备 / 扫码 | ProfileAndOnlineDevicesPanels.swift 2,531 行、QRScannerAndPersonalQR.swift 1,984 行 | 未接入 |
+| 翻译与 OCR | MessageTranslateAndOCR.swift 601 行；wechat-ext-compat 的 msg_translate.rs、voice_trans.rs | 未接入（只有纯文本消息） |
+| 云笔记 / 云收藏媒体 | CloudNoteEditor.swift 1,173 行、CloudFavoriteMedia.swift 418 行；favorite_assets.rs、favorite_chat.rs、favorite_notes.rs、favorite_tags.rs；`cloud_favorite_catalog` action | 未接入（Android 云收藏只有分页只读与文字新建） |
+| 发现页 / 工具 / 功能桥 | DiscoverAndMeTabs.swift 421 行、MobileFeaturesBridge.swift 1,927 行 | 未接入；20 个新 Request 中 cloud_favorite_catalog、moment_notices_read、mobile_feature、red_packet、renew_rejected、reject_incoming_friend、reply_incoming_friend、send_mini_program_card、take_typing_pushes、call_diagnostics 等 0 引用 |
+| 系统扩展 | `ios/Extensions/XiaoeMeiShareExtension`、`XiaoeMeiWidgetExtension`（分享扩展与小组件） | 无 Android 等价入口 |
+
+另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的通话、群管理、支付、私密会话、表情、媒体发送、后台通知仍未接入）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
+
+本节只核对新增的缺口规模，没有逐项改写第 1–14 节的既有状态（仍多为「未接入 / 部分」）；后续实现需各自补充证据后再更新。

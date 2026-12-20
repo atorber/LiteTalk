@@ -359,6 +359,23 @@ pub(crate) fn plan_for(
     offer(&msg, account)?.download
 }
 
+pub(crate) fn bounded_plan_for(
+    packet: &[u8],
+    account: &str,
+    thread: &str,
+    id: &str,
+    maximum: u64,
+) -> Option<DownloadPlan> {
+    bounded_plan(plan_for(packet, account, thread, id)?, maximum)
+}
+
+fn bounded_plan(plan: DownloadPlan, maximum: u64) -> Option<DownloadPlan> {
+    (maximum > 0
+        && maximum <= 32 * 1024 * 1024
+        && plan.expected_bytes().is_some_and(|n| n > 0 && n <= maximum))
+    .then_some(plan)
+}
+
 pub(crate) fn verified_receipt(receipt: &DownloadReceipt, desc: &MediaDescriptor) -> bool {
     receipt
         .substituted_filetype
@@ -406,6 +423,34 @@ pub(crate) fn verified(download: DownloadedMedia, desc: &MediaDescriptor) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_file_plan_rejects_unknown_zero_and_oversize_before_transport() {
+        let plan = |bytes| {
+            DownloadPlan::Cdn(MediaDescriptor {
+                file_id: "fixture".into(),
+                aes_key: vec![0; 16],
+                quality: MediaQuality::File,
+                expected_bytes: bytes,
+                expected_md5: None,
+                strict_size: true,
+                expires_at: None,
+            })
+        };
+        assert!(bounded_plan(plan(Some(32 * 1024 * 1024)), 32 * 1024 * 1024).is_some());
+        assert!(bounded_plan(plan(None), 32 * 1024 * 1024).is_none());
+        assert!(bounded_plan(plan(Some(0)), 32 * 1024 * 1024).is_none());
+        assert!(bounded_plan(plan(Some(43)), 42).is_none());
+        assert!(bounded_plan(plan(Some(1)), 0).is_none());
+        assert!(bounded_plan(plan(Some(1)), 32 * 1024 * 1024 + 1).is_none());
+        assert!(bounded_plan_for(b"invalid", "self", "peer", "1", 42).is_none());
+        let raw = crate::fixture_message_kind("peer", "self", &xml("file-id", 42), 31, 100, 49);
+        assert!(bounded_plan_for(&raw, "self", "peer", "31", 42).is_some());
+        assert!(bounded_plan_for(&raw, "self", "peer", "31", 41).is_none());
+        assert!(bounded_plan_for(&raw, "other", "peer", "31", 42).is_none());
+        assert!(bounded_plan_for(&raw, "self", "other", "31", 42).is_none());
+        assert!(bounded_plan_for(&raw, "self", "peer", "32", 42).is_none());
+    }
 
     fn xml(id: &str, size: u64) -> String {
         format!("<msg><appmsg><title>记录.pdf</title><type>6</type><md5>0123456789abcdef0123456789abcdef</md5><appattach><totallen>{size}</totallen><cdnattachurl>{id}</cdnattachurl><aeskey>000102030405060708090a0b0c0d0e0f</aeskey><encryver>1</encryver></appattach></appmsg></msg>")

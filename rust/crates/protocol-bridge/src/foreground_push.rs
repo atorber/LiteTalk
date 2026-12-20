@@ -27,6 +27,33 @@ use wechat_protocol::{
     wire, AsyncPushConnection, NativeClient,
 };
 
+/// Compatibility shim for the inbound typing-push path against the pinned
+/// `wechat-protocol` 4.12.0. Upstream `push::Notification` carries only
+/// `command`/`selector` and `AsyncPushConnection::poll` drops the raw payload,
+/// so no public API yields a decoded `TypingStatusPush` (thisnick/agent-wechat
+/// issue #1335 reports Linux desktop sessions never receive inbound typing
+/// pushes at all). Keep the call shape compiling but inert until upstream
+/// exposes that signal.
+trait TypingPushNoticeExt {
+    fn is_typing_push_notice(&self) -> bool;
+}
+
+trait TakeTypingPushesExt {
+    fn take_typing_pushes(&mut self) -> Vec<wechat_protocol::typing::TypingStatusPush>;
+}
+
+impl TypingPushNoticeExt for Notification {
+    fn is_typing_push_notice(&self) -> bool {
+        self.command == wechat_protocol::typing::RECEIVE_COMMAND
+    }
+}
+
+impl TakeTypingPushesExt for AsyncPushConnection {
+    fn take_typing_pushes(&mut self) -> Vec<wechat_protocol::typing::TypingStatusPush> {
+        Vec::new()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
