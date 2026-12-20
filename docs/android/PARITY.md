@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」，界面语言见「31. 界面语言（跟随系统 / 简体中文 / English，宿主单测）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」，界面语言见「31. 界面语言（跟随系统 / 简体中文 / English，宿主单测）」，朋友圈分享链接与合并转发记录条目见「32. 朋友圈分享链接与合并转发记录条目（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -126,7 +126,7 @@
 | S12 | 拍一拍发送、撤回、解析与头像/气泡动画；ChatConversationUI、NativeWorkspace | 部分：收到拍一拍显示系统通知文字；Chat 菜单「拍一拍」按 iOS 目标规则（出站自己/群发送者/私聊对端）构造 send_pat 并读 patReply.accepted；无在线回执、撤回或动画验收 | [ ] 单聊/群目标正确；动作回执、撤回与重复事件不重触发 |
 | S13 | 群接龙查看/编辑/发起；[GroupNotePanels.swift](../../ios/App/GroupNotePanels.swift)、NativeWorkspace `sendGroupNote` | 部分：收到群接龙标题/条目文字已有；群聊消息菜单可按 attachedGroupNote 解析种子并「参与接龙」或「发起接龙」，表单构造 send_group_note 并读 groupNoteReply.accepted；无在线发送验收 | [ ] 条目、标题、参与者、原 noteID 保真；一次提交和失败核对 |
 | S14 | 单条、逐条、合并转发，卡片/位置/名片/富消息/聊天记录与媒体来源核验；[ForwardedModel.swift](../../ios/App/ForwardedModel.swift)、[ForwardedPanels.swift](../../ios/App/ForwardedPanels.swift)、DemoStore | 部分：[ChatActionRequests.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ChatActionRequests.kt) 的 forwardPlan 按条目类型选择 send_forward_text / send_saved_card_forward / send_saved_record_forward / send_saved_rich_forward / send_combined_forward；名片不可合并、kind 87 缺 url/title/des 的富卡片不可合并时直接拒绝；媒体条目须经 MediaNative.forwardSourceEligible 来源核验，失效来源给出原因而不盲转；目标会话由 InboxScreen 的宿主选择框提供。构造与判定有真机测试，但没有任何在线转发验收；逐条转发与部分提交处理未接入 | [ ] 预览目标和条目顺序；失效来源不可盲转；部分提交不整批重发 |
-| S15 | 合并聊天记录展开、头像、缩略图、原图/视频/文件按需读取；ForwardedPanels、NativeWorkspace `loadForwardedMedia` | 部分：合并转发标题/摘要/transcript文字与截断提示已有；完整展开/头像/媒体未接入 | [ ] 嵌套路径、原顺序、外链确认、直属媒体及下载限制 |
+| S15 | 合并聊天记录展开、头像、缩略图、原图/视频/文件按需读取；ForwardedPanels、NativeWorkspace `loadForwardedMedia` | 部分：合并转发标题/摘要/transcript文字与截断提示已有；已投影条目（发送者/标题/描述/链接）在卡片内列出前 5 条并可在站内打开网页；完整展开/头像/媒体未接入 | [ ] 嵌套路径、原顺序、外链确认、直属媒体及下载限制 |
 | S16 | 撤回自己消息、撤回状态投影；ChatConversationUI、DemoStore、Rust recall | 部分：接收撤回落盘、清理附件和引用并防重放已有设备测试；主动撤回菜单经 outbox 凭据调用 recall 并映射回执的源码已接，尚无在线验收 | [ ] 可撤回边界正确；服务端拒绝不能显示成功；跨端回声一致 |
 | S17 | Markdown 标题/列表/代码/表格/引用与 LaTeX；[RichMessageContentView.swift](../../ios/App/RichMessageContentView.swift)、[MathFormulaView.swift](../../ios/App/MathFormulaView.swift) | 未接入 | [ ] 与纯文本复制/引用一致；长代码与公式不阻塞滚动 |
 | S18 | 位置、公众号、小程序/LiteApp、视频号视频/直播、系统/通话/支付卡与未知消息降级；[MessageCardTile.swift](../../ios/App/MessageCardTile.swift)、ChatDisplay、LinkPanels | 部分：MessageContent已有位置/链接/名片/小程序/接龙/通话/支付等安全文字投影和未知降级；业务动作/目标运行/鉴权网页未接入 | [ ] 已知卡片保真、支持动作可达；未知类型可看安全占位/原文；不声称任意小程序或直播可运行 |
@@ -173,7 +173,7 @@
 | P01 | 时间线、刷新/更多、详情、单人朋友圈；[MomentsPanel.swift](../../ios/App/MomentsPanel.swift)、[MomentsModel.swift](../../ios/App/MomentsModel.swift) | 部分：Moments只读feed/刷新/更多/详情及返回点赞评论文字已集成；作者朋友圈页已接独立精确游标/刷新/更多与账号校验，新增6项模型状态测试通过；真实在线内容未验 | [ ] cursor/maxId/MD5、刷新合并去重、无更多、不可见与删除状态 |
 | P02 | SQLite + 密封本机留存、500 活跃窗口、本机删除/核验；MomentsPanel、MomentsModel、SQLiteInbox | 未接入 | [ ] 账号隔离、重启/离线查看；本机删除不触发云端删除 |
 | P03 | 九宫格/展开全部、大图/视频/相册保存、WXGF/GIF/WebP/ISAAC64；[MomentsMedia.swift](../../ios/App/MomentsMedia.swift) | 未接入；通用 WXGF still 基础可复用 | [ ] 原件解密/校验、并发取消；解码失败不显示假成功 |
-| P04 | 网页/文章、视频号视频/直播、音乐/听一听、小程序/LiteApp 多类型解析与发布卡片；MomentsModel、MomentsPanel、[MomentsComposer.swift](../../ios/App/MomentsComposer.swift) | 部分：Moments分享/位置等元数据文字已有，离线模型测试覆盖部分类型；打开/播放/发布及全contentStyle未齐 | [ ] 每种 contentStyle 分别对照 fixture/真机；可解析卡片不等于可运行所有目标 |
+| P04 | 网页/文章、视频号视频/直播、音乐/听一听、小程序/LiteApp 多类型解析与发布卡片；MomentsModel、MomentsPanel、[MomentsComposer.swift](../../ios/App/MomentsComposer.swift) | 部分：Moments分享/位置等元数据文字已有，分享卡片的文章地址可在站内打开，离线模型测试覆盖部分类型；打开/播放/发布及全contentStyle未齐 | [ ] 每种 contentStyle 分别对照 fixture/真机；可解析卡片不等于可运行所有目标 |
 | P05 | 点赞/取消赞、评论/回复、删本人评论、删本人动态并保留标注副本；MomentsPanel、NativeWorkspace、Rust moments | 部分：详情页已接 version 门控的点赞/取消赞、评论/回复、删本人评论、删本人动态；未确认结果锁定编辑并要求重读详情，不自动重试；新增 16+3 项请求/状态测试，但按当前指示只编译未真机，在线投递未验 | [ ] 权属/状态回读、部分失败、提交后离线与重复点击；与官方客户端对照 |
 | P06 | 纯文、1–9 图、单视频发表、朋友/仅自己可见；MomentsComposer | 部分：朋友圈顶栏已接发表入口，文字/1–9 图/单视频与 friends/only_me 可见性经 JNI publishMoment 一次调用提交，持久台账锁定重复发表；位置、分享卡片、visible_to/hidden_from、提醒谁看未做；新增请求/台账/状态机测试，但按当前指示只编译未真机，在线投递未验 | [ ] 图片顺序/视频封面/文本编码/可见性正确；取消与发布待核对锁不误解锁 |
 | P07 | 互动收件箱、未读与全部已读/清空；MomentsPanel `MomentsInteractionsPanel`、NativeWorkspace | 部分：朋友圈顶栏已接入互动收件箱（未读徽标、全部已读、清空、点条目跳详情），列表由 `moments_sync` 回包增量累积进本机台账；随消息页下发的远端已读水位未消费、后台仅每分钟随收信同步一次、标签页无徽标；新增 9+11 项模型/控制器测试，仅编译未真机 | [ ] 点赞/评论事件增量不重复提醒；可定位详情，清空只按本机语义 |
@@ -219,7 +219,7 @@
 | W03 | 本机 WCPaySign 密钥设置/校验/恢复默认；PaymentPanels `WCPaySignKeySettingsRow` | 部分：AndroidKeyStore 保存的 32 位十六进制密钥输入 / 校验 / 留空删除 / 默认值；只编译未在线 | [ ] 32位十六进制输入、安全存储、账号作用域核对、不出日志 |
 | W04 | 群收款说明和未知支付内容降级；PaymentPanels | 部分：群收款详情查询与付款人列表已接到请求层；发红包 / 主动转账不在范围；只编译未在线 | [ ] 支持动作与只读说明明确；不外推“发红包/主动转账/完整钱包”能力 |
 | W05 | GetA8Key 五路由、鉴权 WebView、UA/重定向 headers/WeixinJSBridge；[WeChatWebViewerCore.swift](../../ios/CoreModules/Sources/ChatCore/WeChatWebViewerCore.swift) | 部分：`web_a8key`（platform=android）解析、MicroMessenger UA、httpHeaders 主帧注入/同主机重载、换账号清空 cookie/存储/HTTP 认证、weixin110 与 actionCode 4 横幅；只编译与宿主单测，WeixinJSBridge 未接 | [ ] minor/mp/pay/general/3rd 分别核验；Android WebView 登录态、跳转、TLS 与 cookie 范围 |
-| W06 | 聊天/朋友圈/本机收藏/云收藏/合并转发统一网页入口；LinkPanels、MomentsPanel、FavoritesPanel、CloudFavoritesPanel、ForwardedPanels | 部分：聊天消息（attachedLink / forwardRich.fields.url）与云收藏详情链接在站内 `WeChatWebScreen` 打开；朋友圈、本机收藏、合并转发记录内链接未接 | [ ] 默认站内打开；公众号阅读/点赞/评论真机验证；不支持链接有明确降级 |
+| W06 | 聊天/朋友圈/本机收藏/云收藏/合并转发统一网页入口；LinkPanels、MomentsPanel、FavoritesPanel、CloudFavoritesPanel、ForwardedPanels | 部分：聊天消息（attachedLink / forwardRich.fields.url）与云收藏详情链接在站内 `WeChatWebScreen` 打开；朋友圈分享卡片（`mp.weixin.qq.com/s` 文章地址，scene=3）与合并转发记录条目内的 `linkUrl`（scene=1/2）也在站内打开；本机收藏入口依赖 F09，未接 | [ ] 默认站内打开；公众号阅读/点赞/评论真机验证；不支持链接有明确降级 |
 
 ## 12. Rust / 平台桥接交付边界
 
@@ -574,3 +574,15 @@ N01–N03 的验收框保持未勾选，待真机总验收阶段复验。
 **测试与证据**：宿主 [AppLanguageTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest.kt) 9 项（默认中文、`AppLanguage.of`、查表与回退、占位顺序含 `{10}`、畸形占位、译文表自检、英文下枚举文案无中文、扫描源码断言每个 `tr()` 键都有英文），`:app:testDebugUnitTest` 9 个文件 64 项通过；2026-12-21 `:app:compileDebugKotlin`、`:app:compileDebugUnitTestKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；`i18n_translations.py --check` 通过；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。**没有任何设备运行或在线验收**。
 
 **未覆盖**：设备上切换语言与截图核对、英文措辞逐页人工校对、系统通知与后台标题的英文、日期与数字等区域格式；A02 的验收框保持未勾选，待真机总验收阶段复验。
+
+## 32. 2026-12-21 朋友圈分享链接与合并转发记录条目（请求/UI 层）
+
+本批补齐 W06 的朋友圈与合并转发记录入口，并让 S15 的条目投影可见。按用户要求本阶段不跑真机：只经过宿主单元测试与编译。
+
+- **朋友圈分享卡片**：[MomentShareLink.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentShareLink.kt) 按 iOS `LinkCard` 校验地址——文章地址必须是 `https://mp.weixin.qq.com/s…` 且 query 只含已知参数名，其余卡片回退到规范化的 `web_url`，其余一律不可点按；[MomentsModel.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsModel.kt) 投影 `shareUrl` / `shareSubtitle`，[MomentsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/moments/MomentsScreen.kt) 在列表、作者页与详情里用 `WebScene.Moments` 打开站内 `WeChatWebScreen`。
+- **合并转发记录条目**：[ForwardedRecords.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/ForwardedRecords.kt) 解析 `attachedForward.items`（camelCase 键，同时接受 iOS 风格的 `linkURL`；最多 200 条、4 层嵌套），记录卡片列出前 5 条（发送者与标题/描述），通过 `WebPolicy.isHttpUrl` 的 `linkUrl` 可点按，经 `ChatScreen` 的 `onOpenLink` 以会话场景在站内打开。
+- **翻译**：新增 15 条英文，`android/i18n/english.json` 1841 条，生成器 `--check` 通过。
+
+**测试与证据**：宿主 [MomentShareLinkTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest.kt) 6 项、[ForwardedRecordsTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest.kt) 9 项，`:app:testDebugUnitTest` 11 个文件 79 项通过；2026-12-21 `:app:compileDebugKotlin`、`:app:compileDebugUnitTestKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。**没有任何设备运行或在线验收**。
+
+**未覆盖**：合并转发记录的完整展开、头像与媒体（S15），本机收藏入口（依赖 F09）；W06 / S15 / P04 的验收框保持未勾选，待真机总验收阶段复验。

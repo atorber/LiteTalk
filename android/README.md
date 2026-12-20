@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only), M21 Moments share links and forwarded record entries (host tests only)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,7 +46,7 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 / M19 / M20 are checked by host tests only: no device run and no
+aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 / M19 / M20 / M21 are checked by host tests only: no device run and no
 online Moments, media, friend/group, sticker, favorite or notification delivery is
 claimed. M15 and M16 have host evidence: the M15 codec opens the Swift test
 vectors in 「:app:testDebugUnitTest」 and the Swift side opens what Android sealed,
@@ -155,7 +155,7 @@ Compiled-only suites added since (not counted in the 397):
 | PrivateThreadDestructionTest | 2 |
 | payments/PaymentRequestsTest | 20 |
 
-Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests; M20 (2026-12-21): "test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest" — 9 tests.
+Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests; M20 (2026-12-21): "test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest" ; M21 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest" — 6 and "test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest" — 9 tests.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -896,6 +896,37 @@ English entry (9 files / 64 tests in the task, passed 2026-12-21). `:app:compile
 account, 37 without generation). Nothing here was run on a device: no locale switch on
 hardware, no screenshot and no English notification or background title is claimed.
 
+## M21 — Moments share links and forwarded record entries (host tests only)
+
+Two more places hand a WeChat web address to the in-app viewer, so the W06 entry list
+now covers Moments and merged forward records as well.
+
+- `moments/MomentShareLink.kt` validates a share card's address the way iOS `LinkCard`
+  does: an article address must be `https://mp.weixin.qq.com/s…` with only the known
+  query names, other cards fall back to a normalized `web_url`, and anything else is
+  not tappable. `MomentsModel` projects `shareUrl` / `shareSubtitle`, and `MomentsScreen`
+  opens the viewer with `WebScene.Moments` from the feed, the author page and the
+  detail sheet.
+- `chat/ForwardedRecords.kt` reads the `attachedForward.items` projection (camelCase
+  keys, the iOS-style `linkURL` spelling too, at most 200 items and 4 nesting levels).
+  The record card lists the first five items (sender and headline) and makes a
+  validated `linkUrl` tappable; the tap goes through `ChatScreen`'s `onOpenLink`, so it
+  opens in `WeChatWebScreen` with the chat's scene.
+
+Tests: host-only `:app:testDebugUnitTest`
+[MomentShareLinkTest.kt](app/src/test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest.kt) 6 and
+[ForwardedRecordsTest.kt](app/src/test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest.kt) 9 —
+article address accept and reject, address normalization and escaping, non-http and
+malformed authority rejection, openable fallback, iOS wording; projected items, both
+link key spellings, non-http links rejected, nested flattening and link count, depth
+and item caps, rows without a record (11 files / 79 tests in the task, passed
+2026-12-21). `:app:compileDebugKotlin`, `:app:compileDebugUnitTestKotlin` and
+`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL; `i18n_translations.py --check`
+passes (1841 entries); `check_feature_action_bindings.py` unchanged (21 with account,
+37 without generation). Nothing here was run on a device. Still open: full record
+expansion, avatars and media inside a forwarded record (S15), and the local favorites
+entry, which depends on F09.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -975,6 +1006,11 @@ hardware, no screenshot and no English notification or background title is claim
     with a generated English table (1826 entries) and a Settings language switch
     (跟随系统 / 简体中文 / English); device verification of the switch, a per-page review
     of the English wording and locale-aware formatting remain open.
+
+21. **M21 - Moments share links and forwarded record entries (host tests only):**
+    share-card addresses and forwarded-record `linkUrl` open in `WeChatWebScreen`;
+    full record expansion with avatars and media, and the local favorites entry
+    (F09), remain open.
 
 ## Feasibility background
 
