@@ -80,11 +80,13 @@ How the 397 were run, and what that evidence does not cover:
 - The 35 non-Compose suites (376 tests) passed in one uninterrupted
   `am instrument` run.
 - `ContactWriteDialogsTest` (2 Compose tests) passed in a separate foreground
-  run. `PyPrimitivesTest` (19 Compose tests) was last device-passed before this
-  batch; re-running both Compose suites together after it stalled in
-  `switch_exposesSwitchRoleAndCheckedState`. That single test passed alone (1.9 s),
-  and the remaining split rerun was cut short when the device disconnected,
-  so this batch did not complete a fresh 19-test pass.
+  run. After the device reconnected, `PyPrimitivesTest`'s 19 Compose tests were
+  re-run by method and all 19 passed in this round: four passed in a five-method
+  group before the fifth stalled (that method then passed alone), eleven of the
+  remaining fourteen passed in single-method runs, and the last three timed out
+  at 30 s of screen sleep and passed after `svc power stayon usb`. This is
+  method-segmented evidence, not one continuous run; grouped Compose runs
+  stalled in this environment.
 - `cargo test --workspace` in `rust/` passes 796 tests (470 protocol bridge,
   92 compat, 62 favorites, 98 miniprogram, 65 moments, 4 payments, 5 rpc), 0 failed.
 
