@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -86,10 +86,10 @@
 | A02 | 简中 / English / 跟随系统；主屏幕应用名称；同上与 [AppAppearance.swift](../../ios/App/AppAppearance.swift) | 未接入：界面大量硬编码中文 | [ ] 全页面、错误、通知、本机标题语言一致；重启保留 |
 | A03 | 跟随系统、浅色/深色及外观面板；AppAppearance | 部分：SettingsScreen/AppPreferences已接主题/字号及错误存储类型回退；5项偏好测试已真机通过，真实多设备回归待验 | [ ] 外观即时应用；文字缩放、读屏、横竖屏与折叠屏可用 |
 | A04 | 直连发现、配对码刷新次数、可选 LAN 确认；[DirectPhoneSetup.swift](../../ios/App/DirectPhoneSetup.swift)、[NativePairingWindow.swift](../../ios/App/NativePairingWindow.swift)、[ConnectionSettingsUI.swift](../../ios/App/ConnectionSettingsUI.swift) | 部分：基本扫码 | [ ] 新码到期/刷新、扫描/批准/拒绝、LAN 开关、离开页面与锁屏取消 |
-| A05 | 本机授权状态读取、记住/删除、已保存设备重新确认；[AccountConnection.swift](../../ios/App/AccountConnection.swift)、ConnectionSettingsUI | 部分：Keystore 保存/恢复；设备确认错误只有提示 | [ ] saved_status / remember / forget / begin_saved_device 完整 UI 与状态；失败不丢原授权 |
-| A06 | 多账号目录、别名、选择、增加、移除当前配置；DirectPhoneSetup、NativeWorkspace | 部分：AccountsScreen真实账号选择、本机备注和新增登录入口已有；移除/完整授权管理尚缺 | [ ] 切换释放旧会话；聊天、媒体、提醒与任务完全按账号隔离 |
-| A07 | 路由刷新/覆盖检查/诊断；[NativeWorkspace.swift](../../ios/App/NativeWorkspace.swift)、DirectPhoneSetup | 未接入 | [ ] DNS/VPN/IPv4/IPv6/网络切换后刷新 route，同时保留原 vault binding |
-| A08 | 断开连接、本机移除、向微信提交退出的不同语义；NativeWorkspace / AccountLogoutJournal | 未接入产品流程 | [ ] 三种操作提示准确；退出一次提交，结果不确定持久记账，重入仅核对 |
+| A05 | 本机授权状态读取、记住/删除、已保存设备重新确认；[AccountConnection.swift](../../ios/App/AccountConnection.swift)、ConnectionSettingsUI | 部分：saved_status / remember / forget 请求构造器已有，退出 / 移除时先 best-effort forget；Keystore 保存/恢复；设备确认错误只有提示，`begin_saved_device` 重新确认 UI 尚缺 | [ ] saved_status / remember / forget / begin_saved_device 完整 UI 与状态；失败不丢原授权 |
+| A06 | 多账号目录、别名、选择、增加、移除当前配置；DirectPhoneSetup、NativeWorkspace | 部分：AccountsScreen 真实账号选择、本机备注、新增登录、刷新路由 / 诊断 / 退出 / 移除（M19）已有；完整授权管理尚缺 | [ ] 切换释放旧会话；聊天、媒体、提醒与任务完全按账号隔离 |
+| A07 | 路由刷新/覆盖检查/诊断；[NativeWorkspace.swift](../../ios/App/NativeWorkspace.swift)、DirectPhoneSetup | 部分（M19）：`refresh_direct_profile` + `direct_profiles_match` 校验后替换 route 并保留 vault；`direct_route_coverage` / `probe_direct_routes` 诊断入口 | [ ] DNS/VPN/IPv4/IPv6/网络切换后自动刷新 route，同时保留原 vault binding |
+| A08 | 断开连接、本机移除、向微信提交退出的不同语义；NativeWorkspace / AccountLogoutJournal | 部分（M19）：AccountLogoutJournal 终态记账，在线退出二选一（向微信提交并断开 / 仅断开本机），移除走 forget；未决记录阻止恢复 | [ ] 三种操作提示准确；退出一次提交，结果不确定持久记账，重入仅核对 |
 | A09 | 自动恢复、拒绝/过期/账号不匹配/授权不可用错误；NativeWorkspace | 部分：InboxController 处理部分错误且切后台关闭 | [ ] 临时错误可重试；永久错误进入正确恢复；不无限重配/覆盖凭据 |
 | A10 | 系统权限设置与能力状态；ConnectionSettingsUI | 部分：SettingsScreen展示通知/麦克风/相机状态并跳转系统应用设置；按功能运行时权限闭环尚缺 | [ ] 通知、麦克风、相机、相册/SAF 按操作申请；拒绝后可恢复 |
 
@@ -141,7 +141,7 @@
 | M02 | 视频、本机缓存、视频号下载及播放；VideoModel、ChatConversationUI、Rust channels_playback | 未接入 | [ ] 封面、原件校验、拖动/暂停/后台、过期 URL 与不可导出状态 |
 | M03 | 语音接收/SILK 解码与播放；VoiceModel、VoicePanels、Rust voices | 部分：voice显式读取为有界PCM WAVE并有点击播放UI；本地WAVE边界已测，真实网络SILK/音频路由未验 | [ ] 时长、扬声器/听筒/蓝牙、并发播放互斥、中断恢复 |
 | M04 | 文件下载、校验、原件保留、预览/共享；AttachmentModel、TaskActivity | 部分：[MessageFileReader.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/MessageFileReader.kt) 已接32MiB有界普通文件下载、私有暂存、verifiedFile长度/独立SHA-256复核；[MessageFileDialog.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/chat/MessageFileDialog.kt) 接SAF选目标后显式导出；5项测试已真机通过，真实网络/导出未验 | [ ] 文件名/长度/摘要一致；取消清理半成品；SAF 导出失败不误报 |
-| M05 | Wi-Fi/移动流量开关、按类型大小限制、自动预览与队列停止/重试；[WorkspaceMedia.swift](../../ios/App/WorkspaceMedia.swift)、ConnectionSettingsUI | 未接入 | [ ] 网络计费状态切换、额度预留、并发上限；不自动下载超限内容 |
+| M05 | Wi-Fi/移动流量开关、按类型大小限制、自动预览与队列停止/重试；[WorkspaceMedia.swift](../../ios/App/WorkspaceMedia.swift)、ConnectionSettingsUI | 部分：AutoDownloadPolicy 按账号字节上限 + AutoDownloadPrefetch 仅按大小阈值预取（视为 Wi-Fi） | [ ] 网络计费状态切换、额度预留、并发上限；不自动下载超限内容 |
 | M06 | O(1) 内存淘汰、磁盘索引/配额、保留原件与分类清理；[MediaCacheIndex.swift](../../ios/CoreModules/Sources/ChatStorage/MediaCacheIndex.swift)、WorkspaceMedia、[LocalPerformance.swift](../../ios/App/LocalPerformance.swift)、ConnectionSettingsUI | 未接入 | [ ] LRU/配额/缺文件重建；清缓存不删保留原件或消息；低内存回收 |
 | M07 | 发送/下载中心、凭据、诊断、取消、续发/重新选择原件；TaskActivity | 部分：文字与图片/视频/文件/语音共用持久 outbox 与气泡状态；媒体任务列表、取消、续发与完整核对中心未接入 | [ ] 任务可定位会话；pending/confirmed/rejected/uncertain 区分；进程重启后可核对 |
 | M08 | 保存相册、批量导出、系统共享与预览副本；[PhotosMediaExport.swift](../../ios/App/PhotosMediaExport.swift)、[BatchExportPanel.swift](../../ios/App/BatchExportPanel.swift) | 部分：普通文件MessageFileDialog已有SAF CreateDocument/显式导出及取消清理；照片/批量/共享等未齐；真实provider和端到端未验 | [ ] MediaStore/SAF 权限与容量失败；逐项结果；保留 MIME 与真实文件格式 |
@@ -164,7 +164,7 @@
 | G03 | 改群名称/我在群昵称、群备注、保存到通讯录；GroupManagementPanel | 部分：群管理对话框接入改群名、我在本群昵称、群备注、保存到通讯录/移除；无在线验收 | [ ] 允许清空字段按 iOS 行为；账号服务端状态与本机显示一致 |
 | G04 | 群公告查看/编辑/清空、群二维码；GroupManagementPanel、[GroupQRCodeSheet.swift](../../ios/App/GroupQRCodeSheet.swift) | 部分：群管理对话框接入公告设/清与二维码只读展示；二维码过期/保存和权限回读未接入 | [ ] 权限、公告更新失效、二维码过期/保存与重新读取 |
 | G05 | 退出群并保留本机历史；GroupManagementPanel | 部分：群管理对话框有退出确认→一次提交→onLeft；在线回执与本机历史语义未验收 | [ ] 清晰确认、一次提交与核验；退出后不允许发送或管理 |
-| G06 | 免打扰/置顶、折叠群联动；[ThreadPreferencesPanel.swift](../../ios/App/ThreadPreferencesPanel.swift) | 未接入 | [ ] 先读取微信端设置再改；pending 操作不重复；通知策略同步更新 |
+| G06 | 免打扰/置顶、折叠群联动；[ThreadPreferencesPanel.swift](../../ios/App/ThreadPreferencesPanel.swift) | 部分：ThreadPreferences + open_thread_preferences / edit_thread_preference，会话行置顶 / 免打扰，在途预览与回滚 | [ ] 先读取微信端设置再改；pending 操作不重复；通知策略同步更新 |
 
 ## 8. 朋友圈
 
@@ -542,3 +542,19 @@ N01–N03 的验收框保持未勾选，待真机总验收阶段复验。
 **测试与证据**：宿主 [WebPolicyTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/web/WebPolicyTest.kt) 5、[WebA8KeyRequestsTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest.kt) 6、[WebNavigationTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/web/WebNavigationTest.kt) 6，`:app:testDebugUnitTest` 5 个文件 31 项通过；2026-12-21 `:app:compileDebugKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。**没有任何设备运行或在线页面加载**。
 
 **未覆盖**：朋友圈、本机收藏、合并转发记录内的链接入口；WeixinJSBridge、阅读模式、iOS 的五路由（minor/mp/pay/general/3rd）逐一核验、分享地址选择与公众号主页跳转；小程序与 `weixin://` 打开。W05 / W06 的验收框保持未勾选，待真机总验收阶段复验。
+
+
+## 30. 2026-12-21 账号退出记录、路由刷新与诊断（请求/UI 层）
+
+本批对齐 A06 / A07 / A08 与 A05 的退出侧。按用户要求本阶段不跑真机：退出记账、路由刷新与诊断只经过宿主单元测试与编译，没有任何在线退出、路由刷新或探测。
+
+- **退出记账**：`AccountLogoutJournal`（SharedPreferences `logout_journal/account.<小写>`，只存意图与终态回执、不存凭据）与 iOS `AccountLogoutJournal` 同语义：在线退出先落盘 `submitting` 再发一次 `logout`（带 `account` + `operation`，无 `generation`）；回执只有在 account / operation 与意图一致且形态可验证时才采信（`confirmed` ⇔ `serviceCode 0`，`rejected` ⇔ 非零，`unknown` / `not_submitted` 无码），否则降级为 `unknown`。未决记录阻止该账号恢复连接（`InboxController.restore` 提示重新扫码），只在重新 `accept_discovered` 后清除。
+- **三种语义**：「向微信提交退出并断开本机」走上面的记账流程；「仅断开本机」与「移除」先 best-effort `forget`，`forget` 失败时保留本机授权（`local_only` / retained）；「移除」再删 `RouteStore` 绑定。退出 / 移除当前账号通过 `WorkspaceShell.onLoggedOut` 回到账号选择页。
+- **路由刷新**：`xm_session_refresh_direct_profile` 重新解析引导地址，只有 `xm_session_direct_profiles_match(fresh, vault)` 仍描述同一授权时才用 `withRoute` 替换 route（vault 不变）；解析失败、不匹配或 `updateRoute` 失败都保留原路由并给出对应提示。
+- **诊断**：`xm_session_direct_route_coverage` 的位（主登录 / 头像 / 表情 / 企业微信媒体 / 视频号封面 / 短长 IPv6）与 `xm_session_probe_direct_routes` 的短 / 长连接 connect-and-close 结果组成一行诊断文案。
+
+**实现**：[AccountLogoutJournal.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournal.kt)、[AccountOperations.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/settings/AccountOperations.kt)、[RouteStore.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/RouteStore.kt)（`updateRoute` / `forget` / `RouteBindings.withRoute`）、[AccountsScreen.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/settings/AccountsScreen.kt)、[InboxController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/workspace/InboxController.kt)（`restore` 阻断、`logoutCall`）、[LoginController.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/login/LoginController.kt)（重新授权后清除记录）、[RustSession.kt](../../android/app/src/main/java/dev/agentwechat/litetalk/native/RustSession.kt) 与 [jni_bridge.c](../../android/app/src/main/cpp/jni_bridge.c)（四个新入口）。
+
+**测试与证据**：宿主 [RouteBindingsTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest.kt) 7、[AccountLogoutJournalTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest.kt) 9、[AccountOperationsTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest.kt) 8，`:app:testDebugUnitTest` 8 个文件 55 项通过；2026-12-21 `:app:compileDebugKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。
+
+**未覆盖**：网络切换后的自动路由刷新、`saved_status` 状态展示与 `begin_saved_device` 重新确认 UI、`remember` 的显式入口、折叠群与通知策略联动；A05 / A06 / A07 / A08 / M05 / G06 的验收框保持未勾选，待真机总验收阶段复验。

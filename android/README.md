@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,7 +46,7 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 is checked by host tests only: no device run and no
+aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 / M19 are checked by host tests only: no device run and no
 online Moments, media, friend/group, sticker, favorite or notification delivery is
 claimed. M15 and M16 have host evidence: the M15 codec opens the Swift test
 vectors in 「:app:testDebugUnitTest」 and the Swift side opens what Android sealed,
@@ -155,7 +155,7 @@ Compiled-only suites added since (not counted in the 397):
 | PrivateThreadDestructionTest | 2 |
 | payments/PaymentRequestsTest | 20 |
 
-Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests.
+Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -826,6 +826,39 @@ Nothing here was run on a device and no online page load is claimed.
 
 
 
+## M19 — Account logout journal, route refresh and diagnostics (request/UI level)
+
+`AccountsScreen` now carries the iOS `AccountLogoutJournal` semantics. 「退出登录」 on an
+online account asks between 「向微信提交退出并断开本机」 and 「仅断开本机」. The submit path
+writes a `submitting` record to SharedPreferences (`logout_journal/account.<lowercase>`)
+before the single `logout` request (`account`, `operation`); the Rust reply
+`{logout: {account, operation, outcome, credentialsCleared, serviceCode}}` is accepted only
+when its account / operation match the pending intent and its shape is verified
+(`confirmed` ⇔ `serviceCode 0`, `rejected` ⇔ non-zero, `unknown` / `not_submitted` carry no
+code), otherwise the record degrades to `unknown`. The journal never stores credentials.
+An unresolved record blocks restoring that account (`InboxController.restore` reports
+「…请重新扫码确认本机授权后再连接。」) and the record is cleared only after a successful
+`accept_discovered`. 「仅断开本机」 and 「移除」 do a best-effort `forget` first and record
+`local_only` (retained when `forget` failed); 「移除」 also drops the `RouteStore` binding.
+
+「刷新路由」 re-resolves the bootstrap addresses with `xm_session_refresh_direct_profile`,
+keeps the stored vault binding, and only replaces the route when
+`xm_session_direct_profiles_match(fresh, vault)` still describes the same enrollment;
+「诊断」 shows the `xm_session_direct_route_coverage` bits and the short / long
+connect-and-close result of `xm_session_probe_direct_routes`. Both go through new
+`XmNative` / `jni_bridge.c` entries. Leaving or refreshing the current account is reported
+through `WorkspaceShell.onLoggedOut` / `onRouteRefreshed` so the shell drops the selection
+or reconnects with the refreshed route.
+
+Tests: host-only `:app:testDebugUnitTest` [RouteBindingsTest.kt](app/src/test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest.kt) 7,
+[AccountLogoutJournalTest.kt](app/src/test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest.kt) 9,
+[AccountOperationsTest.kt](app/src/test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest.kt) 8 (passed 2026-12-21; 8 files / 55 tests in the task).
+`:app:compileDebugKotlin` and `:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL;
+`check_feature_action_bindings.py` unchanged (21 with account, 37 without generation;
+`logout` keeps its own `account` field and takes no `generation`). Nothing here was run on a
+device and no online logout, route refresh or probe is claimed.
+
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -894,6 +927,12 @@ Nothing here was run on a device and no online page load is claimed.
     MicroMessenger UA, header injection and per-account WebView storage; chat
     links and cloud-favorite links only, Moments / merged-forward link entries,
     WeixinJSBridge, reader mode and any online page load remain open.
+
+19. **M19 - Account logout journal, route refresh and diagnostics (request/UI level):**
+    `logout` with a persisted terminal record, `forget`-backed local disconnect / removal,
+    `refresh_direct_profile` gated by `direct_profiles_match` and coverage / probe
+    diagnostics; automatic route refresh on network change, `begin_saved_device`
+    re-confirmation UI and any online logout remain open.
 
 ## Feasibility background
 
