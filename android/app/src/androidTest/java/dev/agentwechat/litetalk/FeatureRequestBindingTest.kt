@@ -148,4 +148,33 @@ class FeatureRequestBindingTest {
             assertEquals("$action takes neither account nor generation", setOf("action"), keys(out))
         }
     }
+
+    @Test
+    fun groupEditingTakesNeitherBinding() {
+        for (action in listOf("open_group_management", "edit_group")) {
+            val out = bound(action)
+            assertEquals("$action takes neither account nor generation", setOf("action"), keys(out))
+        }
+    }
+
+    @Test
+    fun groupCodeAndScopedWritesBindOnlyGeneration() {
+        for (action in listOf("group_qrcode", "set_group_remark", "set_group_saved_to_contacts")) {
+            val out = bound(action)
+            assertEquals("$action binds only the generation", setOf("action", "generation"), keys(out))
+            assertEquals(77L, out.getLong("generation"))
+            assertFalse(out.has("account"))
+        }
+    }
+
+    @Test
+    fun contactWriteActionsTakeNeitherBinding() {
+        for (action in listOf(
+            "open_remark", "submit_remark", "open_contact_privacy", "submit_contact_privacy",
+            "open_contact_removal", "submit_contact_removal",
+        )) {
+            val out = bound(action)
+            assertEquals("$action takes neither account nor generation", setOf("action"), keys(out))
+        }
+    }
 }

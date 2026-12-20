@@ -152,7 +152,18 @@ internal fun ContactsScreen(
             PyInlineTopBar(title = if (id != null) "联系人资料" else "联系人标签", onBack = leave)
         }
         if (id != null) {
-            ContactDetail(model, id, onOpenThread, Modifier.fillMaxWidth().weight(1f))
+            ContactDetail(
+                model = model,
+                id = id,
+                account = account,
+                call = call,
+                onOpenThread = onOpenThread,
+                onRemoved = {
+                    selected = null
+                    scope.launch { model.readPages() }
+                },
+                modifier = Modifier.fillMaxWidth().weight(1f),
+            )
         } else if (showingLabels) {
             ContactLabelsBrowser(model, Modifier.fillMaxWidth().weight(1f)) { selected = it }
         } else {
@@ -508,7 +519,10 @@ internal fun ContactCardRow(
 private fun ContactDetail(
     model: ContactsModel,
     id: String,
+    account: String,
+    call: suspend (JSONObject) -> JSONObject,
     onOpenThread: (String) -> Unit,
+    onRemoved: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var profile by remember(id) { mutableStateOf(model.rows.firstOrNull { it.id == id }?.profile) }
@@ -530,6 +544,9 @@ private fun ContactDetail(
     val type = PyTheme.type
     val avatarLoader = LocalPyAvatarLoader.current
     val title = profile?.text("remark") ?: profile?.text("displayName") ?: id
+    val directoryRow = model.rows.firstOrNull { it.id == id }
+    val isDirect = directoryRow?.category == ContactCategory.DIRECT
+    var writeDialog by remember(id) { mutableStateOf<ContactWriteDialogKind?>(null) }
     SelectionContainer {
         LazyColumn(
             modifier = modifier,
@@ -601,6 +618,17 @@ private fun ContactDetail(
                     )
                 }
             }
+            if (isDirect && profile != null) {
+                item {
+                    PyGroupedCard {
+                        ContactActionRow("设置备注", onClick = { writeDialog = ContactWriteDialogKind.REMARK }, enabled = !loading, icon = PyIcons.tag)
+                        PyRowDivider()
+                        ContactActionRow("朋友圈权限", onClick = { writeDialog = ContactWriteDialogKind.PRIVACY }, enabled = !loading, icon = PyIcons.settings)
+                        PyRowDivider()
+                        ContactActionRow("删除好友", onClick = { writeDialog = ContactWriteDialogKind.REMOVAL }, enabled = !loading, icon = PyIcons.delete)
+                    }
+                }
+            }
             if (id.endsWith("@chatroom")) item { ContactRosterBrowser(model, id) }
             val value = profile
             if (value != null) {
@@ -620,6 +648,34 @@ private fun ContactDetail(
                     }
                 }
             }
+        }
+    }
+    if (isDirect) {
+        when (writeDialog) {
+            ContactWriteDialogKind.REMARK -> ContactRemarkDialog(
+                account = account,
+                peer = id,
+                displayName = title,
+                call = call,
+                onDismiss = { writeDialog = null },
+                onSaved = { refresh++ },
+            )
+            ContactWriteDialogKind.PRIVACY -> ContactPrivacyDialog(
+                account = account,
+                peer = id,
+                displayName = title,
+                call = call,
+                onDismiss = { writeDialog = null },
+            )
+            ContactWriteDialogKind.REMOVAL -> ContactRemovalDialog(
+                account = account,
+                peer = id,
+                displayName = title,
+                call = call,
+                onDismiss = { writeDialog = null },
+                onRemoved = { writeDialog = null; onRemoved() },
+            )
+            null -> Unit
         }
     }
 }

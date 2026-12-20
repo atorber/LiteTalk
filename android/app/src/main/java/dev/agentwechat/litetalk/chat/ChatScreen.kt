@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import dev.agentwechat.litetalk.contacts.GroupManagementDialog
 import dev.agentwechat.litetalk.native.MediaReader
 import dev.agentwechat.litetalk.native.MessageFileReader
 import dev.agentwechat.litetalk.pyui.PyAvatar
@@ -235,6 +236,7 @@ internal fun ChatScreen(
     var contactCardOpen by remember(threadId) { mutableStateOf(false) }
     var shareLinkOpen by remember(threadId) { mutableStateOf(false) }
     var musicCardOpen by remember(threadId) { mutableStateOf(false) }
+    var groupManagementOpen by remember(threadId) { mutableStateOf(false) }
     LaunchedEffect(notice) {
         val text = notice ?: return@LaunchedEffect
         if (text.contains("待确认") || text.contains("结果未知")) return@LaunchedEffect
@@ -409,6 +411,24 @@ internal fun ChatScreen(
                 onTitleClick = {
                     if (messages.isNotEmpty()) {
                         scope.launch { listState.animateScrollToItem(0) }
+                    }
+                },
+                actions = {
+                    if (isGroupThread && actionHost != null) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = PyDim.minTouch)
+                                .clip(RoundedCornerShape(percent = 50))
+                                .clickable { groupManagementOpen = true }
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "群管理",
+                                style = PyTheme.type.subheadline,
+                                color = colors.accent,
+                            )
+                        }
                     }
                 },
             )
@@ -857,6 +877,19 @@ internal fun ChatScreen(
                         ChatSendOutcome.of(actionHost.call(request).optString("kind"))
                     }.getOrDefault(ChatSendOutcome.Unknown).notice("分享音乐")
                 }
+            },
+        )
+    }
+    if (groupManagementOpen && isGroupThread && actionHost != null) {
+        GroupManagementDialog(
+            account = actionHost.account,
+            room = threadId,
+            call = actionHost.call,
+            loadContactChoices = actionHost.loadContactChoices,
+            onDismiss = { groupManagementOpen = false },
+            onLeft = {
+                groupManagementOpen = false
+                onBack()
             },
         )
     }
