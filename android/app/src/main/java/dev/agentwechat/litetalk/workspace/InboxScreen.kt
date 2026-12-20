@@ -67,6 +67,8 @@ import dev.agentwechat.litetalk.pyui.PySearchField
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.search.MessageSearchScreen
+import dev.agentwechat.litetalk.web.WeChatWebScreen
+import dev.agentwechat.litetalk.web.WebScene
 import kotlinx.coroutines.CompletableDeferred
 
 /**
@@ -119,6 +121,7 @@ internal fun InboxScreen(
     // ChatScreen 的协程（取消/离开页面时协程被取消，finally 里把弹框状态一起清掉）。
     var forwardRequest by remember(saved.account) { mutableStateOf<ForwardRequest?>(null) }
     val paymentJournal = remember(saved.account) { controller.paymentJournal() }
+    var webTarget by remember(saved.account) { mutableStateOf<WebLinkTarget?>(null) }
     val actionHost = remember(saved.account, controller) {
         ChatActionHost(
             account = saved.account,
@@ -167,6 +170,19 @@ internal fun InboxScreen(
     }
 
     if (selected != null) {
+        webTarget?.let { target ->
+            WeChatWebScreen(
+                initialURL = target.url,
+                account = saved.account,
+                call = { input -> controller.featureCall(input) },
+                onDismiss = { webTarget = null },
+                modifier = modifier,
+                initialTitle = target.title,
+                scene = target.scene,
+                peerID = target.peerID,
+            )
+            return
+        }
         Column(modifier.fillMaxSize()) {
             controller.notice?.let { noticeText ->
                 Row(
@@ -247,6 +263,15 @@ internal fun InboxScreen(
                     }
                 },
                 onPrivateMode = { controller.setPrivateMode(true) },
+                onOpenLink = { url, title ->
+                    val chatroom = selected.endsWith("@chatroom")
+                    webTarget = WebLinkTarget(
+                        url = url,
+                        title = title,
+                        scene = if (chatroom) WebScene.GroupChat else WebScene.DirectChat,
+                        peerID = selected.takeUnless { chatroom },
+                    )
+                },
             )
             }
         }
@@ -773,3 +798,11 @@ private fun RefreshFailureRow(
         }
     }
 }
+
+/** A chat link card opened in the in-app web viewer; the scene and peer ride along to the A8Key request. */
+private data class WebLinkTarget(
+    val url: String,
+    val title: String?,
+    val scene: WebScene,
+    val peerID: String?,
+)

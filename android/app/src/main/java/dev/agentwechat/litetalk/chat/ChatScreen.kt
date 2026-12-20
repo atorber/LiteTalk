@@ -97,6 +97,7 @@ import dev.agentwechat.litetalk.payments.PaymentCaller
 import dev.agentwechat.litetalk.payments.PaymentDetailDialog
 import dev.agentwechat.litetalk.payments.PaymentHost
 import dev.agentwechat.litetalk.payments.PaymentJournal
+import dev.agentwechat.litetalk.web.WebLinks
 import dev.agentwechat.litetalk.workspace.conversationPeerFamily
 import dev.agentwechat.litetalk.stickers.StickerHost
 import dev.agentwechat.litetalk.stickers.StickerLibraryJournal
@@ -163,6 +164,7 @@ internal fun ChatScreen(
     /** 支付卡片详情的宿主与「只拆一次」台账；两者都注入后，红包/转账/群收款行才可点开。 */
     paymentHost: PaymentHost? = null,
     paymentJournal: PaymentJournal? = null,
+    onOpenLink: ((url: String, title: String?) -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -561,6 +563,7 @@ internal fun ChatScreen(
                     val isMedia = remember(message.payload) { hasPreviewAttachment(message) }
                     val isFile = remember(message.payload) { hasFileAttachment(message) }
                     val paymentTarget = remember(message.payload) { PaymentCards.target(message.payload) }
+                    val webLink = remember(message.payload) { WebLinks.of(message.payload) }
                     val canQuickQuote = !selecting && !noticeRow && canSwipeQuote &&
                         MessageActionRules.canReply(message, threadId, actionHost?.account).enabled
                     val highlighted = message.id == highlightedID || (highlightedID == null && message.id == locateID)
@@ -678,6 +681,11 @@ internal fun ChatScreen(
                                             when {
                                                 selecting && selectable -> {
                                                     selection = selection.toggle(threadId, message.id)
+                                                }
+                                                !selecting && onOpenLink != null && webLink != null -> {
+                                                    previewID = null
+                                                    fileID = null
+                                                    onOpenLink.invoke(webLink.url, webLink.title)
                                                 }
                                                 !selecting && isMedia && readMedia != null && mediaLease != 0L -> {
                                                     fileID = null

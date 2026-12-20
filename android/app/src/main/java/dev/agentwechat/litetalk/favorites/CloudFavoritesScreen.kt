@@ -71,6 +71,9 @@ import dev.agentwechat.litetalk.pyui.PyPrimaryButton
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySearchField
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.web.WebPolicy
+import dev.agentwechat.litetalk.web.WebScene
+import dev.agentwechat.litetalk.web.WeChatWebScreen
 import org.json.JSONArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -133,6 +136,8 @@ internal fun CloudFavoritesScreen(
     var exporting by remember(account, state.selectedId) { mutableStateOf(false) }
     var exportNotice by remember(account, state.selectedId) { mutableStateOf<String?>(null) }
     var tagIndex by remember(account) { mutableStateOf<Map<Long, List<String>>>(emptyMap()) }
+    // 收藏详情里的网页链接在内置网页查看器中打开；随收藏编号切换关闭。
+    var webLink by remember(account, state.selectedId) { mutableStateOf<String?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(state, creator, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -275,6 +280,18 @@ internal fun CloudFavoritesScreen(
     }
 
     // 二级面板优先于列表与详情：任一面板打开时整页替换。
+    val openWebLink = webLink
+    if (openWebLink != null) {
+        WeChatWebScreen(
+            initialURL = openWebLink,
+            account = account,
+            call = { input -> latestCall(input) },
+            onDismiss = { webLink = null },
+            modifier = modifier,
+            scene = WebScene.Favorites,
+        )
+        return
+    }
     val activeNote = noteDraft
     if (activeNote != null && uploadNote != null) {
         FavoriteNoteScreen(
@@ -512,6 +529,12 @@ internal fun CloudFavoritesScreen(
                             item {
                                 SelectionContainer {
                                     Text("链接：$link", style = type.subheadline, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                                }
+                                if (WebPolicy.isHttpUrl(link)) {
+                                    TextButton(
+                                        onClick = { webLink = link },
+                                        modifier = Modifier.padding(horizontal = PyDim.pagePadding),
+                                    ) { Text("在应用内打开网页") }
                                 }
                             }
                         }
