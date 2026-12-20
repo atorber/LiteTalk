@@ -116,4 +116,36 @@ class FeatureRequestBindingTest {
         assertEquals(setOf("action", "intent"), keys(out))
         assertEquals("peer", out.getJSONObject("intent").getJSONObject("boundary").getString("thread"))
     }
+
+    @Test
+    fun newlyBoundAccountActionsTakeAccountAndGeneration() {
+        // These variants gained an account field after the allowlists were first generated from 97
+        // variants; leaving them out both dropped the session account and injected an invalid key.
+        val actions = listOf(
+            "cloud_favorite_catalog", "directory_tools", "moment_notices_read", "red_packet",
+            "send_mini_program_card",
+        )
+        for (action in actions) {
+            val out = bound(action)
+            assertEquals("$action must bind account and generation", setOf("action", "account", "generation"), keys(out))
+            assertEquals("session-account", out.getString("account"))
+            assertEquals(77L, out.getLong("generation"))
+        }
+    }
+
+    @Test
+    fun renewRejectedTakesAccountWithoutGeneration() {
+        val out = bound("renew_rejected")
+        assertEquals(setOf("action", "account"), keys(out))
+        assertEquals("session-account", out.getString("account"))
+        assertFalse(out.has("generation"))
+    }
+
+    @Test
+    fun newFriendReplyActionsTakeNeitherBinding() {
+        for (action in listOf("reject_incoming_friend", "reply_incoming_friend")) {
+            val out = bound(action)
+            assertEquals("$action takes neither account nor generation", setOf("action"), keys(out))
+        }
+    }
 }

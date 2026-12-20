@@ -230,6 +230,11 @@ internal fun ChatScreen(
     // 即时反馈（复制/撤回/收藏结果），2.5s 后自动消失；不确定态保留到下一次操作。
     var notice by remember(threadId) { mutableStateOf<String?>(null) }
     val persistentNotice = notice?.let { it.contains("待确认") || it.contains("结果未知") } == true
+    // 拍一拍无表单，直接发送；其余新增动作各自拥有独立的表单窗口。
+    var groupNoteRowID by remember(threadId) { mutableStateOf<String?>(null) }
+    var contactCardOpen by remember(threadId) { mutableStateOf(false) }
+    var shareLinkOpen by remember(threadId) { mutableStateOf(false) }
+    var musicCardOpen by remember(threadId) { mutableStateOf(false) }
     LaunchedEffect(notice) {
         val text = notice ?: return@LaunchedEffect
         if (text.contains("待确认") || text.contains("结果未知")) return@LaunchedEffect
@@ -757,9 +762,102 @@ internal fun ChatScreen(
                         selection = selection.toggle(threadId, sheetRow.id)
                         sheetRowID = null
                     },
+                    onPat = {
+                        val host = actionHost
+                        val target = patTargetID(sheetRow, threadId, host)
+                        if (host != null && target != null) {
+                            scope.launch {
+                                notice = runCatching {
+                                    ChatRequests.patOutcome(host.call(ChatRequests.sendPat(threadId, target)))
+                                }.getOrDefault(ChatSendOutcome.Unknown).notice("拍一拍")
+                            }
+                        }
+                        sheetRowID = null
+                    },
+                    onGroupNote = {
+                        groupNoteRowID = sheetRow.id
+                        sheetRowID = null
+                    },
+                    onContactCard = {
+                        contactCardOpen = true
+                        sheetRowID = null
+                    },
+                    onShareLink = {
+                        shareLinkOpen = true
+                        sheetRowID = null
+                    },
+                    onMusicCard = {
+                        musicCardOpen = true
+                        sheetRowID = null
+                    },
                 ),
             ),
             onDismiss = { sheetRowID = null },
+        )
+    }
+
+    val groupNoteRow = groupNoteRowID?.let { id -> messages.firstOrNull { it.id == id } }
+    val groupNoteNowSeconds = remember(groupNoteRowID) { System.currentTimeMillis() / 1_000 }
+    if (groupNoteRow != null && actionHost != null) {
+        GroupNoteDialog(
+            threadID = threadId,
+            seed = groupNoteSeed(groupNoteRow, actionHost.account, groupNoteNowSeconds),
+            account = actionHost.account,
+            nowSeconds = groupNoteNowSeconds,
+            onDismiss = { groupNoteRowID = null },
+            onSend = { request ->
+                scope.launch {
+                    notice = runCatching {
+                        ChatRequests.groupNoteOutcome(actionHost.call(request))
+                    }.getOrDefault(ChatSendOutcome.Unknown).notice("接龙")
+                }
+            },
+        )
+    }
+    val loadContactChoices = actionHost?.loadContactChoices
+    if (contactCardOpen && actionHost != null && loadContactChoices != null) {
+        ContactCardPickerDialog(
+            load = loadContactChoices,
+            onDismiss = { contactCardOpen = false },
+            onSend = { choice ->
+                scope.launch {
+                    val request = ChatRequests.sendContactCard(
+                        recipient = threadId,
+                        contactUsername = choice.username,
+                        clientID = ChatRequests.newClientID(),
+                        createdAt = System.currentTimeMillis() / 1_000,
+                    )
+                    notice = runCatching {
+                        ChatRequests.contactCardOutcome(actionHost.call(request))
+                    }.getOrDefault(ChatSendOutcome.Unknown).notice("名片")
+                }
+            },
+        )
+    }
+    if (shareLinkOpen && actionHost != null) {
+        ShareLinkDialog(
+            recipient = threadId,
+            onDismiss = { shareLinkOpen = false },
+            onSend = { request ->
+                scope.launch {
+                    notice = runCatching {
+                        ChatSendOutcome.of(actionHost.call(request).optString("kind"))
+                    }.getOrDefault(ChatSendOutcome.Unknown).notice("分享链接")
+                }
+            },
+        )
+    }
+    if (musicCardOpen && actionHost != null) {
+        MusicCardDialog(
+            recipient = threadId,
+            onDismiss = { musicCardOpen = false },
+            onSend = { request ->
+                scope.launch {
+                    notice = runCatching {
+                        ChatSendOutcome.of(actionHost.call(request).optString("kind"))
+                    }.getOrDefault(ChatSendOutcome.Unknown).notice("分享音乐")
+                }
+            },
         )
     }
 }
@@ -779,6 +877,11 @@ private class ActionSheetCallbacks(
     val onOpenMedia: () -> Unit,
     val onOpenFile: () -> Unit,
     val onSelect: () -> Unit,
+    val onPat: () -> Unit,
+    val onGroupNote: () -> Unit,
+    val onContactCard: () -> Unit,
+    val onShareLink: () -> Unit,
+    val onMusicCard: () -> Unit,
 )
 
 /** 菜单摘要：发送者 + 单行内容预览。 */
@@ -827,6 +930,39 @@ private fun buildActionSheetItems(
         if (rule.enabled && host == null) ActionAvailability.unavailable("未接入撤回通道，暂时无法撤回") else rule
     }
     val select = MessageActionRules.canSelect(row)
+    val patTarget = patTargetID(row, threadID, host)
+    val pat = when {
+        host == null -> ActionAvailability.unavailable("未接入拍一拍通道，暂时无法拍一拍")
+        patTarget == null -> ActionAvailability.unavailable("无法确定拍一拍的目标成员")
+        else -> ActionAvailability.available
+    }
+    val inGroup = isGroupThread(threadID)
+    val attachedGroupNote = if (inGroup) {
+        runCatching { row.payloadObject().optJSONObject("attachedGroupNote") }.getOrNull()
+    } else {
+        null
+    }
+    val noteSeed = if (inGroup) {
+        runCatching { groupNoteSeed(row, host?.account.orEmpty(), nowSeconds) }.getOrNull()
+    } else {
+        null
+    }
+    val groupNoteAvailability = when {
+        host == null -> ActionAvailability.unavailable("未接入群接龙通道，暂时无法发起")
+        MessageActionRules.isRecalled(row) -> ActionAvailability.unavailable("已撤回的消息不能发起接龙")
+        attachedGroupNote != null && noteSeed == null -> ActionAvailability.unavailable("接龙数据不完整，暂时无法续写")
+        else -> ActionAvailability.available
+    }
+    val contactCard = if (host?.canShareContactCard == true) {
+        ActionAvailability.available
+    } else {
+        ActionAvailability.unavailable("未接入通讯录名片通道，暂时无法分享")
+    }
+    val shareCard = if (host == null) {
+        ActionAvailability.unavailable("未接入分享通道，暂时无法分享")
+    } else {
+        ActionAvailability.available
+    }
 
     val items = mutableListOf<MessageActionMenuItem>()
     items += item("复制", copy, icon = PyIcons.copy, onClick = callbacks.onCopy)
@@ -851,7 +987,25 @@ private fun buildActionSheetItems(
         items += item("下载文件", availability, icon = PyIcons.download, onClick = callbacks.onOpenFile)
     }
     items += item("多选", select, icon = PyIcons.select, onClick = callbacks.onSelect)
+    if (host != null) items += item("拍一拍", pat, onClick = callbacks.onPat)
+    if (inGroup) {
+        items += item(if (noteSeed != null) "参与接龙" else "发起接龙", groupNoteAvailability, onClick = callbacks.onGroupNote)
+    }
+    items += item("分享名片", contactCard, onClick = callbacks.onContactCard)
+    items += item("分享链接", shareCard, onClick = callbacks.onShareLink)
+    items += item("分享音乐", shareCard, onClick = callbacks.onMusicCard)
     return items
+}
+
+/** iOS patTargetID：出站拍自己，群聊入站拍发送者，私聊入站拍对话方。 */
+private fun patTargetID(row: ChatRow, threadID: String, host: ChatActionHost?): String? {
+    if (host == null || MessageActionRules.isRecalled(row)) return null
+    val target = when {
+        row.outgoing -> host.account
+        isGroupThread(threadID) -> forwardSender(row)
+        else -> threadID
+    } ?: return null
+    return target.takeIf { isMemberIdentity(it) }
 }
 
 /** 撤回：读取出站队列落盘的 operation / client_id，交给宿主的 featureCall 通道。 */

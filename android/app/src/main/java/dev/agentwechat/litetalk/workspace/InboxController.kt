@@ -10,10 +10,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.agentwechat.litetalk.chat.ChatRow
 import dev.agentwechat.litetalk.chat.ChatRequests
+import dev.agentwechat.litetalk.chat.ContactCardChoice
 import dev.agentwechat.litetalk.chat.QuoteTarget
 import dev.agentwechat.litetalk.chat.hasFileAttachment
 import dev.agentwechat.litetalk.chat.hasPreviewAttachment
 import dev.agentwechat.litetalk.chat.isCanonicalServerID
+import dev.agentwechat.litetalk.chat.isMemberIdentity
 import dev.agentwechat.litetalk.chat.MediaViewerItems
 import dev.agentwechat.litetalk.login.installationID
 import dev.agentwechat.litetalk.native.RustSession
@@ -23,6 +25,7 @@ import dev.agentwechat.litetalk.native.MediaNative
 import dev.agentwechat.litetalk.native.MessageFileReader
 import dev.agentwechat.litetalk.storage.MessageStore
 import dev.agentwechat.litetalk.contacts.ContactDirectoryStore
+import dev.agentwechat.litetalk.contacts.ContactCategory
 import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.AutoDownloadPolicy
 import kotlinx.coroutines.*
@@ -668,6 +671,24 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             }
         } finally {
             priorityCalls.decrementAndGet()
+        }
+    }
+
+    /**
+     * 「分享名片」的本地候选：只列协议允许作为名片目标的 ordinary 联系人。
+     *
+     * 只读本机目录缓存，不发网络请求；群、企业微信、公众号与自己都被排除。
+     * 缓存为空时对话框会提示先到通讯录刷新，不会退回发送任意 id。
+     */
+    suspend fun contactCardChoices(): List<ContactCardChoice> = withContext(Dispatchers.IO) {
+        ContactDirectoryStore(app, saved.account).use { directory ->
+            directory.snapshot().rows.asSequence()
+                .filter { it.category == ContactCategory.DIRECT && it.id != saved.account }
+                .filter { isMemberIdentity(it.id) }
+                .map { ContactCardChoice(it.id, it.title) }
+                .distinctBy { it.username }
+                .sortedBy { it.name.lowercase() }
+                .toList()
         }
     }
 
@@ -1352,26 +1373,30 @@ internal class ReadReceiptLedger {
 
 /**
  * Actions whose Rust `Request` variant declares an `account` field; every other variant rejects it
- * (`deny_unknown_fields`). Generated from the 97 variants of `enum Request` in
+ * (`deny_unknown_fields`). Generated from the 114 variants of `enum Request` in
  * rust/crates/protocol-bridge/src/session_ffi.rs, using the `serde(rename)` name where present
  * (`SyncOpenImContacts` → `sync_openim_contacts`, `SubmitFriend` → `send_friend_request`).
- * Regenerate whenever a variant gains or loses `account`/`generation`.
+ * Regenerate whenever a variant gains or loses `account`/`generation`;
+ * android/scripts/check_feature_action_bindings.py verifies these two sets against the enum.
  */
 private val ACTIONS_WITH_ACCOUNT = setOf(
-    "cloud_favorite_detail", "cloud_favorite_tag_index", "cloud_favorite_write", "cloud_favorites_page",
-    "accept_discovered", "logout", "decline_call", "answer_call", "join_conference", "create_conference",
-    "invite_conference_members", "dial_voice_call", "send_share", "send_music_card", "send_text",
+    "accept_discovered", "answer_call", "cloud_favorite_catalog", "cloud_favorite_detail",
+    "cloud_favorite_tag_index", "cloud_favorite_write", "cloud_favorites_page", "create_conference",
+    "decline_call", "dial_voice_call", "directory_tools", "invite_conference_members", "join_conference",
+    "logout", "moment_notices_read", "red_packet", "renew_rejected", "send_mini_program_card",
+    "send_music_card", "send_share", "send_text",
 )
 
 /** Actions whose Rust `Request` variant has no `generation` field; injecting one is rejected. */
 private val ACTIONS_WITHOUT_GENERATION = setOf(
-    "begin", "begin_saved_device", "poll", "finish", "accept_discovered", "saved_status", "remember",
-    "forget", "resume", "logout", "sync", "create_chatroom", "notify_conversation_read",
-    "open_thread_preferences", "edit_thread_preference", "open_group_management", "edit_group",
-    "open_contact_removal", "submit_contact_removal", "open_contact_privacy", "submit_contact_privacy",
-    "open_remark", "submit_remark", "contact", "image", "discover_friend", "send_friend_request",
-    "accept_incoming_friend", "forwarded", "recall", "send_share", "send_music_card", "send_text",
-    "resume_completed_file",
+    "accept_discovered", "accept_incoming_friend", "begin", "begin_saved_device", "contact",
+    "create_chatroom", "discover_friend", "edit_group", "edit_thread_preference", "finish",
+    "forget", "forwarded", "image", "logout", "notify_conversation_read", "open_contact_privacy",
+    "open_contact_removal", "open_group_management", "open_remark", "open_thread_preferences",
+    "poll", "recall", "reject_incoming_friend", "remember", "renew_rejected",
+    "reply_incoming_friend", "resume", "resume_completed_file", "saved_status", "send_friend_request",
+    "send_music_card", "send_share", "send_text", "submit_contact_privacy", "submit_contact_removal",
+    "submit_remark", "sync",
 )
 
 /**

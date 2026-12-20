@@ -7,6 +7,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONArray
 
 /** 引用发送请求体与转发计划的纯构造测试（无网络、无账号）。 */
 class ChatActionRequestsTest {
@@ -318,5 +319,179 @@ class ChatActionRequestsTest {
     fun payloadObjectToleratesCorruptJson() {
         val corrupt = row(payload = "not json {{")
         assertEquals(0, corrupt.payloadObject().length())
+    }
+
+    // ---- batch-a：拍一拍 / 群接龙 / 名片 / 链接与音乐卡片 ----
+
+    @Test
+    fun sendPatCarriesBothUsernamesAndNoBindingFields() {
+        val request = ChatRequests.sendPat("12345@chatroom", "wxid_member")
+        assertEquals("send_pat", request.getString("action"))
+        assertEquals("12345@chatroom", request.getString("chat_username"))
+        assertEquals("wxid_member", request.getString("patted_username"))
+        assertFalse(request.has("generation"))
+        assertFalse(request.has("account"))
+        assertEquals(3, request.length())
+    }
+
+    @Test
+    fun sendGroupNoteUsesTupleEntriesAndOmitsEmptyOptionals() {
+        val request = ChatRequests.sendGroupNote(
+            chatUsername = "12345@chatroom",
+            title = "周末爬山",
+            entries = listOf(Triple("wxid_me", "1700000001", "第一项")),
+        )
+        assertEquals("send_group_note", request.getString("action"))
+        val entries = request.getJSONArray("entries")
+        assertEquals(1, entries.length())
+        assertEquals("wxid_me", entries.getJSONArray(0).getString(0))
+        assertEquals("1700000001", entries.getJSONArray(0).getString(1))
+        assertEquals("第一项", entries.getJSONArray(0).getString(2))
+        assertFalse(request.has("format"))
+        assertFalse(request.has("extra"))
+        assertFalse(request.has("note_id"))
+        assertFalse(request.has("author"))
+    }
+
+    @Test
+    fun sendGroupNoteCarriesContinuationFields() {
+        val request = ChatRequests.sendGroupNote(
+            chatUsername = "12345@chatroom",
+            title = "周末爬山",
+            entries = listOf(Triple("wxid_me", "1700000001", "第二项")),
+            format = "1. 姓名",
+            extra = "备注",
+            noteID = "solitaire_1",
+            author = "wxid_author",
+        )
+        assertEquals("1. 姓名", request.getString("format"))
+        assertEquals("备注", request.getString("extra"))
+        assertEquals("solitaire_1", request.getString("note_id"))
+        assertEquals("wxid_author", request.getString("author"))
+    }
+
+    @Test
+    fun sendContactCardCarriesIDsAndUsesWireNames() {
+        val request = ChatRequests.sendContactCard("wxid_peer", "wxid_contact", 77L, 1_700_000_000L)
+        assertEquals("send_contact_card", request.getString("action"))
+        assertEquals("wxid_peer", request.getString("recipient"))
+        assertEquals("wxid_contact", request.getString("contact_username"))
+        assertEquals(77L, request.getLong("client_id"))
+        assertEquals(1_700_000_000L, request.getLong("created_at"))
+        assertFalse(request.has("generation"))
+    }
+
+    @Test
+    fun sendShareCarriesCardAndConfirmsRecipient() {
+        val request = ChatRequests.sendShare(
+            recipient = "wxid_peer",
+            operation = "op-1",
+            clientID = 88L,
+            createdAt = 1_700_000_000L,
+            title = "链接标题",
+            url = "https://example.com/a",
+            summary = null,
+            thumbnailUrl = "https://example.com/a.jpg",
+        )
+        assertEquals("send_share", request.getString("action"))
+        assertEquals("wxid_peer", request.getString("confirmed_recipient"))
+        assertFalse(request.has("account"))
+        val card = request.getJSONObject("card")
+        assertEquals("链接标题", card.getString("title"))
+        assertEquals("https://example.com/a", card.getString("url"))
+        assertEquals("https://example.com/a.jpg", card.getString("thumbnail_url"))
+        assertFalse(card.has("summary"))
+    }
+
+    @Test
+    fun sendMusicCardCarriesOptionalFieldsAndDropsZeroDuration() {
+        val request = ChatRequests.sendMusicCard(
+            recipient = "wxid_peer",
+            operation = "op-2",
+            clientID = 89L,
+            createdAt = 1_700_000_000L,
+            fields = MusicShareFields(
+                title = "歌曲",
+                url = "https://example.com/song",
+                singer = "歌手",
+                lyric = "歌词",
+                durationMs = 0,
+            ),
+        )
+        assertEquals("send_music_card", request.getString("action"))
+        val card = request.getJSONObject("card")
+        assertEquals("歌手", card.getString("singer"))
+        assertEquals("歌词", card.getString("lyric"))
+        assertFalse(card.has("duration_ms"))
+        assertFalse(card.has("subtype"))
+        assertFalse(card.has("cover_url"))
+    }
+
+    @Test
+    fun messageActionOutcomesHonorReplyKinds() {
+        assertEquals(
+            ChatSendOutcome.Accepted,
+            ChatRequests.patOutcome(JSONObject().put("kind", "pat_sent").put("patReply", JSONObject().put("accepted", true))),
+        )
+        assertEquals(
+            ChatSendOutcome.Rejected,
+            ChatRequests.patOutcome(JSONObject().put("kind", "pat_sent").put("patReply", JSONObject().put("accepted", false))),
+        )
+        assertEquals(
+            ChatSendOutcome.Accepted,
+            ChatRequests.groupNoteOutcome(
+                JSONObject().put("kind", "group_note_sent").put("groupNoteReply", JSONObject().put("accepted", true)),
+            ),
+        )
+        assertEquals(ChatSendOutcome.Accepted, ChatRequests.contactCardOutcome(JSONObject().put("kind", "contact_card_sent")))
+        assertEquals(ChatSendOutcome.Rejected, ChatRequests.contactCardOutcome(JSONObject().put("kind", "contact_card_rejected")))
+        assertEquals(
+            ChatSendOutcome.NeedsReview,
+            ChatRequests.contactCardOutcome(JSONObject().put("kind", "contact_card_needs_review")),
+        )
+    }
+
+    @Test
+    fun groupNoteSeedReadsExistingEntriesAndDefaultsSenderAndTime() {
+        val payload = JSONObject().put(
+            "attachedGroupNote",
+            JSONObject()
+                .put("noteId", "solitaire_1")
+                .put("title", "周末爬山")
+                .put("format", "1. 姓名")
+                .put("extra", "备注")
+                .put("authorId", "wxid_author")
+                .put("entries", JSONArray().put(JSONObject().put("senderId", "wxid_a").put("createdAt", "1700000000").put("text", "张三"))),
+        )
+        val seed = groupNoteSeed(row(payload = payload.toString()), "wxid_me", 1_700_000_100L)
+        assertNotNull(seed)
+        assertEquals("solitaire_1", seed!!.noteID)
+        assertEquals("周末爬山", seed.title)
+        assertEquals("1. 姓名", seed.format)
+        assertEquals("备注", seed.extra)
+        assertEquals("wxid_author", seed.author)
+        assertEquals(true, seed.existing)
+        assertEquals(1, seed.entries.size)
+        assertEquals(Triple("wxid_a", "1700000000", "张三"), seed.entries[0])
+    }
+
+    @Test
+    fun groupNoteSeedDefaultsMissingSenderAndTimestamp() {
+        val payload = JSONObject().put(
+            "attachedGroupNote",
+            JSONObject()
+                .put("noteId", "solitaire_1")
+                .put("title", "接龙")
+                .put("entries", JSONArray().put(JSONObject().put("text", "第一项"))),
+        )
+        val seed = groupNoteSeed(row(payload = payload.toString()), "wxid_me", 1_700_000_100L)
+        assertEquals(Triple("wxid_me", "1700000100", "第一项"), seed?.entries?.firstOrNull())
+    }
+
+    @Test
+    fun groupNoteSeedRejectsIncompleteProjection() {
+        assertNull(groupNoteSeed(row(payload = "{}"), "wxid_me", 1_700_000_100L))
+        val missingNote = JSONObject().put("attachedGroupNote", JSONObject().put("title", "无 noteId"))
+        assertNull(groupNoteSeed(row(payload = missingNote.toString()), "wxid_me", 1_700_000_100L))
     }
 }

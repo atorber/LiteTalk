@@ -133,6 +133,7 @@ internal fun InboxScreen(
                 }.getOrDefault(false)
             },
             sendTyping = controller::sendTyping,
+            loadContactChoices = { controller.contactCardChoices() },
         )
     }
 

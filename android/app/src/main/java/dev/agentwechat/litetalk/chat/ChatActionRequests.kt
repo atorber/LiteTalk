@@ -23,6 +23,21 @@ import java.util.UUID
  */
 internal data class FavoriteTarget(val id: Long, val sequence: Long)
 
+/** 「分享名片」对话框的一行候选：ordinary 联系人 id 与展示名。 */
+internal data class ContactCardChoice(val username: String, val name: String)
+
+/** 「音乐卡片」对话框的可选字段；空串在构造时省略，不写 null。 */
+internal data class MusicShareFields(
+    val title: String,
+    val url: String,
+    val singer: String? = null,
+    val album: String? = null,
+    val coverUrl: String? = null,
+    val dataUrl: String? = null,
+    val lyric: String? = null,
+    val durationMs: Long? = null,
+)
+
 internal object ChatRequests {
     /**
      * `send_text` + `quote`：引用回复的唯一发送形状。
@@ -640,6 +655,121 @@ internal object ChatRequests {
         return listOf("url", "title", "des").any { fields.has(it) && !fields.isNull(it) }
     }
 
+    /** `send_pat`（`session_ffi.rs:909`）：在会话里拍一拍目标成员。 */
+    fun sendPat(chatUsername: String, pattedUsername: String): JSONObject = JSONObject()
+        .put("action", "send_pat")
+        .put("chat_username", chatUsername)
+        .put("patted_username", pattedUsername)
+
+    /**
+     * `send_group_note`（`session_ffi.rs:914`）。
+     * `entries` 是协议规定的三元组数组 `[user, time, text]`，不是对象数组。
+     * `note_id` / `author` 只在续写已有接龙时出现；可选文本为空时省略。
+     */
+    fun sendGroupNote(
+        chatUsername: String,
+        title: String,
+        entries: List<Triple<String, String, String>>,
+        format: String? = null,
+        extra: String? = null,
+        noteID: String? = null,
+        author: String? = null,
+    ): JSONObject = JSONObject()
+        .put("action", "send_group_note")
+        .put("chat_username", chatUsername)
+        .put("title", title)
+        .put(
+            "entries",
+            JSONArray().also { array ->
+                entries.forEach { (user, time, text) ->
+                    array.put(JSONArray().put(user).put(time).put(text))
+                }
+            },
+        )
+        .also { json ->
+            format?.takeIf { it.isNotBlank() }?.let { json.put("format", it) }
+            extra?.takeIf { it.isNotBlank() }?.let { json.put("extra", it) }
+            noteID?.takeIf { it.isNotBlank() }?.let { json.put("note_id", it) }
+            author?.takeIf { it.isNotBlank() }?.let { json.put("author", it) }
+        }
+
+    /** `send_contact_card`（`session_ffi.rs:944`）：向当前会话发送通讯录名片。 */
+    fun sendContactCard(
+        recipient: String,
+        contactUsername: String,
+        clientID: Long,
+        createdAt: Long,
+    ): JSONObject = JSONObject()
+        .put("action", "send_contact_card")
+        .put("recipient", recipient)
+        .put("contact_username", contactUsername)
+        .put("client_id", clientID)
+        .put("created_at", createdAt)
+
+    /**
+     * `send_share`（`session_ffi.rs:1276`）：链接卡片。
+     * 顶层 `account`/`generation` 由宿主注入；`share` 字段形状见 `text_send::ShareFields`。
+     */
+    fun sendShare(
+        recipient: String,
+        operation: String,
+        clientID: Long,
+        createdAt: Long,
+        title: String,
+        url: String,
+        summary: String? = null,
+        thumbnailUrl: String? = null,
+    ): JSONObject = JSONObject()
+        .put("action", "send_share")
+        .put("operation", operation)
+        .put("recipient", recipient)
+        .put("confirmed_recipient", recipient)
+        .put("client_id", clientID)
+        .put("created_at", createdAt)
+        .put(
+            "card",
+            JSONObject()
+                .put("title", title)
+                .put("url", url)
+                .also { json ->
+                    summary?.takeIf { it.isNotBlank() }?.let { json.put("summary", it) }
+                    thumbnailUrl?.takeIf { it.isNotBlank() }?.let { json.put("thumbnail_url", it) }
+                },
+        )
+
+    /**
+     * `send_music_card`（`session_ffi.rs:1295`）。
+     * `text_send::MusicCardFields` 有 `deny_unknown_fields`；可选字段为空时只能省略，
+     * `subtype` 交给 Rust 的默认值（音乐卡片），`duration_ms` 为正数时才写。
+     */
+    fun sendMusicCard(
+        recipient: String,
+        operation: String,
+        clientID: Long,
+        createdAt: Long,
+        fields: MusicShareFields,
+    ): JSONObject = JSONObject()
+        .put("action", "send_music_card")
+        .put("operation", operation)
+        .put("recipient", recipient)
+        .put("confirmed_recipient", recipient)
+        .put("client_id", clientID)
+        .put("created_at", createdAt)
+        .put(
+            "card",
+            JSONObject()
+                .put("title", fields.title)
+                .put("url", fields.url)
+                .also { json ->
+                    fields.singer?.takeIf { it.isNotBlank() }?.let { json.put("singer", it) }
+                    fields.album?.takeIf { it.isNotBlank() }?.let { json.put("album", it) }
+                    fields.coverUrl?.takeIf { it.isNotBlank() }?.let { json.put("cover_url", it) }
+                    fields.dataUrl?.takeIf { it.isNotBlank() }?.let { json.put("data_url", it) }
+                    fields.lyric?.takeIf { it.isNotBlank() }?.let { json.put("lyric", it) }
+                    fields.durationMs?.takeIf { it > 0 }?.let { json.put("duration_ms", it) }
+                },
+        )
+
     /** `send_forward_text.client_id` 是 u32 非零（`combine_send.rs` 校验）。 */
     fun newClientID(): Long = (System.nanoTime() and 0x7fff_ffffL).let { if (it == 0L) 1L else it }
 
@@ -652,6 +782,38 @@ internal object ChatRequests {
     /** 撤回回执：`{"kind": "recall_accepted" | "recall_rejected" | ...}`（`session_ffi.rs:4601`）。 */
     fun recallOutcome(reply: JSONObject): ChatSendOutcome =
         ChatSendOutcome.of(reply.optString("kind").removePrefix("recall_"))
+
+    /** 拍一拍回执：`pat_sent` 的 `patReply.accepted` 才代表服务端受理。 */
+    fun patOutcome(reply: JSONObject): ChatSendOutcome {
+        if (reply.optString("kind") == "pat_sent") {
+            return if (reply.optJSONObject("patReply")?.optBoolean("accepted") == true) {
+                ChatSendOutcome.Accepted
+            } else {
+                ChatSendOutcome.Rejected
+            }
+        }
+        return ChatSendOutcome.of(reply.optString("kind"))
+    }
+
+    /** 群接龙回执：`group_note_sent` 的 `groupNoteReply.accepted`（即 service_code == 0）。 */
+    fun groupNoteOutcome(reply: JSONObject): ChatSendOutcome {
+        if (reply.optString("kind") == "group_note_sent") {
+            return if (reply.optJSONObject("groupNoteReply")?.optBoolean("accepted") == true) {
+                ChatSendOutcome.Accepted
+            } else {
+                ChatSendOutcome.Rejected
+            }
+        }
+        return ChatSendOutcome.of(reply.optString("kind"))
+    }
+
+    /** 名片回执：`contact_card_sent` / `contact_card_rejected` / `contact_card_needs_review`。 */
+    fun contactCardOutcome(reply: JSONObject): ChatSendOutcome = when (reply.optString("kind")) {
+        "contact_card_sent" -> ChatSendOutcome.Accepted
+        "contact_card_rejected" -> ChatSendOutcome.Rejected
+        "contact_card_needs_review" -> ChatSendOutcome.NeedsReview
+        else -> ChatSendOutcome.of(reply.optString("kind"))
+    }
 
     /**
      * 转发回执（`native_session.rs:7118-7228 submit_prepared_forward`）：
@@ -732,6 +894,8 @@ internal object ChatRequests {
  * @param sendTyping 1:1「正在输入」指示的发送入口：`send(thread, active)`，宿主应调用
  *   `InboxController.featureCall`（action `send_typing`）。它是 best-effort，
  *   [TypingIndicatorController] 会吞掉这里抛出的异常；传 null 时聊天页不发指示。
+ * @param loadContactChoices 「分享名片」候选联系人来源：读取本机目录缓存里的 ordinary
+ *   联系人（排除自己、群、企业微信等）。传 null 时该菜单项置灰。
  */
 internal class ChatActionHost(
     val account: String,
@@ -740,10 +904,14 @@ internal class ChatActionHost(
     val chooseForwardTarget: (suspend (List<ChatRow>, String) -> String?)? = null,
     val forwardEligible: ((String) -> Boolean)? = null,
     val sendTyping: ((String, Boolean) -> Unit)? = null,
+    val loadContactChoices: (suspend () -> List<ContactCardChoice>)? = null,
 ) {
     /** 能真正把转发发出去：需要「选择目标」+ 调用通道。 */
     val canForward: Boolean get() = chooseForwardTarget != null
 
     /** 能发「正在输入」指示：需要宿主提供发送入口。 */
     val canSendTyping: Boolean get() = sendTyping != null
+
+    /** 能分享联系人名片：需要宿主提供联系人候选。 */
+    val canShareContactCard: Boolean get() = loadContactChoices != null
 }
