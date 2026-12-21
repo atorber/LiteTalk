@@ -1,0 +1,13 @@
+{
+  "name": "litetalk-alignment-preview",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Node.js preview server for the LiteTalk (Android / iOS / Rust) repository in AI Studio.",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "build": "node --check server.mjs",
+    "lint": "node --check server.mjs"
+  }
+}
