@@ -1885,11 +1885,12 @@ async fn run_migration_data_loop(
                         is_final,
                         checksum,
                     );
+                    let chunk_len = plain_chunk.len() as u64;
                     if data_type == 1 {
                         if start_offset == 0
-                            && (is_final || total_size == 0 || plain_chunk.len() as u64 >= total_size)
+                            && (is_final || total_size == 0 || chunk_len >= total_size)
                         {
-                            msg_buffers.push_complete(data_id.clone(), plain_chunk)?; 
+                            msg_buffers.push_complete(data_id.clone(), plain_chunk)?;
                         } else {
                             let start = usize::try_from(start_offset)
                                 .map_err(|_| anyhow!("迁移消息分片偏移超出范围"))?;
@@ -1929,7 +1930,6 @@ async fn run_migration_data_loop(
                         media_files.insert(data_id.clone(), (path, total_size.max(end_offset)));
                     }
 
-                    let chunk_len = plain_chunk.len() as u64;
                     bytes_since_speed += chunk_len;
                     let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
                     st.received_bytes += chunk_len;
