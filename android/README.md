@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only), M21 Moments share links and forwarded record entries (host tests only), M22 Moments media browsing (grid, viewer, album save; host tests only), M23 dev2ios surfaces: five workspace tabs, Discover and Me, PiliPlus, official accounts, profile, QR scanner, search and mini programs (host tests only), M24 mentions, Markdown/LaTeX, paste composer, Moments retention, media cache, local favorites, video calls, text status, card wallet, emoji store, services, radar / group directory, chat migration, translation, TopStory and location (host tests only), M25 Channels video download, verification and playback (host tests only)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only), M21 Moments share links and forwarded record entries (host tests only), M22 Moments media browsing (grid, viewer, album save; host tests only), M23 dev2ios surfaces: five workspace tabs, Discover and Me, PiliPlus, official accounts, profile, QR scanner, search and mini programs (host tests only), M24 mentions, Markdown/LaTeX, paste composer, Moments retention, media cache, local favorites, video calls, text status, card wallet, emoji store, services, radar / group directory, chat migration, translation, TopStory and location (host tests only), M25 Channels video download, verification and playback (host tests only), M26 device acceptance run on Samsung SM-F9460 / Android 16: 59 non-Compose suites 713 tests, ContactWriteDialogsTest 2, PyPrimitivesTest 19 by method
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -1249,3 +1249,42 @@ App Intents, SwiftUI-specific presentation), and the risk table for the
 protocol core. Its "iOS-only" list is being worked down: the Keychain and the
 VideoToolbox WXGF decoder now each have an Android implementation of the same
 host callback, as described above.
+
+
+## M26 — Device acceptance run (Samsung SM-F9460 / Android 16, 2026-12-21)
+
+After the feature-alignment phase finished (the PARITY matrix has no 「未接入」 rows left),
+the androidTest suite was run on the device again.
+
+- `./gradlew :app:assembleDebug :app:assembleDebugAndroidTest` and
+  `:app:installDebug :app:installDebugAndroidTest` succeeded; `dumpsys package` showed
+  versionName 0.1.0 with lastUpdateTime 2026-12-21 11:52:11 on RFCW70RX3VA.
+- 59 non-Compose suites (everything except `pyui/PyPrimitivesTest` and
+  `contacts/ContactWriteDialogsTest`) passed in one `am instrument` run: `OK (713 tests)`
+  in 6.4 s.
+- `contacts/ContactWriteDialogsTest` (Compose, 2 tests): `OK (2 tests)` in 3.4 s.
+- `pyui/PyPrimitivesTest` (Compose, 19 tests) passed method by method: 15 passed in the
+  first loop, four timed out at 60 s, three of those passed on a retry and the last one
+  (`horizontalScroller_showsOnlyTheOverflowingDirection`) passed in a later single-method
+  run (1.2 s). Running the whole class at once stalls at a random method in this
+  environment (this round: current=9, `playBadge_isHiddenFromAccessibility`), matching
+  earlier observations; so this is 19/19 by method, not one continuous run.
+- The first full pass had 28 failures; they were fixed to match the iOS semantics
+  (call ledger, Moments merge and ledger edge cases, private-codec fingerprint vector) and
+  committed as 8589aed7. Two more test-side fixes followed after the device came back
+  (879dc8ff): `MomentsInteractionsControllerTest` calls `start()` on the new controller,
+  and `MomentsPublisherTest` asserts the intent's `mediaKind == "none"` and the ledger's
+  `mediaCount == 0`.
+- Host checks: `:app:testDebugUnitTest` 102 files / 1395 tests passed, `cargo test
+  --workspace` 796 tests passed, `i18n_translations.py --check` 3123 entries,
+  `check_feature_action_bindings.py` OK (21 with account, 37 without generation) and
+  `git diff --check` clean.
+- `svc power stayon usb` was enabled before the Compose runs. The device dropped off USB
+  again right after the last run, so `svc power stayon false` could not be replayed (run it
+  when the phone is reconnected; the setting only applies while USB is connected).
+
+**Limits.** These instrumentation tests cover local state, request construction, receipt
+parsing, permission/boundary rejection and Compose semantics. They are not an online
+end-to-end acceptance: no real WeChat account was used to send messages, pay, call,
+publish, migrate or fetch real media in this round. The 397 / 348 counts elsewhere in this
+README describe earlier milestones.

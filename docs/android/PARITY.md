@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」，界面语言见「31. 界面语言（跟随系统 / 简体中文 / English，宿主单测）」，朋友圈分享链接与合并转发记录条目见「32. 朋友圈分享链接与合并转发记录条目（请求/UI 层）」，朋友圈媒体浏览见「33. 朋友圈媒体浏览（九宫格 / 查看器 / 相册保存，请求/UI 层）」，dev2ios 功能面（五栏、发现/我、PiliPlus、公众号、个人资料、扫码、搜一搜、小程序）见「34. dev2ios 功能面（五栏、发现 / 我、PiliPlus、公众号、个人资料、扫码、搜一搜、小程序，请求/UI 层）」，群 @、富文本、多附件草稿、朋友圈留存、媒体缓存、本机收藏、视频通话与 dev2ios 第二批见「35. M24：群 @、Markdown/LaTeX、多附件草稿、朋友圈留存、媒体缓存、本机收藏、视频通话与 dev2ios 第二批（请求/UI 层）」，视频号视频下载播放见「36. 视频号视频下载与播放（请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」，界面语言见「31. 界面语言（跟随系统 / 简体中文 / English，宿主单测）」，朋友圈分享链接与合并转发记录条目见「32. 朋友圈分享链接与合并转发记录条目（请求/UI 层）」，朋友圈媒体浏览见「33. 朋友圈媒体浏览（九宫格 / 查看器 / 相册保存，请求/UI 层）」，dev2ios 功能面（五栏、发现/我、PiliPlus、公众号、个人资料、扫码、搜一搜、小程序）见「34. dev2ios 功能面（五栏、发现 / 我、PiliPlus、公众号、个人资料、扫码、搜一搜、小程序，请求/UI 层）」，群 @、富文本、多附件草稿、朋友圈留存、媒体缓存、本机收藏、视频通话与 dev2ios 第二批见「35. M24：群 @、Markdown/LaTeX、多附件草稿、朋友圈留存、媒体缓存、本机收藏、视频通话与 dev2ios 第二批（请求/UI 层）」，视频号视频下载播放见「36. 视频号视频下载与播放（请求/UI 层）」，真机总验收见「37. 2026-12-21 真机总验收（Samsung SM-F9460 / Android 16）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -639,3 +639,16 @@ N01–N03 的验收框保持未勾选，待真机总验收阶段复验。
 - **未覆盖**：封面图、边下边播与后台播放；普通聊天视频仍为一次性暂存（无持久缓存）；本节验收框保持未勾选，待 p-final 真机总验收。
 
 **测试与证据**：`test/java/dev/agentwechat/litetalk/channels/ChannelsPlaybackTest` 7 项（控制面 / 回执校验 / 失败文案）；`:app:testDebugUnitTest` 102 个文件 1395 项通过；`:app:compileDebugKotlin`、`:app:compileDebugUnitTestKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；`i18n_translations.py --check` 通过（3123 条）；`check_feature_action_bindings.py` 未变（21 with account, 37 without generation）；`git diff --check` 干净。
+
+## 37. 2026-12-21 真机总验收（Samsung SM-F9460 / Android 16）
+
+功能对齐阶段结束后（本文件已无「未接入」行），在 RFCW70RX3VA 上做了一次 androidTest 全量回归。设备：SM-F9460，Android 16，arm64。APK 由 `:app:installDebug :app:installDebugAndroidTest` 安装（versionName 0.1.0，lastUpdateTime 2026-12-21 11:52:11）。
+
+- 59 个非 Compose 套件在一次 `am instrument` 中通过：`OK (713 tests)`，6.4s。
+- `contacts/ContactWriteDialogsTest`（Compose，2 项）：`OK (2 tests)`，3.4s。
+- `pyui/PyPrimitivesTest`（Compose，19 项）按方法逐个运行全部通过：首轮 15 项直接通过、4 项 60s 超时；重试后 3 项通过，最后 1 项（`horizontalScroller_showsOnlyTheOverflowingDirection`）单独再跑通过（1.2s）。整类连续运行在本环境会卡在随机一项（本轮卡在 `playBadge_isHiddenFromAccessibility`），与上一轮记录一致；所以这是按方法分段的 19/19，不是一次连续运行。
+- 首次 697 项全量跑出 28 个失败，按 iOS 语义修了 fixture 与台账边界（8589aed7）；设备重连后又修了两个测试（879dc8ff）：`MomentsInteractionsControllerTest` 的新 controller 需 `start()`；`MomentsPublisherTest` 改断言 intent `mediaKind == "none"` 与 ledger `mediaCount == 0`。
+- 其它检查：`:app:testDebugUnitTest` 102 文件 1395 项通过；`cargo test --workspace` 796 项通过；`i18n_translations.py --check` 3123 条；`check_feature_action_bindings.py` OK（21 with account, 37 without generation）；`git diff --check` 干净。
+- 设备在测完后再次从 USB 消失，`svc power stayon false` 未能执行（设备重连后补做）。
+
+**边界**：这些 instrument 测试覆盖本地状态、请求构造、回执解析、边界拒绝与 Compose 语义；没有用真实微信账号在新增功能上做在线验收（发送、支付、通话、发表、迁移、媒体下载等）。本文件各行验收框仍保持未勾选——真机 instrument 通过不等于在线端到端验收通过。
