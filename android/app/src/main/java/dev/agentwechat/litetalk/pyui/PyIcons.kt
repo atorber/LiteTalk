@@ -6,10 +6,15 @@ import androidx.compose.material.icons.automirrored.filled.Forward
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
@@ -18,26 +23,44 @@ import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LocalOffer
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Newspaper
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SmartDisplay
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.ui.graphics.vector.ImageVector
 
@@ -46,12 +69,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
  *
  * 这些字段是唯一允许业务页面直接引用的图标入口：页面不要各自 import Icons.*，
  * 统一走这里，方便后续整体换图标或换成 iOS 风格偏线性图标。
- *
- * 需要 `androidx.compose.material:material-icons-extended`（Forum / Groups /
- * PhotoLibrary / Bookmark / PushPin / NotificationsOff / Image / Mic /
- * InsertDriveFile / Download / Pause / ChevronRight / AutoMirrored.ArrowBackIos），
- * 其余（Settings / Search / Create / PlayArrow / Close / MoreVert / Add / Check /
- * Refresh / Warning）来自 material-icons-core。
  */
 internal object PyIcons {
     /** `bubble.left.and.bubble.right` */
@@ -59,6 +76,15 @@ internal object PyIcons {
 
     /** `person.2` */
     val contacts: ImageVector = Icons.Filled.Groups
+
+    /** `safari`（发现） */
+    val discover: ImageVector = Icons.Filled.Explore
+
+    /** `play.tv`（PiliPlus） */
+    val piliPlus: ImageVector = Icons.Filled.Tv
+
+    /** `person`（我） */
+    val me: ImageVector = Icons.Filled.Person
 
     /** `photo.on.rectangle.angled` */
     val moments: ImageVector = Icons.Filled.PhotoLibrary
@@ -92,6 +118,9 @@ internal object PyIcons {
 
     /** `mic` */
     val voice: ImageVector = Icons.Filled.Mic
+
+    /** `mic.slash` */
+    val micOff: ImageVector = Icons.Filled.MicOff
 
     /** `doc.text` */
     val file: ImageVector = Icons.AutoMirrored.Filled.InsertDriveFile
@@ -157,11 +186,32 @@ internal object PyIcons {
     /** 音乐 */
     val music: ImageVector = Icons.Filled.MusicNote
 
+    /** 听一听 */
+    val ting: ImageVector = Icons.Filled.Headphones
+
     /** 视频 */
     val video: ImageVector = Icons.Filled.Videocam
 
+    /** 关闭摄像头 */
+    val videoOff: ImageVector = Icons.Filled.VideocamOff
+
+    /** 切换摄像头 */
+    val cameraSwitch: ImageVector = Icons.Filled.Cameraswitch
+
+    /** 视频号 */
+    val finder: ImageVector = Icons.Filled.SmartDisplay
+
     /** 通话 */
     val call: ImageVector = Icons.Filled.Call
+
+    /** 挂断 */
+    val callEnd: ImageVector = Icons.Filled.CallEnd
+
+    /** 扬声器 */
+    val speaker: ImageVector = Icons.Filled.VolumeUp
+
+    /** 画中画 */
+    val pip: ImageVector = Icons.Filled.PictureInPictureAlt
 
     /** 红包 / 转账 / 支付 */
     val payment: ImageVector = Icons.Filled.AccountBalanceWallet
@@ -171,4 +221,40 @@ internal object PyIcons {
 
     /** 全部已读 */
     val doneAll: ImageVector = Icons.Filled.DoneAll
+
+    /** 端到端私密会话 */
+    val lock: ImageVector = Icons.Filled.Lock
+
+    /** 安全校验 */
+    val security: ImageVector = Icons.Filled.Security
+
+    /** 网页 */
+    val web: ImageVector = Icons.Filled.Public
+
+    /** 外部打开 */
+    val openInBrowser: ImageVector = Icons.AutoMirrored.Filled.OpenInNew
+
+    /** 公众号 / 文章 */
+    val officialAccount: ImageVector = Icons.Filled.Article
+
+    /** 看一看 */
+    val topStory: ImageVector = Icons.Filled.Newspaper
+
+    /** 小程序 */
+    val miniProgram: ImageVector = Icons.Filled.Apps
+
+    /** 二维码 */
+    val qrCode: ImageVector = Icons.Filled.QrCode2
+
+    /** 扫一扫 */
+    val qrScanner: ImageVector = Icons.Filled.QrCodeScanner
+
+    /** 聊天记录迁移 */
+    val migration: ImageVector = Icons.Filled.SwapHoriz
+
+    /** 点赞 */
+    val thumbUp: ImageVector = Icons.Filled.ThumbUp
+
+    /** 分享 */
+    val share: ImageVector = Icons.Filled.Share
 }

@@ -16,6 +16,7 @@ import dev.agentwechat.litetalk.chat.hasPreviewAttachment
 import dev.agentwechat.litetalk.chat.isCanonicalServerID
 import dev.agentwechat.litetalk.chat.MediaViewerItems
 import dev.agentwechat.litetalk.login.installationID
+import dev.agentwechat.litetalk.native.CallNative
 import dev.agentwechat.litetalk.native.RustSession
 import dev.agentwechat.litetalk.native.XmNative
 import dev.agentwechat.litetalk.native.MediaReader
@@ -669,6 +670,82 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         } finally {
             priorityCalls.decrementAndGet()
         }
+    }
+
+    /** Large-payload forwarded call for MiniProgram assets and JSAPI bridge. */
+    suspend fun featureCallForwarded(input: JSONObject): JSONObject {
+        val ticket = generation
+        val session = owner ?: error("连接尚未就绪")
+        val lease = nativeGeneration
+        check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
+        val bound = bindFeatureRequest(input, saved.account, lease)
+        return session.callForwarded(bound)
+    }
+
+    internal suspend fun takeCallAudio(callId: String): CallNative.AudioPort? {
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (lease == 0L) return null
+        return session.takeCallAudio(lease, callId)
+    }
+
+    internal suspend fun takeCallVideo(callId: String): CallNative.VideoPort? {
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (lease == 0L) return null
+        return session.takeCallVideo(lease, callId)
+    }
+
+    internal fun suspendForCallPip(callId: String): Boolean {
+        val session = owner ?: return false
+        val lease = nativeGeneration
+        if (lease == 0L) return false
+        return session.suspendForCallPip(lease, callId)
+    }
+
+    internal suspend fun takeMiniProgram(sessionId: String): CallNative.MiniProgramPackageHandle? {
+        val session = owner ?: return null
+        return session.takeMiniProgram(sessionId)
+    }
+
+    internal suspend fun restoreMiniProgram(pkg: CallNative.MiniProgramPackageHandle): Int {
+        val session = owner ?: return 0
+        val lease = nativeGeneration
+        if (lease == 0L) return 0
+        return session.restoreMiniProgram(lease, pkg)
+    }
+
+    /** Send a rich web-share card (e.g. from PiliPlus video detail) into a WeChat thread. */
+    suspend fun sendShareCard(
+        threadId: String,
+        title: String,
+        description: String,
+        url: String,
+    ): Boolean {
+        val cleanTitle = title.trim().take(200)
+        val cleanUrl = url.trim()
+        if (threadId.isBlank() || cleanTitle.isEmpty() || cleanUrl.isEmpty()) return false
+        val nowSec = (System.currentTimeMillis() / 1000L).coerceAtLeast(1L)
+        val clientId = (System.nanoTime() and 0x7FFF_FFFFL).toInt().coerceAtLeast(1)
+        val request = JSONObject().apply {
+            put("action", "send_share")
+            put("operation", "share_${UUID.randomUUID().toString().replace("-", "").take(16)}")
+            put("recipient", threadId)
+            put("confirmed_recipient", threadId)
+            put("client_id", clientId)
+            put("created_at", nowSec)
+            put(
+                "card",
+                JSONObject().apply {
+                    put("title", cleanTitle)
+                    put("url", cleanUrl)
+                    val summary = description.trim().take(240)
+                    if (summary.isNotEmpty()) put("summary", summary)
+                },
+            )
+        }
+        val reply = runCatching { featureCall(request) }.getOrNull() ?: return false
+        return reply.optString("kind") != "problem"
     }
 
     private fun shouldYieldAvatar(): Boolean =
@@ -1359,18 +1436,20 @@ internal class ReadReceiptLedger {
  */
 private val ACTIONS_WITH_ACCOUNT = setOf(
     "cloud_favorite_detail", "cloud_favorite_tag_index", "cloud_favorite_write", "cloud_favorites_page",
-    "accept_discovered", "logout", "decline_call", "answer_call", "join_conference", "create_conference",
-    "invite_conference_members", "dial_voice_call", "send_share", "send_music_card", "send_text",
+    "accept_discovered", "logout", "renew_rejected", "red_packet", "decline_call", "answer_call",
+    "join_conference", "create_conference", "invite_conference_members", "dial_voice_call",
+    "send_share", "send_mini_program_card", "send_music_card", "send_text",
 )
 
 /** Actions whose Rust `Request` variant has no `generation` field; injecting one is rejected. */
 private val ACTIONS_WITHOUT_GENERATION = setOf(
     "begin", "begin_saved_device", "poll", "finish", "accept_discovered", "saved_status", "remember",
-    "forget", "resume", "logout", "sync", "create_chatroom", "notify_conversation_read",
+    "forget", "resume", "logout", "renew_rejected", "sync", "create_chatroom", "notify_conversation_read",
     "open_thread_preferences", "edit_thread_preference", "open_group_management", "edit_group",
     "open_contact_removal", "submit_contact_removal", "open_contact_privacy", "submit_contact_privacy",
     "open_remark", "submit_remark", "contact", "image", "discover_friend", "send_friend_request",
-    "accept_incoming_friend", "forwarded", "recall", "send_share", "send_music_card", "send_text",
+    "accept_incoming_friend", "reject_incoming_friend", "reply_incoming_friend",
+    "forwarded", "recall", "send_share", "send_music_card", "send_text",
     "resume_completed_file",
 )
 

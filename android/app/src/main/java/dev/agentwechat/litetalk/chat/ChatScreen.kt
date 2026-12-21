@@ -76,6 +76,9 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import dev.agentwechat.litetalk.native.MediaReader
 import dev.agentwechat.litetalk.native.MessageFileReader
+import dev.agentwechat.litetalk.payment.PaymentActionDialog
+import dev.agentwechat.litetalk.payment.PaymentCardTarget
+import dev.agentwechat.litetalk.payment.extractPaymentCardTarget
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
@@ -86,6 +89,7 @@ import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.accentContentColor
 import dev.agentwechat.litetalk.pyui.tokenWhite
 import dev.agentwechat.litetalk.workspace.conversationPeerFamily
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -135,6 +139,11 @@ internal fun ChatScreen(
     readThumbnail: (suspend (ChatRow) -> Bitmap?)? = null,
     readFileWithProgress: (suspend (ChatRow, (Float) -> Unit) -> MessageFileReader.Result)? = null,
     senderNames: Map<String, String> = emptyMap(),
+    onStartVoiceCall: (() -> Unit)? = null,
+    onStartVideoCall: (() -> Unit)? = null,
+    onOpenPrivateChat: (() -> Unit)? = null,
+    onOpenWebUrl: ((url: String, title: String?) -> Unit)? = null,
+    onOpenMiniProgram: ((appId: String, pagePath: String?, title: String?, webUrl: String?) -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -174,6 +183,16 @@ internal fun ChatScreen(
                 readWithProgress = readFileWithProgress,
             )
         }
+    }
+    var activePaymentTarget by remember(threadId) { mutableStateOf<PaymentCardTarget?>(null) }
+    val paymentTarget = activePaymentTarget
+    if (paymentTarget != null && actionHost != null) {
+        PaymentActionDialog(
+            target = paymentTarget,
+            account = actionHost.account,
+            call = actionHost.call,
+            onDismiss = { activePaymentTarget = null },
+        )
     }
     // The controller owns the draft and clears it only after outbox enqueue succeeds.
     // A rejected send must leave the current text available for editing or retry.
@@ -406,6 +425,56 @@ internal fun ChatScreen(
                         scope.launch { listState.animateScrollToItem(0) }
                     }
                 },
+                actions = {
+                    if (!isGroupThread && onStartVoiceCall != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onStartVoiceCall),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = PyIcons.call,
+                                contentDescription = "语音通话",
+                                tint = colors.accent,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                    if (!isGroupThread && onStartVideoCall != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onStartVideoCall),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = PyIcons.video,
+                                contentDescription = "视频通话",
+                                tint = colors.accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    if (!isGroupThread && onOpenPrivateChat != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onOpenPrivateChat),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = PyIcons.lock,
+                                contentDescription = "私密会话",
+                                tint = colors.accent,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                },
             )
         }
         PyRowDivider()
@@ -548,6 +617,18 @@ internal fun ChatScreen(
                                                 !selecting && isFile && readFile != null && mediaLease != 0L -> {
                                                     previewID = null
                                                     fileID = message.id
+                                                }
+                                                !selecting -> {
+                                                    val pay = extractPaymentCardTarget(threadId, message)
+                                                    if (pay != null && actionHost != null) {
+                                                        activePaymentTarget = pay
+                                                    } else {
+                                                        handleRichCardTap(
+                                                            row = message,
+                                                            onOpenMiniProgram = onOpenMiniProgram,
+                                                            onOpenWebUrl = onOpenWebUrl,
+                                                        )
+                                                    }
                                                 }
                                             }
                                         },
@@ -1445,4 +1526,42 @@ private fun sameCluster(older: ChatRow?, current: ChatRow?): Boolean {
     if (messageSenderID(older) != messageSenderID(current)) return false
     if (dayKey(older.timestamp) != dayKey(current.timestamp)) return false
     return abs(normalizeMillis(current.timestamp) - normalizeMillis(older.timestamp)) <= 180_000L
+}
+
+private fun handleRichCardTap(
+    row: ChatRow,
+    onOpenMiniProgram: ((appId: String, pagePath: String?, title: String?, webUrl: String?) -> Unit)?,
+    onOpenWebUrl: ((url: String, title: String?) -> Unit)?,
+) {
+    val payload = runCatching { JSONObject(row.payload) }.getOrNull() ?: return
+
+    // 1. MiniProgram card inside forwardRich or applicationMessage
+    val rich = payload.optJSONObject("forwardRich")
+    if (rich != null) {
+        val fields = rich.optJSONObject("fields") ?: JSONObject()
+        val identity = rich.optJSONObject("identity") ?: JSONObject()
+        val appId = identity.optString("appid").ifBlank { fields.optString("appid") }
+        val pagePath = identity.optString("pagepath").ifBlank { fields.optString("pagepath") }.ifBlank { null }
+        val title = fields.optString("title").ifBlank { identity.optString("sourcedisplayname") }.ifBlank { null }
+        val webUrl = fields.optString("url").ifBlank { null }
+        if (appId.isNotBlank() && onOpenMiniProgram != null) {
+            onOpenMiniProgram(appId, pagePath, title, webUrl)
+            return
+        }
+        if (!webUrl.isNullOrBlank() && onOpenWebUrl != null) {
+            onOpenWebUrl(webUrl, title)
+            return
+        }
+    }
+
+    // 2. Shared web / article / music link card
+    val link = payload.optJSONObject("attachedLink")
+    if (link != null) {
+        val url = link.optString("url").ifBlank { null }
+        val title = link.optString("title").ifBlank { link.optString("source") }.ifBlank { null }
+        if (!url.isNullOrBlank() && onOpenWebUrl != null) {
+            onOpenWebUrl(url, title)
+            return
+        }
+    }
 }

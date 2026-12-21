@@ -314,3 +314,20 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的通话、群管理、支付、私密会话、表情、媒体发送、后台通知仍未接入）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
 
 本节只核对新增的缺口规模，没有逐项改写第 1–14 节的既有状态（仍多为「未接入 / 部分」）；后续实现需各自补充证据后再更新。
+
+## 16. 2026-12-21 第 4 批 & 第 5 批 Android 对齐源码落地（待本地编译与真机验收）
+
+本次在 `android/` 源码树新增并接线了第 4 批（鉴权网页/公众号、支付、端到端私密聊天、局域网聊天迁移）与第 5 批（1:1 音视频通话 + 画中画、发现/我生态中心、小程序运行时、PiliPlus 页签及五栏导航对齐）的 Kotlin/Compose 与 C11 JNI 实现。由于当前开发容器未安装 JDK / Android SDK / NDK / Rust 工具链，**所有模块仅完成源码落地与静态检查，尚未执行 Gradle 编译、真机单测或在线联调，第 1–14 节对应验收复选框维持未勾选**。
+
+| 批次 / 模块 | 新增 / 改造文件 | 已落地能力（源码级） | 待本地验证 |
+| --- | --- | --- | --- |
+| JNI 桥接与权限 | `cpp/call_bridge.c`、`cpp/CMakeLists.txt`、`native/CallNative.kt`、`native/RustSession.kt`、`AndroidManifest.xml` | 封装 `xm_session_call_forwarded`、`xm_session_suspend_for_call_pip`、`xm_session_take/restore/free_miniprogram`、`xm_call_audio_*`、`xm_call_video_*`、`xm_video_stream_*`；声明通话权限与 `supportsPictureInPicture="true"` | [ ] NDK 链接 `libxiaomei_protocol_bridge.a` 与全 ABI 编译通过 |
+| 鉴权网页 & 公众号 | `webview/WeChatWebViewer.kt`、`webview/OfficialAccountsScreen.kt` | `web_a8key` 鉴权路由解析、站内 `WebView` + `WeixinJSBridge`、`biz_profile_v2` / `biz_follow` / `biz_menu_click` / `biz_search` 公众号中心 | [ ] A8Key 票据换取、重定向、公众号阅读与 JSBridge 真机验证 |
+| 支付面板与服务 | `payment/PaymentStore.kt`、`payment/PaymentPanels.kt` | 红包（`check`/`open`/`detail`）、转账（`transfer_query`/`transfer_action`）、群 AA 详情、`WCPaySignKeyStore`（Keystore AES-GCM）、发票抬头与收货地址 | [ ] 真机红包/转账回读、密钥不落日志与账号隔离验证 |
+| 端到端私密聊天 | `privatechat/PrivateMessageCodec.kt`、`PrivateMessageVault.kt`、`PrivateChatScreen.kt` | 兼容 iOS `XME1:` 配对卡与 P-256 HPKE Auth 模式 `.xmepriv` 封装、Keystore 密封存储、生物识别确认销毁本机记录 | [ ] Android↔iOS 双向加解密金样互通与 BiometricPrompt 验收 |
+| 局域网聊天迁移 | `migration/ChatMigrationScreen.kt` | `migration_inspect_qr`/`resolve_qr`/`start`/`poll`/`cancel`/`accept_mobile` 与本机 IPv4 探测 | [ ] 真实局域网扫码导入聊天记录验证 |
+| 1:1 音视频通话 & PiP | `call/CallAudioEngine.kt`、`CallVideoEngine.kt`、`CallController.kt`、`CallScreen.kt`、`MainActivity.kt` | 16kHz 单声道 20ms PCM16 全双工（AEC/NS + 路由）、Camera2 + MediaCodec H.264/HEVC 编解码、全屏/悬浮球/Android 系统画中画 | [ ] 双真机语音/视频互通、蓝牙/听筒/扬声器切换、PiP 后台保活 |
+| 发现 & 我生态中心 | `discover/DiscoverEcosystemScreens.kt` | 发现（朋友圈、视频号、听一听、看一看、搜一搜、小程序、公众号、聊天迁移）、我（资料/二维码、微信状态、微信运动、卡包、支付服务、云收藏、设置） | [ ] 各 `mobile_feature` 在线响应字段与播放/互动联调 |
+| 小程序运行时 | `miniprogram/MiniProgramRuntime.kt`、`MiniProgramScreen.kt` | 最近使用/搜索/手动 AppID/内置示例、启动进度轮询、`shouldInterceptRequest` 拦截虚拟域加载 `miniprogram_asset`、`miniprogram_bridge` JSAPI 桥 | [ ] 内置示例与线上 wxapkg 真机运行与重连恢复 |
+| PiliPlus 页签 & 五栏壳 | `piliplus/PiliPlusApi.kt`、`PiliPlusTabScreen.kt`、`workspace/WorkspaceShell.kt`、`InboxScreen.kt`、`ChatScreen.kt`、`InboxController.kt` | 原生 Compose B 站客户端（推荐/热门/番剧/直播/搜索/我的、WBI 签名、扫码登录、弹幕播放、一键 `send_share` 分享到微信会话）；底部五栏对齐 **消息 / 通讯录 / 发现 / PiliPlus / 我** | [ ] `./gradlew assembleDebug`、B 站播放/扫码与微信卡片分享真机验证 |
+

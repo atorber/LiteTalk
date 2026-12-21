@@ -54,10 +54,23 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.agentwechat.litetalk.BuildConfig
+import dev.agentwechat.litetalk.CallPipHost
+import dev.agentwechat.litetalk.MainActivity
+import dev.agentwechat.litetalk.call.CallController
+import dev.agentwechat.litetalk.call.CallOverlayHost
 import dev.agentwechat.litetalk.contacts.ContactsScreen
+import dev.agentwechat.litetalk.discover.DiscoverTabScreen
+import dev.agentwechat.litetalk.discover.MeTabScreen
 import dev.agentwechat.litetalk.favorites.CloudFavoritesScreen
+import dev.agentwechat.litetalk.migration.ChatMigrationScreen
+import dev.agentwechat.litetalk.miniprogram.MiniProgramHostScreen
+import dev.agentwechat.litetalk.miniprogram.MiniProgramLaunchParams
 import dev.agentwechat.litetalk.moments.MomentsScreen
 import dev.agentwechat.litetalk.native.XmNative
+import dev.agentwechat.litetalk.payment.PaymentServicesScreen
+import dev.agentwechat.litetalk.piliplus.PiliPlusTabScreen
+import dev.agentwechat.litetalk.piliplus.WeChatShareTarget
+import dev.agentwechat.litetalk.privatechat.PrivateChatScreen
 import dev.agentwechat.litetalk.pyui.LocalPyAvatarLoader
 import dev.agentwechat.litetalk.pyui.PyEmptyState
 import dev.agentwechat.litetalk.pyui.PyGroupedCard
@@ -67,23 +80,35 @@ import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.PyUnreadBadge
 import dev.agentwechat.litetalk.settings.SettingsScreen
+import dev.agentwechat.litetalk.webview.WeChatWebScene
+import dev.agentwechat.litetalk.webview.WeChatWebViewerScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** 底部五栏：与 iOS `workspaceTabs` 的顺序和文案一致；消息栏显示未静音未读总数或免打扰圆点。 */
+/** 底部五栏：与 iOS 端对齐（消息 / 通讯录 / 发现 / PiliPlus / 我）；消息栏显示未静音未读总数或免打扰圆点。 */
 private enum class WorkspaceTab(val label: String, val icon: ImageVector) {
     Messages("消息", PyIcons.messages),
     Contacts("通讯录", PyIcons.contacts),
-    Moments("朋友圈", PyIcons.momentsAperture),
-    Favorites("收藏", PyIcons.favorites),
-    Settings("设置", PyIcons.settings),
+    Discover("发现", PyIcons.discover),
+    PiliPlus("PiliPlus", PyIcons.piliPlus),
+    Me("我", PyIcons.me),
 }
 
+private data class ActiveWebViewer(
+    val url: String,
+    val title: String?,
+    val scene: WeChatWebScene,
+    val friendUsername: String? = null,
+)
+
+private data class ActivePrivateChat(
+    val peerId: String,
+    val peerTitle: String,
+)
+
 /**
- * 登录后的唯一工作区壳：持有唯一的 [InboxController]，五个标签共享同一连接与账号。
- *
- * 前台 / 锁屏生命周期逻辑原先在 InboxScreen 中，现原样上提到这里。
+ * 登录后的唯一工作区壳：持有唯一的 [InboxController] 与 [CallController]，五个标签共享同一连接与账号。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -93,9 +118,31 @@ internal fun WorkspaceShell(
     onSwitchAccount: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val controller = remember(saved.account) { InboxController(context, saved) }
+    val callController = remember(saved.account, controller) {
+        CallController(
+            context = context.applicationContext,
+            scope = scope,
+            featureCall = controller::featureCall,
+            takeAudioPort = controller::takeCallAudio,
+            takeVideoPort = controller::takeCallVideo,
+            onSuspendForPip = controller::suspendForCallPip,
+        )
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var active by remember { mutableStateOf(false) }
+
+    DisposableEffect(callController) {
+        CallPipHost.shouldAutoEnterPip = { callController.shouldEnterPipOnUserLeave }
+        CallPipHost.onPipModeChanged = { inPip -> callController.onPictureInPictureChanged(inPip) }
+        onDispose {
+            CallPipHost.shouldAutoEnterPip = { false }
+            CallPipHost.onPipModeChanged = {}
+            callController.close()
+        }
+    }
+
     DisposableEffect(controller, lifecycle) {
         val keyguard = context.getSystemService(KeyguardManager::class.java)
         fun updateForeground() {
@@ -132,6 +179,12 @@ internal fun WorkspaceShell(
 
     var tab by remember(saved.account) { mutableStateOf(WorkspaceTab.Messages) }
     var unreadJumpTick by remember(saved.account) { mutableStateOf(0) }
+    var activeWebViewer by remember(saved.account) { mutableStateOf<ActiveWebViewer?>(null) }
+    var activeMiniProgram by remember(saved.account) { mutableStateOf<MiniProgramLaunchParams?>(null) }
+    var activePrivateChat by remember(saved.account) { mutableStateOf<ActivePrivateChat?>(null) }
+    var showMigration by remember(saved.account) { mutableStateOf(false) }
+    var showPaymentServices by remember(saved.account) { mutableStateOf(false) }
+
     val state = controller.state
     val colors = PyTheme.colors
     val avatarLoader = remember(saved.account, controller) {
@@ -140,8 +193,6 @@ internal fun WorkspaceShell(
     SideEffect {
         avatarLoader.epoch = controller.connectionLease
     }
-    // 聊天页保留标签栏（iOS 未隐藏），但键盘弹出时让内容区延伸到窗口底部，
-    // 使 ChatScreen 的 imePadding() 恰好把输入条顶到键盘上沿（不额外留出标签栏高度）。
     val chatting = tab == WorkspaceTab.Messages && controller.selectedThread != null
     val imeVisible = WindowInsets.ime.asPaddingValues().calculateBottomPadding() > 0.dp
     val unmutedUnreadTotal = controller.threads.sumOf { thread ->
@@ -152,113 +203,255 @@ internal fun WorkspaceShell(
         val muted = controller.threadPreference(thread.id)?.effectiveMuted == true
         muted && thread.unreadCount > 0
     }
+    val hasModalOverlay = activeWebViewer != null ||
+        activeMiniProgram != null ||
+        activePrivateChat != null ||
+        showMigration ||
+        showPaymentServices
 
-    // 非消息标签根页面按系统返回键：先切回「消息」标签（符合安卓导航直觉）。
-    // 消息标签根页面不拦截返回键，交还系统退到桌面。
-    BackHandler(enabled = tab != WorkspaceTab.Messages) { tab = WorkspaceTab.Messages }
+    BackHandler(enabled = !hasModalOverlay && tab != WorkspaceTab.Messages) {
+        tab = WorkspaceTab.Messages
+    }
 
     CompositionLocalProvider(LocalPyAvatarLoader provides avatarLoader) {
-        Scaffold(
-        modifier = modifier.fillMaxSize(),
-        containerColor = colors.groupedBackground,
-        bottomBar = {
-            if (!(chatting && imeVisible)) {
-                WorkspaceBottomBar(
-                    selected = tab,
-                    messagesUnreadCount = unmutedUnreadTotal,
-                    messagesMutedDot = unmutedUnreadTotal == 0 && hasMutedUnread,
-                    onSelect = { next ->
-                        if (next != tab) {
-                            tab = next
-                        } else if (next == WorkspaceTab.Messages && controller.selectedThread != null) {
-                            // 再点一次当前"消息"标签 = 回到消息列表（iOS 再点当前 tab 回到根页的行为）。
-                            controller.closeThread()
-                        } else if (next == WorkspaceTab.Messages) {
-                            // 在消息列表根页再点一次「消息」标签 = 跳到下一条未读会话（微信/飞书效率交互）。
-                            unreadJumpTick++
-                        }
-                    },
-                )
-            }
-        },
-    ) { inner ->
-        Box(Modifier.fillMaxSize().padding(inner).consumeWindowInsets(inner)) {
-            when (tab) {
-                WorkspaceTab.Messages -> InboxScreen(
-                    saved = saved,
-                    controller = controller,
-                    active = active,
-                    modifier = Modifier.fillMaxSize(),
-                    onSwitchAccount = onSwitchAccount,
-                    unreadJumpTick = unreadJumpTick,
-                )
-                WorkspaceTab.Contacts -> key(saved.account, controller.connectionLease) {
-                    ContactsScreen(
-                        account = saved.account,
-                        call = controller::featureCall,
-                        onBack = null, // 标签根页面：不显示返回、不注册返回
-                        onOpenThread = { id ->
-                            controller.openThread(id)
-                            tab = WorkspaceTab.Messages
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                WorkspaceTab.Moments -> if (state is InboxState.Connected) {
-                    key(saved.account, controller.connectionLease) {
-                        MomentsScreen(
-                            account = saved.account,
-                            call = controller::featureCall,
-                            onBack = null, // 标签根页面：不显示返回、不注册返回
-                            modifier = Modifier.fillMaxSize(),
+        Box(modifier = modifier.fillMaxSize()) {
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                containerColor = colors.groupedBackground,
+                bottomBar = {
+                    if (!(chatting && imeVisible) && !callController.inPipMode) {
+                        WorkspaceBottomBar(
+                            selected = tab,
+                            messagesUnreadCount = unmutedUnreadTotal,
+                            messagesMutedDot = unmutedUnreadTotal == 0 && hasMutedUnread,
+                            onSelect = { next ->
+                                if (next != tab) {
+                                    tab = next
+                                } else if (next == WorkspaceTab.Messages && controller.selectedThread != null) {
+                                    controller.closeThread()
+                                } else if (next == WorkspaceTab.Messages) {
+                                    unreadJumpTick++
+                                }
+                            },
                         )
                     }
-                } else {
-                    LockedTab(
-                        icon = PyIcons.moments,
-                        // 已授权但连接只是被系统暂停时，不能再说“需要授权连接”。
-                        title = if (state is InboxState.Paused) "连接已暂停" else "朋友圈需要授权连接",
-                        description = if (state is InboxState.Paused) "回到消息标签点『立即恢复』即可继续。" else "连接当前账号后，才能查看朋友圈。",
-                    )
-                }
-                WorkspaceTab.Favorites -> if (state is InboxState.Connected) {
-                    key(saved.account, controller.connectionLease) {
-                        CloudFavoritesScreen(
-                            account = saved.account,
-                            call = controller::featureCall,
-                            onBack = null, // 标签根页面：不显示返回、不注册返回
+                },
+            ) { inner ->
+                Box(Modifier.fillMaxSize().padding(inner).consumeWindowInsets(inner)) {
+                    when (tab) {
+                        WorkspaceTab.Messages -> InboxScreen(
+                            saved = saved,
+                            controller = controller,
+                            active = active,
                             modifier = Modifier.fillMaxSize(),
+                            onSwitchAccount = onSwitchAccount,
+                            unreadJumpTick = unreadJumpTick,
+                            onStartCall = { peerId, peerName, video ->
+                                callController.startOutgoingCall(peerId, peerName, video)
+                            },
+                            onOpenPrivateChat = { peerId, peerTitle ->
+                                activePrivateChat = ActivePrivateChat(peerId, peerTitle)
+                            },
+                            onOpenWebUrl = { url, title, isGroup ->
+                                activeWebViewer = ActiveWebViewer(
+                                    url = url,
+                                    title = title,
+                                    scene = if (isGroup) WeChatWebScene.GROUP_CHAT else WeChatWebScene.DIRECT_CHAT,
+                                )
+                            },
+                            onOpenMiniProgram = { appId, pagePath, title, webUrl, peerId ->
+                                activeMiniProgram = MiniProgramLaunchParams(
+                                    appId = appId,
+                                    pagePath = pagePath,
+                                    title = title,
+                                    webUrl = webUrl,
+                                    scene = if (peerId.endsWith("@chatroom")) 1008 else 1007,
+                                    chatPeerId = peerId,
+                                )
+                            },
                         )
-                    }
-                } else {
-                    LockedTab(
-                        icon = PyIcons.favorites,
-                        // 已授权但连接只是被系统暂停时，不能再说“需要授权账号”。
-                        title = if (state is InboxState.Paused) "连接已暂停" else "收藏需要授权账号",
-                        description = if (state is InboxState.Paused) "回到消息标签点『立即恢复』即可继续。" else "连接当前账号后，才能查看云收藏。",
-                    )
-                }
-                WorkspaceTab.Settings -> SettingsScreen(
-                    onBack = null, // 标签根页面：不显示返回、不注册返回
-                    modifier = Modifier.fillMaxSize(),
-                    onSelectAccount = { onSwitchAccount() },
-                    // 自动下载阈值按账号存；多账号时必须显式给出当前账号，否则设置页会隐藏该分组。
-                    account = saved.account,
-                    // 开发者自检放进设置页自身滚动流末尾，且仅 Debug 包展示，避免钉死在底部或嵌套滚动。
-                    footer = if (BuildConfig.DEBUG) {
-                        {
-                            DeveloperSelfCheck(
-                                modifier = Modifier.fillMaxWidth(),
-                                edgePadding = 0.dp,
+                        WorkspaceTab.Contacts -> key(saved.account, controller.connectionLease) {
+                            ContactsScreen(
+                                account = saved.account,
+                                call = controller::featureCall,
+                                onBack = null,
+                                onOpenThread = { id ->
+                                    controller.openThread(id)
+                                    tab = WorkspaceTab.Messages
+                                },
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
-                    } else {
-                        null
+                        WorkspaceTab.Discover -> DiscoverTabScreen(
+                            featureCall = controller::featureCall,
+                            momentsContent = { onBack ->
+                                if (state is InboxState.Connected) {
+                                    key(saved.account, controller.connectionLease) {
+                                        MomentsScreen(
+                                            account = saved.account,
+                                            call = controller::featureCall,
+                                            onBack = onBack,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
+                                } else {
+                                    LockedTab(
+                                        icon = PyIcons.moments,
+                                        title = if (state is InboxState.Paused) "连接已暂停" else "朋友圈需要授权连接",
+                                        description = if (state is InboxState.Paused) "回到消息标签点『立即恢复』即可继续。" else "连接当前账号后，才能查看朋友圈。",
+                                    )
+                                }
+                            },
+                            onOpenWebUrl = { url, title, scene ->
+                                activeWebViewer = ActiveWebViewer(url = url, title = title, scene = scene)
+                            },
+                            onLaunchMiniProgram = { params ->
+                                activeMiniProgram = params
+                            },
+                            onOpenMigration = {
+                                showMigration = true
+                            },
+                        )
+                        WorkspaceTab.PiliPlus -> PiliPlusTabScreen(
+                            accountId = saved.account,
+                            shareTargets = remember(controller.threads) {
+                                controller.threads
+                                    .filter { it.id != saved.account }
+                                    .map { WeChatShareTarget(it.id, it.title) }
+                            },
+                            onShareToWeChat = { threadId, title, desc, url ->
+                                controller.sendShareCard(threadId, title, desc, url)
+                            },
+                            onOpenInWebView = { url, title ->
+                                activeWebViewer = ActiveWebViewer(
+                                    url = url,
+                                    title = title,
+                                    scene = WeChatWebScene.UNKNOWN,
+                                )
+                            },
+                        )
+                        WorkspaceTab.Me -> MeTabScreen(
+                            accountId = saved.account,
+                            accountDisplayName = saved.account,
+                            featureCall = controller::featureCall,
+                            favoritesContent = { onBack ->
+                                if (state is InboxState.Connected) {
+                                    key(saved.account, controller.connectionLease) {
+                                        CloudFavoritesScreen(
+                                            account = saved.account,
+                                            call = controller::featureCall,
+                                            onBack = onBack,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
+                                } else {
+                                    LockedTab(
+                                        icon = PyIcons.favorites,
+                                        title = if (state is InboxState.Paused) "连接已暂停" else "收藏需要授权账号",
+                                        description = if (state is InboxState.Paused) "回到消息标签点『立即恢复』即可继续。" else "连接当前账号后，才能查看云收藏。",
+                                    )
+                                }
+                            },
+                            settingsContent = { onBack ->
+                                SettingsScreen(
+                                    onBack = onBack,
+                                    modifier = Modifier.fillMaxSize(),
+                                    onSelectAccount = { onSwitchAccount() },
+                                    account = saved.account,
+                                    footer = if (BuildConfig.DEBUG) {
+                                        {
+                                            DeveloperSelfCheck(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                edgePadding = 0.dp,
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                )
+                            },
+                            onOpenPaymentServices = { showPaymentServices = true },
+                            onOpenMigration = { showMigration = true },
+                        )
+                    }
+                }
+            }
+
+            // Full-screen authenticated WeChat WebView overlay
+            activeWebViewer?.let { viewer ->
+                WeChatWebViewerScreen(
+                    url = viewer.url,
+                    account = saved.account,
+                    scene = viewer.scene,
+                    call = controller::featureCall,
+                    onClose = { activeWebViewer = null },
+                    initialTitle = viewer.title,
+                    friendUsername = viewer.friendUsername,
+                    onLaunchMiniProgram = { appId, path ->
+                        activeWebViewer = null
+                        activeMiniProgram = MiniProgramLaunchParams(
+                            appId = appId,
+                            pagePath = path,
+                            scene = 1001,
+                        )
                     },
                 )
             }
+
+            // Full-screen MiniProgram runtime overlay
+            activeMiniProgram?.let { mpParams ->
+                MiniProgramHostScreen(
+                    params = mpParams,
+                    accountUsername = saved.account,
+                    accountDisplayName = saved.account,
+                    featureCall = controller::featureCall,
+                    forwardedCall = controller::featureCallForwarded,
+                    onOpenFallbackWebUrl = { url, title ->
+                        activeWebViewer = ActiveWebViewer(url = url, title = title, scene = WeChatWebScene.UNKNOWN)
+                    },
+                    onClose = { activeMiniProgram = null },
+                )
+            }
+
+            // End-to-End Encrypted Private Chat overlay
+            activePrivateChat?.let { priv ->
+                PrivateChatScreen(
+                    account = saved.account,
+                    peer = priv.peerId,
+                    peerTitle = priv.peerTitle,
+                    onSendPlainTextEnvelope = { cardOrEnvelope ->
+                        controller.openThread(priv.peerId)
+                        controller.sendText(cardOrEnvelope)
+                    },
+                    onBack = { activePrivateChat = null },
+                )
+            }
+
+            // LAN Chat Migration Receiver overlay
+            if (showMigration) {
+                ChatMigrationScreen(
+                    account = saved.account,
+                    call = controller::featureCall,
+                    onBack = { showMigration = false },
+                )
+            }
+
+            // Payment Services (WCPaySign / Invoices / Receipt Addresses) overlay
+            if (showPaymentServices) {
+                PaymentServicesScreen(
+                    call = controller::featureCall,
+                    onBack = { showPaymentServices = false },
+                )
+            }
+
+            // 1:1 Audio & Video Call overlay / PiP view / Floating minimized pill
+            CallOverlayHost(
+                controller = callController,
+                onRequestEnterPip = {
+                    (context as? MainActivity)?.enterCallPictureInPicture()
+                },
+            )
         }
-    }
     }
 }
 

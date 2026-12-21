@@ -12,7 +12,7 @@ if(NOT RUST_LIB_DIR OR NOT EXISTS "${RUST_STATICLIB}")
     "Run ./gradlew cargoBuild (or assembleDebug, which depends on it).")
 endif()
 
-add_library(xiaomei SHARED jni_bridge.c media_bridge.c)
+add_library(xiaomei SHARED jni_bridge.c media_bridge.c call_bridge.c)
 
 # dl and m are required by the Rust standard library; log keeps Android-side
 # diagnostics available to the JNI layer.

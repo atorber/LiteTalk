@@ -74,6 +74,73 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         }
     }
 
+    /** Large-payload forwarded session call (e.g. MiniProgram assets / JSAPI bridge). */
+    suspend fun callForwarded(request: JSONObject): JSONObject {
+        val bytes = request.toString().toByteArray(Charsets.UTF_8)
+        require(bytes.size <= 4 * 1024 * 1024) { "Forwarded request too large" }
+        return withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = CallNative.sessionCallForwarded(handle, bytes)
+                    ?: error("Native forwarded call returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+    }
+
+    internal suspend fun takeCallAudio(generation: Long, callId: String): CallNative.AudioPort? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val raw = CallNative.takeCallAudio(handle, generation, callId.toByteArray(Charsets.UTF_8))
+                if (raw == 0L) null else CallNative.AudioPort(raw)
+            }
+        }
+
+    internal suspend fun takeCallVideo(generation: Long, callId: String): CallNative.VideoPort? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val raw = CallNative.takeCallVideo(handle, generation, callId.toByteArray(Charsets.UTF_8))
+                if (raw == 0L) null else CallNative.VideoPort(raw)
+            }
+        }
+
+    internal fun suspendForCallPip(generation: Long, callId: String): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        CallNative.suspendForCallPip(handle, generation, callId.toByteArray(Charsets.UTF_8))
+    }
+
+    internal suspend fun takeMiniProgram(sessionId: String): CallNative.MiniProgramPackageHandle? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                if (handle == 0L) return@read null
+                val raw = CallNative.takeMiniProgram(handle, sessionId.toByteArray(Charsets.UTF_8))
+                if (raw == 0L) null else CallNative.MiniProgramPackageHandle(raw)
+            }
+        }
+
+    internal suspend fun restoreMiniProgram(
+        generation: Long,
+        pkg: CallNative.MiniProgramPackageHandle,
+    ): Int = withContext(Dispatchers.IO) {
+        lifetime.read {
+            if (closed.get() || handle == 0L) return@read 0
+            val pkgPtr = pkg.raw.get()
+            if (pkgPtr == 0L) return@read 2
+            CallNative.restoreMiniProgram(handle, generation, pkgPtr)
+        }
+    }
+
+    internal suspend fun openVideoStream(control: ByteArray): CallNative.VideoStreamHandle? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val raw = CallNative.videoStreamOpen(handle, control)
+                if (raw == 0L) null else CallNative.VideoStreamHandle(raw)
+            }
+        }
+
     /**
      * A blocking JNI call cannot be interrupted by coroutine cancellation, so
      * the deadline closes the session, which revokes the in-flight native call.

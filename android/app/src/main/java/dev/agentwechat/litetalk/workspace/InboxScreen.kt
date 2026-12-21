@@ -83,6 +83,10 @@ internal fun InboxScreen(
     modifier: Modifier = Modifier,
     onSwitchAccount: () -> Unit = {},
     unreadJumpTick: Int = 0,
+    onStartCall: ((peerId: String, peerName: String, video: Boolean) -> Unit)? = null,
+    onOpenPrivateChat: ((peerId: String, peerTitle: String) -> Unit)? = null,
+    onOpenWebUrl: ((url: String, title: String?, isGroup: Boolean) -> Unit)? = null,
+    onOpenMiniProgram: ((appId: String, pagePath: String?, title: String?, webUrl: String?, peerId: String) -> Unit)? = null,
 ) {
     var searching by remember(saved.account) { mutableStateOf(false) }
     var unreadOnly by rememberSaveable(saved.account) { mutableStateOf(false) }
@@ -182,9 +186,11 @@ internal fun InboxScreen(
                     }
                 }
             }
+            val threadTitle = controller.threads.firstOrNull { it.id == selected }?.title ?: selected
+            val isGroup = selected.endsWith("@chatroom") || selected.endsWith("@im.chatroom")
             ChatScreen(
                 threadId = selected,
-                title = controller.threads.firstOrNull { it.id == selected }?.title ?: selected,
+                title = threadTitle,
                 messages = controller.messages,
                 sending = controller.sending,
                 canSend = controller.canSend,
@@ -206,6 +212,13 @@ internal fun InboxScreen(
                 actionHost = actionHost,
                 typingEnabled = active,
                 senderNames = controller.senderNames,
+                onStartVoiceCall = onStartCall?.let { cb -> { cb(selected, threadTitle, false) } },
+                onStartVideoCall = onStartCall?.let { cb -> { cb(selected, threadTitle, true) } },
+                onOpenPrivateChat = onOpenPrivateChat?.let { cb -> { cb(selected, threadTitle) } },
+                onOpenWebUrl = onOpenWebUrl?.let { cb -> { url, title -> cb(url, title, isGroup) } },
+                onOpenMiniProgram = onOpenMiniProgram?.let { cb ->
+                    { appId, path, title, webUrl -> cb(appId, path, title, webUrl, selected) }
+                },
             )
         }
         forwardRequest?.let { request ->
