@@ -32,5 +32,5 @@ PRODUCT_BUNDLE_IDENTIFIER = dev.agentwechat.xiaomei
 MARKETING_VERSION = 0.1.0
 CURRENT_PROJECT_VERSION = 144
 CODE_SIGN_STYLE = Automatic
-OTHER_SWIFT_FLAGS = $(inherited) -Xfrontend -solver-expression-time-threshold=120
+OTHER_SWIFT_FLAGS = $(inherited) -Xfrontend -solver-expression-time-threshold=300 -Xfrontend -solver-memory-threshold=2147483648
 OTHER_LDFLAGS = $(inherited) "$(DERIVED_FILE_DIR)/libxiaomei_protocol_bridge.a" -lsqlite3 -framework Security -framework VideoToolbox -framework CoreMedia -framework CoreVideo

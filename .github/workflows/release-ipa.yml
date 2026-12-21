@@ -126,7 +126,7 @@ jobs:
             -derivedDataPath "$DERIVED" \
             ENABLE_USER_SCRIPT_SANDBOXING=NO \
             CODE_SIGNING_ALLOWED=NO \
-            OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -solver-expression-time-threshold=120' \
+            OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -solver-expression-time-threshold=300 -Xfrontend -solver-memory-threshold=2147483648' \
             build 2>&1 | tee "$LOG_FILE"
           XC_STATUS="${PIPESTATUS[0]}"
           set -e

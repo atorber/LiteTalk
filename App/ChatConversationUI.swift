@@ -2444,7 +2444,7 @@ private struct ConversationScreen: View {
         let items = cachedTimelineItems.isEmpty && !history.isEmpty
             ? groupedTimelineItems(rows: history, startIndex: timelineStart)
             : cachedTimelineItems
-        let timelineView = ConversationTimelineTableView(
+        let timelineCore = AnyView(ConversationTimelineTableView(
             chat: chat,
             store: store,
             native: native,
@@ -2525,7 +2525,8 @@ private struct ConversationScreen: View {
                 AnyView(imageGroupRow(groupID: groupID, messages: groupMessages, searchAnchor: anchor))
             }
         )
-        .background(ChatWallpaperStore.shared.wallpaperView(for: chat.id))
+        .background(ChatWallpaperStore.shared.wallpaperView(for: chat.id)))
+        let timelineStage1 = AnyView(timelineCore
         .onChange(of: history, initial: true) { _, nextHistory in
             let nextStart = store.usesIndexedHistory ? 0 : timeline.start(in: nextHistory)
             cachedTimelineItems = groupedTimelineItems(rows: nextHistory, startIndex: nextStart)
@@ -2613,7 +2614,8 @@ private struct ConversationScreen: View {
         }
         .onChange(of: scrollState.nearLatest) { _, near in
             if near { unreadWhileScrolledUp = 0 }
-        }
+        })
+        let timelineStage2 = AnyView(timelineStage1
         .overlay(alignment: .topTrailing) {
             if let target = entryJumpTarget, timeline.initialized, !readingSearchTarget {
                 HStack(spacing: 6) {
@@ -2686,7 +2688,8 @@ private struct ConversationScreen: View {
                     }
                 }
             }
-        }
+        })
+        let timelineStage3 = AnyView(timelineStage2
         .onAppear {
             if entryUnreadCount == 0 {
                 entryUnreadCount = store.unread(in: chat.id)
@@ -2736,7 +2739,8 @@ private struct ConversationScreen: View {
                 unavailableCloudFavorite = false
                 careModeSpeech.stop()
             }
-        }
+        })
+        let timelineView = AnyView(timelineStage3
         .navigationTitle(remoteTypingTitle ?? resolvedConversationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -2969,9 +2973,9 @@ private struct ConversationScreen: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { confirmReadSync = false; readBoundary = nil }
-        }
-        let timelineBase = AnyView(timelineView)
-        let baseView = AnyView(timelineBase.safeAreaInset(edge: .bottom) {
+        })
+        let timelineBase = timelineView
+        let insetBase = AnyView(timelineBase.safeAreaInset(edge: .bottom) {
             if canSend {
             VStack(alignment: .leading, spacing: 3) {
                 if let draft = store.attachmentDraft(in: chat.id) {
@@ -3211,7 +3215,8 @@ private struct ConversationScreen: View {
                     .padding(.horizontal)
                     .background(.thinMaterial)
             }
-        }
+        })
+        let baseView = AnyView(insetBase
         .task(id: selectedPhotos) { await preparePhotos(selectedPhotos, original: false) }
         .photosPicker(isPresented: $chooseOriginalPhoto, selection: $selectedOriginalPhotos,
                       maxSelectionCount: ReviewedPictureBatch.limit, selectionBehavior: .ordered,
@@ -3270,7 +3275,7 @@ private struct ConversationScreen: View {
             case .failure: fileError = AppLanguage.text("无法从「文件」读取附件。")
             }
         })
-        let midSheets = AnyView(baseView
+        let midSheets1 = AnyView(baseView
         .sheet(isPresented: $showAttachmentPaste) {
             VStack(alignment: .center, spacing: 14) {
                 Text("粘贴附件").font(.headline)
@@ -3360,7 +3365,8 @@ private struct ConversationScreen: View {
                     store: store
                 )
             }
-        }
+        })
+        let midSheets = AnyView(midSheets1
         .alert("发送联系人名片？", isPresented: $confirmSendContactCard, presenting: pendingContactCardTarget) { target in
             Button("发送") {
                 performSendContactCard(target)
@@ -3477,7 +3483,7 @@ private struct ConversationScreen: View {
                 }
             }
         })
-        let composerView = midSheets
+        let composerStage1 = AnyView(midSheets
         .sheet(item: $stickerPreview) { selection in
             StickerPreviewPanel(key: selection.key, store: store, workspace: native)
         }
@@ -3540,7 +3546,8 @@ private struct ConversationScreen: View {
             Button(AppLanguage.text("知道了"), role: .cancel) { imageGroupSaveNotice = nil }
         } message: {
             Text(imageGroupSaveNotice ?? "")
-        }
+        })
+        let composerView = AnyView(composerStage1
         .sheet(item: $filePreview) { selection in
             FileDownloadPanel(key: selection.key, store: store, workspace: native)
         }
@@ -3600,8 +3607,8 @@ private struct ConversationScreen: View {
             Button(AppLanguage.text("好"), role: .cancel) { remindNotice = nil }
         } message: {
             Text(remindNotice ?? "")
-        }
-        return conversationDialogs(for: AnyView(composerView))
+        })
+        return conversationDialogs(for: composerView)
     }
 
     private func conversationDialogs(for content: AnyView) -> AnyView {
