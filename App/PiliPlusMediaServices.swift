@@ -846,25 +846,26 @@ final class PiliLiveDanmakuSocket {
 
         receiveTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self,
-                      self.connectionToken == sessionToken,
-                      self.webSocketTask === task else {
+                guard self?.connectionToken == sessionToken,
+                      self?.webSocketTask === task else {
                     break
                 }
                 do {
                     let msg = try await task.receive()
                     guard !Task.isCancelled,
-                          let self,
-                          self.connectionToken == sessionToken,
-                          self.webSocketTask === task else {
+                          let strongSelf = self,
+                          strongSelf.connectionToken == sessionToken,
+                          strongSelf.webSocketTask === task else {
                         break
                     }
                     if case .data(let data) = msg {
-                        self.handleFrame(data)
+                        strongSelf.handleFrame(data)
                     }
                 } catch {
-                    if let self, self.connectionToken == sessionToken, self.webSocketTask === task {
-                        self.isConnected = false
+                    if let strongSelf = self,
+                       strongSelf.connectionToken == sessionToken,
+                       strongSelf.webSocketTask === task {
+                        strongSelf.isConnected = false
                     }
                     break
                 }
