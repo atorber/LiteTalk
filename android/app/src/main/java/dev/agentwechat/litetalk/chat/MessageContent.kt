@@ -38,6 +38,7 @@ import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 import dev.agentwechat.litetalk.i18n.tr
+import dev.agentwechat.litetalk.channels.ChannelsPlayback
 import dev.agentwechat.litetalk.richtext.RichMessageContentView
 
 /** Display-only projection. Opaque packets, keys, XML and thumbnail URLs never enter the UI. */
@@ -63,6 +64,7 @@ internal fun MessageContent(
     mediaInteractive: Boolean = false,
     onQuoteClick: (() -> Unit)? = null,
     onOpenForwardLink: ((String, String?) -> Unit)? = null,
+    onOpenChannels: ((ChatRow) -> Unit)? = null,
 ) {
     val content = remember(message.body, message.payload) { projectMessageContent(message) }
     val raw = remember(message.payload) { runCatching { JSONObject(message.payload) }.getOrElse { JSONObject() } }
@@ -75,6 +77,7 @@ internal fun MessageContent(
             mediaInteractive = mediaInteractive,
             onQuoteClick = onQuoteClick,
             onOpenForwardLink = onOpenForwardLink,
+            onOpenChannels = onOpenChannels,
         )
     }
     if (selectable) {
@@ -93,6 +96,7 @@ private fun MessageContentBody(
     mediaInteractive: Boolean,
     onQuoteClick: (() -> Unit)?,
     onOpenForwardLink: ((String, String?) -> Unit)?,
+    onOpenChannels: ((ChatRow) -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -185,7 +189,17 @@ private fun MessageContentBody(
                     "video", "channels" -> PyIcons.video
                     else -> PyIcons.link
                 }
-                StructuredCardContent(icon = icon, content = content, ink = ink)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    StructuredCardContent(icon = icon, content = content, ink = ink)
+                    if (onOpenChannels != null && ChannelsPlayback.hasPlayableLink(message.payload)) {
+                        Text(
+                            text = tr("播放视频号视频"),
+                            style = type.footnote.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.accent,
+                            modifier = Modifier.clickable { onOpenChannels(message) }.padding(vertical = 4.dp),
+                        )
+                    }
+                }
             }
             location != null -> StructuredCardContent(icon = PyIcons.location, content = content, ink = ink)
             contact != null -> StructuredCardContent(icon = PyIcons.contacts, content = content, ink = ink)

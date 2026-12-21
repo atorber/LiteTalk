@@ -41,6 +41,8 @@ import dev.agentwechat.litetalk.native.XmNative
 import dev.agentwechat.litetalk.native.MediaReader
 import dev.agentwechat.litetalk.native.MomentsMediaReader
 import dev.agentwechat.litetalk.native.MediaNative
+import dev.agentwechat.litetalk.channels.ChannelsPlaybackReader
+import dev.agentwechat.litetalk.channels.ChannelsPlaybackTransport
 import dev.agentwechat.litetalk.native.MessageFileReader
 import dev.agentwechat.litetalk.native.FavoriteAssetReader
 import dev.agentwechat.litetalk.favorites.FavoriteAsset
@@ -967,6 +969,14 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         } ?: throw IllegalStateException(tr("当前无法读取朋友圈媒体"))
 
     internal fun momentsMediaTransport(): MomentsMediaTransport = MomentsMediaTransport { readMomentMedia(it) }
+
+    /** 视频号视频（M02）：把 channelsPacket 交给 Rust 现解析并下载，长度与摘要校验在 ChannelsPlaybackReader 里完成。 */
+    suspend fun readChannelsVideo(control: ByteArray): ChannelsPlaybackReader.Result =
+        withNativeLease { session, lease -> ChannelsPlaybackReader.read(session, control, app.cacheDir) }
+            ?: throw IllegalStateException(tr("当前无法下载视频号视频"))
+
+    internal fun channelsPlaybackTransport(): ChannelsPlaybackTransport =
+        ChannelsPlaybackTransport { readChannelsVideo(it) }
 
     /** 表情库写操作台账：每账号一份，随控制器存活；面板打开时复用这一份（已在首次创建时 load）。 */
     private val stickerLedger: StickerLibraryJournal by lazy {

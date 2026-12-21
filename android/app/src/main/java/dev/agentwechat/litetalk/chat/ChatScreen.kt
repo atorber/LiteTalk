@@ -103,6 +103,9 @@ import dev.agentwechat.litetalk.workspace.conversationPeerFamily
 import dev.agentwechat.litetalk.stickers.StickerHost
 import dev.agentwechat.litetalk.stickers.StickerLibraryJournal
 import dev.agentwechat.litetalk.stickers.StickerPanel
+import dev.agentwechat.litetalk.channels.ChannelsPlayback
+import dev.agentwechat.litetalk.channels.ChannelsPlaybackPanel
+import dev.agentwechat.litetalk.channels.ChannelsPlaybackTransport
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -189,6 +192,8 @@ internal fun ChatScreen(
     onSendComposerPlan: (suspend (ComposerSendPlan) -> ComposerBatchResult)? = null,
     /** 群聊 @ 提及发送通道（MentionRules.planSend 生成的正文 + 成员 ID 列表 + @所有人）。 */
     onSendMentions: ((String, List<String>, Boolean) -> Unit)? = null,
+    /** 视频号视频播放通道（ChannelsPlaybackTransport）；缺省时视频号卡片不显示播放入口。 */
+    channelsTransport: ChannelsPlaybackTransport? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -298,6 +303,7 @@ internal fun ChatScreen(
     var groupManagementOpen by remember(threadId) { mutableStateOf(false) }
     var privateModeConfirm by remember(threadId) { mutableStateOf(false) }
     var stickerOpen by remember(threadId) { mutableStateOf(false) }
+    var channelSource by remember(threadId) { mutableStateOf<ChannelsPlayback.Source?>(null) }
     var paymentRowID by remember(threadId) { mutableStateOf<String?>(null) }
     LaunchedEffect(notice) {
         val text = notice ?: return@LaunchedEffect
@@ -494,6 +500,20 @@ internal fun ChatScreen(
             host = sticker,
             journal = journal,
             onClose = { stickerOpen = false },
+            modifier = modifier,
+        )
+        return
+    }
+
+    // 视频号视频播放器独占整页；从视频号卡片的播放入口打开，离开即删除暂存文件。
+    val channel = channelSource
+    val channels = channelsTransport
+    if (channel != null && channels != null) {
+        ChannelsPlaybackPanel(
+            title = tr("视频号视频"),
+            source = channel,
+            transport = channels,
+            onBack = { channelSource = null },
             modifier = modifier,
         )
         return
@@ -705,6 +725,15 @@ internal fun ChatScreen(
                                                 previewID = null
                                                 fileID = null
                                                 onOpenLink.invoke(url, title)
+                                            }
+                                        } else null,
+                                        onOpenChannels = if (!selecting && channelsTransport != null) {
+                                            { row ->
+                                                val source = ChannelsPlayback.sourceForRow(
+                                                    row.payload, threadId, MessageActionRules.serverID(row),
+                                                )
+                                                if (source != null) channelSource = source
+                                                else notice = tr("视频号视频信息不完整，无法播放")
                                             }
                                         } else null,
                                         swipeToQuoteEnabled = canQuickQuote,
@@ -1523,6 +1552,7 @@ private fun MessageBubble(
     mediaInteractive: Boolean = false,
     onQuoteClick: (() -> Unit)? = null,
     onOpenForwardLink: ((String, String?) -> Unit)? = null,
+    onOpenChannels: ((ChatRow) -> Unit)? = null,
     swipeToQuoteEnabled: Boolean = false,
     onSwipeToQuote: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
@@ -1655,6 +1685,7 @@ private fun MessageBubble(
                         mediaInteractive = mediaInteractive,
                         onQuoteClick = onQuoteClick,
                         onOpenForwardLink = onOpenForwardLink,
+                        onOpenChannels = onOpenChannels,
                     )
                 }
                 val delivery = message.delivery?.takeIf { message.outgoing && it.isNotBlank() }

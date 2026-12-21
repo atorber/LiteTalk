@@ -32,6 +32,7 @@ extern XMNativeReply xm_session_fetch_favorite_into(const XMNativeSession *, con
 // Prepared Moments jobs stay usable for one invocation only; this legacy wrapper
 // prepares on the caller thread and consumes the slot immediately.
 extern XMNativeReply xm_session_fetch_moments_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
+extern XMNativeReply xm_session_fetch_channels_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
 
 #define MEDIA_JNI(ret, name) JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_MediaNative_##name
 #define MEDIA_CONTROL_MAX (2 * 1024 * 1024)
@@ -219,6 +220,26 @@ MEDIA_JNI(jbyteArray, fetchMomentsInto)(JNIEnv *env, jclass cls, jlong session,
     XMFileTransfer *signal = bytes != NULL ? media_acquire(transfer) : NULL;
     if (signal == NULL) { free(bytes); close(copy); return NULL; }
     XMNativeReply reply = xm_session_fetch_moments_into(
+        (const XMNativeSession *)(intptr_t)session, bytes, len, copy, signal);
+    free(bytes);
+    close(copy);
+    media_release(transfer);
+    return media_reply(env, reply, 4096);
+}
+// Channels video: control is {thread, server_id, packet} (base64). Rust resolves
+// the signed URL from the account's message snapshot; the reply is a verifiedFile
+// receipt (byteCount, sha256) or an error envelope. Never returns the file itself.
+MEDIA_JNI(jbyteArray, fetchChannelsInto)(JNIEnv *env, jclass cls, jlong session,
+    jbyteArray control, jint fd, jlong transfer) {
+    (void)cls;
+    if (session == 0) return NULL;
+    int copy = media_destination(fd);
+    if (copy < 0) return NULL;
+    size_t len = 0;
+    uint8_t *bytes = media_control(env, control, &len);
+    XMFileTransfer *signal = bytes != NULL ? media_acquire(transfer) : NULL;
+    if (signal == NULL) { free(bytes); close(copy); return NULL; }
+    XMNativeReply reply = xm_session_fetch_channels_into(
         (const XMNativeSession *)(intptr_t)session, bytes, len, copy, signal);
     free(bytes);
     close(copy);

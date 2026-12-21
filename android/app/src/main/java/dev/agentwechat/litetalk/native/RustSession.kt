@@ -176,6 +176,19 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         }
     }
 
+    /**
+     * 视频号视频下载：control = {thread, server_id, packet}；回执是 verifiedFile 或 problem。
+     * 上限 512 MiB，由 Rust 侧校验容器与字节数。
+     */
+    internal suspend fun fetchChannelsInto(
+        control: ByteArray, fd: Int, transfer: MediaNative.Transfer
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            MediaNative.fetchChannelsInto(handle, control, fd, transfer.id)
+        }
+    }
+
     /** 云笔记新建/编辑（favorite_notes::Request）；fds 为空表示纯文字笔记。 */
     internal suspend fun favoriteUpload(
         request: ByteArray, fds: IntArray?, transfer: Long, timeoutMillis: Long = 180_000

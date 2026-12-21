@@ -31,8 +31,8 @@ import java.util.concurrent.atomic.AtomicLong
  * to this transfer and observed at Rust checkpoints; close does not join it.
  * Moments media is exposed through [fetchMomentsInto] only as the legacy synchronous
  * prepare-and-run wrapper: Rust resolves the source from the authenticated post snapshot,
- * so the control carries no URLs or keys. Channels, stickers and media sending remain
- * outside this ABI.
+ * so the control carries no URLs or keys. Channels video is exposed through
+ * [fetchChannelsInto]; stickers and media sending remain outside this ABI.
  */
 internal object MediaNative {
     init { System.loadLibrary("xiaomei") }
@@ -108,6 +108,14 @@ internal object MediaNative {
      * JPEG stills, so a tile never receives a full-size original.
      */
     @JvmStatic external fun fetchMomentsInto(
+        session: Long, control: ByteArray, fd: Int, transfer: Long
+    ): ByteArray?
+
+    /**
+     * 视频号视频：control = {thread, server_id, packet}；回执是 verifiedFile 或 problem。
+     * 签名地址与解密密钥只在 Rust 侧，控制面不携带 URL。
+     */
+    @JvmStatic external fun fetchChannelsInto(
         session: Long, control: ByteArray, fd: Int, transfer: Long
     ): ByteArray?
 

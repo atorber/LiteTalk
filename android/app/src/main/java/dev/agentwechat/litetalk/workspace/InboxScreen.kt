@@ -283,6 +283,7 @@ internal fun InboxScreen(
                 onSendVoice = controller::sendVoice,
                 onSendComposerPlan = controller::sendComposerPlan,
                 onSendMentions = controller::sendTextWithMentions,
+                channelsTransport = controller.channelsPlaybackTransport(),
                 stickerHost = stickerHost,
                 stickerJournal = controller.stickerJournal(),
                 paymentHost = controller.paymentHost(),
