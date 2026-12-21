@@ -16,6 +16,17 @@
 | **110** | 当 iOS 仍允许后台运行时，原长连接恢复按服务端间隔发送业务心跳。 | 有新消息提示再拉取，不增加短链轮询，后台掉线也不重连。iOS 挂起应用后不保证继续收信。 |
 | **109** | 聊天设置可切换普通／私密模式，支持通过 Face ID 销毁本机私密会话。 | 销毁会清除这台 iPhone 上该会话的私密数据与配对凭据，并切回普通模式；不会删除对方的副本。 |
 
+### Build 144（2026-12-21）详细变更
+
+- **全仓内存泄露与 Jetsam OOM 深度治理：**
+  - 新增 `BoundedRemoteImageFetcher`（流式字节上限 + `ImageIO` 缩略图下采样）、`MusicArtworkCache` 32 MiB 像素成本上限，以及 `XiaoeMeiShareExtension` 磁盘流式子采样与 36 MP 像素上限保护，避免大图触发扩展进程 120 MB Jetsam 强杀。
+  - 在 Rust `protocol-bridge` 与 `wechat-ext-miniprogram` 将无界响应体读取统一改为分块限长读取，对 WebP 转码强制施加 `image::Limits`（`4096 × 4096` / `64 MiB`），并对局域网迁移语音及 `.wxapkg` 缓存读取施加字节上限与原子写失败临时文件清理。
+- **后台任务断言、网络会话与音视频/文件句柄回收：**
+  - 为 PiliPlus 后台视频下载补全单次幂等 `expirationHandler` 与任务世代令牌，后台配额到期时自动取消并保存为可 `Range` 续传的 `.paused` 状态，消除超时被 iOS `RunningBoard` 强杀进程的风险；修复 `FileHandle` 与旧 `URLSession` 泄露，收敛 DLNA 探测至私有局域网主机。
+  - 为小程序 HTTP 与 WebSocket 会话补全弱委托代理与 `invalidateAndCancel()` 析构销毁；配对本地视频安全作用域访问；为 `CallDeviceAudio`、`VoiceCapture`、`HearingAidController` 补全 `deinit` 音频/识别管线回收，消除 `CallCaptureConverter` 早退抛错裸指针泄露。
+- **异步取消竞态、多语种词条与 CI 自动发版：**
+  - 修复睡眠定时器世代隔离与 `Task.sleep` 取消误触发问题；为扫码、视频抽帧与微信运动 `HKStatisticsQuery` 补全单次幂等续体守卫；更新本地化词条目录，并新增 `.github/workflows/release-ipa.yml` 自动构建未签名 IPA 发布至 GitHub Releases。
+
 ### Build 143（2026-12-18）详细变更
 
 - **通话语音与 CallKit 修复：**

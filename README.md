@@ -16,6 +16,17 @@ English | [简体中文](README.zh-CN.md)
 | **110** | Restored the server-scheduled heartbeat on an existing connection while iOS still allows background execution. | The connection can keep receiving message hints without short-link polling. The app does not reconnect in the background, and delivery is not guaranteed after iOS suspends it. |
 | **109** | Added a chat settings shortcut for switching modes and Face ID–authorized removal of local private chat data. | Removal deletes this device's private chat data and pairing credentials, then returns the chat to Standard mode. It does not remove the other person's copy. |
 
+### Build 144 (2026-12-21) Detailed Changelog
+
+- **Memory Leak & Jetsam OOM Hardening:**
+  - Added `BoundedRemoteImageFetcher` (streaming byte caps + `ImageIO` thumbnail downsampling), bounded `MusicArtworkCache` (`countLimit = 256`, `32 MiB` pixel cost), and disk-backed `ImageIO` subsampling (`36 MP` cap) in `XiaoeMeiShareExtension` to stay well under the 120 MB extension Jetsam limit.
+  - Replaced unbounded HTTP response reads in Rust (`protocol-bridge` and `wechat-ext-miniprogram`) with chunk-bounded readers, enforced `image::Limits` (`4096 × 4096`, `64 MiB`) on WebP transcoding, bounded LAN migration voice & `.wxapkg` cache reads, and cleaned up temporary files on atomic-write failure.
+- **Background Assertions, Network Sessions & Audio/File Lifecycles:**
+  - Added an idempotent `expirationHandler` and per-job generation tokens to PiliPlus video downloads so background expiry pauses tasks cleanly for `Range` resume instead of triggering an iOS `RunningBoard` assertion kill; fixed `FileHandle` and `URLSession` teardown leaks and restricted DLNA discovery to private-LAN hosts.
+  - Added weak delegate proxies and `invalidateAndCancel()` teardown across Mini Program HTTP/WebSocket sessions, balanced security-scoped file access, added `deinit` audio/speech teardown to `CallDeviceAudio`, `VoiceCapture`, and `HearingAidController`, and eliminated the `CallCaptureConverter` early-throw raw pointer leak.
+- **Async Cancellation Races, Localization & CI Release Automation:**
+  - Fixed sleep-timer generation races and cancellation-unaware `Task.sleep` side effects, added single-resume continuation gates for QR scanning, video frame capture, and HealthKit step queries, updated localization string catalogs, and added `.github/workflows/release-ipa.yml` for automated unsigned IPA release builds.
+
 ### Build 143 (2026-12-18) Detailed Changelog
 
 - **Calls, Audio & CallKit:**
