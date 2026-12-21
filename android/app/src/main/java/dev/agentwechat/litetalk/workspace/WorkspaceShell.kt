@@ -58,6 +58,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.agentwechat.litetalk.BuildConfig
 import dev.agentwechat.litetalk.contacts.ContactsScreen
 import dev.agentwechat.litetalk.favorites.CloudFavoritesScreen
+import dev.agentwechat.litetalk.favorites.local.LocalFavoritesScreen
 import dev.agentwechat.litetalk.moments.MomentsPublishTransport
 import dev.agentwechat.litetalk.native.XmNative
 import dev.agentwechat.litetalk.notify.ReceiveService
@@ -281,6 +282,15 @@ internal fun WorkspaceShell(
                                     description = if (state is InboxState.Paused) tr("回到消息标签点『立即恢复』即可继续。") else tr("连接当前账号后，才能查看云收藏。"),
                                 )
                             }
+                        },
+                        localFavorites = { back ->
+                            LocalFavoritesScreen(
+                                account = saved.account,
+                                call = controller::featureCall,
+                                uploadNote = { request -> controller.uploadFavoriteNote(request) },
+                                onBack = back,
+                                modifier = Modifier.fillMaxSize(),
+                            )
                         },
                         settings = {
                             SettingsScreen(

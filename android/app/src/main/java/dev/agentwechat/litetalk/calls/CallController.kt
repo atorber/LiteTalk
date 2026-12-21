@@ -1,6 +1,8 @@
 package dev.agentwechat.litetalk.calls
 
+import android.content.Context
 import android.media.AudioManager
+import dev.agentwechat.litetalk.calls.video.CallVideoSession
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -25,6 +27,9 @@ internal interface CallHost {
 
     /** 取一次通话的音频端口；0 = 这一版通话没有可用端口。 */
     suspend fun takeAudio(id: String): Long
+
+    /** 取一次视频通话的解码/采集端口；0 = 这一版通话没有视频端口。 */
+    suspend fun takeVideo(id: String): Long
 }
 
 /** 通话界面状态（对齐 iOS VoiceCallDisplay 的可观察子集）。 */
@@ -60,6 +65,7 @@ internal class CallController(
     private val ledger: CallActionLedger,
     private val scope: CoroutineScope,
     private val audioManager: AudioManager? = null,
+    private val appContext: Context? = null,
     private val nowMillis: () -> Long = { System.currentTimeMillis() },
     private val nowSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
 ) {
@@ -77,6 +83,15 @@ internal class CallController(
     private var job: Job? = null
     private var epoch = 0L
     private var audio: CallAudioEngine? = null
+
+    /** 视频通话会话（Video 通话 READY 后创建，全部 teardown 路径先 close）。 */
+    var videoSession by mutableStateOf<CallVideoSession?>(null)
+        private set
+
+    private fun closeVideo() {
+        videoSession?.close()
+        videoSession = null
+    }
 
     /** 启动时把上次中断的未定通话标记为已知晓（只提示一次）。 */
     fun acknowledgeInterrupted(): String? {
@@ -251,6 +266,7 @@ internal class CallController(
         val id = current.id
         if (!current.endRequested) {
             call = current.copy(phase = CallPhase.ENDING, endRequested = true)
+            closeVideo()
             audio?.stop()
             ledger.recordTerminal(id, CallTerminalReceipt.END_REQUESTED)
         }
@@ -263,6 +279,7 @@ internal class CallController(
         val engine = audio ?: return
         if (!engine.setMuted(!current.muted)) return
         call = current.copy(muted = engine.isMuted)
+        videoSession?.updateMicrophone(!engine.isMuted)
     }
 
     fun toggleSpeaker() {
@@ -283,6 +300,7 @@ internal class CallController(
         epoch++
         job?.cancel()
         job = null
+        closeVideo()
         audio?.free()
         audio = null
         call = null
@@ -331,6 +349,7 @@ internal class CallController(
                 }
             } finally {
                 if (ticket == epoch && call?.id == id) {
+                    closeVideo()
                     audio?.free()
                     audio = null
                     call = null
@@ -477,17 +496,38 @@ internal class CallController(
                     } catch (_: Exception) {
                     }
                 }
+                val ready = call!!
+                val context = appContext
+                if (ready.video && context != null) {
+                    val videoPort = host.takeVideo(id)
+                    if (owns(ticket, id) && videoPort != 0L && call?.phase == CallPhase.READY) {
+                        val session = CallVideoSession(
+                            context = context,
+                            port = videoPort,
+                            conference = ready.conference,
+                            callTitle = ready.name,
+                            onNotice = { actionNotice = it },
+                        )
+                        session.start()
+                        session.updateMicrophone(!ready.muted)
+                        videoSession = session
+                    } else if (videoPort != 0L) {
+                        XmNative.callVideoFree(videoPort)
+                    }
+                }
             } else if (reply.phase == CallPhase.RINGING && phase == CallPhase.CONNECTING) {
                 call = call!!.copy(phase = CallPhase.RINGING)
             } else if (reply.phase == CallPhase.CONNECTING && phase == CallPhase.RINGING) {
                 call = call!!.copy(phase = CallPhase.CONNECTING)
             } else if (reply.phase == CallPhase.ENDING) {
+                closeVideo()
                 audio?.stop()
                 call = call!!.copy(phase = CallPhase.ENDING)
             }
             delay(POLL_INTERVAL_MILLIS)
         }
         if (owns(ticket, id)) {
+            closeVideo()
             audio?.stop()
             requestEnd(id)
         }
@@ -498,6 +538,7 @@ internal class CallController(
         if (current.id != id) return
         if (!current.endRequested) {
             call = current.copy(endRequested = true, phase = CallPhase.ENDING)
+            closeVideo()
             audio?.stop()
             ledger.recordTerminal(id, CallTerminalReceipt.END_REQUESTED)
         }

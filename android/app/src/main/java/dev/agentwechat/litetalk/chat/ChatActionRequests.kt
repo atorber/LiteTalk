@@ -902,6 +902,7 @@ internal class ChatActionHost(
     val account: String,
     val call: suspend (JSONObject) -> JSONObject,
     val sendQuote: ((String, QuoteTarget) -> Unit)? = null,
+    val sendQuoteMentions: ((String, QuoteTarget, List<String>, Boolean) -> Unit)? = null,
     val chooseForwardTarget: (suspend (List<ChatRow>, String) -> String?)? = null,
     val forwardEligible: ((String) -> Boolean)? = null,
     val sendTyping: ((String, Boolean) -> Unit)? = null,

@@ -25,6 +25,11 @@ import dev.agentwechat.litetalk.chat.MediaReady
 import dev.agentwechat.litetalk.chat.MediaSendControl
 import dev.agentwechat.litetalk.chat.MediaSendRequests
 import dev.agentwechat.litetalk.chat.MediaViewerItems
+import dev.agentwechat.litetalk.composer.ComposerBatchResult
+import dev.agentwechat.litetalk.composer.ComposerSendPlan
+import dev.agentwechat.litetalk.composer.ComposerSendStep
+import dev.agentwechat.litetalk.composer.ComposerStepKind
+import dev.agentwechat.litetalk.composer.runComposerBatch
 import dev.agentwechat.litetalk.login.installationID
 import dev.agentwechat.litetalk.moments.MomentsMedia
 import dev.agentwechat.litetalk.moments.MomentsInteractionsController
@@ -217,10 +222,18 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                     if (failure is CancellationException) throw failure
                     0L
                 } ?: 0L
+
+                override suspend fun takeVideo(id: String): Long = runCatching {
+                    withNativeLease { session, lease -> session.takeCallVideo(lease, id) }
+                }.getOrElse { failure ->
+                    if (failure is CancellationException) throw failure
+                    0L
+                } ?: 0L
             },
             ledger = callLedger,
             scope = scope,
             audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager,
+            appContext = app.applicationContext,
         ).also {
             callControllerRef = it
             it.acknowledgeInterrupted()
@@ -1462,11 +1475,18 @@ internal class InboxController(context: Context, private val saved: SavedAccount
 
     fun sendText(body: String) = submitText(body, null)
 
+    /** 群聊 @ 提及：body 为 MentionRules.planSend 生成的带 U+2005 前缀的文字，mentions 为成员 ID 列表。 */
+    fun sendTextWithMentions(body: String, mentions: List<String>, everyone: Boolean) =
+        submitText(body, null, mentions, everyone)
+
     /**
      * 引用回复：与 [sendText] 共用同一条出站队列与回执规则（不重放、不猜回执），
      * 只在 `send_text` 请求体上多一个 `quote` 对象（`session_ffi.rs` 的 `QuoteInput`）。
      */
     fun sendQuote(body: String, quote: QuoteTarget) = submitText(body, quote)
+
+    fun sendQuoteWithMentions(body: String, quote: QuoteTarget, mentions: List<String>, everyone: Boolean) =
+        submitText(body, quote, mentions, everyone)
 
     /**
      * 1:1「正在输入」指示（`send_typing`，见 session_ffi.rs）：best-effort，绝不阻塞输入与发送。
@@ -1486,7 +1506,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         }
     }
 
-    private fun submitText(body: String, quote: QuoteTarget?) {
+    private fun submitText(body: String, quote: QuoteTarget?, mentions: List<String> = emptyList(), everyone: Boolean = false) {
         val thread = selectedThread ?: return
         val session = owner ?: return
         if (!foreground || !canSend || sending) return
@@ -1506,7 +1526,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val command = request("send_text").put("operation", operationID).put("account", saved.account)
             .put("recipient", thread).put("confirmed_recipient", thread).put("body", body)
             .put("client_id", clientID).put("created_at", createdAt)
-            .put("mentions", JSONArray()).put("mention_everyone", false)
+            .put("mentions", JSONArray(mentions)).put("mention_everyone", everyone)
         if (quote != null) command.put("quote", ChatRequests.quoteObject(quote))
         sending = true
         notice = null
@@ -1546,6 +1566,150 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 sending = false
                 if (ticket == generation) publishLocal()
             }
+        }
+    }
+
+    // —— 多附件草稿（composer/）：与 sendText / submitMediaOperation 共用出站队列与回执规则。 ——
+
+    /**
+     * 把 [ComposerSendPlan] 逐项发送：文字先发，随后按草稿顺序发附件；
+     * 任一步非 accepted 立即停止（不重试、不跳步）。返回 [ComposerBatchResult]，
+     * 由 ChatScreen 把它交给 ComposerDraftState.applyBatchResult。
+     */
+    suspend fun sendComposerPlan(plan: ComposerSendPlan): ComposerBatchResult =
+        runComposerBatch(
+            plan = plan,
+            canContinue = { !disposed && foreground && state is InboxState.Connected && selectedThread == plan.recipient },
+            dispatch = { step -> dispatchComposerStep(plan.recipient, step) },
+        )
+
+    private suspend fun dispatchComposerStep(thread: String, step: ComposerSendStep): String? =
+        when (step.kind) {
+            ComposerStepKind.Text -> submitComposerText(thread, step)
+            ComposerStepKind.Picture -> {
+                val uri = Uri.parse(step.attachment?.uri ?: return "not_submitted")
+                when (val picture = ChatOutgoingMedia.preparePicture(app.contentResolver, uri)) {
+                    is MediaReady.Failed -> { notice = picture.reason; "not_submitted" }
+                    is MediaReady.Picture -> submitComposerMediaStep(thread, step) { session, control ->
+                        session.sendPicture(control, picture.jpeg)
+                    }
+                    else -> "not_submitted"
+                }
+            }
+            ComposerStepKind.File -> {
+                val uri = Uri.parse(step.attachment?.uri ?: return "not_submitted")
+                when (val attachment = ChatOutgoingMedia.prepareFile(app.contentResolver, uri)) {
+                    is MediaReady.Failed -> { notice = attachment.reason; "not_submitted" }
+                    is MediaReady.File -> submitComposerMediaStep(thread, step) { session, control ->
+                        session.sendFile(control, attachment.bytes)
+                    }
+                    else -> "not_submitted"
+                }
+            }
+            ComposerStepKind.Video -> {
+                val uri = Uri.parse(step.attachment?.uri ?: return "not_submitted")
+                when (val video = ChatOutgoingMedia.prepareVideo(app, uri)) {
+                    is MediaReady.Failed -> { notice = video.reason; "not_submitted" }
+                    is MediaReady.Video -> submitComposerMediaStep(thread, step) { session, control ->
+                        session.sendVideo(control, video.movie, video.poster)
+                    }
+                    else -> "not_submitted"
+                }
+            }
+        }
+
+    private suspend fun submitComposerText(thread: String, step: ComposerSendStep): String {
+        val session = owner ?: return "not_submitted"
+        val ticket = generation
+        var persisted = false
+        var submitted = false
+        try {
+            withContext(Dispatchers.IO) { store.enqueue(step.operationId, thread, step.clientId, step.createdAt, step.request) }
+            persisted = true
+            publishLocal()
+            return wire.withLock {
+                if (ticket != generation || !foreground || owner !== session ||
+                    !withContext(Dispatchers.IO) { store.canMessage(thread) }
+                ) {
+                    withContext(Dispatchers.IO) { store.settle(step.operationId, "not_submitted") }
+                    return@withLock "not_submitted"
+                }
+                if (!withContext(Dispatchers.IO) { store.begin(step.operationId) }) return@withLock "needs_review"
+                if (ticket != generation || !foreground || owner !== session) {
+                    withContext(NonCancellable + Dispatchers.IO) { store.settle(step.operationId, "not_submitted") }
+                    return@withLock "not_submitted"
+                }
+                submitted = true
+                val reply = session.call(step.request, 30_000)
+                val kind = reply.optString("kind")
+                val phase = if (kind in setOf("accepted", "rejected", "not_submitted")) kind else "needs_review"
+                withContext(NonCancellable + Dispatchers.IO) { store.settle(step.operationId, phase, reply) }
+                if (phase == "needs_review" && ticket == generation) notice = tr("发送结果待确认，请勿重复发送。")
+                phase
+            }
+        } catch (failure: Exception) {
+            if (persisted) withContext(NonCancellable + Dispatchers.IO) {
+                store.settle(step.operationId, if (submitted) "needs_review" else "not_submitted")
+            }
+            if (failure is CancellationException) throw failure
+            notice = if (submitted) tr("发送结果待确认，请勿重复发送。") else tr("消息尚未发送。")
+            return if (submitted) "needs_review" else "not_submitted"
+        }
+    }
+
+    private suspend fun submitComposerMediaStep(
+        thread: String,
+        step: ComposerSendStep,
+        submit: suspend (RustSession, ByteArray) -> ByteArray?,
+    ): String {
+        val controlBytes = step.request.toString().toByteArray(Charsets.UTF_8)
+        if (controlBytes.size > MediaSendRequests.MAX_CONTROL_BYTES) {
+            notice = tr("消息头过长，无法发送。")
+            return "not_submitted"
+        }
+        val payload = JSONObject(step.request.toString()).put("body", step.body)
+        var persisted = false
+        var submitted = false
+        try {
+            withContext(Dispatchers.IO) { store.enqueue(step.operationId, thread, step.clientId, step.createdAt, payload) }
+            persisted = true
+            publishLocal()
+            val outcome = withNativeLease { session, leaseTicket ->
+                if (leaseTicket != generation || !foreground || owner !== session ||
+                    !withContext(Dispatchers.IO) { store.canMessage(thread) }
+                ) {
+                    withContext(Dispatchers.IO) { store.settle(step.operationId, "not_submitted") }
+                    return@withNativeLease MediaSendOutcome.NOT_SUBMITTED
+                }
+                if (!withContext(Dispatchers.IO) { store.begin(step.operationId) }) {
+                    return@withNativeLease MediaSendOutcome.SKIPPED
+                }
+                submitted = true
+                val reply = submit(session, controlBytes)
+                val phase = MediaSendRequests.receiptPhase(reply)
+                val receipt = MediaSendRequests.receiptJson(reply)
+                withContext(NonCancellable + Dispatchers.IO) { store.settle(step.operationId, phase, receipt) }
+                MediaSendOutcome.forPhase(phase)
+            }
+            if (outcome == null) {
+                withContext(NonCancellable + Dispatchers.IO) { store.settle(step.operationId, "not_submitted") }
+                notice = tr("消息尚未发送。")
+                return "not_submitted"
+            }
+            return when (outcome) {
+                MediaSendOutcome.ACCEPTED -> "accepted"
+                MediaSendOutcome.REJECTED -> "rejected"
+                MediaSendOutcome.NEEDS_REVIEW -> { notice = tr("发送结果待确认，请勿重复发送。"); "needs_review" }
+                MediaSendOutcome.SKIPPED -> "needs_review"
+                else -> { notice = tr("消息尚未发送。"); "not_submitted" }
+            }
+        } catch (failure: Exception) {
+            if (persisted) withContext(NonCancellable + Dispatchers.IO) {
+                store.settle(step.operationId, if (submitted) "needs_review" else "not_submitted")
+            }
+            if (failure is CancellationException) throw failure
+            notice = if (submitted) tr("发送结果待确认，请勿重复发送。") else tr("消息尚未发送。")
+            return if (submitted) "needs_review" else "not_submitted"
         }
     }
 

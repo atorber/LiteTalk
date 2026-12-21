@@ -45,9 +45,11 @@ import dev.agentwechat.litetalk.pyui.PyLargeTitle
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.PyUnreadBadge
+import dev.agentwechat.litetalk.radar.RadarFriendsPanel
 import dev.agentwechat.litetalk.scanner.QrScanResult
 import dev.agentwechat.litetalk.scanner.QrScannerScreen
 import dev.agentwechat.litetalk.search.GlobalSearchPanel
+import dev.agentwechat.litetalk.topstory.TopStoryPanel
 import dev.agentwechat.litetalk.web.WebScene
 import dev.agentwechat.litetalk.web.WeChatWebScreen
 import org.json.JSONObject
@@ -67,6 +69,8 @@ internal enum class DiscoverPage {
     QrResult,
     Friend,
     MiniProgram,
+    Radar,
+    TopStory,
 }
 
 /** 标签根页里打开的应用内网页目标（发现页 / 我页共用）。 */
@@ -318,6 +322,14 @@ internal fun DiscoverTab(
             }
             page = DiscoverPage.Root
         }
+        DiscoverPage.Radar -> {
+            RadarFriendsPanel(account = account, call = call, onBack = { page = DiscoverPage.Root }, modifier = modifier)
+            return
+        }
+        DiscoverPage.TopStory -> {
+            TopStoryPanel(account = account, call = call, onBack = { page = DiscoverPage.Root }, modifier = modifier)
+            return
+        }
         DiscoverPage.Root -> Unit
     }
 
@@ -332,6 +344,8 @@ internal fun DiscoverTab(
             page = DiscoverPage.Official
         },
         onOpenMiniProgram = { page = DiscoverPage.MiniProgram },
+        onOpenRadar = { page = DiscoverPage.Radar },
+        onOpenTopStory = { page = DiscoverPage.TopStory },
         modifier = modifier,
     )
 }
@@ -345,6 +359,8 @@ private fun DiscoverRoot(
     onOpenSearch: () -> Unit,
     onOpenOfficial: () -> Unit,
     onOpenMiniProgram: () -> Unit,
+    onOpenRadar: () -> Unit,
+    onOpenTopStory: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = PyTheme.colors
@@ -371,6 +387,10 @@ private fun DiscoverRoot(
                 WorkspaceNavRow(title = tr("公众号与服务号"), icon = PyIcons.article, onClick = onOpenOfficial)
                 PyRowDivider()
                 WorkspaceNavRow(title = tr("小程序"), icon = PyIcons.widgets, onClick = onOpenMiniProgram)
+                PyRowDivider()
+                WorkspaceNavRow(title = tr("雷达加朋友"), icon = PyIcons.radar, onClick = onOpenRadar)
+                PyRowDivider()
+                WorkspaceNavRow(title = tr("看一看"), icon = PyIcons.topStory, onClick = onOpenTopStory)
             }
             if (!connected) {
                 Text(

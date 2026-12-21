@@ -82,6 +82,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import dev.agentwechat.litetalk.contacts.GroupManagementDialog
 import dev.agentwechat.litetalk.native.MediaReader
+import dev.agentwechat.litetalk.favorites.local.ChatRecordFavoriteDialog
 import dev.agentwechat.litetalk.native.MessageFileReader
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDim
@@ -109,6 +110,20 @@ import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import dev.agentwechat.litetalk.i18n.tr
+import dev.agentwechat.litetalk.composer.AttachmentComposer
+import dev.agentwechat.litetalk.composer.ComposerBatchResult
+import dev.agentwechat.litetalk.composer.ComposerBatchStop
+import dev.agentwechat.litetalk.composer.ComposerMediaQuote
+import dev.agentwechat.litetalk.composer.ComposerPlanResult
+import dev.agentwechat.litetalk.composer.ComposerSendPlan
+import dev.agentwechat.litetalk.composer.ComposerSendPlanner
+import dev.agentwechat.litetalk.composer.rememberComposerDraftState
+import dev.agentwechat.litetalk.native.XmNative
+import dev.agentwechat.litetalk.mentions.MemberPicker
+import dev.agentwechat.litetalk.mentions.MentionChips
+import dev.agentwechat.litetalk.mentions.MentionRoster
+import dev.agentwechat.litetalk.mentions.MentionRules
+import dev.agentwechat.litetalk.mentions.loadMentionCandidates
 
 internal data class ChatRow(
     val id: String,
@@ -166,6 +181,14 @@ internal fun ChatScreen(
     paymentHost: PaymentHost? = null,
     paymentJournal: PaymentJournal? = null,
     onOpenLink: ((url: String, title: String?) -> Unit)? = null,
+    /** 加号菜单的「发送位置」；宿主注入后才显示。 */
+    onSendLocation: (() -> Unit)? = null,
+    /** 加号菜单的「共享实时位置」；宿主注入后才显示。 */
+    onShareLiveLocation: (() -> Unit)? = null,
+    /** 多附件草稿的发送通道（由 InboxController.sendComposerPlan 提供）；缺省时不显示附件草稿区。 */
+    onSendComposerPlan: (suspend (ComposerSendPlan) -> ComposerBatchResult)? = null,
+    /** 群聊 @ 提及发送通道（MentionRules.planSend 生成的正文 + 成员 ID 列表 + @所有人）。 */
+    onSendMentions: ((String, List<String>, Boolean) -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -209,6 +232,11 @@ internal fun ChatScreen(
     // The controller owns the draft and clears it only after outbox enqueue succeeds.
     // A rejected send must leave the current text available for editing or retry.
     val draft = initialDraft
+    val composerState = rememberComposerDraftState(account = actionHost?.account.orEmpty(), threadId = threadId)
+    var mentionRoster by remember(threadId) { mutableStateOf<MentionRoster?>(null) }
+    var mentionChosen by remember(threadId) { mutableStateOf<List<String>>(emptyList()) }
+    var mentionEveryone by remember(threadId) { mutableStateOf(false) }
+    var mentionPickerOpen by remember(threadId) { mutableStateOf(false) }
     // A separate list state per conversation prevents one chat's scroll position leaking.
     val listState = androidx.compose.runtime.key(threadId) { rememberLazyListState() }
     val scope = rememberCoroutineScope()
@@ -239,6 +267,7 @@ internal fun ChatScreen(
 
     // 会话内多选：选中集只属于当前会话，切换会话或离开页面即清空（网页端 message-selection.ts）。
     var selection by remember(threadId) { mutableStateOf<MessageSelection?>(null) }
+    var chatRecordDialogOpen by remember(threadId) { mutableStateOf(false) }
     val selecting = selection != null
     // 待发引用（网页端 PendingQuote）：发送成功后清空，取消时丢弃。
     var pendingQuote by remember(threadId) { mutableStateOf<QuoteTarget?>(null) }
@@ -425,9 +454,8 @@ internal fun ChatScreen(
         selectedRows.all {
             MessageActionRules.canForward(it, threadId, actionHost.account, actionHost.forwardEligible).enabled
         }
-    val selectionCanFavorite = selectedRows.isNotEmpty() &&
-        actionHost != null &&
-        selectedRows.all { MessageActionRules.canFavorite(it, threadId).enabled }
+    // 多选收藏走本机聊天记录快照（任意可选消息都可收藏，不再逐条要求云收藏能力）。
+    val selectionCanFavorite = selectedRows.isNotEmpty() && actionHost != null
     val copyableSelected = selectedRows.filter { MessageActionRules.canCopy(it).enabled }
     val selectionCanCopy = copyableSelected.isNotEmpty()
     val haptic = LocalHapticFeedback.current
@@ -787,16 +815,7 @@ internal fun ChatScreen(
                 copyCount = copyableSelected.size,
                 onForward = { if (selectionCanForward) forwardRows(selectedRows) },
                 onFavorite = {
-                    val rows = selectedRows
-                    actionHost?.let { host ->
-                        if (selectionCanFavorite) {
-                            scope.launch {
-                                val outcomes = rows.map { runFavorite(host, threadId, it) }
-                                selection = null
-                                notice = favoriteSummary(outcomes)
-                            }
-                        }
-                    }
+                    if (selectionCanFavorite && selectedRows.isNotEmpty()) chatRecordDialogOpen = true
                 },
                 onCopy = {
                     val text = copyableSelected.map { it.body }
@@ -843,6 +862,50 @@ internal fun ChatScreen(
                         onVoice = onSendVoice?.let { { voicePermission.launch(android.Manifest.permission.RECORD_AUDIO) } },
                         onSticker = stickerHost?.let { { stickerOpen = true } },
                         onCall = onStartCall?.let { start -> { start(false) } },
+                        onLocation = onSendLocation,
+                        onLiveLocation = onShareLiveLocation,
+                        onMention = if (isGroupThread && actionHost != null && onSendMentions != null) {
+                            {
+                                scope.launch {
+                                    val loaded = loadMentionCandidates(actionHost.account, threadId, actionHost.call)
+                                    loaded.onSuccess { roster ->
+                                        mentionRoster = roster
+                                        mentionPickerOpen = true
+                                    }.onFailure {
+                                        notice = it.message ?: tr("提及的成员已不在本群。")
+                                    }
+                                }
+                            }
+                        } else null,
+                    )
+                }
+                if (onSendComposerPlan != null) {
+                    AttachmentComposer(
+                        state = composerState,
+                        enabled = canSend && !sending && !mediaSending,
+                        onPasteText = { text -> submitDraftChange(draft + text) },
+                    )
+                }
+                if (isGroupThread && (mentionChosen.isNotEmpty() || mentionEveryone)) {
+                    MentionChips(
+                        chosen = mentionChosen,
+                        everyone = mentionEveryone,
+                        members = mentionRoster?.choices(actionHost?.account.orEmpty()).orEmpty(),
+                        onRemove = { id -> mentionChosen = mentionChosen.filterNot { it == id } },
+                        onRemoveEveryone = { mentionEveryone = false },
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+                if (mentionPickerOpen && actionHost != null && mentionRoster != null) {
+                    MemberPicker(
+                        threadId = threadId,
+                        account = actionHost.account,
+                        chosen = mentionChosen,
+                        everyone = mentionEveryone,
+                        onConfirm = { ids, all -> mentionChosen = ids; mentionEveryone = all; mentionPickerOpen = false },
+                        onDismiss = { mentionPickerOpen = false },
+                        initialRoster = mentionRoster,
+                        call = null,
                     )
                 }
                 ChatComposer(
@@ -851,30 +914,113 @@ internal fun ChatScreen(
                     canSend = canSend,
                     sending = sending,
                     focusRequester = composerFocus,
+                    canSendWithAttachments = onSendComposerPlan != null && composerState.draft.items.isNotEmpty(),
                     onSend = {
-                        if (canSend && !sending && draft.isNotBlank()) {
+                        val hasAttachments = onSendComposerPlan != null && composerState.draft.items.isNotEmpty()
+                        if (canSend && !sending && (draft.isNotBlank() || hasAttachments)) {
                             val quote = pendingQuote
                             val sendQuote = actionHost?.sendQuote
-                            var sent = true
-                            when {
-                                quote != null && sendQuote != null -> {
-                                    // 引用发送必须走宿主的出站队列（幂等键 + 持久化），不在 UI 层直连。
-                                    sendQuote(draft, quote)
-                                    typing.onMessageSent(true)
-                                    pendingQuote = null
-                                    submitDraftChange("")
-                                    notice = tr("引用已加入发送队列")
-                                }
-                                quote != null -> {
+                            if (hasAttachments) {
+                                val plan = onSendComposerPlan
+                                if (plan == null) {
+                                    notice = tr("当前版本未接入多附件发送。")
+                                } else if (quote != null && sendQuote == null) {
                                     notice = tr("引用发送尚未接入宿主通道，消息未发送")
+                                } else {
+                                    val built = ComposerSendPlanner.build(
+                                        account = actionHost?.account.orEmpty(),
+                                        recipient = threadId,
+                                        text = draft,
+                                        draft = composerState.draft,
+                                        clientIdFor = { op -> XmNative.textClientId(op.toByteArray(Charsets.UTF_8)) },
+                                        textQuote = if (quote != null) ChatRequests.quoteObject(quote) else null,
+                                        mediaQuote = quote?.let { ComposerMediaQuote(it.serverID, it.sentAt) },
+                                    )
+                                    when (built) {
+                                        is ComposerPlanResult.Invalid -> notice = built.reason
+                                        is ComposerPlanResult.Ready -> scope.launch {
+                                            val result = plan(built.plan)
+                                            composerState.applyBatchResult(result)
+                                            if (result.textAccepted) {
+                                                typing.onMessageSent(true)
+                                                pendingQuote = null
+                                                submitDraftChange("")
+                                            }
+                                            notice = when {
+                                                result.complete -> tr("已发送 {0} 条消息", result.total)
+                                                result.stop == ComposerBatchStop.Interrupted ->
+                                                    tr("发送已中断，未确认的附件仍在草稿中。")
+                                                else -> tr("发送结果待确认，请勿重复发送。")
+                                            }
+                                            scope.launch { listState.scrollToItem(0) }
+                                        }
+                                    }
+                                }
+                            } else {
+                                var sent = true
+                                val hasMention = mentionChosen.isNotEmpty() || mentionEveryone
+                                val mentionPlan = if (hasMention) MentionRules.planSend(
+                                    input = draft,
+                                    room = threadId,
+                                    account = actionHost?.account.orEmpty(),
+                                    mentions = mentionChosen,
+                                    everyone = mentionEveryone,
+                                    roster = mentionRoster,
+                                ) else null
+                                if (mentionPlan != null && !mentionPlan.ok) {
+                                    notice = mentionPlan.reason ?: tr("提及的成员已不在本群。")
                                     sent = false
+                                } else if (mentionPlan != null) {
+                                    val body = mentionPlan.body ?: draft
+                                    val quoteMentions = actionHost?.sendQuoteMentions
+                                    val sendMentions = onSendMentions
+                                    when {
+                                        quote != null && quoteMentions != null -> {
+                                            quoteMentions.invoke(body, quote, mentionPlan.mentions, mentionPlan.everyone)
+                                            sent = true
+                                        }
+                                        quote != null -> {
+                                            notice = tr("引用发送尚未接入宿主通道，消息未发送")
+                                            sent = false
+                                        }
+                                        sendMentions != null -> {
+                                            sendMentions(body, mentionPlan.mentions, mentionPlan.everyone)
+                                            sent = true
+                                        }
+                                        else -> {
+                                            notice = tr("当前版本未接入多附件发送。")
+                                            sent = false
+                                        }
+                                    }
+                                    if (sent) {
+                                        typing.onMessageSent(true)
+                                        pendingQuote = null
+                                        submitDraftChange("")
+                                        mentionChosen = emptyList()
+                                        mentionEveryone = false
+                                    }
+                                } else {
+                                    when {
+                                        quote != null && sendQuote != null -> {
+                                            // 引用发送必须走宿主的出站队列（幂等键 + 持久化），不在 UI 层直连。
+                                            sendQuote(draft, quote)
+                                            typing.onMessageSent(true)
+                                            pendingQuote = null
+                                            submitDraftChange("")
+                                            notice = tr("引用已加入发送队列")
+                                        }
+                                        quote != null -> {
+                                            notice = tr("引用发送尚未接入宿主通道，消息未发送")
+                                            sent = false
+                                        }
+                                        else -> {
+                                            onSend(draft)
+                                            typing.onMessageSent(true)
+                                        }
+                                    }
                                 }
-                                else -> {
-                                    onSend(draft)
-                                    typing.onMessageSent(true)
-                                }
+                                if (sent) scope.launch { listState.scrollToItem(0) }
                             }
-                            if (sent) scope.launch { listState.scrollToItem(0) }
                         }
                     },
                 )
@@ -1066,6 +1212,17 @@ internal fun ChatScreen(
                 )
             }
         }
+    }
+    if (chatRecordDialogOpen && actionHost != null) {
+        ChatRecordFavoriteDialog(
+            account = actionHost.account,
+            threadId = threadId,
+            threadTitle = threadTitle,
+            messages = messages,
+            selectedIds = selectedRows.map { it.id }.toSet(),
+            onDismiss = { chatRecordDialogOpen = false },
+            onSaved = { chatRecordDialogOpen = false; selection = null },
+        )
     }
     if (privateModeConfirm && onPrivateMode != null) {
         AlertDialog(
@@ -1661,6 +1818,9 @@ private fun AttachmentEntryRow(
     onVoice: (() -> Unit)?,
     onSticker: (() -> Unit)? = null,
     onCall: (() -> Unit)? = null,
+    onLocation: (() -> Unit)? = null,
+    onLiveLocation: (() -> Unit)? = null,
+    onMention: (() -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     Row(
@@ -1673,6 +1833,9 @@ private fun AttachmentEntryRow(
         onVoice?.let { AttachmentEntry(tr("语音"), PyIcons.voice, it) }
         onSticker?.let { AttachmentEntry(tr("表情"), PyIcons.sticker, it) }
         onCall?.let { AttachmentEntry(tr("通话"), PyIcons.call, it) }
+        onLocation?.let { AttachmentEntry(tr("发送位置"), PyIcons.location, it) }
+        onLiveLocation?.let { AttachmentEntry(tr("共享实时位置"), PyIcons.myLocation, it) }
+        onMention?.let { AttachmentEntry(tr("提及成员"), PyIcons.mention, it) }
     }
 }
 
@@ -1740,6 +1903,7 @@ private fun ChatComposer(
     sending: Boolean,
     focusRequester: FocusRequester,
     onSend: () -> Unit,
+    canSendWithAttachments: Boolean = false,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -1796,7 +1960,7 @@ private fun ChatComposer(
             }
             SendButton(
                 sending = sending,
-                enabled = canSend && !sending && draft.isNotBlank(),
+                enabled = canSend && !sending && (draft.isNotBlank() || canSendWithAttachments),
                 onClick = onSend,
             )
         }

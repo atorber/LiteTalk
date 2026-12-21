@@ -68,7 +68,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import dev.agentwechat.litetalk.moments.retention.MomentsRetentionCopy
+import dev.agentwechat.litetalk.moments.retention.MomentsRetentionPolicy
+import dev.agentwechat.litetalk.moments.retention.MomentsRetentionStore
 import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
@@ -95,10 +100,12 @@ internal fun MomentsScreen(
 ) {
     val scope = rememberCoroutineScope()
     val latestCall by rememberUpdatedState(call)
-    val state = remember(account) { MomentsReadState(account) }
+    val context = LocalContext.current
+    val retention = remember(account) { MomentsRetentionStore(context.applicationContext) }
+    val state = remember(account) { MomentsReadState(account, retention) }
     var author by remember(account) { mutableStateOf<MomentsAuthorState?>(null) }
     val latestAuthor by rememberUpdatedState(author)
-    val context = LocalContext.current
+    DisposableEffect(retention) { onDispose { retention.close() } }
     var composerOpen by remember(account) { mutableStateOf(false) }
     val ledger = remember(account) {
         MomentsPublishLedger(account, PreferencesMomentsPublishJournal(context, account))
@@ -124,7 +131,11 @@ internal fun MomentsScreen(
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); state.cancel(); interactions?.cancel(); latestAuthor?.setActive(false) }
     }
-    LaunchedEffect(state) { state.loadFeed(scope, { latestCall(it) }, "refresh") }
+    LaunchedEffect(state) {
+        val cached = withContext(Dispatchers.IO) { runCatching { retention.cachedSnapshot(account) }.getOrNull() }
+        if (cached != null) state.restoreCached(cached)
+        state.loadFeed(scope, { latestCall(it) }, "refresh")
+    }
     val activePublisher = publisher
     if (composerOpen && activePublisher != null) {
         BackHandler(onBack = { if (!activePublisher.busy) { activePublisher.cancel(); composerOpen = false } })
@@ -222,6 +233,7 @@ internal fun MomentsScreen(
     val selected = state.selected
     var replyTo by remember { mutableStateOf<MomentComment?>(null) }
     var confirmDeletePost by remember { mutableStateOf(false) }
+    var confirmLocalDelete by remember { mutableStateOf(false) }
     var confirmDeleteComment by remember { mutableStateOf<MomentComment?>(null) }
     // 详情换了动态或换了版本后，旧的回复目标不再可信。
     LaunchedEffect(state.selected?.id, state.detail?.version) { replyTo = null }
@@ -334,6 +346,13 @@ internal fun MomentsScreen(
                             onClick = { openAuthor(post) },
                             enabled = !state.busy && post.publisher.isNotBlank(),
                             icon = PyIcons.moments,
+                        )
+                        PyRowDivider()
+                        MomentActionRow(
+                            title = MomentsRetentionCopy.deleteLocalAction(),
+                            onClick = { confirmLocalDelete = true },
+                            enabled = !state.busy,
+                            icon = PyIcons.delete,
                         )
                         if (state.busy) {
                             PyRowDivider()
@@ -607,6 +626,26 @@ internal fun MomentsScreen(
                 }
             }
         }
+    }
+    if (confirmLocalDelete && selected != null) {
+        val target = state.detail ?: selected
+        AlertDialog(
+            onDismissRequest = { confirmLocalDelete = false },
+            title = { Text(MomentsRetentionCopy.deleteLocalTitle()) },
+            text = { Text(MomentsRetentionCopy.deleteLocalConfirmation()) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmLocalDelete = false
+                    scope.launch {
+                        val hidden = withContext(Dispatchers.IO) {
+                            runCatching { retention.hide(account, target.id) }.getOrDefault(false)
+                        }
+                        if (hidden) state.localRemove(target.id) else state.localRemoveFailed()
+                    }
+                }) { Text(MomentsRetentionCopy.deleteLocalAction()) }
+            },
+            dismissButton = { TextButton(onClick = { confirmLocalDelete = false }) { Text(tr("取消")) } },
+        )
     }
     val pendingComment = confirmDeleteComment
     if (selected != null && (confirmDeletePost || pendingComment != null)) {
@@ -933,8 +972,27 @@ private fun MomentsLoadingRow(label: String, modifier: Modifier = Modifier) {
     }
 }
 
-internal class MomentsReadState(private val account: String) {
+internal class MomentsReadState(private val account: String, private val retention: MomentsRetentionStore? = null) {
     var snapshot by mutableStateOf<MomentsSnapshot?>(null); private set
+
+    /** 离线首屏：只有当前还没有任何快照时才用本机留存填充。 */
+    fun restoreCached(value: MomentsSnapshot) {
+        if (snapshot == null) snapshot = value
+    }
+
+    private fun retained(feed: MomentsSnapshot): MomentsSnapshot =
+        retention?.let { store -> runCatching { store.rememberFeed(account, feed).snapshot }.getOrNull() } ?: feed
+
+    /** 从本机隐藏一条动态：只影响本机快照与留存库，不发起任何请求。 */
+    fun localRemove(postId: String) {
+        snapshot = snapshot?.let { MomentsRetentionPolicy.withoutPost(it, postId) }
+        closeDetail()
+        notice = MomentsRetentionCopy.deleteLocalNotice()
+    }
+
+    fun localRemoveFailed() {
+        notice = MomentsRetentionCopy.deleteLocalFailedNotice()
+    }
     var selected by mutableStateOf<MomentPost?>(null); private set
     var detail by mutableStateOf<MomentPost?>(null); private set
     var busy by mutableStateOf(false); private set
@@ -1040,7 +1098,7 @@ internal class MomentsReadState(private val account: String) {
             if (token != request) return@read
             checkMomentsReply(reply, account, "moments_snapshot")
             val incoming = MomentsSnapshot.parse(reply.getJSONObject("moments"), account)
-            snapshot = incoming // Rust returns the full accumulated window, not a single page.
+            snapshot = retained(incoming) // Rust returns the full accumulated window, not a single page.
             needsRefresh = false
         }
     }
@@ -1083,13 +1141,14 @@ internal class MomentsReadState(private val account: String) {
             if (token != request || selected?.id != post.id) return@read
             require(reply.getString("account") == account) { tr("朋友圈响应账号不匹配。") }
             // A deletion reply may also carry a revised feed with the own post removed.
-            val incomingFeed = reply.optJSONObject("moments")?.let { MomentsSnapshot.parse(it, account) }
+            val incomingFeed = reply.optJSONObject("moments")?.let { retained(MomentsSnapshot.parse(it, account)) }
             if (reply.optBoolean("momentDeleted", false)) {
                 require(reply.optString("kind") in listOf("moments_detail", "moments_error")) { tr("未取得有效的朋友圈详情。") }
                 val incomingPost = reply.optJSONObject("momentPost")?.let(::parseMoment)?.also { require(it.id == post.id) }?.copy(deleted = true)
                     ?: post.copy(deleted = true)
                 if (incomingFeed != null) snapshot = incomingFeed
                 detail = incomingPost
+                retention?.let { runCatching { it.rememberPost(account, incomingPost) } }
                 notice = tr("服务端已将此动态标记为删除。")
                 writeLocked = false
                 writeMessage = null
@@ -1099,6 +1158,7 @@ internal class MomentsReadState(private val account: String) {
             val incomingPost = parseMoment(reply.getJSONObject("momentPost")).also { require(it.id == post.id) { tr("朋友圈详情编号不匹配。") } }
             if (incomingFeed != null) snapshot = incomingFeed
             detail = incomingPost
+            retention?.let { runCatching { it.rememberPost(account, incomingPost) } }
             // 重新读取成功即解除写入锁定：这份详情就是后续写入的 version 来源。
             writeLocked = false
             writeMessage = null
@@ -1155,7 +1215,7 @@ internal class MomentsReadState(private val account: String) {
         }
         val outcome = MomentsWrites.outcome(reply, account, operation, post.id)
             ?: throw IllegalStateException(tr("未取得有效的写入回执，请重新读取详情确认。"))
-        val incomingFeed = outcome.moments?.let { MomentsSnapshot.parse(it, account) }
+        val incomingFeed = outcome.moments?.let { retained(MomentsSnapshot.parse(it, account)) }
         val incomingPost = outcome.momentPost?.let { value ->
             parseMoment(value).also { require(it.id == post.id) { tr("朋友圈详情编号不匹配。") } }
         }
@@ -1172,6 +1232,7 @@ internal class MomentsReadState(private val account: String) {
             return
         }
         if (incomingPost != null) detail = incomingPost
+        if (incomingPost != null) retention?.let { runCatching { it.rememberPost(account, incomingPost) } }
         writeMessage = MomentsWrites.statusLabel(outcome)
         if (outcome.accepted) {
             writeLocked = false

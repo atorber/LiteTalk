@@ -77,6 +77,7 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 import dev.agentwechat.litetalk.i18n.tr
+import dev.agentwechat.litetalk.radar.GroupChatDirectoryPanel
 
 /**
  * Read-only contacts entry. Host owns connection, generation injection, and session serialization;
@@ -110,6 +111,7 @@ internal fun ContactsScreen(
     var friendAddOpen by remember { mutableStateOf(false) }
     var incomingFriendsOpen by remember { mutableStateOf(false) }
     var groupCreationOpen by remember { mutableStateOf(false) }
+    var groupDirectoryOpen by remember { mutableStateOf(false) }
     var visibleLimit by remember { mutableStateOf(100) }
     val collator = remember { Collator.getInstance(Locale.CHINA) }
     val alphabeticIndex = remember {
@@ -131,11 +133,12 @@ internal fun ContactsScreen(
             friendAddOpen -> friendAddOpen = false
             incomingFriendsOpen -> incomingFriendsOpen = false
             groupCreationOpen -> groupCreationOpen = false
+            groupDirectoryOpen -> groupDirectoryOpen = false
             else -> onBack?.invoke()
         }
     }
     // 标签根页面（列表）不拦截系统返回；只有推入的二级页面（联系人资料 / 标签页 / 好友面板）才返回上一层。
-    if (onBack != null || selected != null || showingLabels || friendAddOpen || incomingFriendsOpen || groupCreationOpen) BackHandler(onBack = leave)
+    if (onBack != null || selected != null || showingLabels || friendAddOpen || incomingFriendsOpen || groupCreationOpen || groupDirectoryOpen) BackHandler(onBack = leave)
 
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -171,6 +174,15 @@ internal fun ContactsScreen(
                     groupCreationOpen = false
                     onOpenThread(roomID)
                 },
+                modifier = Modifier.fillMaxSize(),
+            )
+            return@Column
+        }
+        if (groupDirectoryOpen) {
+            GroupChatDirectoryPanel(
+                account = account,
+                call = call,
+                onBack = { groupDirectoryOpen = false },
                 modifier = Modifier.fillMaxSize(),
             )
             return@Column
@@ -307,6 +319,8 @@ internal fun ContactsScreen(
                                 ContactActionRow(tr("新的朋友"), onClick = { incomingFriendsOpen = true }, icon = PyIcons.contacts)
                                 PyRowDivider()
                                 ContactActionRow(tr("发起群聊"), onClick = { groupCreationOpen = true }, icon = PyIcons.compose)
+                                PyRowDivider()
+                                ContactActionRow(tr("群聊"), onClick = { groupDirectoryOpen = true }, icon = PyIcons.contacts)
                                 PyRowDivider()
                                 ContactActionRow(tr("联系人标签"), onClick = { showingLabels = true }, icon = PyIcons.tag)
                                 PyRowDivider()

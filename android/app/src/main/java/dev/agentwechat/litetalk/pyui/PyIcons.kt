@@ -10,6 +10,7 @@ import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Article
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
@@ -30,6 +31,8 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.LocalOffer
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Mood
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.NotificationsOff
@@ -40,12 +43,15 @@ import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.AlternateEmail
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Widgets
@@ -161,6 +167,12 @@ internal object PyIcons {
     /** 位置 */
     val location: ImageVector = Icons.Filled.Place
 
+    /** 雷达加朋友（iOS dot.radiowaves.left.and.right）。 */
+    val radar: ImageVector = Icons.Filled.Radar
+
+    /** 共享实时位置（iOS location.circle）。 */
+    val myLocation: ImageVector = Icons.Filled.MyLocation
+
     /** 链接 */
     val link: ImageVector = Icons.Filled.Link
 
@@ -184,6 +196,9 @@ internal object PyIcons {
 
     /** 表情 */
     val sticker: ImageVector = Icons.Filled.EmojiEmotions
+
+    /** 微信状态（`Mood`）。 */
+    val mood: ImageVector = Icons.Filled.Mood
 
     /** `safari`（发现）；material-icons 没有 Safari，用同形的指南针 `Explore` 近似。 */
     val safari: ImageVector = Icons.Filled.Explore
@@ -211,4 +226,7 @@ internal object PyIcons {
 
     /** `newspaper`（公众号 / 服务号） */
     val article: ImageVector = Icons.Filled.Article
+    val translate: ImageVector = Icons.Filled.Translate
+    val mention: ImageVector = Icons.Filled.AlternateEmail
+    val topStory: ImageVector = Icons.Filled.AutoAwesome
 }

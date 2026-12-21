@@ -51,6 +51,9 @@ import dev.agentwechat.litetalk.chat.ChatScreen
 import dev.agentwechat.litetalk.chat.ChatRow
 import dev.agentwechat.litetalk.calls.CallScreen
 import dev.agentwechat.litetalk.calls.IncomingCallBanner
+import dev.agentwechat.litetalk.calls.video.CallVideoHost
+import dev.agentwechat.litetalk.calls.video.VideoCallMode
+import dev.agentwechat.litetalk.calls.video.rememberCallVideoPresentation
 import dev.agentwechat.litetalk.native.MediaNative
 import dev.agentwechat.litetalk.privatechat.PrivateConversationScreen
 import dev.agentwechat.litetalk.pyui.PyAvatar
@@ -69,6 +72,8 @@ import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.search.MessageSearchScreen
 import dev.agentwechat.litetalk.web.WeChatWebScreen
 import dev.agentwechat.litetalk.web.WebScene
+import dev.agentwechat.litetalk.location.LocationPickerPanel
+import dev.agentwechat.litetalk.location.LiveLocationPanel
 import kotlinx.coroutines.CompletableDeferred
 import dev.agentwechat.litetalk.i18n.tr
 
@@ -123,11 +128,14 @@ internal fun InboxScreen(
     var forwardRequest by remember(saved.account) { mutableStateOf<ForwardRequest?>(null) }
     val paymentJournal = remember(saved.account) { controller.paymentJournal() }
     var webTarget by remember(saved.account) { mutableStateOf<WebLinkTarget?>(null) }
+    var locationPicker by remember(saved.account) { mutableStateOf<String?>(null) }
+    var liveLocation by remember(saved.account) { mutableStateOf<String?>(null) }
     val actionHost = remember(saved.account, controller) {
         ChatActionHost(
             account = saved.account,
             call = { input -> controller.featureCall(input) },
             sendQuote = { body, quote -> controller.sendQuote(body, quote) },
+            sendQuoteMentions = { body, quote, ids, everyone -> controller.sendQuoteWithMentions(body, quote, ids, everyone) },
             chooseForwardTarget = { rows, text ->
                 val gate = CompletableDeferred<String?>()
                 forwardRequest = ForwardRequest(rows, text, gate)
@@ -181,6 +189,26 @@ internal fun InboxScreen(
                 initialTitle = target.title,
                 scene = target.scene,
                 peerID = target.peerID,
+            )
+            return
+        }
+        locationPicker?.let { recipient ->
+            LocationPickerPanel(
+                recipient = recipient,
+                call = { input -> controller.featureCall(input) },
+                onBack = { locationPicker = null },
+                modifier = modifier,
+                onSent = { locationPicker = null },
+            )
+            return
+        }
+        liveLocation?.let { chatName ->
+            LiveLocationPanel(
+                chatName = chatName,
+                account = saved.account,
+                call = { input -> controller.featureCall(input) },
+                onBack = { liveLocation = null },
+                modifier = modifier,
             )
             return
         }
@@ -253,6 +281,8 @@ internal fun InboxScreen(
                 onSendVideo = controller::sendVideo,
                 onSendFile = controller::sendFile,
                 onSendVoice = controller::sendVoice,
+                onSendComposerPlan = controller::sendComposerPlan,
+                onSendMentions = controller::sendTextWithMentions,
                 stickerHost = stickerHost,
                 stickerJournal = controller.stickerJournal(),
                 paymentHost = controller.paymentHost(),
@@ -264,6 +294,8 @@ internal fun InboxScreen(
                     }
                 },
                 onPrivateMode = { controller.setPrivateMode(true) },
+                onSendLocation = { locationPicker = selected },
+                onShareLiveLocation = { liveLocation = selected },
                 onOpenLink = { url, title ->
                     val chatroom = selected.endsWith("@chatroom")
                     webTarget = WebLinkTarget(
@@ -301,15 +333,40 @@ internal fun InboxScreen(
         val call = calls.call
         val nameOf: (String) -> String = { id -> controller.threads.firstOrNull { it.id == id }?.title ?: id }
         if (call != null) {
-            CallScreen(
-                display = call,
-                candidates = emptyList(),
-                onHangup = { calls.end() },
-                onToggleMute = { calls.toggleMute() },
-                onToggleSpeaker = { calls.toggleSpeaker() },
-                onInvite = { list -> calls.inviteMembers(list) },
-                modifier = Modifier.fillMaxSize(),
-            )
+            val presentation = rememberCallVideoPresentation(call.id)
+            val video = calls.videoSession
+            val voice: @Composable () -> Unit = {
+                CallScreen(
+                    display = call,
+                    candidates = emptyList(),
+                    onHangup = { calls.end() },
+                    onToggleMute = { calls.toggleMute() },
+                    onToggleSpeaker = { calls.toggleSpeaker() },
+                    onInvite = { list -> calls.inviteMembers(list) },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            if (video != null) {
+                CallVideoHost(
+                    session = video,
+                    display = call,
+                    presentation = presentation.value,
+                    onPresentationChange = { presentation.value = it },
+                    candidates = emptyList(),
+                    onHangup = { calls.end() },
+                    onToggleMute = { calls.toggleMute() },
+                    onToggleSpeaker = { calls.toggleSpeaker() },
+                    onInvite = { list -> calls.inviteMembers(list) },
+                    onReturnToChat = {
+                        presentation.value = presentation.value.select(VideoCallMode.DOCKED, call.id, call.id)
+                    },
+                    notice = calls.actionNotice,
+                    modifier = Modifier.fillMaxSize(),
+                    voiceContent = voice,
+                )
+            } else {
+                voice()
+            }
             return
         }
         val notices = calls.noticeState

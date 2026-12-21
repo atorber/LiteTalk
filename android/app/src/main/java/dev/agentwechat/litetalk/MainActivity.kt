@@ -2,7 +2,9 @@ package dev.agentwechat.litetalk
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import dev.agentwechat.litetalk.calls.video.CallVideoPip
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -77,6 +79,14 @@ class MainActivity : FragmentActivity() {
             PyTheme {
                 HomeScreen(pendingThread = pendingThread, onThreadHandled = { pendingThread = null })
             }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // API 31+ 由 CallVideoHost 的 autoEnter 处理；更老的系统在这里手工进入画中画。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && CallVideoPip.wantsAutoEnter) {
+            CallVideoPip.enter(this)
         }
     }
 

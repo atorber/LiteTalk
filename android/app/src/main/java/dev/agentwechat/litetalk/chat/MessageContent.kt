@@ -38,6 +38,7 @@ import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 import dev.agentwechat.litetalk.i18n.tr
+import dev.agentwechat.litetalk.richtext.RichMessageContentView
 
 /** Display-only projection. Opaque packets, keys, XML and thumbnail URLs never enter the UI. */
 internal data class MessageContentProjection(
@@ -194,7 +195,7 @@ private fun MessageContentBody(
                     Text(it, style = type.headline, color = ink)
                 }
                 content.body?.let {
-                    Text(it, style = type.body, color = ink)
+                    RichMessageContentView(source = it, color = ink)
                 }
                 content.details.forEach {
                     Text(it, style = type.footnote, color = ink.copy(alpha = 0.8f))

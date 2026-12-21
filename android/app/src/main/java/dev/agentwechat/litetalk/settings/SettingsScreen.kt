@@ -49,6 +49,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.agentwechat.litetalk.BuildConfig
+import dev.agentwechat.litetalk.mediacache.MediaCacheSettingsPanel
 import dev.agentwechat.litetalk.notify.MessageNotifier
 import dev.agentwechat.litetalk.notify.ReceiveService
 import dev.agentwechat.litetalk.pyui.PyDim
@@ -92,6 +93,7 @@ internal fun SettingsScreen(
     val preferences = rememberAppPreferences()
     val value = preferences.observeAsState()
     var accountsPage by rememberSaveable { mutableStateOf(false) }
+    var mediaCacheAccount by rememberSaveable { mutableStateOf<String?>(null) }
     var savedCount by remember { mutableStateOf<Int?>(null) }
     var autoDownloadAccount by remember { mutableStateOf<String?>(null) }
     var autoDownloadBytes by remember { mutableStateOf(0L) }
@@ -111,6 +113,11 @@ internal fun SettingsScreen(
         backgroundReceive = resolved != null && preferences.backgroundReceive(resolved)
         microphone = permissionTitle(context, Manifest.permission.RECORD_AUDIO)
         camera = permissionTitle(context, Manifest.permission.CAMERA)
+    }
+    val mediaCacheOpen = mediaCacheAccount
+    if (mediaCacheOpen != null) {
+        MediaCacheSettingsPanel(account = mediaCacheOpen, onBack = { mediaCacheAccount = null }, modifier = modifier)
+        return
     }
     if (accountsPage) {
         AccountsScreen(
@@ -236,6 +243,34 @@ internal fun SettingsScreen(
                                 },
                             )
                         }
+                    }
+                }
+            }
+            SettingsSection(
+                tr("媒体缓存"),
+                footer = tr("按账号保存的媒体缓存索引。可查看用量、调整上限或清理普通缓存；手动保留的原件不受影响。"),
+            ) {
+                val cacheTarget = account?.takeIf { it.isNotBlank() } ?: autoDownloadAccount
+                if (cacheTarget == null) {
+                    Text(
+                        tr("保存并连接一个账号后可管理媒体缓存。"),
+                        style = type.footnote,
+                        color = colors.secondaryText,
+                        modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                    )
+                } else {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { mediaCacheAccount = cacheTarget }
+                            .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(tr("媒体缓存"), style = type.body, color = colors.primaryText)
+                            Text(tr("查看用量、容量上限与清理普通缓存"), style = type.footnote, color = colors.secondaryText)
+                        }
+                        Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
                     }
                 }
             }
