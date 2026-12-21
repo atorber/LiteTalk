@@ -40,6 +40,82 @@ extern void xm_session_reply_free(XMNativeReply);
 extern void xm_session_cancel(XMNativeSession *);
 extern void xm_session_free(XMNativeSession *);
 extern uint64_t xm_session_push_foreground(const XMNativeSession *, uint8_t);
+extern XMNativeReply xm_session_refresh_direct_profile(const uint8_t *, size_t);
+extern uint32_t xm_session_direct_route_coverage(const uint8_t *, size_t);
+extern uint8_t xm_session_direct_profiles_match(const uint8_t *, size_t,
+                                                 const uint8_t *, size_t);
+extern XMNativeReply xm_session_probe_direct_routes(const uint8_t *, size_t);
+
+typedef struct XMFileTransfer XMFileTransfer;
+extern XMFileTransfer *xm_file_transfer_new(void);
+extern void xm_file_transfer_cancel(const XMFileTransfer *);
+extern uint64_t xm_file_transfer_progress(const XMFileTransfer *);
+extern void xm_file_transfer_free(XMFileTransfer *);
+extern XMNativeReply xm_session_publish_moment(
+    const XMNativeSession *, const uint8_t *, size_t, const uint8_t *const *,
+    const size_t *, size_t, const XMFileTransfer *);
+extern XMNativeReply xm_session_send_picture(
+    const XMNativeSession *, const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_session_send_file(
+    const XMNativeSession *, const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_session_send_video(
+    const XMNativeSession *, const uint8_t *, size_t, const uint8_t *, size_t,
+    const uint8_t *, size_t);
+extern XMNativeReply xm_session_send_voice(
+    const XMNativeSession *, const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_session_send_sticker(
+    const XMNativeSession *, const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_session_library_sticker(
+    const XMNativeSession *, const uint8_t *, size_t, uint8_t *, uint8_t *, size_t);
+extern XMNativeReply xm_session_save_prepared_sticker(
+    const XMNativeSession *, const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_make_sticker(const uint8_t *, size_t, const uint8_t *, size_t);
+extern XMNativeReply xm_sticker_still_preview(const uint8_t *, size_t);
+extern uint8_t xm_sticker_can_send(const uint8_t *, size_t);
+extern XMNativeReply xm_session_favorite_upload(const XMNativeSession *, const uint8_t *,
+                                            size_t, const int32_t *, size_t,
+                                            const XMFileTransfer *);
+
+// Call ports. The device half of audio/video is owned by Kotlin: every port is
+// taken once from the exact foreground call and freed by the same handle.
+typedef struct XMCallAudioPort XMCallAudioPort;
+typedef struct XMCallVideoPort XMCallVideoPort;
+typedef struct {
+  uint8_t *bytes;
+  size_t len;
+  uint32_t timestamp_ms;
+  uint8_t codec;
+  uint8_t orientation;
+  uint8_t flags;
+} XMCallVideoFrame;
+extern XMCallAudioPort *xm_session_take_call_audio(
+    const XMNativeSession *, uint64_t, const uint8_t *, size_t);
+extern uint8_t xm_call_audio_render(const XMCallAudioPort *, int16_t *, size_t);
+extern uint8_t xm_call_audio_capture(const XMCallAudioPort *, uint32_t,
+                                     const int16_t *, size_t);
+extern uint8_t xm_call_audio_active(const XMCallAudioPort *);
+extern uint32_t xm_call_audio_capture_generation(const XMCallAudioPort *);
+extern uint8_t xm_call_audio_set_muted(const XMCallAudioPort *, uint8_t);
+extern void xm_call_audio_stop(const XMCallAudioPort *);
+extern void xm_call_audio_free(XMCallAudioPort *);
+extern XMCallVideoPort *xm_session_take_call_video(
+    const XMNativeSession *, uint64_t, const uint8_t *, size_t);
+extern XMCallVideoFrame xm_call_video_pop(const XMCallVideoPort *);
+extern void xm_call_video_frame_free(XMCallVideoFrame);
+extern uint8_t xm_call_video_active(const XMCallVideoPort *);
+extern uint8_t xm_call_video_set_watching(const XMCallVideoPort *, uint8_t);
+extern void xm_call_video_request_keyframe(const XMCallVideoPort *);
+extern void xm_call_video_resync(const XMCallVideoPort *);
+extern void xm_call_video_free(XMCallVideoPort *);
+extern uint8_t xm_call_video_camera_codec(const XMCallVideoPort *);
+extern uint8_t xm_call_video_camera_request(const XMCallVideoPort *, uint8_t,
+                                            uint8_t, uint8_t);
+extern uint8_t xm_call_video_camera_status(const XMCallVideoPort *);
+extern uint32_t xm_call_video_camera_generation(const XMCallVideoPort *);
+extern uint8_t xm_call_video_camera_keyframe(const XMCallVideoPort *, uint32_t);
+extern uint64_t xm_call_video_camera_sent_packets(const XMCallVideoPort *);
+extern uint8_t xm_call_video_camera_frame(const XMCallVideoPort *, uint32_t,
+                                           uint32_t, const uint8_t *, size_t);
 
 #define XM_JNI(ret, name) \
   JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_XmNative_##name
@@ -127,6 +203,75 @@ XM_JNI(jlong, sessionNewDirectRoute)(JNIEnv *env, jclass clazz, jbyteArray route
   return (jlong)(intptr_t)session;
 }
 
+/// Copy one bounded profile buffer; NULL when the array is missing or oversized.
+static uint8_t *profile_bytes(JNIEnv *env, jbyteArray array, size_t *len) {
+  if (array == NULL) return NULL;
+  jsize size = (*env)->GetArrayLength(env, array);
+  if (size <= 0 || size > 16384) return NULL;
+  uint8_t *bytes = malloc((size_t)size);
+  if (bytes == NULL) return NULL;
+  (*env)->GetByteArrayRegion(env, array, 0, size, (jbyte *)bytes);
+  if ((*env)->ExceptionCheck(env)) {
+    free(bytes);
+    return NULL;
+  }
+  *len = (size_t)size;
+  return bytes;
+}
+
+/// Re-resolve the bootstrap addresses of a stored route; the reply is a
+/// direct_profile envelope or a problem, exactly like prepareDiscovery.
+XM_JNI(jbyteArray, refreshDirectProfile)(JNIEnv *env, jclass clazz, jbyteArray route) {
+  (void)clazz;
+  size_t len = 0;
+  uint8_t *bytes = profile_bytes(env, route, &len);
+  if (bytes == NULL) return NULL;
+  XMNativeReply reply = xm_session_refresh_direct_profile(bytes, len);
+  free(bytes);
+  return session_reply(env, reply);
+}
+
+/// XM_DIRECT_ROUTE_* bits; 0 means the profile could not be decoded.
+XM_JNI(jint, directRouteCoverage)(JNIEnv *env, jclass clazz, jbyteArray route) {
+  (void)clazz;
+  size_t len = 0;
+  uint8_t *bytes = profile_bytes(env, route, &len);
+  if (bytes == NULL) return 0;
+  uint32_t coverage = xm_session_direct_route_coverage(bytes, len);
+  free(bytes);
+  return (jint)coverage;
+}
+
+/// 1 when [route] and [vault] describe the same enrollment (account, label,
+/// bootstrap hosts, device identity), 0 otherwise.
+XM_JNI(jboolean, directProfilesMatch)(JNIEnv *env, jclass clazz, jbyteArray route,
+                                      jbyteArray vault) {
+  (void)clazz;
+  size_t route_len = 0, vault_len = 0;
+  uint8_t *route_bytes = profile_bytes(env, route, &route_len);
+  uint8_t *vault_bytes = profile_bytes(env, vault, &vault_len);
+  if (route_bytes == NULL || vault_bytes == NULL) {
+    free(route_bytes);
+    free(vault_bytes);
+    return JNI_FALSE;
+  }
+  uint8_t matches = xm_session_direct_profiles_match(route_bytes, route_len, vault_bytes, vault_len);
+  free(route_bytes);
+  free(vault_bytes);
+  return matches ? JNI_TRUE : JNI_FALSE;
+}
+
+/// One short and one long bootstrap connect-and-close; no login, no data.
+XM_JNI(jbyteArray, probeDirectRoutes)(JNIEnv *env, jclass clazz, jbyteArray route) {
+  (void)clazz;
+  size_t len = 0;
+  uint8_t *bytes = profile_bytes(env, route, &len);
+  if (bytes == NULL) return NULL;
+  XMNativeReply reply = xm_session_probe_direct_routes(bytes, len);
+  free(bytes);
+  return session_reply(env, reply);
+}
+
 XM_JNI(jbyteArray, sessionCall)(JNIEnv *env, jclass clazz, jlong handle,
                                jbyteArray request) {
   (void)clazz;
@@ -153,7 +298,617 @@ XM_JNI(void, sessionFree)(JNIEnv *env, jclass clazz, jlong handle) {
   if (handle != 0) xm_session_free((XMNativeSession *)(intptr_t)handle);
 }
 
+#define MAX_PUBLISH_ITEMS 9
+#define MAX_PUBLISH_ITEM_BYTES (16 * 1024 * 1024)
+#define MAX_PUBLISH_TOTAL_BYTES (64 * 1024 * 1024)
+
+// Publish one Moments post with 0..9 prepared binary payloads (JPEGs, or
+// [mp4, poster JPEG] for a video). The Rust side re-checks every bound; these
+// checks only keep a bad call from allocating before the ABI sees it.
+XM_JNI(jbyteArray, publishMoment)(JNIEnv *env, jclass clazz, jlong handle,
+                                 jbyteArray request, jobjectArray media,
+                                 jlong transfer) {
+  (void)clazz;
+  if (handle == 0 || request == NULL) return NULL;
+
+  jsize count = (*env)->GetArrayLength(env, request);
+  if (count <= 0 || count > 2 * 1024 * 1024) return NULL;
+  jsize media_count = (media == NULL) ? 0 : (*env)->GetArrayLength(env, media);
+  if (media_count < 0 || media_count > MAX_PUBLISH_ITEMS) return NULL;
+
+  uint8_t *control = (uint8_t *)malloc((size_t)count);
+  if (control == NULL) return NULL;
+  (*env)->GetByteArrayRegion(env, request, 0, count, (jbyte *)control);
+  if ((*env)->ExceptionCheck(env)) { free(control); return NULL; }
+
+  uint8_t **blobs = NULL;
+  size_t *lens = NULL;
+  const uint8_t **ptrs = NULL;
+  size_t total = 0;
+  int ok = 1;
+  if (media_count > 0) {
+    blobs = (uint8_t **)calloc((size_t)media_count, sizeof(uint8_t *));
+    lens = (size_t *)calloc((size_t)media_count, sizeof(size_t));
+    ptrs = (const uint8_t **)calloc((size_t)media_count, sizeof(uint8_t *));
+    if (blobs == NULL || lens == NULL || ptrs == NULL) ok = 0;
+    for (jsize i = 0; ok && i < media_count; ++i) {
+      jbyteArray item = (jbyteArray)(*env)->GetObjectArrayElement(env, media, i);
+      if ((*env)->ExceptionCheck(env)) { ok = 0; break; }
+      if (item == NULL) { ok = 0; break; }
+      jsize len = (*env)->GetArrayLength(env, item);
+      if (len <= 0 || len > MAX_PUBLISH_ITEM_BYTES ||
+          total + (size_t)len > (size_t)MAX_PUBLISH_TOTAL_BYTES) {
+        (*env)->DeleteLocalRef(env, item);
+        ok = 0;
+        break;
+      }
+      uint8_t *bytes = (uint8_t *)malloc((size_t)len);
+      if (bytes == NULL) {
+        (*env)->DeleteLocalRef(env, item);
+        ok = 0;
+        break;
+      }
+      (*env)->GetByteArrayRegion(env, item, 0, len, (jbyte *)bytes);
+      (*env)->DeleteLocalRef(env, item);
+      if ((*env)->ExceptionCheck(env)) { free(bytes); ok = 0; break; }
+      blobs[i] = bytes;
+      lens[i] = (size_t)len;
+      ptrs[i] = bytes;
+      total += (size_t)len;
+    }
+  }
+
+  jbyteArray out = NULL;
+  if (ok) {
+    XMNativeReply reply = xm_session_publish_moment(
+        (const XMNativeSession *)(intptr_t)handle, control, (size_t)count,
+        ptrs, lens, (size_t)media_count,
+        (const XMFileTransfer *)(intptr_t)transfer);
+    out = session_reply(env, reply);
+  }
+  if (blobs != NULL) {
+    for (jsize i = 0; i < media_count; ++i) free(blobs[i]);
+  }
+  free(blobs);
+  free(lens);
+  free(ptrs);
+  free(control);
+  return out;
+}
+
+/// Copy one Java byte array into a malloc'd buffer; NULL on failure.
+static uint8_t *take_bytes(JNIEnv *env, jbyteArray array, jsize *out_len) {
+  if (array == NULL) return NULL;
+  jsize len = (*env)->GetArrayLength(env, array);
+  if (len <= 0) {
+    uint8_t *empty = (uint8_t *)malloc(1);
+    if (empty != NULL) empty[0] = 0;
+    *out_len = 0;
+    return empty;  // Distinguish "empty" from "allocation failure".
+  }
+  uint8_t *bytes = (uint8_t *)malloc((size_t)len);
+  if (bytes == NULL) return NULL;
+  (*env)->GetByteArrayRegion(env, array, 0, len, (jbyte *)bytes);
+  if ((*env)->ExceptionCheck(env)) {
+    free(bytes);
+    return NULL;
+  }
+  *out_len = len;
+  return bytes;
+}
+
+// ---- binary media submissions (picture/file/video/voice/sticker) ----
+
+XM_JNI(jbyteArray, sendPicture)(JNIEnv *env, jclass clazz, jlong handle,
+                               jbyteArray request, jbyteArray jpeg) {
+  (void)clazz;
+  if (handle == 0 || request == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *control = take_bytes(env, request, &control_len);
+  jsize jpeg_len = 0;
+  uint8_t *jpeg_bytes = jpeg == NULL ? NULL : take_bytes(env, jpeg, &jpeg_len);
+  jbyteArray out = NULL;
+  if (control != NULL && jpeg_bytes != NULL) {
+    XMNativeReply reply = xm_session_send_picture(
+        (const XMNativeSession *)(intptr_t)handle, control, (size_t)control_len,
+        jpeg_bytes, (size_t)jpeg_len);
+    out = session_reply(env, reply);
+  }
+  free(control);
+  free(jpeg_bytes);
+  return out;
+}
+
+XM_JNI(jbyteArray, sendFile)(JNIEnv *env, jclass clazz, jlong handle,
+                           jbyteArray request, jbyteArray file) {
+  (void)clazz;
+  if (handle == 0 || request == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *control = take_bytes(env, request, &control_len);
+  jsize file_len = 0;
+  uint8_t *file_bytes = file == NULL ? NULL : take_bytes(env, file, &file_len);
+  jbyteArray out = NULL;
+  if (control != NULL && file_bytes != NULL) {
+    XMNativeReply reply = xm_session_send_file(
+        (const XMNativeSession *)(intptr_t)handle, control, (size_t)control_len,
+        file_bytes, (size_t)file_len);
+    out = session_reply(env, reply);
+  }
+  free(control);
+  free(file_bytes);
+  return out;
+}
+
+XM_JNI(jbyteArray, sendVideo)(JNIEnv *env, jclass clazz, jlong handle,
+                             jbyteArray request, jbyteArray movie,
+                             jbyteArray poster) {
+  (void)clazz;
+  if (handle == 0 || request == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *control = take_bytes(env, request, &control_len);
+  jsize movie_len = 0;
+  uint8_t *movie_bytes = movie == NULL ? NULL : take_bytes(env, movie, &movie_len);
+  jsize poster_len = 0;
+  uint8_t *poster_bytes = poster == NULL ? NULL : take_bytes(env, poster, &poster_len);
+  jbyteArray out = NULL;
+  if (control != NULL && movie_bytes != NULL && poster_bytes != NULL) {
+    XMNativeReply reply = xm_session_send_video(
+        (const XMNativeSession *)(intptr_t)handle, control, (size_t)control_len,
+        movie_bytes, (size_t)movie_len, poster_bytes, (size_t)poster_len);
+    out = session_reply(env, reply);
+  }
+  free(control);
+  free(movie_bytes);
+  free(poster_bytes);
+  return out;
+}
+
+XM_JNI(jbyteArray, sendVoice)(JNIEnv *env, jclass clazz, jlong handle,
+                            jbyteArray request, jbyteArray pcm) {
+  (void)clazz;
+  if (handle == 0 || request == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *control = take_bytes(env, request, &control_len);
+  jsize pcm_len = 0;
+  uint8_t *pcm_bytes = pcm == NULL ? NULL : take_bytes(env, pcm, &pcm_len);
+  jbyteArray out = NULL;
+  if (control != NULL && pcm_bytes != NULL) {
+    XMNativeReply reply = xm_session_send_voice(
+        (const XMNativeSession *)(intptr_t)handle, control, (size_t)control_len,
+        pcm_bytes, (size_t)pcm_len);
+    out = session_reply(env, reply);
+  }
+  free(control);
+  free(pcm_bytes);
+  return out;
+}
+
+XM_JNI(jbyteArray, sendSticker)(JNIEnv *env, jclass clazz, jlong handle,
+                              jbyteArray request, jbyteArray gif) {
+  (void)clazz;
+  if (handle == 0 || request == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *control = take_bytes(env, request, &control_len);
+  jsize gif_len = 0;
+  uint8_t *gif_bytes = gif == NULL ? NULL : take_bytes(env, gif, &gif_len);
+  jbyteArray out = NULL;
+  if (control != NULL && gif_bytes != NULL) {
+    XMNativeReply reply = xm_session_send_sticker(
+        (const XMNativeSession *)(intptr_t)handle, control, (size_t)control_len,
+        gif_bytes, (size_t)gif_len);
+    out = session_reply(env, reply);
+  }
+  free(control);
+  free(gif_bytes);
+  return out;
+}
+
+XM_JNI(jlong, transferNew)(JNIEnv *env, jclass clazz) {
+  (void)env; (void)clazz;
+  return (jlong)(intptr_t)xm_file_transfer_new();
+}
+
+// ---- sticker library / sticker maker ----
+
+// Sticker originals, stills and prepared GIFs are raw media replies that can
+// exceed the 2 MiB control-reply ceiling; copy up to the declared limit and
+// always release the Rust reply.
+static jbyteArray bytes_reply(JNIEnv *env, XMNativeReply reply, size_t limit) {
+  jbyteArray result = NULL;
+  if (reply.bytes != NULL && reply.len > 0 && reply.len <= limit) {
+    result = (*env)->NewByteArray(env, (jsize)reply.len);
+    if (result != NULL) {
+      (*env)->SetByteArrayRegion(env, result, 0, (jsize)reply.len,
+                                 (const jbyte *)reply.bytes);
+    }
+  }
+  xm_session_reply_free(reply);
+  return result;
+}
+
+#define XM_STICKER_MAX_DOWNLOAD ((size_t)16 * 1024 * 1024)
+#define XM_STICKER_MAX_GIF ((size_t)1024 * 1024)
+
+// Local draft check with the same limits as chat send and Saved; no session.
+XM_JNI(jboolean, stickerCanSend)(JNIEnv *env, jclass clazz, jbyteArray input) {
+  (void)clazz;
+  jsize len = 0;
+  uint8_t *bytes = take_bytes(env, input, &len);
+  if (bytes == NULL) return JNI_FALSE;
+  uint8_t allowed = xm_sticker_can_send(bytes, (size_t)len);
+  free(bytes);
+  return allowed ? JNI_TRUE : JNI_FALSE;
+}
+
+// Bounded still for display only; never substitute it for the original.
+XM_JNI(jbyteArray, stickerStillPreview)(JNIEnv *env, jclass clazz, jbyteArray input) {
+  (void)clazz;
+  jsize len = 0;
+  uint8_t *bytes = take_bytes(env, input, &len);
+  if (bytes == NULL) return NULL;
+  XMNativeReply reply = xm_sticker_still_preview(bytes, (size_t)len);
+  free(bytes);
+  return bytes_reply(env, reply, XM_STICKER_MAX_DOWNLOAD);
+}
+
+// Verified original of a known Saved item or added-pack entry. status_out
+// receives one ReadError byte (0 means success); trace is not requested.
+XM_JNI(jbyteArray, librarySticker)(JNIEnv *env, jclass clazz, jlong handle,
+                                  jbyteArray control, jbyteArray status_out) {
+  (void)clazz;
+  if (handle == 0 || control == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *bytes = take_bytes(env, control, &control_len);
+  if (bytes == NULL) return NULL;
+  uint8_t status = 0;
+  XMNativeReply reply = xm_session_library_sticker(
+      (const XMNativeSession *)(intptr_t)handle, bytes, (size_t)control_len,
+      &status, NULL, 0);
+  free(bytes);
+  jbyteArray out = bytes_reply(env, reply, XM_STICKER_MAX_DOWNLOAD);
+  if (status_out != NULL && (*env)->GetArrayLength(env, status_out) >= 1) {
+    (*env)->SetByteArrayRegion(env, status_out, 0, 1, (const jbyte *)&status);
+  }
+  return out;
+}
+
+// Local still/GIF to sticker transform; no session and no I/O.
+XM_JNI(jbyteArray, makeSticker)(JNIEnv *env, jclass clazz, jbyteArray control,
+                               jbyteArray source) {
+  (void)clazz;
+  if (control == NULL || source == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *options = take_bytes(env, control, &control_len);
+  jsize source_len = 0;
+  uint8_t *bytes = take_bytes(env, source, &source_len);
+  jbyteArray out = NULL;
+  if (options != NULL && bytes != NULL) {
+    out = bytes_reply(env,
+                        xm_make_sticker(options, (size_t)control_len, bytes,
+                                        (size_t)source_len),
+                        XM_STICKER_MAX_GIF);
+  }
+  free(options);
+  free(bytes);
+  return out;
+}
+
+// Upload an explicit prepared GIF for Saved; this never sends it to a chat.
+XM_JNI(jbyteArray, savePreparedSticker)(JNIEnv *env, jclass clazz, jlong handle,
+                                       jbyteArray control, jbyteArray gif) {
+  (void)clazz;
+  if (handle == 0 || control == NULL || gif == NULL) return NULL;
+  jsize control_len = 0;
+  uint8_t *bytes = take_bytes(env, control, &control_len);
+  jsize gif_len = 0;
+  uint8_t *gif_bytes = take_bytes(env, gif, &gif_len);
+  jbyteArray out = NULL;
+  if (bytes != NULL && gif_bytes != NULL) {
+    out = session_reply(env, xm_session_save_prepared_sticker(
+                            (const XMNativeSession *)(intptr_t)handle, bytes,
+                            (size_t)control_len, gif_bytes, (size_t)gif_len));
+  }
+  free(bytes);
+  free(gif_bytes);
+  return out;
+}
+
+XM_JNI(void, transferCancel)(JNIEnv *env, jclass clazz, jlong transfer) {
+  (void)env; (void)clazz;
+  if (transfer != 0) xm_file_transfer_cancel((const XMFileTransfer *)(intptr_t)transfer);
+}
+
+XM_JNI(jlong, transferProgress)(JNIEnv *env, jclass clazz, jlong transfer) {
+  (void)env; (void)clazz;
+  if (transfer == 0) return 0;
+  return (jlong)xm_file_transfer_progress((const XMFileTransfer *)(intptr_t)transfer);
+}
+
+XM_JNI(void, transferFree)(JNIEnv *env, jclass clazz, jlong transfer) {
+  (void)env; (void)clazz;
+  if (transfer != 0) xm_file_transfer_free((XMFileTransfer *)(intptr_t)transfer);
+}
+
 // ---------------------------------------------------------------- platform hooks
+
+// Cloud note create/edit: control is favorite_notes::Request JSON (Rust caps it at
+// 1 MiB) and fds carry note media (none in this revision). A live transfer is
+// mandatory; Rust answers not_submitted when the request or lease is unusable.
+#define XM_FAVORITE_UPLOAD_MAX ((size_t)1024 * 1024)
+#define XM_FAVORITE_UPLOAD_FILES 60
+
+XM_JNI(jbyteArray, favoriteUpload)(JNIEnv *env, jclass clazz, jlong handle,
+                                   jbyteArray request, jintArray fds,
+                                   jlong transfer) {
+  (void)clazz;
+  if (handle == 0 || request == NULL || transfer == 0) return NULL;
+  jsize request_len = 0;
+  uint8_t *bytes = take_bytes(env, request, &request_len);
+  if (bytes == NULL) return NULL;
+  if ((size_t)request_len > XM_FAVORITE_UPLOAD_MAX) {
+    free(bytes);
+    return NULL;
+  }
+  jsize count = fds == NULL ? 0 : (*env)->GetArrayLength(env, fds);
+  if (count < 0 || count > XM_FAVORITE_UPLOAD_FILES) {
+    free(bytes);
+    return NULL;
+  }
+  int32_t *descriptors = NULL;
+  if (count > 0) {
+    descriptors = (int32_t *)malloc(sizeof(int32_t) * (size_t)count);
+    if (descriptors == NULL) {
+      free(bytes);
+      return NULL;
+    }
+    (*env)->GetIntArrayRegion(env, fds, 0, count, (jint *)descriptors);
+  }
+  XMNativeReply reply = xm_session_favorite_upload(
+      (const XMNativeSession *)(intptr_t)handle, bytes, (size_t)request_len,
+      descriptors, (size_t)count,
+      (const XMFileTransfer *)(intptr_t)transfer);
+  free(descriptors);
+  free(bytes);
+  return session_reply(env, reply);
+}
+
+// ---------------------------------------------------------------- call ports
+
+#define XM_CALL_FRAME_SAMPLES 320
+#define XM_CALL_VIDEO_MAX_BYTES ((size_t)512 * 1024)
+
+// A call id is 64 lowercase hex characters; anything else can never open a port.
+static uint8_t *call_id_copy(JNIEnv *env, jbyteArray id, size_t *out_len) {
+  if (id == NULL) return NULL;
+  jsize len = (*env)->GetArrayLength(env, id);
+  if (len <= 0 || (size_t)len > 64) return NULL;
+  uint8_t *bytes = (uint8_t *)malloc((size_t)len);
+  if (bytes == NULL) return NULL;
+  (*env)->GetByteArrayRegion(env, id, 0, len, (jbyte *)bytes);
+  if ((*env)->ExceptionCheck(env)) {
+    free(bytes);
+    return NULL;
+  }
+  *out_len = (size_t)len;
+  return bytes;
+}
+
+XM_JNI(jlong, takeCallAudio)(JNIEnv *env, jclass clazz, jlong handle,
+                             jlong generation, jbyteArray id) {
+  (void)clazz;
+  if (handle == 0) return 0;
+  size_t len = 0;
+  uint8_t *bytes = call_id_copy(env, id, &len);
+  if (bytes == NULL) return 0;
+  XMCallAudioPort *port = xm_session_take_call_audio(
+      (const XMNativeSession *)(intptr_t)handle, (uint64_t)generation, bytes, len);
+  free(bytes);
+  return (jlong)(intptr_t)port;
+}
+
+XM_JNI(jlong, takeCallVideo)(JNIEnv *env, jclass clazz, jlong handle,
+                             jlong generation, jbyteArray id) {
+  (void)clazz;
+  if (handle == 0) return 0;
+  size_t len = 0;
+  uint8_t *bytes = call_id_copy(env, id, &len);
+  if (bytes == NULL) return 0;
+  XMCallVideoPort *port = xm_session_take_call_video(
+      (const XMNativeSession *)(intptr_t)handle, (uint64_t)generation, bytes, len);
+  free(bytes);
+  return (jlong)(intptr_t)port;
+}
+
+// The device renders exactly one 20 ms frame; a partial buffer is a caller bug.
+XM_JNI(jboolean, callAudioRender)(JNIEnv *env, jclass clazz, jlong port,
+                                  jshortArray pcm) {
+  (void)clazz;
+  if (port == 0 || pcm == NULL) return JNI_FALSE;
+  if ((*env)->GetArrayLength(env, pcm) != XM_CALL_FRAME_SAMPLES) return JNI_FALSE;
+  int16_t frame[XM_CALL_FRAME_SAMPLES];
+  if (!xm_call_audio_render((const XMCallAudioPort *)(intptr_t)port, frame,
+                            XM_CALL_FRAME_SAMPLES)) {
+    return JNI_FALSE;
+  }
+  (*env)->SetShortArrayRegion(env, pcm, 0, XM_CALL_FRAME_SAMPLES,
+                              (const jshort *)frame);
+  return (*env)->ExceptionCheck(env) ? JNI_FALSE : JNI_TRUE;
+}
+
+XM_JNI(jboolean, callAudioCapture)(JNIEnv *env, jclass clazz, jlong port,
+                                   jint generation, jshortArray pcm) {
+  (void)clazz;
+  if (port == 0 || pcm == NULL || generation <= 0) return JNI_FALSE;
+  if ((*env)->GetArrayLength(env, pcm) != XM_CALL_FRAME_SAMPLES) return JNI_FALSE;
+  int16_t frame[XM_CALL_FRAME_SAMPLES];
+  (*env)->GetShortArrayRegion(env, pcm, 0, XM_CALL_FRAME_SAMPLES,
+                              (jshort *)frame);
+  if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+  return xm_call_audio_capture((const XMCallAudioPort *)(intptr_t)port,
+                               (uint32_t)generation, frame,
+                               XM_CALL_FRAME_SAMPLES)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(jboolean, callAudioActive)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  return port != 0 && xm_call_audio_active((const XMCallAudioPort *)(intptr_t)port);
+}
+
+XM_JNI(jint, callAudioCaptureGeneration)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jint)xm_call_audio_capture_generation(
+      (const XMCallAudioPort *)(intptr_t)port);
+}
+
+XM_JNI(jboolean, callAudioSetMuted)(JNIEnv *env, jclass clazz, jlong port,
+                                    jboolean muted) {
+  (void)env; (void)clazz;
+  if (port == 0) return JNI_FALSE;
+  return xm_call_audio_set_muted((const XMCallAudioPort *)(intptr_t)port,
+                                 muted ? 1 : 0)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(void, callAudioStop)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_audio_stop((const XMCallAudioPort *)(intptr_t)port);
+}
+
+XM_JNI(void, callAudioFree)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_audio_free((XMCallAudioPort *)(intptr_t)port);
+}
+
+// meta = [timestampMs, codec, orientation, flags]; the frame bytes are copied
+// before the Rust frame is released, so a slow reader never leaks a frame.
+XM_JNI(jbyteArray, callVideoPop)(JNIEnv *env, jclass clazz, jlong port,
+                                 jlongArray meta) {
+  (void)clazz;
+  if (port == 0) return NULL;
+  XMCallVideoFrame frame = xm_call_video_pop((const XMCallVideoPort *)(intptr_t)port);
+  jbyteArray out = NULL;
+  if (frame.bytes != NULL && frame.len > 0 && frame.len <= XM_CALL_VIDEO_MAX_BYTES) {
+    out = (*env)->NewByteArray(env, (jsize)frame.len);
+    if (out != NULL) {
+      (*env)->SetByteArrayRegion(env, out, 0, (jsize)frame.len,
+                                 (const jbyte *)frame.bytes);
+    }
+  }
+  if (meta != NULL && (*env)->GetArrayLength(env, meta) >= 4) {
+    jlong values[4];
+    values[0] = (jlong)frame.timestamp_ms;
+    values[1] = (jlong)frame.codec;
+    values[2] = (jlong)frame.orientation;
+    values[3] = (jlong)frame.flags;
+    (*env)->SetLongArrayRegion(env, meta, 0, 4, (const jlong *)values);
+  }
+  xm_call_video_frame_free(frame);
+  return out;
+}
+
+XM_JNI(jboolean, callVideoActive)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  return port != 0 && xm_call_video_active((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jboolean, callVideoSetWatching)(JNIEnv *env, jclass clazz, jlong port,
+                                       jboolean watching) {
+  (void)env; (void)clazz;
+  if (port == 0) return JNI_FALSE;
+  return xm_call_video_set_watching((const XMCallVideoPort *)(intptr_t)port,
+                                    watching ? 1 : 0)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(void, callVideoRequestKeyframe)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_video_request_keyframe((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(void, callVideoResync)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_video_resync((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(void, callVideoFree)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port != 0) xm_call_video_free((XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jint, callVideoCameraCodec)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jint)xm_call_video_camera_codec((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jboolean, callVideoCameraRequest)(JNIEnv *env, jclass clazz, jlong port,
+                                         jboolean enabled, jboolean mic,
+                                         jboolean micOnly) {
+  (void)env; (void)clazz;
+  if (port == 0) return JNI_FALSE;
+  return xm_call_video_camera_request((const XMCallVideoPort *)(intptr_t)port,
+                                      enabled ? 1 : 0, mic ? 1 : 0,
+                                      micOnly ? 1 : 0)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(jint, callVideoCameraStatus)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jint)xm_call_video_camera_status((const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jint, callVideoCameraGeneration)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jint)xm_call_video_camera_generation(
+      (const XMCallVideoPort *)(intptr_t)port);
+}
+
+XM_JNI(jboolean, callVideoCameraNeedKeyframe)(JNIEnv *env, jclass clazz,
+                                              jlong port, jint generation) {
+  (void)env; (void)clazz;
+  if (port == 0 || generation <= 0) return JNI_FALSE;
+  return xm_call_video_camera_keyframe((const XMCallVideoPort *)(intptr_t)port,
+                                       (uint32_t)generation)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+XM_JNI(jlong, callVideoCameraSentPackets)(JNIEnv *env, jclass clazz, jlong port) {
+  (void)env; (void)clazz;
+  if (port == 0) return 0;
+  return (jlong)xm_call_video_camera_sent_packets(
+      (const XMCallVideoPort *)(intptr_t)port);
+}
+
+// One encoded camera access unit. The encoder runs in Kotlin; Rust only packetizes.
+XM_JNI(jboolean, callVideoCameraFrame)(JNIEnv *env, jclass clazz, jlong port,
+                                       jint generation, jint captureMs,
+                                       jbyteArray bytes) {
+  (void)clazz;
+  if (port == 0 || bytes == NULL || generation <= 0) return JNI_FALSE;
+  jsize len = (*env)->GetArrayLength(env, bytes);
+  if (len <= 0 || (size_t)len > XM_CALL_VIDEO_MAX_BYTES) return JNI_FALSE;
+  uint8_t *copy = (uint8_t *)malloc((size_t)len);
+  if (copy == NULL) return JNI_FALSE;
+  (*env)->GetByteArrayRegion(env, bytes, 0, len, (jbyte *)copy);
+  if ((*env)->ExceptionCheck(env)) {
+    free(copy);
+    return JNI_FALSE;
+  }
+  uint8_t sent = xm_call_video_camera_frame(
+      (const XMCallVideoPort *)(intptr_t)port, (uint32_t)generation,
+      (uint32_t)captureMs, copy, (size_t)len);
+  free(copy);
+  return sent ? JNI_TRUE : JNI_FALSE;
+}
 
 // Kept alive by the VM; NULL means the Kotlin class could not be bound and the
 // hook reports "unsupported" instead of crashing.

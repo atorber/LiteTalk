@@ -1,7 +1,11 @@
 package dev.agentwechat.litetalk
 
+import android.app.Activity
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import dev.agentwechat.litetalk.calls.video.CallVideoPip
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
@@ -23,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,35 +41,65 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.agentwechat.litetalk.login.LoginScreen
+import dev.agentwechat.litetalk.notify.MessageNotifier
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.settings.AccountsScreen
+import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.SettingsScreen
 import dev.agentwechat.litetalk.workspace.DeveloperSelfCheck
 import dev.agentwechat.litetalk.workspace.RouteStore
 import dev.agentwechat.litetalk.workspace.SavedAccount
 import dev.agentwechat.litetalk.workspace.WorkspaceShell
+import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.i18n.tr
+import dev.agentwechat.litetalk.i18n.AppLocale
 
 /** 登录入口；有已保存账号时直接进入五栏 [WorkspaceShell]（原生的开发者自检已移到设置标签）。 */
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+    /** 从通知点进来时要打开的会话；壳层取走后清空，避免旋转或返回后重复打开。 */
+    private var pendingThread by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consumeThread(intent)
+        addOnNewIntentListener { incoming -> consumeThread(incoming) }
         enableEdgeToEdge()
+        // 启动时先应用已保存的语言，首帧就按该语言显示（默认跟随系统语言中的中文）。
+        AppLocale.select(AppPreferences(this).language())
         setContent {
             PyTheme {
-                HomeScreen()
+                HomeScreen(pendingThread = pendingThread, onThreadHandled = { pendingThread = null })
             }
         }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // API 31+ 由 CallVideoHost 的 autoEnter 处理；更老的系统在这里手工进入画中画。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && CallVideoPip.wantsAutoEnter) {
+            CallVideoPip.enter(this)
+        }
+    }
+
+    private fun consumeThread(incoming: Intent?) {
+        val source = incoming ?: return
+        val thread = source.getStringExtra(MessageNotifier.EXTRA_THREAD)?.takeIf { it.isNotBlank() } ?: return
+        source.removeExtra(MessageNotifier.EXTRA_THREAD)
+        pendingThread = thread
     }
 }
 
 @Composable
-private fun HomeScreen() {
+private fun HomeScreen(pendingThread: String?, onThreadHandled: () -> Unit) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var selected by remember { mutableStateOf<SavedAccount?>(null) }
@@ -76,12 +111,33 @@ private fun HomeScreen() {
     }
 
     val current = selected
+    // 开启了后台收信的账号：「返回」离开工作区时退到后台而不是销毁会话，
+    // 否则返回键会连同控制器一起停掉后台接收。
+    val activity = context as? Activity
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val shellPreferences = remember { AppPreferences(context) }
+    var keepAfterBack by remember(current) { mutableStateOf(false) }
+    DisposableEffect(current, lifecycle) {
+        fun refreshKeep() {
+            keepAfterBack = current != null && shellPreferences.backgroundReceive(current.account)
+        }
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) refreshKeep() }
+        lifecycle.addObserver(observer)
+        refreshKeep()
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    BackHandler(enabled = keepAfterBack) { activity?.moveTaskToBack(true) }
     if (current != null && !chooser && !settings && !accounts) {
         // 壳层自带 Scaffold / 系统栏处理，这里不再套一层 Scaffold 的 insets。
         WorkspaceShell(
             saved = current,
             modifier = Modifier.fillMaxSize(),
             onSwitchAccount = { chooser = true },
+            pendingThread = pendingThread,
+            onThreadHandled = onThreadHandled,
+            // 账号页退出/移除当前账号后回到账号选择；路由刷新只替换保存的路由，不打断当前连接。
+            onLoggedOut = { selected = null },
+            onRouteRefreshed = { refreshed -> if (selected?.account == refreshed.account) selected = refreshed },
         )
         return
     }
@@ -149,13 +205,13 @@ private fun LoginLanding(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = "小而美",
+                text = tr("小而美"),
                 style = type.largeTitle,
                 color = colors.primaryText,
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = "已保存账号",
+                text = tr("已保存账号"),
                 style = type.footnote,
                 color = colors.accent,
                 maxLines = 1,
@@ -167,7 +223,7 @@ private fun LoginLanding(
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             )
             Text(
-                text = "设置",
+                text = tr("设置"),
                 style = type.footnote,
                 color = colors.secondaryText,
                 maxLines = 1,
@@ -180,7 +236,7 @@ private fun LoginLanding(
             )
         }
         Text(
-            "扫码添加账号，使用与 iOS 共享的 Rust 协议核心。",
+            tr("扫码添加账号，使用与 iOS 共享的 Rust 协议核心。"),
             style = type.subheadline,
             color = colors.secondaryText,
         )
@@ -204,7 +260,7 @@ private fun LoginLanding(
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    text = "返回当前账号：${selected.account}",
+                    text = tr("返回当前账号：{0}", selected.account),
                     style = type.subheadline,
                     color = colors.accent,
                     maxLines = 1,
@@ -224,7 +280,7 @@ private fun LoginLanding(
 
         Spacer(Modifier.height(4.dp))
         Text(
-            "合规提示：这是第三方微信客户端，使用非官方协议，存在账号风险；不要公开发布。",
+            tr("合规提示：这是第三方微信客户端，使用非官方协议，存在账号风险；不要公开发布。"),
             style = type.caption,
             color = colors.tertiaryText,
             textAlign = TextAlign.Start,

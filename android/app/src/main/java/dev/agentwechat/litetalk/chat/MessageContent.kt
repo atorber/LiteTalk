@@ -37,6 +37,9 @@ import java.net.URI
 import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.agentwechat.litetalk.i18n.tr
+import dev.agentwechat.litetalk.channels.ChannelsPlayback
+import dev.agentwechat.litetalk.richtext.RichMessageContentView
 
 /** Display-only projection. Opaque packets, keys, XML and thumbnail URLs never enter the UI. */
 internal data class MessageContentProjection(
@@ -60,6 +63,8 @@ internal fun MessageContent(
     selectable: Boolean = false,
     mediaInteractive: Boolean = false,
     onQuoteClick: (() -> Unit)? = null,
+    onOpenForwardLink: ((String, String?) -> Unit)? = null,
+    onOpenChannels: ((ChatRow) -> Unit)? = null,
 ) {
     val content = remember(message.body, message.payload) { projectMessageContent(message) }
     val raw = remember(message.payload) { runCatching { JSONObject(message.payload) }.getOrElse { JSONObject() } }
@@ -71,6 +76,8 @@ internal fun MessageContent(
             ink = ink,
             mediaInteractive = mediaInteractive,
             onQuoteClick = onQuoteClick,
+            onOpenForwardLink = onOpenForwardLink,
+            onOpenChannels = onOpenChannels,
         )
     }
     if (selectable) {
@@ -88,6 +95,8 @@ private fun MessageContentBody(
     ink: Color,
     mediaInteractive: Boolean,
     onQuoteClick: (() -> Unit)?,
+    onOpenForwardLink: ((String, String?) -> Unit)?,
+    onOpenChannels: ((ChatRow) -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -154,25 +163,25 @@ private fun MessageContentBody(
             video != null -> MediaPlaceholderCard(
                 isVideo = true,
                 badge = video.positiveLong("seconds")?.let(::formatDurationSeconds),
-                caption = if (mediaInteractive) "点击播放" else content.details.firstOrNull(),
+                caption = if (mediaInteractive) tr("点击播放") else content.details.firstOrNull(),
                 ink = ink,
             )
             image != null -> {
                 val groupCount = raw.positiveLong("imageGroupCount")
                 val badge = when {
-                    groupCount != null -> "${groupCount}张"
-                    content.body?.contains("原图") == true -> "原图"
+                    groupCount != null -> tr("{0}张", groupCount)
+                    content.body?.contains("原图") == true -> tr("原图")
                     else -> null
                 }
                 MediaPlaceholderCard(
                     isVideo = false,
                     badge = badge,
-                    caption = if (mediaInteractive) "点击查看" else content.details.firstOrNull(),
+                    caption = if (mediaInteractive) tr("点击查看") else content.details.firstOrNull(),
                     ink = ink,
                 )
             }
             payment != null -> PaymentCardContent(content, ink)
-            forward != null -> ForwardRecordCardContent(content, ink)
+            forward != null -> ForwardRecordCardContent(forward, content, ink, onOpenForwardLink)
             call != null -> CallHistoryContent(content, ink)
             link != null -> {
                 val icon = when (link.text("kind")) {
@@ -180,7 +189,17 @@ private fun MessageContentBody(
                     "video", "channels" -> PyIcons.video
                     else -> PyIcons.link
                 }
-                StructuredCardContent(icon = icon, content = content, ink = ink)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    StructuredCardContent(icon = icon, content = content, ink = ink)
+                    if (onOpenChannels != null && ChannelsPlayback.hasPlayableLink(message.payload)) {
+                        Text(
+                            text = tr("播放视频号视频"),
+                            style = type.footnote.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.accent,
+                            modifier = Modifier.clickable { onOpenChannels(message) }.padding(vertical = 4.dp),
+                        )
+                    }
+                }
             }
             location != null -> StructuredCardContent(icon = PyIcons.location, content = content, ink = ink)
             contact != null -> StructuredCardContent(icon = PyIcons.contacts, content = content, ink = ink)
@@ -190,7 +209,7 @@ private fun MessageContentBody(
                     Text(it, style = type.headline, color = ink)
                 }
                 content.body?.let {
-                    Text(it, style = type.body, color = ink)
+                    RichMessageContentView(source = it, color = ink)
                 }
                 content.details.forEach {
                     Text(it, style = type.footnote, color = ink.copy(alpha = 0.8f))
@@ -214,10 +233,10 @@ private fun VoiceBubbleContent(
     val barWidth = (72f + (seconds.coerceAtMost(60.0) / 60.0 * 96.0).toFloat()).dp
     val streamState = voice.text("streamState")
     val subText = when (streamState) {
-        "pending" -> "语音接收中"
-        "incomplete" -> "语音不完整"
-        "cancelled" -> "语音已取消"
-        else -> if (mediaInteractive) "点击播放" else content.details.firstOrNull()
+        "pending" -> tr("语音接收中")
+        "incomplete" -> tr("语音不完整")
+        "cancelled" -> tr("语音已取消")
+        else -> if (mediaInteractive) tr("点击播放") else content.details.firstOrNull()
     }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
@@ -271,7 +290,7 @@ private fun FileCardContent(
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
-    val fileName = file.text("name") ?: content.body ?: "未命名文件"
+    val fileName = file.text("name") ?: content.body ?: tr("未命名文件")
     val ext = fileName.substringAfterLast('.', "").uppercase(Locale.ROOT).takeIf {
         it.isNotEmpty() && it != fileName.uppercase(Locale.ROOT) && it.length <= 4
     }
@@ -280,8 +299,8 @@ private fun FileCardContent(
     val meta = listOfNotNull(
         sizeText,
         when {
-            uploading -> "发送端上传中"
-            mediaInteractive -> "点击查看"
+            uploading -> tr("发送端上传中")
+            mediaInteractive -> tr("点击查看")
             else -> content.details.firstOrNull { it != sizeText }
         },
     ).joinToString(" · ")
@@ -438,15 +457,24 @@ private fun PaymentCardContent(content: MessageContentProjection, ink: Color) {
 }
 
 @Composable
-private fun ForwardRecordCardContent(content: MessageContentProjection, ink: Color) {
+private fun ForwardRecordCardContent(
+    forward: JSONObject,
+    content: MessageContentProjection,
+    ink: Color,
+    onOpenLink: ((String, String?) -> Unit)?,
+) {
+    val colors = PyTheme.colors
     val type = PyTheme.type
+    val record = remember(forward) { ForwardedRecords.of(forward) }
+    val flattened = record?.flattened.orEmpty()
+    val shownItems = flattened.take(FORWARD_ITEMS_SHOWN)
     val excerptLines = content.details.flatMap { it.lines() }.filter { it.isNotBlank() }.take(4)
     Column(
         modifier = Modifier.widthIn(min = 184.dp, max = 260.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
-            text = content.body ?: "聊天记录",
+            text = content.body ?: tr("聊天记录"),
             style = type.subheadline.copy(fontWeight = FontWeight.SemiBold),
             color = ink,
             maxLines = 2,
@@ -475,8 +503,55 @@ private fun ForwardRecordCardContent(content: MessageContentProjection, ink: Col
             }
         }
         HorizontalDivider(thickness = 0.5.dp, color = ink.copy(alpha = 0.14f))
+        if (shownItems.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                shownItems.forEach { item ->
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        if (item.senderName.isNotEmpty()) {
+                            Text(
+                                text = item.senderName,
+                                style = type.caption2,
+                                color = ink.copy(alpha = 0.58f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = item.headline,
+                            style = type.caption,
+                            color = ink.copy(alpha = 0.86f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val link = item.linkUrl
+                        if (link != null && onOpenLink != null) {
+                            Row(
+                                modifier = Modifier.clickable { onOpenLink(link, item.title.takeIf { it.isNotEmpty() }) },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PyIcons.link,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = link,
+                                    style = type.caption2,
+                                    color = colors.accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = ink.copy(alpha = 0.14f))
+        }
         Text(
-            text = "聊天记录",
+            text = if (flattened.isNotEmpty()) tr("聊天记录 · 共 {0} 条", flattened.size) else tr("聊天记录"),
             style = type.caption2,
             color = ink.copy(alpha = 0.58f),
         )
@@ -498,7 +573,7 @@ private fun CallHistoryContent(content: MessageContentProjection, ink: Color) {
             modifier = Modifier.size(18.dp),
         )
         Text(
-            text = content.body ?: content.title ?: "语音/视频通话",
+            text = content.body ?: content.title ?: tr("语音/视频通话"),
             style = type.subheadline,
             color = ink,
         )
@@ -567,95 +642,95 @@ private fun formatDurationSeconds(seconds: Long): String {
 /** Consumes the same top-level row serialized by protocol-bridge's sync projection. */
 internal fun projectMessageContent(message: ChatRow): MessageContentProjection {
     val row = runCatching { JSONObject(message.payload) }.getOrElse { JSONObject() }
-    val body = message.body.takeIf { it.isNotBlank() } ?: "[消息内容为空]"
+    val body = message.body.takeIf { it.isNotBlank() } ?: tr("[消息内容为空]")
     // A redacted row must not accidentally render stale attachment metadata.
     if (body == "消息已撤回") return MessageContentProjection(body = body, notice = true)
     if (row.has("systemNoticeType") && !row.isNull("systemNoticeType")) {
-        return MessageContentProjection(title = if (row.optJSONObject("patNotice") != null) "拍一拍" else "系统通知",
+        return MessageContentProjection(title = if (row.optJSONObject("patNotice") != null) tr("拍一拍") else tr("系统通知"),
             body = body, notice = true)
     }
     val quote = quotePreview(row)
     fun card(title: String, text: String?, details: List<String> = emptyList()) =
         MessageContentProjection(title, text, details.distinct(), quote)
     row.optJSONObject("callHistory")?.let {
-        return card("语音/视频通话", it.text("detail") ?: body)
+        return card(tr("语音/视频通话"), it.text("detail") ?: body)
     }
     row.optJSONObject("attachedContact")?.let {
-        return card(if (it.text("cardKind") == "channels") "视频号名片" else "联系人名片",
-            it.text("nickname") ?: it.text("username") ?: "未提供名称",
-            listOfNotNull(it.text("username")?.let { value -> "账号：$value" },
-                it.text("alias")?.let { value -> "微信号：$value" }, it.text("certInfo")))
+        return card(if (it.text("cardKind") == "channels") tr("视频号名片") else tr("联系人名片"),
+            it.text("nickname") ?: it.text("username") ?: tr("未提供名称"),
+            listOfNotNull(it.text("username")?.let { value -> tr("账号：{0}", value) },
+                it.text("alias")?.let { value -> tr("微信号：{0}", value) }, it.text("certInfo")))
     }
     row.optJSONObject("attachedLocation")?.let {
         val lat = it.optDouble("latitude", Double.NaN)
         val lon = it.optDouble("longitude", Double.NaN)
         val coordinates = if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0)
-            String.format(Locale.ROOT, "坐标：%.6f, %.6f（坐标系未确认）", lat, lon) else "坐标不可用"
-        return card("位置", it.text("name") ?: it.text("address") ?: "位置标记",
+            String.format(Locale.ROOT, tr("坐标：%.6f, %.6f（坐标系未确认）"), lat, lon) else tr("坐标不可用")
+        return card(tr("位置"), it.text("name") ?: it.text("address") ?: tr("位置标记"),
             listOfNotNull(it.text("address"), coordinates))
     }
     row.optJSONObject("attachedGroupNote")?.let { note ->
         val entries = note.optJSONArray("entries").objects().mapIndexedNotNull { index, entry ->
             entry.text("text")?.let { "${index + 1}. $it" }
         }
-        return card("群接龙", note.text("title") ?: body,
-            listOfNotNull(note.text("format")?.let { "格式：$it" }, note.text("extra")) + entries +
-                if (note.optBoolean("complete", false)) emptyList() else listOf("接龙内容尚不完整"))
+        return card(tr("群接龙"), note.text("title") ?: body,
+            listOfNotNull(note.text("format")?.let { tr("格式：{0}", it) }, note.text("extra")) + entries +
+                if (note.optBoolean("complete", false)) emptyList() else listOf(tr("接龙内容尚不完整")))
     }
     row.optJSONObject("attachedForward")?.let {
-        return card("合并转发", it.text("title") ?: "聊天记录",
+        return card(tr("合并转发"), it.text("title") ?: tr("聊天记录"),
             listOfNotNull(it.text("summary"), it.text("transcript"),
-                "内容已截断".takeIf { _ -> it.optBoolean("truncated") },
-                "完整记录尚待宿主展开接入".takeIf { _ -> it.optBoolean("needsExpansion") || it.text("transcript") == null },
-                "记录包含媒体；媒体尚待宿主接入".takeIf { _ -> it.optBoolean("hasMedia") }))
+                tr("内容已截断").takeIf { _ -> it.optBoolean("truncated") },
+                tr("完整记录尚待宿主展开接入").takeIf { _ -> it.optBoolean("needsExpansion") || it.text("transcript") == null },
+                tr("记录包含媒体；媒体尚待宿主接入").takeIf { _ -> it.optBoolean("hasMedia") }))
     }
     row.optJSONObject("attachedLink")?.let {
         val kind = it.text("kind")
-        val label = when (kind) { "music" -> "音乐分享"; "video" -> "视频链接"; "channels" -> "视频号"; else -> "链接卡片" }
+        val label = when (kind) { "music" -> tr("音乐分享"); "video" -> tr("视频链接"); "channels" -> tr("视频号"); else -> tr("链接卡片") }
         val music = it.optJSONObject("music")
         return card(label, it.text("title") ?: it.text("source") ?: label,
-            listOfNotNull(it.text("summary"), it.text("source")?.let { value -> "来源：$value" },
+            listOfNotNull(it.text("summary"), it.text("source")?.let { value -> tr("来源：{0}", value) },
                 it.text("url")?.let(::displayWebAddress),
                 music?.text("singer"), music?.text("album"),
-                music?.positiveLong("durationMS")?.let { ms -> "时长：${ms / 1000}秒" },
-                it.positiveLong("durationSeconds")?.let { seconds -> "时长：${seconds}秒" },
+                music?.positiveLong("durationMS")?.let { ms -> tr("时长：{0}秒", ms / 1000) },
+                it.positiveLong("durationSeconds")?.let { seconds -> tr("时长：{0}秒", seconds) },
                 MEDIA_PENDING.takeIf { kind == "channels" }))
     }
     row.optJSONObject("attachedFile")?.let {
-        return card("文件", it.text("name") ?: "未命名文件", listOfNotNull(
+        return card(tr("文件"), it.text("name") ?: tr("未命名文件"), listOfNotNull(
             it.positiveLong("byteCount")?.let(::byteLabel),
-            if (it.optBoolean("uploading")) "发送端正在上传；尚待宿主媒体接入" else MEDIA_PENDING))
+            if (it.optBoolean("uploading")) tr("发送端正在上传；尚待宿主媒体接入") else MEDIA_PENDING))
     }
     row.optJSONObject("attachedVoice")?.let {
-        val state = when (it.text("streamState")) { "pending" -> "语音接收中"; "incomplete" -> "语音不完整"; "cancelled" -> "语音已取消"; else -> null }
-        return card("语音", it.positiveLong("durationMS")?.let { ms -> String.format(Locale.ROOT, "%.1f 秒", ms / 1000.0) },
+        val state = when (it.text("streamState")) { "pending" -> tr("语音接收中"); "incomplete" -> tr("语音不完整"); "cancelled" -> tr("语音已取消"); else -> null }
+        return card(tr("语音"), it.positiveLong("durationMS")?.let { ms -> String.format(Locale.ROOT, tr("%.1f 秒"), ms / 1000.0) },
             listOfNotNull(state, MEDIA_PENDING))
     }
     row.optJSONObject("attachedVideo")?.let {
         val copies = it.optJSONArray("copies").objects().map { copy ->
-            listOfNotNull(when (copy.text("kind")) { "original" -> "原始版本"; else -> "标准版本" },
+            listOfNotNull(when (copy.text("kind")) { "original" -> tr("原始版本"); else -> tr("标准版本") },
                 copy.positiveLong("byteCount")?.let(::byteLabel)).joinToString(" · ")
         }
-        return card("视频", it.positiveLong("seconds")?.let { seconds -> "时长：${seconds}秒" }, copies + MEDIA_PENDING)
+        return card(tr("视频"), it.positiveLong("seconds")?.let { seconds -> tr("时长：{0}秒", seconds) }, copies + MEDIA_PENDING)
     }
     row.optJSONObject("attachedImage")?.let {
         val variants = it.optJSONArray("variants")
         val labels = (0 until (variants?.length() ?: 0)).mapNotNull { index ->
-            when (variants?.optString(index)) { "standard" -> "清晰版"; "thumbnail" -> "缩略图"; "original" -> "原图"; else -> null }
+            when (variants?.optString(index)) { "standard" -> tr("清晰版"); "thumbnail" -> tr("缩略图"); "original" -> tr("原图"); else -> null }
         }
-        return card("图片", labels.takeIf { values -> values.isNotEmpty() }?.joinToString(" · "),
-            listOfNotNull(row.positiveLong("imageGroupCount")?.let { count -> "图片组：${count}项" }, MEDIA_PENDING))
+        return card(tr("图片"), labels.takeIf { values -> values.isNotEmpty() }?.joinToString(" · "),
+            listOfNotNull(row.positiveLong("imageGroupCount")?.let { count -> tr("图片组：{0}项", count) }, MEDIA_PENDING))
     }
     row.optJSONObject("attachedSticker")?.let {
-        return card("表情", null, listOf(if (it.optBoolean("hasBlockedAddress")) "表情来源不可用；尚待宿主媒体接入" else MEDIA_PENDING))
+        return card(tr("表情"), null, listOf(if (it.optBoolean("hasBlockedAddress")) tr("表情来源不可用；尚待宿主媒体接入") else MEDIA_PENDING))
     }
     val app = row.optJSONObject("applicationMessage")
     if (app?.optBoolean("placeholder") == true) {
-        return card("暂不支持的消息", null, listOf("类型：${app.optInt("subtype")}",
-            if (!app.isNull("expansionPacket")) "完整内容尚待宿主展开接入" else "尚无可展示的安全摘要"))
+        return card(tr("暂不支持的消息"), null, listOf(tr("类型：{0}", app.optInt("subtype")),
+            if (!app.isNull("expansionPacket")) tr("完整内容尚待宿主展开接入") else tr("尚无可展示的安全摘要")))
     }
     app?.optJSONObject("paymentCard")?.let {
-        return card(when (it.text("kind")) { "transfer" -> "转账"; "groupAA" -> "群收款"; else -> "红包" },
+        return card(when (it.text("kind")) { "transfer" -> tr("转账"); "groupAA" -> tr("群收款"); else -> tr("红包") },
             it.text("title") ?: body, listOfNotNull(it.text("amountText"), it.text("subtitle")))
     }
     row.optJSONObject("forwardRich")?.let { rich ->
@@ -665,34 +740,37 @@ internal fun projectMessageContent(message: ChatRow): MessageContentProjection {
         val title = fields.text("title") ?: fields.text("textannouncement") ?: identity.text("desc") ?: body
         return card(label, title, listOfNotNull(fields.text("des"), fields.text("sourcedisplayname"),
             identity.text("nickname"), identity.text("bizNickname"), identity.text("sourcedisplayname"),
-            identity.text("pagepath")?.let { "页面：$it" },
-            (identity.text("appid") ?: fields.text("appid"))?.let { "应用 ID：$it" },
+            identity.text("pagepath")?.let { tr("页面：{0}", it) },
+            (identity.text("appid") ?: fields.text("appid"))?.let { tr("应用 ID：{0}", it) },
             fields.text("url")?.let(::displayWebAddress)))
     }
     return MessageContentProjection(title = app?.let { applicationLabel(it.optInt("subtype")) }, body = body, quote = quote)
 }
 
-private const val MEDIA_PENDING = "未下载 · 尚待宿主媒体下载、预览和播放接入"
+private val MEDIA_PENDING: String get() = tr("未下载 · 尚待宿主媒体下载、预览和播放接入")
 
 private fun quotePreview(row: JSONObject): String? {
     val excerpt = row.optJSONObject("embeddedQuote")
-    if (excerpt == null) return row.text("quoteServerID")?.let { "引用消息 · 原文未随本条消息提供" }
+    if (excerpt == null) return row.text("quoteServerID")?.let { tr("引用消息 · 原文未随本条消息提供") }
     val label = when (excerpt.text("kind")) {
-        "image" -> "图片"; "sticker" -> "表情"; "contact" -> "联系人名片"; "location" -> "位置"
-        "link" -> "链接"; "file" -> "文件"; "forwarded" -> "合并转发"; "channels" -> "视频号"; else -> "文字"
+        "image" -> tr("图片"); "sticker" -> tr("表情"); "contact" -> tr("联系人名片"); "location" -> tr("位置")
+        "link" -> tr("链接"); "file" -> tr("文件"); "forwarded" -> tr("合并转发"); "channels" -> tr("视频号"); else -> tr("文字")
     }
     val link = excerpt.optJSONObject("link")
     val text = excerpt.text("text") ?: link?.text("title") ?: link?.text("summary")
-    return listOfNotNull("引用 · $label", text,
-        "（摘要已截断）".takeIf { excerpt.optBoolean("truncated") }).joinToString("\n")
+    return listOfNotNull(tr("引用 · {0}", label), text,
+        tr("（摘要已截断）").takeIf { excerpt.optBoolean("truncated") }).joinToString("\n")
 }
 
 private fun applicationLabel(subtype: Int): String = when (subtype) {
-    1 -> "应用文本"; 3 -> "音乐分享"; 4 -> "视频链接"; 17 -> "实时位置"; 24 -> "笔记"; 33, 36 -> "小程序"; 51 -> "视频号"; 63 -> "视频号直播"
-    74 -> "群工具"; 87 -> "群公告"; 2000 -> "转账"; 2001 -> "红包 / 群收款"; else -> "应用消息"
+    1 -> tr("应用文本"); 3 -> tr("音乐分享"); 4 -> tr("视频链接"); 17 -> tr("实时位置"); 24 -> tr("笔记"); 33, 36 -> tr("小程序"); 51 -> tr("视频号"); 63 -> tr("视频号直播")
+    74 -> tr("群工具"); 87 -> tr("群公告"); 2000 -> tr("转账"); 2001 -> tr("红包 / 群收款"); else -> tr("应用消息")
 }
 
 /** Read only actual strings, never JSONObject.toString() or encoded packet contents. */
+/** 合并转发记录卡片内最多直接列出的条目数，其余只计数。 */
+private const val FORWARD_ITEMS_SHOWN = 5
+
 private fun JSONObject.text(key: String): String? = (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
 private fun JSONObject.positiveLong(key: String): Long? = (opt(key) as? Number)?.toLong()?.takeIf { it > 0 }
 private fun JSONArray?.objects(): List<JSONObject> =

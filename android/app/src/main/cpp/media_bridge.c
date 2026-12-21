@@ -28,6 +28,11 @@ extern XMNativeReply xm_session_fetch_video_into(const XMNativeSession *, const 
 extern XMNativeReply xm_session_fetch_original_picture_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
 extern XMNativeReply xm_session_fetch_picture_preview(const XMNativeSession *, const uint8_t *, size_t, const XMFileTransfer *);
 extern XMNativeReply xm_session_fetch_voice(const XMNativeSession *, const uint8_t *, size_t, const XMFileTransfer *);
+extern XMNativeReply xm_session_fetch_favorite_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
+// Prepared Moments jobs stay usable for one invocation only; this legacy wrapper
+// prepares on the caller thread and consumes the slot immediately.
+extern XMNativeReply xm_session_fetch_moments_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
+extern XMNativeReply xm_session_fetch_channels_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
 
 #define MEDIA_JNI(ret, name) JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_MediaNative_##name
 #define MEDIA_CONTROL_MAX (2 * 1024 * 1024)
@@ -174,6 +179,68 @@ MEDIA_JNI(jbyteArray, fetchInto)(JNIEnv *env, jclass cls, jlong session,
         case 1: reply = xm_session_fetch_video_into(owner, bytes, len, copy, signal); break;
         default: reply = xm_session_fetch_original_picture_into(owner, bytes, len, copy, signal); break;
     }
+    free(bytes);
+    close(copy);
+    media_release(transfer);
+    return media_reply(env, reply, 4096);
+}
+// Cloud favorite asset: control is {generation, account, selection} (Rust caps it at
+// 4096 bytes) and the reply is a verifiedFile receipt or a problem envelope, never
+// the file itself. Null is bridge rejection, NOT a successful download.
+MEDIA_JNI(jbyteArray, fetchFavoriteInto)(JNIEnv *env, jclass cls, jlong session,
+    jbyteArray control, jint fd, jlong transfer) {
+    (void)cls;
+    if (session == 0) return NULL;
+    int copy = media_destination(fd);
+    if (copy < 0) return NULL;
+    size_t len = 0;
+    uint8_t *bytes = media_control(env, control, &len);
+    XMFileTransfer *signal = bytes != NULL ? media_acquire(transfer) : NULL;
+    if (signal == NULL) { free(bytes); close(copy); return NULL; }
+    XMNativeReply reply = xm_session_fetch_favorite_into(
+        (const XMNativeSession *)(intptr_t)session, bytes, len, copy, signal);
+    free(bytes);
+    close(copy);
+    media_release(transfer);
+    return media_reply(env, reply, 4096);
+}
+// Moments media: control is {account, generation, post, version, index, preview,
+// comment_index?, comment_kind?}. Rust resolves the source from the authenticated
+// post snapshot, so the host never supplies URLs or keys. The reply is a
+// verifiedFile receipt plus momentsMediaKind, or an error envelope; the file
+// itself is written through the duplicated descriptor. Null is bridge rejection.
+MEDIA_JNI(jbyteArray, fetchMomentsInto)(JNIEnv *env, jclass cls, jlong session,
+    jbyteArray control, jint fd, jlong transfer) {
+    (void)cls;
+    if (session == 0) return NULL;
+    int copy = media_destination(fd);
+    if (copy < 0) return NULL;
+    size_t len = 0;
+    uint8_t *bytes = media_control(env, control, &len);
+    XMFileTransfer *signal = bytes != NULL ? media_acquire(transfer) : NULL;
+    if (signal == NULL) { free(bytes); close(copy); return NULL; }
+    XMNativeReply reply = xm_session_fetch_moments_into(
+        (const XMNativeSession *)(intptr_t)session, bytes, len, copy, signal);
+    free(bytes);
+    close(copy);
+    media_release(transfer);
+    return media_reply(env, reply, 4096);
+}
+// Channels video: control is {thread, server_id, packet} (base64). Rust resolves
+// the signed URL from the account's message snapshot; the reply is a verifiedFile
+// receipt (byteCount, sha256) or an error envelope. Never returns the file itself.
+MEDIA_JNI(jbyteArray, fetchChannelsInto)(JNIEnv *env, jclass cls, jlong session,
+    jbyteArray control, jint fd, jlong transfer) {
+    (void)cls;
+    if (session == 0) return NULL;
+    int copy = media_destination(fd);
+    if (copy < 0) return NULL;
+    size_t len = 0;
+    uint8_t *bytes = media_control(env, control, &len);
+    XMFileTransfer *signal = bytes != NULL ? media_acquire(transfer) : NULL;
+    if (signal == NULL) { free(bytes); close(copy); return NULL; }
+    XMNativeReply reply = xm_session_fetch_channels_into(
+        (const XMNativeSession *)(intptr_t)session, bytes, len, copy, signal);
     free(bytes);
     close(copy);
     media_release(transfer);

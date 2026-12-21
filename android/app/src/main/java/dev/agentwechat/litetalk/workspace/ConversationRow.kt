@@ -54,6 +54,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 会话行，视觉层次对齐 iOS `ChatRow`（ios/App/XiaoeMeiApp.swift:1740）。
@@ -134,7 +135,7 @@ internal fun ConversationRow(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "标为已读",
+                            text = tr("标为已读"),
                             style = type.footnote,
                             color = colors.tokenWhite,
                             maxLines = 1,
@@ -153,7 +154,7 @@ internal fun ConversationRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (pinned) "取消置顶" else "置顶",
+                        text = if (pinned) tr("取消置顶") else tr("置顶"),
                         style = type.footnote,
                         color = colors.accentContentColor(),
                         maxLines = 1,
@@ -171,7 +172,7 @@ internal fun ConversationRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (muted) "提醒" else "免打扰",
+                        text = if (muted) tr("提醒") else tr("免打扰"),
                         style = type.footnote,
                         color = colors.tokenWhite,
                         maxLines = 1,
@@ -254,15 +255,15 @@ internal fun ConversationRow(
                                             color = colors.destructive,
                                             fontWeight = FontWeight.Medium,
                                         ),
-                                    ) { append("[有人@我] ") }
+                                    ) { append(tr("[有人@我] ")) }
                                     if (senderPrefix != null) append("$senderPrefix：")
                                     append(thread.preview)
                                 }
                                 draftText.isNotEmpty() -> {
-                                    withStyle(SpanStyle(color = colors.destructive)) { append("[草稿] ") }
+                                    withStyle(SpanStyle(color = colors.destructive)) { append(tr("[草稿] ")) }
                                     append(draftText)
                                 }
-                                thread.outgoing -> append("我：${thread.preview}")
+                                thread.outgoing -> append(tr("我：{0}", thread.preview))
                                 senderPrefix != null -> append("$senderPrefix：${thread.preview}")
                                 else -> append(thread.preview)
                             }
@@ -281,7 +282,7 @@ internal fun ConversationRow(
                             if (muted) {
                                 Icon(
                                     imageVector = PyIcons.muted,
-                                    contentDescription = "消息免打扰",
+                                    contentDescription = tr("消息免打扰"),
                                     tint = colors.tertiaryText,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -289,7 +290,7 @@ internal fun ConversationRow(
                             if (pinned) {
                                 Icon(
                                     imageVector = PyIcons.pin,
-                                    contentDescription = "已置顶",
+                                    contentDescription = tr("已置顶"),
                                     tint = colors.tertiaryText,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -310,7 +311,7 @@ internal fun ConversationRow(
         ) {
             if (showMarkRead) {
                 DropdownMenuItem(
-                    text = { Text("标为已读") },
+                    text = { Text(tr("标为已读")) },
                     leadingIcon = { Icon(PyIcons.doneAll, contentDescription = null) },
                     onClick = {
                         menuOpen = false
@@ -319,7 +320,7 @@ internal fun ConversationRow(
                 )
             }
             DropdownMenuItem(
-                text = { Text(if (pinned) "取消置顶该会话" else "置顶该会话") },
+                text = { Text(if (pinned) tr("取消置顶该会话") else tr("置顶该会话")) },
                 leadingIcon = { Icon(PyIcons.pin, contentDescription = null) },
                 enabled = canPin && onTogglePin != null,
                 onClick = {
@@ -328,7 +329,7 @@ internal fun ConversationRow(
                 },
             )
             DropdownMenuItem(
-                text = { Text(if (muted) "开启消息提醒" else "消息免打扰") },
+                text = { Text(if (muted) tr("开启消息提醒") else tr("消息免打扰")) },
                 leadingIcon = { Icon(PyIcons.muted, contentDescription = null) },
                 enabled = canMute && onToggleMute != null,
                 onClick = {
@@ -354,7 +355,7 @@ private fun formatConversationTime(seconds: Long): String {
     val yesterday = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
     val isYesterday = yesterday.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
         yesterday.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
-    if (isYesterday) return "昨天"
+    if (isYesterday) return tr("昨天")
     val diffDays = (now.timeInMillis - millis) / 86_400_000L
     if (diffDays in 0L..6L) {
         return SimpleDateFormat("EEE", Locale.getDefault()).format(Date(millis))

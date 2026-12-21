@@ -3,6 +3,7 @@ package dev.agentwechat.litetalk.chat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 聊天页动作的协议适配层：把菜单意图翻译成 Rust bridge 的 `Request` 变体。
@@ -22,6 +23,21 @@ import java.util.UUID
  * `send_forward_text` / `send_combined_forward` 的 `draft.account` 不会被注入，必须自带。
  */
 internal data class FavoriteTarget(val id: Long, val sequence: Long)
+
+/** 「分享名片」对话框的一行候选：ordinary 联系人 id 与展示名。 */
+internal data class ContactCardChoice(val username: String, val name: String)
+
+/** 「音乐卡片」对话框的可选字段；空串在构造时省略，不写 null。 */
+internal data class MusicShareFields(
+    val title: String,
+    val url: String,
+    val singer: String? = null,
+    val album: String? = null,
+    val coverUrl: String? = null,
+    val dataUrl: String? = null,
+    val lyric: String? = null,
+    val durationMs: Long? = null,
+)
 
 internal object ChatRequests {
     /**
@@ -417,7 +433,7 @@ internal object ChatRequests {
         if (text.trim().isEmpty() || text.toByteArray(Charsets.UTF_8).size > maxBytes || text.contains('\u0000')) {
             return null
         }
-        val name = if (row.outgoing) "我" else if (group) sender else threadTitle.ifBlank { sourceThread }
+        val name = if (row.outgoing) tr("我") else if (group) sender else threadTitle.ifBlank { sourceThread }
         if (name.isBlank() || name.toByteArray(Charsets.UTF_8).size > 512 || name.any { it.isISOControl() }) return null
         val timeLabel = forwardTimeLabel(row.timestamp)
         if (timeLabel.length != 19) return null
@@ -439,14 +455,14 @@ internal object ChatRequests {
     private fun forwardItemText(row: ChatRow, entry: ForwardEntry, id: String): String? {
         return when (entry) {
             ForwardEntry.Text -> row.body.trim()
-            ForwardEntry.Photo -> "图片 · #" + id
-            ForwardEntry.Video -> "视频 · #" + id
-            ForwardEntry.File -> "文件 · " + (forwardMediaOf(row)?.name ?: return null)
-            ForwardEntry.Sticker -> "表情 · #" + id
-            ForwardEntry.Location -> "位置"
-            ForwardEntry.WebLink -> "链接卡片"
-            ForwardEntry.Contact -> "联系人名片"
-            ForwardEntry.Record -> "合并转发"
+            ForwardEntry.Photo -> tr("图片 · #") + id
+            ForwardEntry.Video -> tr("视频 · #") + id
+            ForwardEntry.File -> tr("文件 · ") + (forwardMediaOf(row)?.name ?: return null)
+            ForwardEntry.Sticker -> tr("表情 · #") + id
+            ForwardEntry.Location -> tr("位置")
+            ForwardEntry.WebLink -> tr("链接卡片")
+            ForwardEntry.Contact -> tr("联系人名片")
+            ForwardEntry.Record -> tr("合并转发")
             ForwardEntry.RichCard -> {
                 val rich = row.payloadObject().optJSONObject("forwardRich") ?: return null
                 val fields = rich.optJSONObject("fields") ?: return null
@@ -461,15 +477,15 @@ internal object ChatRequests {
     }
 
     private fun richLabel(kind: Int): String = when (kind) {
-        1 -> "应用文本"
-        3 -> "音乐分享"
-        4 -> "视频链接"
-        24 -> "笔记"
-        33, 36 -> "小程序"
-        51 -> "视频号"
-        63 -> "视频号直播"
-        87 -> "群公告"
-        else -> "应用卡片"
+        1 -> tr("应用文本")
+        3 -> tr("音乐分享")
+        4 -> tr("视频链接")
+        24 -> tr("笔记")
+        33, 36 -> tr("小程序")
+        51 -> tr("视频号")
+        63 -> tr("视频号直播")
+        87 -> tr("群公告")
+        else -> tr("应用卡片")
     }
 
     /** `forward_media::Media` wire（snake_case 字段，kind 为 photo/video/file/sticker）。 */
@@ -595,19 +611,19 @@ internal object ChatRequests {
                     )
                 }
                 ForwardEntry.Record -> return listOf(
-                    savedRecordForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, "转发", items),
+                    savedRecordForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, tr("转发"), items),
                 )
                 ForwardEntry.RichCard -> {
                     val rich = row.payloadObject().optJSONObject("forwardRich")
                     if (rich != null && rich.optBoolean("separate")) {
                         return listOf(
-                            savedRichForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, "转发", items),
+                            savedRichForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, tr("转发"), items),
                         )
                     }
                     if (rich == null || !richAllowsCombine(rich)) return null
                 }
                 ForwardEntry.Contact, ForwardEntry.Location, ForwardEntry.WebLink -> return listOf(
-                    savedCardForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, "转发", items),
+                    savedCardForward(ownAccount, sourceThread, recipient, newOperation(), now / 1_000, tr("转发"), items),
                 )
                 ForwardEntry.Photo, ForwardEntry.Video, ForwardEntry.File, ForwardEntry.Sticker -> Unit
             }
@@ -640,6 +656,121 @@ internal object ChatRequests {
         return listOf("url", "title", "des").any { fields.has(it) && !fields.isNull(it) }
     }
 
+    /** `send_pat`（`session_ffi.rs:909`）：在会话里拍一拍目标成员。 */
+    fun sendPat(chatUsername: String, pattedUsername: String): JSONObject = JSONObject()
+        .put("action", "send_pat")
+        .put("chat_username", chatUsername)
+        .put("patted_username", pattedUsername)
+
+    /**
+     * `send_group_note`（`session_ffi.rs:914`）。
+     * `entries` 是协议规定的三元组数组 `[user, time, text]`，不是对象数组。
+     * `note_id` / `author` 只在续写已有接龙时出现；可选文本为空时省略。
+     */
+    fun sendGroupNote(
+        chatUsername: String,
+        title: String,
+        entries: List<Triple<String, String, String>>,
+        format: String? = null,
+        extra: String? = null,
+        noteID: String? = null,
+        author: String? = null,
+    ): JSONObject = JSONObject()
+        .put("action", "send_group_note")
+        .put("chat_username", chatUsername)
+        .put("title", title)
+        .put(
+            "entries",
+            JSONArray().also { array ->
+                entries.forEach { (user, time, text) ->
+                    array.put(JSONArray().put(user).put(time).put(text))
+                }
+            },
+        )
+        .also { json ->
+            format?.takeIf { it.isNotBlank() }?.let { json.put("format", it) }
+            extra?.takeIf { it.isNotBlank() }?.let { json.put("extra", it) }
+            noteID?.takeIf { it.isNotBlank() }?.let { json.put("note_id", it) }
+            author?.takeIf { it.isNotBlank() }?.let { json.put("author", it) }
+        }
+
+    /** `send_contact_card`（`session_ffi.rs:944`）：向当前会话发送通讯录名片。 */
+    fun sendContactCard(
+        recipient: String,
+        contactUsername: String,
+        clientID: Long,
+        createdAt: Long,
+    ): JSONObject = JSONObject()
+        .put("action", "send_contact_card")
+        .put("recipient", recipient)
+        .put("contact_username", contactUsername)
+        .put("client_id", clientID)
+        .put("created_at", createdAt)
+
+    /**
+     * `send_share`（`session_ffi.rs:1276`）：链接卡片。
+     * 顶层 `account`/`generation` 由宿主注入；`share` 字段形状见 `text_send::ShareFields`。
+     */
+    fun sendShare(
+        recipient: String,
+        operation: String,
+        clientID: Long,
+        createdAt: Long,
+        title: String,
+        url: String,
+        summary: String? = null,
+        thumbnailUrl: String? = null,
+    ): JSONObject = JSONObject()
+        .put("action", "send_share")
+        .put("operation", operation)
+        .put("recipient", recipient)
+        .put("confirmed_recipient", recipient)
+        .put("client_id", clientID)
+        .put("created_at", createdAt)
+        .put(
+            "card",
+            JSONObject()
+                .put("title", title)
+                .put("url", url)
+                .also { json ->
+                    summary?.takeIf { it.isNotBlank() }?.let { json.put("summary", it) }
+                    thumbnailUrl?.takeIf { it.isNotBlank() }?.let { json.put("thumbnail_url", it) }
+                },
+        )
+
+    /**
+     * `send_music_card`（`session_ffi.rs:1295`）。
+     * `text_send::MusicCardFields` 有 `deny_unknown_fields`；可选字段为空时只能省略，
+     * `subtype` 交给 Rust 的默认值（音乐卡片），`duration_ms` 为正数时才写。
+     */
+    fun sendMusicCard(
+        recipient: String,
+        operation: String,
+        clientID: Long,
+        createdAt: Long,
+        fields: MusicShareFields,
+    ): JSONObject = JSONObject()
+        .put("action", "send_music_card")
+        .put("operation", operation)
+        .put("recipient", recipient)
+        .put("confirmed_recipient", recipient)
+        .put("client_id", clientID)
+        .put("created_at", createdAt)
+        .put(
+            "card",
+            JSONObject()
+                .put("title", fields.title)
+                .put("url", fields.url)
+                .also { json ->
+                    fields.singer?.takeIf { it.isNotBlank() }?.let { json.put("singer", it) }
+                    fields.album?.takeIf { it.isNotBlank() }?.let { json.put("album", it) }
+                    fields.coverUrl?.takeIf { it.isNotBlank() }?.let { json.put("cover_url", it) }
+                    fields.dataUrl?.takeIf { it.isNotBlank() }?.let { json.put("data_url", it) }
+                    fields.lyric?.takeIf { it.isNotBlank() }?.let { json.put("lyric", it) }
+                    fields.durationMs?.takeIf { it > 0 }?.let { json.put("duration_ms", it) }
+                },
+        )
+
     /** `send_forward_text.client_id` 是 u32 非零（`combine_send.rs` 校验）。 */
     fun newClientID(): Long = (System.nanoTime() and 0x7fff_ffffL).let { if (it == 0L) 1L else it }
 
@@ -652,6 +783,38 @@ internal object ChatRequests {
     /** 撤回回执：`{"kind": "recall_accepted" | "recall_rejected" | ...}`（`session_ffi.rs:4601`）。 */
     fun recallOutcome(reply: JSONObject): ChatSendOutcome =
         ChatSendOutcome.of(reply.optString("kind").removePrefix("recall_"))
+
+    /** 拍一拍回执：`pat_sent` 的 `patReply.accepted` 才代表服务端受理。 */
+    fun patOutcome(reply: JSONObject): ChatSendOutcome {
+        if (reply.optString("kind") == "pat_sent") {
+            return if (reply.optJSONObject("patReply")?.optBoolean("accepted") == true) {
+                ChatSendOutcome.Accepted
+            } else {
+                ChatSendOutcome.Rejected
+            }
+        }
+        return ChatSendOutcome.of(reply.optString("kind"))
+    }
+
+    /** 群接龙回执：`group_note_sent` 的 `groupNoteReply.accepted`（即 service_code == 0）。 */
+    fun groupNoteOutcome(reply: JSONObject): ChatSendOutcome {
+        if (reply.optString("kind") == "group_note_sent") {
+            return if (reply.optJSONObject("groupNoteReply")?.optBoolean("accepted") == true) {
+                ChatSendOutcome.Accepted
+            } else {
+                ChatSendOutcome.Rejected
+            }
+        }
+        return ChatSendOutcome.of(reply.optString("kind"))
+    }
+
+    /** 名片回执：`contact_card_sent` / `contact_card_rejected` / `contact_card_needs_review`。 */
+    fun contactCardOutcome(reply: JSONObject): ChatSendOutcome = when (reply.optString("kind")) {
+        "contact_card_sent" -> ChatSendOutcome.Accepted
+        "contact_card_rejected" -> ChatSendOutcome.Rejected
+        "contact_card_needs_review" -> ChatSendOutcome.NeedsReview
+        else -> ChatSendOutcome.of(reply.optString("kind"))
+    }
 
     /**
      * 转发回执（`native_session.rs:7118-7228 submit_prepared_forward`）：
@@ -732,18 +895,25 @@ internal object ChatRequests {
  * @param sendTyping 1:1「正在输入」指示的发送入口：`send(thread, active)`，宿主应调用
  *   `InboxController.featureCall`（action `send_typing`）。它是 best-effort，
  *   [TypingIndicatorController] 会吞掉这里抛出的异常；传 null 时聊天页不发指示。
+ * @param loadContactChoices 「分享名片」候选联系人来源：读取本机目录缓存里的 ordinary
+ *   联系人（排除自己、群、企业微信等）。传 null 时该菜单项置灰。
  */
 internal class ChatActionHost(
     val account: String,
     val call: suspend (JSONObject) -> JSONObject,
     val sendQuote: ((String, QuoteTarget) -> Unit)? = null,
+    val sendQuoteMentions: ((String, QuoteTarget, List<String>, Boolean) -> Unit)? = null,
     val chooseForwardTarget: (suspend (List<ChatRow>, String) -> String?)? = null,
     val forwardEligible: ((String) -> Boolean)? = null,
     val sendTyping: ((String, Boolean) -> Unit)? = null,
+    val loadContactChoices: (suspend () -> List<ContactCardChoice>)? = null,
 ) {
     /** 能真正把转发发出去：需要「选择目标」+ 调用通道。 */
     val canForward: Boolean get() = chooseForwardTarget != null
 
     /** 能发「正在输入」指示：需要宿主提供发送入口。 */
     val canSendTyping: Boolean get() = sendTyping != null
+
+    /** 能分享联系人名片：需要宿主提供联系人候选。 */
+    val canShareContactCard: Boolean get() = loadContactChoices != null
 }

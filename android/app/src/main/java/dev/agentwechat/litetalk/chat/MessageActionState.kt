@@ -4,6 +4,7 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 聊天页长按菜单、会话内多选、引用待发与「滚到顶部自动加载更早」的纯状态与规则。
@@ -146,9 +147,9 @@ internal object MessageActionRules {
 
     /** 复制：只有纯文本消息可复制（媒体/卡片/系统通知行的正文只是摘要）。 */
     fun canCopy(row: ChatRow): ActionAvailability = when {
-        isRecalled(row) -> ActionAvailability.unavailable("消息已撤回")
-        row.body.isBlank() -> ActionAvailability.unavailable("没有可复制的文本")
-        !isPlainTextMessage(row) -> ActionAvailability.unavailable("该消息不是文本，无法复制")
+        isRecalled(row) -> ActionAvailability.unavailable(tr("消息已撤回"))
+        row.body.isBlank() -> ActionAvailability.unavailable(tr("没有可复制的文本"))
+        !isPlainTextMessage(row) -> ActionAvailability.unavailable(tr("该消息不是文本，无法复制"))
         else -> ActionAvailability.available
     }
 
@@ -165,18 +166,18 @@ internal object MessageActionRules {
      * `nowSeconds` 显式传入，便于测试给出确定结果。
      */
     fun canRecall(row: ChatRow, nowSeconds: Long): ActionAvailability {
-        if (isRecalled(row)) return ActionAvailability.unavailable("消息已撤回")
-        if (!row.outgoing) return ActionAvailability.unavailable("只能撤回自己发出的消息")
+        if (isRecalled(row)) return ActionAvailability.unavailable(tr("消息已撤回"))
+        if (!row.outgoing) return ActionAvailability.unavailable(tr("只能撤回自己发出的消息"))
         if (recallTokens(row) == null) {
-            return ActionAvailability.unavailable("缺少发送凭据（operation / client_id），撤回通道未接入")
+            return ActionAvailability.unavailable(tr("缺少发送凭据（operation / client_id），撤回通道未接入"))
         }
         val sentAt = normalizeSeconds(row.timestamp)
-        if (sentAt <= 0L) return ActionAvailability.unavailable("缺少发送时间，无法判断撤回时限")
+        if (sentAt <= 0L) return ActionAvailability.unavailable(tr("缺少发送时间，无法判断撤回时限"))
         val elapsed = nowSeconds - sentAt
         if (elapsed > RECALL_WINDOW_SECONDS) {
-            return ActionAvailability.unavailable("超出可撤回时间（${RECALL_WINDOW_SECONDS} 秒）")
+            return ActionAvailability.unavailable(tr("超出可撤回时间（{0} 秒）", RECALL_WINDOW_SECONDS))
         }
-        if (elapsed < -60L) return ActionAvailability.unavailable("发送时间异常，无法撤回")
+        if (elapsed < -60L) return ActionAvailability.unavailable(tr("发送时间异常，无法撤回"))
         return ActionAvailability.available
     }
 
@@ -192,7 +193,7 @@ internal object MessageActionRules {
     fun canFavorite(row: ChatRow, threadID: String? = null): ActionAvailability {
         val decision = favoriteDecision(row, threadID)
         return decision.kind?.let { ActionAvailability.available }
-            ?: ActionAvailability.unavailable(decision.reason ?: "该消息类型暂不支持收藏")
+            ?: ActionAvailability.unavailable(decision.reason ?: tr("该消息类型暂不支持收藏"))
     }
 
     /**
@@ -211,12 +212,12 @@ internal object MessageActionRules {
         ownAccount: String? = null,
         forwardEligible: ((String) -> Boolean)? = null,
     ): ActionAvailability {
-        if (isRecalled(row)) return ActionAvailability.unavailable("消息已撤回")
-        if (serverID(row) == null) return ActionAvailability.unavailable("消息缺少服务端编号，无法转发")
+        if (isRecalled(row)) return ActionAvailability.unavailable(tr("消息已撤回"))
+        if (serverID(row) == null) return ActionAvailability.unavailable(tr("消息缺少服务端编号，无法转发"))
         val entry = forwardEntryOf(row)
             ?: return ActionAvailability.unavailable(forwardBlockReason(row))
         if (isGroupThread(threadID) && !row.outgoing && !isMemberIdentity(forwardSender(row))) {
-            return ActionAvailability.unavailable("群聊消息缺少发送者用户名，无法转发")
+            return ActionAvailability.unavailable(tr("群聊消息缺少发送者用户名，无法转发"))
         }
         if (entry.isMedia) {
             val media = forwardMediaOf(row) ?: return ActionAvailability.unavailable(forwardBlockReason(row))
@@ -226,7 +227,7 @@ internal object MessageActionRules {
     }
 
     fun canSelect(row: ChatRow): ActionAvailability = when {
-        isRecalled(row) -> ActionAvailability.unavailable("消息已撤回")
+        isRecalled(row) -> ActionAvailability.unavailable(tr("消息已撤回"))
         else -> ActionAvailability.available
     }
 
@@ -235,8 +236,8 @@ internal object MessageActionRules {
      * `MediaPreviewDialog` / `MessageFileDialog`，这里只决定菜单项是否可点。
      */
     fun canDownload(row: ChatRow): ActionAvailability = when {
-        isRecalled(row) -> ActionAvailability.unavailable("消息已撤回")
-        !hasDownloadableAttachment(row) -> ActionAvailability.unavailable("该消息没有可下载的媒体文件")
+        isRecalled(row) -> ActionAvailability.unavailable(tr("消息已撤回"))
+        !hasDownloadableAttachment(row) -> ActionAvailability.unavailable(tr("该消息没有可下载的媒体文件"))
         else -> ActionAvailability.available
     }
 }
@@ -365,40 +366,40 @@ private const val WEB_LINK_APP_TYPE = 5
 internal fun forwardClassification(row: ChatRow): Pair<ForwardEntry?, String> {
     val payload = row.payloadObject()
     payload.optJSONObject("forwardRich")?.let { rich ->
-        return if (isForwardRichShape(rich)) ForwardEntry.RichCard to "" else null to "应用卡片数据不完整，无法转发"
+        return if (isForwardRichShape(rich)) ForwardEntry.RichCard to "" else null to tr("应用卡片数据不完整，无法转发")
     }
-    if (!payload.isNull("applicationMessage")) return null to "该应用消息类型暂不支持转发"
+    if (!payload.isNull("applicationMessage")) return null to tr("该应用消息类型暂不支持转发")
     payload.optJSONObject("attachedForward")?.let { record ->
         if (record.optBoolean("truncated") || jsonString(record, "title") == null ||
             record.isNull("shareRecord") || record.isNull("transcript")
         ) {
-            return null to "合并转发记录不完整，无法转发"
+            return null to tr("合并转发记录不完整，无法转发")
         }
         if (payload.optInt("forwardAppType") !in RECORD_FORWARD_APP_TYPES) {
-            return null to "该合并转发记录暂不支持转发"
+            return null to tr("该合并转发记录暂不支持转发")
         }
         return ForwardEntry.Record to ""
     }
     payload.optJSONObject("attachedContact")?.let { contact ->
-        if (contact.optString("cardKind") == "channels") return null to "视频号名片暂不支持转发"
-        if (contact.optJSONObject("forwardInfo") == null) return null to "联系人名片数据不完整，无法转发"
+        if (contact.optString("cardKind") == "channels") return null to tr("视频号名片暂不支持转发")
+        if (contact.optJSONObject("forwardInfo") == null) return null to tr("联系人名片数据不完整，无法转发")
         return ForwardEntry.Contact to ""
     }
     payload.optJSONObject("attachedLocation")?.let { location ->
-        return if (isForwardableLocation(location)) ForwardEntry.Location to "" else null to "位置信息无效，无法转发"
+        return if (isForwardableLocation(location)) ForwardEntry.Location to "" else null to tr("位置信息无效，无法转发")
     }
     payload.optJSONObject("attachedLink")?.let { link ->
         if (payload.optInt("forwardAppType") != WEB_LINK_APP_TYPE || jsonString(link, "kind") != "link") {
-            return null to "该链接类型暂不支持转发（仅支持网页链接卡片）"
+            return null to tr("该链接类型暂不支持转发（仅支持网页链接卡片）")
         }
         if (jsonString(link, "title") == null || jsonString(link, "url") == null) {
-            return null to "链接卡片缺少标题或网址，无法转发"
+            return null to tr("链接卡片缺少标题或网址，无法转发")
         }
         return ForwardEntry.WebLink to ""
     }
     val (media, mediaReason) = forwardMedia(payload)
     if (media != null || mediaReason.isNotEmpty()) return media?.kind to mediaReason
-    return if (isPlainTextMessage(row)) ForwardEntry.Text to "" else null to "该消息类型暂不支持转发"
+    return if (isPlainTextMessage(row)) ForwardEntry.Text to "" else null to tr("该消息类型暂不支持转发")
 }
 
 /** 单条消息能成为的转发条目；不能转发时为 null，原因见 [forwardBlockReason]。 */
@@ -406,7 +407,7 @@ internal fun forwardEntryOf(row: ChatRow): ForwardEntry? = forwardClassification
 
 /** 消息不能转发时的中文原因（可用于转发时返回「该消息类型暂不支持转发」）。 */
 internal fun forwardBlockReason(row: ChatRow): String =
-    forwardClassification(row).second.ifBlank { "该消息类型暂不支持转发" }
+    forwardClassification(row).second.ifBlank { tr("该消息类型暂不支持转发") }
 
 /** 消息携带的媒体转发数据（图片 / 视频 / 文件 / 表情）；不是媒体或不完整时为 null。 */
 internal fun forwardMediaOf(row: ChatRow): ForwardMedia? = forwardMedia(row.payloadObject()).first
@@ -419,36 +420,36 @@ internal fun forwardMediaOf(row: ChatRow): ForwardMedia? = forwardMedia(row.payl
 internal fun forwardMedia(payload: JSONObject): Pair<ForwardMedia?, String> {
     payload.optJSONObject("attachedImage")?.let { image ->
         val packet = jsonString(image, "protectedPacket")
-        return if (packet == null) null to "图片尚未同步完整，无法转发" else ForwardMedia(ForwardEntry.Photo, packet) to ""
+        return if (packet == null) null to tr("图片尚未同步完整，无法转发") else ForwardMedia(ForwardEntry.Photo, packet) to ""
     }
     payload.optJSONObject("attachedVideo")?.let { video ->
         val packet = jsonString(video, "protectedPacket")
         return if (packet == null || !MediaViewerItems.playableVideo(video)) {
-            null to "视频尚未同步完整，无法转发"
+            null to tr("视频尚未同步完整，无法转发")
         } else {
             ForwardMedia(ForwardEntry.Video, packet) to ""
         }
     }
     payload.optJSONObject("attachedFile")?.let { file ->
-        val name = jsonString(file, "name") ?: return null to "文件数据不完整，无法转发"
-        if (isPrivateFileEnvelope(name)) return null to "私有文件信封不能转发"
+        val name = jsonString(file, "name") ?: return null to tr("文件数据不完整，无法转发")
+        if (isPrivateFileEnvelope(name)) return null to tr("私有文件信封不能转发")
         val packet = jsonString(file, "protectedPacket")
-        return if (packet == null) null to "文件尚未同步完整，无法转发" else ForwardMedia(ForwardEntry.File, packet, name) to ""
+        return if (packet == null) null to tr("文件尚未同步完整，无法转发") else ForwardMedia(ForwardEntry.File, packet, name) to ""
     }
     payload.optJSONObject("attachedSticker")?.let { sticker ->
         val packet = jsonString(sticker, "protectedPacket")
         val digest = jsonString(sticker, "digest")
         return if (packet == null || digest == null) {
-            null to "表情数据不完整，无法转发"
+            null to tr("表情数据不完整，无法转发")
         } else {
             ForwardMedia(ForwardEntry.Sticker, packet, digest = digest) to ""
         }
     }
-    payload.optJSONObject("attachedVoice")?.let { return null to "语音消息暂不支持转发" }
-    payload.optJSONObject("attachedGroupNote")?.let { return null to "群公告暂不支持转发" }
-    payload.optJSONObject("callHistory")?.let { return null to "通话记录不能转发" }
-    if (!payload.isNull("systemNoticeType")) return null to "系统通知不能转发"
-    if (!payload.isNull("patNotice")) return null to "拍一拍消息不能转发"
+    payload.optJSONObject("attachedVoice")?.let { return null to tr("语音消息暂不支持转发") }
+    payload.optJSONObject("attachedGroupNote")?.let { return null to tr("群公告暂不支持转发") }
+    payload.optJSONObject("callHistory")?.let { return null to tr("通话记录不能转发") }
+    if (!payload.isNull("systemNoticeType")) return null to tr("系统通知不能转发")
+    if (!payload.isNull("patNotice")) return null to tr("拍一拍消息不能转发")
     return null to ""
 }
 
@@ -500,16 +501,16 @@ internal fun mediaForwardAvailability(
     ownAccount: String?,
     forwardEligible: ((String) -> Boolean)?,
 ): ActionAvailability {
-    if (forwardEligible == null) return ActionAvailability.unavailable("媒体转发资格检查未接入，无法转发")
+    if (forwardEligible == null) return ActionAvailability.unavailable(tr("媒体转发资格检查未接入，无法转发"))
     if (ownAccount.isNullOrBlank() || threadID.isBlank() || ownAccount == threadID) {
-        return ActionAvailability.unavailable("媒体转发需要有效的会话与账号信息")
+        return ActionAvailability.unavailable(tr("媒体转发需要有效的会话与账号信息"))
     }
     val lookup = ChatRequests.forwardSourceLookup(row, media, threadID, ownAccount).toString()
     val eligible = runCatching { forwardEligible(lookup) }.getOrDefault(false)
     return if (eligible) {
         ActionAvailability.available
     } else {
-        ActionAvailability.unavailable("该媒体记录不满足转发条件（可能已过期或格式不受支持），无法转发")
+        ActionAvailability.unavailable(tr("该媒体记录不满足转发条件（可能已过期或格式不受支持），无法转发"))
     }
 }
 
@@ -533,39 +534,39 @@ private fun favoriteBlocked(reason: String) = FavoriteDecision(null, reason)
  * 语音、文件、表情协议不支持收藏；已撤回一律不可用。
  */
 internal fun favoriteDecision(row: ChatRow, threadID: String?): FavoriteDecision {
-    if (MessageActionRules.isRecalled(row)) return favoriteBlocked("消息已撤回")
+    if (MessageActionRules.isRecalled(row)) return favoriteBlocked(tr("消息已撤回"))
     val payload = row.payloadObject()
     if (payload.optJSONObject("attachedVoice") != null || payload.optJSONObject("attachedFile") != null) {
-        return favoriteBlocked("微信协议暂不支持收藏语音或文件")
+        return favoriteBlocked(tr("微信协议暂不支持收藏语音或文件"))
     }
-    if (payload.optJSONObject("attachedSticker") != null) return favoriteBlocked("微信协议暂不支持收藏表情")
+    if (payload.optJSONObject("attachedSticker") != null) return favoriteBlocked(tr("微信协议暂不支持收藏表情"))
     if (isPlainTextMessage(row)) return FavoriteDecision(FavoriteKind.Text, null)
     fun needsChatSource(kind: FavoriteKind): FavoriteDecision = when {
-        threadID.isNullOrBlank() -> favoriteBlocked("缺少会话信息，无法收藏")
-        MessageActionRules.serverID(row) == null -> favoriteBlocked("消息缺少服务端编号，无法收藏")
+        threadID.isNullOrBlank() -> favoriteBlocked(tr("缺少会话信息，无法收藏"))
+        MessageActionRules.serverID(row) == null -> favoriteBlocked(tr("消息缺少服务端编号，无法收藏"))
         else -> FavoriteDecision(kind, null)
     }
     payload.optJSONObject("attachedLink")?.let { link ->
-        if (jsonString(link, "kind") == "channels") return favoriteBlocked("视频号内容暂不支持收藏")
-        if (jsonString(link, "url") == null) return favoriteBlocked("链接卡片缺少网址，无法收藏")
-        if (jsonString(link, "title") == null) return favoriteBlocked("链接卡片缺少标题，无法收藏")
+        if (jsonString(link, "kind") == "channels") return favoriteBlocked(tr("视频号内容暂不支持收藏"))
+        if (jsonString(link, "url") == null) return favoriteBlocked(tr("链接卡片缺少网址，无法收藏"))
+        if (jsonString(link, "title") == null) return favoriteBlocked(tr("链接卡片缺少标题，无法收藏"))
         return FavoriteDecision(FavoriteKind.Link, null)
     }
     payload.optJSONObject("attachedLocation")?.let { location ->
-        if (!isForwardableLocation(location)) return favoriteBlocked("位置坐标无效，无法收藏")
+        if (!isForwardableLocation(location)) return favoriteBlocked(tr("位置坐标无效，无法收藏"))
         return needsChatSource(FavoriteKind.Location)
     }
     payload.optJSONObject("attachedImage")?.let { image ->
-        if (jsonString(image, "protectedPacket") == null) return favoriteBlocked("图片尚未同步完整，无法收藏")
+        if (jsonString(image, "protectedPacket") == null) return favoriteBlocked(tr("图片尚未同步完整，无法收藏"))
         return needsChatSource(FavoriteKind.Image)
     }
     payload.optJSONObject("attachedVideo")?.let { video ->
         if (jsonString(video, "protectedPacket") == null || !MediaViewerItems.playableVideo(video)) {
-            return favoriteBlocked("视频尚未同步完整，无法收藏")
+            return favoriteBlocked(tr("视频尚未同步完整，无法收藏"))
         }
         return needsChatSource(FavoriteKind.Video)
     }
-    return favoriteBlocked("该消息类型暂不支持收藏")
+    return favoriteBlocked(tr("该消息类型暂不支持收藏"))
 }
 
 /**
@@ -584,27 +585,27 @@ internal object QuoteRules {
     const val MAX_SENT_AT = Int.MAX_VALUE.toLong()
 
     fun availability(row: ChatRow, threadID: String, ownAccount: String?): ActionAvailability {
-        if (MessageActionRules.isRecalled(row)) return ActionAvailability.unavailable("消息已撤回")
+        if (MessageActionRules.isRecalled(row)) return ActionAvailability.unavailable(tr("消息已撤回"))
         if (!isCanonicalServerID(MessageActionRules.serverID(row))) {
-            return ActionAvailability.unavailable("消息缺少服务端编号，无法引用")
+            return ActionAvailability.unavailable(tr("消息缺少服务端编号，无法引用"))
         }
-        if (row.body.isBlank()) return ActionAvailability.unavailable("没有可引用的内容")
+        if (row.body.isBlank()) return ActionAvailability.unavailable(tr("没有可引用的内容"))
         if (row.body.toByteArray(Charsets.UTF_8).size > MAX_BODY_BYTES) {
-            return ActionAvailability.unavailable("消息内容过长，无法引用")
+            return ActionAvailability.unavailable(tr("消息内容过长，无法引用"))
         }
         if (!isQuoteTextValid(row.body, MAX_CONTENT_BYTES, allowEmpty = false)) {
-            return ActionAvailability.unavailable("消息含有无法引用的控制字符")
+            return ActionAvailability.unavailable(tr("消息含有无法引用的控制字符"))
         }
         val sentAt = normalizeSeconds(row.timestamp)
         if (sentAt <= 0L || sentAt > MAX_SENT_AT) {
-            return ActionAvailability.unavailable("消息时间无效，无法引用")
+            return ActionAvailability.unavailable(tr("消息时间无效，无法引用"))
         }
         if (!row.outgoing && isGroupThread(threadID)) {
             if (!isMemberIdentity(forwardSender(row))) {
-                return ActionAvailability.unavailable("群聊消息缺少发送者用户名，无法引用")
+                return ActionAvailability.unavailable(tr("群聊消息缺少发送者用户名，无法引用"))
             }
             if (ownAccount != null && forwardSender(row) == ownAccount) {
-                return ActionAvailability.unavailable("群聊引用的发送者不能是自己")
+                return ActionAvailability.unavailable(tr("群聊引用的发送者不能是自己"))
             }
         }
         return ActionAvailability.available
@@ -641,7 +642,7 @@ internal data class QuoteTarget(
 ) {
     /** 引用条上的发送者：自己显示「我」，对方显示会话标题。 */
     fun senderLabel(threadTitle: String): String =
-        if (outgoing) "我" else groupSender?.takeIf { it.isNotBlank() } ?: threadTitle.ifBlank { threadID }
+        if (outgoing) tr("我") else groupSender?.takeIf { it.isNotBlank() } ?: threadTitle.ifBlank { threadID }
 
     val summary: String get() = quoteSummary(body)
 }
@@ -667,7 +668,7 @@ internal fun quoteTargetOf(row: ChatRow, threadID: String, ownAccount: String? =
 /** 引用条摘要：折叠空白、单行、超长截断（网页端 `preview.text` 的安卓等价物）。 */
 internal fun quoteSummary(body: String, limit: Int = 60): String {
     val single = body.replace(Regex("\\s+"), " ").trim()
-    if (single.isEmpty()) return "消息"
+    if (single.isEmpty()) return tr("消息")
     return if (single.length <= limit) single else single.take(limit) + "…"
 }
 
@@ -704,11 +705,11 @@ internal enum class ChatSendOutcome {
 
 /** 结果对应的中文提示；不确定态明确禁止重试。 */
 internal fun ChatSendOutcome.notice(action: String): String = when (this) {
-    ChatSendOutcome.Accepted -> "${action}已受理"
-    ChatSendOutcome.Rejected -> "${action}被拒绝"
-    ChatSendOutcome.NotSubmitted -> "${action}未提交"
-    ChatSendOutcome.NeedsReview -> "${action}结果待确认，请先核对，不要重试"
-    ChatSendOutcome.Unknown -> "${action}结果未知，请先核对"
+    ChatSendOutcome.Accepted -> tr("{0}已受理", action)
+    ChatSendOutcome.Rejected -> tr("{0}被拒绝", action)
+    ChatSendOutcome.NotSubmitted -> tr("{0}未提交", action)
+    ChatSendOutcome.NeedsReview -> tr("{0}结果待确认，请先核对，不要重试", action)
+    ChatSendOutcome.Unknown -> tr("{0}结果未知，请先核对", action)
 }
 
 /**

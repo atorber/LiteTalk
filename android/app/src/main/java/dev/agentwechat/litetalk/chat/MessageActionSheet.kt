@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -33,6 +35,7 @@ import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 长按消息后的动作菜单（iOS ActionSheet 的等价物）。
@@ -64,6 +67,7 @@ internal fun MessageActionSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(bottom = 8.dp),
         ) {
@@ -227,21 +231,21 @@ internal fun SelectionBottomBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SelectionBarAction(
-            text = "转发",
+            text = tr("转发"),
             icon = PyIcons.forward,
             enabled = canForward,
             onClick = onForward,
             modifier = Modifier.weight(1f),
         )
         SelectionBarAction(
-            text = "收藏",
+            text = tr("收藏"),
             icon = PyIcons.favorites,
             enabled = canFavorite,
             onClick = onFavorite,
             modifier = Modifier.weight(1f),
         )
         SelectionBarAction(
-            text = if (copyCount > 0) "复制 ($copyCount)" else "复制",
+            text = if (copyCount > 0) tr("复制 ({0})", copyCount) else tr("复制"),
             icon = PyIcons.copy,
             enabled = canCopy,
             onClick = onCopy,
@@ -328,7 +332,7 @@ internal fun PendingQuoteBar(
             Box(Modifier.width(2.dp).height(28.dp).background(colors.accent.copy(alpha = 0.6f)))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "回复 ${target.senderLabel(threadTitle)}",
+                    text = tr("回复 {0}", target.senderLabel(threadTitle)),
                     style = PyTheme.type.caption.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium),
                     color = colors.secondaryText,
                     maxLines = 1,
@@ -352,7 +356,7 @@ internal fun PendingQuoteBar(
         ) {
             Icon(
                 imageVector = dev.agentwechat.litetalk.pyui.PyIcons.close,
-                contentDescription = "取消引用",
+                contentDescription = tr("取消引用"),
                 tint = colors.secondaryText,
                 modifier = Modifier.size(16.dp),
             )
