@@ -1549,6 +1549,14 @@ private struct ConversationInbox: View {
     var body: some View {
         let input = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let job = searchJob
+        let base = inboxBaseList(input: input, job: job)
+        let searchable = applySearchAndRefreshModifiers(to: base)
+        let synced = applySyncAndLifecycleModifiers(to: searchable, job: job)
+        let alerted = applyAlertsAndDialogs(to: synced)
+        return applyInboxSheets(to: alerted)
+    }
+
+    private func inboxBaseList(input: String, job: SearchJob?) -> some View {
         List {
             if input.isEmpty {
                 inboxRows
@@ -1570,237 +1578,260 @@ private struct ConversationInbox: View {
                                                 reconnecting: workspace?.messagesReconnecting == true,
                                                 offline: workspace?.directNetworkAvailable == false &&
                                                     workspace?.hasRetainedAuthorization == true))
-        .toolbar {
-            if store.totalAnyUnreadCount > 0 {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        confirmMarkAllRead = true
-                    } label: {
-                        Label(AppLanguage.text("全部已读"), systemImage: "checkmark.circle")
-                    }
-                    .accessibilityLabel(AppLanguage.text("一键全部已读"))
+        .toolbar { inboxToolbarContent }
+    }
+
+    @ToolbarContentBuilder
+    private var inboxToolbarContent: some ToolbarContent {
+        if store.totalAnyUnreadCount > 0 {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    confirmMarkAllRead = true
+                } label: {
+                    Label(AppLanguage.text("全部已读"), systemImage: "checkmark.circle")
                 }
-            }
-            if let workspace {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink {
-                        PendingTransfersPanel(store: store, workspace: workspace)
-                    } label: {
-                        Label("待处理转账", systemImage: "arrow.left.arrow.right.circle")
-                    }
-                    .disabled(workspace.inbox !== store || !store.hasOpenLiveInbox)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        if store.totalAnyUnreadCount > 0 {
-                            Button {
-                                confirmMarkAllRead = true
-                            } label: {
-                                Label(AppLanguage.text("全部标为已读"), systemImage: "checkmark.circle")
-                            }
-                        }
-                        Button {
-                            DispatchQueue.main.async { activeInboxSheet = .scanner }
-                        } label: {
-                            Label(AppLanguage.text("扫一扫"), systemImage: "qrcode.viewfinder")
-                        }
-                        Button {
-                            DispatchQueue.main.async { activeInboxSheet = .personalQR }
-                        } label: {
-                            Label(AppLanguage.text("我的二维码"), systemImage: "qrcode")
-                        }
-                        Button {
-                            DispatchQueue.main.async { activeInboxSheet = .newChat }
-                        } label: {
-                            Label(AppLanguage.text("新建聊天"), systemImage: "square.and.pencil")
-                        }
-                        .disabled(workspace.connectedInboxLease(store: store) == nil)
-                        Divider()
-                        Button {
-                            DispatchQueue.main.async { showMiniProgramDrawer = true }
-                        } label: {
-                            Label(AppLanguage.text("小程序桌面"), systemImage: "app.dashed")
-                        }
-                        Button {
-                            DispatchQueue.main.async { showMiniProgramServiceBox = true }
-                        } label: {
-                            Label(AppLanguage.text("小程序客服"), systemImage: "headphones.circle")
-                        }
-                        Button {
-                            DispatchQueue.main.async {
-                                reportChatTarget = nil
-                                showReportSheet = true
-                            }
-                        } label: {
-                            Label(AppLanguage.text("投诉与举报"), systemImage: "exclamationmark.bubble")
-                        }
-                    } label: {
-                        Image(systemName: "plus.circle")
-                    }
-                }
+                .accessibilityLabel(AppLanguage.text("一键全部已读"))
             }
         }
-        .searchable(text: $query, prompt: AppLanguage.text("搜索联系人、群聊、消息"))
-        .searchSuggestions {
-            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let workspace {
+            ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
-                    LocalMentionHistory(store: store, workspace: workspace) { chat, key in
-                        Conversation(chat: chat, store: store, native: workspace, initialSearchTarget: key)
+                    PendingTransfersPanel(store: store, workspace: workspace)
+                } label: {
+                    Label("待处理转账", systemImage: "arrow.left.arrow.right.circle")
+                }
+                .disabled(workspace.inbox !== store || !store.hasOpenLiveInbox)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    if store.totalAnyUnreadCount > 0 {
+                        Button {
+                            confirmMarkAllRead = true
+                        } label: {
+                            Label(AppLanguage.text("全部标为已读"), systemImage: "checkmark.circle")
+                        }
+                    }
+                    Button {
+                        DispatchQueue.main.async { activeInboxSheet = .scanner }
+                    } label: {
+                        Label(AppLanguage.text("扫一扫"), systemImage: "qrcode.viewfinder")
+                    }
+                    Button {
+                        DispatchQueue.main.async { activeInboxSheet = .personalQR }
+                    } label: {
+                        Label(AppLanguage.text("我的二维码"), systemImage: "qrcode")
+                    }
+                    Button {
+                        DispatchQueue.main.async { activeInboxSheet = .newChat }
+                    } label: {
+                        Label(AppLanguage.text("新建聊天"), systemImage: "square.and.pencil")
+                    }
+                    .disabled(workspace.connectedInboxLease(store: store) == nil)
+                    Divider()
+                    Button {
+                        DispatchQueue.main.async { showMiniProgramDrawer = true }
+                    } label: {
+                        Label(AppLanguage.text("小程序桌面"), systemImage: "app.dashed")
+                    }
+                    Button {
+                        DispatchQueue.main.async { showMiniProgramServiceBox = true }
+                    } label: {
+                        Label(AppLanguage.text("小程序客服"), systemImage: "headphones.circle")
+                    }
+                    Button {
+                        DispatchQueue.main.async {
+                            reportChatTarget = nil
+                            showReportSheet = true
+                        }
+                    } label: {
+                        Label(AppLanguage.text("投诉与举报"), systemImage: "exclamationmark.bubble")
                     }
                 } label: {
-                    Label(AppLanguage.text("群聊提及"), systemImage: "at.circle")
-                        .font(.subheadline.weight(.semibold))
+                    Image(systemName: "plus.circle")
                 }
             }
         }
-        .onChange(of: query) { _, newValue in
-            resetSearchPages()
-            if InboxSearchScope.term(newValue) == nil { searchScope = .all }
-        }
-        .onChange(of: searchScope) { _, _ in resetSearchPages() }
-        .onChange(of: categories) { _, _ in messageLimit = 20 }
-        .refreshable {
-            if let workspace {
-                if workspace.canRestoreFromForeground {
-                    await workspace.resume()
-                } else {
-                    await workspace.refresh()
-                }
-                await loadMetadata(retry: true)
-                await loadOnlineBanner()
-                await workspace.refreshPinnedStates(in: store, force: true)
-            } else {
-                store.refresh()
-            }
-        }
-        .confirmationDialog(
-            AppLanguage.text("将全部未读会话标为已读？"),
-            isPresented: $confirmMarkAllRead,
-            titleVisibility: .visible
-        ) {
-            Button(AppLanguage.text("全部标为已读")) {
-                _ = store.markAllRead(queueSync: workspace != nil)
-                workspace?.wakeForegroundSync()
-            }
-            Button(AppLanguage.text("取消"), role: .cancel) {}
-        }
-        .task {
-            workspace?.prioritizeDirectoryBusinessTypes(in: store)
-            await loadMetadata()
-            await loadOnlineBanner()
-            await workspace?.refreshPinnedStates(in: store, force: false)
-        }
-        .onChange(of: workspace?.phase) { _, phase in
-            Task {
-                await loadOnlineBanner()
-                if phase == .connected {
-                    await workspace?.refreshPinnedStates(in: store, force: false)
-                }
-            }
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            guard newPhase == .active, let workspace, workspace.phase == .connected else { return }
-            Task { await workspace.refreshPinnedStates(in: store, force: false) }
-        }
-        .onChange(of: workspace?.syncing ?? false) { _, isSyncing in
-            guard !isSyncing, !store.pendingConversationMetadata().isEmpty else { return }
-            workspace?.prioritizeDirectoryBusinessTypes(in: store)
-            Task { await loadMetadata() }
-        }
-        .task(id: job) {
-            guard !Task.isCancelled else { return }
-            searchResult = nil
-            guard let job else { return }
-            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-            let value = await store.searchInboxInBackground(job.request, revision: job.revision) { searchJob == job }
-            guard !Task.isCancelled, searchJob == job, let value else { return }
-            searchResult = (job, value)
-        }
-        .alert(
-            AppLanguage.text("置顶状态"),
-            isPresented: Binding(
-                get: { pinNotice != nil },
-                set: { if !$0 { pinNotice = nil } }
-            )
-        ) {
-            Button(AppLanguage.text("知道了"), role: .cancel) { pinNotice = nil }
-        } message: {
-            Text(pinNotice ?? "")
-        }
-        .confirmationDialog(
-            confirmDeleteChat.map { "删除与「\(store.currentTitle($0))」的会话？" } ?? "删除会话？",
-            isPresented: Binding(
-                get: { confirmDeleteChat != nil },
-                set: { if !$0 { confirmDeleteChat = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let chat = confirmDeleteChat {
-                Button("删除会话并清理记录与媒体", role: .destructive) {
-                    confirmDeleteChat = nil
-                    Task { await performDeleteConversation(chat) }
-                }
-            }
-            Button(AppLanguage.text("取消"), role: .cancel) { confirmDeleteChat = nil }
-        } message: {
-            Text("将清除该会话的全部本机聊天记录及已保存的图片、视频、语音、文件等媒体缓存，此操作无法恢复。")
-        }
-        .alert(
-            AppLanguage.text("删除会话"),
-            isPresented: Binding(
-                get: { deleteNotice != nil },
-                set: { if !$0 { deleteNotice = nil } }
-            )
-        ) {
-            Button(AppLanguage.text("知道了"), role: .cancel) { deleteNotice = nil }
-        } message: {
-            Text(deleteNotice ?? "")
-        }
-        .sheet(item: $activeInboxSheet) { sheet in
-            switch sheet {
-            case .scanner:
-                UniversalQRScannerSheet(workspace: workspace, store: store)
-            case .personalQR:
-                PersonalQRCodeSheet(workspace: workspace)
-            case .newChat:
-                if let workspace {
-                    NavigationStack {
-                        NewConversationPanel(store: store, workspace: workspace)
+    }
+
+    private func applySearchAndRefreshModifiers<Content: View>(to content: Content) -> some View {
+        content
+            .searchable(text: $query, prompt: AppLanguage.text("搜索联系人、群聊、消息"))
+            .searchSuggestions {
+                if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    NavigationLink {
+                        LocalMentionHistory(store: store, workspace: workspace) { chat, key in
+                            Conversation(chat: chat, store: store, native: workspace, initialSearchTarget: key)
+                        }
+                    } label: {
+                        Label(AppLanguage.text("群聊提及"), systemImage: "at.circle")
+                            .font(.subheadline.weight(.semibold))
                     }
                 }
             }
-        }
-        .sheet(isPresented: $showMiniProgramDrawer) {
-            if let workspace {
-                MiniProgramDesktopDrawerView(workspace: workspace)
+            .onChange(of: query) { _, newValue in
+                resetSearchPages()
+                if InboxSearchScope.term(newValue) == nil { searchScope = .all }
             }
-        }
-        .sheet(isPresented: $showMiniProgramServiceBox) {
-            if let workspace {
-                MiniProgramServiceBoxView(workspace: workspace, store: store) { peer in
-                    showMiniProgramServiceBox = false
-                    servicePeerChat = store.chats.first(where: { $0.id == peer })
-                        ?? Chat(id: peer, title: peer, symbol: "person.fill", tint: 0, group: false)
+            .onChange(of: searchScope) { _, _ in resetSearchPages() }
+            .onChange(of: categories) { _, _ in messageLimit = 20 }
+            .refreshable {
+                if let workspace {
+                    if workspace.canRestoreFromForeground {
+                        await workspace.resume()
+                    } else {
+                        await workspace.refresh()
+                    }
+                    await loadMetadata(retry: true)
+                    await loadOnlineBanner()
+                    await workspace.refreshPinnedStates(in: store, force: true)
+                } else {
+                    store.refresh()
                 }
             }
-        }
-        .sheet(item: $servicePeerChat) { chat in
-            NavigationStack {
-                Conversation(chat: chat, store: store, native: workspace)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button(AppLanguage.text("关闭")) { servicePeerChat = nil }
+    }
+
+    private func applySyncAndLifecycleModifiers<Content: View>(to content: Content, job: SearchJob?) -> some View {
+        content
+            .confirmationDialog(
+                AppLanguage.text("将全部未读会话标为已读？"),
+                isPresented: $confirmMarkAllRead,
+                titleVisibility: .visible
+            ) {
+                Button(AppLanguage.text("全部标为已读")) {
+                    _ = store.markAllRead(queueSync: workspace != nil)
+                    workspace?.wakeForegroundSync()
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) {}
+            }
+            .task {
+                workspace?.prioritizeDirectoryBusinessTypes(in: store)
+                await loadMetadata()
+                await loadOnlineBanner()
+                await workspace?.refreshPinnedStates(in: store, force: false)
+            }
+            .onChange(of: workspace?.phase) { _, phase in
+                Task {
+                    await loadOnlineBanner()
+                    if phase == .connected {
+                        await workspace?.refreshPinnedStates(in: store, force: false)
+                    }
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                guard newPhase == .active, let workspace, workspace.phase == .connected else { return }
+                Task { await workspace.refreshPinnedStates(in: store, force: false) }
+            }
+            .onChange(of: workspace?.syncing ?? false) { _, isSyncing in
+                guard !isSyncing, !store.pendingConversationMetadata().isEmpty else { return }
+                workspace?.prioritizeDirectoryBusinessTypes(in: store)
+                Task { await loadMetadata() }
+            }
+            .task(id: job) {
+                guard !Task.isCancelled else { return }
+                searchResult = nil
+                guard let job else { return }
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                let value = await store.searchInboxInBackground(job.request, revision: job.revision) { searchJob == job }
+                guard !Task.isCancelled, searchJob == job, let value else { return }
+                searchResult = (job, value)
+            }
+    }
+
+    private func applyAlertsAndDialogs<Content: View>(to content: Content) -> some View {
+        let showPinNotice = Binding<Bool>(
+            get: { pinNotice != nil },
+            set: { if !$0 { pinNotice = nil } }
+        )
+        let showDeleteConfirm = Binding<Bool>(
+            get: { confirmDeleteChat != nil },
+            set: { if !$0 { confirmDeleteChat = nil } }
+        )
+        let showDeleteNotice = Binding<Bool>(
+            get: { deleteNotice != nil },
+            set: { if !$0 { deleteNotice = nil } }
+        )
+        let deleteTitle: String = confirmDeleteChat.map { "删除与「\(store.currentTitle($0))」的会话？" } ?? "删除会话？"
+        return content
+            .alert(
+                AppLanguage.text("置顶状态"),
+                isPresented: showPinNotice
+            ) {
+                Button(AppLanguage.text("知道了"), role: .cancel) { pinNotice = nil }
+            } message: {
+                Text(pinNotice ?? "")
+            }
+            .confirmationDialog(
+                deleteTitle,
+                isPresented: showDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                if let chat = confirmDeleteChat {
+                    Button("删除会话并清理记录与媒体", role: .destructive) {
+                        confirmDeleteChat = nil
+                        Task { await performDeleteConversation(chat) }
+                    }
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) { confirmDeleteChat = nil }
+            } message: {
+                Text("将清除该会话的全部本机聊天记录及已保存的图片、视频、语音、文件等媒体缓存，此操作无法恢复。")
+            }
+            .alert(
+                AppLanguage.text("删除会话"),
+                isPresented: showDeleteNotice
+            ) {
+                Button(AppLanguage.text("知道了"), role: .cancel) { deleteNotice = nil }
+            } message: {
+                Text(deleteNotice ?? "")
+            }
+    }
+
+    private func applyInboxSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(item: $activeInboxSheet) { sheet in
+                switch sheet {
+                case .scanner:
+                    UniversalQRScannerSheet(workspace: workspace, store: store)
+                case .personalQR:
+                    PersonalQRCodeSheet(workspace: workspace)
+                case .newChat:
+                    if let workspace {
+                        NavigationStack {
+                            NewConversationPanel(store: store, workspace: workspace)
                         }
                     }
+                }
             }
-        }
-        .sheet(isPresented: $showReportSheet) {
-            ReportViolationSheet(
-                workspace: workspace,
-                targetTitle: reportChatTarget.map { store.currentTitle($0) },
-                targetID: reportChatTarget?.id
-            )
-        }
+            .sheet(isPresented: $showMiniProgramDrawer) {
+                if let workspace {
+                    MiniProgramDesktopDrawerView(workspace: workspace)
+                }
+            }
+            .sheet(isPresented: $showMiniProgramServiceBox) {
+                if let workspace {
+                    MiniProgramServiceBoxView(workspace: workspace, store: store) { peer in
+                        showMiniProgramServiceBox = false
+                        servicePeerChat = store.chats.first(where: { $0.id == peer })
+                            ?? Chat(id: peer, title: peer, symbol: "person.fill", tint: 0, group: false)
+                    }
+                }
+            }
+            .sheet(item: $servicePeerChat) { chat in
+                NavigationStack {
+                    Conversation(chat: chat, store: store, native: workspace)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button(AppLanguage.text("关闭")) { servicePeerChat = nil }
+                            }
+                        }
+                }
+            }
+            .sheet(isPresented: $showReportSheet) {
+                ReportViolationSheet(
+                    workspace: workspace,
+                    targetTitle: reportChatTarget.map { store.currentTitle($0) },
+                    targetID: reportChatTarget?.id
+                )
+            }
     }
 
     @ViewBuilder

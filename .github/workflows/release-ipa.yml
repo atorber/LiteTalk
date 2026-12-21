@@ -97,10 +97,22 @@ jobs:
           restore-keys: |
             cargo-ios-${{ steps.meta.outputs.rust_pin }}-
 
+      - name: Restore Rust iOS Build Target Cache
+        id: rust-target-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/xm-rust-target
+          key: rust-target-ios-${{ steps.meta.outputs.rust_pin }}-${{ hashFiles('rust/Cargo.lock', 'rust/crates/**') }}
+          restore-keys: |
+            rust-target-ios-${{ steps.meta.outputs.rust_pin }}-${{ hashFiles('rust/Cargo.lock') }}-
+            rust-target-ios-${{ steps.meta.outputs.rust_pin }}-
+
       - name: Build Unsigned Release App Bundle (arm64 iOS)
         shell: bash
         run: |
           set -euo pipefail
+          export XM_RUST_TARGET_DIR="$HOME/.cache/xm-rust-target"
+          mkdir -p "$XM_RUST_TARGET_DIR"
           chmod +x build-protocol.sh bundle-authorized-profile.sh Tools/ios-lan-transport.py
           DERIVED="$RUNNER_TEMP/DerivedData"
           LOG_FILE="$RUNNER_TEMP/xcodebuild.log"
@@ -114,6 +126,7 @@ jobs:
             -derivedDataPath "$DERIVED" \
             ENABLE_USER_SCRIPT_SANDBOXING=NO \
             CODE_SIGNING_ALLOWED=NO \
+            OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -solver-expression-time-threshold=120' \
             build 2>&1 | tee "$LOG_FILE"
           XC_STATUS="${PIPESTATUS[0]}"
           set -e
@@ -140,6 +153,13 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Save Rust iOS Build Target Cache
+        if: ${{ always() && steps.rust-target-cache.outputs.cache-matched-key != steps.rust-target-cache.outputs.cache-primary-key }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/xm-rust-target
+          key: ${{ steps.rust-target-cache.outputs.cache-primary-key }}
 
       - name: Package Unsigned IPA & Compute SHA-256
         id: package

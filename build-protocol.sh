@@ -18,7 +18,7 @@ esac
 # The Xcode target uses the same minimum OS as the Rust archive.
 export IPHONEOS_DEPLOYMENT_TARGET
 export SDKROOT
-root="${XM_RUST_BUILD_ROOT:-$DERIVED_FILE_DIR}/target"
+root="${XM_RUST_TARGET_DIR:-${XM_RUST_BUILD_ROOT:-$DERIVED_FILE_DIR}/target}"
 xm_rust_require_target "$target"
 cd "$SRCROOT/rust"
 export RUSTC_WRAPPER="$SRCROOT/Tools/ios-lan-transport.py"
