@@ -13,8 +13,8 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
+import dev.agentwechat.litetalk.native.MediaNative
 import dev.agentwechat.litetalk.native.RustSession
-import dev.agentwechat.litetalk.native.UploadPushNative
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,7 +25,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.security.MessageDigest
 import kotlin.math.max
 import kotlin.math.min
 
@@ -230,7 +229,7 @@ internal object ChatMediaPreparer {
     }
 
     fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        dev.agentwechat.litetalk.security.sha256Hex(bytes)
 
     /** Helper to build PictureInput / FileSubmissionInput JSON expected by Rust bridge. */
     fun pictureControl(
@@ -390,7 +389,7 @@ internal object ChatMediaPreparer {
             return session.sendFile(fileControl(account, recipient, name), bytes)
         }
         val journalFile = File.createTempFile("upload_journal_", ".bin", context.cacheDir)
-        return UploadPushNative.TransferToken().use { token ->
+        return MediaNative.Transfer().use { token ->
             ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY).use { srcPfd ->
                 ParcelFileDescriptor.open(
                     journalFile,
@@ -423,7 +422,7 @@ internal object ChatMediaPreparer {
         quote: QuoteTarget?,
     ): JSONObject {
         val journalFile = File.createTempFile("orig_pic_journal_", ".bin", context.cacheDir)
-        return UploadPushNative.TransferToken().use { token ->
+        return MediaNative.Transfer().use { token ->
             ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY).use { srcPfd ->
                 ParcelFileDescriptor.open(
                     journalFile,

@@ -8,14 +8,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct XMNativeSession XMNativeSession;
-typedef struct XMFileTransfer XMFileTransfer;
-typedef struct { const uint8_t *bytes; size_t len; } XMNativeReply;
+#include "bridge_common.h"
 
 extern XMNativeReply xm_session_call_forwarded(const XMNativeSession *session,
                                                const uint8_t *input, size_t len);
-extern void xm_session_reply_free(XMNativeReply reply);
 extern uint8_t xm_session_suspend_for_call_pip(const XMNativeSession *session,
                                                uint64_t generation,
                                                const uint8_t *id, size_t len);
@@ -88,18 +84,6 @@ extern void xm_video_stream_free(XMVideoStream *stream);
 #define CALL_JNI(ret, name) \
   JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_CallNative_##name
 
-static jbyteArray copy_reply_bounded(JNIEnv *env, XMNativeReply reply, size_t max_bytes) {
-  jbyteArray result = NULL;
-  if (reply.bytes != NULL && reply.len > 0 && reply.len <= max_bytes) {
-    result = (*env)->NewByteArray(env, (jsize)reply.len);
-    if (result != NULL) {
-      (*env)->SetByteArrayRegion(env, result, 0, (jsize)reply.len, (const jbyte *)reply.bytes);
-    }
-  }
-  xm_session_reply_free(reply);
-  return result;
-}
-
 // Forwarded session call (up to 16 MiB reply for mini-program assets / web payloads).
 CALL_JNI(jbyteArray, sessionCallForwarded)(JNIEnv *env, jclass clazz,
                                            jlong handle, jbyteArray request) {
@@ -115,9 +99,9 @@ CALL_JNI(jbyteArray, sessionCallForwarded)(JNIEnv *env, jclass clazz,
     return NULL;
   }
   XMNativeReply reply = xm_session_call_forwarded(
-      (const XMNativeSession *)(intptr_t)handle, bytes, (size_t)count);
+      (const XMNativeSession *)(uintptr_t)handle, bytes, (size_t)count);
   free(bytes);
-  return copy_reply_bounded(env, reply, 16 * 1024 * 1024);
+  return xm_reply_to_jbyte_array(env, reply, 16 * 1024 * 1024);
 }
 
 CALL_JNI(jboolean, suspendForCallPip)(JNIEnv *env, jclass clazz,

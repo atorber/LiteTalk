@@ -1,18 +1,12 @@
 package dev.agentwechat.litetalk.privatechat
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.Base64
+import dev.agentwechat.litetalk.security.KeystoreAesGcmBox
 import org.json.JSONArray
 import org.json.JSONObject
-import java.security.KeyStore
 import java.security.PrivateKey
 import java.util.UUID
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 internal data class PrivatePeerState(
     val localCard: PrivateMessageCodec.Card,
@@ -40,7 +34,8 @@ internal data class SealedPrivateRecord(
 internal object PrivateMessageVault {
     private const val PREFS = "litetalk.private.vault.v1"
     private const val ALIAS = "litetalk.private.vault.v1"
-    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+    private val box = KeystoreAesGcmBox(ALIAS)
 
     private fun peerKey(account: String, peer: String): String =
         "pair:" + Base64.encodeToString("$account\u0000$peer".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
@@ -63,10 +58,9 @@ internal object PrivateMessageVault {
     }
 
     fun loadPeer(context: Context, account: String, peer: String): PrivatePeerState? {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val raw = prefs.getString(peerKey(account, peer), null) ?: return null
+        val raw = box.load(context, PREFS, peerKey(account, peer)) ?: return null
         return runCatching {
-            val obj = JSONObject(String(decrypt(raw), Charsets.UTF_8))
+            val obj = JSONObject(String(raw, Charsets.UTF_8))
             val localPk = Base64.decode(obj.getString("localPub"), Base64.DEFAULT)
             val localCard = PrivateMessageCodec.Card(1, account, peer, localPk)
             val remoteCard = obj.optString("remotePub").takeIf { it.isNotBlank() }?.let {
@@ -85,17 +79,13 @@ internal object PrivateMessageVault {
         state.remoteCard?.let {
             obj.put("remotePub", Base64.encodeToString(it.publicKeyCompressed, Base64.NO_WRAP))
         }
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return runCatching {
-            prefs.edit().putString(peerKey(account, peer), encrypt(obj.toString().toByteArray(Charsets.UTF_8))).commit()
-        }.getOrDefault(false)
+        return box.save(context, PREFS, peerKey(account, peer), obj.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadMessages(context: Context, account: String, peer: String): List<SealedPrivateRecord> {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val raw = prefs.getString(logKey(account, peer), null) ?: return emptyList()
+        val raw = box.load(context, PREFS, logKey(account, peer)) ?: return emptyList()
         return runCatching {
-            val arr = JSONArray(String(decrypt(raw), Charsets.UTF_8))
+            val arr = JSONArray(String(raw, Charsets.UTF_8))
             List(arr.length()) { i ->
                 val o = arr.getJSONObject(i)
                 SealedPrivateRecord(
@@ -132,52 +122,11 @@ internal object PrivateMessageVault {
                     .put("text", r.text),
             )
         }
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        prefs.edit().putString(logKey(account, peer), encrypt(arr.toString().toByteArray(Charsets.UTF_8))).commit()
+        box.save(context, PREFS, logKey(account, peer), arr.toString().toByteArray(Charsets.UTF_8))
         return next
     }
 
     /** Destroys local pairing key material & sealed private history for this peer only. */
-    fun destroyPeer(context: Context, account: String, peer: String): Boolean {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return prefs.edit()
-            .remove(peerKey(account, peer))
-            .remove(logKey(account, peer))
-            .commit()
-    }
-
-    private fun secretKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build(),
-        )
-        return gen.generateKey()
-    }
-
-    private fun encrypt(plain: ByteArray): String {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
-        val out = cipher.doFinal(plain)
-        return Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(out, Base64.NO_WRAP)
-    }
-
-    private fun decrypt(stored: String): ByteArray {
-        val idx = stored.indexOf(':')
-        require(idx > 0)
-        val iv = Base64.decode(stored.substring(0, idx), Base64.NO_WRAP)
-        val body = Base64.decode(stored.substring(idx + 1), Base64.NO_WRAP)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, iv))
-        return cipher.doFinal(body)
-    }
+    fun destroyPeer(context: Context, account: String, peer: String): Boolean =
+        box.remove(context, PREFS, peerKey(account, peer), logKey(account, peer))
 }

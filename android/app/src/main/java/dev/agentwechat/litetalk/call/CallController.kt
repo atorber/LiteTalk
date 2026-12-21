@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.agentwechat.litetalk.native.CallNative
+import dev.agentwechat.litetalk.notifications.NotificationCenter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -147,11 +148,18 @@ internal class CallController(
         )
         audioAttached = false
         videoAttached = false
+        NotificationCenter.postIncomingCallNotification(
+            context = context,
+            callId = callId,
+            callerName = callerName.ifBlank { callerId },
+            isVideo = video,
+        )
     }
 
     fun answerIncomingCall() {
         val current = session ?: return
         if (current.phase != CallPhase.Incoming) return
+        NotificationCenter.cancelCallNotification(context, current.id)
         session = current.copy(phase = CallPhase.Connecting, statusText = "正在接听…")
         scope.launch {
             val reply = runCatching {
@@ -177,6 +185,7 @@ internal class CallController(
     fun declineIncomingCall() {
         val current = session ?: return
         if (current.phase != CallPhase.Incoming) return
+        NotificationCenter.cancelCallNotification(context, current.id)
         scope.launch {
             runCatching {
                 featureCall(
@@ -387,6 +396,7 @@ internal class CallController(
     private fun finishCall(reason: String, diagnostic: String? = null) {
         val current = session ?: return
         val callId = current.id
+        NotificationCenter.cancelCallNotification(context, callId)
         stopMediaAndJobs()
         session = current.copy(
             phase = CallPhase.Ended,

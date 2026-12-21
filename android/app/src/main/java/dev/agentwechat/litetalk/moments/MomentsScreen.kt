@@ -935,7 +935,7 @@ internal class MomentsReadState(private val account: String) {
         if (busy) return
         selected = post; detail = null
         read(scope, "detail") { request ->
-            val reply = call(JSONObject().put("action", "moments_detail").put("post", post.id))
+            val reply = call(MomentsWriteRequests.detail(post.id))
             coroutineContext.ensureActive()
             if (token != request || selected?.id != post.id) return@read
             require(reply.getString("account") == account) { "朋友圈响应账号不匹配。" }

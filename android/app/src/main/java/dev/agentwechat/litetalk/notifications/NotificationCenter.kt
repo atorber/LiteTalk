@@ -119,6 +119,61 @@ internal object NotificationCenter {
         }
     }
 
+    fun postIncomingCallNotification(
+        context: Context,
+        callId: String,
+        callerName: String,
+        isVideo: Boolean,
+    ) {
+        val prefs = AppPreferences(context)
+        if (!prefs.notificationsEnabled()) return
+        if (!hasPostPermission(context)) return
+        ensureChannels(context)
+
+        val hidePreview = prefs.notificationsHidePreview()
+        val callLabel = if (isVideo) "视频通话" else "语音通话"
+        val displayTitle = if (hidePreview) "LiteTalk 来电" else callerName.ifBlank { "好友来电" }
+        val displayText = if (hidePreview) "你有一个新来电" else "邀请你进行$callLabel"
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("litetalk_call_id", callId)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            callNotificationId(callId),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_CALLS)
+            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setContentTitle(displayTitle)
+            .setContentText(displayText)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(
+                if (hidePreview) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE,
+            )
+            .setOngoing(true)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(callNotificationId(callId), notification)
+        }
+    }
+
+    fun cancelCallNotification(context: Context, callId: String) {
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(callNotificationId(callId))
+        }
+    }
+
+    private fun callNotificationId(callId: String): Int =
+        0x4000_0000 or (callId.hashCode() and 0x3fff_ffff)
+
     fun sendTestNotification(context: Context): Boolean {
         if (!hasPostPermission(context)) return false
         ensureChannels(context)

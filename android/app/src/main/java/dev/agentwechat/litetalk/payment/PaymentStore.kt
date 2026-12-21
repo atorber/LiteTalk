@@ -1,14 +1,7 @@
 package dev.agentwechat.litetalk.payment
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
+import dev.agentwechat.litetalk.security.KeystoreAesGcmBox
 
 /**
  * Android Keystore-backed WCPaySign key store (aligned with iOS `WCPaySignKeyStore`).
@@ -19,7 +12,8 @@ internal object WCPaySignKeyStore {
     private const val PREFS = "litetalk.wcpaysign.v1"
     private const val KEY_ENTRY = "default_sealed"
     private const val ALIAS = "litetalk.wcpaysign.v1"
-    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+    private val box = KeystoreAesGcmBox(ALIAS)
 
     fun isValidHexKey(raw: String): Boolean {
         val trimmed = raw.trim()
@@ -33,61 +27,18 @@ internal object WCPaySignKeyStore {
     }
 
     fun read(context: Context): String? {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val stored = prefs.getString(KEY_ENTRY, null) ?: return null
-        return runCatching {
-            val decoded = String(decrypt(stored), Charsets.UTF_8).trim()
-            decoded.takeIf(::isValidHexKey)
-        }.getOrNull()
+        val bytes = box.load(context, PREFS, KEY_ENTRY) ?: return null
+        return String(bytes, Charsets.UTF_8).trim().takeIf(::isValidHexKey)
     }
 
     fun save(context: Context, key: String): Boolean {
         val trimmed = key.trim()
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (trimmed.isEmpty()) {
-            return prefs.edit().remove(KEY_ENTRY).commit()
+            return box.remove(context, PREFS, KEY_ENTRY)
         }
         if (!isValidHexKey(trimmed)) return false
-        return runCatching {
-            val sealed = encrypt(trimmed.uppercase().toByteArray(Charsets.UTF_8))
-            prefs.edit().putString(KEY_ENTRY, sealed).commit()
-        }.getOrDefault(false)
+        return box.save(context, PREFS, KEY_ENTRY, trimmed.uppercase().toByteArray(Charsets.UTF_8))
     }
 
     fun resetToDefault(context: Context): Boolean = save(context, DEFAULT_KEY)
-
-    private fun secretKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build(),
-        )
-        return gen.generateKey()
-    }
-
-    private fun encrypt(plain: ByteArray): String {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
-        val out = cipher.doFinal(plain)
-        return Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(out, Base64.NO_WRAP)
-    }
-
-    private fun decrypt(stored: String): ByteArray {
-        val idx = stored.indexOf(':')
-        require(idx > 0)
-        val iv = Base64.decode(stored.substring(0, idx), Base64.NO_WRAP)
-        val body = Base64.decode(stored.substring(idx + 1), Base64.NO_WRAP)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, iv))
-        return cipher.doFinal(body)
-    }
 }

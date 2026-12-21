@@ -1,38 +1,16 @@
 package dev.agentwechat.litetalk.native
 
-import java.util.concurrent.atomic.AtomicLong
-
 /**
  * JNI declarations for [upload_push_bridge.c]:
  * media uploads, Moments publish, Cloud Favorite upload, stickers/voice codecs,
  * passive push keep-alive, and direct route refresh/probe.
+ *
+ * File transfer handles are managed centrally by [MediaNative.Transfer] (slot IDs).
  */
 internal object UploadPushNative {
     init {
         XmNative.ensureLoaded()
     }
-
-    /** Cancellable native file/media transfer token. Always close on completion. */
-    class TransferToken : AutoCloseable {
-        val raw = AtomicLong(transferNew())
-        fun cancel() {
-            val h = raw.get()
-            if (h != 0L) transferCancel(h)
-        }
-        fun progressBytes(): Long {
-            val h = raw.get()
-            return if (h != 0L) transferProgress(h) else 0L
-        }
-        override fun close() {
-            val h = raw.getAndSet(0L)
-            if (h != 0L) transferFree(h)
-        }
-    }
-
-    @JvmStatic external fun transferNew(): Long
-    @JvmStatic external fun transferCancel(handle: Long)
-    @JvmStatic external fun transferProgress(handle: Long): Long
-    @JvmStatic external fun transferFree(handle: Long)
 
     @JvmStatic external fun sendPicture(session: Long, control: ByteArray, jpeg: ByteArray): ByteArray?
     @JvmStatic external fun sendOriginalPicture(

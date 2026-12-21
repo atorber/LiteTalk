@@ -10,15 +10,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <limits.h>
+#include "bridge_common.h"
 
-typedef struct XMNativeSession XMNativeSession;
-typedef struct XMFileTransfer XMFileTransfer;
-typedef struct { const uint8_t *bytes; size_t len; } XMNativeReply;
 extern XMFileTransfer *xm_file_transfer_new(void);
 extern void xm_file_transfer_cancel(const XMFileTransfer *);
 extern uint64_t xm_file_transfer_progress(const XMFileTransfer *);
 extern void xm_file_transfer_free(XMFileTransfer *);
-extern void xm_session_reply_free(XMNativeReply);
 extern uint64_t xm_original_picture_offer(const uint8_t *, size_t);
 extern uint64_t xm_media_prefetch_reservation(const uint8_t *, size_t);
 extern uint8_t xm_forward_source_eligible(const uint8_t *, size_t);
@@ -116,6 +113,12 @@ static void media_release(jlong id) {
         if (slot->closing) media_clear(slot);
     }
     pthread_mutex_unlock(&media_lock);
+}
+XMFileTransfer *xm_transfer_slot_acquire(jlong id) {
+    return media_acquire(id);
+}
+void xm_transfer_slot_release(jlong id) {
+    media_release(id);
 }
 static uint8_t *media_control(JNIEnv *env, jbyteArray input, size_t *len) {
     if (input == NULL) return NULL;

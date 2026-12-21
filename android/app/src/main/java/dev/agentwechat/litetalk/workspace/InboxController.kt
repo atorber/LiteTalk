@@ -24,6 +24,7 @@ import dev.agentwechat.litetalk.native.MediaNative
 import dev.agentwechat.litetalk.native.MessageFileReader
 import dev.agentwechat.litetalk.storage.MessageStore
 import dev.agentwechat.litetalk.contacts.ContactDirectoryStore
+import dev.agentwechat.litetalk.notifications.NotificationCenter
 import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.AutoDownloadPolicy
 import kotlinx.coroutines.*
@@ -32,7 +33,6 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import dev.agentwechat.litetalk.chat.ChatMediaPreparer
-import dev.agentwechat.litetalk.native.UploadPushNative
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -229,12 +229,18 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                     var more = true
                     var pages = 0
                     while (more && pages++ < 50) {
+                        var syncedIncoming: JSONArray? = null
+                        var hadPriorCursor = false
                         wire.withLock {
                             val before = withContext(Dispatchers.IO) { store.cursor() }
+                            hadPriorCursor = before.length() > 0
                             val reply = checked(session, request("sync").put("cursor", before), 30_000)
                             require(reply.optString("kind") == "page")
                             val page = reply.getJSONObject("page")
                             withContext(Dispatchers.IO) { store.applyPage(page, before) }
+                            if (hadPriorCursor) {
+                                syncedIncoming = page.optJSONArray("messages")
+                            }
                             transport = reply.optString("syncTransport").ifEmpty { null }
                             more = page.optBoolean("hasMore")
                         }
@@ -242,6 +248,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                         if (generation != ticket) return@launch
                         state = InboxState.Connected(saved.account, threads, more, transport)
                         publishLocal()
+                        syncedIncoming?.let(::notifySyncedIncomingMessages)
                         if (!preferencesLoaded) {
                             preferencesLoaded = true
                             loadThreadPreferences(onlyUnknown = false)
@@ -853,7 +860,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val lease = nativeGeneration
         check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
         val control = JSONObject().put("generation", lease).put("intent", intent)
-        return UploadPushNative.TransferToken().use { token ->
+        return MediaNative.Transfer().use { token ->
             wire.withLock { session.publishMoment(control, mediaBlobs, token) }
         }
     }
@@ -868,7 +875,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             .put("generation", lease)
             .put("operation", operation)
             .put("plan", plan)
-        return UploadPushNative.TransferToken().use { token ->
+        return MediaNative.Transfer().use { token ->
             wire.withLock { session.favoriteUpload(control, null, token) }
         }
     }
@@ -879,8 +886,48 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val lease = nativeGeneration
         if (disposed || lease == 0L) return
         val events = runCatching { session.takePushEvents(lease) }.getOrDefault(0L)
-        if ((events and 0x04L) != 0L && foreground) {
-            restore()
+        if (events == 0L) return
+        drainPassivePush()
+        if ((events and 0x04L) != 0L) {
+            if (state is InboxState.Connected) {
+                refresh()
+            } else if (foreground) {
+                restore()
+            }
+        }
+    }
+
+    /** 清空原生被动推送事件队列。 */
+    fun drainPassivePush() {
+        val session = owner ?: return
+        if (disposed) return
+        runCatching { session.drainPush() }
+    }
+
+    private fun notifySyncedIncomingMessages(rows: JSONArray) {
+        if (rows.length() == 0) return
+        // 同一同步页内按会话合并，避免突发多条消息连环轰炸通知栏。
+        val latestPerThread = LinkedHashMap<String, String>()
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            if (row.optBoolean("outgoing", false)) continue
+            val threadId = row.optString("threadID")
+            if (threadId.isBlank() || threadId == saved.account) continue
+            val preview = row.optString("body").replace('\n', ' ').trim().take(120)
+            latestPerThread[threadId] = preview
+        }
+        for ((threadId, preview) in latestPerThread) {
+            val title = threads.firstOrNull { it.id == threadId }?.title ?: threadId
+            val isMuted = preferenceEntries[threadId]?.effectiveMuted == true
+            val isActive = foreground && selectedThread == threadId
+            NotificationCenter.postMessageNotification(
+                context = app,
+                threadId = threadId,
+                senderTitle = title,
+                preview = preview,
+                isMuted = isMuted,
+                isActiveThread = isActive,
+            )
         }
     }
 

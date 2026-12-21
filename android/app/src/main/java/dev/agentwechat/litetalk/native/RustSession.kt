@@ -157,13 +157,13 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         jpeg: ByteArray,
         sourceFd: Int,
         journalFd: Int,
-        transfer: UploadPushNative.TransferToken,
+        transfer: MediaNative.Transfer,
     ): JSONObject = withContext(Dispatchers.IO) {
         val bytes = control.toString().toByteArray(Charsets.UTF_8)
         lifetime.read {
             check(!closed.get()) { "Session closed" }
             val reply = UploadPushNative.sendOriginalPicture(
-                handle, bytes, jpeg, sourceFd, journalFd, transfer.raw.get(),
+                handle, bytes, jpeg, sourceFd, journalFd, transfer.id,
             ) ?: error("Native original picture send returned no reply")
             JSONObject(String(reply, Charsets.UTF_8))
         }
@@ -209,13 +209,13 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         control: JSONObject,
         sourceFd: Int,
         journalFd: Int,
-        transfer: UploadPushNative.TransferToken,
+        transfer: MediaNative.Transfer,
     ): JSONObject = withContext(Dispatchers.IO) {
         val bytes = control.toString().toByteArray(Charsets.UTF_8)
         lifetime.read {
             check(!closed.get()) { "Session closed" }
             val reply = UploadPushNative.sendFileFromFd(
-                handle, bytes, sourceFd, journalFd, transfer.raw.get(),
+                handle, bytes, sourceFd, journalFd, transfer.id,
             ) ?: error("Native file fd send returned no reply")
             JSONObject(String(reply, Charsets.UTF_8))
         }
@@ -235,13 +235,13 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
     internal suspend fun publishMoment(
         control: JSONObject,
         mediaBlobs: List<ByteArray>,
-        transfer: UploadPushNative.TransferToken,
+        transfer: MediaNative.Transfer,
     ): JSONObject = withContext(Dispatchers.IO) {
         val bytes = control.toString().toByteArray(Charsets.UTF_8)
         val array = if (mediaBlobs.isEmpty()) null else mediaBlobs.toTypedArray()
         lifetime.read {
             check(!closed.get()) { "Session closed" }
-            val reply = UploadPushNative.publishMoment(handle, bytes, array, transfer.raw.get())
+            val reply = UploadPushNative.publishMoment(handle, bytes, array, transfer.id)
                 ?: error("Native moment publish returned no reply")
             JSONObject(String(reply, Charsets.UTF_8))
         }
@@ -250,12 +250,12 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
     internal suspend fun favoriteUpload(
         control: JSONObject,
         fds: IntArray?,
-        transfer: UploadPushNative.TransferToken,
+        transfer: MediaNative.Transfer,
     ): JSONObject = withContext(Dispatchers.IO) {
         val bytes = control.toString().toByteArray(Charsets.UTF_8)
         lifetime.read {
             check(!closed.get()) { "Session closed" }
-            val reply = UploadPushNative.favoriteUpload(handle, bytes, fds, transfer.raw.get())
+            val reply = UploadPushNative.favoriteUpload(handle, bytes, fds, transfer.id)
                 ?: error("Native favorite upload returned no reply")
             JSONObject(String(reply, Charsets.UTF_8))
         }

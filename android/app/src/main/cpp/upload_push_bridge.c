@@ -15,20 +15,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct XMNativeSession XMNativeSession;
-typedef struct XMFileTransfer XMFileTransfer;
-typedef struct {
-    const uint8_t *bytes;
-    size_t len;
-} XMNativeReply;
-
-/* Reply free & transfer control */
-extern void xm_session_reply_free(XMNativeReply reply);
-extern XMFileTransfer *xm_file_transfer_new(void);
-extern void xm_file_transfer_cancel(const XMFileTransfer *transfer);
-extern uint64_t xm_file_transfer_progress(const XMFileTransfer *transfer);
-extern void xm_file_transfer_free(XMFileTransfer *transfer);
+#include "bridge_common.h"
 
 /* Media uploads */
 extern XMNativeReply xm_session_send_picture(
@@ -120,16 +107,7 @@ extern uint8_t xm_session_direct_profiles_match(
 #define MAX_MOMENT_MEDIA 9
 
 static jbyteArray reply_to_jbyte_array(JNIEnv *env, XMNativeReply reply) {
-    if (!reply.bytes || reply.len == 0 || reply.len > MAX_NATIVE_REPLY_BYTES) {
-        xm_session_reply_free(reply);
-        return NULL;
-    }
-    jbyteArray out = (*env)->NewByteArray(env, (jsize)reply.len);
-    if (out != NULL) {
-        (*env)->SetByteArrayRegion(env, out, 0, (jsize)reply.len, (const jbyte *)reply.bytes);
-    }
-    xm_session_reply_free(reply);
-    return out;
+    return xm_reply_to_jbyte_array(env, reply, MAX_NATIVE_REPLY_BYTES);
 }
 
 static bool borrow_bytes(JNIEnv *env, jbyteArray arr, jbyte **ptr_out, size_t *len_out) {
@@ -157,29 +135,6 @@ static void release_bytes(JNIEnv *env, jbyteArray arr, jbyte *ptr) {
 #define UP_JNI(ret, name) \
     JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_UploadPushNative_##name
 
-/* ---------- Transfer handle helpers ---------- */
-
-UP_JNI(jlong, transferNew)(JNIEnv *env, jclass cls) {
-    (void)env; (void)cls;
-    return (jlong)(uintptr_t)xm_file_transfer_new();
-}
-
-UP_JNI(void, transferCancel)(JNIEnv *env, jclass cls, jlong handle) {
-    (void)env; (void)cls;
-    if (handle != 0) xm_file_transfer_cancel((const XMFileTransfer *)(uintptr_t)handle);
-}
-
-UP_JNI(jlong, transferProgress)(JNIEnv *env, jclass cls, jlong handle) {
-    (void)env; (void)cls;
-    if (handle == 0) return 0;
-    return (jlong)xm_file_transfer_progress((const XMFileTransfer *)(uintptr_t)handle);
-}
-
-UP_JNI(void, transferFree)(JNIEnv *env, jclass cls, jlong handle) {
-    (void)env; (void)cls;
-    if (handle != 0) xm_file_transfer_free((XMFileTransfer *)(uintptr_t)handle);
-}
-
 /* ---------- Chat Media Uploads ---------- */
 
 UP_JNI(jbyteArray, sendPicture)(
@@ -204,17 +159,22 @@ UP_JNI(jbyteArray, sendPicture)(
 
 UP_JNI(jbyteArray, sendOriginalPicture)(
     JNIEnv *env, jclass cls, jlong session_h, jbyteArray control, jbyteArray jpeg,
-    jint source_fd, jint journal_fd, jlong transfer_h
+    jint source_fd, jint journal_fd, jlong transfer_id
 ) {
     (void)cls;
     const XMNativeSession *s = (const XMNativeSession *)(uintptr_t)session_h;
-    const XMFileTransfer *t = (const XMFileTransfer *)(uintptr_t)transfer_h;
-    if (!s || !control || !jpeg || !t) return NULL;
+    if (!s || !control || !jpeg) return NULL;
+    XMFileTransfer *t = xm_transfer_slot_acquire(transfer_id);
+    if (!t) return NULL;
     jbyte *c_ptr = NULL, *j_ptr = NULL;
     size_t c_len = 0, j_len = 0;
-    if (!borrow_bytes(env, control, &c_ptr, &c_len)) return NULL;
+    if (!borrow_bytes(env, control, &c_ptr, &c_len)) {
+        xm_transfer_slot_release(transfer_id);
+        return NULL;
+    }
     if (!borrow_bytes(env, jpeg, &j_ptr, &j_len)) {
         release_bytes(env, control, c_ptr);
+        xm_transfer_slot_release(transfer_id);
         return NULL;
     }
     XMNativeReply reply = xm_session_send_original_picture(
@@ -222,6 +182,7 @@ UP_JNI(jbyteArray, sendOriginalPicture)(
         (int32_t)source_fd, (int32_t)journal_fd, t);
     release_bytes(env, jpeg, j_ptr);
     release_bytes(env, control, c_ptr);
+    xm_transfer_slot_release(transfer_id);
     return reply_to_jbyte_array(env, reply);
 }
 
@@ -256,22 +217,28 @@ UP_JNI(jbyteArray, sendVideo)(
 
 UP_JNI(jbyteArray, sendOriginalVideo)(
     JNIEnv *env, jclass cls, jlong session_h, jbyteArray control,
-    jbyteArray movie, jbyteArray poster, jint source_fd, jint journal_fd, jlong transfer_h
+    jbyteArray movie, jbyteArray poster, jint source_fd, jint journal_fd, jlong transfer_id
 ) {
     (void)cls;
     const XMNativeSession *s = (const XMNativeSession *)(uintptr_t)session_h;
-    const XMFileTransfer *t = (const XMFileTransfer *)(uintptr_t)transfer_h;
-    if (!s || !control || !movie || !poster || !t) return NULL;
+    if (!s || !control || !movie || !poster) return NULL;
+    XMFileTransfer *t = xm_transfer_slot_acquire(transfer_id);
+    if (!t) return NULL;
     jbyte *c_ptr = NULL, *m_ptr = NULL, *p_ptr = NULL;
     size_t c_len = 0, m_len = 0, p_len = 0;
-    if (!borrow_bytes(env, control, &c_ptr, &c_len)) return NULL;
+    if (!borrow_bytes(env, control, &c_ptr, &c_len)) {
+        xm_transfer_slot_release(transfer_id);
+        return NULL;
+    }
     if (!borrow_bytes(env, movie, &m_ptr, &m_len)) {
         release_bytes(env, control, c_ptr);
+        xm_transfer_slot_release(transfer_id);
         return NULL;
     }
     if (!borrow_bytes(env, poster, &p_ptr, &p_len)) {
         release_bytes(env, movie, m_ptr);
         release_bytes(env, control, c_ptr);
+        xm_transfer_slot_release(transfer_id);
         return NULL;
     }
     XMNativeReply reply = xm_session_send_original_video(
@@ -282,6 +249,7 @@ UP_JNI(jbyteArray, sendOriginalVideo)(
     release_bytes(env, poster, p_ptr);
     release_bytes(env, movie, m_ptr);
     release_bytes(env, control, c_ptr);
+    xm_transfer_slot_release(transfer_id);
     return reply_to_jbyte_array(env, reply);
 }
 
@@ -327,18 +295,23 @@ UP_JNI(jbyteArray, sendFile)(
 
 UP_JNI(jbyteArray, sendFileFromFd)(
     JNIEnv *env, jclass cls, jlong session_h, jbyteArray control,
-    jint source_fd, jint journal_fd, jlong transfer_h
+    jint source_fd, jint journal_fd, jlong transfer_id
 ) {
     (void)cls;
     const XMNativeSession *s = (const XMNativeSession *)(uintptr_t)session_h;
-    const XMFileTransfer *t = (const XMFileTransfer *)(uintptr_t)transfer_h;
-    if (!s || !control || !t) return NULL;
+    if (!s || !control) return NULL;
+    XMFileTransfer *t = xm_transfer_slot_acquire(transfer_id);
+    if (!t) return NULL;
     jbyte *c_ptr = NULL;
     size_t c_len = 0;
-    if (!borrow_bytes(env, control, &c_ptr, &c_len)) return NULL;
+    if (!borrow_bytes(env, control, &c_ptr, &c_len)) {
+        xm_transfer_slot_release(transfer_id);
+        return NULL;
+    }
     XMNativeReply reply = xm_session_send_file_from_fd(
         s, (const uint8_t *)c_ptr, c_len, (int32_t)source_fd, (int32_t)journal_fd, t);
     release_bytes(env, control, c_ptr);
+    xm_transfer_slot_release(transfer_id);
     return reply_to_jbyte_array(env, reply);
 }
 
@@ -366,15 +339,19 @@ UP_JNI(jbyteArray, sendSticker)(
 
 UP_JNI(jbyteArray, publishMoment)(
     JNIEnv *env, jclass cls, jlong session_h, jbyteArray control,
-    jobjectArray media_blobs, jlong transfer_h
+    jobjectArray media_blobs, jlong transfer_id
 ) {
     (void)cls;
     const XMNativeSession *s = (const XMNativeSession *)(uintptr_t)session_h;
-    const XMFileTransfer *t = (const XMFileTransfer *)(uintptr_t)transfer_h;
     if (!s || !control) return NULL;
+    XMFileTransfer *t = (transfer_id != 0) ? xm_transfer_slot_acquire(transfer_id) : NULL;
+    if (transfer_id != 0 && !t) return NULL;
     jbyte *c_ptr = NULL;
     size_t c_len = 0;
-    if (!borrow_bytes(env, control, &c_ptr, &c_len)) return NULL;
+    if (!borrow_bytes(env, control, &c_ptr, &c_len)) {
+        if (t) xm_transfer_slot_release(transfer_id);
+        return NULL;
+    }
 
     size_t count = 0;
     jbyteArray arrs[MAX_MOMENT_MEDIA] = {0};
@@ -386,6 +363,7 @@ UP_JNI(jbyteArray, publishMoment)(
         jsize n = (*env)->GetArrayLength(env, media_blobs);
         if (n < 0 || n > MAX_MOMENT_MEDIA) {
             release_bytes(env, control, c_ptr);
+            if (t) xm_transfer_slot_release(transfer_id);
             return NULL;
         }
         count = (size_t)n;
@@ -398,6 +376,7 @@ UP_JNI(jbyteArray, publishMoment)(
                 }
                 if (arrs[i]) (*env)->DeleteLocalRef(env, arrs[i]);
                 release_bytes(env, control, c_ptr);
+                if (t) xm_transfer_slot_release(transfer_id);
                 return NULL;
             }
             ptrs[i] = (const uint8_t *)raw_ptrs[i];
@@ -413,20 +392,25 @@ UP_JNI(jbyteArray, publishMoment)(
         if (arrs[i]) (*env)->DeleteLocalRef(env, arrs[i]);
     }
     release_bytes(env, control, c_ptr);
+    if (t) xm_transfer_slot_release(transfer_id);
     return reply_to_jbyte_array(env, reply);
 }
 
 UP_JNI(jbyteArray, favoriteUpload)(
     JNIEnv *env, jclass cls, jlong session_h, jbyteArray control,
-    jintArray fds_arr, jlong transfer_h
+    jintArray fds_arr, jlong transfer_id
 ) {
     (void)cls;
     const XMNativeSession *s = (const XMNativeSession *)(uintptr_t)session_h;
-    const XMFileTransfer *t = (const XMFileTransfer *)(uintptr_t)transfer_h;
-    if (!s || !control || !t) return NULL;
+    if (!s || !control) return NULL;
+    XMFileTransfer *t = xm_transfer_slot_acquire(transfer_id);
+    if (!t) return NULL;
     jbyte *c_ptr = NULL;
     size_t c_len = 0;
-    if (!borrow_bytes(env, control, &c_ptr, &c_len)) return NULL;
+    if (!borrow_bytes(env, control, &c_ptr, &c_len)) {
+        xm_transfer_slot_release(transfer_id);
+        return NULL;
+    }
 
     jint *fd_elems = NULL;
     size_t fd_count = 0;
@@ -436,6 +420,7 @@ UP_JNI(jbyteArray, favoriteUpload)(
             fd_elems = (*env)->GetIntArrayElements(env, fds_arr, NULL);
             if (!fd_elems) {
                 release_bytes(env, control, c_ptr);
+                xm_transfer_slot_release(transfer_id);
                 return NULL;
             }
             fd_count = (size_t)n;
@@ -449,6 +434,7 @@ UP_JNI(jbyteArray, favoriteUpload)(
         (*env)->ReleaseIntArrayElements(env, fds_arr, fd_elems, JNI_ABORT);
     }
     release_bytes(env, control, c_ptr);
+    xm_transfer_slot_release(transfer_id);
     return reply_to_jbyte_array(env, reply);
 }
 
@@ -537,18 +523,23 @@ UP_JNI(jbyteArray, builtinSticker)(JNIEnv *env, jclass cls, jint index) {
 
 UP_JNI(jbyteArray, fetchSticker)(
     JNIEnv *env, jclass cls, jlong session_h, jbyteArray control,
-    jlong transfer_h, jintArray status_out
+    jlong transfer_id, jintArray status_out
 ) {
     (void)cls;
     const XMNativeSession *s = (const XMNativeSession *)(uintptr_t)session_h;
-    const XMFileTransfer *t = (const XMFileTransfer *)(uintptr_t)transfer_h;
     if (!s || !control) return NULL;
+    XMFileTransfer *t = (transfer_id != 0) ? xm_transfer_slot_acquire(transfer_id) : NULL;
+    if (transfer_id != 0 && !t) return NULL;
     jbyte *c_ptr = NULL; size_t c_len = 0;
-    if (!borrow_bytes(env, control, &c_ptr, &c_len)) return NULL;
+    if (!borrow_bytes(env, control, &c_ptr, &c_len)) {
+        if (t) xm_transfer_slot_release(transfer_id);
+        return NULL;
+    }
     uint8_t status = 0;
     XMNativeReply reply = xm_session_fetch_sticker(
         s, (const uint8_t *)c_ptr, c_len, t, &status, NULL, 0);
     release_bytes(env, control, c_ptr);
+    if (t) xm_transfer_slot_release(transfer_id);
     if (status_out != NULL && (*env)->GetArrayLength(env, status_out) > 0) {
         jint st = (jint)status;
         (*env)->SetIntArrayRegion(env, status_out, 0, 1, &st);

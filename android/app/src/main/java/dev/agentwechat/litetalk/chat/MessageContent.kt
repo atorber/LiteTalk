@@ -189,8 +189,17 @@ private fun MessageContentBody(
                 content.title?.let {
                     Text(it, style = type.headline, color = ink)
                 }
-                content.body?.let {
-                    Text(it, style = type.body, color = ink)
+                content.body?.let { body ->
+                    if (isPlainTextMessage(message) && RichMarkdownParser.hasRichSyntax(body)) {
+                        val accent = if (message.outgoing) ink else colors.accent
+                        val codeBg = ink.copy(alpha = 0.09f)
+                        val formatted = remember(body, accent, codeBg) {
+                            RichMarkdownParser.format(body, accent, codeBg)
+                        }
+                        Text(formatted, style = type.body, color = ink)
+                    } else {
+                        Text(body, style = type.body, color = ink)
+                    }
                 }
                 content.details.forEach {
                     Text(it, style = type.footnote, color = ink.copy(alpha = 0.8f))
