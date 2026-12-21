@@ -29,7 +29,7 @@ concurrency:
 jobs:
   build-release-ipa:
     name: Build Unsigned IPA & Publish Release
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 60
 
     steps:
