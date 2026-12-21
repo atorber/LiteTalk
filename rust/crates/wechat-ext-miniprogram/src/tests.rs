@@ -2098,6 +2098,103 @@ fn cookie_jar_scopes_by_domain_and_deletes_on_max_age_zero() {
 }
 
 #[test]
+fn cookie_jar_enforces_entry_size_per_bucket_cap_and_lru_bucket_eviction() {
+    let oversized_val = "x".repeat(crate::MAX_COOKIE_ENTRY_BYTES + 16);
+    crate::store_session_cookies(
+        "wx_cookie_cap_app",
+        "cap-host",
+        &[
+            format!("huge={oversized_val}; Path=/"),
+            "small=ok; Path=/".to_string(),
+        ],
+    );
+    assert_eq!(
+        crate::session_cookie_header("wx_cookie_cap_app", "cap-host").as_deref(),
+        Some("small=ok")
+    );
+
+    let many_cookies: Vec<String> = (0..(crate::MAX_COOKIES_PER_BUCKET + 10))
+        .map(|i| format!("k{i:03}=v{i}; Path=/"))
+        .collect();
+    crate::store_session_cookies("wx_cookie_cap_app", "many-host", &many_cookies);
+    let many_hdr = crate::session_cookie_header("wx_cookie_cap_app", "many-host").unwrap();
+    assert_eq!(
+        many_hdr.split("; ").count(),
+        crate::MAX_COOKIES_PER_BUCKET
+    );
+
+    crate::store_session_cookies(
+        "wx_hot_bucket",
+        "hot-host",
+        &["token=keep_alive; Path=/".to_string()],
+    );
+    for idx in 0..(crate::MAX_COOKIE_BUCKETS + 4) {
+        let _ = crate::session_cookie_header("wx_hot_bucket", "hot-host");
+        crate::store_session_cookies(
+            &format!("wx_ephemeral_{idx}"),
+            "ephemeral-host",
+            &["c=1; Path=/".to_string()],
+        );
+    }
+    assert_eq!(
+        crate::session_cookie_header("wx_hot_bucket", "hot-host").as_deref(),
+        Some("token=keep_alive")
+    );
+    assert!(
+        crate::APP_COOKIE_JAR.lock().unwrap().buckets.len() <= crate::MAX_COOKIE_BUCKETS
+    );
+}
+
+#[test]
+fn disk_cache_enforces_lru_byte_and_app_count_limits() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("wx_mp_lru_limits_{nanos}"));
+    let cache = crate::MiniProgramDiskCache::with_limits(&root, 2500, 2, 3);
+
+    cache
+        .save_package_bytes("wx_app_1", 1, None, &[b'a'; 1000])
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    cache
+        .save_package_bytes("wx_app_2", 1, None, &[b'b'; 1000])
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    assert!(cache.load_package_bytes("wx_app_1", 1, None, None).is_some());
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    cache
+        .save_package_bytes("wx_app_3", 1, None, &[b'c'; 1000])
+        .unwrap();
+
+    assert!(
+        cache.load_package_bytes("wx_app_2", 1, None, None).is_none(),
+        "LRU app wx_app_2 should be evicted when app/byte cap is exceeded"
+    );
+    assert!(cache.load_package_bytes("wx_app_1", 1, None, None).is_some());
+    assert!(cache.load_package_bytes("wx_app_3", 1, None, None).is_some());
+    assert!(cache.total_size_bytes() <= 2500);
+
+    for idx in 0..5 {
+        let meta = crate::MiniProgramMetadata {
+            app_id: format!("wx_attr_{idx}"),
+            nickname: format!("App {idx}"),
+            app_version: 1,
+            ..Default::default()
+        };
+        cache.save_attr(&meta).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let attr_count = std::fs::read_dir(root.join("attrs"))
+        .unwrap()
+        .flatten()
+        .count();
+    assert!(attr_count <= 3, "expected <= 3 attr files, got {attr_count}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn boot_html_base_css_and_irc_hydration_guards() {
     let raw = crate::MiniProgramPackage::build_plain_wxapkg(&[
         (
@@ -3266,3 +3363,54 @@ fn subpackage_page_configs_rewrite_skyline_renderer_to_webview() {
         serde_json::json!("webview")
     );
 }
+
+#[test]
+fn wxapkg_rejects_overlapping_entry_memory_bomb_and_header_table_overlap() {
+    // Craft a tiny ~4 MiB body referenced by 70 overlapping entries (> 256 MiB cumulative unpacked).
+    let shared_body = vec![0x41u8; 4 * 1024 * 1024];
+    let entry_count = 70u32;
+    let mut table = Vec::new();
+    table.extend_from_slice(&entry_count.to_be_bytes());
+    let mut names = Vec::new();
+    for idx in 0..entry_count {
+        names.push(format!("/chunk_{idx:03}.js"));
+    }
+    let table_len: usize = 4 + names.iter().map(|n| 4 + n.len() + 8).sum::<usize>();
+    let data_start = 14 + table_len;
+    for name in &names {
+        table.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        table.extend_from_slice(name.as_bytes());
+        table.extend_from_slice(&(data_start as u32).to_be_bytes());
+        table.extend_from_slice(&(shared_body.len() as u32).to_be_bytes());
+    }
+    let mut bomb = Vec::with_capacity(14 + table.len() + shared_body.len());
+    bomb.push(0xBE);
+    bomb.extend_from_slice(&0u32.to_be_bytes());
+    bomb.extend_from_slice(&(table.len() as u32).to_be_bytes());
+    bomb.extend_from_slice(&(shared_body.len() as u32).to_be_bytes());
+    bomb.push(0xED);
+    bomb.extend_from_slice(&table);
+    bomb.extend_from_slice(&shared_body);
+
+    let err = MiniProgramPackage::from_plain_wxapkg(&bomb, "wx_bomb").unwrap_err();
+    assert!(
+        err.to_string().contains("unpacked payload exceeds size limit"),
+        "unexpected error: {err}"
+    );
+
+    // Entry offset pointing inside the index table (< table_end) must also be rejected.
+    let mut bad_offset = MiniProgramPackage::build_plain_wxapkg(&[("/a.js", b"hello();")]).unwrap();
+    // Entry metadata layout: 18 (header+count) + 4 (name_len) + 5 ("/a.js") = 27 -> 4-byte offset
+    bad_offset[27..31].copy_from_slice(&14u32.to_be_bytes());
+    bad_offset[31..35].copy_from_slice(&4u32.to_be_bytes());
+    assert!(MiniProgramPackage::from_plain_wxapkg(&bad_offset, "wx_bad_offset").is_err());
+
+    // Header info_len = 2 (< 4 bytes needed for file_count) must be rejected.
+    let mut bad_info_len = vec![0u8; 32];
+    bad_info_len[0] = 0xBE;
+    bad_info_len[5..9].copy_from_slice(&2u32.to_be_bytes());
+    bad_info_len[9..13].copy_from_slice(&4u32.to_be_bytes());
+    bad_info_len[13] = 0xED;
+    assert!(MiniProgramPackage::from_plain_wxapkg(&bad_info_len, "wx_short_table").is_err());
+}
+

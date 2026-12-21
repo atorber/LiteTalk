@@ -947,6 +947,7 @@ public final class MiniProgramDualRuntimeCoordinator {
                 let json = Self.jsonString(payload)
                 service?.subscribeHandler(event: eventName, paramsJSON: json, webviewId: 0)
             }
+            self.networkManager?.cancelAll()
             self.networkManager = netMgr
             #if canImport(AVFoundation)
             audioManager?.networkManager = netMgr
@@ -1020,22 +1021,33 @@ public final class MiniProgramDualRuntimeCoordinator {
                 try? await Task.sleep(for: .milliseconds(100))
             }
             let separatedPlugins = wxConfigDict["separatedPlugins"] as? [[String: Any]] ?? []
+            let mainPlugins = separatedPlugins.filter { ($0["subpackage"] as? String ?? "").isEmpty }
             service.subscribeHandler(
                 event: "onSubPackageReady",
                 paramsJSON: Self.jsonString([
                     "moduleName": "__APP__",
-                    "separatedPlugins": separatedPlugins
+                    "separatedPlugins": mainPlugins
                 ]),
                 webviewId: 0
             )
             if !scriptPlan.subpackageRoot.isEmpty {
                 deliveredSubPackages.insert(scriptPlan.subpackageRoot)
                 snapshot.markSubPackageLoaded(scriptPlan.subpackageRoot)
+                let classicText = await loadAssetText(path: scriptPlan.subpackageRoot + "app-service.js", using: launchAssets)
+                let commonText = await loadAssetText(path: scriptPlan.subpackageRoot + "common.app.js", using: launchAssets)
+                let appText = await loadAssetText(path: scriptPlan.subpackageRoot + "appservice.app.js", using: launchAssets)
+                let classic = classicText?.contains(where: { !$0.isWhitespace }) == true
+                let split = commonText?.contains(where: { !$0.isWhitespace }) == true
+                    && appText?.contains(where: { !$0.isWhitespace }) == true
+                let lazyHost = wxConfigDict["isLazyLoad"] as? Bool == true
+                let subLazy = classic ? (lazyHost && split) : (split || lazyHost)
+                moduleUsesLazyScripts[scriptPlan.subpackageRoot] = subLazy
                 service.subscribeHandler(
                     event: "onSubPackageReady",
                     paramsJSON: Self.jsonString([
                         "moduleName": scriptPlan.subpackageRoot,
-                        "separatedPlugins": separatedPlugins.filter { $0["subpackage"] as? String == scriptPlan.subpackageRoot }
+                        "separatedPlugins": separatedPlugins.filter { $0["subpackage"] as? String == scriptPlan.subpackageRoot },
+                        "isLazyLoad": subLazy
                     ]),
                     webviewId: 0
                 )
@@ -1063,7 +1075,11 @@ public final class MiniProgramDualRuntimeCoordinator {
             }
             scheduleUpdateCheck()
         } catch {
-            guard !isTornDown, !Task.isCancelled else { return }
+            guard !isTornDown else { return }
+            if Task.isCancelled {
+                teardown()
+                return
+            }
             failLaunch(error.localizedDescription)
         }
     }
@@ -1245,6 +1261,7 @@ public final class MiniProgramDualRuntimeCoordinator {
         ]
         pageFrameHTML = MiniGameRuntime.html
         waWebviewJS = MiniGameBootstrap.source
+        networkManager?.cancelAll()
         networkManager = MiniProgramNetworkManager(
             fileSystem: fileSystem, appId: appId, appVersion: session.metadata.appVersion, metadata: session.metadata
         ) { [weak self] event, fields in
@@ -1579,6 +1596,7 @@ public final class MiniProgramDualRuntimeCoordinator {
         nearby.stop()
         #if canImport(CoreLocation)
         cancelLocationUpdates()
+        locationBridge.cancelAll()
         #endif
         snapshot.setServiceRuntime(nil)
         snapshot.setNetworkManager(nil)
@@ -4042,7 +4060,7 @@ public final class MiniProgramDualRuntimeCoordinator {
             reply(Self.jsonString(["errMsg": "\(event):ok"]))
 
         case "loadJsFiles":
-            guard let paths = params["paths"] as? [String], (1...256).contains(paths.count),
+            guard let paths = params["paths"] as? [String], (1...2048).contains(paths.count),
                   paths.allSatisfy(Self.isSafeViewScriptPath(_:)),
                   let page = findPage(webviewId: webviewId) ?? (webviewId == 0 ? currentPage : nil) else {
                 reply(Self.jsonString(["errMsg": "\(event):fail invalid page or script list"]))
@@ -7004,6 +7022,7 @@ public final class MiniProgramDualRuntimeCoordinator {
                       obj["moduleName"] as? String == module, obj["errMsg"] as? String == "loadSubPackage:ok" else { return false }
                 scripts = (obj["serviceScripts"] as? [String] ?? []).map { $0.hasPrefix("./") ? String($0.dropFirst()) : $0 }
                 plugins = self.applySubPackageBridgeResult(res.resultJSON,fallbackModuleName:module).separatedPlugins
+                    .filter { $0["subpackage"] as? String == module }
             }
             // The legacy bridge advertises only app-service.js when both formats
             // exist. On a lazy host the bundle eagerly requires unrelated modules

@@ -448,13 +448,24 @@ extension FixtureTextDriver: VoiceSubmissionDriver {
 @MainActor
 @Observable
 final class VoiceCapture {
-    private var recorder: AVAudioRecorder?
-    private var directory: URL?
+    @ObservationIgnored nonisolated(unsafe) private var recorder: AVAudioRecorder?
+    @ObservationIgnored nonisolated(unsafe) private var directory: URL?
     private var approvedRequest = UUID()
     private(set) var requesting = false
     private(set) var recording = false
     private(set) var elapsed: Double = 0
     private(set) var level: Double = 0
+
+    deinit {
+        let active = recorder != nil || directory != nil
+        recorder?.stop()
+        if let directory {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        if active {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
 
     /// Request permission only after the user presses Record.
     func start() async throws {

@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 indirect enum MathNode: Equatable {
@@ -56,17 +57,60 @@ enum MathParser {
         "ker", "deg", "hom", "Pr",
     ]
 
+    static let maxInputCharacters = 4096
+    static let maxRecursionDepth = 32
+    private static let maxMatrixCells = 128
+
+    private final class ASTCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [String: MathNode] = [:]
+        private var order: [String] = []
+        private let capacity = 256
+
+        func get(_ key: String) -> MathNode? {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage[key]
+        }
+
+        func set(_ key: String, value: MathNode) {
+            lock.lock()
+            defer { lock.unlock() }
+            if storage[key] == nil {
+                if order.count >= capacity {
+                    let evicted = order.removeFirst()
+                    storage.removeValue(forKey: evicted)
+                }
+                order.append(key)
+            }
+            storage[key] = value
+        }
+    }
+
+    private static let astCache = ASTCache()
+
     static func parse(_ source: String) -> MathNode {
-        var scanner = Scanner(source)
-        return scanner.parseSequence(stopAt: nil)
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bounded = trimmed.count > maxInputCharacters
+            ? String(trimmed.prefix(maxInputCharacters))
+            : trimmed
+        if let cached = astCache.get(bounded) {
+            return cached
+        }
+        var scanner = Scanner(bounded, depth: 0)
+        let node = scanner.parseSequence(stopAt: nil)
+        astCache.set(bounded, value: node)
+        return node
     }
 
     private struct Scanner {
         let chars: [Character]
         var index: Int = 0
+        var depth: Int = 0
 
-        init(_ source: String) {
+        init(_ source: String, depth: Int = 0) {
             self.chars = Array(source.trimmingCharacters(in: .whitespacesAndNewlines))
+            self.depth = depth
         }
 
         var isAtEnd: Bool { index >= chars.count }
@@ -85,6 +129,10 @@ enum MathParser {
         mutating func parseSequence(stopAt: String?) -> MathNode {
             var nodes: [MathNode] = []
             while !isAtEnd {
+                skipSpaces()
+                if isAtEnd {
+                    break
+                }
                 if let stopAt, startsWith(stopAt) {
                     break
                 }
@@ -110,8 +158,14 @@ enum MathParser {
         mutating func parseBracedGroup() -> MathNode {
             skipSpaces()
             guard current == "{" else { return parseAtom() }
+            guard depth < MathParser.maxRecursionDepth else {
+                return .text(parseRawBracedText(), italic: false)
+            }
             index += 1
+            depth += 1
             let inner = parseSequence(stopAt: "}")
+            depth -= 1
+            skipSpaces()
             if current == "}" { index += 1 }
             return inner
         }
@@ -119,8 +173,21 @@ enum MathParser {
         mutating func parseBracketArg() -> MathNode? {
             skipSpaces()
             guard current == "[" else { return nil }
+            guard depth < MathParser.maxRecursionDepth else {
+                index += 1
+                var raw = ""
+                while let c = current, c != "]" {
+                    raw.append(c)
+                    index += 1
+                }
+                if current == "]" { index += 1 }
+                return .text(raw, italic: false)
+            }
             index += 1
+            depth += 1
             let inner = parseSequence(stopAt: "]")
+            depth -= 1
+            skipSpaces()
             if current == "]" { index += 1 }
             return inner
         }
@@ -131,12 +198,17 @@ enum MathParser {
             var sub: MathNode?
             while true {
                 skipSpaces()
+                guard depth < MathParser.maxRecursionDepth else { break }
                 if current == "^", sup == nil {
                     index += 1
+                    depth += 1
                     sup = parseBracedGroup()
+                    depth -= 1
                 } else if current == "_", sub == nil {
                     index += 1
+                    depth += 1
                     sub = parseBracedGroup()
+                    depth -= 1
                 } else {
                     break
                 }
@@ -214,20 +286,30 @@ enum MathParser {
                 cmd.append(c)
                 index += 1
             }
+            guard depth < MathParser.maxRecursionDepth else {
+                return .text("\\" + cmd, italic: false)
+            }
             switch cmd {
             case "frac", "dfrac", "tfrac":
+                depth += 1
                 let num = parseBracedGroup()
                 let den = parseBracedGroup()
+                depth -= 1
                 return .fraction(num, den)
             case "sqrt":
+                depth += 1
                 let idx = parseBracketArg()
                 let body = parseBracedGroup()
+                depth -= 1
                 return .sqrt(index: idx, body: body)
             case "left":
                 skipSpaces()
                 let leftDelim = readDelimiter()
+                depth += 1
                 let body = parseSequence(stopAt: "\\right")
+                depth -= 1
                 var rightDelim = ""
+                skipSpaces()
                 if startsWith("\\right") {
                     index += 6
                     skipSpaces()
@@ -238,11 +320,17 @@ enum MathParser {
                 let env = parseRawBracedText()
                 return parseEnvironment(env)
             case "vec", "hat", "bar", "tilde", "overline", "underline":
-                return .accent(kind: cmd, body: parseBracedGroup())
+                depth += 1
+                let inner = parseBracedGroup()
+                depth -= 1
+                return .accent(kind: cmd, body: inner)
             case "text", "textrm":
                 return .text(parseRawBracedText(), italic: false)
             case "mathrm", "mathbf", "boldsymbol", "mathbb", "mathcal", "mathsf", "mathtt":
-                return .styled(style: cmd, body: parseBracedGroup())
+                depth += 1
+                let inner = parseBracedGroup()
+                depth -= 1
+                return .styled(style: cmd, body: inner)
             default:
                 if let big = bigOps[cmd] {
                     return .op(big)
@@ -284,11 +372,22 @@ enum MathParser {
             if startsWith(endTag) {
                 index += endTag.count
             }
+            guard depth < MathParser.maxRecursionDepth else {
+                return .text(raw, italic: false)
+            }
+            let childDepth = depth + 1
+            var remainingCells = MathParser.maxMatrixCells
             let rowStrings = raw.components(separatedBy: "\\\\")
             let rows: [[MathNode]] = rowStrings.compactMap { rowStr in
+                guard remainingCells > 0 else { return nil }
                 let trimmed = rowStr.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty { return nil }
-                return trimmed.components(separatedBy: "&").map { MathParser.parse($0) }
+                let parts = trimmed.components(separatedBy: "&").prefix(remainingCells)
+                remainingCells -= parts.count
+                return parts.map { cellText in
+                    var cellScanner = Scanner(cellText, depth: childDepth)
+                    return cellScanner.parseSequence(stopAt: nil)
+                }
             }
             return .matrix(rows: rows, style: env)
         }
@@ -325,11 +424,24 @@ struct MathFormulaView: View {
 }
 
 private struct MathNodeView: View {
+    private static let maxRenderDepth = 36
     let node: MathNode
     let fontSize: CGFloat
     let displayMode: Bool
+    var depth: Int = 0
 
     var body: some View {
+        if depth >= Self.maxRenderDepth {
+            Text(verbatim: "…")
+                .font(.system(size: fontSize, design: .serif))
+        } else {
+            nodeContent
+        }
+    }
+
+    @ViewBuilder
+    private var nodeContent: some View {
+        let nextDepth = depth + 1
         switch node {
         case .text(let str, let italic):
             Text(verbatim: str)
@@ -344,22 +456,22 @@ private struct MathNodeView: View {
         case .row(let items):
             HStack(alignment: .center, spacing: 1.5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, child in
-                    MathNodeView(node: child, fontSize: fontSize, displayMode: displayMode)
+                    MathNodeView(node: child, fontSize: fontSize, displayMode: displayMode, depth: nextDepth)
                 }
             }
         case .fraction(let num, let den):
             VStack(spacing: 2) {
-                MathNodeView(node: num, fontSize: max(11, fontSize * 0.84), displayMode: false)
+                MathNodeView(node: num, fontSize: max(11, fontSize * 0.84), displayMode: false, depth: nextDepth)
                 Rectangle()
                     .frame(height: 1)
                     .foregroundStyle(.primary.opacity(0.85))
-                MathNodeView(node: den, fontSize: max(11, fontSize * 0.84), displayMode: false)
+                MathNodeView(node: den, fontSize: max(11, fontSize * 0.84), displayMode: false, depth: nextDepth)
             }
             .fixedSize()
         case .sqrt(let idx, let body):
             HStack(alignment: .center, spacing: 1) {
                 if let idx {
-                    MathNodeView(node: idx, fontSize: max(9, fontSize * 0.58), displayMode: false)
+                    MathNodeView(node: idx, fontSize: max(9, fontSize * 0.58), displayMode: false, depth: nextDepth)
                         .offset(y: -fontSize * 0.28)
                 }
                 Text(verbatim: "√")
@@ -368,21 +480,21 @@ private struct MathNodeView: View {
                     Rectangle()
                         .frame(height: 1)
                         .foregroundStyle(.primary.opacity(0.85))
-                    MathNodeView(node: body, fontSize: fontSize, displayMode: false)
+                    MathNodeView(node: body, fontSize: fontSize, displayMode: false, depth: nextDepth)
                         .padding(.horizontal, 2)
                 }
                 .fixedSize()
             }
         case .script(let base, let sup, let sub):
             HStack(alignment: .center, spacing: 1) {
-                MathNodeView(node: base, fontSize: fontSize, displayMode: displayMode)
+                MathNodeView(node: base, fontSize: fontSize, displayMode: displayMode, depth: nextDepth)
                 VStack(alignment: .leading, spacing: 0) {
                     if let sup {
-                        MathNodeView(node: sup, fontSize: max(9, fontSize * 0.68), displayMode: false)
+                        MathNodeView(node: sup, fontSize: max(9, fontSize * 0.68), displayMode: false, depth: nextDepth)
                             .offset(y: -fontSize * 0.18)
                     }
                     if let sub {
-                        MathNodeView(node: sub, fontSize: max(9, fontSize * 0.68), displayMode: false)
+                        MathNodeView(node: sub, fontSize: max(9, fontSize * 0.68), displayMode: false, depth: nextDepth)
                             .offset(y: fontSize * 0.16)
                     }
                 }
@@ -391,12 +503,12 @@ private struct MathNodeView: View {
             if displayMode {
                 VStack(spacing: 1) {
                     if let upper {
-                        MathNodeView(node: upper, fontSize: max(10, fontSize * 0.66), displayMode: false)
+                        MathNodeView(node: upper, fontSize: max(10, fontSize * 0.66), displayMode: false, depth: nextDepth)
                     }
                     Text(verbatim: symbol)
                         .font(.system(size: symbol == "lim" ? fontSize : fontSize * 1.45, design: .serif))
                     if let lower {
-                        MathNodeView(node: lower, fontSize: max(10, fontSize * 0.66), displayMode: false)
+                        MathNodeView(node: lower, fontSize: max(10, fontSize * 0.66), displayMode: false, depth: nextDepth)
                     }
                 }
             } else {
@@ -405,10 +517,10 @@ private struct MathNodeView: View {
                         .font(.system(size: fontSize * 1.15, design: .serif))
                     VStack(alignment: .leading, spacing: 0) {
                         if let upper {
-                            MathNodeView(node: upper, fontSize: max(9, fontSize * 0.62), displayMode: false)
+                            MathNodeView(node: upper, fontSize: max(9, fontSize * 0.62), displayMode: false, depth: nextDepth)
                         }
                         if let lower {
-                            MathNodeView(node: lower, fontSize: max(9, fontSize * 0.62), displayMode: false)
+                            MathNodeView(node: lower, fontSize: max(9, fontSize * 0.62), displayMode: false, depth: nextDepth)
                         }
                     }
                 }
@@ -416,7 +528,7 @@ private struct MathNodeView: View {
         case .accent(let kind, let body):
             VStack(spacing: 0) {
                 if kind == "underline" {
-                    MathNodeView(node: body, fontSize: fontSize, displayMode: displayMode)
+                    MathNodeView(node: body, fontSize: fontSize, displayMode: displayMode, depth: nextDepth)
                     Rectangle().frame(height: 1).foregroundStyle(.primary.opacity(0.85))
                 } else {
                     let mark = switch kind {
@@ -430,19 +542,19 @@ private struct MathNodeView: View {
                     } else {
                         Text(verbatim: mark).font(.system(size: max(9, fontSize * 0.65)))
                     }
-                    MathNodeView(node: body, fontSize: fontSize, displayMode: displayMode)
+                    MathNodeView(node: body, fontSize: fontSize, displayMode: displayMode, depth: nextDepth)
                 }
             }
             .fixedSize()
         case .styled(let style, let body):
-            MathNodeView(node: body, fontSize: fontSize, displayMode: displayMode)
+            MathNodeView(node: body, fontSize: fontSize, displayMode: displayMode, depth: nextDepth)
                 .fontWeight(style == "mathbf" || style == "boldsymbol" ? .bold : .regular)
         case .delimited(let left, let right, let body):
             HStack(alignment: .center, spacing: 2) {
                 if !left.isEmpty {
                     Text(verbatim: left).font(.system(size: fontSize * 1.2, design: .serif))
                 }
-                MathNodeView(node: body, fontSize: fontSize, displayMode: displayMode)
+                MathNodeView(node: body, fontSize: fontSize, displayMode: displayMode, depth: nextDepth)
                 if !right.isEmpty {
                     Text(verbatim: right).font(.system(size: fontSize * 1.2, design: .serif))
                 }
@@ -464,7 +576,7 @@ private struct MathNodeView: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                         HStack(spacing: 10) {
                             ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                                MathNodeView(node: cell, fontSize: max(12, fontSize * 0.92), displayMode: false)
+                                MathNodeView(node: cell, fontSize: max(12, fontSize * 0.92), displayMode: false, depth: nextDepth)
                             }
                         }
                     }

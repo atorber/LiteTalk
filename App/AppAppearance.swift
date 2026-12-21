@@ -652,9 +652,11 @@ final class HearingAidController {
     var permissionDenied = false
 
     private let bridge = HearingAidAudioBridge()
+    @ObservationIgnored private var isStarting = false
+    @ObservationIgnored private var sessionToken = UUID()
 
     func toggleListening() {
-        if isListening {
+        if isListening || isStarting {
             stopListening()
         } else {
             Task { await startListening() }
@@ -662,11 +664,20 @@ final class HearingAidController {
     }
 
     func startListening() async {
-        guard !isListening else { return }
+        guard !isListening, !isStarting else { return }
+        let token = UUID()
+        sessionToken = token
+        isStarting = true
+        defer {
+            if sessionToken == token {
+                isStarting = false
+            }
+        }
         statusNotice = nil
         permissionDenied = false
 
         let micOK = await AVAudioApplication.requestRecordPermission()
+        guard sessionToken == token, !Task.isCancelled else { return }
         guard micOK else {
             permissionDenied = true
             statusNotice = AppLanguage.text("未获得麦克风权限，无法实时转录语音。")
@@ -678,6 +689,7 @@ final class HearingAidController {
                 continuation.resume(returning: status)
             }
         }
+        guard sessionToken == token, !Task.isCancelled else { return }
         guard speechAuth == .authorized else {
             permissionDenied = true
             statusNotice = AppLanguage.text("未获得语音识别权限，请在系统设置中允许语音识别。")
@@ -689,7 +701,7 @@ final class HearingAidController {
             return
         }
 
-        stopListening()
+        teardownAudioPipeline(deactivateSession: false)
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -705,9 +717,14 @@ final class HearingAidController {
 
             let inputNode = bridge.audioEngine.inputNode
             let recordingFormat = inputNode.outputFormat(forBus: 0)
+            guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
+                statusNotice = AppLanguage.text("未检测到可用的音频输入设备。")
+                teardownAudioPipeline(deactivateSession: true)
+                return
+            }
             inputNode.removeTap(onBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
-                request.append(buffer)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self, weak request] buffer, _ in
+                request?.append(buffer)
                 guard let channelData = buffer.floatChannelData?[0] else { return }
                 let frameCount = Int(buffer.frameLength)
                 guard frameCount > 0 else { return }
@@ -720,8 +737,9 @@ final class HearingAidController {
                 let db = max(-60, min(0, 20 * log10(max(rms, 1e-6))))
                 let normalized = max(0, min(1, (db + 60) / 60))
                 Task { @MainActor [weak self] in
-                    self?.levelDecibels = db
-                    self?.levelNormalized = normalized
+                    guard let self, self.sessionToken == token else { return }
+                    self.levelDecibels = db
+                    self.levelNormalized = normalized
                 }
             }
 
@@ -734,7 +752,7 @@ final class HearingAidController {
                 let isFinal = result?.isFinal ?? false
                 let errText = error?.localizedDescription
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.sessionToken == token else { return }
                     if let formatted, !formatted.isEmpty {
                         self.transcript = formatted
                     }
@@ -752,7 +770,7 @@ final class HearingAidController {
         }
     }
 
-    func stopListening() {
+    private func teardownAudioPipeline(deactivateSession: Bool) {
         if bridge.audioEngine.isRunning {
             bridge.audioEngine.stop()
         }
@@ -764,13 +782,30 @@ final class HearingAidController {
         isListening = false
         levelNormalized = 0
         levelDecibels = -60
+        if deactivateSession && !bridge.synthesizer.isSpeaking {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    func stopListening() {
+        sessionToken = UUID()
+        isStarting = false
+        teardownAudioPipeline(deactivateSession: true)
+    }
+
+    func stopAll() {
+        sessionToken = UUID()
+        isStarting = false
+        if bridge.synthesizer.isSpeaking {
+            bridge.synthesizer.stopSpeaking(at: .immediate)
+        }
+        teardownAudioPipeline(deactivateSession: true)
     }
 
     func speak(_ text: String, rate: Float = AVSpeechUtteranceDefaultSpeechRate) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let wasListening = isListening
-        if wasListening { stopListening() }
+        if isListening || isStarting { stopListening() }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [.defaultToSpeaker])
         try? session.setActive(true)
@@ -820,7 +855,7 @@ struct HearingAidAssistantSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(AppLanguage.text("关闭")) {
-                        controller.stopListening()
+                        controller.stopAll()
                         dismiss()
                     }
                 }
@@ -836,7 +871,7 @@ struct HearingAidAssistantSheet: View {
                     }
                 }
             }
-            .onDisappear { controller.stopListening() }
+            .onDisappear { controller.stopAll() }
             .fullScreenCover(isPresented: $showFullScreenCard) {
                 FullScreenCommunicationCard(text: cardText) {
                     controller.speak(cardText, rate: speechRate)
@@ -1438,6 +1473,7 @@ final class FloatingTaskHub {
             ?? urlString
             ?? cleanTitle
         let id = "\(kind.rawValue)-\(keyPart)"
+        let replacedItems = tasks.filter { $0.id == id }
         tasks.removeAll { $0.id == id }
         tasks.insert(
             FloatingTaskItem(
@@ -1453,16 +1489,27 @@ final class FloatingTaskHub {
             ),
             at: 0
         )
+        var evictedItems: [FloatingTaskItem] = []
         if tasks.count > 6 {
+            evictedItems = Array(tasks.dropFirst(6))
             tasks = Array(tasks.prefix(6))
+        }
+        let retainedFilePaths = Set(tasks.compactMap { $0.kind == .file ? $0.urlString : nil })
+        for old in replacedItems + evictedItems where old.kind == .file {
+            if let oldPath = old.urlString, !retainedFilePaths.contains(oldPath) {
+                WeChatFloatingFileStore.removeIfManaged(oldPath)
+            }
         }
     }
 
     func remove(_ item: FloatingTaskItem) {
-        if item.kind == .file {
-            WeChatFloatingFileStore.removeIfManaged(item.urlString)
-        }
         tasks.removeAll { $0.id == item.id }
+        if item.kind == .file, let path = item.urlString {
+            let stillReferenced = tasks.contains { $0.kind == .file && $0.urlString == path }
+            if !stillReferenced {
+                WeChatFloatingFileStore.removeIfManaged(path)
+            }
+        }
     }
 }
 

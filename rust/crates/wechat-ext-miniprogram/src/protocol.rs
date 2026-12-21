@@ -2109,12 +2109,18 @@ pub async fn download_wxapkg_from_cdn_with_progress(
         parsed.scheme() == "https" || parsed.scheme() == "http",
         "Unsupported CDN scheme"
     );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(20))
-        .build()
-        .context("[cdn_download] client init")?;
+    static CDN_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = if let Some(existing) = CDN_CLIENT.get() {
+        existing
+    } else {
+        let built = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(20))
+            .build()
+            .context("[cdn_download] client init")?;
+        CDN_CLIENT.get_or_init(|| built)
+    };
     let host = parsed.host_str().unwrap_or("?").to_string();
     let mut resp = client
         .get(parsed)

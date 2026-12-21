@@ -844,12 +844,13 @@ private struct MomentMentionPickerSheet: View {
 @MainActor
 @Observable
 private final class MomentLocationSearchModel: NSObject, CLLocationManagerDelegate {
-    private let manager = CLLocationManager()
-    @ObservationIgnored private let geocoder = CLGeocoder()
+    @ObservationIgnored private var manager: CLLocationManager?
+    @ObservationIgnored private var _geocoder: CLGeocoder?
+    @ObservationIgnored private var isActive = false
     @ObservationIgnored private var activeSearch: MKLocalSearch?
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
 
-    var authorizationStatus: CLAuthorizationStatus
+    var authorizationStatus: CLAuthorizationStatus = .notDetermined
     var locating = false
     var searching = false
     var statusMessage: String?
@@ -861,19 +862,41 @@ private final class MomentLocationSearchModel: NSObject, CLLocationManagerDelega
     var searchResults: [MomentDraftLocation] = []
 
     override init() {
-        authorizationStatus = manager.authorizationStatus
         super.init()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    }
+
+    private func ensureManager() -> CLLocationManager {
+        if let manager {
+            if manager.delegate == nil {
+                manager.delegate = self
+            }
+            return manager
+        }
+        let created = CLLocationManager()
+        created.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        created.delegate = self
+        manager = created
+        return created
+    }
+
+    private func ensureGeocoder() -> CLGeocoder {
+        if let existing = _geocoder {
+            return existing
+        }
+        let created = CLGeocoder()
+        _geocoder = created
+        return created
     }
 
     func onAppear() {
-        authorizationStatus = manager.authorizationStatus
+        isActive = true
+        let mgr = ensureManager()
+        authorizationStatus = mgr.authorizationStatus
         switch authorizationStatus {
         case .authorizedWhenInUse, .authorizedAlways:
             requestCurrentLocation()
         case .notDetermined:
-            manager.requestWhenInUseAuthorization()
+            mgr.requestWhenInUseAuthorization()
         case .denied, .restricted:
             statusMessage = "未获得定位权限，可直接在上方搜索地点或自定义位置。"
         @unknown default:
@@ -882,24 +905,28 @@ private final class MomentLocationSearchModel: NSObject, CLLocationManagerDelega
     }
 
     func stop() {
+        isActive = false
         debounceTask?.cancel()
         debounceTask = nil
         activeSearch?.cancel()
         activeSearch = nil
-        geocoder.cancelGeocode()
-        manager.stopUpdatingLocation()
+        _geocoder?.cancelGeocode()
+        manager?.stopUpdatingLocation()
+        manager?.delegate = nil
         locating = false
     }
 
     func requestCurrentLocation() {
-        authorizationStatus = manager.authorizationStatus
+        isActive = true
+        let mgr = ensureManager()
+        authorizationStatus = mgr.authorizationStatus
         switch authorizationStatus {
         case .authorizedWhenInUse, .authorizedAlways:
             locating = true
             statusMessage = nil
-            manager.requestLocation()
+            mgr.requestLocation()
         case .notDetermined:
-            manager.requestWhenInUseAuthorization()
+            mgr.requestWhenInUseAuthorization()
         case .denied, .restricted:
             statusMessage = "定位权限已关闭，可在系统设置开启，或直接搜索地点。"
         @unknown default:
@@ -953,8 +980,10 @@ private final class MomentLocationSearchModel: NSObject, CLLocationManagerDelega
     }
 
     private func loadNearby(for location: CLLocation) async {
+        guard isActive else { return }
         do {
-            let placemarks = try await geocoder.reverseGeocodeLocation(location)
+            let placemarks = try await ensureGeocoder().reverseGeocodeLocation(location)
+            guard isActive else { return }
             if let placemark = placemarks.first {
                 let city = Self.pickCity(from: placemark)
                 let country = placemark.country ?? ""
@@ -1036,7 +1065,7 @@ private final class MomentLocationSearchModel: NSObject, CLLocationManagerDelega
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.isActive, self.manager === manager else { return }
             self.authorizationStatus = status
             if status == .authorizedWhenInUse || status == .authorizedAlways {
                 self.requestCurrentLocation()
@@ -1050,7 +1079,7 @@ private final class MomentLocationSearchModel: NSObject, CLLocationManagerDelega
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let latest = locations.last else { return }
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.isActive, self.manager === manager else { return }
             self.currentCoordinate = latest.coordinate
             self.statusMessage = nil
             await self.loadNearby(for: latest)
@@ -1059,7 +1088,7 @@ private final class MomentLocationSearchModel: NSObject, CLLocationManagerDelega
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.isActive, self.manager === manager else { return }
             self.locating = false
             self.statusMessage = "未能获取当前位置，可在上方搜索地点或输入自定义名称。"
         }

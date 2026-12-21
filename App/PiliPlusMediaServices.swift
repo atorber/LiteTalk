@@ -37,15 +37,32 @@ final class PiliDashLocalProxy: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.xiaomei.piliplus.dashproxy")
     private var listener: NWListener?
     private var port: UInt16 = 0
+    private let maxStoredSessions = 32
     private var sessions: [String: RegisteredSession] = [:]
+    private var sessionOrder: [String] = []
+    private var isStartingListener = false
+    private var startWaiters: [CheckedContinuation<UInt16, Error>] = []
     private let urlSession: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 120
         return URLSession(configuration: cfg)
     }()
+    private let streamRelay = ProxyStreamRelay()
 
     private init() {}
+
+    private func storeSession(_ session: RegisteredSession) {
+        queue.sync {
+            sessions[session.id] = session
+            sessionOrder.removeAll { $0 == session.id }
+            sessionOrder.append(session.id)
+            while sessionOrder.count > maxStoredSessions {
+                let evicted = sessionOrder.removeFirst()
+                sessions.removeValue(forKey: evicted)
+            }
+        }
+    }
 
     func ensureStarted() async throws -> UInt16 {
         try await withCheckedThrowingContinuation { cont in
@@ -54,23 +71,48 @@ final class PiliDashLocalProxy: @unchecked Sendable {
                     cont.resume(returning: port)
                     return
                 }
+                startWaiters.append(cont)
+                guard !isStartingListener else { return }
+                isStartingListener = true
                 listener?.cancel()
+                listener = nil
+                port = 0
                 do {
                     let params = NWParameters.tcp
-                    let newListener = try NWListener(using: params, on: .any)
-                    var resumed = false
+                    params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+                    let newListener = try NWListener(using: params)
+                    var finished = false
+                    func drainWaiters(with result: Result<UInt16, Error>) {
+                        guard !finished else { return }
+                        finished = true
+                        self.isStartingListener = false
+                        let waiters = self.startWaiters
+                        self.startWaiters.removeAll()
+                        for waiter in waiters {
+                            waiter.resume(with: result)
+                        }
+                    }
                     newListener.stateUpdateHandler = { [weak self] state in
-                        guard let self, !resumed else { return }
+                        guard let self else { return }
                         switch state {
                         case .ready:
                             if let p = newListener.port?.rawValue, p > 0 {
                                 self.port = p
-                                resumed = true
-                                cont.resume(returning: p)
+                                drainWaiters(with: .success(p))
                             }
                         case .failed(let err):
-                            resumed = true
-                            cont.resume(throwing: err)
+                            if self.listener === newListener {
+                                self.listener = nil
+                                self.port = 0
+                            }
+                            newListener.cancel()
+                            drainWaiters(with: .failure(err))
+                        case .cancelled:
+                            if self.listener === newListener {
+                                self.listener = nil
+                                self.port = 0
+                            }
+                            drainWaiters(with: .failure(CancellationError()))
                         default:
                             break
                         }
@@ -81,7 +123,12 @@ final class PiliDashLocalProxy: @unchecked Sendable {
                     self.listener = newListener
                     newListener.start(queue: self.queue)
                 } catch {
-                    cont.resume(throwing: error)
+                    isStartingListener = false
+                    let waiters = startWaiters
+                    startWaiters.removeAll()
+                    for waiter in waiters {
+                        waiter.resume(throwing: error)
+                    }
                 }
             }
         }
@@ -117,9 +164,7 @@ final class PiliDashLocalProxy: @unchecked Sendable {
             audioOnly: audioOnly,
             headers: bundle.headers
         )
-        queue.sync {
-            sessions[sid] = session
-        }
+        storeSession(session)
         let path = (audioOnly || vURLs.isEmpty) && !aURLs.isEmpty ? "audio.m3u8" : "master.m3u8"
         guard let url = URL(string: "http://127.0.0.1:\(listenPort)/\(sid)/\(path)") else {
             throw PiliAPIError.invalidURL
@@ -152,9 +197,7 @@ final class PiliDashLocalProxy: @unchecked Sendable {
             audioOnly: audioOnly,
             headers: [:]
         )
-        queue.sync {
-            sessions[sid] = session
-        }
+        storeSession(session)
         if audioOnly, audioFile != nil {
             return URL(string: "http://127.0.0.1:\(listenPort)/\(sid)/audio.m3u8")!
         }
@@ -179,6 +222,10 @@ final class PiliDashLocalProxy: @unchecked Sendable {
             }
             var accumulated = buffer
             if let data { accumulated.append(data) }
+            if accumulated.count > 65536 {
+                conn.cancel()
+                return
+            }
             if let range = accumulated.range(of: Data("\r\n\r\n".utf8)) {
                 let headerData = accumulated[..<range.lowerBound]
                 if let headerString = String(data: headerData, encoding: .utf8) {
@@ -291,19 +338,24 @@ final class PiliDashLocalProxy: @unchecked Sendable {
             return lines.joined(separator: "\n") + "\n"
         }
 
-        // Single-segment fallback if SIDX unavailable (e.g. offline files)
+        // Chunked byte-range fallback if SIDX is unavailable (e.g. progressive MP4 / offline files)
         if let totalSize = await resolveContentLength(localFile: localFile, remoteURLs: remoteURLs, headers: sess.headers), totalSize > 0 {
-            let chunkSize = 2_000_000
-            let lines = [
+            let chunkSize = max(2_000_000, (totalSize + 2047) / 2048)
+            var lines = [
                 "#EXTM3U",
                 "#EXT-X-VERSION:7",
-                "#EXT-X-TARGETDURATION:6000",
+                "#EXT-X-TARGETDURATION:10",
                 "#EXT-X-PLAYLIST-TYPE:VOD",
-                "#EXTINF:3600.0,",
-                "#EXT-X-BYTERANGE:\(min(totalSize, max(totalSize, chunkSize)))@0",
-                mediaURI,
-                "#EXT-X-ENDLIST",
             ]
+            var offset = 0
+            while offset < totalSize {
+                let size = min(chunkSize, totalSize - offset)
+                lines.append("#EXTINF:10.000,")
+                lines.append("#EXT-X-BYTERANGE:\(size)@\(offset)")
+                lines.append(mediaURI)
+                offset += size
+            }
+            lines.append("#EXT-X-ENDLIST")
             return lines.joined(separator: "\n") + "\n"
         }
 
@@ -329,19 +381,22 @@ final class PiliDashLocalProxy: @unchecked Sendable {
             req.httpMethod = method
             for (k, v) in sess.headers { req.setValue(v, forHTTPHeaderField: k) }
             if let rangeHeader { req.setValue(rangeHeader, forHTTPHeaderField: "Range") }
-            if let (data, resp) = try? await urlSession.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200..<400).contains(http.statusCode) {
-                let status = http.statusCode == 206 ? "206 Partial Content" : "200 OK"
-                var extra: [String: String] = ["Accept-Ranges": "bytes"]
-                if let cr = http.value(forHTTPHeaderField: "Content-Range") {
-                    extra["Content-Range"] = cr
-                }
-                sendHTTP(conn: conn, status: status, contentType: contentType, extraHeaders: extra, body: method == "HEAD" ? Data() : data)
+            if await streamRelay.forward(request: req, to: conn, contentType: contentType, headOnly: method == "HEAD") {
                 return
             }
         }
         sendHTTP(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data())
+    }
+
+    private func sendChunk(conn: NWConnection, data: Data, closeAfter: Bool = false) async -> Bool {
+        await withCheckedContinuation { cont in
+            conn.send(content: data, isComplete: closeAfter, completion: .contentProcessed { error in
+                if closeAfter || error != nil {
+                    conn.cancel()
+                }
+                cont.resume(returning: error == nil)
+            })
+        }
     }
 
     private func serveLocalFile(
@@ -374,16 +429,41 @@ final class PiliDashLocalProxy: @unchecked Sendable {
             return
         }
         let len = end - start + 1
-        var extra = ["Accept-Ranges": "bytes"]
+        let status = isPartial ? "206 Partial Content" : "200 OK"
+        var header = "HTTP/1.1 \(status)\r\n"
+        header += "Content-Type: \(contentType)\r\n"
+        header += "Content-Length: \(len)\r\n"
+        header += "Accept-Ranges: bytes\r\n"
         if isPartial {
-            extra["Content-Range"] = "bytes \(start)-\(end)/\(fileSize)"
+            header += "Content-Range: bytes \(start)-\(end)/\(fileSize)\r\n"
         }
-        var data = Data()
-        if method != "HEAD" {
-            try? handle.seek(toOffset: UInt64(start))
-            data = (try? handle.read(upToCount: len)) ?? Data()
+        header += "Connection: close\r\n\r\n"
+
+        let headOnly = (method == "HEAD")
+        guard await sendChunk(conn: conn, data: Data(header.utf8), closeAfter: headOnly) else { return }
+        if headOnly { return }
+
+        do {
+            try handle.seek(toOffset: UInt64(start))
+        } catch {
+            conn.cancel()
+            return
         }
-        sendHTTP(conn: conn, status: isPartial ? "206 Partial Content" : "200 OK", contentType: contentType, extraHeaders: extra, body: data)
+
+        var remaining = len
+        let step = 262_144
+        while remaining > 0 {
+            let toRead = min(step, remaining)
+            guard let chunk = try? handle.read(upToCount: toRead), !chunk.isEmpty else {
+                conn.cancel()
+                return
+            }
+            remaining -= chunk.count
+            let done = remaining <= 0
+            if !(await sendChunk(conn: conn, data: chunk, closeAfter: done)) {
+                return
+            }
+        }
     }
 
     private func fetchBytes(
@@ -456,15 +536,186 @@ final class PiliDashLocalProxy: @unchecked Sendable {
         })
     }
 
+    private final class ProxyStreamRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private final class Context {
+            let conn: NWConnection
+            let contentType: String
+            let headOnly: Bool
+            let completion: (Bool) -> Void
+            var headerSent = false
+            var completed = false
+            var inFlightBytes = 0
+            var pendingSends = 0
+            var upstreamFinished = false
+            var suspended = false
+
+            init(conn: NWConnection, contentType: String, headOnly: Bool, completion: @escaping (Bool) -> Void) {
+                self.conn = conn
+                self.contentType = contentType
+                self.headOnly = headOnly
+                self.completion = completion
+            }
+        }
+
+        private let serialQueue = DispatchQueue(label: "dev.xiaomei.piliplus.proxyrelay")
+        private lazy var opQueue: OperationQueue = {
+            let q = OperationQueue()
+            q.maxConcurrentOperationCount = 1
+            q.underlyingQueue = serialQueue
+            return q
+        }()
+        private lazy var session: URLSession = {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 20
+            cfg.timeoutIntervalForResource = 300
+            cfg.urlCache = nil
+            return URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
+        }()
+        private var contexts: [Int: Context] = [:]
+
+        func forward(request: URLRequest, to conn: NWConnection, contentType: String, headOnly: Bool) async -> Bool {
+            await withCheckedContinuation { cont in
+                serialQueue.async {
+                    let task = self.session.dataTask(with: request)
+                    self.contexts[task.taskIdentifier] = Context(
+                        conn: conn,
+                        contentType: contentType,
+                        headOnly: headOnly,
+                        completion: { ok in cont.resume(returning: ok) }
+                    )
+                    task.resume()
+                }
+            }
+        }
+
+        private func finish(_ taskId: Int, ctx: Context, ok: Bool, cancelConn: Bool) {
+            guard !ctx.completed else { return }
+            ctx.completed = true
+            contexts.removeValue(forKey: taskId)
+            if cancelConn {
+                ctx.conn.cancel()
+            }
+            ctx.completion(ok)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            let taskId = dataTask.taskIdentifier
+            guard let ctx = contexts[taskId], let http = response as? HTTPURLResponse else {
+                completionHandler(.cancel)
+                return
+            }
+            guard (200..<400).contains(http.statusCode) else {
+                completionHandler(.cancel)
+                finish(taskId, ctx: ctx, ok: false, cancelConn: false)
+                return
+            }
+            ctx.headerSent = true
+            let status = http.statusCode == 206 ? "206 Partial Content" : "200 OK"
+            var header = "HTTP/1.1 \(status)\r\n"
+            header += "Content-Type: \(ctx.contentType)\r\n"
+            header += "Accept-Ranges: bytes\r\n"
+            if let cr = http.value(forHTTPHeaderField: "Content-Range") {
+                header += "Content-Range: \(cr)\r\n"
+            }
+            if http.expectedContentLength >= 0 {
+                header += "Content-Length: \(http.expectedContentLength)\r\n"
+            }
+            header += "Connection: close\r\n\r\n"
+
+            if ctx.headOnly {
+                completionHandler(.cancel)
+                ctx.conn.send(content: Data(header.utf8), isComplete: true, completion: .contentProcessed { [weak self] _ in
+                    self?.serialQueue.async {
+                        self?.finish(taskId, ctx: ctx, ok: true, cancelConn: true)
+                    }
+                })
+                return
+            }
+
+            ctx.pendingSends += 1
+            ctx.conn.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] err in
+                self?.serialQueue.async {
+                    ctx.pendingSends -= 1
+                    if err != nil {
+                        dataTask.cancel()
+                        self?.finish(taskId, ctx: ctx, ok: true, cancelConn: true)
+                    } else if ctx.upstreamFinished && ctx.pendingSends == 0 {
+                        self?.finish(taskId, ctx: ctx, ok: true, cancelConn: true)
+                    }
+                }
+            })
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let taskId = dataTask.taskIdentifier
+            guard let ctx = contexts[taskId], ctx.headerSent, !ctx.completed, !data.isEmpty else { return }
+            let count = data.count
+            ctx.inFlightBytes += count
+            ctx.pendingSends += 1
+            if ctx.inFlightBytes > 1_048_576 && !ctx.suspended {
+                ctx.suspended = true
+                dataTask.suspend()
+            }
+            ctx.conn.send(content: data, completion: .contentProcessed { [weak self] err in
+                self?.serialQueue.async {
+                    ctx.inFlightBytes = max(0, ctx.inFlightBytes - count)
+                    ctx.pendingSends -= 1
+                    if err != nil {
+                        if ctx.suspended {
+                            ctx.suspended = false
+                            dataTask.resume()
+                        }
+                        dataTask.cancel()
+                        self?.finish(taskId, ctx: ctx, ok: true, cancelConn: true)
+                        return
+                    }
+                    if ctx.suspended && ctx.inFlightBytes <= 524_288 {
+                        ctx.suspended = false
+                        dataTask.resume()
+                    }
+                    if ctx.upstreamFinished && ctx.pendingSends == 0 {
+                        self?.finish(taskId, ctx: ctx, ok: true, cancelConn: true)
+                    }
+                }
+            })
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let taskId = task.taskIdentifier
+            guard let ctx = contexts[taskId], !ctx.completed else { return }
+            ctx.upstreamFinished = true
+            if !ctx.headerSent {
+                finish(taskId, ctx: ctx, ok: false, cancelConn: false)
+            } else if ctx.pendingSends == 0 {
+                finish(taskId, ctx: ctx, ok: true, cancelConn: true)
+            }
+        }
+    }
+
+    private static let maxMetaByteRangeLength = 16 * 1024 * 1024
+
     private static func parseByteRange(_ raw: String) -> (start: Int, end: Int, length: Int)? {
-        let parts = raw.split(separator: "-")
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
         guard parts.count == 2,
               let s = Int(parts[0].trimmingCharacters(in: .whitespaces)),
               let e = Int(parts[1].trimmingCharacters(in: .whitespaces)),
-              e >= s else {
+              s >= 0,
+              e >= s,
+              e < Int.max else {
             return nil
         }
-        return (s, e, e - s + 1)
+        let (span, overflow) = (e - s).addingReportingOverflow(1)
+        guard !overflow, span > 0, span <= maxMetaByteRangeLength else {
+            return nil
+        }
+        return (s, e, span)
     }
 
     private struct SIDXSegment {
@@ -475,7 +726,7 @@ final class PiliDashLocalProxy: @unchecked Sendable {
 
     private static func parseSIDXSegments(sidxData: Data, firstSegmentOffset: Int) -> [SIDXSegment]? {
         let bytes = [UInt8](sidxData)
-        guard bytes.count >= 32 else { return nil }
+        guard bytes.count >= 32, firstSegmentOffset >= 0 else { return nil }
         func u16(_ at: Int) -> Int {
             Int(bytes[at]) << 8 | Int(bytes[at + 1])
         }
@@ -494,27 +745,37 @@ final class PiliDashLocalProxy: @unchecked Sendable {
         var currentOffset = firstSegmentOffset
         if version == 0 {
             let firstOff = Int(u32(24))
-            currentOffset += firstOff
+            let (sum, overflow) = currentOffset.addingReportingOverflow(firstOff)
+            guard !overflow, sum >= 0 else { return nil }
+            currentOffset = sum
             cursor = 28
         } else {
-            let firstOff = Int(u64(28))
-            currentOffset += firstOff
+            guard bytes.count >= 36,
+                  let firstOff = Int(exactly: u64(28)),
+                  firstOff >= 0 else {
+                return nil
+            }
+            let (sum, overflow) = currentOffset.addingReportingOverflow(firstOff)
+            guard !overflow, sum >= 0 else { return nil }
+            currentOffset = sum
             cursor = 36
         }
-        guard cursor + 4 <= bytes.count else { return nil }
+        guard bytes.count - cursor >= 4 else { return nil }
         let refCount = u16(cursor + 2)
         cursor += 4
         var segments: [SIDXSegment] = []
-        segments.reserveCapacity(refCount)
+        segments.reserveCapacity(min(refCount, (bytes.count - cursor) / 12))
         for _ in 0..<refCount {
-            guard cursor + 12 <= bytes.count else { break }
+            guard bytes.count - cursor >= 12 else { break }
             let word0 = u32(cursor)
             let size = Int(word0 & 0x7FFF_FFFF)
             let subDur = u32(cursor + 4)
             let duration = Double(subDur) / Double(timescale)
             if size > 0 {
+                let (nextOffset, overflow) = currentOffset.addingReportingOverflow(size)
+                guard !overflow, nextOffset >= currentOffset else { return nil }
                 segments.append(SIDXSegment(offset: currentOffset, size: size, duration: duration))
-                currentOffset += size
+                currentOffset = nextOffset
             }
             cursor += 12
         }
@@ -531,9 +792,16 @@ final class PiliLiveDanmakuSocket {
     private(set) var onlinePopularity: Int = 0
     private(set) var isConnected = false
 
-    private var webSocketTask: URLSessionWebSocketTask?
-    private var heartbeatTask: Task<Void, Never>?
-    private var receiveTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var webSocketTask: URLSessionWebSocketTask?
+    @ObservationIgnored nonisolated(unsafe) private var heartbeatTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var receiveTask: Task<Void, Never>?
+    @ObservationIgnored private var connectionToken = UUID()
+
+    deinit {
+        heartbeatTask?.cancel()
+        receiveTask?.cancel()
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+    }
 
     func connect(roomID: Int, uid: Int, token: String, host: String, wssPort: Int) {
         disconnect()
@@ -542,6 +810,8 @@ final class PiliLiveDanmakuSocket {
         req.setValue("https://live.bilibili.com", forHTTPHeaderField: "Origin")
         req.setValue(PiliPlusAPIClient.browserUserAgent, forHTTPHeaderField: "User-Agent")
 
+        let sessionToken = UUID()
+        connectionToken = sessionToken
         let task = URLSession.shared.webSocketTask(with: req)
         webSocketTask = task
         task.resume()
@@ -563,21 +833,39 @@ final class PiliLiveDanmakuSocket {
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
-                guard !Task.isCancelled, let ws = self?.webSocketTask else { break }
+                guard !Task.isCancelled,
+                      let self,
+                      self.connectionToken == sessionToken,
+                      self.webSocketTask === task else {
+                    break
+                }
                 let hb = Self.encodePacket(op: 2, payload: Data("[object Object]".utf8))
-                try? await ws.send(.data(hb))
+                try? await task.send(.data(hb))
             }
         }
 
         receiveTask = Task { [weak self] in
-            while !Task.isCancelled, let ws = self?.webSocketTask {
+            while !Task.isCancelled {
+                guard let self,
+                      self.connectionToken == sessionToken,
+                      self.webSocketTask === task else {
+                    break
+                }
                 do {
-                    let msg = try await ws.receive()
+                    let msg = try await task.receive()
+                    guard !Task.isCancelled,
+                          let self,
+                          self.connectionToken == sessionToken,
+                          self.webSocketTask === task else {
+                        break
+                    }
                     if case .data(let data) = msg {
-                        self?.handleFrame(data)
+                        self.handleFrame(data)
                     }
                 } catch {
-                    self?.isConnected = false
+                    if let self, self.connectionToken == sessionToken, self.webSocketTask === task {
+                        self.isConnected = false
+                    }
                     break
                 }
             }
@@ -585,6 +873,7 @@ final class PiliLiveDanmakuSocket {
     }
 
     func disconnect() {
+        connectionToken = UUID()
         heartbeatTask?.cancel()
         heartbeatTask = nil
         receiveTask?.cancel()
@@ -649,27 +938,47 @@ final class PiliLiveDanmakuSocket {
         let body: Data
     }
 
-    private static func decodePackets(_ data: Data) -> [Packet] {
+    private static let maxDanmakuDecompressedBytes = 8 * 1024 * 1024
+    private static let maxDanmakuPacketsPerFrame = 2048
+
+    private static func decodePackets(_ data: Data, depth: Int = 0) -> [Packet] {
         var result: [Packet] = []
         let bytes = [UInt8](data)
         var offset = 0
-        func u32(_ at: Int) -> Int {
-            (Int(bytes[at]) << 24) | (Int(bytes[at + 1]) << 16) | (Int(bytes[at + 2]) << 8) | Int(bytes[at + 3])
+        func u32(_ at: Int) -> UInt32 {
+            (UInt32(bytes[at]) << 24) | (UInt32(bytes[at + 1]) << 16) | (UInt32(bytes[at + 2]) << 8) | UInt32(bytes[at + 3])
         }
         func u16(_ at: Int) -> Int {
             (Int(bytes[at]) << 8) | Int(bytes[at + 1])
         }
-        while offset + 16 <= bytes.count {
-            let packetLen = u32(offset)
+        while bytes.count - offset >= 16, result.count < maxDanmakuPacketsPerFrame {
+            let rawPacketLen = u32(offset)
             let headerLen = u16(offset + 4)
             let ver = u16(offset + 6)
-            let op = u32(offset + 8)
-            guard packetLen >= headerLen, offset + packetLen <= bytes.count else { break }
+            let op = Int(u32(offset + 8))
+            guard let packetLen = Int(exactly: rawPacketLen),
+                  headerLen >= 16,
+                  packetLen >= headerLen,
+                  packetLen <= bytes.count - offset else {
+                break
+            }
             let body = Data(bytes[(offset + headerLen)..<(offset + packetLen)])
-            if ver == 2, let decompressed = decompress(body, algorithm: COMPRESSION_ZLIB) {
-                result.append(contentsOf: decodePackets(decompressed))
-            } else if ver == 3, let decompressed = decompress(body, algorithm: COMPRESSION_BROTLI) {
-                result.append(contentsOf: decodePackets(decompressed))
+            if ver == 2 {
+                if depth < 1, let decompressed = decompress(body, algorithm: COMPRESSION_ZLIB) {
+                    let nested = decodePackets(decompressed, depth: depth + 1)
+                    let remaining = maxDanmakuPacketsPerFrame - result.count
+                    if remaining > 0 {
+                        result.append(contentsOf: nested.prefix(remaining))
+                    }
+                }
+            } else if ver == 3 {
+                if depth < 1, let decompressed = decompress(body, algorithm: COMPRESSION_BROTLI) {
+                    let nested = decodePackets(decompressed, depth: depth + 1)
+                    let remaining = maxDanmakuPacketsPerFrame - result.count
+                    if remaining > 0 {
+                        result.append(contentsOf: nested.prefix(remaining))
+                    }
+                }
             } else {
                 result.append(Packet(op: op, body: body))
             }
@@ -681,26 +990,33 @@ final class PiliLiveDanmakuSocket {
     private static func decompress(_ input: Data, algorithm: compression_algorithm) -> Data? {
         let trimmed: Data
         if algorithm == COMPRESSION_ZLIB, input.count > 2, input[input.startIndex] == 0x78 {
-            trimmed = input.dropFirst(2)
+            trimmed = Data(input.dropFirst(2))
         } else {
             trimmed = input
         }
+        guard !trimmed.isEmpty, trimmed.count <= maxDanmakuDecompressedBytes else { return nil }
         return trimmed.withUnsafeBytes { rawBuf -> Data? in
             guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            var dstCapacity = max(65_536, trimmed.count * 12)
-            for _ in 0..<4 {
+            var dstCapacity = min(
+                maxDanmakuDecompressedBytes,
+                max(65_536, min(trimmed.count, 512 * 1024) * 8)
+            )
+            while true {
                 var out = Data(count: dstCapacity)
                 let decodedCount = out.withUnsafeMutableBytes { outRaw -> Int in
                     guard let outPtr = outRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
                     return compression_decode_buffer(outPtr, dstCapacity, base, trimmed.count, nil, algorithm)
                 }
-                if decodedCount > 0 && decodedCount < dstCapacity {
+                guard decodedCount > 0 else { return nil }
+                if decodedCount < dstCapacity {
                     out.count = decodedCount
                     return out
                 }
-                dstCapacity *= 4
+                if dstCapacity >= maxDanmakuDecompressedBytes {
+                    return nil
+                }
+                dstCapacity = min(maxDanmakuDecompressedBytes, dstCapacity * 4)
             }
-            return nil
         }
     }
 
@@ -1004,6 +1320,8 @@ final class PiliDownloadManager {
         return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
     }
 
+    nonisolated private static let chunkDownloader = PiliBackgroundFileDownloader()
+
     private func downloadFile(
         from rawURL: String,
         to dest: URL,
@@ -1012,57 +1330,37 @@ final class PiliDownloadManager {
         baseProgress: Double
     ) async throws {
         guard let url = URL(string: PiliFormat.httpsURL(rawURL)) else { throw PiliAPIError.invalidURL }
-        let existingSize = ((try? FileManager.default.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber)?.int64Value ?? 0
-        var req = URLRequest(url: url)
-        req.setValue(PiliPlusAPIClient.referer, forHTTPHeaderField: "Referer")
-        req.setValue(PiliPlusAPIClient.browserUserAgent, forHTTPHeaderField: "User-Agent")
-        if existingSize > 0 {
-            req.setValue("bytes=\(existingSize)-", forHTTPHeaderField: "Range")
-        }
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
-        let http = resp as? HTTPURLResponse
-        let isPartial = http?.statusCode == 206 && existingSize > 0
-        if http?.statusCode == 416 { return }
-        let remaining = max(1, resp.expectedContentLength)
-        let expectedTotal = isPartial ? existingSize + remaining : remaining
-        taskItem.totalBytes = max(taskItem.totalBytes, expectedTotal)
-
-        if !isPartial {
-            FileManager.default.createFile(atPath: dest.path, contents: nil)
-        }
-        let handle = try FileHandle(forWritingTo: dest)
-        defer { try? handle.close() }
-        if isPartial {
-            try handle.seekToEnd()
-        }
-
-        var chunk = Data()
-        var received: Int64 = isPartial ? existingSize : 0
-        for try await byte in bytes {
-            if Task.isCancelled { throw CancellationError() }
-            chunk.append(byte)
-            received += 1
-            if chunk.count >= 65536 {
-                try handle.write(contentsOf: chunk)
-                chunk.removeAll(keepingCapacity: true)
-                taskItem.downloadedBytes = received
-                taskItem.progress = min(0.99, baseProgress + (Double(received) / Double(expectedTotal)) * weight)
-                upsert(taskItem)
+        let taskID = taskItem.id
+        let snapshotBase = taskItem
+        let result = try await Self.chunkDownloader.download(
+            url: url,
+            destination: dest,
+            onProgress: { [weak self] received, expectedTotal in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    var updated = self.tasks.first(where: { $0.id == taskID }) ?? snapshotBase
+                    updated.totalBytes = max(updated.totalBytes, expectedTotal)
+                    updated.downloadedBytes = received
+                    updated.progress = min(0.99, baseProgress + (Double(received) / Double(max(1, expectedTotal))) * weight)
+                    self.upsert(updated, persist: false)
+                }
             }
-        }
-        if !chunk.isEmpty {
-            try handle.write(contentsOf: chunk)
-            taskItem.downloadedBytes = received
-        }
+        )
+        taskItem.totalBytes = max(taskItem.totalBytes, result.expectedTotal)
+        taskItem.downloadedBytes = result.received
+        taskItem.progress = min(0.99, baseProgress + (Double(result.received) / Double(max(1, result.expectedTotal))) * weight)
+        upsert(taskItem, persist: true)
     }
 
-    private func upsert(_ item: PiliDownloadTask) {
+    private func upsert(_ item: PiliDownloadTask, persist: Bool = true) {
         if let idx = tasks.firstIndex(where: { $0.id == item.id }) {
             tasks[idx] = item
         } else {
             tasks.insert(item, at: 0)
         }
-        saveIndex()
+        if persist {
+            saveIndex()
+        }
     }
 
     private func loadIndex() {
@@ -1081,7 +1379,196 @@ final class PiliDownloadManager {
 
     private func saveIndex() {
         if let data = try? JSONEncoder().encode(tasks) {
-            try? data.write(to: indexURL)
+            try? data.write(to: indexURL, options: .atomic)
+        }
+    }
+}
+
+private final class PiliBackgroundFileDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    struct Outcome: Sendable {
+        let received: Int64
+        let expectedTotal: Int64
+    }
+
+    private final class Job {
+        let destination: URL
+        let existingSize: Int64
+        let onProgress: @Sendable (Int64, Int64) -> Void
+        let completion: (Result<Outcome, Error>) -> Void
+        var handle: FileHandle?
+        var received: Int64 = 0
+        var expectedTotal: Int64 = 1
+        var lastProgressTick: TimeInterval = 0
+        var finished = false
+
+        init(
+            destination: URL,
+            existingSize: Int64,
+            onProgress: @escaping @Sendable (Int64, Int64) -> Void,
+            completion: @escaping (Result<Outcome, Error>) -> Void
+        ) {
+            self.destination = destination
+            self.existingSize = existingSize
+            self.onProgress = onProgress
+            self.completion = completion
+        }
+    }
+
+    private final class TaskBox: @unchecked Sendable {
+        let lock = NSLock()
+        var task: URLSessionDataTask?
+        var cancelled = false
+    }
+
+    private let ioQueue = DispatchQueue(label: "dev.xiaomei.piliplus.filedownloader", qos: .utility)
+    private lazy var opQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        q.underlyingQueue = ioQueue
+        return q
+    }()
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 7200
+        return URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
+    }()
+    private var jobs: [Int: Job] = [:]
+
+    func download(
+        url: URL,
+        destination: URL,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) async throws -> Outcome {
+        let box = TaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                ioQueue.async {
+                    let existingSize = ((try? FileManager.default.attributesOfItem(atPath: destination.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                    var req = URLRequest(url: url)
+                    req.setValue(PiliPlusAPIClient.referer, forHTTPHeaderField: "Referer")
+                    req.setValue(PiliPlusAPIClient.browserUserAgent, forHTTPHeaderField: "User-Agent")
+                    if existingSize > 0 {
+                        req.setValue("bytes=\(existingSize)-", forHTTPHeaderField: "Range")
+                    }
+                    let task = self.session.dataTask(with: req)
+                    let alreadyCancelled: Bool = box.lock.withLock {
+                        box.task = task
+                        return box.cancelled
+                    }
+                    if alreadyCancelled {
+                        task.cancel()
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    self.jobs[task.taskIdentifier] = Job(
+                        destination: destination,
+                        existingSize: existingSize,
+                        onProgress: onProgress,
+                        completion: { result in cont.resume(with: result) }
+                    )
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            let running: URLSessionDataTask? = box.lock.withLock {
+                box.cancelled = true
+                return box.task
+            }
+            running?.cancel()
+        }
+    }
+
+    private func finish(_ taskId: Int, job: Job, result: Result<Outcome, Error>) {
+        guard !job.finished else { return }
+        job.finished = true
+        try? job.handle?.close()
+        job.handle = nil
+        jobs.removeValue(forKey: taskId)
+        job.completion(result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let taskId = dataTask.taskIdentifier
+        guard let job = jobs[taskId] else {
+            completionHandler(.cancel)
+            return
+        }
+        let http = response as? HTTPURLResponse
+        let code = http?.statusCode ?? 200
+        if code == 416 {
+            completionHandler(.cancel)
+            let total = max(1, job.existingSize)
+            finish(taskId, job: job, result: .success(Outcome(received: job.existingSize, expectedTotal: total)))
+            return
+        }
+        guard (200..<300).contains(code) else {
+            completionHandler(.cancel)
+            finish(taskId, job: job, result: .failure(URLError(.badServerResponse)))
+            return
+        }
+        let isPartial = (code == 206 && job.existingSize > 0)
+        let remaining = max(1, response.expectedContentLength)
+        job.expectedTotal = isPartial ? job.existingSize + remaining : remaining
+        job.received = isPartial ? job.existingSize : 0
+        try? job.handle?.close()
+        job.handle = nil
+        do {
+            if !isPartial {
+                FileManager.default.createFile(atPath: job.destination.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: job.destination)
+            do {
+                if isPartial {
+                    try handle.seekToEnd()
+                }
+            } catch {
+                try? handle.close()
+                throw error
+            }
+            job.handle = handle
+            completionHandler(.allow)
+        } catch {
+            completionHandler(.cancel)
+            finish(taskId, job: job, result: .failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let taskId = dataTask.taskIdentifier
+        guard let job = jobs[taskId], !job.finished, !data.isEmpty else { return }
+        do {
+            try job.handle?.write(contentsOf: data)
+            job.received += Int64(data.count)
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - job.lastProgressTick >= 0.4 {
+                job.lastProgressTick = now
+                job.onProgress(job.received, job.expectedTotal)
+            }
+        } catch {
+            dataTask.cancel()
+            finish(taskId, job: job, result: .failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let taskId = task.taskIdentifier
+        guard let job = jobs[taskId], !job.finished else { return }
+        if let error {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                finish(taskId, job: job, result: .failure(CancellationError()))
+            } else {
+                finish(taskId, job: job, result: .failure(error))
+            }
+        } else {
+            job.onProgress(job.received, job.expectedTotal)
+            finish(taskId, job: job, result: .success(Outcome(received: job.received, expectedTotal: job.expectedTotal)))
         }
     }
 }
@@ -1130,8 +1617,12 @@ final class PiliDLNACaster {
 
     func cast(streamURL: URL, title: String, to device: PiliDLNADevice) async {
         statusMessage = "正在投屏到 \(device.friendlyName)..."
-        guard let url = URL(string: device.controlURL) else {
-            statusMessage = "设备控制地址无效"
+        guard let url = URL(string: device.controlURL),
+              let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+              let host = url.host, Self.isPrivateLANHost(host),
+              let locHost = URL(string: device.locationURL)?.host,
+              host.caseInsensitiveCompare(locHost) == .orderedSame else {
+            statusMessage = "设备控制地址无效或非局域网地址"
             return
         }
         let escapedURL = Self.xmlEscape(streamURL.absoluteString)
@@ -1182,60 +1673,170 @@ final class PiliDLNACaster {
         let (_, _) = try await URLSession.shared.data(for: req)
     }
 
+    private static let maxDiscoveredLocations = 16
+    private static let maxDescriptionXMLBytes = 256 * 1024
+
+    nonisolated static func isPrivateLANHost(_ rawHost: String) -> Bool {
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")).lowercased()
+        guard !host.isEmpty, host != "localhost" else { return false }
+        if host.hasSuffix(".local") {
+            return true
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
+            let octets = parts.compactMap { Int($0) }
+            guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else { return false }
+            let a = octets[0], b = octets[1]
+            if a == 10 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            if a == 192 && b == 168 { return true }
+            if a == 169 && b == 254 { return true }
+            return false
+        }
+        if host.contains(":") {
+            if host == "::1" { return false }
+            return host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd")
+        }
+        return false
+    }
+
     private static func sendSSDPProbe() async -> [String] {
-        await withCheckedContinuation { cont in
+        final class ProbeState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var finished = false
+            private var locations = Set<String>()
+            private weak var connection: NWConnection?
+            private var continuation: CheckedContinuation<[String], Never>?
+
+            init(connection: NWConnection, continuation: CheckedContinuation<[String], Never>) {
+                self.connection = connection
+                self.continuation = continuation
+            }
+
+            var isFinished: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return finished
+            }
+
+            func recordLocation(_ loc: String) {
+                guard loc.utf8.count <= 1024,
+                      let url = URL(string: loc),
+                      let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+                      let host = url.host, PiliDLNACaster.isPrivateLANHost(host) else {
+                    return
+                }
+                lock.lock()
+                if !finished && locations.count < PiliDLNACaster.maxDiscoveredLocations {
+                    locations.insert(loc)
+                }
+                lock.unlock()
+            }
+
+            func finish() {
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                let conn = connection
+                let cont = continuation
+                let snapshot = Array(locations)
+                connection = nil
+                continuation = nil
+                lock.unlock()
+
+                conn?.stateUpdateHandler = nil
+                conn?.cancel()
+                cont?.resume(returning: snapshot)
+            }
+        }
+
+        return await withCheckedContinuation { cont in
             let endpoint = NWEndpoint.hostPort(host: "239.255.255.250", port: 1900)
             let conn = NWConnection(to: endpoint, using: .udp)
             let q = DispatchQueue(label: "dev.xiaomei.piliplus.ssdp")
-            var locations = Set<String>()
-            var finished = false
+            let state = ProbeState(connection: conn, continuation: cont)
             let ssdpMsg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n"
 
-            func finish() {
-                guard !finished else { return }
-                finished = true
-                conn.cancel()
-                cont.resume(returning: Array(locations))
-            }
-
-            func receiveNext() {
-                conn.receiveMessage { data, _, _, _ in
-                    if let data, let text = String(data: data, encoding: .utf8) {
+            @Sendable func receiveNext(_ connection: NWConnection) {
+                guard !state.isFinished else { return }
+                connection.receiveMessage { [weak connection] data, _, _, error in
+                    guard !state.isFinished else { return }
+                    if let data, data.count <= 8192, let text = String(data: data, encoding: .utf8) {
                         for line in text.components(separatedBy: "\r\n") {
                             if line.lowercased().hasPrefix("location:") {
                                 let loc = line.dropFirst(9).trimmingCharacters(in: .whitespaces)
-                                if !loc.isEmpty { locations.insert(loc) }
+                                if !loc.isEmpty { state.recordLocation(loc) }
                             }
                         }
                     }
-                    if !finished { receiveNext() }
+                    if error != nil {
+                        state.finish()
+                        return
+                    }
+                    if let connection, !state.isFinished {
+                        receiveNext(connection)
+                    }
                 }
             }
 
-            conn.stateUpdateHandler = { state in
-                if case .ready = state {
-                    conn.send(content: Data(ssdpMsg.utf8), completion: .contentProcessed { _ in })
-                    receiveNext()
+            conn.stateUpdateHandler = { [weak conn] newState in
+                switch newState {
+                case .ready:
+                    guard let conn, !state.isFinished else { return }
+                    conn.send(content: Data(ssdpMsg.utf8), completion: .contentProcessed { error in
+                        if error != nil {
+                            state.finish()
+                        }
+                    })
+                    receiveNext(conn)
+                case .failed, .cancelled:
+                    state.finish()
+                default:
+                    break
                 }
             }
             conn.start(queue: q)
-            q.asyncAfter(deadline: .now() + 2.5) { finish() }
+            q.asyncAfter(deadline: .now() + 2.5) { state.finish() }
         }
     }
 
     private static func fetchDeviceDescription(location: String) async -> PiliDLNADevice? {
         guard let url = URL(string: location),
-              let (data, _) = try? await URLSession.shared.data(from: url),
+              let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+              let host = url.host, isPrivateLANHost(host) else {
+            return nil
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        req.httpShouldHandleCookies = false
+        guard let data = await BoundedRemoteImageFetcher.fetchData(for: req, maxBytes: maxDescriptionXMLBytes),
               let xml = String(data: data, encoding: .utf8) else {
             return nil
         }
-        let name = extractTag("friendlyName", from: xml) ?? url.host ?? "DLNA 设备"
-        let base = "\(url.scheme ?? "http")://\(url.host ?? ""):\(url.port ?? 80)"
+        let name = extractTag("friendlyName", from: xml) ?? host
+        let defaultPort = (scheme == "https") ? 443 : 80
+        let hostHeader = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        let base = "\(scheme)://\(hostHeader):\(url.port ?? defaultPort)"
         guard let range = xml.range(of: "urn:schemas-upnp-org:service:AVTransport:1") else { return nil }
         let slice = String(xml[range.upperBound...])
         let rawControl = extractTag("controlURL", from: slice) ?? "/AVTransport/control"
-        let controlURL = rawControl.hasPrefix("http") ? rawControl : (base + (rawControl.hasPrefix("/") ? rawControl : "/\(rawControl)"))
-        return PiliDLNADevice(locationURL: location, friendlyName: name, controlURL: controlURL)
+        let resolvedControlURL: URL?
+        if rawControl.lowercased().hasPrefix("http://") || rawControl.lowercased().hasPrefix("https://") {
+            resolvedControlURL = URL(string: rawControl)
+        } else {
+            let path = rawControl.hasPrefix("/") ? rawControl : "/\(rawControl)"
+            resolvedControlURL = URL(string: base + path)
+        }
+        guard let control = resolvedControlURL,
+              let controlScheme = control.scheme?.lowercased(), (controlScheme == "http" || controlScheme == "https"),
+              let controlHost = control.host,
+              controlHost.caseInsensitiveCompare(host) == .orderedSame,
+              isPrivateLANHost(controlHost) else {
+            return nil
+        }
+        return PiliDLNADevice(locationURL: location, friendlyName: name, controlURL: control.absoluteString)
     }
 
     private static func extractTag(_ tag: String, from xml: String) -> String? {
@@ -1307,6 +1908,13 @@ final class PiliAudioSessionCoordinator {
             }
         }
     }
+
+    func deactivatePlayback(for player: AVPlayer?) {
+        guard let player, activePlayer === player else { return }
+        activePlayer = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
 }
 
 // MARK: - Video GIF Exporter & Study Notes
@@ -1322,7 +1930,8 @@ enum PiliVideoGIFExporter {
 
         let fps = 8.0
         let count = max(6, Int(duration * fps))
-        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("pili_clip_\(Int(Date().timeIntervalSince1970)).gif")
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pili_clip_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6)).gif")
         guard let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.gif.identifier as CFString, count, nil) else {
             throw PiliAPIError.decodeFailed
         }
@@ -1337,9 +1946,20 @@ enum PiliVideoGIFExporter {
             }
         }
         guard CGImageDestinationFinalize(dest) else {
+            cleanupTempFile(outURL)
             throw PiliAPIError.decodeFailed
         }
         return outURL
+    }
+
+    static func cleanupTempFile(_ url: URL?) {
+        guard let url else { return }
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.standardizedFileURL.path
+        let target = url.standardizedFileURL
+        let prefix = tmpRoot.hasSuffix("/") ? tmpRoot : tmpRoot + "/"
+        guard target.path.hasPrefix(prefix), target.lastPathComponent.hasPrefix("pili_clip_") else { return }
+        try? fm.removeItem(at: target)
     }
 }
 

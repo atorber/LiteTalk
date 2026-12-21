@@ -153,17 +153,20 @@ fn decrypt_and_validate_finder_prefix(prefix: &mut [u8], key: Option<u64>) -> Re
     Ok(())
 }
 
-fn prune_finder_video_cache(dir: &std::path::Path, max_total_bytes: u64) {
+fn prune_temp_media_cache(dir: &std::path::Path, max_total_bytes: u64, allowed_exts: &[&str]) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let mut total: u64 = 0;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("part") {
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext == "part" {
             let _ = std::fs::remove_file(&path);
             continue;
         }
-        if path.extension().and_then(|s| s.to_str()) != Some("mp4") {
+        if !allowed_exts.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -185,6 +188,23 @@ fn prune_finder_video_cache(dir: &std::path::Path, max_total_bytes: u64) {
             total = total.saturating_sub(len);
         }
     }
+}
+
+fn prune_finder_video_cache(dir: &std::path::Path, max_total_bytes: u64) {
+    prune_temp_media_cache(dir, max_total_bytes, &["mp4"]);
+}
+
+fn finder_video_http_client() -> Result<&'static reqwest::Client, MobileFeatureError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| MobileFeatureError::Detail(e.to_string()))?;
+    Ok(CLIENT.get_or_init(|| built))
 }
 
 /// Download a Finder (视频号) MP4, decrypt its ISAAC64-XOR prefix when a `decode_key` is given,
@@ -223,11 +243,7 @@ async fn prepare_finder_video(media_url: &str, decode_key: Option<&str>) -> Resu
         let _ = std::fs::remove_file(&path);
     }
     prune_finder_video_cache(&dir, FINDER_VIDEO_CACHE_MAX_BYTES);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(45))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|e| MobileFeatureError::Detail(e.to_string()))?;
+    let client = finder_video_http_client()?;
     let mut resp = client
         .get(url)
         .header("Accept-Encoding", "identity")
@@ -350,6 +366,21 @@ pub(crate) fn finder_prefix_keystream_info(
 }
 
 const EMOJI_SEARCH_MAX_BYTES: usize = 4 * 1024 * 1024 + 16;
+const EMOJI_SEARCH_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const EMOJI_CACHE_EXTS: &[&str] = &["gif", "png", "jpg", "wxgf"];
+
+fn emoji_search_http_client() -> Result<&'static reqwest::Client, MobileFeatureError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|e| MobileFeatureError::Detail(e.to_string()))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
 
 fn emoji_url_allowed(url: &reqwest::Url) -> bool {
     matches!(url.scheme(), "https" | "http")
@@ -374,6 +405,54 @@ fn detected_emoji_ext(bytes: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+const EMOJI_WEBP_MAX_DIM: u32 = 4096;
+const EMOJI_WEBP_MAX_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+enum EmojiReadError {
+    TooLarge,
+    Transport,
+}
+
+async fn read_emoji_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, EmojiReadError> {
+    if resp.content_length().is_some_and(|l| l > max_bytes as u64) {
+        return Err(EmojiReadError::TooLarge);
+    }
+    let cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes))
+        .unwrap_or(0)
+        .min(256 * 1024);
+    let mut out = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|_| EmojiReadError::Transport)? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(EmojiReadError::TooLarge);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn decode_webp_to_png_bounded(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(raw),
+        image::ImageFormat::WebP,
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(EMOJI_WEBP_MAX_DIM);
+    limits.max_image_height = Some(EMOJI_WEBP_MAX_DIM);
+    limits.max_alloc = Some(EMOJI_WEBP_MAX_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("WebP 解码失败: {e}"))?;
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("PNG 编码失败: {e}"))?;
+    Ok(png)
 }
 
 async fn prepare_emoji_sticker(
@@ -412,11 +491,8 @@ async fn prepare_emoji_sticker(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()
-        .map_err(|e| MobileFeatureError::Detail(e.to_string()))?;
+    prune_temp_media_cache(&dir, EMOJI_SEARCH_CACHE_MAX_BYTES, EMOJI_CACHE_EXTS);
+    let client = emoji_search_http_client()?;
 
     let mut last_err: Option<String> = None;
     for (_, raw_opt, key_opt) in candidates {
@@ -449,12 +525,15 @@ async fn prepare_emoji_sticker(
             last_err = Some("表情文件过大".into());
             continue;
         }
-        let Ok(raw_bytes) = resp.bytes().await.map(|b| b.to_vec()) else {
-            continue;
+        let raw_bytes = match read_emoji_response_bounded(resp, EMOJI_SEARCH_MAX_BYTES).await {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => continue,
+            Err(EmojiReadError::TooLarge) => {
+                last_err = Some("表情文件过大".into());
+                continue;
+            }
+            Err(EmojiReadError::Transport) => continue,
         };
-        if raw_bytes.is_empty() || raw_bytes.len() > EMOJI_SEARCH_MAX_BYTES {
-            continue;
-        }
 
         let resolved: Option<Vec<u8>> = if crate::stickers::valid_original(&raw_bytes) {
             Some(raw_bytes)
@@ -474,20 +553,25 @@ async fn prepare_emoji_sticker(
             continue;
         };
         if ext == "webp" {
-            let Ok(img) = image::load_from_memory(&final_bytes) else {
+            let Ok(png) = decode_webp_to_png_bounded(&final_bytes) else {
+                last_err = Some("表情图片尺寸超限或解码失败".into());
                 continue;
             };
-            let mut png = Vec::new();
-            if img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_err() {
-                continue;
-            }
             final_bytes = png;
             ext = "png";
         }
+        prune_temp_media_cache(
+            &dir,
+            EMOJI_SEARCH_CACHE_MAX_BYTES.saturating_sub(final_bytes.len() as u64),
+            EMOJI_CACHE_EXTS,
+        );
         let out_path = dir.join(format!("{hash:016x}.{ext}"));
         let tmp = out_path.with_extension("part");
         std::fs::write(&tmp, &final_bytes).map_err(|e| MobileFeatureError::Detail(format!("写入失败: {e}")))?;
-        std::fs::rename(&tmp, &out_path).map_err(|e| MobileFeatureError::Detail(format!("写入失败: {e}")))?;
+        if let Err(e) = std::fs::rename(&tmp, &out_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(MobileFeatureError::Detail(format!("写入失败: {e}")));
+        }
         return Ok(out_path.to_string_lossy().into_owned());
     }
 
@@ -3340,5 +3424,37 @@ mod tests {
         assert!(no_key["finderVideo"]["keystreamBase64"].is_null());
 
         assert!(finder_prefix_keystream_info("https://evil.example.com/a.mp4", None).is_err());
+    }
+
+    #[test]
+    fn decode_webp_to_png_bounded_accepts_valid_webp_and_rejects_oversized_dimensions() {
+        let small = image::RgbaImage::from_pixel(16, 16, image::Rgba([12, 34, 56, 255]));
+        let mut valid_webp = Vec::new();
+        image::DynamicImage::ImageRgba8(small)
+            .write_to(&mut std::io::Cursor::new(&mut valid_webp), image::ImageFormat::WebP)
+            .expect("encode small webp");
+        let png = decode_webp_to_png_bounded(&valid_webp).expect("valid small webp decodes");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Craft a minimal lossy VP8L WebP header advertising 16384x16384 (exceeding EMOJI_WEBP_MAX_DIM = 4096).
+        let w_minus_1: u32 = 16384 - 1;
+        let h_minus_1: u32 = 16384 - 1;
+        let bits: u32 = (w_minus_1 & 0x3FFF) | ((h_minus_1 & 0x3FFF) << 14);
+        let vp8l_payload = [
+            0x2F,
+            (bits & 0xFF) as u8,
+            ((bits >> 8) & 0xFF) as u8,
+            ((bits >> 16) & 0xFF) as u8,
+            ((bits >> 24) & 0xFF) as u8,
+            0x00,
+        ];
+        let mut bomb_webp = Vec::new();
+        bomb_webp.extend_from_slice(b"RIFF");
+        let riff_size: u32 = 4 + 8 + vp8l_payload.len() as u32;
+        bomb_webp.extend_from_slice(&riff_size.to_le_bytes());
+        bomb_webp.extend_from_slice(b"WEBPVP8L");
+        bomb_webp.extend_from_slice(&(vp8l_payload.len() as u32).to_le_bytes());
+        bomb_webp.extend_from_slice(&vp8l_payload);
+        assert!(decode_webp_to_png_bounded(&bomb_webp).is_err());
     }
 }

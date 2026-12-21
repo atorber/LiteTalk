@@ -51,7 +51,10 @@ struct XiaoeMeiApp: App {
     private static let offlineUITest = false
     #endif
 
-    init() { PrivateThread.clearTemporary() }
+    init() {
+        PrivateThread.clearTemporary()
+        XiaoeMeiSharedBridge.pruneStaleShareImages()
+    }
 
     private static func makeInbox() -> DemoStore {
         #if OFFLINE_UI_TEST_HOST
@@ -4632,15 +4635,14 @@ private struct ShareExtensionIntakeSheet: View {
     @State private var showMoments = false
     @State private var showFavorites = false
     @State private var statusNotice: String?
+    @State private var previewImage: UIImage?
 
     var body: some View {
         NavigationStack {
             List {
                 Section(AppLanguage.text("接收到的分享内容")) {
-                    if let path = payload.imagePath,
-                       let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-                       let image = UIImage(data: data) {
-                        Image(uiImage: image)
+                    if let previewImage {
+                        Image(uiImage: previewImage)
                             .resizable()
                             .scaledToFit()
                             .frame(maxHeight: 200)
@@ -4650,7 +4652,7 @@ private struct ShareExtensionIntakeSheet: View {
                     if !text.isEmpty {
                         Text(text)
                             .font(.body)
-                    } else if payload.imagePath == nil {
+                    } else if previewImage == nil && XiaoeMeiSharedBridge.validatedSharedImageURL(for: payload.imagePath) == nil {
                         Text(AppLanguage.text("未检测到分享的文字、链接或图片内容。"))
                             .foregroundStyle(.secondary)
                     }
@@ -4739,6 +4741,18 @@ private struct ShareExtensionIntakeSheet: View {
                     }
                 }
             }
+            .task(id: payload.id) {
+                if let url = XiaoeMeiSharedBridge.validatedSharedImageURL(for: payload.imagePath) {
+                    previewImage = XiaoeMeiSharedBridge.downsampledPreviewImage(at: url)
+                } else {
+                    previewImage = nil
+                }
+            }
+            .onDisappear {
+                previewImage = nil
+                XiaoeMeiSharedBridge.removeSharedImage(at: payload.imagePath)
+                XiaoeMeiSharedBridge.pruneStaleShareImages()
+            }
         }
     }
 }
@@ -4805,6 +4819,7 @@ enum XiaoeMeiSharedBridge {
     static let appGroupID = "group.dev.agentwechat.xiaomei"
     static let widgetSnapshotFilename = "widget_snapshot.json"
     static let sharePayloadFilename = "pending_share_payload.json"
+    static let shareImagePrefix = "share_image_"
 
     static var sharedContainerURL: URL {
         if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
@@ -4876,11 +4891,78 @@ enum XiaoeMeiSharedBridge {
         }
     }
 
+    static func validatedSharedImageURL(for rawPath: String?) -> URL? {
+        guard let rawPath, !rawPath.isEmpty else { return nil }
+        let candidate = URL(fileURLWithPath: rawPath).standardizedFileURL
+        let container = sharedContainerURL.standardizedFileURL
+        let name = candidate.lastPathComponent
+        guard name.hasPrefix(shareImagePrefix),
+              name.hasSuffix(".jpg"),
+              candidate.deletingLastPathComponent().path == container.path,
+              FileManager.default.fileExists(atPath: candidate.path) else {
+            return nil
+        }
+        return candidate
+    }
+
+    static func downsampledPreviewImage(at url: URL, maxPixelSize: Int = 960) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(
+            url as CFURL,
+            [kCGImageSourceShouldCache: false] as CFDictionary
+        ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceThumbnailMaxPixelSize: max(128, maxPixelSize),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    static func removeSharedImage(at rawPath: String?) {
+        guard let validURL = validatedSharedImageURL(for: rawPath) else { return }
+        try? FileManager.default.removeItem(at: validURL)
+    }
+
+    static func pruneStaleShareImages(maxAge: TimeInterval = 24 * 3600, keeping keepPath: String? = nil) {
+        let fm = FileManager.default
+        let dir = sharedContainerURL
+        let keepStandardized = keepPath.flatMap { validatedSharedImageURL(for: $0)?.path }
+        let now = Date()
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix(shareImagePrefix), name.hasSuffix(".jpg") else { continue }
+            if let keepStandardized, url.standardizedFileURL.path == keepStandardized {
+                continue
+            }
+            if maxAge > 0,
+               let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               now.timeIntervalSince(modDate) < maxAge {
+                continue
+            }
+            try? fm.removeItem(at: url)
+        }
+    }
+
     static func resolveSharePayload(queryItems: [String: String]) -> ShareIntakePayload {
         if let data = try? Data(contentsOf: sharePayloadURL),
            var diskPayload = try? JSONDecoder().decode(ShareIntakePayload.self, from: data) {
             try? FileManager.default.removeItem(at: sharePayloadURL)
             if diskPayload.mode == nil { diskPayload.mode = queryItems["mode"] }
+            diskPayload.imagePath = validatedSharedImageURL(for: diskPayload.imagePath)?.path
             return diskPayload
         }
         return ShareIntakePayload(
@@ -4888,7 +4970,7 @@ enum XiaoeMeiSharedBridge {
             title: queryItems["title"],
             text: queryItems["text"],
             urlString: queryItems["url"],
-            imagePath: queryItems["imagePath"]
+            imagePath: validatedSharedImageURL(for: queryItems["imagePath"])?.path
         )
     }
 }

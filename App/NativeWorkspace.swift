@@ -2085,6 +2085,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         phase = .loggingOut
         stopMediaMonitor()
         resetAutomaticMedia()
+        #if os(iOS)
+        TingAudioPlayerController.shared.handleWorkspaceRetired(self)
+        MusicCardAudioPlayer.shared.stop()
+        #endif
         stopForegroundReception()
         inbox?.clearAttachmentDrafts()
         inbox = nil
@@ -2586,7 +2590,13 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
         retainingMessageInboxForReconnect = keepingMessageInbox && canDisplayInboxDuringRestore &&
             accountStore?.hasOpenLiveInbox == true
-        if !retainingMessageInboxForReconnect { miniProgramBindings.invalidate() }
+        if !retainingMessageInboxForReconnect {
+            miniProgramBindings.invalidate()
+            #if os(iOS)
+            TingAudioPlayerController.shared.handleWorkspaceRetired(self)
+            MusicCardAudioPlayer.shared.stop()
+            #endif
+        }
         #if os(iOS)
         parkedSessionLease = nil
         #endif

@@ -615,10 +615,20 @@ private struct PiliGeetestWebView: UIViewRepresentable {
         Coordinator(onVerified: onVerified)
     }
 
+    private static func jsLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let raw = String(data: data, encoding: .utf8),
+              raw.count >= 2 else { return "\"\"" }
+        return String(raw.dropFirst().dropLast())
+            .replacingOccurrences(of: "<", with: "\\u003C")
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.userContentController.add(context.coordinator, name: "geetestBridge")
+        cfg.userContentController.add(WeakScriptProxy(target: context.coordinator), name: "geetestBridge")
         let web = WKWebView(frame: .zero, configuration: cfg)
+        let gtLit = Self.jsLiteral(gt)
+        let challengeLit = Self.jsLiteral(challenge)
         let html = """
         <!DOCTYPE html>
         <html>
@@ -629,7 +639,7 @@ private struct PiliGeetestWebView: UIViewRepresentable {
         <script src="https://static.geetest.com/static/tools/gt.js"></script>
         <script>
         if (window.initGeetest) {
-          initGeetest({ gt: "\(gt)", challenge: "\(challenge)", offline: false, new_captcha: true, product: "bind" }, function(captchaObj) {
+          initGeetest({ gt: \(gtLit), challenge: \(challengeLit), offline: false, new_captcha: true, product: "bind" }, function(captchaObj) {
             document.getElementById("captcha").innerText = "请点击或滑动完成验证";
             captchaObj.onReady(function() { captchaObj.verify(); });
             captchaObj.onSuccess(function() {
@@ -651,6 +661,19 @@ private struct PiliGeetestWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "geetestBridge")
+    }
+
+    private final class WeakScriptProxy: NSObject, WKScriptMessageHandler {
+        weak var target: WKScriptMessageHandler?
+        init(target: WKScriptMessageHandler) { self.target = target }
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            target?.userContentController(userContentController, didReceive: message)
+        }
+    }
 
     final class Coordinator: NSObject, WKScriptMessageHandler {
         let onVerified: (String, String) -> Void

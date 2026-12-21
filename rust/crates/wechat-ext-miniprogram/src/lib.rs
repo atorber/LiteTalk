@@ -1428,11 +1428,45 @@ pub(crate) fn prepare_http_request_parts(
     }
 }
 
-type AppCookieJarMap =
-    std::collections::HashMap<(String, String), std::collections::BTreeMap<String, String>>;
+const MAX_COOKIE_BUCKETS: usize = 256;
+const MAX_COOKIES_PER_BUCKET: usize = 64;
+const MAX_COOKIE_ENTRY_BYTES: usize = 4096;
 
-static APP_COOKIE_JAR: std::sync::LazyLock<std::sync::Mutex<AppCookieJarMap>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+#[derive(Default)]
+struct CookieBucket {
+    cookies: std::collections::BTreeMap<String, String>,
+    last_used_tick: u64,
+}
+
+#[derive(Default)]
+struct BoundedCookieJar {
+    tick: u64,
+    buckets: std::collections::HashMap<(String, String), CookieBucket>,
+}
+
+impl BoundedCookieJar {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn evict_lru_bucket_if_needed(&mut self) {
+        while self.buckets.len() >= MAX_COOKIE_BUCKETS {
+            let Some(oldest_key) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, b)| b.last_used_tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.buckets.remove(&oldest_key);
+        }
+    }
+}
+
+static APP_COOKIE_JAR: std::sync::LazyLock<std::sync::Mutex<BoundedCookieJar>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BoundedCookieJar::default()));
 
 fn normalize_cookie_domain(raw: &str) -> String {
     raw.trim().trim_start_matches('.').to_ascii_lowercase()
@@ -1463,6 +1497,7 @@ fn store_session_cookies(app_id: &str, request_host: &str, set_cookies: &[String
             continue;
         };
         let k = name.trim();
+        let v = val.trim();
         if k.is_empty() {
             continue;
         }
@@ -1494,12 +1529,35 @@ fn store_session_cookies(app_id: &str, request_host: &str, set_cookies: &[String
         if domain_mismatch {
             continue;
         }
-        let bucket = jar.entry((app_id.to_string(), domain)).or_default();
+        let bucket_key = (app_id.to_string(), domain);
         if delete {
-            bucket.remove(k);
-        } else {
-            bucket.insert(k.to_string(), val.trim().to_string());
+            let tick = jar.next_tick();
+            let mut should_remove_bucket = false;
+            if let Some(bucket) = jar.buckets.get_mut(&bucket_key) {
+                bucket.cookies.remove(k);
+                bucket.last_used_tick = tick;
+                should_remove_bucket = bucket.cookies.is_empty();
+            }
+            if should_remove_bucket {
+                jar.buckets.remove(&bucket_key);
+            }
+            continue;
         }
+        if k.len().saturating_add(v.len()) > MAX_COOKIE_ENTRY_BYTES {
+            continue;
+        }
+        if !jar.buckets.contains_key(&bucket_key) {
+            jar.evict_lru_bucket_if_needed();
+        }
+        let tick = jar.next_tick();
+        let bucket = jar.buckets.entry(bucket_key).or_default();
+        bucket.last_used_tick = tick;
+        if !bucket.cookies.contains_key(k) && bucket.cookies.len() >= MAX_COOKIES_PER_BUCKET {
+            if let Some(evict_cookie) = bucket.cookies.keys().next().cloned() {
+                bucket.cookies.remove(&evict_cookie);
+            }
+        }
+        bucket.cookies.insert(k.to_string(), v.to_string());
     }
 }
 
@@ -1507,16 +1565,18 @@ fn session_cookie_header(app_id: &str, request_host: &str) -> Option<String> {
     if app_id.is_empty() {
         return None;
     }
-    let jar = APP_COOKIE_JAR.lock().ok()?;
+    let mut jar = APP_COOKIE_JAR.lock().ok()?;
+    let tick = jar.next_tick();
     let host_lc = normalize_cookie_domain(request_host);
     let mut merged = std::collections::BTreeMap::new();
-    for ((entry_app, entry_domain), cookies) in jar.iter() {
+    for ((entry_app, entry_domain), bucket) in jar.buckets.iter_mut() {
         if entry_app != app_id {
             continue;
         }
         if host_lc.is_empty() || cookie_domain_matches(&host_lc, entry_domain) {
-            for (k, v) in cookies {
-                merged.insert(k.as_str(), v.as_str());
+            bucket.last_used_tick = tick;
+            for (k, v) in &bucket.cookies {
+                merged.insert(k.clone(), v.clone());
             }
         }
     }
@@ -1694,9 +1754,14 @@ async fn proxy_http_request(
                 .filter_map(|v| v.to_str().ok().map(str::to_string))
                 .collect();
             store_session_cookies(&launch.app_id, &request_host, &cookies);
-            let bytes = match resp.bytes().await {
+            let bytes = match read_response_bytes_bounded(resp, MAX_TRANSFER_BYTES).await {
                 Ok(b) => b,
-                Err(e) => return BridgeInvokeResult::err(format!("request:fail body {e}")),
+                Err(BoundedReadError::TooLarge) => {
+                    return BridgeInvokeResult::err("request:fail exceed max response size")
+                }
+                Err(BoundedReadError::Transport(e)) => {
+                    return BridgeInvokeResult::err(format!("request:fail body {e}"))
+                }
             };
             let response_type = params
                 .get("responseType")
@@ -1735,6 +1800,34 @@ async fn proxy_http_request(
 }
 
 const MAX_TRANSFER_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug)]
+enum BoundedReadError {
+    TooLarge,
+    Transport(reqwest::Error),
+}
+
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    if resp.content_length().is_some_and(|l| l > max_bytes as u64) {
+        return Err(BoundedReadError::TooLarge);
+    }
+    let cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes))
+        .unwrap_or(0)
+        .min(256 * 1024);
+    let mut out = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.map_err(BoundedReadError::Transport)? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedReadError::TooLarge);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
 
 async fn proxy_download_file(
     launch: &MiniProgramLaunchContext,
@@ -1795,13 +1888,15 @@ async fn proxy_download_file(
                     hdr_map.insert(k.as_str().to_string(), Value::String(vs.to_string()));
                 }
             }
-            let bytes = match resp.bytes().await {
+            let bytes = match read_response_bytes_bounded(resp, MAX_TRANSFER_BYTES).await {
                 Ok(b) => b,
-                Err(e) => return BridgeInvokeResult::err(format!("downloadFile:fail {e}")),
+                Err(BoundedReadError::TooLarge) => {
+                    return BridgeInvokeResult::err("downloadFile:fail exceed max file size")
+                }
+                Err(BoundedReadError::Transport(e)) => {
+                    return BridgeInvokeResult::err(format!("downloadFile:fail {e}"))
+                }
             };
-            if bytes.len() > MAX_TRANSFER_BYTES {
-                return BridgeInvokeResult::err("downloadFile:fail exceed max file size");
-            }
             BridgeInvokeResult::ok(json!({
                 "statusCode": status,
                 "dataBase64": STANDARD.encode(&bytes),
@@ -1923,10 +2018,13 @@ async fn proxy_upload_file(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let text = resp
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("read error: {e}"));
+            let text = match read_response_bytes_bounded(resp, MAX_TRANSFER_BYTES).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(BoundedReadError::TooLarge) => {
+                    return BridgeInvokeResult::err("uploadFile:fail exceed max response size")
+                }
+                Err(BoundedReadError::Transport(e)) => format!("read error: {e}"),
+            };
             BridgeInvokeResult::ok(json!({
                 "data": text,
                 "statusCode": status,
@@ -3804,12 +3902,12 @@ async fn prepare_wxaruntime_payment(
         .await
     {
         Ok(resp)
-            if resp.status().is_success() && resp.content_length().unwrap_or(0) <= 64 * 1024 =>
+            if resp.status().is_success()
+                && !resp.content_length().is_some_and(|l| l > 64 * 1024) =>
         {
-            resp.bytes()
+            read_response_bytes_bounded(resp, 64 * 1024)
                 .await
                 .ok()
-                .filter(|bytes| bytes.len() <= 64 * 1024)
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .and_then(|value| extract_uuid_from_json(&value))
         }
@@ -3832,7 +3930,7 @@ async fn prepare_wxaruntime_payment(
         .send()
         .await
     {
-        Ok(r) if r.status().is_success() && r.content_length().unwrap_or(0) <= 4 * 1024 * 1024 => r,
+        Ok(r) if r.status().is_success() && !r.content_length().is_some_and(|l| l > 4 * 1024 * 1024) => r,
         _ => return BridgeInvokeResult::err("requestPayment:fail qr unavailable"),
     };
 
@@ -3842,9 +3940,8 @@ async fn prepare_wxaruntime_payment(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let qr_bytes = match qr_resp.bytes().await {
-        Ok(b) if b.len() <= 4 * 1024 * 1024 => b,
-        _ => return BridgeInvokeResult::err("requestPayment:fail qr unavailable"),
+    let Ok(qr_bytes) = read_response_bytes_bounded(qr_resp, 4 * 1024 * 1024).await else {
+        return BridgeInvokeResult::err("requestPayment:fail qr unavailable");
     };
 
     let is_image = content_type.starts_with("image/")
@@ -3920,15 +4017,21 @@ async fn poll_wxaruntime_payment(params: &Value) -> BridgeInvokeResult {
 
     let text = match req.send().await {
         Ok(resp)
-            if resp.status().is_success() && resp.content_length().unwrap_or(0) <= 64 * 1024 =>
+            if resp.status().is_success()
+                && !resp.content_length().is_some_and(|l| l > 64 * 1024) =>
         {
-            resp.text().await.unwrap_or_default()
+            match read_response_bytes_bounded(resp, 64 * 1024).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(BoundedReadError::TooLarge) => {
+                    return BridgeInvokeResult::err("requestPayment:fail invalid status")
+                }
+                Err(BoundedReadError::Transport(_)) => {
+                    return BridgeInvokeResult::err("requestPayment:fail status unavailable")
+                }
+            }
         }
         _ => return BridgeInvokeResult::err("requestPayment:fail status unavailable"),
     };
-    if text.len() > 64 * 1024 {
-        return BridgeInvokeResult::err("requestPayment:fail invalid status");
-    }
     let (ret_code, transitive_data) = parse_wxaruntime_qrconnect_body(&text);
     if ret_code < 0 {
         return BridgeInvokeResult::err("requestPayment:fail invalid status");
@@ -4036,5 +4139,52 @@ mod refresh_session_tests {
             bgc.result.get("errMsg").and_then(|v| v.as_str()),
             Some("batchGetContact:ok")
         );
+    }
+
+    #[tokio::test]
+    async fn read_response_bytes_bounded_enforces_limit_on_chunked_stream() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            for oversized in [false, true] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf).await;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let payload = if oversized { vec![b'x'; 2048] } else { vec![b'a'; 512] };
+                let header = format!("{:X}\r\n", payload.len());
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&payload).await.unwrap();
+                stream.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let endpoint = format!("{}://{}", "http", addr);
+        let client = reqwest::Client::new();
+
+        let ok_resp = client.get(&endpoint).send().await.expect("first get");
+        assert!(ok_resp.content_length().is_none());
+        let bytes = read_response_bytes_bounded(ok_resp, 1024)
+            .await
+            .expect("512-byte chunked body within 1024 limit");
+        assert_eq!(bytes.len(), 512);
+
+        let big_resp = client.get(&endpoint).send().await.expect("second get");
+        assert!(big_resp.content_length().is_none());
+        assert!(matches!(
+            read_response_bytes_bounded(big_resp, 1024).await,
+            Err(BoundedReadError::TooLarge)
+        ));
+
+        server.await.unwrap();
     }
 }

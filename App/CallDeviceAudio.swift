@@ -237,17 +237,34 @@ private final class CallCaptureTap: @unchecked Sendable {
 /// The diagnostics screen creates an output-only preview and requests no mic.
 @MainActor
 final class CallDeviceAudio {
-    private var engine: AVAudioEngine?
-    private var port: CallAudioPort?
-    private var hasTap = false
-    private var sessionActive = false
+    nonisolated(unsafe) private var engine: AVAudioEngine?
+    nonisolated(unsafe) private var port: CallAudioPort?
+    nonisolated(unsafe) private var hasTap = false
+    nonisolated(unsafe) private var sessionActive = false
     private var capturingVoice = false
     private var lastPlaybackMuted = false
-    private var routeObserver: NSObjectProtocol?
-    private var configObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var routeObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var configObserver: NSObjectProtocol?
     private(set) var interrupted = false
     private(set) var paused = false
     private(set) var speakerEnabled = false
+
+    deinit {
+        if let routeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
+        }
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+        port?.stop()
+        if hasTap {
+            engine?.inputNode.removeTap(onBus: 0)
+        }
+        engine?.stop()
+        if sessionActive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
 
     // Keep the room and its audio port; drop the old format, tap and converter.
     func pauseForRecovery(interruption: Bool) -> Bool {

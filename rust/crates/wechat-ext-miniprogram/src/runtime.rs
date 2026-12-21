@@ -1535,6 +1535,10 @@ fn resolve_plugin_fallback(pkg: &MiniProgramPackage, norm: &str) -> Option<Vec<u
             Some(format!("{stem}/page-frame.js"))
         } else if let Some(stem) = rest.strip_suffix("/page-frame.js") {
             Some(format!("{stem}/pageframe.js"))
+        } else if let Some(stem) = rest.strip_suffix("/appservice.js") {
+            Some(format!("{stem}/app-service.js"))
+        } else if let Some(stem) = rest.strip_suffix("/app-service.js") {
+            Some(format!("{stem}/appservice.js"))
         } else {
             None
         };
@@ -1793,6 +1797,10 @@ mod tests {
             "/__plugins__/wxdef/index.js".to_string(),
             b"/*p2*/".to_vec(),
         );
+        files.insert(
+            "/__plugins__/wxplug/app-service.js".to_string(),
+            b"/*plugin-svc*/".to_vec(),
+        );
 
         let pkg = MiniProgramPackage {
             app_id: "wxtest".to_string(),
@@ -1811,6 +1819,10 @@ mod tests {
         };
         assert!(host.read_asset("/__plugins__/wxabc/index.js").is_some());
         assert!(host.read_asset("/__plugin__/wxdef/index.js").is_some());
+        let (_, plug_svc) = host
+            .read_asset("/pages/common/__plugins__/wxplug/appservice.js")
+            .expect("plugin appservice.js should resolve via app-service.js alias");
+        assert_eq!(plug_svc, b"/*plugin-svc*/");
 
         let (_, html_bytes) = host
             .read_asset("/__dual__/web.html")

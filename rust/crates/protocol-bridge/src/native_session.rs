@@ -7337,6 +7337,12 @@ impl NativeSession {
             .map_err(classify)?;
         if !meta.nickname.is_empty() || !meta.icon_url.is_empty() {
             if let Ok(mut guard) = self.wxa_peer_meta.lock() {
+                const MAX_WXA_PEER_META_ENTRIES: usize = 256;
+                if guard.len() >= MAX_WXA_PEER_META_ENTRIES && !guard.contains_key(peer) {
+                    if let Some(evict_key) = guard.keys().next().cloned() {
+                        guard.remove(&evict_key);
+                    }
+                }
                 guard.insert(peer.to_owned(), meta.clone());
             }
         }

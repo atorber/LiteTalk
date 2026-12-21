@@ -13,7 +13,8 @@ const MAX_ENTRY_COUNT: usize = 65_535;
 /// Defensive ceiling for a downloaded package. Current WeChat CDN packages
 /// include the concatenated runtime bundles as well as per-chunk files, so a
 /// real main package can be larger than 64 MiB (e.g. 美团外卖 v1076 is ~87 MiB).
-const MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_UNPACKED_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -337,9 +338,19 @@ impl MiniProgramPackage {
 
         let info_len = u32::from_be_bytes([data[5], data[6], data[7], data[8]]) as usize;
         let body_len = u32::from_be_bytes([data[9], data[10], data[11], data[12]]) as usize;
+        let table_end = HEADER_LEN
+            .checked_add(info_len)
+            .ok_or_else(|| anyhow::anyhow!(".wxapkg info_len overflow"))?;
+        let declared_end = table_end
+            .checked_add(body_len)
+            .ok_or_else(|| anyhow::anyhow!(".wxapkg body_len overflow"))?;
         ensure!(
-            HEADER_LEN + info_len + body_len <= data.len(),
+            declared_end <= data.len(),
             ".wxapkg header lengths exceed file size"
+        );
+        ensure!(
+            table_end >= 18,
+            ".wxapkg index table smaller than file_count header"
         );
 
         let file_count = u32::from_be_bytes([data[14], data[15], data[16], data[17]]) as usize;
@@ -349,7 +360,6 @@ impl MiniProgramPackage {
         );
 
         let mut cursor = 18usize;
-        let table_end = HEADER_LEN + info_len;
         let mut files = BTreeMap::new();
         let mut decoded = 0usize;
         if game_plugin {
@@ -357,8 +367,11 @@ impl MiniProgramPackage {
         }
 
         for _ in 0..file_count {
+            let name_len_end = cursor
+                .checked_add(4)
+                .ok_or_else(|| anyhow::anyhow!(".wxapkg index cursor overflow"))?;
             ensure!(
-                cursor + 4 <= table_end,
+                name_len_end <= table_end,
                 "Truncated .wxapkg entry name length"
             );
             let name_len = u32::from_be_bytes([
@@ -367,9 +380,13 @@ impl MiniProgramPackage {
                 data[cursor + 2],
                 data[cursor + 3],
             ]) as usize;
-            cursor += 4;
+            cursor = name_len_end;
+            let meta_end = cursor
+                .checked_add(name_len)
+                .and_then(|c| c.checked_add(8))
+                .ok_or_else(|| anyhow::anyhow!(".wxapkg entry metadata overflow"))?;
             ensure!(
-                cursor + name_len + 8 <= table_end,
+                meta_end <= table_end,
                 "Truncated .wxapkg entry metadata"
             );
             let name_raw = std::str::from_utf8(&data[cursor..cursor + name_len])
@@ -387,32 +404,39 @@ impl MiniProgramPackage {
                 data[cursor + 6],
                 data[cursor + 7],
             ]) as usize;
-            cursor += 8;
+            cursor = meta_end;
 
+            let entry_end = offset
+                .checked_add(length)
+                .ok_or_else(|| anyhow::anyhow!("Out-of-bounds .wxapkg entry `{name_raw}`"))?;
             ensure!(
-                offset
-                    .checked_add(length)
-                    .is_some_and(|end| end <= data.len()),
+                offset >= table_end && entry_end <= data.len(),
                 "Out-of-bounds .wxapkg entry `{name_raw}`"
+            );
+            decoded = decoded
+                .checked_add(length)
+                .ok_or_else(|| anyhow::anyhow!(".wxapkg unpacked payload overflow"))?;
+            ensure!(
+                decoded <= MAX_UNPACKED_PACKAGE_BYTES,
+                ".wxapkg unpacked payload exceeds size limit"
             );
             let normalized = normalize_asset_path(name_raw);
             if game_plugin {
                 // Reject aliases before the ordinary asset URL normalizer can
                 // erase a query, duplicate root, or duplicate file name.
                 let path = name_raw.strip_prefix('/').unwrap_or(name_raw);
-                decoded = decoded.saturating_add(length);
                 ensure!(
                     path.len() <= 768 && normalized.strip_prefix('/') == Some(path)
                         && !path.contains(['\\', ':', '%', '?', '#'])
                         && !path.chars().any(char::is_control)
                         && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
                         && !files.contains_key(&normalized)
-                        && offset >= table_end && offset + length <= table_end + body_len
+                        && entry_end <= declared_end
                         && decoded <= body_len,
                     "invalid plugin package entry"
                 );
             }
-            files.insert(normalized, data[offset..offset + length].to_vec());
+            files.insert(normalized, data[offset..entry_end].to_vec());
         }
 
         let config = files

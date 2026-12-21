@@ -255,7 +255,9 @@ actor PiliPlusAPIClient {
     }
 
     func reloadNetworkSession() {
+        let previous = session
         session = Self.makeConfiguredSession()
+        previous.finishTasksAndInvalidate()
     }
 
     func currentCredentials() -> PiliCredentials {

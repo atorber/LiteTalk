@@ -1195,6 +1195,7 @@ struct GlobalWebSearchPanel: View {
     let workspace: NativeWorkspace?
     var store: DemoStore? = nil
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
     @State private var selectedVertical: WeChatSearchVertical = .all
     @State private var scopedVertical: WeChatSearchVertical? = nil
@@ -1243,7 +1244,14 @@ struct GlobalWebSearchPanel: View {
             }
         }
         .onDisappear {
+            suggestTask?.cancel()
             speechNarrator.stop()
+            dictation.stopDictation()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                dictation.stopDictation()
+            }
         }
         .background(Color(.systemGroupedBackground))
         .onChange(of: query) { _, newVal in
@@ -2778,8 +2786,8 @@ private struct SearchStickerPreviewSheet: View {
     private func copyOrSaveSticker(saveToAlbum: Bool) async {
         let urlStr = item.url.isEmpty ? (item.iconUrl ?? "") : item.url
         guard let url = URL(string: urlStr),
-              let (data, _) = try? await URLSession.shared.data(from: url),
-              let image = UIImage(data: data) else {
+              let data = await BoundedRemoteImageFetcher.fetchData(from: url, maxBytes: 10 * 1024 * 1024),
+              let image = BoundedRemoteImageFetcher.decodeDownsampledImage(from: data, maxPixelSize: 1024) else {
             statusText = AppLanguage.text("加载表情图片失败")
             return
         }
@@ -4386,14 +4394,30 @@ private final class SearchSpeechNarrator: NSObject, ObservableObject, AVSpeechSy
     @Published var activeItemId: String?
     @Published var loadingItemId: String?
 
-    private let synthesizer = AVSpeechSynthesizer()
+    private var _synthesizer: AVSpeechSynthesizer?
     private var avPlayer: AVPlayer?
-    private var endObserver: Any?
-    private var speakTask: Task<Void, Never>?
+    nonisolated(unsafe) private var endObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var speakTask: Task<Void, Never>?
 
     override init() {
         super.init()
-        synthesizer.delegate = self
+    }
+
+    deinit {
+        speakTask?.cancel()
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+    }
+
+    private func ensureSynthesizer() -> AVSpeechSynthesizer {
+        if let existing = _synthesizer {
+            return existing
+        }
+        let created = AVSpeechSynthesizer()
+        created.delegate = self
+        _synthesizer = created
+        return created
     }
 
     func toggleSpeak(item: GlobalSearchResultPayload, workspace: NativeWorkspace?) {
@@ -4461,7 +4485,7 @@ private final class SearchSpeechNarrator: NSObject, ObservableObject, AVSpeechSy
             let utterance = AVSpeechUtterance(string: serverText ?? fallbackText)
             utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
             utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-            synthesizer.speak(utterance)
+            ensureSynthesizer().speak(utterance)
         }
     }
 
@@ -4476,20 +4500,20 @@ private final class SearchSpeechNarrator: NSObject, ObservableObject, AVSpeechSy
         }
         avPlayer?.pause()
         avPlayer = nil
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
+        if let syn = _synthesizer, syn.isSpeaking || syn.isPaused {
+            syn.stopSpeaking(at: .immediate)
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.activeItemId = nil
+        Task { @MainActor [weak self] in
+            self?.activeItemId = nil
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.activeItemId = nil
+        Task { @MainActor [weak self] in
+            self?.activeItemId = nil
         }
     }
 }

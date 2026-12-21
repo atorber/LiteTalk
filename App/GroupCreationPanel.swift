@@ -246,21 +246,33 @@ struct GroupCreationPanel<Destination: View>: View {
 @MainActor
 @Observable
 final class FacingLocationProvider: NSObject, CLLocationManagerDelegate {
-    private let manager = CLLocationManager()
+    @ObservationIgnored private var manager: CLLocationManager?
+    @ObservationIgnored private var isActive = false
 
     var coordinate: CLLocationCoordinate2D?
-    var authorizationStatus: CLAuthorizationStatus
+    var authorizationStatus: CLAuthorizationStatus = .notDetermined
     var usingDefaultFallback = false
     var locationMessage: String?
 
-    private var timeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var timeoutTask: Task<Void, Never>?
     static let defaultCoordinate = CLLocationCoordinate2D(latitude: 31.2304, longitude: 121.4737)
 
     override init() {
-        self.authorizationStatus = manager.authorizationStatus
         super.init()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    }
+
+    private func ensureManager() -> CLLocationManager {
+        if let manager {
+            if manager.delegate == nil {
+                manager.delegate = self
+            }
+            return manager
+        }
+        let created = CLLocationManager()
+        created.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        created.delegate = self
+        manager = created
+        return created
     }
 
     var effectiveCoordinate: (longitude: Float, latitude: Float) {
@@ -273,21 +285,23 @@ final class FacingLocationProvider: NSObject, CLLocationManagerDelegate {
     }
 
     func start() {
+        isActive = true
         timeoutTask?.cancel()
-        authorizationStatus = manager.authorizationStatus
+        let mgr = ensureManager()
+        authorizationStatus = mgr.authorizationStatus
         if isPermissionDenied {
             usingDefaultFallback = true
             locationMessage = AppLanguage.text("未获得定位权限，可前往系统设置开启，或直接使用默认位置匹配。")
             return
         }
         if authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
+            mgr.requestWhenInUseAuthorization()
         } else {
-            manager.requestLocation()
+            mgr.requestLocation()
         }
         timeoutTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            guard let self, !Task.isCancelled else { return }
+            guard let self, self.isActive, !Task.isCancelled else { return }
             if self.coordinate == nil {
                 self.usingDefaultFallback = true
                 if self.locationMessage == nil {
@@ -306,14 +320,17 @@ final class FacingLocationProvider: NSObject, CLLocationManagerDelegate {
     }
 
     func stop() {
+        isActive = false
         timeoutTask?.cancel()
         timeoutTask = nil
-        manager.stopUpdatingLocation()
+        manager?.stopUpdatingLocation()
+        manager?.delegate = nil
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self, self.isActive, self.manager === manager else { return }
             self.authorizationStatus = status
             switch status {
             case .authorizedWhenInUse, .authorizedAlways:
@@ -330,7 +347,8 @@ final class FacingLocationProvider: NSObject, CLLocationManagerDelegate {
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self, self.isActive, self.manager === manager else { return }
             self.coordinate = loc.coordinate
             self.usingDefaultFallback = false
             self.locationMessage = nil
@@ -343,7 +361,8 @@ final class FacingLocationProvider: NSObject, CLLocationManagerDelegate {
         if nsErr.domain == kCLErrorDomain && nsErr.code == CLError.locationUnknown.rawValue {
             return
         }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self, self.isActive, self.manager === manager else { return }
             if self.coordinate == nil {
                 self.usingDefaultFallback = true
                 self.locationMessage = AppLanguage.text("无法获取实时定位（\(error.localizedDescription)），已回退默认坐标。")

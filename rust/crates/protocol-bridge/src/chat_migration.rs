@@ -24,6 +24,8 @@ const GSMW_MAGIC: &[u8; 4] = b"GSMW";
 const GSMW_HEADER_LEN: usize = 20;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MSG_LIST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_QUEUED_MSG_LIST_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_QUEUED_MSG_DATA_IDS: usize = 4_096;
 const MAX_MEDIA_FILE_BYTES: usize = 64 * 1024 * 1024;
 const WECHAT_IOS_CLIENT_VERSION: u64 = 0x1800_5130;
 
@@ -132,6 +134,22 @@ impl Default for MigrationRuntimeState {
             drained_message_keys: HashSet::new(),
         }
     }
+}
+
+fn cleanup_unconsumed_state(st: &mut MigrationRuntimeState) {
+    for item in st.pending_media.drain(..) {
+        let path = Path::new(&item.file_path);
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("imp_"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    st.pending_messages.clear();
+    st.pending_session_titles.clear();
+    st.drained_message_keys.clear();
 }
 
 pub(crate) struct MigrationCoordinator {
@@ -246,6 +264,7 @@ impl MigrationCoordinator {
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            cleanup_unconsumed_state(&mut st);
             *st = MigrationRuntimeState {
                 active: true,
                 phase: "connecting".to_owned(),
@@ -263,6 +282,7 @@ impl MigrationCoordinator {
             {
                 let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
                 if !st.cancelled && !st.finished {
+                    cleanup_unconsumed_state(&mut st);
                     st.active = false;
                     st.phase = "error".to_owned();
                     st.phase_label = "迁移中断".to_owned();
@@ -325,6 +345,7 @@ impl MigrationCoordinator {
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            cleanup_unconsumed_state(&mut st);
             *st = MigrationRuntimeState {
                 active: true,
                 phase: "waiting_phone".to_owned(),
@@ -346,6 +367,7 @@ impl MigrationCoordinator {
             {
                 let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
                 if !st.cancelled && !st.finished {
+                    cleanup_unconsumed_state(&mut st);
                     st.active = false;
                     st.phase = "error".to_owned();
                     st.phase_label = "导出接收中断".to_owned();
@@ -439,6 +461,7 @@ impl MigrationCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        cleanup_unconsumed_state(&mut st);
         if st.active {
             st.active = false;
             st.cancelled = true;
@@ -1554,6 +1577,110 @@ async fn run_migration_session(
     .await
 }
 
+#[derive(Default)]
+struct PendingMsgBuffers {
+    in_flight: HashMap<String, Vec<u8>>,
+    queues: HashMap<String, VecDeque<Vec<u8>>>,
+    total_bytes: usize,
+}
+
+impl PendingMsgBuffers {
+    fn distinct_ids_allows(&self, data_id: &str) -> bool {
+        self.in_flight.contains_key(data_id)
+            || self.queues.contains_key(data_id)
+            || self.in_flight.len().saturating_add(self.queues.len()) < MAX_QUEUED_MSG_DATA_IDS
+    }
+
+    fn push_complete(&mut self, data_id: String, chunk: Vec<u8>) -> Result<()> {
+        ensure!(
+            chunk.len() <= MAX_MSG_LIST_BYTES,
+            "单条迁移消息分片超出大小上限"
+        );
+        ensure!(
+            self.distinct_ids_allows(&data_id),
+            "迁移待匹配消息队列键数量超出上限"
+        );
+        let next_total = self
+            .total_bytes
+            .checked_add(chunk.len())
+            .filter(|&n| n <= MAX_QUEUED_MSG_LIST_TOTAL_BYTES)
+            .ok_or_else(|| anyhow!("迁移待匹配消息缓冲区超出内存上限"))?;
+        self.total_bytes = next_total;
+        self.queues.entry(data_id).or_default().push_back(chunk);
+        Ok(())
+    }
+
+    fn write_fragment(
+        &mut self,
+        data_id: String,
+        start: usize,
+        plain_chunk: &[u8],
+        total_size: u64,
+        is_final: bool,
+    ) -> Result<()> {
+        let end = start
+            .checked_add(plain_chunk.len())
+            .ok_or_else(|| anyhow!("迁移消息分片偏移溢出"))?;
+        let decl = usize::try_from(total_size)
+            .map_err(|_| anyhow!("迁移消息声明大小超出范围"))?;
+        let cap = decl.max(end);
+        ensure!(
+            cap <= MAX_MSG_LIST_BYTES,
+            "单条迁移消息重组缓冲区超出大小上限"
+        );
+        ensure!(
+            self.distinct_ids_allows(&data_id),
+            "迁移待匹配消息队列键数量超出上限"
+        );
+        let old_len = self.in_flight.get(&data_id).map_or(0, Vec::len);
+        if end > old_len {
+            let delta = end - old_len;
+            let next_total = self
+                .total_bytes
+                .checked_add(delta)
+                .filter(|&n| n <= MAX_QUEUED_MSG_LIST_TOTAL_BYTES)
+                .ok_or_else(|| anyhow!("迁移待匹配消息缓冲区超出内存上限"))?;
+            self.total_bytes = next_total;
+        }
+        let buf = self.in_flight.entry(data_id.clone()).or_default();
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        buf[start..end].copy_from_slice(plain_chunk);
+        if is_final {
+            if let Some(mut finished_buf) = self.in_flight.remove(&data_id) {
+                if decl > 0 && finished_buf.len() > decl {
+                    let removed = finished_buf.len() - decl;
+                    finished_buf.truncate(decl);
+                    self.total_bytes = self.total_bytes.saturating_sub(removed);
+                }
+                self.queues.entry(data_id).or_default().push_back(finished_buf);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_next(&mut self, msg_data_id: &str) -> Option<Vec<u8>> {
+        if msg_data_id.is_empty() {
+            return None;
+        }
+        let mut popped = None;
+        let mut remove_empty_queue = false;
+        if let Some(q) = self.queues.get_mut(msg_data_id) {
+            popped = q.pop_front();
+            remove_empty_queue = q.is_empty();
+        }
+        if remove_empty_queue {
+            self.queues.remove(msg_data_id);
+        }
+        let bytes = popped.or_else(|| self.in_flight.remove(msg_data_id));
+        if let Some(ref b) = bytes {
+            self.total_bytes = self.total_bytes.saturating_sub(b.len());
+        }
+        bytes
+    }
+}
+
 async fn run_migration_data_loop(
     stream: &mut TcpStream,
     mut seq: u32,
@@ -1563,9 +1690,7 @@ async fn run_migration_data_loop(
     cancel: Arc<AtomicBool>,
     framed: bool,
 ) -> Result<()> {
-
-    let mut in_flight_msgs: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut msg_queues: HashMap<String, VecDeque<Vec<u8>>> = HashMap::new();
+    let mut msg_buffers = PendingMsgBuffers::default();
     let mut media_files: HashMap<String, (PathBuf, u64)> = HashMap::new();
     let mut cleanup_guard = StagingCleanupGuard(Vec::new());
     let mut seen_sessions: HashSet<String> = HashSet::new();
@@ -1659,6 +1784,7 @@ async fn run_migration_data_loop(
             }
             PKT_CANCEL_REQ => {
                 let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+                cleanup_unconsumed_state(&mut st);
                 st.active = false;
                 st.cancelled = true;
                 st.phase = "cancelled".to_owned();
@@ -1763,32 +1889,17 @@ async fn run_migration_data_loop(
                         if start_offset == 0
                             && (is_final || total_size == 0 || plain_chunk.len() as u64 >= total_size)
                         {
-                            msg_queues
-                                .entry(data_id.clone())
-                                .or_default()
-                                .push_back(plain_chunk.clone());
+                            msg_buffers.push_complete(data_id.clone(), plain_chunk)?; 
                         } else {
-                            let start = start_offset as usize;
-                            let end = start.saturating_add(plain_chunk.len());
-                            let cap = (total_size as usize).max(end);
-                            if cap <= MAX_MSG_LIST_BYTES {
-                                let buf = in_flight_msgs.entry(data_id.clone()).or_default();
-                                if buf.len() < end {
-                                    buf.resize(end, 0);
-                                }
-                                buf[start..end].copy_from_slice(&plain_chunk);
-                                if is_final {
-                                    if let Some(mut finished_buf) = in_flight_msgs.remove(&data_id) {
-                                        if total_size > 0 && finished_buf.len() > total_size as usize {
-                                            finished_buf.truncate(total_size as usize);
-                                        }
-                                        msg_queues
-                                            .entry(data_id.clone())
-                                            .or_default()
-                                            .push_back(finished_buf);
-                                    }
-                                }
-                            }
+                            let start = usize::try_from(start_offset)
+                                .map_err(|_| anyhow!("迁移消息分片偏移超出范围"))?;
+                            msg_buffers.write_fragment(
+                                data_id.clone(),
+                                start,
+                                &plain_chunk,
+                                total_size,
+                                is_final,
+                            )?;
                         }
                     } else if data_type == 2
                         && (start_offset as usize).saturating_add(plain_chunk.len())
@@ -1872,14 +1983,7 @@ async fn run_migration_data_loop(
                 let nick_name = opt_str(&f, 5).unwrap_or_default();
                 let package_size = opt_u64(&f, 7).unwrap_or(0);
 
-                let raw_list = if msg_data_id.is_empty() {
-                    None
-                } else {
-                    msg_queues
-                        .get_mut(&msg_data_id)
-                        .and_then(|q| q.pop_front())
-                        .or_else(|| in_flight_msgs.remove(&msg_data_id))
-                };
+                let raw_list = msg_buffers.take_next(&msg_data_id);
 
                 if let Some(raw_bytes) = raw_list.filter(|b| !b.is_empty()) {
                     let converted = convert_bak_msg_list(
@@ -1923,16 +2027,29 @@ async fn run_migration_data_loop(
                         });
                         if let Some(src_path) = resolved_path {
                             if msg_type == 34 {
-                                if let Ok(raw_voice) = std::fs::read(src_path) {
-                                    stage_voice_media(
-                                        &raw_voice,
-                                        staging_dir,
-                                        &mut media_export_seq,
-                                        &thread_id,
-                                        &server_id,
-                                        &mut new_media,
-                                    );
-                                    continue;
+                                const MAX_MIGRATION_VOICE_BYTES: u64 = 16 * 1024 * 1024;
+                                if let Ok(file) = std::fs::File::open(src_path) {
+                                    if file
+                                        .metadata()
+                                        .is_ok_and(|m| m.is_file() && m.len() <= MAX_MIGRATION_VOICE_BYTES)
+                                    {
+                                        let mut raw_voice = Vec::new();
+                                        if std::io::Read::take(file, MAX_MIGRATION_VOICE_BYTES + 1)
+                                            .read_to_end(&mut raw_voice)
+                                            .is_ok()
+                                            && (raw_voice.len() as u64) <= MAX_MIGRATION_VOICE_BYTES
+                                        {
+                                            stage_voice_media(
+                                                &raw_voice,
+                                                staging_dir,
+                                                &mut media_export_seq,
+                                                &thread_id,
+                                                &server_id,
+                                                &mut new_media,
+                                            );
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
                             media_export_seq += 1;
@@ -2006,6 +2123,7 @@ async fn run_migration_data_loop(
                 let cmd = opt_i32(&f, 1).unwrap_or(0);
                 if cmd == 5 {
                     let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    cleanup_unconsumed_state(&mut st);
                     st.active = false;
                     st.cancelled = true;
                     st.phase = "cancelled".to_owned();
@@ -2133,5 +2251,78 @@ mod tests {
         framed_pkt[0..4].copy_from_slice(&wrong_len.to_be_bytes());
         let mut bad_len = std::io::Cursor::new(framed_pkt);
         assert!(read_gsmw_frame(&mut bad_len, &key).await.is_err());
+    }
+
+    #[test]
+    fn cancel_purges_unconsumed_imp_media_and_pending_buffers_enforce_memory_cap() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lt_mig_pass9_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let imp_file = tmp_dir.join("imp_42_deadbeef.jpg");
+        let keep_file = tmp_dir.join("other_note.txt");
+        std::fs::write(&imp_file, b"staged-image").unwrap();
+        std::fs::write(&keep_file, b"keep").unwrap();
+
+        let coord = MigrationCoordinator::new();
+        {
+            let mut st = coord.state.lock().unwrap();
+            st.active = true;
+            st.pending_messages.push(json!({"id": "1"}));
+            st.pending_session_titles
+                .insert("wxid_a".to_owned(), "Alice".to_owned());
+            st.drained_message_keys
+                .insert(("wxid_a".to_owned(), "1".to_owned()));
+            st.pending_media.push(MigrationMediaImport {
+                thread_id: "wxid_a".to_owned(),
+                server_or_local_id: "1".to_owned(),
+                media_type: 3,
+                file_path: imp_file.to_string_lossy().into_owned(),
+            });
+            st.pending_media.push(MigrationMediaImport {
+                thread_id: "wxid_a".to_owned(),
+                server_or_local_id: "2".to_owned(),
+                media_type: 3,
+                file_path: keep_file.to_string_lossy().into_owned(),
+            });
+        }
+        coord.cancel();
+        assert!(!imp_file.exists(), "imp_* staged file should be deleted on cancel");
+        assert!(keep_file.exists(), "non-imp_* file should not be deleted");
+        {
+            let st = coord.state.lock().unwrap();
+            assert!(st.cancelled);
+            assert!(st.pending_messages.is_empty());
+            assert!(st.pending_media.is_empty());
+            assert!(st.pending_session_titles.is_empty());
+            assert!(st.drained_message_keys.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Verify PendingMsgBuffers enforces 128 MiB cap and prunes empty queue keys on take_next.
+        let mut bufs = PendingMsgBuffers::default();
+        bufs.push_complete("m1".to_owned(), vec![7u8; 1024]).unwrap();
+        assert_eq!(bufs.total_bytes, 1024);
+        assert!(bufs.queues.contains_key("m1"));
+        let taken = bufs.take_next("m1").unwrap();
+        assert_eq!(taken.len(), 1024);
+        assert_eq!(bufs.total_bytes, 0);
+        assert!(
+            !bufs.queues.contains_key("m1"),
+            "empty queue entry must be removed from map"
+        );
+
+        let sixteen_mb = vec![0u8; MAX_MSG_LIST_BYTES];
+        for i in 0..8 {
+            bufs.push_complete(format!("chunk_{i}"), sixteen_mb.clone())
+                .unwrap();
+        }
+        assert_eq!(bufs.total_bytes, MAX_QUEUED_MSG_LIST_TOTAL_BYTES);
+        assert!(
+            bufs.push_complete("overflow".to_owned(), vec![1u8; 1])
+                .is_err(),
+            "exceeding 128 MiB queued total must error"
+        );
     }
 }

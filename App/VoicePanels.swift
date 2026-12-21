@@ -16,6 +16,15 @@ final class VoiceDictationController {
     @ObservationIgnored private var recognitionTask: SFSpeechRecognitionTask?
     @ObservationIgnored private var sessionToken = UUID()
 
+    deinit {
+        if let engine = audioEngine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+    }
+
     func startDictation(localeIdentifier: String = "zh-CN", onPartial: @escaping (String) -> Void) async {
         stopDictation()
         selectedLocaleIdentifier = localeIdentifier
@@ -87,6 +96,9 @@ final class VoiceDictationController {
                 return
             }
 
+            audioEngine = engine
+            recognitionRequest = request
+
             inputNode.removeTap(onBus: 0)
             inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak request] buffer, _ in
                 request?.append(buffer)
@@ -94,9 +106,6 @@ final class VoiceDictationController {
 
             engine.prepare()
             try engine.start()
-
-            audioEngine = engine
-            recognitionRequest = request
             isRecording = true
 
             recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in

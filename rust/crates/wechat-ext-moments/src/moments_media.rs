@@ -238,7 +238,12 @@ fn source_material_from_parts(
         raw.to_owned()
     } else {
         let mut cdn = url.clone();
-        if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+        if raw
+            .trim_start()
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        {
             let _ = cdn.set_scheme("http");
         }
         cdn.into()

@@ -290,17 +290,22 @@ struct QuickReplyManagerSheet: View {
 final class CareModeSpeechController: NSObject, AVSpeechSynthesizerDelegate {
     var speakingKey: MessageKey?
 
-    @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
+    @ObservationIgnored private var _synthesizer: AVSpeechSynthesizer?
 
-    override init() {
-        super.init()
-        synthesizer.delegate = self
+    private func ensureSynthesizer() -> AVSpeechSynthesizer {
+        if let existing = _synthesizer {
+            return existing
+        }
+        let created = AVSpeechSynthesizer()
+        created.delegate = self
+        _synthesizer = created
+        return created
     }
 
     func toggleSpeak(_ text: String, key: MessageKey) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if speakingKey == key && synthesizer.isSpeaking {
+        if speakingKey == key && _synthesizer?.isSpeaking == true {
             stop()
             return
         }
@@ -313,12 +318,12 @@ final class CareModeSpeechController: NSObject, AVSpeechSynthesizerDelegate {
         utterance.voice = AVSpeechSynthesisVoice(language: hasCJK ? "zh-CN" : Locale.current.identifier)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
         speakingKey = key
-        synthesizer.speak(utterance)
+        ensureSynthesizer().speak(utterance)
     }
 
     func stop() {
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
+        if let syn = _synthesizer, syn.isSpeaking || syn.isPaused {
+            syn.stopSpeaking(at: .immediate)
         }
         speakingKey = nil
     }
@@ -10087,15 +10092,33 @@ private final class WeRunLegacyCardBackfillCache {
     }
 
     static let shared = WeRunLegacyCardBackfillCache()
+    private static let cacheTTL: TimeInterval = 60
+    private static let maxCachedEntries = 64
 
     private var cached: [String: Entry] = [:]
     private var inFlightTasks: [String: Task<Entry, Never>] = [:]
+
+    private func pruneCache(now: Date = Date()) {
+        cached = cached.filter { now.timeIntervalSince($0.value.fetchedAt) < Self.cacheTTL }
+        if cached.count > Self.maxCachedEntries {
+            let overflow = cached.count - Self.maxCachedEntries
+            let oldestKeys = cached
+                .sorted { $0.value.fetchedAt < $1.value.fetchedAt }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                cached.removeValue(forKey: key)
+            }
+        }
+    }
 
     func fetch(workspace: NativeWorkspace, ownAccount: String, rankId: String? = nil) async -> Entry {
         let cleanRankId = rankId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedRankId = (cleanRankId?.isEmpty == false) ? cleanRankId : nil
         let cacheKey = "\(ownAccount)::\(normalizedRankId ?? "latest")"
-        if let entry = cached[cacheKey], Date().timeIntervalSince(entry.fetchedAt) < 60 {
+        let now = Date()
+        pruneCache(now: now)
+        if let entry = cached[cacheKey], now.timeIntervalSince(entry.fetchedAt) < Self.cacheTTL {
             return entry
         }
         if let task = inFlightTasks[cacheKey] {
@@ -10133,6 +10156,13 @@ private final class WeRunLegacyCardBackfillCache {
         let entry = await task.value
         inFlightTasks.removeValue(forKey: cacheKey)
         if !entry.ranks.isEmpty || entry.profile != nil || !entry.history.isEmpty {
+            let storeTime = Date()
+            pruneCache(now: storeTime)
+            if cached.count >= Self.maxCachedEntries,
+               cached[cacheKey] == nil,
+               let oldestKey = cached.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+                cached.removeValue(forKey: oldestKey)
+            }
             cached[cacheKey] = entry
         }
         return entry

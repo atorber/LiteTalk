@@ -569,6 +569,7 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private var lastHeaderInjectedURL: String?
     private var lastA8KeyAttemptedURL: String?
     private var activeDownloadDestinations: [ObjectIdentifier: URL] = [:]
+    private var isTornDown = false
 
     public init(controller: WeChatWebController, initialURL: URL, accountID: String?,
                 accountDisplayName: String?, resolver: WeChatWebResolver?,
@@ -653,12 +654,64 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
         navigate(controller.currentURL, reason: 1, referer: nil, force: true)
     }
 
+    private nonisolated static var downloadsDirectoryURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("WeChatWebDownloads", isDirectory: true)
+    }
+
+    public nonisolated static func cleanupDownloadedTempFile(_ url: URL?) {
+        guard let url, url.isFileURL else { return }
+        let fm = FileManager.default
+        let rootPath = downloadsDirectoryURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let filePath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+        guard filePath.hasPrefix(prefix) else { return }
+        try? fm.removeItem(atPath: filePath)
+    }
+
+    public nonisolated static func pruneStaleDownloads(maxAge: TimeInterval = 24 * 60 * 60) {
+        let fm = FileManager.default
+        let dir = downloadsDirectoryURL
+        guard let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        for item in items {
+            let values = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let timestamp = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+            if timestamp < cutoff {
+                cleanupDownloadedTempFile(item)
+            }
+        }
+    }
+
+    public func pauseMediaPlayback() {
+        guard !isTornDown else { return }
+        webView.pauseAllMediaPlayback()
+    }
+
     public func teardown() {
+        guard !isTornDown else { return }
+        isTornDown = true
         loadTask?.cancel()
+        loadTask = nil
         observations.removeAll()
         controller.pendingDialog?.cancel()
         controller.pendingDialog = nil
+        for url in activeDownloadDestinations.values {
+            Self.cleanupDownloadedTempFile(url)
+        }
         activeDownloadDestinations.removeAll()
+        if let downloaded = controller.downloadedFileURL {
+            controller.downloadedFileURL = nil
+            Self.cleanupDownloadedTempFile(downloaded)
+        }
+        controller.reauthenticateAction = nil
+        controller.webView = nil
+        webView.stopLoading()
+        webView.pauseAllMediaPlayback()
+        webView.closeAllMediaPresentations { }
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "wxBridge")
         webView.configuration.userContentController.removeAllUserScripts()
         webView.navigationDelegate = nil
@@ -875,8 +928,9 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
     public func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                          suggestedFilename: String,
                          completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("WeChatWebDownloads", isDirectory: true)
+        let dir = Self.downloadsDirectoryURL
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.pruneStaleDownloads()
         let rawName = (suggestedFilename.isEmpty ? (response.suggestedFilename ?? "download.bin") : suggestedFilename)
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "..", with: "_")
@@ -890,12 +944,17 @@ public final class WeChatWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, 
     public func downloadDidFinish(_ download: WKDownload) {
         let key = ObjectIdentifier(download)
         if let dest = activeDownloadDestinations.removeValue(forKey: key) {
+            if let previous = controller.downloadedFileURL, previous != dest {
+                Self.cleanupDownloadedTempFile(previous)
+            }
             controller.downloadedFileURL = dest
         }
     }
 
     public func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        activeDownloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        if let failedDest = activeDownloadDestinations.removeValue(forKey: ObjectIdentifier(download)) {
+            Self.cleanupDownloadedTempFile(failedDest)
+        }
         controller.showToast("文件下载失败：\(error.localizedDescription)")
     }
 
@@ -1049,22 +1108,71 @@ private struct WeChatPlatformWebView: UIViewRepresentable {
     let host: WeChatWebHost
     func makeUIView(context: Context) -> WKWebView { host.startIfNeeded(); return host.webView }
     func updateUIView(_ uiView: WKWebView, context: Context) {}
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {}
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {
+        uiView.pauseAllMediaPlayback()
+    }
 }
 #elseif os(macOS)
 private struct WeChatPlatformWebView: NSViewRepresentable {
     let host: WeChatWebHost
     func makeNSView(context: Context) -> WKWebView { host.startIfNeeded(); return host.webView }
     func updateNSView(_ nsView: WKWebView, context: Context) {}
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: ()) {
+        nsView.pauseAllMediaPlayback()
+    }
 }
 #endif
+
+@MainActor
+private final class WeChatWebViewerSession: ObservableObject {
+    let controller: WeChatWebController
+    let host: WeChatWebHost
+    #if canImport(AVFoundation)
+    let speechReader = WeChatWebSpeechReader()
+    #endif
+
+    init(initialURL: URL, accountID: String?, accountDisplayName: String?,
+         resolver: WeChatWebResolver?, bridgeActions: WeChatWebBridgeActions) {
+        let controller = WeChatWebController(url: initialURL)
+        self.controller = controller
+        self.host = WeChatWebHost(
+            controller: controller,
+            initialURL: initialURL,
+            accountID: accountID,
+            accountDisplayName: accountDisplayName,
+            resolver: resolver,
+            bridgeActions: bridgeActions
+        )
+    }
+
+    deinit {
+        let host = self.host
+        #if canImport(AVFoundation)
+        let speechReader = self.speechReader
+        #endif
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                #if canImport(AVFoundation)
+                speechReader.stop()
+                #endif
+                host.teardown()
+            }
+        } else {
+            Task { @MainActor in
+                #if canImport(AVFoundation)
+                speechReader.stop()
+                #endif
+                host.teardown()
+            }
+        }
+    }
+}
 
 /// An in-app browser that opens WeChat pages (official account articles, H5 pages) as the current account.
 public struct WeChatWebViewer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @State private var controller: WeChatWebController
-    @State private var host: WeChatWebHost
+    @StateObject private var session: WeChatWebViewerSession
     @State private var article: OfficialArticle?
     @State private var reading = false
     @State private var unavailable = false
@@ -1075,8 +1183,10 @@ public struct WeChatWebViewer: View {
     @State private var searchTotal = 0
     @State private var searchIndex = 0
     @State private var showFontSheet = false
+    private var controller: WeChatWebController { session.controller }
+    private var host: WeChatWebHost { session.host }
     #if canImport(AVFoundation)
-    @State private var speechReader = WeChatWebSpeechReader()
+    private var speechReader: WeChatWebSpeechReader { session.speechReader }
     #endif
     public static func supportsReader(_ url: URL) -> Bool { OfficialArticle.accepts(url) }
     private let initialURL: URL
@@ -1089,11 +1199,13 @@ public struct WeChatWebViewer: View {
                 bridgeActions: WeChatWebBridgeActions = .init(),
                 extraToolbarItems: (() -> AnyView)? = nil) {
         _prefersReader = State(initialValue: prefersReader && Self.supportsReader(initialURL))
-        let controller = WeChatWebController(url: initialURL)
-        _controller = State(initialValue: controller)
-        _host = State(initialValue: WeChatWebHost(controller: controller, initialURL: initialURL,
-                                                  accountID: accountID, accountDisplayName: accountDisplayName,
-                                                  resolver: resolver, bridgeActions: bridgeActions))
+        _session = StateObject(wrappedValue: WeChatWebViewerSession(
+            initialURL: initialURL,
+            accountID: accountID,
+            accountDisplayName: accountDisplayName,
+            resolver: resolver,
+            bridgeActions: bridgeActions
+        ))
         self.initialURL = initialURL
         self.initialTitle = initialTitle
         self.bridgeActions = bridgeActions
@@ -1362,7 +1474,13 @@ public struct WeChatWebViewer: View {
         #if os(iOS)
         .sheet(isPresented: Binding(
             get: { controller.downloadedFileURL != nil },
-            set: { if !$0 { controller.downloadedFileURL = nil } }
+            set: {
+                if !$0 {
+                    let finishedURL = controller.downloadedFileURL
+                    controller.downloadedFileURL = nil
+                    WeChatWebHost.cleanupDownloadedTempFile(finishedURL)
+                }
+            }
         )) {
             if let fileURL = controller.downloadedFileURL {
                 WeChatWebActivityShareSheet(itemURL: fileURL)
@@ -1389,7 +1507,7 @@ public struct WeChatWebViewer: View {
             #if canImport(AVFoundation)
             speechReader.stop()
             #endif
-            host.teardown()
+            host.pauseMediaPlayback()
         }
         .sheet(isPresented: Binding(get: { controller.previewInitialURL != nil },
                                     set: { if !$0 { controller.previewInitialURL = nil } })) {

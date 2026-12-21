@@ -31,8 +31,40 @@ enum MiniProgramScriptBatch {
         guard !segments.isEmpty else { return false }
         return segments.allSatisfy { seg in
             !seg.isEmpty && seg != "." && seg != ".."
-                && seg.range(of: #"^[A-Za-z0-9_.@-]+\z"#, options: .regularExpression) != nil
+                && seg.range(of: #"^[A-Za-z0-9_.@$~+-]+\z"#, options: .regularExpression) != nil
         }
+    }
+
+    private static func isOptionalPluginServiceEntry(_ path: String) -> Bool {
+        guard !path.isEmpty, path.utf8.count <= 512,
+              !path.contains(":"), !path.contains("\\"),
+              !path.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) else {
+            return false
+        }
+        var trimmed = path[...]
+        if trimmed.hasPrefix("./") {
+            trimmed = trimmed.dropFirst(2)
+        } else if trimmed.hasPrefix("/") {
+            trimmed = trimmed.dropFirst(1)
+        }
+        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard segments.count >= 3 else { return false }
+        guard segments.allSatisfy({ seg in
+            !seg.isEmpty && seg != "." && seg != ".."
+                && seg.range(of: #"^[A-Za-z0-9_.@-]+\z"#, options: .regularExpression) != nil
+        }) else {
+            return false
+        }
+        let prefixTag = segments[segments.count - 3]
+        let provider = segments[segments.count - 2]
+        let filename = segments[segments.count - 1]
+        guard prefixTag == "__plugin__" || prefixTag == "__plugins__" || prefixTag == "__extended__" else {
+            return false
+        }
+        guard filename == "appservice.js" || filename == "app-service.js" else {
+            return false
+        }
+        return provider.range(of: #"^[A-Za-z0-9_]{4,64}\z"#, options: .regularExpression) != nil
     }
 
     private static func isOptionalPluginViewFrame(_ path: String) -> Bool {
@@ -67,9 +99,71 @@ enum MiniProgramScriptBatch {
         return provider.range(of: #"^[A-Za-z0-9_]{4,64}\z"#, options: .regularExpression) != nil
     }
 
+    static func isComponentPairBatch(_ paths: [String], layer: Layer) -> Bool {
+        guard (2...2048).contains(paths.count), paths.count.isMultiple(of: 2) else { return false }
+        var i = 0
+        while i < paths.count {
+            let commonPath = paths[i]
+            let execPath = paths[i + 1]
+            guard commonPath.utf8.count <= 512, commonPath.hasSuffix(".common.js") else { return false }
+            let stem = String(commonPath.dropLast(".common.js".count))
+            guard isSafeComponentStem(stem), execPath == stem + layer.rawValue else { return false }
+            i += 2
+        }
+        return true
+    }
+
+    static func isExpectedMissingComponentPair(_ execPath: String) -> Bool {
+        var norm = execPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        while norm.hasPrefix("./") { norm.removeFirst(2) }
+        while norm.hasPrefix("/") { norm.removeFirst() }
+        if norm.hasSuffix("__COMMON__.appservice.js") || norm.hasSuffix("__COMMON__.webview.js") {
+            return true
+        }
+        return norm.contains("__plugin__/") || norm.contains("__plugins__/")
+            || norm.contains("__extended__/") || norm.contains("__wx__/")
+    }
+
+    static func resolveComponentPairs(_ paths: [String], sources: [String?], layer: Layer,
+                                      loadedEntries: Set<String> = []) -> (scripts: [(String, String)], missingPairs: [String]) {
+        guard isComponentPairBatch(paths, layer: layer), paths.count == sources.count else {
+            return ([], paths)
+        }
+        var scripts: [(String, String)] = []
+        var missingPairs: [String] = []
+        var i = 0
+        while i < paths.count {
+            let commonPath = paths[i]
+            let execPath = paths[i + 1]
+            let commonSrc = sources[i].flatMap { $0.contains(where: { !$0.isWhitespace }) ? $0 : nil }
+            let execSrc = sources[i + 1].flatMap { $0.contains(where: { !$0.isWhitespace }) ? $0 : nil }
+
+            if let commonSrc {
+                scripts.append((commonPath, commonSrc))
+            }
+            if let execSrc {
+                scripts.append((execPath, execSrc))
+            }
+            if commonSrc == nil && execSrc == nil {
+                if commonPath.hasSuffix("__COMMON__.common.js") {
+                    let prefix = commonPath.dropLast("__COMMON__.common.js".count)
+                    let root = "/" + prefix.split(separator: "/").filter { $0 != "." }.map { $0 + "/" }.joined()
+                    let entry = layer == .service ? "appservice.app.js" : "webview.app.js"
+                    if !(loadedEntries.contains(root + "common.app.js") && loadedEntries.contains(root + entry)) {
+                        missingPairs.append(execPath)
+                    }
+                } else {
+                    missingPairs.append(execPath)
+                }
+            }
+            i += 2
+        }
+        return (scripts, missingPairs)
+    }
+
     static func resolve(_ paths: [String], sources: [String?], layer: Layer,
                         loadedEntries: Set<String> = []) -> [(String, String)]? {
-        guard (1...256).contains(paths.count), paths.count == sources.count else { return nil }
+        guard (1...2048).contains(paths.count), paths.count == sources.count else { return nil }
         var result: [(String, String)] = []
         var i = 0
         while i < paths.count {
@@ -80,6 +174,10 @@ enum MiniProgramScriptBatch {
                 continue
             }
             if layer == .view && isOptionalPluginViewFrame(path) {
+                i += 1
+                continue
+            }
+            if layer == .service && isOptionalPluginServiceEntry(path) {
                 i += 1
                 continue
             }
@@ -158,6 +256,7 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
     private var contextEntries: [Int: Set<String>] = [:]
     private var failedServiceEntries = Set<String>()
     private var loadedLibraries: [Int: Set<String>] = [:]
+    private var subPackageRoots: [String] = []
 
     private let bufferLock = NSLock()
     private var nativeBuffers: [Int: Data] = [:]
@@ -167,6 +266,7 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
     private var cameraBuffer: JSValue?
     private var activeFrameID: Int?
     private let graphics = MiniProgramWebGL()
+    private var subContextGraphics: [Int: MiniProgramWebGL] = [:]
     private var canvasControl: JSValue?
     private var canvasSinks: [String: @Sendable (MiniProgramCanvasFrame) -> Void] = [:]
     private var deliverTCP: JSValue?
@@ -327,6 +427,7 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                 }
                 self.wxConfigJSON = wxConfigJSON
                 self.subContextLibJS = subContextLibJS
+                self.subPackageRoots = Self.parseSubPackageRoots(from: wxConfigJSON)
 
                 let vm = JSVirtualMachine()!
                 self.vm = vm
@@ -368,6 +469,73 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                 if !self.failedServiceEntries.isDisjoint(with:paths) { continuation.resume(returning:false) }
                 else if self.evaluatedServiceEntries.isSuperset(of:paths) { continuation.resume(returning:true) }
                 else { continuation.resume(returning:nil) }
+            }
+        }
+    }
+
+    private static func parseSubPackageRoots(from wxConfigJSON: String) -> [String] {
+        guard let data = wxConfigJSON.data(using: .utf8),
+              let cfg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return []
+        }
+        let spList = (cfg["subPackages"] as? [[String: Any]]) ?? (cfg["subpackages"] as? [[String: Any]]) ?? []
+        var seen = Set<String>()
+        var roots: [String] = []
+        for item in spList {
+            guard let raw = item["root"] as? String else { continue }
+            let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                roots.append(trimmed)
+            }
+        }
+        return roots.sorted { $0.count > $1.count }
+    }
+
+    private static func canonicalEntryPath(_ name: String) -> String? {
+        guard ["app-service.js", "common.app.js", "appservice.app.js"].contains((name as NSString).lastPathComponent) else {
+            return nil
+        }
+        return "/" + name.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
+    }
+
+    private func ensureSubPackageEntriesLoaded(for paths: [String], context ctxId: Int, target: JSContext) {
+        guard !subPackageRoots.isEmpty else { return }
+        var matchedRoots: [String] = []
+        var seen = Set<String>()
+        for rawPath in paths {
+            var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            while trimmed.hasPrefix("./") { trimmed.removeFirst(2) }
+            while trimmed.hasPrefix("/") { trimmed.removeFirst() }
+            if let root = subPackageRoots.first(where: { trimmed == $0 || trimmed.hasPrefix($0 + "/") }),
+               seen.insert(root).inserted {
+                matchedRoots.append(root)
+            }
+        }
+        for root in matchedRoots {
+            let prefix = "/\(root)/"
+            let loaded = contextEntries[ctxId] ?? []
+            let classic = prefix + "app-service.js"
+            let splitCommon = prefix + "common.app.js"
+            let splitApp = prefix + "appservice.app.js"
+            if loaded.contains(classic) || (loaded.contains(splitCommon) && loaded.contains(splitApp)) {
+                continue
+            }
+            if let commonCode = readPackageTextSync(splitCommon),
+               commonCode.contains(where: { !$0.isWhitespace }),
+               let appCode = readPackageTextSync(splitApp),
+               appCode.contains(where: { !$0.isWhitespace }) {
+                if !loaded.contains(splitCommon) {
+                    let ok = installScript(commonCode, named: splitCommon, in: target)
+                    recordEntry(splitCommon, context: ctxId, success: ok)
+                }
+                if !(contextEntries[ctxId]?.contains(splitApp) ?? false) {
+                    let ok = installScript(appCode, named: splitApp, in: target)
+                    recordEntry(splitApp, context: ctxId, success: ok)
+                }
+            } else if let classicCode = readPackageTextSync(classic),
+                      classicCode.contains(where: { !$0.isWhitespace }) {
+                let ok = installScript(classicCode, named: classic, in: target)
+                recordEntry(classic, context: ctxId, success: ok)
             }
         }
     }
@@ -506,10 +674,20 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
             self.canvasSinks.removeAll()
             self.canvasControl = nil
             self.graphics.shutdown()
+            self.subContextGraphics.values.forEach { $0.shutdown() }
+            self.subContextGraphics.removeAll()
             self.deliverTCP = nil
             self.transportCallbacks.removeAll()
             self.bufferLock.withLock { self.nativeBuffers.removeAll() }
+            for (_, sub) in self.subContexts {
+                sub.exceptionHandler = nil
+                sub.globalObject.deleteProperty("WeixinJSContext")
+                sub.globalObject.deleteProperty("WeixinJSCore")
+            }
             self.subContexts.removeAll()
+            self.mainContext?.exceptionHandler = nil
+            self.mainContext?.globalObject.deleteProperty("WeixinJSContext")
+            self.mainContext?.globalObject.deleteProperty("WeixinJSCore")
             self.mainContext = nil
             self.vm = nil
         }
@@ -822,22 +1000,28 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         let bridge = JSValue(newObjectIn: ctx)!
         bridge.setObject(false, forKeyedSubscript: "async" as NSString)
         bridge.setObject(1, forKeyedSubscript: "mainContextId" as NSString)
+        // Never strongly capture JSValue inside Objective-C blocks attached to that JSValue,
+        // or ARC <-> JSC forms an uncollectable cycle retaining the entire JSVirtualMachine.
+        let weakBridge = JSManagedValue(value: bridge)
 
         let allocFn: @convention(block) (JSValue) -> Int = { [weak self] nameVal in
-            guard let self, !self.tornDown, let vm = self.vm else { return -1 }
+            guard let self, !self.tornDown, let vm = self.vm,
+                  let liveBridge = weakBridge?.value ?? self.mainContext?.objectForKeyedSubscript("WeixinJSContext"),
+                  !liveBridge.isUndefined else { return -1 }
             let id = self.nextContextId
             self.nextContextId += 1
             let sub = JSContext(virtualMachine: vm)!
             let name = nameVal.isString ? (nameVal.toString() ?? "subContext") : "subContext"
             sub.name = "MiniProgram:\(name)#\(id)"
             self.subContexts[id] = sub
-            self.installPolyfills(on: sub, tag: "SUB-\(id)")
-            sub.setObject(bridge, forKeyedSubscript: "WeixinJSContext" as NSString)
+            self.installPolyfills(on: sub, tag: "SUB-\(id)", subContextId: id)
+            sub.setObject(liveBridge, forKeyedSubscript: "WeixinJSContext" as NSString)
             sub.setObject(id, forKeyedSubscript: "WeixinJSContextId" as NSString)
             sub.evaluateScript("globalThis.__wxConfig = \(self.wxConfigJSON);")
             if !self.subContextLibJS.isEmpty {
                 guard self.installScript(self.subContextLibJS, named: "WASubContext.js", in: sub) else {
                     self.subContexts.removeValue(forKey: id)
+                    self.subContextGraphics.removeValue(forKey: id)?.shutdown()
                     return -1
                 }
             }
@@ -861,15 +1045,17 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         }
 
         let allocEmptyFn: @convention(block) (JSValue) -> Int = { [weak self] nameVal in
-            guard let self, !self.tornDown, let vm = self.vm else { return -1 }
+            guard let self, !self.tornDown, let vm = self.vm,
+                  let liveBridge = weakBridge?.value ?? self.mainContext?.objectForKeyedSubscript("WeixinJSContext"),
+                  !liveBridge.isUndefined else { return -1 }
             let id = self.nextContextId
             self.nextContextId += 1
             let sub = JSContext(virtualMachine: vm)!
             let name = nameVal.isString ? (nameVal.toString() ?? "empty") : "empty"
             sub.name = "MiniProgram:\(name)#\(id)"
             self.subContexts[id] = sub
-            self.installPolyfills(on: sub, tag: "SUB-\(id)")
-            sub.setObject(bridge, forKeyedSubscript: "WeixinJSContext" as NSString)
+            self.installPolyfills(on: sub, tag: "SUB-\(id)", subContextId: id)
+            sub.setObject(liveBridge, forKeyedSubscript: "WeixinJSContext" as NSString)
             sub.setObject(id, forKeyedSubscript: "WeixinJSContextId" as NSString)
             sub.evaluateScript("globalThis.__wxConfig = \(self.wxConfigJSON);")
             return id
@@ -879,11 +1065,16 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
             guard let self, !self.tornDown,
                   let target = self.contextFor(id: ctxId),
                   let path = pathVal.toString() else { return 0 }
-            guard let code = self.readPackageTextSync(path), !code.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+            if let canonical = Self.canonicalEntryPath(path),
+               self.contextEntries[ctxId]?.contains(canonical) == true {
+                return 1
+            }
+            guard let code = self.readPackageTextSync(path), code.contains(where: { !$0.isWhitespace }) else {
+                self.onLog?("warn", "[evalFile] missing script: \(path.prefix(160))")
                 self.recordEntry(path, context: ctxId, success: false)
                 return 0
             }
-            let success = self.installScript(code, named:path, in:target)
+            let success = self.installScript(code, named: path, in: target)
             self.recordEntry(path, context: ctxId, success: success)
             return success ? 1 : 0
         }
@@ -896,17 +1087,58 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
                   let paths = (try? JSONSerialization.jsonObject(with: data)) as? [String] else {
                 return 0
             }
-            guard !paths.isEmpty, paths.count <= 256 else { return 0 }
-            // Resolve the complete batch before executing any script.
+            guard !paths.isEmpty, paths.count <= 2048 else { return 0 }
             let sources = paths.map { self.readPackageTextSync($0) }
+            if MiniProgramScriptBatch.isComponentPairBatch(paths, layer: .service) {
+                self.ensureSubPackageEntriesLoaded(for: paths, context: ctxId, target: target)
+                let resolved = MiniProgramScriptBatch.resolveComponentPairs(
+                    paths, sources: sources, layer: .service, loadedEntries: self.contextEntries[ctxId] ?? []
+                )
+                let unexpectedMissing = resolved.missingPairs.filter {
+                    !MiniProgramScriptBatch.isExpectedMissingComponentPair($0)
+                }
+                if !unexpectedMissing.isEmpty {
+                    self.onLog?("warn", "[loadJsFiles] skipped missing components: \(unexpectedMissing.prefix(6).joined(separator: ", "))")
+                }
+                if resolved.scripts.isEmpty && !resolved.missingPairs.isEmpty {
+                    return 0
+                }
+                for (path, code) in resolved.scripts {
+                    if let canonical = Self.canonicalEntryPath(path),
+                       self.contextEntries[ctxId]?.contains(canonical) == true {
+                        continue
+                    }
+                    let success = self.installScript(code, named: path, in: target)
+                    self.recordEntry(path, context: ctxId, success: success)
+                    guard success else { return 0 }
+                }
+                return 1
+            }
+
+            let loadedSet = self.contextEntries[ctxId] ?? []
+            if paths.allSatisfy({ p in
+                if let canonical = Self.canonicalEntryPath(p) {
+                    return loadedSet.contains(canonical)
+                }
+                return false
+            }) {
+                return 1
+            }
+
+            // Resolve the complete batch before executing any script.
             guard let scripts = MiniProgramScriptBatch.resolve(
-                paths, sources: sources, layer: .service, loadedEntries: self.contextEntries[ctxId] ?? []
+                paths, sources: sources, layer: .service, loadedEntries: loadedSet
             ) else {
+                self.onLog?("warn", "[loadJsFiles] batch resolve failed: \(paths.prefix(6).joined(separator: ", "))")
                 paths.forEach { self.recordEntry($0, context: ctxId, success: false) }
                 return 0
             }
             for (path, code) in scripts {
-                let success = self.installScript(code, named:path, in:target)
+                if let canonical = Self.canonicalEntryPath(path),
+                   self.contextEntries[ctxId]?.contains(canonical) == true {
+                    continue
+                }
+                let success = self.installScript(code, named: path, in: target)
                 self.recordEntry(path, context: ctxId, success: success)
                 guard success else { return 0 }
             }
@@ -958,7 +1190,11 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         }
 
         let destroyFn: @convention(block) (Int) -> Int = { [weak self] ctxId in
-            guard let self, ctxId != 1, self.subContexts.removeValue(forKey: ctxId) != nil else { return 0 }
+            guard let self, ctxId != 1, let removed = self.subContexts.removeValue(forKey: ctxId) else { return 0 }
+            removed.exceptionHandler = nil
+            removed.globalObject.deleteProperty("WeixinJSContext")
+            removed.globalObject.deleteProperty("WeixinJSCore")
+            self.subContextGraphics.removeValue(forKey: ctxId)?.shutdown()
             self.loadedLibraries.removeValue(forKey: ctxId)
             self.contextEntries.removeValue(forKey: ctxId)
             return 1
@@ -1004,7 +1240,7 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
         return before == scriptFaults
     }
 
-    private func installPolyfills(on ctx: JSContext, tag: String) {
+    private func installPolyfills(on ctx: JSContext, tag: String, subContextId: Int? = nil) {
         ctx.exceptionHandler = { [weak self] _, exc in
             self?.scriptFaults &+= 1
             self?.reportWorkerFault?()
@@ -1334,8 +1570,18 @@ public final class MiniProgramServiceRuntime: @unchecked Sendable {
             return true
         }
         ctx.setObject(fetchImage,forKeyedSubscript:"__ltFetchImage" as NSString)
+        let ctxGraphics: MiniProgramWebGL
+        if tag == "MAIN" || tag == "WORKER" {
+            ctxGraphics = graphics
+        } else {
+            let subGL = MiniProgramWebGL()
+            if let subContextId {
+                subContextGraphics[subContextId] = subGL
+            }
+            ctxGraphics = subGL
+        }
         let control = MiniProgramOffscreenCanvas.install(in:ctx,read:readPackageDataSync,
-            graphics: tag == "MAIN" || tag == "WORKER" ? graphics : MiniProgramWebGL()) { [weak self] token,image in
+            graphics: ctxGraphics) { [weak self] token,image in
             self?.canvasSinks[token]?(image)
         }
         if tag == "MAIN" { canvasControl = control }

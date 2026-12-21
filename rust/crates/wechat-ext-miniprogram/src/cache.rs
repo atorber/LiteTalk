@@ -27,14 +27,40 @@ struct CachedUserMapping {
     app_id: String,
 }
 
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_APPS: usize = 48;
+pub const DEFAULT_MAX_ATTR_FILES: usize = 256;
+
 #[derive(Debug, Clone)]
 pub struct MiniProgramDiskCache {
     root: PathBuf,
+    max_total_bytes: u64,
+    max_cached_apps: usize,
+    max_attr_files: usize,
 }
 
 impl MiniProgramDiskCache {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self::with_limits(
+            root,
+            DEFAULT_MAX_CACHE_BYTES,
+            DEFAULT_MAX_CACHED_APPS,
+            DEFAULT_MAX_ATTR_FILES,
+        )
+    }
+
+    pub fn with_limits(
+        root: impl Into<PathBuf>,
+        max_total_bytes: u64,
+        max_cached_apps: usize,
+        max_attr_files: usize,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            max_total_bytes: max_total_bytes.max(1),
+            max_cached_apps: max_cached_apps.max(1),
+            max_attr_files: max_attr_files.max(2),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -81,15 +107,20 @@ impl MiniProgramDiskCache {
     /// Load cached `WxaAttr` metadata by `app_id` or `username`.
     pub fn load_attr(&self, app_id: Option<&str>, username: Option<&str>) -> Option<CachedWxaAttr> {
         if let Some(aid) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(attr) = read_json::<CachedWxaAttr>(&self.attr_path(aid)) {
+            let path = self.attr_path(aid);
+            if let Some(attr) = read_json::<CachedWxaAttr>(&path) {
+                touch_modified(&path);
                 return Some(attr);
             }
         }
         if let Some(user) = username.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(mapped) = read_json::<CachedUserMapping>(&self.user_map_path(user)) {
+            let map_path = self.user_map_path(user);
+            if let Some(mapped) = read_json::<CachedUserMapping>(&map_path) {
+                touch_modified(&map_path);
                 if !mapped.app_id.is_empty() {
-                    if let Some(attr) = read_json::<CachedWxaAttr>(&self.attr_path(&mapped.app_id))
-                    {
+                    let attr_path = self.attr_path(&mapped.app_id);
+                    if let Some(attr) = read_json::<CachedWxaAttr>(&attr_path) {
+                        touch_modified(&attr_path);
                         return Some(attr);
                     }
                 }
@@ -111,13 +142,18 @@ impl MiniProgramDiskCache {
             synced_at_ms: now_ms(),
         };
         let bytes = serde_json::to_vec(&record)?;
-        write_atomic(&self.attr_path(&meta.app_id), &bytes)?;
+        let saved_attr_path = self.attr_path(&meta.app_id);
+        write_atomic(&saved_attr_path, &bytes)?;
+        let mut protected_names = vec![saved_attr_path.file_name().unwrap_or_default().to_owned()];
         if !meta.username.trim().is_empty() {
             let map_bytes = serde_json::to_vec(&CachedUserMapping {
                 app_id: meta.app_id.clone(),
             })?;
-            write_atomic(&self.user_map_path(&meta.username), &map_bytes)?;
+            let saved_map_path = self.user_map_path(&meta.username);
+            write_atomic(&saved_map_path, &map_bytes)?;
+            protected_names.push(saved_map_path.file_name().unwrap_or_default().to_owned());
         }
+        let _ = self.enforce_attr_limits(&protected_names);
         Ok(())
     }
 
@@ -126,14 +162,19 @@ impl MiniProgramDiskCache {
     pub(crate) fn game_plugin_bytes(&self, provider: &str, version: u32, limit: usize) -> Option<Vec<u8>> {
         use std::io::Read;
         let path = self.package_file_path(provider, version, Some("__PLUGINCODE__"));
-        let file = fs::File::open(path).ok()?;
+        let file = fs::File::open(&path).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > limit as u64 {
             return None;
         }
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 == meta.len()).then_some(bytes)
+        if bytes.len() as u64 == meta.len() {
+            touch_modified(&path);
+            Some(bytes)
+        } else {
+            None
+        }
     }
 
     /// Load cached `.wxapkg` bytes if present and matching `expected_md5` (when provided).
@@ -148,7 +189,7 @@ impl MiniProgramDiskCache {
             return None;
         }
         let path = self.package_file_path(app_id, app_version, module_name);
-        let bytes = fs::read(&path).ok()?;
+        let bytes = read_file_bounded(&path, crate::wxapkg::MAX_PACKAGE_BYTES + 64)?;
         if bytes.is_empty() {
             let _ = fs::remove_file(&path);
             return None;
@@ -157,10 +198,12 @@ impl MiniProgramDiskCache {
             let _ = fs::remove_file(&path);
             return None;
         }
+        touch_modified(&path);
         Some(bytes)
     }
 
-    /// Save `.wxapkg` bytes atomically and prune old version directories (keeping newest 2).
+    /// Save `.wxapkg` bytes atomically, prune old version directories (keeping newest 2),
+    /// and enforce global disk cache app-count and byte-capacity bounds via LRU eviction.
     pub fn save_package_bytes(
         &self,
         app_id: &str,
@@ -178,6 +221,106 @@ impl MiniProgramDiskCache {
         }
         write_atomic(&path, bytes)?;
         let _ = self.prune_old_versions(app_id, 2);
+        let protected = sanitize_segment(app_id);
+        let _ = self.enforce_package_limits(Some(&protected));
+        Ok(())
+    }
+
+    /// Enforce total cached app count and total `packages/` disk footprint by evicting
+    /// least-recently-used app package directories first (never evicting `protected_app_dir`).
+    pub fn enforce_package_limits(&self, protected_app_dir: Option<&str>) -> Result<()> {
+        let pkg_root = self.root.join("packages");
+        let Ok(entries) = fs::read_dir(&pkg_root) else {
+            return Ok(());
+        };
+        struct AppUsage {
+            name: String,
+            path: PathBuf,
+            bytes: u64,
+            last_touch: SystemTime,
+        }
+        let mut apps: Vec<AppUsage> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let (bytes, latest) = dir_usage_and_latest_mtime(&path);
+            if bytes == 0 {
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(bytes);
+            apps.push(AppUsage {
+                name,
+                path,
+                bytes,
+                last_touch: latest,
+            });
+        }
+
+        if apps.len() <= self.max_cached_apps && total_bytes <= self.max_total_bytes {
+            return Ok(());
+        }
+
+        apps.sort_by_key(|a| a.last_touch);
+        let mut remaining_apps = apps.len();
+        for app in apps {
+            if remaining_apps <= self.max_cached_apps && total_bytes <= self.max_total_bytes {
+                break;
+            }
+            if protected_app_dir == Some(app.name.as_str()) {
+                continue;
+            }
+            if fs::remove_dir_all(&app.path).is_ok() {
+                remaining_apps = remaining_apps.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(app.bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_attr_limits(&self, protected_names: &[std::ffi::OsString]) -> Result<()> {
+        let attrs_dir = self.attrs_dir();
+        let Ok(entries) = fs::read_dir(&attrs_dir) else {
+            return Ok(());
+        };
+        let mut files: Vec<(SystemTime, std::ffi::OsString, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                    return None;
+                }
+                let meta = e.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                Some((mtime, e.file_name(), p))
+            })
+            .collect();
+        if files.len() <= self.max_attr_files {
+            return Ok(());
+        }
+        files.sort_by_key(|(mtime, _, _)| *mtime);
+        let mut remaining = files.len();
+        for (_, fname, path) in files {
+            if remaining <= self.max_attr_files {
+                break;
+            }
+            if protected_names.iter().any(|p| p == &fname) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                remaining = remaining.saturating_sub(1);
+            }
+        }
         Ok(())
     }
 
@@ -256,23 +399,40 @@ impl MiniProgramDiskCache {
 
     /// Compute total cached bytes on disk across `packages/` and `attrs/`.
     pub fn total_size_bytes(&self) -> u64 {
-        fn dir_size(path: &Path) -> u64 {
-            let Ok(entries) = fs::read_dir(path) else {
-                return 0;
-            };
-            entries
-                .flatten()
-                .map(|e| {
-                    let p = e.path();
-                    if p.is_dir() {
-                        dir_size(&p)
-                    } else {
-                        e.metadata().map(|m| m.len()).unwrap_or(0)
-                    }
-                })
-                .sum()
+        dir_usage_and_latest_mtime(&self.root.join("packages")).0
+            + dir_usage_and_latest_mtime(&self.attrs_dir()).0
+    }
+}
+
+fn dir_usage_and_latest_mtime(path: &Path) -> (u64, SystemTime) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return (0, UNIX_EPOCH);
+    };
+    let mut bytes: u64 = 0;
+    let mut latest = UNIX_EPOCH;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let (sub_bytes, sub_latest) = dir_usage_and_latest_mtime(&p);
+            bytes = bytes.saturating_add(sub_bytes);
+            if sub_latest > latest {
+                latest = sub_latest;
+            }
+        } else if let Ok(meta) = entry.metadata() {
+            bytes = bytes.saturating_add(meta.len());
+            if let Ok(mtime) = meta.modified() {
+                if mtime > latest {
+                    latest = mtime;
+                }
+            }
         }
-        dir_size(&self.root.join("packages")) + dir_size(&self.attrs_dir())
+    }
+    (bytes, latest)
+}
+
+fn touch_modified(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
     }
 }
 
@@ -292,8 +452,22 @@ fn sanitize_segment(raw: &str) -> String {
     }
 }
 
+const MAX_CACHE_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= max_bytes).then_some(bytes)
+}
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = read_file_bounded(path, MAX_CACHE_JSON_BYTES)?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -309,8 +483,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         std::process::id(),
         nanos
     ));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

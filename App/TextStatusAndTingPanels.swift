@@ -1312,6 +1312,8 @@ enum TingSleepTimerOption: Equatable, Hashable, Identifiable {
 @MainActor
 final class TingOfflineCacheManager: ObservableObject {
     static let shared = TingOfflineCacheManager()
+    static let maxCacheBytes: Int64 = 512 * 1024 * 1024
+    static let maxCachedTracks: Int = 200
 
     struct CachedTrackEntry: Codable, Identifiable, Equatable {
         var id: String { listenId }
@@ -1429,6 +1431,7 @@ final class TingOfflineCacheManager: ObservableObject {
                 ),
                 at: 0
             )
+            enforceCacheQuota(preserving: track.listenId)
             saveIndex()
             statusNotice = AppLanguage.text("已离线缓存：\(track.title)")
         } catch {
@@ -1454,6 +1457,20 @@ final class TingOfflineCacheManager: ObservableObject {
         saveIndex()
     }
 
+    private func enforceCacheQuota(preserving protectedId: String? = nil) {
+        while entries.count > Self.maxCachedTracks || totalCachedBytes > Self.maxCacheBytes {
+            guard let victimIndex = entries.enumerated()
+                .filter({ $0.element.listenId != protectedId })
+                .min(by: { $0.element.cachedAt < $1.element.cachedAt })?
+                .offset else {
+                break
+            }
+            let victim = entries.remove(at: victimIndex)
+            let fileURL = cacheDirectory.appendingPathComponent(victim.fileName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
     private func loadIndex() {
         guard let data = try? Data(contentsOf: indexURL),
               let decoded = try? JSONDecoder().decode([CachedTrackEntry].self, from: data) else {
@@ -1461,6 +1478,17 @@ final class TingOfflineCacheManager: ObservableObject {
         }
         entries = decoded.filter {
             FileManager.default.fileExists(atPath: cacheDirectory.appendingPathComponent($0.fileName).path)
+        }
+        let beforeCount = entries.count
+        enforceCacheQuota()
+        let validFiles = Set(entries.map(\.fileName)).union(["index.json"])
+        if let diskItems = try? FileManager.default.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil) {
+            for item in diskItems where !validFiles.contains(item.lastPathComponent) {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+        if entries.count != beforeCount {
+            saveIndex()
         }
     }
 
@@ -1543,6 +1571,8 @@ final class TingAudioPlayerController: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var sleepTimerTask: Task<Void, Never>?
     private var playRequestToken = UUID()
+    private weak var activeWorkspace: NativeWorkspace?
+    private var activeAccount: String?
 
     init() {
         let saved = UserDefaults.standard.stringArray(forKey: Self.starredDefaultsKey) ?? []
@@ -1652,7 +1682,21 @@ final class TingAudioPlayerController: ObservableObject {
         startPlayback(for: track, workspace: workspace)
     }
 
+    private func bindWorkspace(_ workspace: NativeWorkspace?) {
+        guard let workspace else { return }
+        if let activeAccount, activeAccount != workspace.account {
+            likedListenIds.removeAll()
+            playlistListenIds.removeAll()
+            userConfig = nil
+            syncItems.removeAll()
+            syncBufferBase64 = nil
+        }
+        activeWorkspace = workspace
+        activeAccount = workspace.account
+    }
+
     private func startPlayback(for track: TingTrackPayload, workspace: NativeWorkspace?) {
+        bindWorkspace(workspace)
         let token = UUID()
         playRequestToken = token
         cleanupPlayerOnly()
@@ -1667,7 +1711,7 @@ final class TingAudioPlayerController: ObservableObject {
         tryWording = nil
         isResolvingUrl = true
 
-        Task { [weak self] in
+        Task { [weak self, weak workspace] in
             guard let self else { return }
             let cachedURL = TingOfflineCacheManager.shared.localFileURL(for: track.listenId)
             var resolvedUrlStr: String? = cachedURL?.absoluteString
@@ -1716,7 +1760,9 @@ final class TingAudioPlayerController: ObservableObject {
                 lyricText = tts
                 lyricLines = parseTingLyrics(tts)
             } else {
-                Task { await loadLyrics(for: track, token: token, workspace: workspace) }
+                Task { [weak self, weak workspace] in
+                    await self?.loadLyrics(for: track, token: token, workspace: workspace)
+                }
             }
 
             let playbackURL = cachedURL ?? resolvedUrlStr.flatMap(URL.init(string:))
@@ -1754,9 +1800,11 @@ final class TingAudioPlayerController: ObservableObject {
                 forName: .AVPlayerItemDidPlayToEndTime,
                 object: item,
                 queue: .main
-            ) { [weak self] _ in
+            ) { [weak self, weak workspace] _ in
                 guard let self else { return }
-                Task { @MainActor in
+                Task { @MainActor [weak self, weak workspace] in
+                    guard let self else { return }
+                    let ws = workspace ?? self.activeWorkspace
                     if self.sleepTimerOption == .endOfTrack {
                         self.sleepTimerOption = .off
                         self.sleepRemainingSeconds = 0
@@ -1764,13 +1812,13 @@ final class TingAudioPlayerController: ObservableObject {
                         self.isPlaying = false
                         self.statusNotice = AppLanguage.text("播完当前曲目，已自动暂停")
                     } else if self.playMode == .singleLoop, let current = self.currentTrack {
-                        self.startPlayback(for: current, workspace: workspace)
+                        self.startPlayback(for: current, workspace: ws)
                     } else if self.playMode == .sequence,
                               self.autoPlayRecommend,
                               self.currentIndex + 1 >= self.queue.count {
-                        await self.fetchRecommendedNextAndPlay(workspace: workspace)
+                        await self.fetchRecommendedNextAndPlay(workspace: ws)
                     } else {
-                        self.playNext(workspace: workspace)
+                        self.playNext(workspace: ws)
                     }
                 }
             }
@@ -1881,6 +1929,7 @@ final class TingAudioPlayerController: ObservableObject {
 
     func syncFromServer(workspace: NativeWorkspace?) async {
         guard let workspace, workspace.phase == .connected else { return }
+        bindWorkspace(workspace)
         var params: [String: Any] = ["op": "sync"]
         if let syncBufferBase64, !syncBufferBase64.isEmpty {
             params["session_buffer_base64"] = syncBufferBase64
@@ -1898,6 +1947,7 @@ final class TingAudioPlayerController: ObservableObject {
 
     func loadUserConfig(workspace: NativeWorkspace?) async {
         guard let workspace, workspace.phase == .connected else { return }
+        bindWorkspace(workspace)
         if case .success(let reply) = await workspace.callMobileFeature("ting_action", params: ["op": "get_user_config"]),
            let cfg = reply.ting?.userConfig {
             userConfig = cfg
@@ -1905,6 +1955,7 @@ final class TingAudioPlayerController: ObservableObject {
     }
 
     func saveUserConfig(_ cfg: TingUserConfigPayload, workspace: NativeWorkspace?) async {
+        bindWorkspace(workspace)
         userConfig = cfg
         guard let workspace, workspace.phase == .connected else { return }
         let dict: [String: Any] = [
@@ -1956,6 +2007,7 @@ final class TingAudioPlayerController: ObservableObject {
 
     func toggleLike(track: TingTrackPayload, workspace: NativeWorkspace?) async {
         guard let workspace, workspace.phase == .connected, !track.listenId.isEmpty else { return }
+        bindWorkspace(workspace)
         let currentlyLiked = likedListenIds.contains(track.listenId) || (track.isLiked == true)
         let cancel = currentlyLiked
         switch await workspace.callMobileFeature("ting_action", params: [
@@ -1976,6 +2028,7 @@ final class TingAudioPlayerController: ObservableObject {
 
     func addToLaterPlaylist(track: TingTrackPayload, workspace: NativeWorkspace?) async {
         guard let workspace, workspace.phase == .connected, !track.listenId.isEmpty else { return }
+        bindWorkspace(workspace)
         let added = playlistListenIds.contains(track.listenId)
         var params: [String: Any] = [
             "op": "modify_listen_later",
@@ -2004,6 +2057,34 @@ final class TingAudioPlayerController: ObservableObject {
 
     func isLiked(_ track: TingTrackPayload) -> Bool {
         likedListenIds.contains(track.listenId) || (track.isLiked == true && !likedListenIds.contains("__unliked_\(track.listenId)"))
+    }
+
+    func handleWorkspaceRetired(_ workspace: NativeWorkspace) {
+        let matchesInstance = (activeWorkspace === workspace)
+        let matchesAccount = (activeAccount != nil && activeAccount == workspace.account)
+        guard matchesInstance || matchesAccount else { return }
+        stopAndCleanup()
+        activeWorkspace = nil
+        activeAccount = nil
+        currentTrack = nil
+        queue.removeAll()
+        currentIndex = 0
+        currentTime = 0
+        duration = 0
+        lyricText = nil
+        lyricLines.removeAll()
+        translateLyricText = nil
+        translateLyricLines.removeAll()
+        statusNotice = nil
+        tryWording = nil
+        likedListenIds.removeAll()
+        playlistListenIds.removeAll()
+        userConfig = nil
+        syncItems.removeAll()
+        syncBufferBase64 = nil
+        lastResolvedAudioURL = nil
+        isResolvingUrl = false
+        showFullPlayer = false
     }
 
     func stopAndCleanup() {
@@ -3248,7 +3329,12 @@ struct TingAlbumPickerSheet: View {
         switch res {
         case .success:
             message = AppLanguage.text("已添加到「\(album.title)」")
-            try? await Task.sleep(for: .milliseconds(700))
+            do {
+                try await Task.sleep(for: .milliseconds(700))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
             dismiss()
         case .failure(let err):
             message = err.message
@@ -5395,8 +5481,15 @@ private final class RingBackAuditionPlayer: ObservableObject {
     @Published var loadingKey: String?
     @Published var errorText: String?
 
-    private var player: AVPlayer?
-    private var endObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var player: AVPlayer?
+    nonisolated(unsafe) private var endObserver: NSObjectProtocol?
+
+    deinit {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        player?.pause()
+    }
 
     func key(for item: RingBackItemPayload, prefix: String) -> String {
         "\(prefix)-\(item.ringType)-\(item.ringId)-\(item.seq ?? 0)"
@@ -5890,7 +5983,12 @@ struct RingBackHubPanel: View {
                         let name = friendDisplayName(for: selectedChat.id)
                         Task { @MainActor in
                             activeSheet = nil
-                            try? await Task.sleep(for: .milliseconds(150))
+                            do {
+                                try await Task.sleep(for: .milliseconds(150))
+                            } catch {
+                                return
+                            }
+                            guard !Task.isCancelled else { return }
                             activeSheet = .picker(targetUsername: selectedChat.id, displayName: name)
                         }
                     }
