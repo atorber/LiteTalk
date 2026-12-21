@@ -639,6 +639,37 @@ private final class HearingAidAudioBridge: @unchecked Sendable {
     var recognitionTask: SFSpeechRecognitionTask?
     let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
     let synthesizer = AVSpeechSynthesizer()
+    var hasInputTap = false
+    var audioSessionActive = false
+
+    func teardownImmediately() {
+        var touchedSession = audioSessionActive
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+            touchedSession = true
+        }
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            touchedSession = true
+        }
+        if hasInputTap {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            hasInputTap = false
+            touchedSession = true
+        }
+        if let request = recognitionRequest {
+            request.endAudio()
+            recognitionRequest = nil
+        }
+        if let task = recognitionTask {
+            task.cancel()
+            recognitionTask = nil
+        }
+        audioSessionActive = false
+        if touchedSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
 }
 
 @MainActor
@@ -651,9 +682,13 @@ final class HearingAidController {
     var statusNotice: String?
     var permissionDenied = false
 
-    private let bridge = HearingAidAudioBridge()
+    nonisolated private let bridge = HearingAidAudioBridge()
     @ObservationIgnored private var isStarting = false
     @ObservationIgnored private var sessionToken = UUID()
+
+    deinit {
+        bridge.teardownImmediately()
+    }
 
     func toggleListening() {
         if isListening || isStarting {
@@ -707,6 +742,7 @@ final class HearingAidController {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            bridge.audioSessionActive = true
 
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
@@ -722,7 +758,10 @@ final class HearingAidController {
                 teardownAudioPipeline(deactivateSession: true)
                 return
             }
-            inputNode.removeTap(onBus: 0)
+            if bridge.hasInputTap {
+                inputNode.removeTap(onBus: 0)
+                bridge.hasInputTap = false
+            }
             inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self, weak request] buffer, _ in
                 request?.append(buffer)
                 guard let channelData = buffer.floatChannelData?[0] else { return }
@@ -743,6 +782,7 @@ final class HearingAidController {
                 }
             }
 
+            bridge.hasInputTap = true
             bridge.audioEngine.prepare()
             try bridge.audioEngine.start()
             isListening = true
@@ -770,11 +810,14 @@ final class HearingAidController {
         }
     }
 
-    private func teardownAudioPipeline(deactivateSession: Bool) {
+    private func teardownAudioPipeline(deactivateSession: Bool, forceDeactivateSession: Bool = false) {
         if bridge.audioEngine.isRunning {
             bridge.audioEngine.stop()
         }
-        bridge.audioEngine.inputNode.removeTap(onBus: 0)
+        if bridge.hasInputTap {
+            bridge.audioEngine.inputNode.removeTap(onBus: 0)
+            bridge.hasInputTap = false
+        }
         bridge.recognitionRequest?.endAudio()
         bridge.recognitionRequest = nil
         bridge.recognitionTask?.cancel()
@@ -782,7 +825,8 @@ final class HearingAidController {
         isListening = false
         levelNormalized = 0
         levelDecibels = -60
-        if deactivateSession && !bridge.synthesizer.isSpeaking {
+        if deactivateSession && (forceDeactivateSession || !bridge.synthesizer.isSpeaking) && bridge.audioSessionActive {
+            bridge.audioSessionActive = false
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
@@ -793,13 +837,23 @@ final class HearingAidController {
         teardownAudioPipeline(deactivateSession: true)
     }
 
+    func stopSpeaking() {
+        if bridge.synthesizer.isSpeaking {
+            bridge.synthesizer.stopSpeaking(at: .immediate)
+        }
+        if !isListening && !isStarting && bridge.audioSessionActive {
+            bridge.audioSessionActive = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
     func stopAll() {
         sessionToken = UUID()
         isStarting = false
         if bridge.synthesizer.isSpeaking {
             bridge.synthesizer.stopSpeaking(at: .immediate)
         }
-        teardownAudioPipeline(deactivateSession: true)
+        teardownAudioPipeline(deactivateSession: true, forceDeactivateSession: true)
     }
 
     func speak(_ text: String, rate: Float = AVSpeechUtteranceDefaultSpeechRate) {
@@ -808,7 +862,9 @@ final class HearingAidController {
         if isListening || isStarting { stopListening() }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [.defaultToSpeaker])
-        try? session.setActive(true)
+        if (try? session.setActive(true)) != nil {
+            bridge.audioSessionActive = true
+        }
         if bridge.synthesizer.isSpeaking {
             bridge.synthesizer.stopSpeaking(at: .immediate)
         }
@@ -871,8 +927,14 @@ struct HearingAidAssistantSheet: View {
                     }
                 }
             }
-            .onDisappear { controller.stopAll() }
-            .fullScreenCover(isPresented: $showFullScreenCard) {
+            .onDisappear {
+                if !showFullScreenCard {
+                    controller.stopAll()
+                }
+            }
+            .fullScreenCover(isPresented: $showFullScreenCard, onDismiss: {
+                controller.stopSpeaking()
+            }) {
                 FullScreenCommunicationCard(text: cardText) {
                     controller.speak(cardText, rate: speechRate)
                 }

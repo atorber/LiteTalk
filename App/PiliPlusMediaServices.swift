@@ -1091,6 +1091,7 @@ final class PiliDownloadManager {
 
     private(set) var tasks: [PiliDownloadTask] = []
     private var activeJobs: [String: Task<Void, Never>] = [:]
+    private var activeJobTokens: [String: UUID] = [:]
     private let baseDir: URL
     private let indexURL: URL
 
@@ -1165,6 +1166,82 @@ final class PiliDownloadManager {
         }
     }
 
+    private final class DownloadJobCancelBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: Task<Void, Never>?
+        private var cancelled = false
+
+        func bind(_ newTask: Task<Void, Never>) {
+            let shouldCancelNow: Bool = lock.withLock {
+                task = newTask
+                return cancelled
+            }
+            if shouldCancelNow {
+                newTask.cancel()
+            }
+        }
+
+        func cancel() {
+            let current: Task<Void, Never>? = lock.withLock {
+                cancelled = true
+                return task
+            }
+            current?.cancel()
+        }
+    }
+
+    private final class DownloadBackgroundTaskGuard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var identifier: UIBackgroundTaskIdentifier = .invalid
+        private var ended = false
+        private var expired = false
+
+        var didExpire: Bool {
+            lock.withLock { expired }
+        }
+
+        func start(name: String, onExpire: @escaping @Sendable () -> Void) {
+            let assigned = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+                self?.markExpired()
+                onExpire()
+                self?.end()
+            }
+            let shouldEndImmediately: Bool = lock.withLock {
+                if ended {
+                    return assigned != .invalid
+                }
+                identifier = assigned
+                return false
+            }
+            if shouldEndImmediately {
+                UIApplication.shared.endBackgroundTask(assigned)
+            }
+        }
+
+        private func markExpired() {
+            lock.withLock {
+                expired = true
+            }
+        }
+
+        func end() {
+            let toEnd: UIBackgroundTaskIdentifier = lock.withLock {
+                guard !ended else { return .invalid }
+                ended = true
+                let old = identifier
+                identifier = .invalid
+                return old
+            }
+            if toEnd != .invalid {
+                UIApplication.shared.endBackgroundTask(toEnd)
+            }
+        }
+
+        deinit {
+            end()
+        }
+    }
+
     private func startDownloadJob(for initialItem: PiliDownloadTask) {
         var taskItem = initialItem
         let id = taskItem.id
@@ -1172,16 +1249,22 @@ final class PiliDownloadManager {
         let targetCid = taskItem.cid
         let preferredCDN = PiliPlusSettingsStore.shared.snapshot.preferredCDN
         let audioIgnoreCDN = PiliPlusSettingsStore.shared.snapshot.audioIgnoreCDN
+        let cancelBox = DownloadJobCancelBox()
+        let jobToken = UUID()
 
-        activeJobs[id] = Task { [weak self] in
+        let job = Task { [weak self] in
             guard let self else { return }
-            let bgID = UIApplication.shared.beginBackgroundTask(withName: "PiliDownload_\(id)")
+            let bgGuard = DownloadBackgroundTaskGuard()
+            bgGuard.start(name: "PiliDownload_\(id)") {
+                cancelBox.cancel()
+            }
             defer {
-                if bgID != .invalid { UIApplication.shared.endBackgroundTask(bgID) }
+                bgGuard.end()
             }
             taskItem.status = .downloading
             self.upsert(taskItem)
             do {
+                try Task.checkCancellation()
                 let dirName = id
                 let itemDir = self.baseDir.appendingPathComponent(dirName, isDirectory: true)
                 try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
@@ -1224,7 +1307,7 @@ final class PiliDownloadManager {
                 self.upsert(taskItem)
                 PiliLogStore.shared.log(.info, category: "Download", "缓存完成: \(taskItem.title)")
             } catch {
-                if Task.isCancelled {
+                if Task.isCancelled || bgGuard.didExpire {
                     taskItem.status = .paused
                 } else {
                     taskItem.status = .failed
@@ -1233,14 +1316,23 @@ final class PiliDownloadManager {
                 }
                 self.upsert(taskItem)
             }
-            self.activeJobs.removeValue(forKey: id)
-            self.scheduleNextQueuedDownload()
+            if self.activeJobTokens[id] == jobToken {
+                self.activeJobTokens.removeValue(forKey: id)
+                self.activeJobs.removeValue(forKey: id)
+            }
+            if !bgGuard.didExpire {
+                self.scheduleNextQueuedDownload()
+            }
         }
+        cancelBox.bind(job)
+        activeJobTokens[id] = jobToken
+        activeJobs[id] = job
     }
 
     func pauseOrCancel(id: String) {
         activeJobs[id]?.cancel()
         activeJobs.removeValue(forKey: id)
+        activeJobTokens.removeValue(forKey: id)
         if var item = tasks.first(where: { $0.id == id }) {
             item.status = .paused
             upsert(item)
@@ -1300,6 +1392,7 @@ final class PiliDownloadManager {
     func deleteTask(id: String) {
         activeJobs[id]?.cancel()
         activeJobs.removeValue(forKey: id)
+        activeJobTokens.removeValue(forKey: id)
         tasks.removeAll { $0.id == id }
         let dir = baseDir.appendingPathComponent(id, isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
@@ -1309,6 +1402,7 @@ final class PiliDownloadManager {
     func clearAll() {
         for job in activeJobs.values { job.cancel() }
         activeJobs.removeAll()
+        activeJobTokens.removeAll()
         tasks.removeAll()
         try? FileManager.default.removeItem(at: baseDir)
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)

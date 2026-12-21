@@ -125,7 +125,7 @@ final class CallCaptureConverter: @unchecked Sendable {
 
     private let converter: AVAudioConverter
     private let output: AVAudioPCMBuffer
-    private let frame = UnsafeMutablePointer<Int16>.allocate(capacity: CallAudioPort.frameSamples)
+    private let frame: UnsafeMutablePointer<Int16>
     private var generation: UInt32 = 0
     private var pending = 0
 
@@ -140,6 +140,7 @@ final class CallCaptureConverter: @unchecked Sendable {
         converter.primeMethod = .none
         self.converter = converter
         output = buffer
+        frame = UnsafeMutablePointer<Int16>.allocate(capacity: CallAudioPort.frameSamples)
     }
 
     deinit { frame.deallocate() }
