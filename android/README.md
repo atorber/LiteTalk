@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only), M21 Moments share links and forwarded record entries (host tests only), M22 Moments media browsing (grid, viewer, album save; host tests only), M23 dev2ios surfaces: five workspace tabs, Discover and Me, PiliPlus, official accounts, profile, QR scanner, search and mini programs (host tests only), M24 mentions, Markdown/LaTeX, paste composer, Moments retention, media cache, local favorites, video calls, text status, card wallet, emoji store, services, radar / group directory, chat migration, translation, TopStory and location (host tests only)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only), M21 Moments share links and forwarded record entries (host tests only), M22 Moments media browsing (grid, viewer, album save; host tests only), M23 dev2ios surfaces: five workspace tabs, Discover and Me, PiliPlus, official accounts, profile, QR scanner, search and mini programs (host tests only), M24 mentions, Markdown/LaTeX, paste composer, Moments retention, media cache, local favorites, video calls, text status, card wallet, emoji store, services, radar / group directory, chat migration, translation, TopStory and location (host tests only), M25 Channels video download, verification and playback (host tests only)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -155,7 +155,7 @@ Compiled-only suites added since (not counted in the 397):
 | PrivateThreadDestructionTest | 2 |
 | payments/PaymentRequestsTest | 20 |
 
-Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests; M20 (2026-12-21): "test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest" ; M21 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest" — 6 and "test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest" — 9 tests; M22 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentsMediaTest" — 11 tests; M23 (2026-12-21): official 8 files / 133 tests, piliplus 7 / 78, profile 2 / 67, miniprogram 4 / 76, scanner 3 / 24, search 3 / 29 and "test/java/dev/agentwechat/litetalk/workspace/QrResultRoutingTest" — 4 tests; M24 (2026-12-21): richtext 3 / 119, translate 4 / 93, status 4 / 87, composer 5 / 73, topstory 6 / 61, migration 4 / 61, location 3 / 56, emojistore 5 / 52, wallet 3 / 47, mentions 5 / 45, mediacache 2 / 43, radar 2 / 40, services 6 / 40, calls/video 5 / 37, favorites/local 3 / 18 and "test/java/dev/agentwechat/litetalk/moments/MomentsRetentionTest" — 15 tests.
+Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests; M20 (2026-12-21): "test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest" ; M21 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest" — 6 and "test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest" — 9 tests; M22 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentsMediaTest" — 11 tests; M23 (2026-12-21): official 8 files / 133 tests, piliplus 7 / 78, profile 2 / 67, miniprogram 4 / 76, scanner 3 / 24, search 3 / 29 and "test/java/dev/agentwechat/litetalk/workspace/QrResultRoutingTest" — 4 tests; M24 (2026-12-21): richtext 3 / 119, translate 4 / 93, status 4 / 87, composer 5 / 73, topstory 6 / 61, migration 4 / 61, location 3 / 56, emojistore 5 / 52, wallet 3 / 47, mentions 5 / 45, mediacache 2 / 43, radar 2 / 40, services 6 / 40, calls/video 5 / 37, favorites/local 3 / 18 and "test/java/dev/agentwechat/litetalk/moments/MomentsRetentionTest" — 15 tests. M25 (2026-12-21): "test/java/dev/agentwechat/litetalk/channels/ChannelsPlaybackTest" — 7 tests.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -1099,6 +1099,46 @@ local import, on-device OCR / speech recognition, PiliPlus write actions, the
 mini-program runtime, WeRun HealthKit-style step sources and several smaller
 sub-panels listed in PARITY section 35.
 
+## M25 — video playback: Channels video download, digest verification and in-app playback (host tests only)
+
+Closes the last open row in PARITY (M02) at request/UI level. No device was
+attached for this milestone; host tests and compile only.
+
+- `channels/ChannelsPlayback` — pure model for a Channels video card:
+  `source` / `sourceForRow` read `attachedLink.kind == "channels"` +
+  `channelsPacket` (<= 32 KiB base64; `local-` server ids rejected), `control`
+  builds `{thread, server_id, packet}` for `xm_session_fetch_channels_into`,
+  `receipt` accepts only `verifiedFile` with 1..512 MiB and a 64-hex sha256,
+  and `errorCode` / `messageFor` map Rust failures to UI wording.
+- `channels/ChannelsPlaybackReader` — downloads through the new JNI bridge
+  (`media_bridge.c` `fetchChannelsInto`, `MediaNative.fetchChannelsInto`,
+  `RustSession.fetchChannelsInto`) into a private 0600 temp file, verifies the
+  length and sha256, allows one download at a time, and deletes the file on
+  `close()`.
+- `channels/ChannelsPlaybackPanel` — download, verify, then `VideoView` with
+  play/pause, retry on failure, 「保存到文件」 via `CreateDocument`, and notes
+  that the temporary file is removed when the page is left.
+- Wiring: `MessageContent` shows 「播放视频号视频」 on a `channels` link card;
+  `ChatScreen` hosts `ChannelsPlaybackPanel` full screen via
+  `channelsTransport`; `InboxScreen` passes
+  `controller.channelsPlaybackTransport()`; `InboxController.readChannelsVideo`
+  takes the current foreground lease and calls the reader.
+
+Tests: host-only `test/java/dev/agentwechat/litetalk/channels/ChannelsPlaybackTest`
+— 7 tests. `:app:testDebugUnitTest` -> 102 files, 1395 tests, 0 failures;
+`:app:compileDebugKotlin`, `:app:compileDebugUnitTestKotlin` and
+`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL;
+`i18n_translations.py --check` passes (3123 entries; +22 keys for this
+section); `check_feature_action_bindings.py` unchanged (21 with account, 37
+without generation); `git diff --check` clean. Nothing here was run on a
+device.
+
+Still open: Channels cover artwork, streaming preview (the file must finish
+downloading first), background playback and a persistent cache for ordinary
+chat video; Ting, contact labels, chat-migration local import, on-device OCR /
+speech recognition, PiliPlus write actions, the mini-program runtime, WeRun
+step sources and the remaining sub-panels listed in PARITY section 36.
+
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -1199,6 +1239,8 @@ sub-panels listed in PARITY section 35.
     request/UI level without a device run; cameras, MediaCodec, pip, network and
     writes are unverified on hardware, and Channels / Ting / contact labels /
     on-device OCR and speech remain open.
+25. **M25 - Channels video playback (download, digest verification, in-app VideoView, save to file; host tests only):** `channels/ChannelsPlayback`, `channels/ChannelsPlaybackReader`, `channels/ChannelsPlaybackPanel`, JNI `fetchChannelsInto`, the `ChatScreen` / `MessageContent` entry. Remaining: cover artwork, streaming preview, background playback and a persistent cache for ordinary chat video.
+
 ## Feasibility background
 
 `docs/android/FEASIBILITY.md` holds the pre-change assessment: which parts are
