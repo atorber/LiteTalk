@@ -27,6 +27,8 @@ extern size_t xm_demo_voice(uint8_t *output, size_t capacity);
 extern size_t xm_builtin_sticker(uint8_t index, uint8_t *output, size_t capacity);
 extern size_t xm_preview_picture(const uint8_t *input, size_t input_len,
                                  uint8_t *output, size_t capacity);
+extern size_t xm_contact_search_initials(const uint8_t *input, size_t len,
+                                         uint8_t *output, size_t capacity);
 
 typedef struct XMNativeSession XMNativeSession;
 typedef struct { const uint8_t *bytes; size_t len; } XMNativeReply;
@@ -566,6 +568,26 @@ XM_JNI(jstring, buildTarget)(JNIEnv *env, jclass clazz) {
   const char *abi = "unknown";
 #endif
   return (*env)->NewStringUTF(env, abi);
+}
+
+/// Compact Chinese pinyin initials (via Rust `xm_contact_search_initials`), stripping the leading bucket byte.
+XM_JNI(jstring, contactSearchInitials)(JNIEnv *env, jclass clazz, jstring input) {
+  (void)clazz;
+  if (input == NULL) return NULL;
+  const char *utf8 = (*env)->GetStringUTFChars(env, input, NULL);
+  if (utf8 == NULL) return NULL;
+  size_t len = strlen(utf8);
+  jstring out = NULL;
+  if (len > 0 && len <= 512) {
+    uint8_t buf[520];
+    size_t need = xm_contact_search_initials((const uint8_t *)utf8, len, buf, sizeof(buf) - 1);
+    if (need > 1 && need < sizeof(buf)) {
+      buf[need] = '\0';
+      out = (*env)->NewStringUTF(env, (const char *)(buf + 1));
+    }
+  }
+  (*env)->ReleaseStringUTFChars(env, input, utf8);
+  return out;
 }
 // ------------------------------------------------- vault wrappers (testing)
 

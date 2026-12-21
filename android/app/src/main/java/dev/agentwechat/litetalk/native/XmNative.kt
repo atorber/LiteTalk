@@ -48,6 +48,10 @@ object XmNative {
     @JvmStatic
     external fun previewPicture(input: ByteArray): ByteArray?
 
+    /** Compact Chinese pinyin initials for contact search (backed by Rust `xm_contact_search_initials`). */
+    @JvmStatic
+    external fun contactSearchInitials(input: String): String?
+
     /**
      * Vault bridge views used by the instrumented test: same hooks the Rust
      * core calls (xm_vault_*), exposed so the Keystore path can be verified

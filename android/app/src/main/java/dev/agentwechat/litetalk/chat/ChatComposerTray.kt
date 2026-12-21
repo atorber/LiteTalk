@@ -7,6 +7,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +26,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -35,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,8 +49,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.native.UploadPushNative
@@ -59,6 +68,8 @@ import dev.agentwechat.litetalk.pyui.PyPrimaryButton
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.pyui.accentContentColor
+import dev.agentwechat.litetalk.pyui.tokenWhite
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -99,39 +110,60 @@ internal fun ChatComposerTray(
 
     var busyLabel by remember { mutableStateOf<String?>(null) }
     var keepOriginalImage by remember { mutableStateOf(false) }
+    var keepOriginalVideo by remember { mutableStateOf(false) }
+    var saveStickerToCloud by remember { mutableStateOf(false) }
     var showLinkDialog by remember { mutableStateOf(false) }
     var showMusicDialog by remember { mutableStateOf(false) }
     var showContactCardDialog by remember { mutableStateOf(false) }
     var showGroupNoteDialog by remember { mutableStateOf(false) }
     var showPatDialog by remember { mutableStateOf(false) }
 
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        val picked = uris.take(9)
         scope.launch {
-            busyLabel = if (keepOriginalImage) "正在发送原图…" else "正在发送图片…"
+            var sentCount = 0
+            var lastNotice = ""
             try {
-                val prepared = ChatMediaPreparer.prepareImage(context, uri, keepOriginalImage)
-                if (prepared == null) {
-                    onNotice("无法读取所选图片。")
-                } else {
-                    val reply = if (keepOriginalImage && prepared.originalTempFile != null && prepared.originalSha256 != null) {
-                        try {
-                            richHost.sendOriginalPicture(
-                                threadID,
-                                prepared.jpeg,
-                                prepared.originalTempFile,
-                                prepared.originalByteCount,
-                                prepared.originalSha256,
-                                pendingQuote,
-                            )
-                        } finally {
-                            prepared.originalTempFile.delete()
-                        }
+                picked.forEachIndexed { idx, uri ->
+                    val prefix = if (keepOriginalImage) "原图" else "图片"
+                    busyLabel = if (picked.size == 1) {
+                        "正在发送$prefix…"
                     } else {
-                        richHost.sendPicture(threadID, prepared.jpeg, pendingQuote)
+                        "正在发送$prefix (${idx + 1}/${picked.size})…"
                     }
-                    onClearQuote()
-                    onNotice(describeUploadReply(reply, "图片"))
+                    val prepared = ChatMediaPreparer.prepareImage(context, uri, keepOriginalImage)
+                    if (prepared == null) {
+                        lastNotice = "无法读取第 ${idx + 1} 张图片。"
+                    } else {
+                        val quoteForThis = if (idx == 0) pendingQuote else null
+                        val reply = if (keepOriginalImage && prepared.originalTempFile != null && prepared.originalSha256 != null) {
+                            try {
+                                richHost.sendOriginalPicture(
+                                    threadID,
+                                    prepared.jpeg,
+                                    prepared.originalTempFile,
+                                    prepared.originalByteCount,
+                                    prepared.originalSha256,
+                                    quoteForThis,
+                                )
+                            } finally {
+                                prepared.originalTempFile.delete()
+                            }
+                        } else {
+                            richHost.sendPicture(threadID, prepared.jpeg, quoteForThis)
+                        }
+                        if (idx == 0) onClearQuote()
+                        lastNotice = describeUploadReply(reply, prefix)
+                        if (reply.optString("kind") == "accepted" || reply.optString("error").isBlank()) {
+                            sentCount++
+                        }
+                    }
+                }
+                if (picked.size > 1) {
+                    onNotice("已批量发送 $sentCount / ${picked.size} 张图片。")
+                } else if (lastNotice.isNotBlank()) {
+                    onNotice(lastNotice)
                 }
             } catch (_: Throwable) {
                 onNotice("图片发送未确认，请检查网络连接。")
@@ -144,14 +176,32 @@ internal fun ChatComposerTray(
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            busyLabel = "正在压缩并发送视频…"
+            val useOriginal = keepOriginalVideo && richHost.sendOriginalVideo != null
+            busyLabel = if (useOriginal) "正在发送原画视频…" else "正在压缩并发送视频…"
             try {
-                val prepared = ChatMediaPreparer.prepareVideo(context, uri)
+                val prepared = ChatMediaPreparer.prepareVideo(context, uri, keepOriginal = useOriginal)
                 if (prepared == null) {
-                    onNotice("无法读取视频，或视频超过 24 MB 限制。")
+                    onNotice(if (useOriginal) "无法读取视频，或视频超过 100 MB 限制。" else "无法读取视频，或视频超过 24 MB 限制。")
                 } else {
-                    val reply = richHost.sendVideo(threadID, prepared.movieBytes, prepared.posterJpeg)
-                    onNotice(describeUploadReply(reply, "视频"))
+                    val reply = if (useOriginal && prepared.originalTempFile != null && prepared.originalSha256 != null) {
+                        try {
+                            richHost.sendOriginalVideo.invoke(
+                                threadID,
+                                prepared.movieBytes,
+                                prepared.posterJpeg,
+                                prepared.durationSeconds,
+                                prepared.displayName,
+                                prepared.originalTempFile,
+                                prepared.originalByteCount,
+                                prepared.originalSha256,
+                            )
+                        } finally {
+                            prepared.originalTempFile.delete()
+                        }
+                    } else {
+                        richHost.sendVideo(threadID, prepared.movieBytes, prepared.posterJpeg, prepared.durationSeconds)
+                    }
+                    onNotice(describeUploadReply(reply, if (useOriginal) "原画视频" else "视频"))
                 }
             } catch (_: Throwable) {
                 onNotice("视频发送未确认，请稍后重试。")
@@ -194,7 +244,8 @@ internal fun ChatComposerTray(
     val stickerMakerPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            busyLabel = "正在制作并发送表情…"
+            val saveOnly = saveStickerToCloud && richHost.savePreparedSticker != null
+            busyLabel = if (saveOnly) "正在制作并收藏表情…" else "正在制作并发送表情…"
             try {
                 val raw = withContext(Dispatchers.IO) {
                     context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
@@ -208,15 +259,19 @@ internal fun ChatComposerTray(
                     }
                     if (preparedGif == null) {
                         onNotice("该图片无法转换为可发送的微信表情。")
+                    } else if (saveOnly) {
+                        val reply = richHost.savePreparedSticker.invoke(preparedGif)
+                        onNotice(describeUploadReply(reply, "收藏表情"))
                     } else {
                         val reply = richHost.sendSticker(threadID, preparedGif)
                         onNotice(describeUploadReply(reply, "自定义表情"))
                     }
                 }
             } catch (_: Throwable) {
-                onNotice("表情发送失败。")
+                onNotice(if (saveOnly) "收藏表情失败。" else "表情发送失败。")
             } finally {
                 busyLabel = null
+                saveStickerToCloud = false
             }
         }
     }
@@ -246,6 +301,7 @@ internal fun ChatComposerTray(
                         add(TrayAction("photo", "相册图片", PyIcons.image))
                         add(TrayAction("original_photo", "发送原图", PyIcons.camera))
                         add(TrayAction("video", "视频", PyIcons.video))
+                        if (richHost.sendOriginalVideo != null) add(TrayAction("original_video", "原画视频", PyIcons.finder))
                         add(TrayAction("file", "文件", PyIcons.attachFile))
                         add(TrayAction("link", "链接卡片", PyIcons.link))
                         add(TrayAction("music", "音乐卡片", PyIcons.music))
@@ -279,14 +335,24 @@ internal fun ChatComposerTray(
                                                 keepOriginalImage = true
                                                 imagePicker.launch("image/*")
                                             }
-                                            "video" -> videoPicker.launch("video/*")
+                                            "video" -> {
+                                                keepOriginalVideo = false
+                                                videoPicker.launch("video/*")
+                                            }
+                                            "original_video" -> {
+                                                keepOriginalVideo = true
+                                                videoPicker.launch("video/*")
+                                            }
                                             "file" -> filePicker.launch(arrayOf("*/*"))
                                             "link" -> showLinkDialog = true
                                             "music" -> showMusicDialog = true
                                             "contact" -> showContactCardDialog = true
                                             "group_note" -> showGroupNoteDialog = true
                                             "pat" -> showPatDialog = true
-                                            "make_sticker" -> stickerMakerPicker.launch("image/*")
+                                            "make_sticker" -> {
+                                                saveStickerToCloud = false
+                                                stickerMakerPicker.launch("image/*")
+                                            }
                                             "voice_call" -> {
                                                 onClosePanel()
                                                 onStartAudioCall?.invoke()
@@ -362,7 +428,16 @@ internal fun ChatComposerTray(
                                 }
                             }
                         },
-                        onPickCustomSticker = { stickerMakerPicker.launch("image/*") },
+                        onPickCustomSticker = {
+                            saveStickerToCloud = false
+                            stickerMakerPicker.launch("image/*")
+                        },
+                        onSaveCustomSticker = if (richHost.savePreparedSticker != null) {
+                            {
+                                saveStickerToCloud = true
+                                stickerMakerPicker.launch("image/*")
+                            }
+                        } else null,
                         onNotice = onNotice,
                     )
                 }
@@ -495,26 +570,48 @@ private fun VoiceRecorderTray(
     val scope = rememberCoroutineScope()
     val colors = PyTheme.colors
     val type = PyTheme.type
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val cancelThresholdPx = with(density) { 64.dp.toPx() }
     val recorder = remember(context) { VoicePcmRecorder(context) }
     var recording by remember { mutableStateOf(false) }
+    var slideCancelling by remember { mutableStateOf(false) }
+    var tapMode by remember { mutableStateOf(false) }
     var elapsedSeconds by remember { mutableStateOf(0) }
+    var amplitude by remember { mutableFloatStateOf(0.15f) }
+    val bars = remember { mutableStateListOf(0.2f, 0.3f, 0.25f, 0.4f, 0.35f, 0.4f, 0.25f, 0.3f, 0.2f) }
 
     DisposableEffect(recorder) {
         onDispose { recorder.stopAndDiscard() }
     }
 
+    fun startRecordingSession(): Boolean {
+        elapsedSeconds = 0
+        slideCancelling = false
+        val ok = recorder.start(
+            scope = scope,
+            onElapsedSeconds = { elapsedSeconds = it },
+            onLimitReached = {
+                recording = false
+                slideCancelling = false
+                recorder.stopAndTakePcm()?.let(onSendPcm)
+            },
+            onAmplitude = { level ->
+                amplitude = level
+                if (bars.isNotEmpty()) {
+                    bars.removeAt(0)
+                    bars.add(level)
+                }
+            },
+        )
+        recording = ok
+        if (!ok) onNotice("麦克风初始化失败。")
+        return ok
+    }
+
     val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
-            val started = recorder.start(
-                scope = scope,
-                onElapsedSeconds = { elapsedSeconds = it },
-                onLimitReached = {
-                    recording = false
-                    recorder.stopAndTakePcm()?.let(onSendPcm)
-                },
-            )
-            recording = started
-            if (!started) onNotice("麦克风初始化失败。")
+            onNotice("已获得麦克风权限，请按住说话。")
         } else {
             onNotice("需要麦克风权限才能录制语音消息。")
         }
@@ -523,65 +620,186 @@ private fun VoiceRecorderTray(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 18.dp),
+            .padding(horizontal = 20.dp, vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(
-            text = if (recording) "正在录音 ${elapsedSeconds}s / 60s（16 kHz SILK）" else "点击开始录制语音消息",
-            style = type.subheadline,
-            color = if (recording) colors.accent else colors.primaryText,
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (recording) {
-                PySecondaryButton(
-                    text = "取消",
-                    onClick = {
-                        recorder.stopAndDiscard()
-                        recording = false
-                        elapsedSeconds = 0
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-                PyPrimaryButton(
-                    text = "停止并发送",
-                    onClick = {
-                        recording = false
-                        val pcm = recorder.stopAndTakePcm()
-                        elapsedSeconds = 0
-                        if (pcm == null) {
-                            onNotice("录音时间太短，未发送。")
-                        } else {
-                            onSendPcm(pcm)
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
-                PyPrimaryButton(
-                    text = "开始录音",
-                    onClick = {
-                        if (recorder.hasPermission()) {
-                            elapsedSeconds = 0
-                            recording = recorder.start(
-                                scope = scope,
-                                onElapsedSeconds = { elapsedSeconds = it },
-                                onLimitReached = {
-                                    recording = false
-                                    recorder.stopAndTakePcm()?.let(onSendPcm)
-                                },
-                            )
-                            if (!recording) onNotice("无法启动麦克风。")
-                        } else {
-                            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+        if (recording) {
+            Row(
+                modifier = Modifier.height(34.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                bars.forEach { level ->
+                    Box(
+                        modifier = Modifier
+                            .width(4.dp)
+                            .height((8 + (level * 24f)).dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (slideCancelling) colors.destructive else colors.accent),
+                    )
+                }
             }
+            Text(
+                text = if (slideCancelling) {
+                    "松开手指，取消发送"
+                } else {
+                    "正在录音 ${elapsedSeconds}s / 60s · 上滑取消"
+                },
+                style = type.subheadline,
+                color = if (slideCancelling) colors.destructive else colors.accent,
+                fontWeight = FontWeight.Medium,
+            )
+        } else {
+            Text(
+                text = if (tapMode) "点击下方按钮开始/结束录音" else "按住下方按钮说话，上滑取消发送",
+                style = type.footnote,
+                color = colors.secondaryText,
+            )
+        }
+
+        if (!tapMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(
+                        when {
+                            recording && slideCancelling -> colors.destructive
+                            recording -> colors.accent.copy(alpha = 0.85f)
+                            else -> colors.cardBackground
+                        },
+                    )
+                    .pointerInput(recorder) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (!recorder.hasPermission()) {
+                                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                return@awaitEachGesture
+                            }
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (!startRecordingSession()) return@awaitEachGesture
+                            var totalDy = 0f
+                            var cancelled = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                                if (change == null || !change.pressed) {
+                                    break
+                                }
+                                totalDy += change.position.y - change.previousPosition.y
+                                val shouldCancel = totalDy < -cancelThresholdPx
+                                if (shouldCancel != cancelled) {
+                                    cancelled = shouldCancel
+                                    slideCancelling = shouldCancel
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                change.consume()
+                            }
+                            if (recording) {
+                                recording = false
+                                slideCancelling = false
+                                if (cancelled) {
+                                    recorder.stopAndDiscard()
+                                    onNotice("已取消语音录制。")
+                                } else {
+                                    val pcm = recorder.stopAndTakePcm()
+                                    if (pcm == null) {
+                                        onNotice("说话时间太短，未发送。")
+                                    } else {
+                                        onSendPcm(pcm)
+                                    }
+                                }
+                                elapsedSeconds = 0
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (recording && slideCancelling) PyIcons.close else PyIcons.voice,
+                        contentDescription = null,
+                        tint = when {
+                            recording && slideCancelling -> colors.tokenWhite
+                            recording -> colors.accentContentColor()
+                            else -> colors.primaryText
+                        },
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = when {
+                            recording && slideCancelling -> "松开取消"
+                            recording -> "松开发送"
+                            else -> "按住 说话"
+                        },
+                        style = type.headline,
+                        color = when {
+                            recording && slideCancelling -> colors.tokenWhite
+                            recording -> colors.accentContentColor()
+                            else -> colors.primaryText
+                        },
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (recording) {
+                    PySecondaryButton(
+                        text = "取消",
+                        onClick = {
+                            recorder.stopAndDiscard()
+                            recording = false
+                            elapsedSeconds = 0
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    PyPrimaryButton(
+                        text = "停止并发送",
+                        onClick = {
+                            recording = false
+                            val pcm = recorder.stopAndTakePcm()
+                            elapsedSeconds = 0
+                            if (pcm == null) onNotice("录音时间太短，未发送。") else onSendPcm(pcm)
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    PyPrimaryButton(
+                        text = "开始录音",
+                        onClick = {
+                            if (recorder.hasPermission()) startRecordingSession()
+                            else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
+        TextButton(
+            onClick = {
+                if (recording) {
+                    recorder.stopAndDiscard()
+                    recording = false
+                    slideCancelling = false
+                    elapsedSeconds = 0
+                }
+                tapMode = !tapMode
+            },
+        ) {
+            Text(
+                text = if (tapMode) "切回「按住说话」" else "切换为点击录音（无障碍）",
+                style = type.caption,
+                color = colors.secondaryText,
+            )
         }
     }
 }
@@ -591,6 +809,7 @@ private fun StickerPickerTray(
     richHost: ChatRichSendHost,
     onSendSticker: (ByteArray) -> Unit,
     onPickCustomSticker: () -> Unit,
+    onSaveCustomSticker: (() -> Unit)? = null,
     onNotice: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -672,6 +891,11 @@ private fun StickerPickerTray(
                 }
             }
             Spacer(Modifier.weight(1f))
+            if (onSaveCustomSticker != null) {
+                TextButton(onClick = onSaveCustomSticker) {
+                    Text("收藏", style = type.footnote, color = colors.accent)
+                }
+            }
             TextButton(onClick = onPickCustomSticker) {
                 Text("制作", style = type.footnote, color = colors.accent)
             }
@@ -807,7 +1031,27 @@ private fun StickerPickerTray(
                                 Icon(PyIcons.emoji, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
                                 Spacer(Modifier.width(10.dp))
                                 Text(title, style = type.body, color = colors.primaryText, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
+                                if (richHost.downloadStickerPack != null) {
+                                    TextButton(
+                                        onClick = {
+                                            scope.launch {
+                                                onNotice("正在下载表情专辑「$title」…")
+                                                val archive = runCatching { richHost.downloadStickerPack.invoke(packId) }.getOrNull()
+                                                onNotice(
+                                                    if (archive != null && archive.isNotEmpty()) {
+                                                        "已下载表情专辑「$title」（${archive.size / 1024} KB）。"
+                                                    } else {
+                                                        "下载表情专辑「$title」失败。"
+                                                    },
+                                                )
+                                            }
+                                        },
+                                    ) {
+                                        Text("下载", style = type.caption, color = colors.accent)
+                                    }
+                                } else {
+                                    Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
                     }

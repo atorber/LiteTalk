@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
@@ -30,14 +31,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -72,6 +78,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import dev.agentwechat.litetalk.native.MediaReader
@@ -80,20 +89,28 @@ import dev.agentwechat.litetalk.payment.PaymentActionDialog
 import dev.agentwechat.litetalk.payment.PaymentCardTarget
 import dev.agentwechat.litetalk.payment.extractPaymentCardTarget
 import dev.agentwechat.litetalk.pyui.PyAvatar
+import dev.agentwechat.litetalk.pyui.PyDialog
+import dev.agentwechat.litetalk.pyui.PyDialogSize
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyInlineTopBar
+import dev.agentwechat.litetalk.pyui.PyPrimaryButton
 import dev.agentwechat.litetalk.pyui.PyRowDivider
+import dev.agentwechat.litetalk.pyui.PySearchField
+import dev.agentwechat.litetalk.pyui.PySecondaryButton
+import dev.agentwechat.litetalk.pyui.PySwitch
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.accentContentColor
 import dev.agentwechat.litetalk.pyui.tokenWhite
 import dev.agentwechat.litetalk.workspace.conversationPeerFamily
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -135,6 +152,7 @@ internal fun ChatScreen(
     onRestoreDraft: (ChatRow) -> Unit = {},
     actionHost: ChatActionHost? = null,
     typingEnabled: Boolean = true,
+    peerTyping: Boolean = false,
     readVideo: (suspend (ChatRow) -> MediaReader.Result)? = null,
     readThumbnail: (suspend (ChatRow) -> Bitmap?)? = null,
     readFileWithProgress: (suspend (ChatRow, (Float) -> Unit) -> MessageFileReader.Result)? = null,
@@ -145,6 +163,10 @@ internal fun ChatScreen(
     onOpenWebUrl: ((url: String, title: String?) -> Unit)? = null,
     onOpenMiniProgram: ((appId: String, pagePath: String?, title: String?, webUrl: String?) -> Unit)? = null,
     richHost: ChatRichSendHost? = null,
+    isPinned: Boolean = false,
+    isMuted: Boolean = false,
+    onTogglePin: (() -> Unit)? = null,
+    onToggleMute: (() -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -154,6 +176,10 @@ internal fun ChatScreen(
     var pendingMentionAll by remember(threadId) { mutableStateOf(false) }
     var forwardedRow by remember(threadId) { mutableStateOf<ChatRow?>(null) }
     var translateRow by remember(threadId) { mutableStateOf<Pair<String, ChatRow>?>(null) }
+    var showSingleChatInfo by remember(threadId) { mutableStateOf(false) }
+    var fullscreenText by remember(threadId) { mutableStateOf<String?>(null) }
+    var expandedCardResult by remember(threadId) { mutableStateOf<Pair<String, String>?>(null) }
+    var cardFriendCandidate by remember(threadId) { mutableStateOf<CardFriendCandidate?>(null) }
     // Never retain a row snapshot: sync may redact or replace its media projection.
     var previewID by remember(threadId, mediaLease) { mutableStateOf<String?>(null) }
     val previewRow = messages.firstOrNull { it.id == previewID }?.takeIf(::hasPreviewAttachment)
@@ -448,7 +474,11 @@ internal fun ChatScreen(
         } else {
             PyInlineTopBar(
                 title = threadTitle,
-                subtitle = if (isGroupThread) "群聊" else null,
+                subtitle = when {
+                    peerTyping && !isGroupThread -> "对方正在输入…"
+                    isGroupThread -> "群聊"
+                    else -> null
+                },
                 onBack = onBack,
                 onTitleClick = {
                     if (messages.isNotEmpty()) {
@@ -501,6 +531,22 @@ internal fun ChatScreen(
                                 contentDescription = "私密会话",
                                 tint = colors.accent,
                                 modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                    if (!isGroupThread) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable { showSingleChatInfo = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = PyIcons.more,
+                                contentDescription = "聊天详情",
+                                tint = colors.accent,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
@@ -683,6 +729,9 @@ internal fun ChatScreen(
                                             // 多选态下不再弹长按菜单，避免与点选冲突。
                                             if (!selecting) sheetRowID = message.id
                                         },
+                                        onDoubleClick = if (!selecting && isPlainTextMessage(message) && message.body.isNotBlank()) {
+                                            { fullscreenText = message.body }
+                                        } else null,
                                     )
                                     // 多选态下隐藏异常重试提示，保持点选区域干净。
                                     if (!selecting && message.outgoing && message.id.startsWith("outbox:")) {
@@ -958,13 +1007,198 @@ internal fun ChatScreen(
                             },
                         ),
                     )
-                    sheetRow.body.isNotBlank() && isPlainTextMessage(sheetRow) -> add(
+                    sheetRow.body.isNotBlank() && isPlainTextMessage(sheetRow) -> {
+                        add(
+                            MessageActionMenuItem(
+                                label = "翻译",
+                                icon = PyIcons.translate,
+                                onClick = {
+                                    translateRow = "translate" to sheetRow
+                                    sheetRowID = null
+                                },
+                            ),
+                        )
+                        add(
+                            MessageActionMenuItem(
+                                label = "全屏阅读",
+                                icon = PyIcons.openInBrowser,
+                                onClick = {
+                                    fullscreenText = sheetRow.body
+                                    sheetRowID = null
+                                },
+                            ),
+                        )
+                    }
+                }
+                // 撤回拍一拍（recall_pat）
+                if (payload.optJSONObject("patNotice") != null && sheetRow.outgoing) {
+                    val patServerId = MessageActionRules.serverID(sheetRow) ?: sheetRow.id
+                    if (patServerId.isNotBlank()) {
+                        add(
+                            MessageActionMenuItem(
+                                label = "撤回拍一拍",
+                                icon = PyIcons.undo,
+                                onClick = {
+                                    sheetRowID = null
+                                    scope.launch {
+                                        val createdAt = (if (sheetRow.timestamp >= 10_000_000_000L) sheetRow.timestamp / 1_000L else sheetRow.timestamp)
+                                            .coerceAtLeast(1L)
+                                        val clientMsgId = payload.optString("clientMessageID")
+                                            .ifBlank { payload.optString("operation") }
+                                            .ifBlank { sheetRow.id }
+                                        val localId = payload.optLong("localID", payload.optLong("client_id", 1L))
+                                            .coerceIn(1L, 0x7FFF_FFFFL)
+                                        val req = JSONObject()
+                                            .put("action", "recall_pat")
+                                            .put("chat_username", threadId)
+                                            .put("server_id", patServerId)
+                                            .put("client_message_id", clientMsgId)
+                                            .put("local_id", localId)
+                                            .put("created_at", createdAt)
+                                        val outcome = runCatching {
+                                            val reply = actionHost.call(req)
+                                            when (reply.optString("kind")) {
+                                                "accepted" -> "拍一拍已撤回"
+                                                "needs_review" -> "拍一拍撤回结果待确认"
+                                                else -> "拍一拍未能撤回（可能已超过时限）"
+                                            }
+                                        }.getOrElse { "拍一拍撤回失败" }
+                                        notice = outcome
+                                    }
+                                },
+                            ),
+                        )
+                    }
+                }
+                // 从联系人名片加好友（prepare_card_friend → send_friend_request）
+                val contactCard = payload.optJSONObject("attachedContact")
+                val contactPacket = contactCard?.optString("protectedPacket").orEmpty()
+                if (contactCard != null && contactCard.optBoolean("canAddFriend", false) && contactPacket.isNotBlank()) {
+                    val msgServerId = MessageActionRules.serverID(sheetRow) ?: sheetRow.id
+                    add(
                         MessageActionMenuItem(
-                            label = "翻译",
-                            icon = PyIcons.translate,
+                            label = "从名片加好友",
+                            icon = PyIcons.personAdd,
                             onClick = {
-                                translateRow = "translate" to sheetRow
                                 sheetRowID = null
+                                scope.launch {
+                                    runCatching {
+                                        actionHost.call(
+                                            JSONObject()
+                                                .put("action", "prepare_card_friend")
+                                                .put("peer", threadId)
+                                                .put("message_id", msgServerId)
+                                                .put("packet", contactPacket),
+                                        )
+                                    }.onSuccess { reply ->
+                                        val discovery = reply.optJSONObject("discovery")
+                                            ?: reply.optJSONObject("candidate")
+                                            ?: reply
+                                        val targetPeer = discovery.optString("peer")
+                                            .ifBlank { discovery.optString("username") }
+                                            .ifBlank { contactCard.optString("username") }
+                                        val ref = discovery.optString("reference")
+                                            .ifBlank { discovery.optString("discovery") }
+                                            .ifBlank { reply.optString("reference") }
+                                        if (targetPeer.isNotBlank() && ref.isNotBlank()) {
+                                            cardFriendCandidate = CardFriendCandidate(
+                                                peer = targetPeer,
+                                                displayName = discovery.optString("nickname")
+                                                    .ifBlank { contactCard.optString("nickname") }
+                                                    .ifBlank { targetPeer },
+                                                reference = ref,
+                                            )
+                                        } else {
+                                            notice = reply.optString("error").ifBlank { "无法从该名片准备好友申请" }
+                                        }
+                                    }.onFailure {
+                                        notice = "准备名片好友申请失败"
+                                    }
+                                }
+                            },
+                        ),
+                    )
+                }
+                // 富卡片大 XML 展开（expand_card）
+                val expansionPacket = payload.optJSONObject("applicationMessage")?.optString("expansionPacket").orEmpty()
+                if (expansionPacket.isNotBlank()) {
+                    val msgServerId = MessageActionRules.serverID(sheetRow) ?: sheetRow.id
+                    add(
+                        MessageActionMenuItem(
+                            label = "展开卡片详情",
+                            icon = PyIcons.openInBrowser,
+                            onClick = {
+                                sheetRowID = null
+                                scope.launch {
+                                    runCatching {
+                                        actionHost.call(
+                                            JSONObject()
+                                                .put("action", "expand_card")
+                                                .put("thread", threadId)
+                                                .put("server_id", msgServerId)
+                                                .put("packet", expansionPacket),
+                                        )
+                                    }.onSuccess { reply ->
+                                        val expanded = reply.opt("expanded")
+                                        val formatted = when (expanded) {
+                                            is JSONObject -> expanded.toString(2)
+                                            is String -> expanded
+                                            else -> reply.toString(2)
+                                        }
+                                        expandedCardResult = "卡片详情" to formatted.take(4000)
+                                    }.onFailure {
+                                        notice = "展开卡片详情失败"
+                                    }
+                                }
+                            },
+                        ),
+                    )
+                }
+                // 多图/视频相册组信息（media_group_info）
+                val mediaPacket = payload.optJSONObject("attachedImage")?.optString("protectedPacket").orEmpty()
+                    .ifBlank { payload.optJSONObject("attachedVideo")?.optString("protectedPacket").orEmpty() }
+                if (mediaPacket.isNotBlank()) {
+                    add(
+                        MessageActionMenuItem(
+                            label = "相册组信息",
+                            icon = PyIcons.image,
+                            onClick = {
+                                sheetRowID = null
+                                scope.launch {
+                                    val packets = buildList {
+                                        add(mediaPacket)
+                                        messages.forEach { row ->
+                                            if (row.id == sheetRow.id) return@forEach
+                                            val p = row.payloadObject()
+                                            val pk = p.optJSONObject("attachedImage")?.optString("protectedPacket").orEmpty()
+                                                .ifBlank { p.optJSONObject("attachedVideo")?.optString("protectedPacket").orEmpty() }
+                                            if (pk.isNotBlank() && size < 24) add(pk)
+                                        }
+                                    }
+                                    runCatching {
+                                        actionHost.call(
+                                            JSONObject()
+                                                .put("action", "media_group_info")
+                                                .put("packets", JSONArray(packets)),
+                                        )
+                                    }.onSuccess { reply ->
+                                        val groups = reply.optJSONArray("mediaGroups")
+                                        val first = groups?.optJSONObject(0)
+                                        if (first != null) {
+                                            val gid = first.optString("id")
+                                            val count = first.optInt("count", 1)
+                                            val gtype = first.optString("groupType").ifBlank { "相册" }
+                                            val matchedInWindow = (0 until (groups.length())).count { idx ->
+                                                groups.optJSONObject(idx)?.optString("id") == gid
+                                            }
+                                            notice = "属于多图相册组（共 $count 项，当前窗口可见 $matchedInWindow 项 · $gtype）"
+                                        } else {
+                                            notice = "该媒体为独立单条消息，不属于相册组"
+                                        }
+                                    }.onFailure {
+                                        notice = "获取相册组信息失败"
+                                    }
+                                }
                             },
                         ),
                     )
@@ -975,6 +1209,81 @@ internal fun ChatScreen(
             summary = sheetSummary(sheetRow, threadTitle),
             items = baseItems + extraItems,
             onDismiss = { sheetRowID = null },
+        )
+    }
+
+    if (showSingleChatInfo && !isGroupThread) {
+        SingleChatInfoDialog(
+            threadId = threadId,
+            threadTitle = threadTitle,
+            messages = messages,
+            isPinned = isPinned,
+            isMuted = isMuted,
+            onTogglePin = onTogglePin,
+            onToggleMute = onToggleMute,
+            canOpenMedia = readMedia != null && mediaLease != 0L,
+            onJumpToMessage = { targetId ->
+                showSingleChatInfo = false
+                quotedJumpID = targetId
+            },
+            onOpenLatestMedia = { mediaRowId ->
+                showSingleChatInfo = false
+                fileID = null
+                previewID = mediaRowId
+            },
+            onDismiss = { showSingleChatInfo = false },
+        )
+    }
+
+    fullscreenText?.let { fullText ->
+        FullscreenTextReaderDialog(
+            text = fullText,
+            onCopy = {
+                clipboard.setText(AnnotatedString(fullText))
+                notice = "已复制全文"
+                fullscreenText = null
+            },
+            onDismiss = { fullscreenText = null },
+        )
+    }
+
+    expandedCardResult?.let { (cardTitle, content) ->
+        PyDialog(
+            title = cardTitle,
+            onDismiss = { expandedCardResult = null },
+            size = PyDialogSize.Md,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SelectionContainer {
+                    Text(
+                        text = content,
+                        style = PyTheme.type.footnote,
+                        color = colors.primaryText,
+                    )
+                }
+                PySecondaryButton(
+                    text = "关闭",
+                    onClick = { expandedCardResult = null },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+
+    val friendCand = cardFriendCandidate
+    if (friendCand != null && actionHost != null) {
+        CardFriendRequestDialog(
+            candidate = friendCand,
+            ownAccount = actionHost.account,
+            callFeature = actionHost.call,
+            onResult = { msg ->
+                cardFriendCandidate = null
+                notice = msg
+            },
+            onDismiss = { cardFriendCandidate = null },
         )
     }
 }
@@ -1205,6 +1514,7 @@ private fun MessageBubble(
     onSwipeToQuote: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    onDoubleClick: (() -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val haptic = LocalHapticFeedback.current
@@ -1312,10 +1622,11 @@ private fun MessageBubble(
                             shape = shape,
                         )
                         .then(
-                            if (onClick != null || onLongClick != null) {
+                            if (onClick != null || onLongClick != null || onDoubleClick != null) {
                                 Modifier.combinedClickable(
                                     onClick = { onClick?.invoke() },
                                     onLongClick = onLongClick,
+                                    onDoubleClick = onDoubleClick,
                                 )
                             } else {
                                 Modifier
@@ -1749,6 +2060,349 @@ private fun handleRichCardTap(
         if (!url.isNullOrBlank() && onOpenWebUrl != null) {
             onOpenWebUrl(url, title)
             return
+        }
+    }
+}
+
+private data class CardFriendCandidate(
+    val peer: String,
+    val displayName: String,
+    val reference: String,
+)
+
+/** 单聊详情弹窗：联系人资料、会话内搜索聊天记录、置顶/免打扰开关、会话媒体快捷入口。 */
+@Composable
+private fun SingleChatInfoDialog(
+    threadId: String,
+    threadTitle: String,
+    messages: List<ChatRow>,
+    isPinned: Boolean,
+    isMuted: Boolean,
+    onTogglePin: (() -> Unit)?,
+    onToggleMute: (() -> Unit)?,
+    canOpenMedia: Boolean,
+    onJumpToMessage: (String) -> Unit,
+    onOpenLatestMedia: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    var query by remember { mutableStateOf("") }
+    val mediaRows = remember(messages) { messages.filter(::hasPreviewAttachment) }
+    val searchHits = remember(messages, query) {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) emptyList()
+        else messages.asReversed().filter {
+            !MessageActionRules.isRecalled(it) && it.body.lowercase().contains(needle)
+        }.take(40)
+    }
+
+    PyDialog(
+        title = "聊天详情",
+        onDismiss = onDismiss,
+        size = PyDialogSize.Md,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                PyAvatar(id = threadId, label = threadTitle, size = 46.dp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = threadTitle,
+                        style = type.headline,
+                        color = colors.primaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "ID：$threadId",
+                        style = type.caption,
+                        color = colors.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            PyRowDivider()
+
+            PySearchField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = "搜索本会话聊天记录",
+            )
+
+            if (query.isNotBlank()) {
+                if (searchHits.isEmpty()) {
+                    Text(
+                        text = "当前已加载窗口内未找到匹配消息。",
+                        style = type.footnote,
+                        color = colors.secondaryText,
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 200.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(searchHits, key = { it.id }) { hit ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(PyDim.smallCorner))
+                                    .background(colors.groupedBackground)
+                                    .clickable { onJumpToMessage(hit.id) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = if (hit.outgoing) "我" else threadTitle,
+                                        style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                        color = colors.secondaryText,
+                                    )
+                                    Text(
+                                        text = formatMessageTime(hit.timestamp),
+                                        style = type.caption2,
+                                        color = colors.tertiaryText,
+                                    )
+                                }
+                                Text(
+                                    text = hit.body,
+                                    style = type.footnote,
+                                    color = colors.primaryText,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (onTogglePin != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("置顶聊天", style = type.body, color = colors.primaryText)
+                        PySwitch(
+                            checked = isPinned,
+                            onCheckedChange = { onTogglePin() },
+                            label = "置顶聊天",
+                        )
+                    }
+                }
+                if (onToggleMute != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("消息免打扰", style = type.body, color = colors.primaryText)
+                        PySwitch(
+                            checked = isMuted,
+                            onCheckedChange = { onToggleMute() },
+                            label = "消息免打扰",
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(PyDim.smallCorner))
+                        .background(colors.groupedBackground)
+                        .clickable(enabled = canOpenMedia && mediaRows.isNotEmpty()) {
+                            mediaRows.lastOrNull()?.let { onOpenLatestMedia(it.id) }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = PyIcons.image,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "会话图片与视频（${mediaRows.size}）",
+                            style = type.subheadline,
+                            color = colors.primaryText,
+                        )
+                    }
+                    Icon(
+                        imageVector = PyIcons.chevronRight,
+                        contentDescription = null,
+                        tint = colors.tertiaryText,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+
+            PySecondaryButton(
+                text = "关闭",
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/** 双击文本气泡全屏大字阅读器（支持自由划选与一键复制）。 */
+@Composable
+private fun FullscreenTextReaderDialog(
+    text: String,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = PyTheme.colors
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(colors.cardBackground)
+                .clickable(onClick = onDismiss)
+                .padding(horizontal = 24.dp, vertical = 32.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("全屏阅读", style = PyTheme.type.footnote, color = colors.secondaryText)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "复制",
+                        style = PyTheme.type.subheadline.copy(fontWeight = FontWeight.Medium),
+                        color = colors.accent,
+                        modifier = Modifier.clickable(onClick = onCopy),
+                    )
+                    Text(
+                        text = "关闭",
+                        style = PyTheme.type.subheadline,
+                        color = colors.secondaryText,
+                        modifier = Modifier.clickable(onClick = onDismiss),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                SelectionContainer {
+                    Text(
+                        text = text,
+                        style = PyTheme.type.body.copy(fontSize = 22.sp, lineHeight = 32.sp),
+                        color = colors.primaryText,
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+/** 从名片准备好的好友申请提交对话框（`send_friend_request`）。 */
+@Composable
+private fun CardFriendRequestDialog(
+    candidate: CardFriendCandidate,
+    ownAccount: String,
+    callFeature: suspend (JSONObject) -> JSONObject,
+    onResult: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    val scope = rememberCoroutineScope()
+    var greeting by remember { mutableStateOf("你好，通过好友名片添加你") }
+    var submitting by remember { mutableStateOf(false) }
+
+    PyDialog(
+        title = "添加为好友",
+        onDismiss = onDismiss,
+        size = PyDialogSize.Md,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                PyAvatar(id = candidate.peer, label = candidate.displayName, size = 40.dp)
+                Column(Modifier.weight(1f)) {
+                    Text(candidate.displayName, style = type.headline, color = colors.primaryText)
+                    Text(candidate.peer, style = type.caption, color = colors.secondaryText)
+                }
+            }
+            OutlinedTextField(
+                value = greeting,
+                onValueChange = { greeting = it.take(120) },
+                label = { Text("打招呼内容") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PySecondaryButton(
+                    text = "取消",
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                )
+                PyPrimaryButton(
+                    text = if (submitting) "发送中…" else "发送申请",
+                    enabled = !submitting,
+                    onClick = {
+                        scope.launch {
+                            submitting = true
+                            val intent = JSONObject()
+                                .put("account", ownAccount)
+                                .put("peer", candidate.peer)
+                                .put("reference", candidate.reference)
+                                .put("operation", UUID.randomUUID().toString())
+                                .put("greeting", greeting.trim())
+                            val msg = runCatching {
+                                val reply = callFeature(
+                                    JSONObject()
+                                        .put("action", "send_friend_request")
+                                        .put("intent", intent),
+                                )
+                                val outcome = reply.optString("outcome").ifBlank { reply.optString("kind") }
+                                when {
+                                    outcome.contains("added") -> "已直接添加为好友"
+                                    outcome.contains("accepted") -> "好友验证申请已发送"
+                                    outcome.contains("needs_review") -> "申请已提交，结果待确认"
+                                    else -> reply.optString("error").ifBlank { "好友申请未能通过（$outcome）" }
+                                }
+                            }.getOrElse { "好友申请发送失败" }
+                            submitting = false
+                            onResult(msg)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
 }

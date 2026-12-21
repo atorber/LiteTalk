@@ -1,8 +1,14 @@
 package dev.agentwechat.litetalk.favorites
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,10 +55,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -71,11 +85,14 @@ import dev.agentwechat.litetalk.pyui.accentContentColor
 import org.json.JSONArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
@@ -87,6 +104,9 @@ import kotlin.coroutines.coroutineContext
  * [onBack] is null when this page is a tab root: the root list then shows no back button and does
  * not intercept the system back key. The pushed states (收藏详情 / 新建文字收藏) always keep a back.
  */
+internal typealias FavoriteAssetFetcher =
+    suspend (id: Long, sequence: Long, revision: String, index: Int, thumbnail: Boolean) -> File?
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun CloudFavoritesScreen(
@@ -95,6 +115,7 @@ internal fun CloudFavoritesScreen(
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     uploadNotePlan: (suspend (plan: JSONObject, operation: String) -> JSONObject)? = null,
+    fetchAsset: FavoriteAssetFetcher? = null,
 ) {
     val scope = rememberCoroutineScope()
     val latestCall by rememberUpdatedState(call)
@@ -118,6 +139,7 @@ internal fun CloudFavoritesScreen(
     var confirmingDelete by remember(account, state.selectedId) { mutableStateOf(false) }
     var editText by remember(account, state.selectedId) { mutableStateOf("") }
     var editTags by remember(account, state.selectedId) { mutableStateOf("") }
+    var previewingAsset by remember(account, state.selectedId) { mutableStateOf<FavoriteAssetPreviewRequest?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(state, creator, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -434,10 +456,46 @@ internal fun CloudFavoritesScreen(
                                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
                             )
                         }
-                        detail.record.optJSONObject("rich")?.optString("link")?.takeIf { it.isNotBlank() && it != "null" }?.let { link ->
-                            item {
-                                SelectionContainer {
-                                    Text("链接：$link", style = type.subheadline, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                        detail.record.optJSONObject("rich")?.let { rich ->
+                            rich.optString("link").takeIf { it.isNotBlank() && it != "null" }?.let { link ->
+                                item {
+                                    SelectionContainer {
+                                        Text("链接：$link", style = type.subheadline, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                                    }
+                                }
+                            }
+                            val revision = rich.optString("revision")
+                            val assets = rich.optJSONArray("assets")
+                            val sequence = detail.record.optLong("sequence", 0L)
+                            if (fetchAsset != null && revision.length == 64 && sequence > 0L && assets != null && assets.length() > 0) {
+                                val parsedAssets = List(assets.length()) { idx -> assets.optJSONObject(idx) }
+                                    .filterNotNull()
+                                    .filter { it.optString("kind") != "body" }
+                                if (parsedAssets.isNotEmpty()) {
+                                    item {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text("媒体与附件（${parsedAssets.size}）", style = type.subheadline, color = colors.primaryText)
+                                            parsedAssets.forEach { asset ->
+                                                val assetIndex = asset.optInt("index", -1)
+                                                if (assetIndex >= 0) {
+                                                    FavoriteAssetCard(
+                                                        favoriteId = detail.id,
+                                                        sequence = sequence,
+                                                        revision = revision,
+                                                        asset = asset,
+                                                        assetIndex = assetIndex,
+                                                        fetchAsset = fetchAsset,
+                                                        onPreview = { req -> previewingAsset = req },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -788,6 +846,265 @@ internal fun CloudFavoritesScreen(
             }
         }
     }
+    previewingAsset?.let { req ->
+        if (fetchAsset != null) {
+            FavoriteAssetViewerDialog(
+                request = req,
+                fetchAsset = fetchAsset,
+                onDismiss = { previewingAsset = null },
+            )
+        }
+    }
+}
+
+private data class FavoriteAssetPreviewRequest(
+    val favoriteId: Long,
+    val sequence: Long,
+    val revision: String,
+    val index: Int,
+    val kind: String,
+    val title: String,
+)
+
+@Composable
+private fun FavoriteAssetCard(
+    favoriteId: Long,
+    sequence: Long,
+    revision: String,
+    asset: JSONObject,
+    assetIndex: Int,
+    fetchAsset: FavoriteAssetFetcher,
+    onPreview: (FavoriteAssetPreviewRequest) -> Unit,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    val kind = asset.optString("kind")
+    val title = asset.optString("title").ifBlank {
+        when (kind) {
+            "image" -> "收藏图片"
+            "video", "channels" -> "收藏视频"
+            "cover" -> "视频号封面"
+            else -> "收藏文件"
+        }
+    }
+    val hasThumb = asset.optBoolean("thumbnail", false)
+    val sizeBytes = asset.optLong("size", 0L)
+    var thumbBitmap by remember(favoriteId, sequence, assetIndex) { mutableStateOf<Bitmap?>(null) }
+    var fileStatus by remember(favoriteId, sequence, assetIndex) { mutableStateOf<String?>(null) }
+    var downloadingFile by remember(favoriteId, sequence, assetIndex) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(favoriteId, sequence, revision, assetIndex, hasThumb) {
+        if (!hasThumb) return@LaunchedEffect
+        val file = runCatching { fetchAsset(favoriteId, sequence, revision, assetIndex, true) }.getOrNull()
+        if (file != null) {
+            thumbBitmap = withContext(Dispatchers.IO) {
+                runCatching { BitmapFactory.decodeFile(file.path) }.getOrNull()
+            }
+        }
+    }
+
+    PyGroupedCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    if (kind == "file") {
+                        if (downloadingFile) return@clickable
+                        downloadingFile = true
+                        fileStatus = "正在下载…"
+                        scope.launch {
+                            val downloaded = runCatching {
+                                fetchAsset(favoriteId, sequence, revision, assetIndex, false)
+                            }.getOrNull()
+                            downloadingFile = false
+                            fileStatus = if (downloaded != null) {
+                                "已缓存到本机（${formatFavoriteBytes(downloaded.length())}）"
+                            } else {
+                                "下载失败，请稍后重试"
+                            }
+                        }
+                    } else {
+                        onPreview(
+                            FavoriteAssetPreviewRequest(
+                                favoriteId = favoriteId,
+                                sequence = sequence,
+                                revision = revision,
+                                index = assetIndex,
+                                kind = kind,
+                                title = title,
+                            ),
+                        )
+                    }
+                }
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (thumbBitmap != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(180.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.groupedBackground),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = thumbBitmap!!.asImageBitmap(),
+                        contentDescription = title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (kind == "video" || kind == "channels") {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(PyIcons.play, contentDescription = "播放视频", tint = Color.White)
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = when (kind) {
+                        "image" -> PyIcons.image
+                        "video", "channels" -> PyIcons.video
+                        else -> PyIcons.file
+                    },
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, style = type.body, color = colors.primaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val subtitle = fileStatus ?: buildString {
+                        if (sizeBytes > 0L) append(formatFavoriteBytes(sizeBytes))
+                        if (isNotEmpty()) append(" · ")
+                        append(
+                            when (kind) {
+                                "image" -> "点击查看原图"
+                                "video", "channels" -> "点击下载并播放"
+                                "cover" -> "点击查看封面"
+                                else -> "点击下载到本机缓存"
+                            },
+                        )
+                    }
+                    Text(subtitle, style = type.caption, color = colors.secondaryText)
+                }
+                if (downloadingFile) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FavoriteAssetViewerDialog(
+    request: FavoriteAssetPreviewRequest,
+    fetchAsset: FavoriteAssetFetcher,
+    onDismiss: () -> Unit,
+) {
+    var file by remember(request) { mutableStateOf<File?>(null) }
+    var bitmap by remember(request) { mutableStateOf<Bitmap?>(null) }
+    var loading by remember(request) { mutableStateOf(true) }
+    var failed by remember(request) { mutableStateOf(false) }
+
+    LaunchedEffect(request) {
+        loading = true
+        failed = false
+        val isCoverOnly = request.kind == "cover"
+        val loaded = runCatching {
+            fetchAsset(request.favoriteId, request.sequence, request.revision, request.index, isCoverOnly)
+        }.getOrNull() ?: if (!isCoverOnly) {
+            runCatching {
+                fetchAsset(request.favoriteId, request.sequence, request.revision, request.index, true)
+            }.getOrNull()
+        } else null
+        if (loaded == null) {
+            failed = true
+        } else {
+            file = loaded
+            if (request.kind != "video" && request.kind != "channels") {
+                bitmap = withContext(Dispatchers.IO) {
+                    runCatching { BitmapFactory.decodeFile(loaded.path) }.getOrNull()
+                }
+                if (bitmap == null) failed = true
+            }
+        }
+        loading = false
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                loading -> CircularProgressIndicator(color = Color.White)
+                failed -> Text("附件加载失败，请稍后重试。", color = Color.White, style = PyTheme.type.body)
+                (request.kind == "video" || request.kind == "channels") && file != null -> {
+                    val mediaFile = file!!
+                    AndroidView(
+                        factory = { ctx ->
+                            VideoView(ctx).apply {
+                                val controller = MediaController(ctx)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setVideoURI(Uri.fromFile(mediaFile))
+                                setOnPreparedListener { mp ->
+                                    mp.isLooping = true
+                                    start()
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                bitmap != null -> {
+                    Image(
+                        bitmap = bitmap!!.asImageBitmap(),
+                        contentDescription = request.title,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable(onClick = onDismiss),
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f)),
+            ) {
+                Icon(PyIcons.close, contentDescription = "关闭预览", tint = Color.White)
+            }
+        }
+    }
+}
+
+private fun formatFavoriteBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> "${bytes / 1024L} KB"
+    else -> "$bytes B"
 }
 
 /** 分组卡片里的一行操作：accent 文字 + 可选图标 + 右侧 chevron；禁用时变灰。 */

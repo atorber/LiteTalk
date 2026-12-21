@@ -45,10 +45,22 @@ internal class ChatRichSendHost(
         sha256: String,
         quote: QuoteTarget?,
     ) -> JSONObject,
-    val sendVideo: suspend (recipient: String, movie: ByteArray, poster: ByteArray) -> JSONObject,
+    val sendVideo: suspend (recipient: String, movie: ByteArray, poster: ByteArray, durationSeconds: Int) -> JSONObject,
+    val sendOriginalVideo: (suspend (
+        recipient: String,
+        movie: ByteArray,
+        poster: ByteArray,
+        durationSeconds: Int,
+        displayName: String,
+        sourceFile: File,
+        byteCount: Long,
+        sha256: String,
+    ) -> JSONObject)? = null,
     val sendVoice: suspend (recipient: String, pcm16kMono: ByteArray) -> JSONObject,
     val sendFile: suspend (recipient: String, name: String, sourceFile: File, byteCount: Long, sha256: String) -> JSONObject,
     val sendSticker: suspend (recipient: String, gifBytes: ByteArray) -> JSONObject,
+    val savePreparedSticker: (suspend (gifBytes: ByteArray) -> JSONObject)? = null,
+    val downloadStickerPack: (suspend (packId: String) -> ByteArray?)? = null,
     val sendTextWithMentions: (suspend (recipient: String, body: String, mentions: List<String>, mentionAll: Boolean, quote: QuoteTarget?) -> JSONObject)? = null,
     val callFeature: suspend (JSONObject) -> JSONObject,
     val loadLibrarySticker: suspend (JSONObject) -> Pair<Int, ByteArray?>,
@@ -77,6 +89,11 @@ internal object ChatMediaPreparer {
     data class PreparedVideo(
         val movieBytes: ByteArray,
         val posterJpeg: ByteArray,
+        val durationSeconds: Int = 1,
+        val displayName: String = "video.mp4",
+        val originalTempFile: File? = null,
+        val originalByteCount: Long = 0L,
+        val originalSha256: String? = null,
     )
 
     data class PreparedFile(
@@ -121,8 +138,53 @@ internal object ChatMediaPreparer {
         PreparedImage(jpeg, staged, raw.size.toLong(), digest)
     }
 
-    suspend fun prepareVideo(context: Context, uri: Uri): PreparedVideo? = withContext(Dispatchers.IO) {
+    suspend fun prepareVideo(
+        context: Context,
+        uri: Uri,
+        keepOriginal: Boolean = false,
+    ): PreparedVideo? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
+        val displayName = queryDisplayName(context, uri).ifBlank { "video.mp4" }
+        val durationSeconds = extractVideoDurationSeconds(context, uri)
+        val poster = extractVideoPoster(context, uri) ?: fallbackPosterJpeg()
+        if (keepOriginal) {
+            val cacheDir = File(context.cacheDir, "upload_staging").apply { mkdirs() }
+            val staged = File.createTempFile("orig_vid_", ".mp4", cacheDir)
+            val md = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            val ok = resolver.openInputStream(uri)?.use { input ->
+                staged.outputStream().use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_FILE_BYTES) {
+                            staged.delete()
+                            return@withContext null
+                        }
+                        md.update(buf, 0, n)
+                        output.write(buf, 0, n)
+                    }
+                }
+                true
+            } ?: false
+            if (!ok || total <= 0L) {
+                staged.delete()
+                return@withContext null
+            }
+            val previewBytes = if (total <= MAX_INLINE_VIDEO_BYTES) staged.readBytes() else ByteArray(0)
+            val digest = md.digest().joinToString("") { "%02x".format(it) }
+            return@withContext PreparedVideo(
+                movieBytes = previewBytes,
+                posterJpeg = poster,
+                durationSeconds = durationSeconds,
+                displayName = displayName,
+                originalTempFile = staged,
+                originalByteCount = total,
+                originalSha256 = digest,
+            )
+        }
         val bytes = resolver.openInputStream(uri)?.use { stream ->
             val out = ByteArrayOutputStream()
             val buf = ByteArray(16 * 1024)
@@ -138,8 +200,25 @@ internal object ChatMediaPreparer {
         } ?: return@withContext null
         if (bytes.isEmpty()) return@withContext null
 
-        val poster = extractVideoPoster(context, uri) ?: fallbackPosterJpeg()
-        PreparedVideo(bytes, poster)
+        PreparedVideo(
+            movieBytes = bytes,
+            posterJpeg = poster,
+            durationSeconds = durationSeconds,
+            displayName = displayName,
+        )
+    }
+
+    private fun extractVideoDurationSeconds(context: Context, uri: Uri): Int {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            ((ms + 500L) / 1000L).toInt().coerceIn(1, 3600)
+        } catch (_: Throwable) {
+            1
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     suspend fun prepareFile(context: Context, uri: Uri): PreparedFile? = withContext(Dispatchers.IO) {
@@ -262,6 +341,31 @@ internal object ChatMediaPreparer {
         .put("picture", pictureControl(account, recipient, quote))
         .put("byte_count", byteCount)
         .put("sha256", sha256)
+
+    fun videoControl(
+        account: String,
+        recipient: String,
+        durationSeconds: Int,
+        quote: QuoteTarget? = null,
+    ): JSONObject = pictureControl(account, recipient, quote)
+        .put("seconds", durationSeconds.coerceIn(1, 3600))
+
+    fun originalVideoControl(
+        account: String,
+        recipient: String,
+        durationSeconds: Int,
+        name: String,
+        byteCount: Long,
+        sha256: String,
+        quote: QuoteTarget? = null,
+    ): JSONObject = JSONObject()
+        .put("video", videoControl(account, recipient, durationSeconds, quote))
+        .put("name", name.ifBlank { "video.mp4" })
+        .put("byte_count", byteCount)
+        .put("sha256", sha256)
+
+    fun md5Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("MD5").digest(bytes).joinToString("") { "%02x".format(it) }
 
     fun fileControl(account: String, recipient: String, name: String): JSONObject = JSONObject()
         .put("operation", ChatRequests.newOperation())
@@ -445,6 +549,43 @@ internal object ChatMediaPreparer {
             }
         }
     }
+
+    suspend fun uploadOriginalVideoUsingSession(
+        context: Context,
+        session: RustSession,
+        account: String,
+        recipient: String,
+        movie: ByteArray,
+        poster: ByteArray,
+        durationSeconds: Int,
+        displayName: String,
+        sourceFile: File,
+        byteCount: Long,
+        sha256: String,
+    ): JSONObject {
+        val journalFile = File.createTempFile("orig_vid_journal_", ".bin", context.cacheDir)
+        return MediaNative.Transfer().use { token ->
+            ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY).use { srcPfd ->
+                ParcelFileDescriptor.open(
+                    journalFile,
+                    ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_CREATE,
+                ).use { journalPfd ->
+                    try {
+                        session.sendOriginalVideo(
+                            originalVideoControl(account, recipient, durationSeconds, displayName, byteCount, sha256),
+                            movie,
+                            poster,
+                            srcPfd.fd,
+                            journalPfd.fd,
+                            token,
+                        )
+                    } finally {
+                        journalFile.delete()
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -460,7 +601,12 @@ internal class VoicePcmRecorder(private val context: Context) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun start(scope: CoroutineScope, onElapsedSeconds: (Int) -> Unit, onLimitReached: () -> Unit): Boolean {
+    fun start(
+        scope: CoroutineScope,
+        onElapsedSeconds: (Int) -> Unit,
+        onLimitReached: () -> Unit,
+        onAmplitude: ((Float) -> Unit)? = null,
+    ): Boolean {
         if (!hasPermission()) return false
         stopAndDiscard()
         val sampleRate = 16_000
@@ -501,6 +647,19 @@ internal class VoicePcmRecorder(private val context: Context) {
                         if (remain > 0) {
                             buffer.write(chunk, 0, min(read, remain))
                         }
+                    }
+                    if (onAmplitude != null && read >= 2) {
+                        var sumSq = 0.0
+                        val samples = read / 2
+                        var i = 0
+                        while (i + 1 < read) {
+                            val sample = ((chunk[i + 1].toInt() shl 8) or (chunk[i].toInt() and 0xff)).toShort().toDouble()
+                            sumSq += sample * sample
+                            i += 2
+                        }
+                        val rms = kotlin.math.sqrt(sumSq / samples.coerceAtLeast(1))
+                        val normalized = (rms / 9000.0).toFloat().coerceIn(0.08f, 1f)
+                        withContext(Dispatchers.Main) { onAmplitude(normalized) }
                     }
                 }
                 val sec = ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceIn(0, 60)

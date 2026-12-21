@@ -242,6 +242,7 @@ internal fun MomentsComposerScreen(
                             try {
                                 val blobs = mutableListOf<ByteArray>()
                                 var mediaKind = "none"
+                                var videoDurationSeconds = 1
                                 if (videoUri != null) {
                                     val prepared = ChatMediaPreparer.prepareVideo(context, videoUri!!)
                                     if (prepared == null) {
@@ -251,6 +252,7 @@ internal fun MomentsComposerScreen(
                                     }
                                     blobs.add(prepared.movieBytes)
                                     blobs.add(prepared.posterJpeg)
+                                    videoDurationSeconds = prepared.durationSeconds.coerceAtLeast(1)
                                     mediaKind = "video"
                                 } else if (imageUris.isNotEmpty()) {
                                     for (u in imageUris) {
@@ -272,7 +274,7 @@ internal fun MomentsComposerScreen(
                                     .put("visibility", visibility.wire)
                                     .put("content", content.trim())
                                     .put("mediaKind", mediaKind)
-                                if (mediaKind == "video") intent.put("videoDurationSeconds", 10)
+                                if (mediaKind == "video") intent.put("videoDurationSeconds", videoDurationSeconds)
                                 if (locationName.trim().isNotEmpty()) {
                                     intent.put(
                                         "location",

@@ -68,6 +68,20 @@ internal class WorkspacePreferences(context: Context, account: String) {
         store.edit().putString("$scope.preferences", root.toString()).apply()
     }
 
+    fun readHiddenThreads(): Set<String> =
+        store.getStringSet("$scope.hidden_threads", emptySet())?.toSet().orEmpty()
+
+    fun writeHiddenThreads(threads: Set<String>) {
+        store.edit().putStringSet("$scope.hidden_threads", threads.toSet()).apply()
+    }
+
+    fun readManualUnread(): Set<String> =
+        store.getStringSet("$scope.manual_unread", emptySet())?.toSet().orEmpty()
+
+    fun writeManualUnread(threads: Set<String>) {
+        store.edit().putStringSet("$scope.manual_unread", threads.toSet()).apply()
+    }
+
     private companion object {
         const val FILE = "app_preferences_v1"
 

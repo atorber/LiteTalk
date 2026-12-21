@@ -133,10 +133,16 @@ internal fun WorkspaceShell(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var active by remember { mutableStateOf(false) }
 
-    DisposableEffect(callController) {
+    DisposableEffect(controller, callController) {
+        controller.onCallEvents = { events ->
+            callController.handleSyncCallEvents(events) { callerId ->
+                controller.threads.firstOrNull { it.id == callerId }?.title ?: callerId
+            }
+        }
         CallPipHost.shouldAutoEnterPip = { callController.shouldEnterPipOnUserLeave }
         CallPipHost.onPipModeChanged = { inPip -> callController.onPictureInPictureChanged(inPip) }
         onDispose {
+            controller.onCallEvents = null
             CallPipHost.shouldAutoEnterPip = { false }
             CallPipHost.onPipModeChanged = {}
             callController.close()
@@ -226,6 +232,7 @@ internal fun WorkspaceShell(
                             selected = tab,
                             messagesUnreadCount = unmutedUnreadTotal,
                             messagesMutedDot = unmutedUnreadTotal == 0 && hasMutedUnread,
+                            contactsBadgeCount = controller.incomingFriends.size,
                             onSelect = { next ->
                                 if (next != tab) {
                                     tab = next
@@ -282,6 +289,8 @@ internal fun WorkspaceShell(
                                     tab = WorkspaceTab.Messages
                                 },
                                 modifier = Modifier.fillMaxSize(),
+                                incomingFriends = controller.incomingFriends,
+                                onFriendRequestHandled = controller::dismissFriendRequest,
                             )
                         }
                         WorkspaceTab.Discover -> DiscoverTabScreen(
@@ -295,6 +304,7 @@ internal fun WorkspaceShell(
                                             onBack = onBack,
                                             modifier = Modifier.fillMaxSize(),
                                             publishMoment = controller::publishMoment,
+                                            fetchMedia = controller::fetchMomentMedia,
                                         )
                                     }
                                 } else {
@@ -346,6 +356,7 @@ internal fun WorkspaceShell(
                                             onBack = onBack,
                                             modifier = Modifier.fillMaxSize(),
                                             uploadNotePlan = controller::uploadFavoriteNote,
+                                            fetchAsset = controller::fetchFavoriteMedia,
                                         )
                                     }
                                 } else {
@@ -477,6 +488,7 @@ private fun WorkspaceBottomBar(
     selected: WorkspaceTab,
     messagesUnreadCount: Int,
     messagesMutedDot: Boolean,
+    contactsBadgeCount: Int = 0,
     onSelect: (WorkspaceTab) -> Unit,
 ) {
     val colors = PyTheme.colors
@@ -500,6 +512,16 @@ private fun WorkspaceBottomBar(
                                         PyUnreadBadge(count = 1, muted = true)
                                     }
                                 },
+                            ) {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = tab.label,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                        } else if (tab == WorkspaceTab.Contacts && contactsBadgeCount > 0) {
+                            BadgedBox(
+                                badge = { PyUnreadBadge(count = contactsBadgeCount) },
                             ) {
                                 Icon(
                                     imageVector = tab.icon,

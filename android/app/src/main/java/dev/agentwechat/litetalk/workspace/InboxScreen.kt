@@ -148,9 +148,12 @@ internal fun InboxScreen(
             sendPicture = controller::sendPicture,
             sendOriginalPicture = controller::sendOriginalPicture,
             sendVideo = controller::sendVideo,
+            sendOriginalVideo = controller::sendOriginalVideo,
             sendVoice = controller::sendVoice,
             sendFile = controller::sendFile,
             sendSticker = controller::sendSticker,
+            savePreparedSticker = controller::savePreparedSticker,
+            downloadStickerPack = controller::downloadStickerPack,
             sendTextWithMentions = controller::sendTextWithMentions,
             callFeature = controller::featureCall,
             loadLibrarySticker = controller::loadLibrarySticker,
@@ -227,6 +230,7 @@ internal fun InboxScreen(
             }
             val threadTitle = controller.threads.firstOrNull { it.id == selected }?.title ?: selected
             val isGroup = selected.endsWith("@chatroom") || selected.endsWith("@im.chatroom")
+            val selectedPref = controller.threadPreference(selected)
             ChatScreen(
                 threadId = selected,
                 title = threadTitle,
@@ -250,6 +254,7 @@ internal fun InboxScreen(
                 mediaLease = if (state is InboxState.Connected && active) controller.connectionLease else 0L,
                 actionHost = actionHost,
                 typingEnabled = active,
+                peerTyping = controller.remoteTypingUntil[selected]?.let { it > System.currentTimeMillis() } == true,
                 senderNames = controller.senderNames,
                 onStartVoiceCall = onStartCall?.let { cb -> { cb(selected, threadTitle, false) } },
                 onStartVideoCall = onStartCall?.let { cb -> { cb(selected, threadTitle, true) } },
@@ -259,6 +264,20 @@ internal fun InboxScreen(
                     { appId, path, title, webUrl -> cb(appId, path, title, webUrl, selected) }
                 },
                 richHost = richHost,
+                isPinned = selectedPref?.effectivePinned == true,
+                isMuted = selectedPref?.effectiveMuted == true,
+                onTogglePin = if (selectedPref?.canPin != false) {
+                    {
+                        val cur = controller.threadPreference(selected)
+                        controller.setThreadPreference(selected, ThreadPreferenceKind.PIN, !(cur?.effectivePinned ?: false))
+                    }
+                } else null,
+                onToggleMute = if (selectedPref?.canMute != false) {
+                    {
+                        val cur = controller.threadPreference(selected)
+                        controller.setThreadPreference(selected, ThreadPreferenceKind.MUTE, !(cur?.effectiveMuted ?: false))
+                    }
+                } else null,
             )
         }
         forwardRequest?.let { request ->
@@ -461,6 +480,8 @@ internal fun InboxScreen(
                                                     canMute = entry?.canMute ?: true,
                                                     draftPreview = controller.draftPreviews[thread.id],
                                                     onMarkRead = { controller.markThreadRead(thread.id) },
+                                                    onMarkUnread = { controller.markThreadUnread(thread.id) },
+                                                    onHideThread = { controller.hideThread(thread.id) },
                                                     onTogglePin = {
                                                         val current = controller.threadPreference(thread.id)
                                                         val next = !(current?.effectivePinned ?: false)

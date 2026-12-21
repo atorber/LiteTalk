@@ -69,6 +69,7 @@ import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySearchField
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.pyui.PyUnreadBadge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -92,6 +93,8 @@ internal fun ContactsScreen(
     onBack: (() -> Unit)? = null,
     onOpenThread: (String) -> Unit,
     modifier: Modifier = Modifier,
+    incomingFriends: List<IncomingFriendItem> = emptyList(),
+    onFriendRequestHandled: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val directoryStore = remember(account) { ContactDirectoryStore(context, account) }
@@ -148,10 +151,11 @@ internal fun ContactsScreen(
     if (showingIncomingFriends) {
         IncomingFriendsScreen(
             ownAccount = account,
-            items = emptyList(),
+            items = incomingFriends,
             callFeature = call,
             onBack = { showingIncomingFriends = false },
             modifier = modifier,
+            onHandled = onFriendRequestHandled,
         )
         return
     }
@@ -203,20 +207,6 @@ internal fun ContactsScreen(
                         Icon(
                             imageVector = PyIcons.personAdd,
                             contentDescription = "添加朋友",
-                            tint = colors.accent,
-                        )
-                    }
-                    IconButton(onClick = { showingCreateGroup = true }) {
-                        Icon(
-                            imageVector = PyIcons.groupAdd,
-                            contentDescription = "发起群聊",
-                            tint = colors.accent,
-                        )
-                    }
-                    IconButton(onClick = { showingIncomingFriends = true }) {
-                        Icon(
-                            imageVector = PyIcons.notifications,
-                            contentDescription = "新的朋友",
                             tint = colors.accent,
                         )
                     }
@@ -366,6 +356,32 @@ internal fun ContactsScreen(
                                 }
                             }
                             PyGroupedCard {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { showingIncomingFriends = true }
+                                        .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(PyIcons.personAdd, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = "新的朋友",
+                                        style = type.body,
+                                        color = colors.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (incomingFriends.isNotEmpty()) {
+                                        PyUnreadBadge(count = incomingFriends.size)
+                                        Spacer(Modifier.width(6.dp))
+                                    }
+                                    Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
+                                }
+                                PyRowDivider()
+                                ContactActionRow("群聊 / 发起群聊", onClick = { showingCreateGroup = true }, icon = PyIcons.groupAdd)
+                                PyRowDivider()
                                 ContactActionRow("联系人标签", onClick = { showingLabels = true }, icon = PyIcons.tag)
                                 PyRowDivider()
                                 ContactActionRow(

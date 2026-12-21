@@ -14,6 +14,18 @@ internal data class MomentComment(
     val emojiDescriptions: List<String>,
 )
 
+internal data class MomentMediaItem(
+    val index: Int,
+    val cacheKey: String,
+    val mediaType: Int?,
+    val width: Int?,
+    val height: Int?,
+    val previewAvailable: Boolean,
+    val originalAvailable: Boolean,
+) {
+    val isVideo: Boolean get() = mediaType == 6 || mediaType == 4
+}
+
 internal data class MomentPost(
     val id: String,
     val publisher: String,
@@ -30,6 +42,7 @@ internal data class MomentPost(
     val comments: List<MomentComment>,
     val deleted: Boolean,
     val version: String = "",
+    val media: List<MomentMediaItem> = emptyList(),
 )
 
 internal data class MomentsSnapshot(val posts: List<MomentPost>, val more: Boolean, val limited: Boolean) {
@@ -77,6 +90,17 @@ internal fun parseMoment(value: JSONObject): MomentPost {
     val share = value.optJSONObject("share")
     val count = value.getInt("media_count")
     require(count in 0..128)
+    val mediaItems = value.optJSONArray("media")?.objects(128)?.mapIndexed { fallbackIdx, item ->
+        MomentMediaItem(
+            index = item.optInt("index", fallbackIdx),
+            cacheKey = item.optString("cache_key"),
+            mediaType = if (item.has("media_type") && !item.isNull("media_type")) item.optInt("media_type") else null,
+            width = if (item.has("width") && !item.isNull("width")) item.optInt("width") else null,
+            height = if (item.has("height") && !item.isNull("height")) item.optInt("height") else null,
+            previewAvailable = item.optBoolean("preview_available", false),
+            originalAvailable = item.optBoolean("original_available", false),
+        )
+    }.orEmpty()
     return MomentPost(
         id, publisher, author, value.seconds("created_at"), value.text("content", 65536), location, count,
         share?.optionalText("title", 4096)?.ifBlank { "分享内容" }.orEmpty(),
@@ -84,6 +108,7 @@ internal fun parseMoment(value: JSONObject): MomentPost {
         value.count("like_count"), value.count("comment_count"), likes, comments,
         value.optBoolean("remote_deleted", false) || value.optBoolean("delete_accepted", false),
         version,
+        mediaItems,
     )
 }
 

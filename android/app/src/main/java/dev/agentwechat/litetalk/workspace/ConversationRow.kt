@@ -89,15 +89,20 @@ internal fun ConversationRow(
     onToggleMute: (() -> Unit)? = null,
     draftPreview: String? = null,
     onMarkRead: (() -> Unit)? = null,
+    onMarkUnread: (() -> Unit)? = null,
+    onHideThread: (() -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
     val density = LocalDensity.current
     var menuOpen by remember(thread.id) { mutableStateOf(false) }
     val showMarkRead = thread.unreadCount > 0 && onMarkRead != null
-    val swipeActionsEnabled = (canPin && onTogglePin != null) || (canMute && onToggleMute != null) || showMarkRead
-    val actionWidthDp = 72.dp
-    val actionCount = (if (showMarkRead) 1 else 0) + 2
+    val showMarkUnread = thread.unreadCount == 0 && onMarkUnread != null
+    val showReadToggle = showMarkRead || showMarkUnread
+    val showHide = onHideThread != null
+    val swipeActionsEnabled = (canPin && onTogglePin != null) || (canMute && onToggleMute != null) || showReadToggle || showHide
+    val actionWidthDp = 68.dp
+    val actionCount = (if (showReadToggle) 1 else 0) + 2 + (if (showHide) 1 else 0)
     val maxRevealPx = with(density) { (actionWidthDp * actionCount).toPx() }
     var rawOffsetX by remember(thread.id) { mutableFloatStateOf(0f) }
     var dragging by remember(thread.id) { mutableStateOf(false) }
@@ -121,7 +126,7 @@ internal fun ConversationRow(
                     .matchParentSize(),
                 horizontalArrangement = Arrangement.End,
             ) {
-                if (showMarkRead) {
+                if (showReadToggle) {
                     Box(
                         modifier = Modifier
                             .width(actionWidthDp)
@@ -129,12 +134,12 @@ internal fun ConversationRow(
                             .background(colors.tintBlue)
                             .clickable {
                                 rawOffsetX = 0f
-                                onMarkRead?.invoke()
+                                if (showMarkRead) onMarkRead?.invoke() else onMarkUnread?.invoke()
                             },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "标为已读",
+                            text = if (showMarkRead) "标为已读" else "标为未读",
                             style = type.footnote,
                             color = colors.tokenWhite,
                             maxLines = 1,
@@ -176,6 +181,26 @@ internal fun ConversationRow(
                         color = colors.tokenWhite,
                         maxLines = 1,
                     )
+                }
+                if (showHide) {
+                    Box(
+                        modifier = Modifier
+                            .width(actionWidthDp)
+                            .fillMaxHeight()
+                            .background(colors.destructive)
+                            .clickable {
+                                rawOffsetX = 0f
+                                onHideThread?.invoke()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "隐藏",
+                            style = type.footnote,
+                            color = colors.tokenWhite,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -317,6 +342,15 @@ internal fun ConversationRow(
                         onMarkRead?.invoke()
                     },
                 )
+            } else if (showMarkUnread) {
+                DropdownMenuItem(
+                    text = { Text("标为未读") },
+                    leadingIcon = { Icon(PyIcons.notifications, contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        onMarkUnread?.invoke()
+                    },
+                )
             }
             DropdownMenuItem(
                 text = { Text(if (pinned) "取消置顶该会话" else "置顶该会话") },
@@ -336,6 +370,16 @@ internal fun ConversationRow(
                     onToggleMute?.invoke()
                 },
             )
+            if (showHide) {
+                DropdownMenuItem(
+                    text = { Text("不显示该聊天", color = colors.destructive) },
+                    leadingIcon = { Icon(PyIcons.visibilityOff, contentDescription = null, tint = colors.destructive) },
+                    onClick = {
+                        menuOpen = false
+                        onHideThread?.invoke()
+                    },
+                )
+            }
         }
     }
 }

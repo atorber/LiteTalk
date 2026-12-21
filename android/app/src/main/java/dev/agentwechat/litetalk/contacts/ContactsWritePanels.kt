@@ -245,6 +245,7 @@ internal fun IncomingFriendsScreen(
     callFeature: suspend (JSONObject) -> JSONObject,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onHandled: ((String) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     val scope = rememberCoroutineScope()
@@ -309,7 +310,13 @@ internal fun IncomingFriendsScreen(
                                                         .put("intent", intent),
                                                 )
                                             }.onSuccess { reply ->
-                                                notice = reply.optString("error").ifBlank { "已通过「${item.displayName}」的好友申请。" }
+                                                val err = reply.optString("error")
+                                                if (err.isBlank()) {
+                                                    notice = "已通过「${item.displayName}」的好友申请。"
+                                                    onHandled?.invoke(item.serverId)
+                                                } else {
+                                                    notice = err
+                                                }
                                             }.onFailure {
                                                 notice = "操作失败，请检查网络。"
                                             }
@@ -346,7 +353,13 @@ internal fun IncomingFriendsScreen(
                                                         .put("intent", intent),
                                                 )
                                             }.onSuccess { reply ->
-                                                notice = reply.optString("error").ifBlank { "已拒绝该好友申请。" }
+                                                val err = reply.optString("error")
+                                                if (err.isBlank()) {
+                                                    notice = "已拒绝该好友申请。"
+                                                    onHandled?.invoke(item.serverId)
+                                                } else {
+                                                    notice = err
+                                                }
                                             }.onFailure {
                                                 notice = "操作失败。"
                                             }

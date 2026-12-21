@@ -37,6 +37,9 @@ internal object MediaNative {
     const val FILE = 0
     const val VIDEO = 1
     const val ORIGINAL_PICTURE = 2
+    const val MOMENTS = 3
+    const val FAVORITE = 4
+    const val CHANNELS = 5
     const val PICTURE_PREVIEW = 0
     const val VOICE = 1
     const val MAX_CONTROL_BYTES = 2 * 1024 * 1024

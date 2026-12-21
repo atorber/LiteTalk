@@ -201,11 +201,7 @@ internal fun SettingsScreen(
             val autoAccount = autoDownloadAccount
             SettingsSection(
                 "自动下载",
-                // 说明必须与实际行为一致：下限按账号存在本机，但安卓端还没有账号隔离的媒体磁盘缓存，
-                // 预取下来的字节会立刻释放（见 InboxController 的 PREFETCH_ENABLED），所以这里只保存
-                // 偏好、并明确告诉用户当前仍需手动下载，不承诺任何自动行为。
-                footer = "上限按账号保存在这台设备上。本版本的媒体缓存尚未移植，图片、视频与文件仍需手动下载；" +
-                    "这里的选择会在缓存层落地后生效。",
+                footer = "上限按账号保存在这台设备上。打开会话时，不超过上限的图片、语音与文件将自动预取到账号隔离的本机缓存中，再次查看无需重复消耗流量。",
             ) {
                 if (autoAccount == null) {
                     Text(

@@ -183,6 +183,24 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         }
     }
 
+    internal suspend fun sendOriginalVideo(
+        control: JSONObject,
+        movie: ByteArray,
+        poster: ByteArray,
+        sourceFd: Int,
+        journalFd: Int,
+        transfer: MediaNative.Transfer,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val reply = UploadPushNative.sendOriginalVideo(
+                handle, bytes, movie, poster, sourceFd, journalFd, transfer.id,
+            ) ?: error("Native original video send returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
+        }
+    }
+
     internal suspend fun sendVoice(control: JSONObject, pcm: ByteArray): JSONObject =
         withContext(Dispatchers.IO) {
             val bytes = control.toString().toByteArray(Charsets.UTF_8)
@@ -280,6 +298,15 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
                 val reply = UploadPushNative.savePreparedSticker(handle, bytes, gif)
                     ?: error("Native save sticker returned no reply")
                 JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun downloadStickerPack(control: JSONObject): ByteArray? =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                UploadPushNative.downloadStickerPack(handle, bytes)
             }
         }
 

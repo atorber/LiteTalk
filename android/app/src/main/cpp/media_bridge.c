@@ -23,6 +23,9 @@ extern XMNativeReply xm_session_fetch_file_into(const XMNativeSession *, const u
 extern XMNativeReply xm_session_fetch_file_into_bounded(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *, uint64_t);
 extern XMNativeReply xm_session_fetch_video_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
 extern XMNativeReply xm_session_fetch_original_picture_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
+extern XMNativeReply xm_session_fetch_moments_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
+extern XMNativeReply xm_session_fetch_favorite_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
+extern XMNativeReply xm_session_fetch_channels_into(const XMNativeSession *, const uint8_t *, size_t, int32_t, const XMFileTransfer *);
 extern XMNativeReply xm_session_fetch_picture_preview(const XMNativeSession *, const uint8_t *, size_t, const XMFileTransfer *);
 extern XMNativeReply xm_session_fetch_voice(const XMNativeSession *, const uint8_t *, size_t, const XMFileTransfer *);
 
@@ -158,12 +161,12 @@ static int media_destination(jint fd) {
     }
     return copy;
 }
-// kind: 0 attachment, 1 video, 2 original picture. Returns a JSON receipt/error,
-// never the file itself. Null is bridge rejection/allocation failure, NOT success.
+// kind: 0 attachment, 1 video, 2 original picture, 3 moments, 4 favorite, 5 channels.
+// Returns a JSON receipt/error, never the file itself. Null is bridge rejection/allocation failure, NOT success.
 MEDIA_JNI(jbyteArray, fetchInto)(JNIEnv *env, jclass cls, jlong session,
     jbyteArray control, jint fd, jlong transfer, jint kind) {
     (void)cls;
-    if (session == 0 || kind < 0 || kind > 2) return NULL;
+    if (session == 0 || kind < 0 || kind > 5) return NULL;
     int copy = media_destination(fd);
     if (copy < 0) return NULL;
     size_t len = 0;
@@ -175,7 +178,10 @@ MEDIA_JNI(jbyteArray, fetchInto)(JNIEnv *env, jclass cls, jlong session,
     switch (kind) {
         case 0: reply = xm_session_fetch_file_into(owner, bytes, len, copy, signal); break;
         case 1: reply = xm_session_fetch_video_into(owner, bytes, len, copy, signal); break;
-        default: reply = xm_session_fetch_original_picture_into(owner, bytes, len, copy, signal); break;
+        case 2: reply = xm_session_fetch_original_picture_into(owner, bytes, len, copy, signal); break;
+        case 3: reply = xm_session_fetch_moments_into(owner, bytes, len, copy, signal); break;
+        case 4: reply = xm_session_fetch_favorite_into(owner, bytes, len, copy, signal); break;
+        default: reply = xm_session_fetch_channels_into(owner, bytes, len, copy, signal); break;
     }
     free(bytes);
     close(copy);

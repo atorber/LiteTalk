@@ -156,6 +156,46 @@ internal class CallController(
         )
     }
 
+    /**
+     * 处理同步页里的 `callEvents`（`call_notifications.rs`）：
+     * - `voice` / `video`：若未过期且具备接听资格，弹出全屏振铃与来电通知；
+     * - `cancelled`：若对应正在振铃的来电，立即撤销来电通知并结束振铃。
+     */
+    fun handleSyncCallEvents(
+        events: org.json.JSONArray,
+        resolveName: (String) -> String,
+    ) {
+        val nowSec = System.currentTimeMillis() / 1000L
+        for (i in 0 until events.length()) {
+            val ev = events.optJSONObject(i) ?: continue
+            val id = ev.optString("id")
+            if (id.isBlank()) continue
+            when (val kind = ev.optString("kind")) {
+                "voice", "video" -> {
+                    val expiresAt = ev.optLong("expiresAt", 0L)
+                    if (expiresAt > 0L && expiresAt < nowSec) continue
+                    if (ev.has("canAnswer") && !ev.optBoolean("canAnswer", true)) continue
+                    val caller = ev.optString("caller")
+                    if (caller.isBlank()) continue
+                    val callerName = resolveName(caller).ifBlank { caller }
+                    presentIncomingCall(
+                        callId = id,
+                        callerId = caller,
+                        callerName = callerName,
+                        video = (kind == "video"),
+                    )
+                }
+                "cancelled" -> {
+                    val current = session
+                    if (current != null && current.phase == CallPhase.Incoming && current.id == id) {
+                        NotificationCenter.cancelCallNotification(context, id)
+                        finishCall("对方已取消呼叫")
+                    }
+                }
+            }
+        }
+    }
+
     fun answerIncomingCall() {
         val current = session ?: return
         if (current.phase != CallPhase.Incoming) return

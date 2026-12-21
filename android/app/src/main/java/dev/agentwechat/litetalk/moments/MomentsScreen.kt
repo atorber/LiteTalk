@@ -1,16 +1,25 @@
 package dev.agentwechat.litetalk.moments
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -19,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
@@ -40,9 +50,15 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -58,11 +74,14 @@ import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import kotlin.coroutines.coroutineContext
@@ -74,6 +93,9 @@ import kotlin.coroutines.coroutineContext
  * [onBack] is null when this page is a tab root: the feed then shows no back button and does not
  * intercept the system back key. Pushed pages (动态详情 / 作者朋友圈) always keep their own back.
  */
+internal typealias MomentMediaFetcher =
+    suspend (postId: String, version: String, index: Int, preview: Boolean, commentIndex: Int?, commentKind: String?) -> Pair<File, String>?
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MomentsScreen(
@@ -82,6 +104,7 @@ internal fun MomentsScreen(
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     publishMoment: (suspend (intent: JSONObject, mediaBlobs: List<ByteArray>) -> JSONObject)? = null,
+    fetchMedia: MomentMediaFetcher? = null,
 ) {
     val scope = rememberCoroutineScope()
     val latestCall by rememberUpdatedState(call)
@@ -91,6 +114,7 @@ internal fun MomentsScreen(
     var showingInbox by remember(account) { mutableStateOf(false) }
     var commentingPost by remember(account) { mutableStateOf<MomentPost?>(null) }
     var interactionNotice by remember(account) { mutableStateOf<String?>(null) }
+    var viewingMedia by remember(account) { mutableStateOf<MomentViewerRequest?>(null) }
     val latestAuthor by rememberUpdatedState(author)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(state, lifecycle) {
@@ -141,7 +165,18 @@ internal fun MomentsScreen(
             more = { page.load(scope, { latestCall(it) }, append = true) },
             modifier = modifier,
             autoLoad = { nearEnd -> page.autoLoadMore(nearEnd, scope) { latestCall(it) } },
+            fetchMedia = fetchMedia,
+            onOpenMedia = { viewingMedia = it },
         )
+        viewingMedia?.let { req ->
+            if (fetchMedia != null) {
+                MomentMediaViewerDialog(
+                    request = req,
+                    fetchMedia = fetchMedia,
+                    onDismiss = { viewingMedia = null },
+                )
+            }
+        }
         return
     }
     fun back() {
@@ -342,7 +377,12 @@ internal fun MomentsScreen(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            MomentBody(post, expanded = true)
+                            MomentBody(
+                                post = post,
+                                expanded = true,
+                                fetchMedia = fetchMedia,
+                                onOpenMedia = { viewingMedia = it },
+                            )
                         }
                     }
                 }
@@ -376,7 +416,13 @@ internal fun MomentsScreen(
                         isLast = index == post.comments.lastIndex,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding),
                     ) {
-                        CommentRow(comment, post)
+                        CommentRow(
+                            comment = comment,
+                            commentIndex = index,
+                            post = post,
+                            fetchMedia = fetchMedia,
+                            onOpenMedia = { viewingMedia = it },
+                        )
                     }
                 }
                 item {
@@ -495,7 +541,7 @@ internal fun MomentsScreen(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    if (post.shareTitle.isNotBlank() || post.mediaCount > 0) {
+                                    if (post.shareTitle.isNotBlank()) {
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -504,26 +550,30 @@ internal fun MomentsScreen(
                                                 .padding(10.dp),
                                             verticalArrangement = Arrangement.spacedBy(2.dp),
                                         ) {
-                                            if (post.shareTitle.isNotBlank()) {
-                                                Text(
-                                                    text = "分享 · ${post.shareTitle}",
-                                                    style = type.subheadline,
-                                                    color = colors.primaryText,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                if (post.shareSource.isNotBlank()) {
-                                                    Text(post.shareSource, style = type.caption, color = colors.secondaryText)
-                                                }
-                                            }
-                                            if (post.mediaCount > 0) {
-                                                Text(
-                                                    "包含 ${post.mediaCount} 项媒体（暂不可查看）",
-                                                    style = type.caption,
-                                                    color = colors.secondaryText,
-                                                )
+                                            Text(
+                                                text = "分享 · ${post.shareTitle}",
+                                                style = type.subheadline,
+                                                color = colors.primaryText,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (post.shareSource.isNotBlank()) {
+                                                Text(post.shareSource, style = type.caption, color = colors.secondaryText)
                                             }
                                         }
+                                    }
+                                    if (post.media.isNotEmpty() && fetchMedia != null) {
+                                        MomentMediaGrid(
+                                            post = post,
+                                            fetchMedia = fetchMedia,
+                                            onOpenMedia = { viewingMedia = it },
+                                        )
+                                    } else if (post.mediaCount > 0) {
+                                        Text(
+                                            "包含 ${post.mediaCount} 项媒体",
+                                            style = type.caption,
+                                            color = colors.secondaryText,
+                                        )
                                     }
                                     if (post.content.isBlank() && post.shareTitle.isBlank() && post.mediaCount == 0) {
                                         Text("该动态没有可展示的文字或媒体。", style = type.footnote, color = colors.secondaryText)
@@ -589,6 +639,15 @@ internal fun MomentsScreen(
             }
         }
     }
+    viewingMedia?.let { req ->
+        if (fetchMedia != null) {
+            MomentMediaViewerDialog(
+                request = req,
+                fetchMedia = fetchMedia,
+                onDismiss = { viewingMedia = null },
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -600,6 +659,8 @@ private fun MomentsAuthorPanel(
     more: () -> Unit,
     modifier: Modifier,
     autoLoad: (Boolean) -> Unit = {},
+    fetchMedia: MomentMediaFetcher? = null,
+    onOpenMedia: (MomentViewerRequest) -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
     val colors = PyTheme.colors
@@ -612,12 +673,6 @@ private fun MomentsAuthorPanel(
     Column(modifier.fillMaxSize()) {
         PyInlineTopBar(title = "${state.title} 的朋友圈", onBack = onBack)
         Text(state.username, style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
-        Text(
-            "只读 · 图片、视频与评论媒体尚未接入下载/播放。",
-            style = type.footnote,
-            color = colors.secondaryText,
-            modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
-        )
         state.error?.let { message ->
             if (!state.busy && state.failedMode != "more") {
                 MomentsErrorRow(
@@ -661,13 +716,24 @@ private fun MomentsAuthorPanel(
                             Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            MomentBody(post, expanded = true)
+                            MomentBody(
+                                post = post,
+                                expanded = true,
+                                fetchMedia = fetchMedia,
+                                onOpenMedia = onOpenMedia,
+                            )
                             if (post.likes.isNotEmpty()) Text("赞：${post.likes.joinToString("、")}", style = type.footnote, color = colors.secondaryText)
                             Text("${post.likeCount?.toString() ?: "未知"} 赞 · ${post.commentCount?.toString() ?: "未知"} 评论", style = type.footnote, color = colors.secondaryText)
                         }
-                        post.comments.forEach { comment ->
+                        post.comments.forEachIndexed { commentIdx, comment ->
                             PyRowDivider()
-                            CommentRow(comment, post)
+                            CommentRow(
+                                comment = comment,
+                                commentIndex = commentIdx,
+                                post = post,
+                                fetchMedia = fetchMedia,
+                                onOpenMedia = onOpenMedia,
+                            )
                         }
                     }
                 }
@@ -747,8 +813,260 @@ private fun MomentCard(
     Column(modifier.fillMaxWidth().clip(shape).background(PyTheme.colors.cardBackground), content = content)
 }
 
+internal data class MomentViewerRequest(
+    val postId: String,
+    val version: String,
+    val index: Int,
+    val isVideo: Boolean = false,
+    val commentIndex: Int? = null,
+    val commentKind: String? = null,
+)
+
 @Composable
-private fun MomentBody(post: MomentPost, expanded: Boolean) {
+private fun MomentMediaGrid(
+    post: MomentPost,
+    fetchMedia: MomentMediaFetcher,
+    onOpenMedia: (MomentViewerRequest) -> Unit,
+) {
+    val items = post.media.take(9)
+    if (items.isEmpty()) return
+    val columns = when (items.size) {
+        1 -> 1
+        2, 4 -> 2
+        else -> 3
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        items.chunked(columns).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                rowItems.forEach { item ->
+                    val tileModifier = if (columns == 1) {
+                        Modifier
+                            .fillMaxWidth(0.72f)
+                            .height(190.dp)
+                    } else {
+                        Modifier
+                            .weight(1f)
+                            .aspectRatio(1f)
+                    }
+                    MomentMediaTile(
+                        postId = post.id,
+                        version = post.version,
+                        item = item,
+                        fetchMedia = fetchMedia,
+                        onClick = {
+                            onOpenMedia(
+                                MomentViewerRequest(
+                                    postId = post.id,
+                                    version = post.version,
+                                    index = item.index,
+                                    isVideo = item.isVideo,
+                                ),
+                            )
+                        },
+                        modifier = tileModifier,
+                    )
+                }
+                if (columns > 1 && rowItems.size < columns) {
+                    repeat(columns - rowItems.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MomentMediaTile(
+    postId: String,
+    version: String,
+    item: MomentMediaItem,
+    fetchMedia: MomentMediaFetcher,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = PyTheme.colors
+    var bitmap by remember(postId, version, item.index) { mutableStateOf<Bitmap?>(null) }
+    var loading by remember(postId, version, item.index) { mutableStateOf(true) }
+    LaunchedEffect(postId, version, item.index) {
+        loading = true
+        val downloaded = runCatching {
+            fetchMedia(postId, version, item.index, true, null, null)
+        }.getOrNull()
+        bitmap = downloaded?.first?.let { file ->
+            withContext(Dispatchers.IO) { decodeSampledBitmap(file, 480) }
+        }
+        loading = false
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.groupedBackground)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = if (item.isVideo) "动态视频封面" else "动态图片",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else if (loading) {
+            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+        } else {
+            Icon(
+                imageVector = if (item.isVideo) PyIcons.video else PyIcons.image,
+                contentDescription = null,
+                tint = colors.tertiaryText,
+                modifier = Modifier.size(26.dp),
+            )
+        }
+        if (item.isVideo) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = PyIcons.play,
+                    contentDescription = "播放视频",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MomentMediaViewerDialog(
+    request: MomentViewerRequest,
+    fetchMedia: MomentMediaFetcher,
+    onDismiss: () -> Unit,
+) {
+    var mediaFile by remember(request) { mutableStateOf<File?>(null) }
+    var mediaKind by remember(request) { mutableStateOf(if (request.isVideo) "video" else "image") }
+    var bitmap by remember(request) { mutableStateOf<Bitmap?>(null) }
+    var loading by remember(request) { mutableStateOf(true) }
+    var failed by remember(request) { mutableStateOf(false) }
+
+    LaunchedEffect(request) {
+        loading = true
+        failed = false
+        val result = runCatching {
+            fetchMedia(
+                request.postId,
+                request.version,
+                request.index,
+                false,
+                request.commentIndex,
+                request.commentKind,
+            )
+        }.getOrNull() ?: runCatching {
+            fetchMedia(
+                request.postId,
+                request.version,
+                request.index,
+                true,
+                request.commentIndex,
+                request.commentKind,
+            )
+        }.getOrNull()
+        if (result == null) {
+            failed = true
+        } else {
+            mediaFile = result.first
+            mediaKind = result.second
+            if (mediaKind != "video") {
+                bitmap = withContext(Dispatchers.IO) { decodeSampledBitmap(result.first, 2048) }
+                if (bitmap == null) failed = true
+            }
+        }
+        loading = false
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                loading -> CircularProgressIndicator(color = Color.White)
+                failed -> Text("媒体加载失败，请稍后重试。", color = Color.White, style = PyTheme.type.body)
+                mediaKind == "video" && mediaFile != null -> {
+                    val file = mediaFile!!
+                    AndroidView(
+                        factory = { ctx ->
+                            VideoView(ctx).apply {
+                                val controller = MediaController(ctx)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setVideoURI(Uri.fromFile(file))
+                                setOnPreparedListener { mp ->
+                                    mp.isLooping = true
+                                    start()
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                bitmap != null -> {
+                    Image(
+                        bitmap = bitmap!!.asImageBitmap(),
+                        contentDescription = "动态原图",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable(onClick = onDismiss),
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f)),
+            ) {
+                Icon(PyIcons.close, contentDescription = "关闭预览", tint = Color.White)
+            }
+        }
+    }
+}
+
+private fun decodeSampledBitmap(file: File, maxEdge: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= maxEdge || bounds.outHeight / (sample * 2) >= maxEdge) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return runCatching { BitmapFactory.decodeFile(file.path, opts) }.getOrNull()
+}
+
+@Composable
+private fun MomentBody(
+    post: MomentPost,
+    expanded: Boolean,
+    fetchMedia: MomentMediaFetcher? = null,
+    onOpenMedia: (MomentViewerRequest) -> Unit = {},
+) {
     val colors = PyTheme.colors
     val type = PyTheme.type
     Text(post.author, style = type.headline, color = colors.accent)
@@ -763,13 +1081,27 @@ private fun MomentBody(post: MomentPost, expanded: Boolean) {
         Text("分享 · ${post.shareTitle}", style = type.subheadline, color = colors.primaryText)
         if (post.shareSource.isNotBlank()) Text(post.shareSource, style = type.footnote, color = colors.secondaryText)
     }
-    if (post.mediaCount > 0) Text("包含 ${post.mediaCount} 项媒体（当前版本暂不可查看）", style = type.footnote, color = colors.secondaryText)
+    if (post.media.isNotEmpty() && fetchMedia != null) {
+        MomentMediaGrid(
+            post = post,
+            fetchMedia = fetchMedia,
+            onOpenMedia = onOpenMedia,
+        )
+    } else if (post.mediaCount > 0) {
+        Text("包含 ${post.mediaCount} 项媒体", style = type.footnote, color = colors.secondaryText)
+    }
     if (post.content.isBlank() && post.shareTitle.isBlank() && post.mediaCount == 0) Text("该动态没有可展示的文字或媒体。", style = type.footnote, color = colors.secondaryText)
     if (post.location.isNotBlank()) Text(post.location, style = type.footnote, color = colors.secondaryText)
 }
 
 @Composable
-private fun CommentRow(comment: MomentComment, post: MomentPost) {
+private fun CommentRow(
+    comment: MomentComment,
+    commentIndex: Int,
+    post: MomentPost,
+    fetchMedia: MomentMediaFetcher? = null,
+    onOpenMedia: (MomentViewerRequest) -> Unit = {},
+) {
     val target = comment.replyUsername.takeIf(String::isNotBlank)?.let { username ->
         post.comments.firstOrNull { it.username == username }?.author
             ?: if (post.publisher == username) post.author else username
@@ -782,9 +1114,101 @@ private fun CommentRow(comment: MomentComment, post: MomentPost) {
     ) {
         Text(comment.author + (target?.let { " 回复 $it" } ?: ""), style = type.subheadline, color = colors.secondaryText)
         if (comment.content.isNotBlank()) SelectionContainer { Text(comment.content, style = type.body, color = colors.primaryText) }
-        if (comment.imageCount > 0) Text("${comment.imageCount} 张评论图片（暂不可查看）", style = type.footnote, color = colors.secondaryText)
-        if (comment.emojiDescriptions.isNotEmpty()) Text("表情：${comment.emojiDescriptions.joinToString("、")}（暂不可查看）", style = type.footnote, color = colors.secondaryText)
+        if (comment.imageCount > 0) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                repeat(comment.imageCount.coerceAtMost(4)) { imgIdx ->
+                    CommentMediaChip(
+                        label = "评论图 ${imgIdx + 1}",
+                        postId = post.id,
+                        version = post.version,
+                        commentIndex = commentIndex,
+                        mediaIndex = imgIdx,
+                        kind = "image",
+                        fetchMedia = fetchMedia,
+                        onOpen = {
+                            onOpenMedia(
+                                MomentViewerRequest(
+                                    postId = post.id,
+                                    version = post.version,
+                                    index = imgIdx,
+                                    commentIndex = commentIndex,
+                                    commentKind = "image",
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
+        }
+        if (comment.emojiDescriptions.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                comment.emojiDescriptions.take(4).forEachIndexed { emojiIdx, desc ->
+                    CommentMediaChip(
+                        label = desc,
+                        postId = post.id,
+                        version = post.version,
+                        commentIndex = commentIndex,
+                        mediaIndex = emojiIdx,
+                        kind = "emoji",
+                        fetchMedia = fetchMedia,
+                        onOpen = {
+                            onOpenMedia(
+                                MomentViewerRequest(
+                                    postId = post.id,
+                                    version = post.version,
+                                    index = emojiIdx,
+                                    commentIndex = commentIndex,
+                                    commentKind = "emoji",
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
+        }
         Text(momentDate(comment.createdAt), style = type.caption, color = colors.tertiaryText)
+    }
+}
+
+@Composable
+private fun CommentMediaChip(
+    label: String,
+    postId: String,
+    version: String,
+    commentIndex: Int,
+    mediaIndex: Int,
+    kind: String,
+    fetchMedia: MomentMediaFetcher?,
+    onOpen: () -> Unit,
+) {
+    val colors = PyTheme.colors
+    var bmp by remember(postId, version, commentIndex, mediaIndex, kind) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(postId, version, commentIndex, mediaIndex, kind, fetchMedia) {
+        if (fetchMedia == null) return@LaunchedEffect
+        val loaded = runCatching {
+            fetchMedia(postId, version, mediaIndex, true, commentIndex, kind)
+        }.getOrNull()
+        bmp = loaded?.first?.let { f -> withContext(Dispatchers.IO) { decodeSampledBitmap(f, 160) } }
+    }
+    Box(
+        modifier = Modifier
+            .size(52.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(colors.groupedBackground)
+            .clickable(onClick = onOpen),
+        contentAlignment = Alignment.Center,
+    ) {
+        val b = bmp
+        if (b != null) {
+            Image(
+                bitmap = b.asImageBitmap(),
+                contentDescription = label,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text(label.take(4), style = PyTheme.type.caption2, color = colors.secondaryText, maxLines = 1)
+        }
     }
 }
 

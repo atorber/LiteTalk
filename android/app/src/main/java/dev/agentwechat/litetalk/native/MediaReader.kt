@@ -37,12 +37,17 @@ internal object MediaReader {
     class Voice internal constructor(val wave: ByteArray, private val lease: Lease) : Result {
         override fun close() { lease.close() }
     }
-    /** [close] releases the lease and deletes the private cache file. */
-    class Video internal constructor(val file: File, val seconds: Int, private val lease: Lease) : Result {
+    /** [close] releases the lease and deletes the private cache file when [deleteOnClose] is true. */
+    class Video internal constructor(
+        val file: File,
+        val seconds: Int,
+        private val lease: Lease,
+        private val deleteOnClose: Boolean = true,
+    ) : Result {
         private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
         override fun close() {
             if (closed.compareAndSet(false, true)) {
-                file.delete()
+                if (deleteOnClose) file.delete()
                 lease.close()
             }
         }
@@ -75,6 +80,11 @@ internal object MediaReader {
         live++
         Lease(bytes)
     }
+
+    internal fun cachedImage(bitmap: Bitmap): Image = Image(bitmap, limited = false, lease = reserve(IMAGE_LEASE))
+    internal fun cachedVoice(wave: ByteArray): Voice = Voice(wave, lease = reserve(VOICE_LEASE))
+    internal fun cachedVideo(file: File, seconds: Int): Video =
+        Video(file, seconds, lease = reserve(VIDEO_LEASE), deleteOnClose = false)
 
     /** Largest video the viewer will download; matches Rust MAX_VIDEO_DOWNLOAD_BYTES. */
     internal const val MAX_VIDEO_BYTES = 512L * 1024 * 1024

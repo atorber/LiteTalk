@@ -32,10 +32,30 @@ internal data class ContactRow(val id: String, val profile: JSONObject? = null) 
         id.startsWith("gh_") || profile?.text("businessKind") != null || id.contains('@') -> ContactCategory.OTHER
         else -> ContactCategory.DIRECT
     }
+    private val searchInitials: String? by lazy(LazyThreadSafetyMode.NONE) {
+        val candidate = listOfNotNull(title, profile?.text("nickname"))
+            .distinct()
+            .mapNotNull { text ->
+                runCatching { dev.agentwechat.litetalk.native.XmNative.contactSearchInitials(text) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+            }
+            .joinToString(" ")
+        candidate.takeIf { it.isNotBlank() }
+    }
+
     fun matches(query: String): Boolean {
         if (query.toByteArray().size > 512) return false
-        val fields = listOfNotNull(id, title, profile?.text("nickname"), profile?.text("alias"),
-            profile?.text("corpName"), profile?.text("nicknamePinyin"), profile?.text("remarkPinyin"))
+        val fields = listOfNotNull(
+            id,
+            title,
+            profile?.text("nickname"),
+            profile?.text("alias"),
+            profile?.text("corpName"),
+            profile?.text("nicknamePinyin"),
+            profile?.text("remarkPinyin"),
+            searchInitials,
+        )
         return query.trim().split(Regex("\\s+")).all { term -> fields.any { it.contains(term, ignoreCase = true) } }
     }
 }

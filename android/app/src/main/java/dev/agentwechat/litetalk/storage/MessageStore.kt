@@ -94,6 +94,25 @@ internal class MessageStore(
                 val value = deferred.getJSONObject(i).toString()
                 db.execSQL("INSERT OR IGNORE INTO deferred(account,payload) VALUES(?,?)", arrayOf(account, value))
             }
+            val friendRequests = frozen.optJSONArray("friendRequests") ?: JSONArray()
+            for (i in 0 until friendRequests.length()) {
+                val req = friendRequests.optJSONObject(i) ?: continue
+                val serverId = req.optString("serverID").ifBlank { req.optString("serverId") }
+                val peer = req.optString("peer")
+                if (serverId.isBlank() || peer.isBlank()) continue
+                val stamp = req.optLong("timestamp", 0L).coerceAtLeast(0L)
+                db.insertWithOnConflict(
+                    "friend_requests",
+                    null,
+                    values(
+                        "server_id" to serverId,
+                        "peer" to peer,
+                        "stamp" to stamp,
+                        "payload" to req.toString(),
+                    ),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
             // Event consumers may lag behind sync. Preserve nonempty event pages before advancing;
             // routine empty polling pages only update the cursor and cannot grow the journal.
             // Raw evidence can contain private media; callers must never expose journal pages as history.
@@ -204,6 +223,24 @@ internal class MessageStore(
     @Synchronized fun deferredCommands(): List<JSONObject> = helper.readableDatabase.rawQuery(
         "SELECT payload FROM deferred WHERE account=? ORDER BY rowid", arrayOf(account),
     ).use { rows -> buildList { while (rows.moveToNext()) add(JSONObject(rows.getString(0))) } }
+
+    /** Retained incoming friend verification envelopes, newest first. */
+    @Synchronized fun friendRequests(limit: Int = 200): List<JSONObject> {
+        require(limit in 1..500)
+        return helper.readableDatabase.rawQuery(
+            "SELECT payload FROM friend_requests WHERE account=? ORDER BY stamp DESC, server_id DESC LIMIT ?",
+            arrayOf(account, limit.toString()),
+        ).use { rows -> buildList { while (rows.moveToNext()) add(JSONObject(rows.getString(0))) } }
+    }
+
+    @Synchronized fun removeFriendRequest(serverID: String) {
+        if (serverID.isBlank()) return
+        helper.writableDatabase.delete(
+            "friend_requests",
+            "account=? AND server_id=?",
+            arrayOf(account, serverID),
+        )
+    }
 
     /** Persist before requesting a send. A duplicate operation must describe exactly the same work. */
     @Synchronized fun enqueue(operationID: String, threadID: String, clientID: Long, createdAt: Long, payload: JSONObject) {

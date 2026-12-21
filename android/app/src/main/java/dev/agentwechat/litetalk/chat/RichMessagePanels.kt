@@ -1,5 +1,8 @@
 package dev.agentwechat.litetalk.chat
 
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,8 +15,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -22,13 +27,21 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -71,6 +84,10 @@ internal fun ForwardedRecordDialog(
     var loading by remember { mutableStateOf(true) }
     var entries by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val avatars = remember(row.id) { mutableStateMapOf<String, ImageBitmap>() }
+    val mediaPreviews = remember(row.id) { mutableStateMapOf<String, ImageBitmap>() }
+    val mediaStatus = remember(row.id) { mutableStateMapOf<String, String>() }
 
     LaunchedEffect(row.id) {
         loading = true
@@ -122,6 +139,34 @@ internal fun ForwardedRecordDialog(
         loading = false
     }
 
+    // 异步按需拉取合并转发里嵌套发送者头像（`load_forwarded_avatar`）。
+    LaunchedEffect(entries) {
+        val urls = entries.mapNotNull { item ->
+            item.optString("avatarURL").ifBlank { item.optString("avatarUrl") }
+                .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        }.distinct().take(12)
+        for (avatarUrl in urls) {
+            if (avatars.containsKey(avatarUrl)) continue
+            val reply = runCatching {
+                callFeature(
+                    JSONObject()
+                        .put("action", "load_forwarded_avatar")
+                        .put("url", avatarUrl),
+                )
+            }.getOrNull() ?: continue
+            val b64 = reply.optString("imagePreview")
+            if (b64.isNotBlank()) {
+                val bmp = withContext(Dispatchers.Default) {
+                    runCatching {
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                    }.getOrNull()
+                }
+                if (bmp != null) avatars[avatarUrl] = bmp
+            }
+        }
+    }
+
     PyDialog(
         onDismiss = onDismiss,
         title = title,
@@ -153,6 +198,16 @@ internal fun ForwardedRecordDialog(
                         val time = item.optString("timeLabel").ifBlank { item.optString("time_label") }
                         val text = item.optString("text").ifBlank { item.optString("body") }
                         val linkUrl = item.optString("url").takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                        val avatarUrl = item.optString("avatarURL").ifBlank { item.optString("avatarUrl") }
+                        val itemPath = item.optString("itemPath")
+                            .ifBlank { item.optString("item_path") }
+                            .ifBlank { item.optString("path") }
+                            .ifBlank { idx.toString() }
+                        val hasMedia = item.optBoolean("hasMedia", false) ||
+                            item.optBoolean("hasThumbnail", false) ||
+                            item.optInt("dataType", 0) in setOf(2, 4, 8, 15, 29)
+                        val loadedPreview = mediaPreviews[itemPath]
+                        val statusLabel = mediaStatus[itemPath]
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -162,15 +217,95 @@ internal fun ForwardedRecordDialog(
                                     if (linkUrl != null) onOpenUrl?.invoke(text.ifBlank { linkUrl }, linkUrl)
                                 }
                                 .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             if (sender.isNotBlank() || time.isNotBlank()) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(sender, style = type.caption, color = colors.accent)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val avatarBmp = avatars[avatarUrl]
+                                    if (avatarBmp != null) {
+                                        Image(
+                                            bitmap = avatarBmp,
+                                            contentDescription = sender,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.size(22.dp).clip(CircleShape),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                    }
+                                    Text(sender, style = type.caption, color = colors.accent, modifier = Modifier.weight(1f))
                                     Text(time, style = type.caption2, color = colors.tertiaryText)
                                 }
                             }
-                            Text(text.ifBlank { "[媒体或卡片条目 #${idx + 1}]" }, style = type.body, color = colors.primaryText)
+                            if (text.isNotBlank() || !hasMedia) {
+                                Text(text.ifBlank { "[媒体或卡片条目 #${idx + 1}]" }, style = type.body, color = colors.primaryText)
+                            }
+                            if (loadedPreview != null) {
+                                Image(
+                                    bitmap = loadedPreview,
+                                    contentDescription = "转发媒体预览",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 200.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                )
+                            } else if (hasMedia && packet != null && serverID != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = statusLabel ?: "查看内嵌媒体",
+                                        style = type.caption,
+                                        color = colors.accent,
+                                        modifier = Modifier.clickable {
+                                            mediaStatus[itemPath] = "正在加载媒体…"
+                                            scope.launch {
+                                                val reply = runCatching {
+                                                    callFeature(
+                                                        JSONObject()
+                                                            .put("action", "load_forwarded_media")
+                                                            .put("peer", threadID)
+                                                            .put("message_id", serverID)
+                                                            .put("packet", packet)
+                                                            .put("item_path", itemPath)
+                                                            .put("thumbnail", false),
+                                                    )
+                                                }.getOrNull()
+                                                val previewB64 = reply?.optString("imagePreview").orEmpty()
+                                                val mediaB64 = reply?.optString("mediaBytes").orEmpty()
+                                                when {
+                                                    previewB64.isNotBlank() -> {
+                                                        val bmp = withContext(Dispatchers.Default) {
+                                                            runCatching {
+                                                                val bytes = Base64.decode(previewB64, Base64.DEFAULT)
+                                                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                                            }.getOrNull()
+                                                        }
+                                                        if (bmp != null) {
+                                                            mediaPreviews[itemPath] = bmp
+                                                            mediaStatus.remove(itemPath)
+                                                        } else {
+                                                            mediaStatus[itemPath] = "图片解码失败"
+                                                        }
+                                                    }
+                                                    mediaB64.isNotBlank() -> {
+                                                        val ext = reply?.optString("fileExt").orEmpty()
+                                                        val name = reply?.optString("title").orEmpty().ifBlank { "附件.$ext" }
+                                                        mediaStatus[itemPath] = "已获取附件：$name（${mediaB64.length * 3 / 4 / 1024} KB）"
+                                                    }
+                                                    else -> {
+                                                        mediaStatus[itemPath] = reply?.optString("error")?.ifBlank { null }
+                                                            ?: "媒体加载失败"
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
                             if (linkUrl != null) {
                                 Text(linkUrl, style = type.caption, color = colors.accent)
                             }
