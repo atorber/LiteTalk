@@ -21,7 +21,7 @@ import kotlinx.coroutines.launch
  * - 周期性触发被动推送心跳回调（桥接 `xm_session_take_push_events` / `enter_passive_push_ex`）；
  * - 退出账号或关闭开关时立即停止，不残留后台进程。
  */
-internal class LiteTalkSyncService : Service() {
+class LiteTalkSyncService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var heartbeatJob: Job? = null
 

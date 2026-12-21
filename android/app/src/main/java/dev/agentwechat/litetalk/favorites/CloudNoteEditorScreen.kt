@@ -67,6 +67,7 @@ internal fun CloudNoteEditorScreen(
     ownAccount: String,
     editingId: Long? = null,
     editingSequence: Long? = null,
+    editingRevision: String? = null,
     initialText: String = "",
     uploadNotePlan: suspend (plan: JSONObject, operation: String) -> JSONObject,
     onSaved: () -> Unit,
@@ -224,13 +225,17 @@ internal fun CloudNoteEditorScreen(
                                     parts.put(JSONObject().put("kind", "text").put("text", textLine))
                                 }
                             }
+                            val isEdit = editingId != null && editingSequence != null && !editingRevision.isNullOrBlank()
                             val plan = JSONObject()
-                                .put("kind", if (editingId != null && editingSequence != null) "edit" else "create")
+                                .put("kind", if (isEdit) "edit" else "create")
                                 .put("blocks", parts)
-                            if (editingId != null && editingSequence != null) {
+                            if (isEdit) {
                                 plan.put(
                                     "version",
-                                    JSONObject().put("id", editingId).put("sequence", editingSequence),
+                                    JSONObject()
+                                        .put("id", editingId)
+                                        .put("sequence", editingSequence)
+                                        .put("revision", editingRevision),
                                 )
                             }
                             val op = ChatRequests.newFavoriteOperation()

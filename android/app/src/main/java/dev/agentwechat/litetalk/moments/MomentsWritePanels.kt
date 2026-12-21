@@ -98,11 +98,11 @@ internal object MomentsWriteRequests {
 
     fun detail(postId: String): JSONObject = JSONObject()
         .put("action", "moments_detail")
-        .put("id", postId)
+        .put("post", postId)
 
     fun markNoticesRead(upToTime: Long): JSONObject = JSONObject()
         .put("action", "moment_notices_read")
-        .put("time", upToTime)
+        .put("through", upToTime)
 
     fun syncNotifications(): JSONObject = JSONObject()
         .put("action", "moments_sync")

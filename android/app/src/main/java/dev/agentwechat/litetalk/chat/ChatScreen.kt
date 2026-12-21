@@ -220,6 +220,8 @@ internal fun ChatScreen(
             serverID = MessageActionRules.serverID(trans.second),
             callFeature = actionHost.call,
             onDismiss = { translateRow = null },
+            voiceRow = trans.second,
+            ownAccount = actionHost.account,
         )
     }
     // The controller owns the draft and clears it only after outbox enqueue succeeds.
@@ -946,16 +948,6 @@ internal fun ChatScreen(
             if (actionHost != null && !MessageActionRules.isRecalled(sheetRow)) {
                 val payload = sheetRow.payloadObject()
                 when {
-                    payload.optJSONObject("attachedImage") != null -> add(
-                        MessageActionMenuItem(
-                            label = "提取文字",
-                            icon = PyIcons.translate,
-                            onClick = {
-                                translateRow = "ocr" to sheetRow
-                                sheetRowID = null
-                            },
-                        ),
-                    )
                     payload.optJSONObject("attachedVoice") != null -> add(
                         MessageActionMenuItem(
                             label = "转文字",

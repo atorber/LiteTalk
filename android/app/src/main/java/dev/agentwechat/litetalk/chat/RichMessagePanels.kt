@@ -184,16 +184,18 @@ internal fun ForwardedRecordDialog(
 }
 
 /**
- * 消息翻译 / 图片 OCR 面板：通过 `mobile_feature` 调用兼容协议能力。
+ * 消息翻译 / 语音转文字面板：通过 `mobile_feature` 调用 Rust `translate_text` / `voice_transcribe`。
  */
 @Composable
 internal fun MessageTranslateOcrDialog(
-    mode: String, // "translate" | "ocr"
+    mode: String, // "translate" | "voice_to_text"
     sourceText: String,
     threadID: String,
     serverID: String?,
     callFeature: suspend (JSONObject) -> JSONObject,
     onDismiss: () -> Unit,
+    voiceRow: ChatRow? = null,
+    ownAccount: String = "",
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -202,14 +204,42 @@ internal fun MessageTranslateOcrDialog(
     var resultText by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
+    val isVoice = mode == "voice_to_text"
+
     LaunchedEffect(mode, sourceText, serverID) {
         loading = true
         errorText = null
-        val feature = if (mode == "ocr") "ocr_image" else "translate_text"
-        val params = JSONObject()
-            .put("thread", threadID)
-            .put("text", sourceText)
-            .also { p -> serverID?.let { p.put("server_id", it) } }
+        val isRoom = threadID.endsWith("@chatroom") || threadID.endsWith("@im.chatroom")
+        val feature: String
+        val params: JSONObject
+        if (isVoice) {
+            feature = "voice_transcribe"
+            val payload = voiceRow?.payloadObject() ?: JSONObject()
+            val voiceObj = payload.optJSONObject("attachedVoice") ?: JSONObject()
+            val voiceId = voiceObj.optString("clientMsgId")
+                .ifBlank { voiceObj.optString("voiceId") }
+                .ifBlank { serverID.orEmpty() }
+            val sender = if (voiceRow?.outgoing == true) {
+                ownAccount
+            } else {
+                payload.optString("groupSenderID").ifBlank { threadID }
+            }
+            val receiver = if (voiceRow?.outgoing == true) threadID else ownAccount
+            params = JSONObject()
+                .put("voice_id", voiceId)
+                .put("new_msg_id", serverID?.toLongOrNull() ?: 0L)
+                .put("from_user", sender)
+                .put("to_user", receiver)
+                .put("scene", if (isRoom) 2 else 1)
+                .put("sample_rate", 24_000)
+        } else {
+            feature = "translate_text"
+            params = JSONObject()
+                .put("text", sourceText)
+                .put("target_lang", "zh_CN")
+                .put("scene", if (isRoom) 2 else 1)
+                .also { p -> if (isRoom) p.put("chat_room_id", threadID) }
+        }
         runCatching {
             callFeature(
                 JSONObject()
@@ -218,13 +248,19 @@ internal fun MessageTranslateOcrDialog(
                     .put("params", params),
             )
         }.onSuccess { reply ->
-            val translated = reply.optString("translatedText")
-                .ifBlank { reply.optString("text") }
-                .ifBlank { reply.optJSONObject("result")?.optString("text").orEmpty() }
+            val inner = reply.optJSONObject("result") ?: reply
+            val translated = if (isVoice) {
+                inner.optString("voiceTranscript")
+                    .ifBlank { inner.optString("text") }
+            } else {
+                inner.optString("translatedText")
+                    .ifBlank { inner.optString("text") }
+            }
             if (translated.isNotBlank()) {
                 resultText = translated
             } else {
-                val err = reply.optString("error")
+                val err = reply.optString("message")
+                    .ifBlank { reply.optString("error") }
                 errorText = if (err.isNotBlank()) {
                     "当前账号或协议暂不支持该功能（$err）。"
                 } else {
@@ -239,7 +275,7 @@ internal fun MessageTranslateOcrDialog(
 
     PyDialog(
         onDismiss = onDismiss,
-        title = if (mode == "ocr") "提取图片文字（OCR）" else "消息翻译",
+        title = if (isVoice) "语音转文字" else "消息翻译",
         size = PyDialogSize.Md,
         actions = {
             if (!resultText.isNullOrBlank()) {
@@ -253,7 +289,7 @@ internal fun MessageTranslateOcrDialog(
             TextButton(onClick = onDismiss) { Text("关闭") }
         },
     ) {
-        if (sourceText.isNotBlank() && mode == "translate") {
+        if (sourceText.isNotBlank() && !isVoice) {
             Text("原文", style = type.caption, color = colors.secondaryText)
             Spacer(Modifier.height(4.dp))
             Text(sourceText, style = type.subheadline, color = colors.secondaryText)
@@ -266,7 +302,7 @@ internal fun MessageTranslateOcrDialog(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     Text(
-                        if (mode == "ocr") "正在识别图片文字…" else "正在翻译…",
+                        if (isVoice) "正在转换语音文字…" else "正在翻译…",
                         style = type.footnote,
                         color = colors.secondaryText,
                     )

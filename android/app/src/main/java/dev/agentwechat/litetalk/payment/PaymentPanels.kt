@@ -462,7 +462,10 @@ internal fun PaymentServicesScreen(
                         .put("feature", "invoice_title_action")
                         .put("params", JSONObject().put("action", "list")),
                 )
-                val invArr = (invReply.optJSONObject("result") ?: invReply).optJSONArray("items") ?: JSONArray()
+                val invRoot = invReply.optJSONObject("result") ?: invReply
+                val invArr = invRoot.optJSONObject("invoiceTitle")?.optJSONArray("items")
+                    ?: invRoot.optJSONArray("items")
+                    ?: JSONArray()
                 invoices = List(invArr.length()) { invArr.getJSONObject(it) }
             }
             runCatching {
@@ -470,9 +473,13 @@ internal fun PaymentServicesScreen(
                     JSONObject()
                         .put("action", "mobile_feature")
                         .put("feature", "rcpt_info_action")
-                        .put("params", JSONObject().put("action", "list")),
+                        .put("params", JSONObject().put("op", "list")),
                 )
-                val addrArr = (addrReply.optJSONObject("result") ?: addrReply).optJSONArray("items") ?: JSONArray()
+                val addrRoot = addrReply.optJSONObject("result") ?: addrReply
+                val addrArr = addrRoot.optJSONObject("rcptInfo")?.optJSONArray("nodes")
+                    ?: addrRoot.optJSONObject("rcptInfo")?.optJSONArray("items")
+                    ?: addrRoot.optJSONArray("items")
+                    ?: JSONArray()
                 addresses = List(addrArr.length()) { addrArr.getJSONObject(it) }
             }
             loadingExtras = false
