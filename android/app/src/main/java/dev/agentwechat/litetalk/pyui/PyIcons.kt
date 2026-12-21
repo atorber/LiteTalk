@@ -7,7 +7,9 @@ import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
@@ -16,6 +18,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.EmojiEmotions
@@ -24,22 +27,28 @@ import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.LocalOffer
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.ui.graphics.vector.ImageVector
 
 /**
@@ -175,4 +184,31 @@ internal object PyIcons {
 
     /** 表情 */
     val sticker: ImageVector = Icons.Filled.EmojiEmotions
+
+    /** `safari`（发现）；material-icons 没有 Safari，用同形的指南针 `Explore` 近似。 */
+    val safari: ImageVector = Icons.Filled.Explore
+
+    /** `qrcode.viewfinder`（扫一扫） */
+    val qrcode: ImageVector = Icons.Filled.QrCodeScanner
+
+    /** `play.tv`（PiliPlus） */
+    val liveTv: ImageVector = Icons.Filled.LiveTv
+
+    /** `person`（我） */
+    val person: ImageVector = Icons.Filled.Person
+
+    /** `person.crop.circle`（个人信息） */
+    val personCircle: ImageVector = Icons.Filled.AccountCircle
+
+    /** `lock.shield`（朋友权限与隐私） */
+    val shield: ImageVector = Icons.Filled.Shield
+
+    /** `desktopcomputer`（已登录设备） */
+    val devices: ImageVector = Icons.Filled.Devices
+
+    /** `app.dashed`（小程序） */
+    val widgets: ImageVector = Icons.Filled.Widgets
+
+    /** `newspaper`（公众号 / 服务号） */
+    val article: ImageVector = Icons.Filled.Article
 }

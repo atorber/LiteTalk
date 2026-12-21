@@ -174,6 +174,8 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    // 纯 Java 的二维码解码核心（扫码页用 camera2 取帧后交给 MultiFormatReader）。
+    implementation("com.google.zxing:core:3.5.3")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     // Instrumentation only: proves the host callbacks on hardware.

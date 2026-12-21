@@ -54,9 +54,10 @@ internal fun FriendAddPanel(
     call: suspend (JSONObject) -> JSONObject,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    initialQuery: String = "",
 ) {
     val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf(initialQuery) }
     var searching by remember { mutableStateOf(false) }
     var discovery by remember { mutableStateOf<FriendDiscovery?>(null) }
     var notFound by remember { mutableStateOf<String?>(null) }
@@ -95,6 +96,11 @@ internal fun FriendAddPanel(
                 searching = false
             }
         }
+    }
+
+    // 扫码结果带入的微信号：进入面板即搜索一次（对齐 iOS 扫码结果里的「查看详细资料」）。
+    LaunchedEffect(initialQuery) {
+        if (initialQuery.isNotBlank()) doSearch()
     }
 
     fun submitRequest(candidate: FriendDiscoveryCandidate, greeting: String) {
