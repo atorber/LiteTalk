@@ -1,6 +1,7 @@
 package dev.agentwechat.litetalk
 
 import android.app.Application
+import dev.agentwechat.litetalk.notifications.NotificationCenter
 import dev.agentwechat.litetalk.security.AndroidKeystoreVault
 
 /**
@@ -12,5 +13,6 @@ class LiteTalkApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         AndroidKeystoreVault.install(this)
+        NotificationCenter.ensureChannels(this)
     }
 }

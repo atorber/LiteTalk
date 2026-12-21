@@ -141,6 +141,179 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
             }
         }
 
+    internal suspend fun sendPicture(control: JSONObject, jpeg: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.sendPicture(handle, bytes, jpeg)
+                    ?: error("Native picture send returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun sendOriginalPicture(
+        control: JSONObject,
+        jpeg: ByteArray,
+        sourceFd: Int,
+        journalFd: Int,
+        transfer: UploadPushNative.TransferToken,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val reply = UploadPushNative.sendOriginalPicture(
+                handle, bytes, jpeg, sourceFd, journalFd, transfer.raw.get(),
+            ) ?: error("Native original picture send returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
+        }
+    }
+
+    internal suspend fun sendVideo(
+        control: JSONObject,
+        movie: ByteArray,
+        poster: ByteArray,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val reply = UploadPushNative.sendVideo(handle, bytes, movie, poster)
+                ?: error("Native video send returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
+        }
+    }
+
+    internal suspend fun sendVoice(control: JSONObject, pcm: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.sendVoice(handle, bytes, pcm)
+                    ?: error("Native voice send returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun sendFile(control: JSONObject, contents: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.sendFile(handle, bytes, contents)
+                    ?: error("Native file send returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun sendFileFromFd(
+        control: JSONObject,
+        sourceFd: Int,
+        journalFd: Int,
+        transfer: UploadPushNative.TransferToken,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val reply = UploadPushNative.sendFileFromFd(
+                handle, bytes, sourceFd, journalFd, transfer.raw.get(),
+            ) ?: error("Native file fd send returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
+        }
+    }
+
+    internal suspend fun sendSticker(control: JSONObject, gif: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.sendSticker(handle, bytes, gif)
+                    ?: error("Native sticker send returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun publishMoment(
+        control: JSONObject,
+        mediaBlobs: List<ByteArray>,
+        transfer: UploadPushNative.TransferToken,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
+        val array = if (mediaBlobs.isEmpty()) null else mediaBlobs.toTypedArray()
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val reply = UploadPushNative.publishMoment(handle, bytes, array, transfer.raw.get())
+                ?: error("Native moment publish returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
+        }
+    }
+
+    internal suspend fun favoriteUpload(
+        control: JSONObject,
+        fds: IntArray?,
+        transfer: UploadPushNative.TransferToken,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val reply = UploadPushNative.favoriteUpload(handle, bytes, fds, transfer.raw.get())
+                ?: error("Native favorite upload returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
+        }
+    }
+
+    internal suspend fun librarySticker(control: JSONObject): Pair<Int, ByteArray?> =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            val status = IntArray(1)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val data = UploadPushNative.librarySticker(handle, bytes, status)
+                status[0] to data
+            }
+        }
+
+    internal suspend fun savePreparedSticker(control: JSONObject, gif: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.savePreparedSticker(handle, bytes, gif)
+                    ?: error("Native save sticker returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal fun enterPassivePush(generation: Long, allowReconnect: Boolean): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        UploadPushNative.enterPassivePush(handle, generation, allowReconnect)
+    }
+
+    internal fun resumePassivePush(generation: Long): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        UploadPushNative.resumePassivePush(handle, generation)
+    }
+
+    internal fun takePushEvents(generation: Long): Long = lifetime.read {
+        if (closed.get() || handle == 0L) return@read 0L
+        UploadPushNative.takePushEvents(handle, generation)
+    }
+
+    internal fun setPushNetworkPath(generation: Long, path: Int): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        UploadPushNative.setPushNetworkPath(handle, generation, path)
+    }
+
+    internal fun setSceneParked(parked: Boolean): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        UploadPushNative.setSceneParked(handle, parked)
+    }
+
+    internal fun drainPush() {
+        lifetime.read {
+            if (!closed.get() && handle != 0L) UploadPushNative.drainPush(handle)
+        }
+    }
+
     /**
      * A blocking JNI call cannot be interrupted by coroutine cancellation, so
      * the deadline closes the session, which revokes the in-flight native call.

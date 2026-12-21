@@ -31,6 +31,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.agentwechat.litetalk.chat.ChatMediaPreparer
+import dev.agentwechat.litetalk.native.UploadPushNative
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -748,6 +751,143 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         return reply.optString("kind") != "problem"
     }
 
+    /** 发送图片消息（Batch 1）。 */
+    suspend fun sendPicture(recipient: String, jpeg: ByteArray, quote: QuoteTarget? = null): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, quote)
+        return wire.withLock { session.sendPicture(control, jpeg) }
+    }
+
+    /** 发送原图消息（Batch 1）。 */
+    suspend fun sendOriginalPicture(
+        recipient: String,
+        jpeg: ByteArray,
+        sourceFile: File,
+        byteCount: Long,
+        sha256: String,
+        quote: QuoteTarget? = null,
+    ): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        return wire.withLock {
+            ChatMediaPreparer.uploadOriginalPictureUsingSession(
+                app, session, saved.account, recipient, jpeg, sourceFile, byteCount, sha256, quote,
+            )
+        }
+    }
+
+    /** 发送视频消息（Batch 1）。 */
+    suspend fun sendVideo(recipient: String, movie: ByteArray, poster: ByteArray): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, null)
+        return wire.withLock { session.sendVideo(control, movie, poster) }
+    }
+
+    /** 发送 16 kHz PCM 语音消息（Batch 1）。 */
+    suspend fun sendVoice(recipient: String, pcm16kMono: ByteArray): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, null)
+        return wire.withLock { session.sendVoice(control, pcm16kMono) }
+    }
+
+    /** 发送文件消息（Batch 1）。 */
+    suspend fun sendFile(
+        recipient: String,
+        name: String,
+        sourceFile: File,
+        byteCount: Long,
+        sha256: String,
+    ): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        return wire.withLock {
+            ChatMediaPreparer.uploadFileUsingSession(
+                app, session, saved.account, recipient, name, sourceFile, byteCount, sha256,
+            )
+        }
+    }
+
+    /** 发送表情消息（Batch 1）。 */
+    suspend fun sendSticker(recipient: String, gifBytes: ByteArray): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, null)
+        return wire.withLock { session.sendSticker(control, gifBytes) }
+    }
+
+    /** 读取表情库原图字节（Batch 1）。 */
+    suspend fun loadLibrarySticker(control: JSONObject): Pair<Int, ByteArray?> {
+        val session = owner ?: return 1 to null
+        if (!foreground || state !is InboxState.Connected) return 1 to null
+        return wire.withLock { session.librarySticker(control) }
+    }
+
+    /** 发送带群 @ 提醒的文本消息（Batch 1）。 */
+    suspend fun sendTextWithMentions(
+        recipient: String,
+        body: String,
+        mentions: List<String>,
+        mentionAll: Boolean,
+        quote: QuoteTarget? = null,
+    ): JSONObject {
+        val req = JSONObject()
+            .put("action", "send_text")
+            .put("operation", ChatRequests.newOperation())
+            .put("recipient", recipient)
+            .put("confirmed_recipient", recipient)
+            .put("body", body)
+            .put("client_id", ChatRequests.newClientID())
+            .put("created_at", System.currentTimeMillis() / 1000L)
+            .put("mentions", JSONArray(mentions))
+            .put("mention_everyone", mentionAll)
+            .also { obj -> quote?.let { obj.put("quote", ChatRequests.quoteObject(it)) } }
+        return featureCall(req)
+    }
+
+    /** 发布朋友圈动态（Batch 2，`xm_session_publish_moment`）。 */
+    suspend fun publishMoment(intent: JSONObject, mediaBlobs: List<ByteArray>): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        val lease = nativeGeneration
+        check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
+        val control = JSONObject().put("generation", lease).put("intent", intent)
+        return UploadPushNative.TransferToken().use { token ->
+            wire.withLock { session.publishMoment(control, mediaBlobs, token) }
+        }
+    }
+
+    /** 保存或编辑云笔记（Batch 3，`xm_session_favorite_upload`）。 */
+    suspend fun uploadFavoriteNote(plan: JSONObject, operation: String): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        val lease = nativeGeneration
+        check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
+        val control = JSONObject()
+            .put("account", saved.account)
+            .put("generation", lease)
+            .put("operation", operation)
+            .put("plan", plan)
+        return UploadPushNative.TransferToken().use { token ->
+            wire.withLock { session.favoriteUpload(control, null, token) }
+        }
+    }
+
+    /** 被动推送心跳（供 LiteTalkSyncService 后台保活触发）。 */
+    fun tickPassivePush() {
+        val session = owner ?: return
+        val lease = nativeGeneration
+        if (disposed || lease == 0L) return
+        val events = runCatching { session.takePushEvents(lease) }.getOrDefault(0L)
+        if ((events and 0x04L) != 0L && foreground) {
+            restore()
+        }
+    }
+
+    /** 列出已缓存会话作为联系人快捷列表。 */
+    fun knownPeers(): List<Pair<String, String>> =
+        threads.filter { it.id != saved.account }.map { it.id to it.title }
+
     private fun shouldYieldAvatar(): Boolean =
         sending ||
             refreshing ||
@@ -1435,7 +1575,8 @@ internal class ReadReceiptLedger {
  * Regenerate whenever a variant gains or loses `account`/`generation`.
  */
 private val ACTIONS_WITH_ACCOUNT = setOf(
-    "cloud_favorite_detail", "cloud_favorite_tag_index", "cloud_favorite_write", "cloud_favorites_page",
+    "cloud_favorite_catalog", "cloud_favorite_detail", "cloud_favorite_tag_index", "cloud_favorite_write", "cloud_favorites_page",
+    "moment_notices_read", "directory_tools",
     "accept_discovered", "logout", "renew_rejected", "red_packet", "decline_call", "answer_call",
     "join_conference", "create_conference", "invite_conference_members", "dial_voice_call",
     "send_share", "send_mini_program_card", "send_music_card", "send_text",

@@ -52,11 +52,13 @@ import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyInlineTopBar
 import dev.agentwechat.litetalk.pyui.PyLargeTitle
 import dev.agentwechat.litetalk.pyui.PyRowDivider
+import dev.agentwechat.litetalk.AppPrivacyHost
 import dev.agentwechat.litetalk.pyui.PySectionHeader
 import dev.agentwechat.litetalk.pyui.PySegmentedControl
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.workspace.RouteStore
 import dev.agentwechat.litetalk.workspace.SavedAccount
+import org.json.JSONObject
 
 /**
  * 设置页。正文列左右各 PyDim.pagePadding（16dp），与壳层追加的开发者自检区
@@ -72,11 +74,14 @@ internal fun SettingsScreen(
     onSelectAccount: ((SavedAccount) -> Unit)? = null,
     account: String? = null,
     footer: (@Composable () -> Unit)? = null,
+    callFeature: (suspend (JSONObject) -> JSONObject)? = null,
+    onAccountDisconnected: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val preferences = rememberAppPreferences()
     val value = preferences.observeAsState()
     var accountsPage by rememberSaveable { mutableStateOf(false) }
+    var connectionPage by rememberSaveable { mutableStateOf(false) }
     var savedCount by remember { mutableStateOf<Int?>(null) }
     var autoDownloadAccount by remember { mutableStateOf<String?>(null) }
     var autoDownloadBytes by remember { mutableStateOf(0L) }
@@ -97,6 +102,23 @@ internal fun SettingsScreen(
     }
     if (accountsPage) {
         AccountsScreen(onBack = { accountsPage = false }, onSelect = onSelectAccount, modifier = modifier)
+        return
+    }
+    if (connectionPage && autoDownloadAccount != null) {
+        AccountConnectionScreen(
+            account = autoDownloadAccount!!,
+            callFeature = callFeature,
+            onDisconnectOnly = {
+                connectionPage = false
+                onAccountDisconnected?.invoke()
+            },
+            onRemovedLocalOrLoggedOut = {
+                connectionPage = false
+                onAccountDisconnected?.invoke()
+            },
+            onBack = { connectionPage = false },
+            modifier = modifier,
+        )
         return
     }
     // 标签根页面不拦截系统返回；只有被推入时才返回上一层。
@@ -235,6 +257,28 @@ internal fun SettingsScreen(
                         color = colors.destructive,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
                     )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            NotificationPrivacyLanguageCards(
+                preferences = preferences,
+                onApplyPrivacyFlag = { AppPrivacyHost.applySecureFlag(it) },
+                onNotice = { notice = it },
+            )
+            if (autoAccount != null) {
+                SettingsSection("连接、线路与账号安全", footer = "支持查询本机授权、TCP 直连拨测、刷新路由及分级退出。") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { connectionPage = true }
+                            .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(PyIcons.security, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("连接与账号生命周期管理", style = type.body, color = colors.primaryText, modifier = Modifier.weight(1f))
+                        Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
             SettingsSection("关于小而美", footer = "偏好与账号备注仅保存在这台设备。") {

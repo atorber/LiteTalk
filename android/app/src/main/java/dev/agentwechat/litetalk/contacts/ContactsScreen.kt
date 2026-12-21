@@ -102,6 +102,11 @@ internal fun ContactsScreen(
     var category by remember { mutableStateOf(ContactCategory.ALL) }
     var selected by remember { mutableStateOf<String?>(null) }
     var showingLabels by remember { mutableStateOf(false) }
+    var showingAddFriend by remember { mutableStateOf(false) }
+    var showingIncomingFriends by remember { mutableStateOf(false) }
+    var showingCreateGroup by remember { mutableStateOf(false) }
+    var managingGroupId by remember { mutableStateOf<String?>(null) }
+    var managingContactPeer by remember { mutableStateOf<Pair<String, String>?>(null) }
     var syncExpanded by remember { mutableStateOf(false) }
     var visibleLimit by remember { mutableStateOf(100) }
     val collator = remember { Collator.getInstance(Locale.CHINA) }
@@ -116,9 +121,72 @@ internal fun ContactsScreen(
         if (model.notice == null) model.readNames(model.rows.filter { it.profile == null }.map { it.id })
     }
     LaunchedEffect(query, category) { visibleLimit = 100 }
-    val leave: () -> Unit = { if (selected != null) selected = null else if (showingLabels) showingLabels = false else onBack?.invoke() }
-    // 标签根页面（列表）不拦截系统返回；只有推入的二级页面（联系人资料 / 标签页）才返回上一层。
-    if (onBack != null || selected != null || showingLabels) BackHandler(onBack = leave)
+    val leave: () -> Unit = {
+        when {
+            managingGroupId != null -> managingGroupId = null
+            showingAddFriend -> showingAddFriend = false
+            showingIncomingFriends -> showingIncomingFriends = false
+            showingCreateGroup -> showingCreateGroup = false
+            selected != null -> selected = null
+            showingLabels -> showingLabels = false
+            else -> onBack?.invoke()
+        }
+    }
+    if (onBack != null || selected != null || showingLabels || showingAddFriend || showingIncomingFriends || showingCreateGroup || managingGroupId != null) {
+        BackHandler(onBack = leave)
+    }
+
+    if (showingAddFriend) {
+        FriendDiscoveryScreen(
+            ownAccount = account,
+            callFeature = call,
+            onBack = { showingAddFriend = false },
+            modifier = modifier,
+        )
+        return
+    }
+    if (showingIncomingFriends) {
+        IncomingFriendsScreen(
+            ownAccount = account,
+            items = emptyList(),
+            callFeature = call,
+            onBack = { showingIncomingFriends = false },
+            modifier = modifier,
+        )
+        return
+    }
+    if (showingCreateGroup) {
+        CreateGroupScreen(
+            ownAccount = account,
+            candidates = remember(model.rows) { model.rows.map { it.id to it.title } },
+            callFeature = call,
+            onGroupCreated = { roomId ->
+                showingCreateGroup = false
+                onOpenThread(roomId)
+            },
+            onBack = { showingCreateGroup = false },
+            modifier = modifier,
+        )
+        return
+    }
+    val managedRoom = managingGroupId
+    if (managedRoom != null) {
+        val roomTitle = model.rows.firstOrNull { it.id == managedRoom }?.title ?: managedRoom
+        GroupManagementScreen(
+            ownAccount = account,
+            roomID = managedRoom,
+            roomTitle = roomTitle,
+            allContacts = remember(model.rows) { model.rows.map { it.id to it.title } },
+            callFeature = call,
+            onLeftGroup = {
+                managingGroupId = null
+                selected = null
+            },
+            onBack = { managingGroupId = null },
+            modifier = modifier,
+        )
+        return
+    }
 
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -131,6 +199,27 @@ internal fun ContactsScreen(
                     "${if (model.showingCache || model.notice != null) "缓存" else "已刷新"} · ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(time))}"
                 },
                 actions = {
+                    IconButton(onClick = { showingAddFriend = true }) {
+                        Icon(
+                            imageVector = PyIcons.personAdd,
+                            contentDescription = "添加朋友",
+                            tint = colors.accent,
+                        )
+                    }
+                    IconButton(onClick = { showingCreateGroup = true }) {
+                        Icon(
+                            imageVector = PyIcons.groupAdd,
+                            contentDescription = "发起群聊",
+                            tint = colors.accent,
+                        )
+                    }
+                    IconButton(onClick = { showingIncomingFriends = true }) {
+                        Icon(
+                            imageVector = PyIcons.notifications,
+                            contentDescription = "新的朋友",
+                            tint = colors.accent,
+                        )
+                    }
                     IconButton(
                         enabled = !model.loading,
                         onClick = {
@@ -149,10 +238,48 @@ internal fun ContactsScreen(
                 },
             )
         } else {
-            PyInlineTopBar(title = if (id != null) "联系人资料" else "联系人标签", onBack = leave)
+            PyInlineTopBar(
+                title = if (id != null) "联系人资料" else "联系人标签",
+                onBack = leave,
+                actions = {
+                    if (id != null) {
+                        IconButton(
+                            onClick = {
+                                if (id.endsWith("@chatroom")) {
+                                    managingGroupId = id
+                                } else {
+                                    val title = model.rows.firstOrNull { it.id == id }?.title ?: id
+                                    managingContactPeer = id to title
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = PyIcons.edit,
+                                contentDescription = if (id.endsWith("@chatroom")) "群聊管理" else "管理联系人",
+                                tint = colors.accent,
+                            )
+                        }
+                    }
+                },
+            )
         }
         if (id != null) {
             ContactDetail(model, id, onOpenThread, Modifier.fillMaxWidth().weight(1f))
+            val manageTarget = managingContactPeer
+            if (manageTarget != null) {
+                ContactManageDialog(
+                    ownAccount = account,
+                    peer = manageTarget.first,
+                    displayName = manageTarget.second,
+                    callFeature = call,
+                    onDismiss = { managingContactPeer = null },
+                    onOpenChat = { onOpenThread(manageTarget.first) },
+                    onContactRemoved = {
+                        managingContactPeer = null
+                        selected = null
+                    },
+                )
+            }
         } else if (showingLabels) {
             ContactLabelsBrowser(model, Modifier.fillMaxWidth().weight(1f)) { selected = it }
         } else {

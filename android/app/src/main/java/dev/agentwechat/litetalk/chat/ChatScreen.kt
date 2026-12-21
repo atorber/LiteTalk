@@ -144,9 +144,16 @@ internal fun ChatScreen(
     onOpenPrivateChat: (() -> Unit)? = null,
     onOpenWebUrl: ((url: String, title: String?) -> Unit)? = null,
     onOpenMiniProgram: ((appId: String, pagePath: String?, title: String?, webUrl: String?) -> Unit)? = null,
+    richHost: ChatRichSendHost? = null,
 ) {
     val colors = PyTheme.colors
     val clipboard = LocalClipboardManager.current
+    var composerPanel by remember(threadId) { mutableStateOf(ComposerPanelMode.NONE) }
+    var showMentionPicker by remember(threadId) { mutableStateOf(false) }
+    var pendingMentions by remember(threadId) { mutableStateOf<List<String>>(emptyList()) }
+    var pendingMentionAll by remember(threadId) { mutableStateOf(false) }
+    var forwardedRow by remember(threadId) { mutableStateOf<ChatRow?>(null) }
+    var translateRow by remember(threadId) { mutableStateOf<Pair<String, ChatRow>?>(null) }
     // Never retain a row snapshot: sync may redact or replace its media projection.
     var previewID by remember(threadId, mediaLease) { mutableStateOf<String?>(null) }
     val previewRow = messages.firstOrNull { it.id == previewID }?.takeIf(::hasPreviewAttachment)
@@ -192,6 +199,27 @@ internal fun ChatScreen(
             account = actionHost.account,
             call = actionHost.call,
             onDismiss = { activePaymentTarget = null },
+        )
+    }
+    val fwd = forwardedRow
+    if (fwd != null && actionHost != null) {
+        ForwardedRecordDialog(
+            threadID = threadId,
+            row = fwd,
+            callFeature = actionHost.call,
+            onDismiss = { forwardedRow = null },
+            onOpenUrl = onOpenWebUrl?.let { open -> { title, url -> open(url, title) } },
+        )
+    }
+    val trans = translateRow
+    if (trans != null && actionHost != null) {
+        MessageTranslateOcrDialog(
+            mode = trans.first,
+            sourceText = trans.second.body,
+            threadID = threadId,
+            serverID = MessageActionRules.serverID(trans.second),
+            callFeature = actionHost.call,
+            onDismiss = { translateRow = null },
         )
     }
     // The controller owns the draft and clears it only after outbox enqueue succeeds.
@@ -474,6 +502,22 @@ internal fun ChatScreen(
                             )
                         }
                     }
+                    if (isGroupThread && richHost?.onOpenGroupManagement != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable { richHost.onOpenGroupManagement.invoke(threadId) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = PyIcons.more,
+                                contentDescription = "群聊管理",
+                                tint = colors.accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
                 },
             )
         }
@@ -620,10 +664,11 @@ internal fun ChatScreen(
                                                 }
                                                 !selecting -> {
                                                     val pay = extractPaymentCardTarget(threadId, message)
-                                                    if (pay != null && actionHost != null) {
-                                                        activePaymentTarget = pay
-                                                    } else {
-                                                        handleRichCardTap(
+                                                    val hasForward = message.payloadObject().optJSONObject("attachedForward") != null
+                                                    when {
+                                                        pay != null && actionHost != null -> activePaymentTarget = pay
+                                                        hasForward && actionHost != null -> forwardedRow = message
+                                                        else -> handleRichCardTap(
                                                             row = message,
                                                             onOpenMiniProgram = onOpenMiniProgram,
                                                             onOpenWebUrl = onOpenWebUrl,
@@ -745,16 +790,42 @@ internal fun ChatScreen(
                 }
                 ChatComposer(
                     draft = draft,
-                    onDraftChange = submitDraftChange,
+                    onDraftChange = { next ->
+                        if (isGroupThread && richHost != null && next.endsWith("@") && next.length == draft.length + 1) {
+                            showMentionPicker = true
+                        }
+                        submitDraftChange(next)
+                    },
                     canSend = canSend,
                     sending = sending,
                     focusRequester = composerFocus,
+                    activePanel = composerPanel,
+                    showRichTools = richHost != null,
+                    onTogglePanel = { target ->
+                        composerPanel = if (composerPanel == target) ComposerPanelMode.NONE else target
+                    },
                     onSend = {
                         if (canSend && !sending && draft.isNotBlank()) {
                             val quote = pendingQuote
                             val sendQuote = actionHost?.sendQuote
+                            val sendMentions = richHost?.sendTextWithMentions
                             var sent = true
                             when {
+                                (pendingMentions.isNotEmpty() || pendingMentionAll) && sendMentions != null -> {
+                                    val bodyToSend = draft
+                                    val mList = pendingMentions
+                                    val mAll = pendingMentionAll
+                                    pendingMentions = emptyList()
+                                    pendingMentionAll = false
+                                    pendingQuote = null
+                                    submitDraftChange("")
+                                    scope.launch {
+                                        runCatching { sendMentions(threadId, bodyToSend, mList, mAll, quote) }
+                                            .onSuccess { notice = "带 @ 提醒的消息已发送" }
+                                            .onFailure { notice = "消息发送失败" }
+                                    }
+                                    typing.onMessageSent(true)
+                                }
                                 quote != null && sendQuote != null -> {
                                     // 引用发送必须走宿主的出站队列（幂等键 + 持久化），不在 UI 层直连。
                                     sendQuote(draft, quote)
@@ -776,70 +847,141 @@ internal fun ChatScreen(
                         }
                     },
                 )
+                if (richHost != null) {
+                    ChatComposerTray(
+                        mode = composerPanel,
+                        threadID = threadId,
+                        richHost = richHost,
+                        pendingQuote = pendingQuote,
+                        onClearQuote = { pendingQuote = null },
+                        onClosePanel = { composerPanel = ComposerPanelMode.NONE },
+                        onNotice = { notice = it },
+                        onStartAudioCall = if (!isGroupThread) onStartVoiceCall else null,
+                        onStartVideoCall = if (!isGroupThread) onStartVideoCall else null,
+                    )
+                }
             }
         }
+    }
+
+    if (showMentionPicker && richHost != null) {
+        val members = remember(senderNames, threadId) {
+            richHost.groupMembers(threadId).ifEmpty { senderNames.entries.map { it.key to it.value } }
+        }
+        GroupMentionPickerDialog(
+            members = members,
+            onDismiss = { showMentionPicker = false },
+            onMentionEveryone = {
+                showMentionPicker = false
+                pendingMentionAll = true
+                submitDraftChange(draft + "所有人 ")
+            },
+            onMentionMember = { username, displayName ->
+                showMentionPicker = false
+                if (!pendingMentions.contains(username)) pendingMentions = pendingMentions + username
+                submitDraftChange(draft + "$displayName ")
+            },
+        )
     }
 
     val sheetRow = sheetRowID?.let { id -> messages.firstOrNull { it.id == id } }
     if (sheetRow != null) {
         val nowSeconds = remember(sheetRow.id) { System.currentTimeMillis() / 1_000 }
+        val baseItems = buildActionSheetItems(
+            row = sheetRow,
+            threadID = threadId,
+            nowSeconds = nowSeconds,
+            host = actionHost,
+            mediaLease = mediaLease,
+            canReadMedia = readMedia != null,
+            canReadFile = readFile != null,
+            callbacks = ActionSheetCallbacks(
+                onCopy = {
+                    if (MessageActionRules.canCopy(sheetRow).enabled) {
+                        clipboard.setText(AnnotatedString(sheetRow.body))
+                        notice = "已复制"
+                    }
+                    sheetRowID = null
+                },
+                onForward = {
+                    forwardRows(listOf(sheetRow))
+                    sheetRowID = null
+                },
+                onReply = {
+                    pendingQuote = quoteTargetOf(sheetRow, threadId, actionHost?.account)
+                    quotedJumpID = null
+                    sheetRowID = null
+                },
+                onFavorite = {
+                    actionHost?.let { host ->
+                        scope.launch {
+                            notice = runFavorite(host, threadId, sheetRow).notice("收藏")
+                        }
+                    }
+                    sheetRowID = null
+                },
+                onRecall = {
+                    actionHost?.let { host ->
+                        scope.launch {
+                            notice = runRecall(host, threadId, sheetRow).notice("撤回")
+                        }
+                    }
+                    sheetRowID = null
+                },
+                onOpenMedia = {
+                    if (mediaLease != 0L) { fileID = null; previewID = sheetRow.id }
+                    sheetRowID = null
+                },
+                onOpenFile = {
+                    if (mediaLease != 0L) { previewID = null; fileID = sheetRow.id }
+                    sheetRowID = null
+                },
+                onSelect = {
+                    selection = selection.toggle(threadId, sheetRow.id)
+                    sheetRowID = null
+                },
+            ),
+        )
+        val extraItems = buildList {
+            if (actionHost != null && !MessageActionRules.isRecalled(sheetRow)) {
+                val payload = sheetRow.payloadObject()
+                when {
+                    payload.optJSONObject("attachedImage") != null -> add(
+                        MessageActionMenuItem(
+                            label = "提取文字",
+                            icon = PyIcons.translate,
+                            onClick = {
+                                translateRow = "ocr" to sheetRow
+                                sheetRowID = null
+                            },
+                        ),
+                    )
+                    payload.optJSONObject("attachedVoice") != null -> add(
+                        MessageActionMenuItem(
+                            label = "转文字",
+                            icon = PyIcons.translate,
+                            onClick = {
+                                translateRow = "voice_to_text" to sheetRow
+                                sheetRowID = null
+                            },
+                        ),
+                    )
+                    sheetRow.body.isNotBlank() && isPlainTextMessage(sheetRow) -> add(
+                        MessageActionMenuItem(
+                            label = "翻译",
+                            icon = PyIcons.translate,
+                            onClick = {
+                                translateRow = "translate" to sheetRow
+                                sheetRowID = null
+                            },
+                        ),
+                    )
+                }
+            }
+        }
         MessageActionSheet(
             summary = sheetSummary(sheetRow, threadTitle),
-            items = buildActionSheetItems(
-                row = sheetRow,
-                threadID = threadId,
-                nowSeconds = nowSeconds,
-                host = actionHost,
-                mediaLease = mediaLease,
-                canReadMedia = readMedia != null,
-                canReadFile = readFile != null,
-                callbacks = ActionSheetCallbacks(
-                    onCopy = {
-                        if (MessageActionRules.canCopy(sheetRow).enabled) {
-                            clipboard.setText(AnnotatedString(sheetRow.body))
-                            notice = "已复制"
-                        }
-                        sheetRowID = null
-                    },
-                    onForward = {
-                        forwardRows(listOf(sheetRow))
-                        sheetRowID = null
-                    },
-                    onReply = {
-                        pendingQuote = quoteTargetOf(sheetRow, threadId, actionHost?.account)
-                        quotedJumpID = null
-                        sheetRowID = null
-                    },
-                    onFavorite = {
-                        actionHost?.let { host ->
-                            scope.launch {
-                                notice = runFavorite(host, threadId, sheetRow).notice("收藏")
-                            }
-                        }
-                        sheetRowID = null
-                    },
-                    onRecall = {
-                        actionHost?.let { host ->
-                            scope.launch {
-                                notice = runRecall(host, threadId, sheetRow).notice("撤回")
-                            }
-                        }
-                        sheetRowID = null
-                    },
-                    onOpenMedia = {
-                        if (mediaLease != 0L) { fileID = null; previewID = sheetRow.id }
-                        sheetRowID = null
-                    },
-                    onOpenFile = {
-                        if (mediaLease != 0L) { previewID = null; fileID = sheetRow.id }
-                        sheetRowID = null
-                    },
-                    onSelect = {
-                        selection = selection.toggle(threadId, sheetRow.id)
-                        sheetRowID = null
-                    },
-                ),
-            ),
+            items = baseItems + extraItems,
             onDismiss = { sheetRowID = null },
         )
     }
@@ -1361,6 +1503,9 @@ private fun ChatComposer(
     sending: Boolean,
     focusRequester: FocusRequester,
     onSend: () -> Unit,
+    activePanel: ComposerPanelMode = ComposerPanelMode.NONE,
+    showRichTools: Boolean = false,
+    onTogglePanel: (ComposerPanelMode) -> Unit = {},
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -1374,10 +1519,26 @@ private fun ChatComposer(
             )
         }
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
+            if (showRichTools) {
+                Box(
+                    modifier = Modifier
+                        .size(PyDim.minTouch)
+                        .clip(CircleShape)
+                        .clickable(enabled = canSend) { onTogglePanel(ComposerPanelMode.VOICE) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = PyIcons.voice,
+                        contentDescription = "语音输入",
+                        tint = if (activePanel == ComposerPanelMode.VOICE) colors.accent else colors.secondaryText,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -1415,11 +1576,45 @@ private fun ChatComposer(
                     },
                 )
             }
-            SendButton(
-                sending = sending,
-                enabled = canSend && !sending && draft.isNotBlank(),
-                onClick = onSend,
-            )
+            if (showRichTools) {
+                Box(
+                    modifier = Modifier
+                        .size(PyDim.minTouch)
+                        .clip(CircleShape)
+                        .clickable(enabled = canSend) { onTogglePanel(ComposerPanelMode.STICKERS) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = PyIcons.emoji,
+                        contentDescription = "表情包",
+                        tint = if (activePanel == ComposerPanelMode.STICKERS) colors.accent else colors.secondaryText,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+            if (draft.isNotBlank() || !showRichTools) {
+                SendButton(
+                    sending = sending,
+                    enabled = canSend && !sending && draft.isNotBlank(),
+                    onClick = onSend,
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(PyDim.minTouch)
+                        .clip(CircleShape)
+                        .background(if (activePanel == ComposerPanelMode.PLUS_TRAY) colors.accent.copy(alpha = 0.14f) else colors.groupedBackground)
+                        .clickable(enabled = canSend) { onTogglePanel(ComposerPanelMode.PLUS_TRAY) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = PyIcons.add,
+                        contentDescription = "更多功能",
+                        tint = if (activePanel == ComposerPanelMode.PLUS_TRAY) colors.accent else colors.primaryText,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
         }
     }
 }

@@ -60,6 +60,22 @@ import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EmojiEmotions
+import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -257,4 +273,52 @@ internal object PyIcons {
 
     /** 分享 */
     val share: ImageVector = Icons.Filled.Share
+
+    /** 表情包 */
+    val emoji: ImageVector = Icons.Filled.EmojiEmotions
+
+    /** 附件 */
+    val attachFile: ImageVector = Icons.Filled.AttachFile
+
+    /** 相机 */
+    val camera: ImageVector = Icons.Filled.PhotoCamera
+
+    /** 添加好友 */
+    val personAdd: ImageVector = Icons.Filled.PersonAdd
+
+    /** 创建群聊 / 邀请成员 */
+    val groupAdd: ImageVector = Icons.Filled.GroupAdd
+
+    /** 通知 */
+    val notifications: ImageVector = Icons.Filled.Notifications
+
+    /** 翻译 / OCR */
+    val translate: ImageVector = Icons.Filled.Translate
+
+    /** 笔记 */
+    val note: ImageVector = Icons.AutoMirrored.Filled.NoteAdd
+
+    /** 编辑 */
+    val edit: ImageVector = Icons.Filled.Edit
+
+    /** 发送 */
+    val send: ImageVector = Icons.AutoMirrored.Filled.Send
+
+    /** 隐私遮罩 */
+    val visibilityOff: ImageVector = Icons.Filled.VisibilityOff
+
+    /** 语言 */
+    val language: ImageVector = Icons.Filled.Language
+
+    /** 退出登录 */
+    val logout: ImageVector = Icons.AutoMirrored.Filled.ExitToApp
+
+    /** 星标 */
+    val star: ImageVector = Icons.Filled.Star
+
+    /** 黑名单 / 屏蔽 */
+    val block: ImageVector = Icons.Filled.Block
+
+    /** 待办清单 */
+    val checklist: ImageVector = Icons.Filled.Checklist
 }

@@ -29,6 +29,7 @@ internal data class MomentPost(
     val likes: List<String>,
     val comments: List<MomentComment>,
     val deleted: Boolean,
+    val version: String = "",
 )
 
 internal data class MomentsSnapshot(val posts: List<MomentPost>, val more: Boolean, val limited: Boolean) {
@@ -82,6 +83,7 @@ internal fun parseMoment(value: JSONObject): MomentPost {
         share?.optionalText("source", 1024).orEmpty(),
         value.count("like_count"), value.count("comment_count"), likes, comments,
         value.optBoolean("remote_deleted", false) || value.optBoolean("delete_accepted", false),
+        version,
     )
 }
 

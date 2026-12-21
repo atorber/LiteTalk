@@ -19,6 +19,10 @@ internal enum class AppTextSize(val value: String, val title: String, val multip
     SYSTEM("system", "跟随系统", 1f), COMPACT("compact", "紧凑", 0.9f), LARGE("large", "大字", 1.15f);
 }
 
+internal enum class AppLanguage(val value: String, val title: String) {
+    SYSTEM("system", "跟随系统"), ZH_HANS("zh-Hans", "简体中文"), EN("en", "English");
+}
+
 internal data class PreferenceSnapshot(
     val appearance: AppAppearance,
     val textSize: AppTextSize,
@@ -77,6 +81,28 @@ internal class AppPreferences(context: Context) {
         if (storage.contains(key)) storage.getLong(key, 0L) else null
     } catch (_: ClassCastException) {
         null
+    }
+
+    fun notificationsEnabled(): Boolean = boolValue("notifications_enabled", true)
+    fun setNotificationsEnabled(value: Boolean) { storage.edit().putBoolean("notifications_enabled", value).apply() }
+
+    fun notificationsHidePreview(): Boolean = boolValue("notifications_hide_preview", false)
+    fun setNotificationsHidePreview(value: Boolean) { storage.edit().putBoolean("notifications_hide_preview", value).apply() }
+
+    fun backgroundSyncEnabled(): Boolean = boolValue("background_sync_enabled", false)
+    fun setBackgroundSyncEnabled(value: Boolean) { storage.edit().putBoolean("background_sync_enabled", value).apply() }
+
+    fun appSwitcherPrivacy(): Boolean = boolValue("app_switcher_privacy", false)
+    fun setAppSwitcherPrivacy(value: Boolean) { storage.edit().putBoolean("app_switcher_privacy", value).apply() }
+
+    fun appLanguage(): AppLanguage =
+        AppLanguage.entries.firstOrNull { it.value == stringValue("app_language") } ?: AppLanguage.SYSTEM
+    fun setAppLanguage(value: AppLanguage) { storage.edit().putString("app_language", value.value).apply() }
+
+    private fun boolValue(key: String, default: Boolean): Boolean = try {
+        if (storage.contains(key)) storage.getBoolean(key, default) else default
+    } catch (_: ClassCastException) {
+        default
     }
 
     fun observe(listener: SharedPreferences.OnSharedPreferenceChangeListener) = storage.registerOnSharedPreferenceChangeListener(listener)

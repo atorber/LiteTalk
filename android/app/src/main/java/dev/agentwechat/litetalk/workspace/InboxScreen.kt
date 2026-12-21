@@ -44,9 +44,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.chat.ChatActionHost
+import dev.agentwechat.litetalk.chat.ChatRichSendHost
 import dev.agentwechat.litetalk.chat.ActionNotice
 import dev.agentwechat.litetalk.chat.ChatScreen
 import dev.agentwechat.litetalk.chat.ChatRow
+import dev.agentwechat.litetalk.contacts.GroupManagementScreen
 import dev.agentwechat.litetalk.native.MediaNative
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDialog
@@ -139,6 +141,43 @@ internal fun InboxScreen(
             sendTyping = controller::sendTyping,
         )
     }
+    var managingGroupRoom by remember(saved.account) { mutableStateOf<String?>(null) }
+    val richHost = remember(saved.account, controller) {
+        ChatRichSendHost(
+            account = saved.account,
+            sendPicture = controller::sendPicture,
+            sendOriginalPicture = controller::sendOriginalPicture,
+            sendVideo = controller::sendVideo,
+            sendVoice = controller::sendVoice,
+            sendFile = controller::sendFile,
+            sendSticker = controller::sendSticker,
+            sendTextWithMentions = controller::sendTextWithMentions,
+            callFeature = controller::featureCall,
+            loadLibrarySticker = controller::loadLibrarySticker,
+            knownContacts = controller::knownPeers,
+            groupMembers = { controller.senderNames.entries.map { it.key to it.value } },
+            onOpenGroupManagement = { roomId -> managingGroupRoom = roomId },
+            onOpenWebUrl = onOpenWebUrl?.let { open -> { title, url -> open(url, title, false) } },
+        )
+    }
+    val managedRoom = managingGroupRoom
+    if (managedRoom != null) {
+        val roomTitle = controller.threads.firstOrNull { it.id == managedRoom }?.title ?: managedRoom
+        GroupManagementScreen(
+            ownAccount = saved.account,
+            roomID = managedRoom,
+            roomTitle = roomTitle,
+            allContacts = controller.knownPeers(),
+            callFeature = controller::featureCall,
+            onLeftGroup = {
+                managingGroupRoom = null
+                controller.closeThread()
+            },
+            onBack = { managingGroupRoom = null },
+            modifier = modifier,
+        )
+        return
+    }
 
     if (searching) {
         MessageSearchScreen(
@@ -219,6 +258,7 @@ internal fun InboxScreen(
                 onOpenMiniProgram = onOpenMiniProgram?.let { cb ->
                     { appId, path, title, webUrl -> cb(appId, path, title, webUrl, selected) }
                 },
+                richHost = richHost,
             )
         }
         forwardRequest?.let { request ->

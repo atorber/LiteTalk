@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -45,6 +46,7 @@ import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.settings.AccountsScreen
+import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.SettingsScreen
 import dev.agentwechat.litetalk.workspace.DeveloperSelfCheck
 import dev.agentwechat.litetalk.workspace.RouteStore
@@ -60,15 +62,35 @@ internal object CallPipHost {
     @Volatile var onPipModeChanged: (Boolean) -> Unit = {}
 }
 
+/** Activity-level App Switcher privacy (`FLAG_SECURE`) hook. */
+internal object AppPrivacyHost {
+    @Volatile var applySecureFlag: (Boolean) -> Unit = {}
+}
+
 /** 登录入口；有已保存账号时直接进入五栏 [WorkspaceShell]（原生的开发者自检已移到设置标签）。 */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyPrivacyFlag(AppPreferences(this).appSwitcherPrivacy())
+        AppPrivacyHost.applySecureFlag = { enabled -> runOnUiThread { applyPrivacyFlag(enabled) } }
         enableEdgeToEdge()
         setContent {
             PyTheme {
                 HomeScreen()
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyPrivacyFlag(AppPreferences(this).appSwitcherPrivacy())
+    }
+
+    private fun applyPrivacyFlag(enabled: Boolean) {
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
     }
 

@@ -169,8 +169,10 @@ internal fun WorkspaceShell(
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         lifecycle.addObserver(observer)
+        dev.agentwechat.litetalk.notifications.LiteTalkSyncService.onPassivePushTick = controller::tickPassivePush
         updateForeground()
         onDispose {
+            dev.agentwechat.litetalk.notifications.LiteTalkSyncService.onPassivePushTick = null
             lifecycle.removeObserver(observer)
             context.unregisterReceiver(receiver)
             controller.dispose()
@@ -292,6 +294,7 @@ internal fun WorkspaceShell(
                                             call = controller::featureCall,
                                             onBack = onBack,
                                             modifier = Modifier.fillMaxSize(),
+                                            publishMoment = controller::publishMoment,
                                         )
                                     }
                                 } else {
@@ -342,6 +345,7 @@ internal fun WorkspaceShell(
                                             call = controller::featureCall,
                                             onBack = onBack,
                                             modifier = Modifier.fillMaxSize(),
+                                            uploadNotePlan = controller::uploadFavoriteNote,
                                         )
                                     }
                                 } else {
@@ -358,6 +362,8 @@ internal fun WorkspaceShell(
                                     modifier = Modifier.fillMaxSize(),
                                     onSelectAccount = { onSwitchAccount() },
                                     account = saved.account,
+                                    callFeature = controller::featureCall,
+                                    onAccountDisconnected = onSwitchAccount,
                                     footer = if (BuildConfig.DEBUG) {
                                         {
                                             DeveloperSelfCheck(

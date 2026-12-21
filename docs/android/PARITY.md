@@ -331,3 +331,14 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 | 小程序运行时 | `miniprogram/MiniProgramRuntime.kt`、`MiniProgramScreen.kt` | 最近使用/搜索/手动 AppID/内置示例、启动进度轮询、`shouldInterceptRequest` 拦截虚拟域加载 `miniprogram_asset`、`miniprogram_bridge` JSAPI 桥 | [ ] 内置示例与线上 wxapkg 真机运行与重连恢复 |
 | PiliPlus 页签 & 五栏壳 | `piliplus/PiliPlusApi.kt`、`PiliPlusTabScreen.kt`、`workspace/WorkspaceShell.kt`、`InboxScreen.kt`、`ChatScreen.kt`、`InboxController.kt` | 原生 Compose B 站客户端（推荐/热门/番剧/直播/搜索/我的、WBI 签名、扫码登录、弹幕播放、一键 `send_share` 分享到微信会话）；底部五栏对齐 **消息 / 通讯录 / 发现 / PiliPlus / 我** | [ ] `./gradlew assembleDebug`、B 站播放/扫码与微信卡片分享真机验证 |
 
+## 17. 2026-12-21 第 1、2、3 批 Android 对齐源码落地（待本地编译与真机验收）
+
+本次在 `android/` 源码树补齐了第 1 批（聊天富媒体发送、语音录制、表情库、富卡片、群 @ 提醒、合并转发逐条阅读、翻译/OCR 与富文本解析）、第 2 批（好友发现与申请处理、联系人备注/标签/权限/拉黑与删除、建群与群管理、朋友圈发布与评论互动）及第 3 批（云笔记富文本编辑与云收藏附件/标签、Android 通知通道与前台被动推送保活、多账号连接诊断与防窥/语言偏好）的 Kotlin/Compose 与 C11 JNI 源码。由于当前容器无 JDK / Android SDK / NDK / Rust 工具链，**所有模块仅完成源码落地与静态检查，尚未执行 Gradle 编译、真机单测或在线联调，第 1–14 节对应验收复选框维持未勾选**。
+
+| 批次 / 模块 | 新增 / 改造文件 | 已落地能力（源码级） | 待本地验证 |
+| --- | --- | --- | --- |
+| 上传 / 表情 / 推送 / 路由 JNI | `cpp/upload_push_bridge.c`、`cpp/CMakeLists.txt`、`native/UploadPushNative.kt`、`native/RustSession.kt`、`pyui/PyIcons.kt` | 封装 `xm_file_transfer_*`、`xm_session_send_{picture,original_picture,video,original_video,voice,file,file_from_fd,sticker}`、`xm_session_publish_moment`、`xm_session_favorite_upload`、SILK/PCM 语音与表情编解码、`xm_session_*passive_push*`/`drain_push`、直连路由探测与比对 | [ ] NDK 链接 `libxiaomei_protocol_bridge.a` 与全 ABI 编译通过 |
+| 第 1 批：聊天发送、语音、表情、卡片、翻译与转发阅读 | `chat/MediaUploadController.kt`、`chat/ChatComposerTray.kt`、`chat/RichMessagePanels.kt`、`chat/ChatScreen.kt` | 图片/原图/视频/原视频/文件（含大文件 FD 流式上传）、16kHz PCM 录音发送、内建与表情库选择/收藏发送、链接/音乐/名片/群接龙/拍一拍卡片发送、群聊 `@` 成员/所有人选择、合并转发逐条展开与单条保存/打开、消息翻译 / 图片 OCR / 语音转文字弹窗 | [ ] 真机发送图/视频/语音/文件/表情与合并转发/翻译联调 |
+| 第 2 批：好友、通讯录写、建群/群管理、朋友圈发布互动 | `contacts/ContactsWritePanels.kt`、`contacts/GroupManagementPanels.kt`、`contacts/ContactsScreen.kt`、`moments/MomentsWritePanels.kt`、`moments/MomentsScreen.kt`、`moments/MomentsModel.kt` | 搜人加好友、收到好友申请同意/拒绝/回复与权限配置、联系人备注/描述/标签/朋友圈权限/星标/黑名单/删除、建群（多选成员）、群改名/加踢人/群公告/群昵称/退群；朋友圈文字/图文/视频/链接发布（含可见范围与位置）、点赞/评论/回复/删除、互动消息收件箱与已读同步 | [ ] 好友验证、群管理变更回读、朋友圈发布与评论真机联调 |
+| 第 3 批：云笔记/收藏、通知保活、账号连接与防窥偏好 | `favorites/CloudNoteEditorScreen.kt`、`favorites/CloudFavoritesScreen.kt`、`notifications/NotificationCenter.kt`、`notifications/LiteTalkSyncService.kt`、`settings/AccountConnectionPanels.kt`、`settings/AppPreferences.kt`、`settings/SettingsScreen.kt`、`MainActivity.kt`、`LiteTalkApplication.kt`、`AndroidManifest.xml`、`workspace/InboxController.kt`、`workspace/InboxScreen.kt`、`workspace/WorkspaceShell.kt` | 云笔记正文+附件上传与编辑、收藏链接弹窗、标签批量管理；Android O+ 消息/通话/后台同步通知渠道（含免打扰/当前会话抑制/锁屏隐藏预览与 `dataSync` 前台推送保活服务）；多账号连接与直连路由诊断、退出不确定态日志、应用切换防窥（`FLAG_SECURE`）与语言/通知偏好持久化 | [ ] `./gradlew assembleDebug`、通知渠道/前台保活/FLAG_SECURE 与多账号切换真机验证 |
+

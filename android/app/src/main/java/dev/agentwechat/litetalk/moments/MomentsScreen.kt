@@ -81,11 +81,16 @@ internal fun MomentsScreen(
     call: suspend (JSONObject) -> JSONObject,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    publishMoment: (suspend (intent: JSONObject, mediaBlobs: List<ByteArray>) -> JSONObject)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val latestCall by rememberUpdatedState(call)
     val state = remember(account) { MomentsReadState(account) }
     var author by remember(account) { mutableStateOf<MomentsAuthorState?>(null) }
+    var composing by remember(account) { mutableStateOf(false) }
+    var showingInbox by remember(account) { mutableStateOf(false) }
+    var commentingPost by remember(account) { mutableStateOf<MomentPost?>(null) }
+    var interactionNotice by remember(account) { mutableStateOf<String?>(null) }
     val latestAuthor by rememberUpdatedState(author)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(state, lifecycle) {
@@ -105,6 +110,27 @@ internal fun MomentsScreen(
             it.setActive(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
             it.load(scope, { payload -> latestCall(payload) })
         }
+    }
+    if (composing && publishMoment != null) {
+        MomentsComposerScreen(
+            ownAccount = account,
+            publishMoment = publishMoment,
+            onPublished = {
+                composing = false
+                state.refresh(scope) { latestCall(it) }
+            },
+            onBack = { composing = false },
+            modifier = modifier,
+        )
+        return
+    }
+    if (showingInbox) {
+        MomentsInteractionsInboxScreen(
+            callFeature = { latestCall(it) },
+            onBack = { showingInbox = false },
+            modifier = modifier,
+        )
+        return
     }
     if (author != null) {
         val page = author!!
@@ -133,6 +159,22 @@ internal fun MomentsScreen(
             PyLargeTitle(
                 title = "朋友圈",
                 actions = {
+                    if (publishMoment != null) {
+                        IconButton(onClick = { composing = true }) {
+                            Icon(
+                                imageVector = PyIcons.camera,
+                                contentDescription = "发表朋友圈",
+                                tint = colors.accent,
+                            )
+                        }
+                    }
+                    IconButton(onClick = { showingInbox = true }) {
+                        Icon(
+                            imageVector = PyIcons.notifications,
+                            contentDescription = "互动消息",
+                            tint = colors.accent,
+                        )
+                    }
                     if (state.busy) {
                         IconButton(onClick = state::cancel) {
                             Icon(
@@ -155,12 +197,14 @@ internal fun MomentsScreen(
         } else {
             PyInlineTopBar(title = "动态详情", onBack = ::back)
         }
-        Text(
-            "只读 · 图片、视频与评论媒体尚未接入下载/播放。",
-            style = type.footnote,
-            color = colors.secondaryText,
-            modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
-        )
+        interactionNotice?.let { msg ->
+            Text(
+                msg,
+                style = type.footnote,
+                color = colors.accent,
+                modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
+            )
+        }
         state.error?.let { message ->
             if (state.failedMode == "more") {
                 // 续页失败只在列表尾部给出一行可重试的错误行（对齐 client-ui 的哨兵错误行）。
@@ -199,6 +243,72 @@ internal fun MomentsScreen(
             ) {
                 item {
                     PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
+                        MomentActionRow(
+                            title = "点赞这条动态",
+                            onClick = {
+                                scope.launch {
+                                    interactionNotice = null
+                                    runCatching {
+                                        latestCall(
+                                            MomentsWriteRequests.submitIntent(
+                                                account = account,
+                                                postId = post.id,
+                                                version = post.version,
+                                                kind = "like",
+                                            ),
+                                        )
+                                    }.onSuccess { r ->
+                                        interactionNotice = r.optString("error").ifBlank { "已提交点赞，正在刷新详情…" }
+                                        state.loadDetail(scope, { latestCall(it) }, selected)
+                                    }.onFailure { interactionNotice = "点赞失败，请稍后重试。" }
+                                }
+                            },
+                            enabled = !state.busy && post.version.length == 64,
+                            icon = PyIcons.thumbUp,
+                            chevron = false,
+                        )
+                        PyRowDivider()
+                        MomentActionRow(
+                            title = "发表评论",
+                            onClick = { commentingPost = post },
+                            enabled = !state.busy && post.version.length == 64,
+                            icon = PyIcons.messages,
+                            chevron = false,
+                        )
+                        if (post.publisher == account && post.version.length == 64) {
+                            PyRowDivider()
+                            MomentActionRow(
+                                title = "删除我的这条动态",
+                                onClick = {
+                                    scope.launch {
+                                        interactionNotice = null
+                                        runCatching {
+                                            latestCall(
+                                                MomentsWriteRequests.submitIntent(
+                                                    account = account,
+                                                    postId = post.id,
+                                                    version = post.version,
+                                                    kind = "delete",
+                                                ),
+                                            )
+                                        }.onSuccess { r ->
+                                            val err = r.optString("error")
+                                            if (err.isBlank()) {
+                                                runCatching { latestCall(MomentsWriteRequests.forgetPost(post.id)) }
+                                                state.closeDetail()
+                                                state.refresh(scope) { latestCall(it) }
+                                            } else {
+                                                interactionNotice = "删除失败（$err）。"
+                                            }
+                                        }.onFailure { interactionNotice = "删除动态失败。" }
+                                    }
+                                },
+                                enabled = !state.busy,
+                                icon = PyIcons.delete,
+                                chevron = false,
+                            )
+                        }
+                        PyRowDivider()
                         MomentActionRow(
                             title = "重新读取详情",
                             onClick = { state.loadDetail(scope, { latestCall(it) }, selected) },
@@ -274,6 +384,34 @@ internal fun MomentsScreen(
                         Text("动态编号 ${post.id}", style = type.caption, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
                     }
                 }
+            }
+            val commentTarget = commentingPost
+            if (commentTarget != null) {
+                MomentCommentDialog(
+                    authorName = commentTarget.author,
+                    replyToName = null,
+                    onDismiss = { commentingPost = null },
+                    onSubmit = { body ->
+                        commentingPost = null
+                        scope.launch {
+                            interactionNotice = null
+                            runCatching {
+                                latestCall(
+                                    MomentsWriteRequests.submitIntent(
+                                        account = account,
+                                        postId = commentTarget.id,
+                                        version = commentTarget.version,
+                                        kind = "comment",
+                                        content = body,
+                                    ),
+                                )
+                            }.onSuccess { r ->
+                                interactionNotice = r.optString("error").ifBlank { "评论已发送。" }
+                                state.loadDetail(scope, { latestCall(it) }, selected)
+                            }.onFailure { interactionNotice = "评论发送失败。" }
+                        }
+                    },
+                )
             }
         } else {
             val snapshot = state.snapshot

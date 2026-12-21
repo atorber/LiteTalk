@@ -93,6 +93,7 @@ internal fun CloudFavoritesScreen(
     call: suspend (JSONObject) -> JSONObject,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    uploadNotePlan: (suspend (plan: JSONObject, operation: String) -> JSONObject)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val latestCall by rememberUpdatedState(call)
@@ -100,6 +101,8 @@ internal fun CloudFavoritesScreen(
     val context = LocalContext.current
     val creator = remember(account) { FavoriteTextCreator(account, PreferencesFavoriteCreateJournal(context, account)) }
     var creating by remember(account) { mutableStateOf(false) }
+    var editingCloudNote by remember(account) { mutableStateOf(false) }
+    var showCreateLinkDialog by remember(account) { mutableStateOf(false) }
     var draft by remember(account) { mutableStateOf(if (creator.phase == "accepted") "" else creator.entry?.optJSONObject("payload")?.optString("text").orEmpty()) }
     var query by remember(account) { mutableStateOf("") }
     var tag by remember(account) { mutableStateOf("") }
@@ -131,6 +134,34 @@ internal fun CloudFavoritesScreen(
         if (creating) { creator.cancel(); creating = false; return }
         state.cancel()
         if (state.selectedId != null) state.closeDetail() else onBack?.invoke()
+    }
+    if (editingCloudNote && uploadNotePlan != null) {
+        CloudNoteEditorScreen(
+            ownAccount = account,
+            uploadNotePlan = uploadNotePlan,
+            onSaved = {
+                editingCloudNote = false
+                state.refresh(scope) { latestCall(it) }
+            },
+            onBack = { editingCloudNote = false },
+            modifier = modifier,
+        )
+        return
+    }
+    if (showCreateLinkDialog) {
+        CloudFavoriteLinkDialog(
+            onDismiss = { showCreateLinkDialog = false },
+            onSubmit = { title, url ->
+                showCreateLinkDialog = false
+                val cmd = JSONObject()
+                    .put("kind", "save_link")
+                    .put("title", title)
+                    .put("address", url)
+                state.mutate(scope, cmd, { latestCall(it) }) {
+                    state.refresh(scope) { latestCall(it) }
+                }
+            },
+        )
     }
     // 标签根页面（列表）不拦截系统返回；只有推入的二级状态（详情 / 新建表单）才返回上一层。
     if (onBack != null || creating || state.selectedId != null) BackHandler(onBack = ::back)
@@ -180,6 +211,28 @@ internal fun CloudFavoritesScreen(
             PyLargeTitle(
                 title = "收藏",
                 actions = {
+                    if (uploadNotePlan != null) {
+                        IconButton(
+                            enabled = !state.busy && !creator.busy,
+                            onClick = { editingCloudNote = true },
+                        ) {
+                            Icon(
+                                imageVector = PyIcons.note,
+                                contentDescription = "新建云笔记",
+                                tint = if (!state.busy && !creator.busy) colors.accent else colors.tertiaryText,
+                            )
+                        }
+                    }
+                    IconButton(
+                        enabled = !state.busy && !creator.busy,
+                        onClick = { showCreateLinkDialog = true },
+                    ) {
+                        Icon(
+                            imageVector = PyIcons.link,
+                            contentDescription = "收藏链接",
+                            tint = if (!state.busy && !creator.busy) colors.accent else colors.tertiaryText,
+                        )
+                    }
                     IconButton(
                         enabled = !state.busy && !creator.busy,
                         onClick = { creating = !creating },
