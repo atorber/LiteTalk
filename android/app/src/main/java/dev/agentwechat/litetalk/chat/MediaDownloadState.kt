@@ -2,7 +2,6 @@ package dev.agentwechat.litetalk.chat
 
 import dev.agentwechat.litetalk.native.MessageFileReader
 import org.json.JSONObject
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 统一媒体下载按钮的状态机（纯 Kotlin，无 Compose / Android 依赖）。
@@ -119,7 +118,7 @@ internal object MediaDownloadMachine {
         MediaDownloadEvent.DownloadVerified -> when (state.phase) {
             MediaDownloadPhase.PENDING, MediaDownloadPhase.DOWNLOADING -> MediaDownloadState(
                 phase = MediaDownloadPhase.READY,
-                detail = tr("已下载并校验"),
+                detail = "已下载并校验",
             )
             else -> state
         }
@@ -135,13 +134,13 @@ internal object MediaDownloadMachine {
         MediaDownloadEvent.Saved -> when (state.phase) {
             MediaDownloadPhase.SAVING -> MediaDownloadState(
                 phase = MediaDownloadPhase.READY,
-                detail = tr("已保存到所选位置"),
+                detail = "已保存到所选位置",
             )
             else -> state
         }
 
         MediaDownloadEvent.Cancel -> if (state.busy) {
-            MediaDownloadState(phase = MediaDownloadPhase.READY, detail = tr("已取消"))
+            MediaDownloadState(phase = MediaDownloadPhase.READY, detail = "已取消")
         } else {
             state
         }
@@ -163,12 +162,12 @@ internal object MediaDownloadMachine {
 
     /** 主按钮文案；状态机之外只读这里，避免各处自行拼中文。 */
     fun label(state: MediaDownloadState): String = when (state.phase) {
-        MediaDownloadPhase.READY -> tr("下载")
-        MediaDownloadPhase.PENDING -> tr("准备下载…")
-        MediaDownloadPhase.DOWNLOADING -> state.progress?.let { tr("下载中 {0}%", (it * 100).toInt()) } ?: tr("下载中…")
-        MediaDownloadPhase.SAVING -> tr("保存中…")
-        MediaDownloadPhase.UNAVAILABLE -> tr("不可下载")
-        MediaDownloadPhase.FAILED -> tr("重试")
+        MediaDownloadPhase.READY -> "下载"
+        MediaDownloadPhase.PENDING -> "准备下载…"
+        MediaDownloadPhase.DOWNLOADING -> state.progress?.let { "下载中 ${(it * 100).toInt()}%" } ?: "下载中…"
+        MediaDownloadPhase.SAVING -> "保存中…"
+        MediaDownloadPhase.UNAVAILABLE -> "不可下载"
+        MediaDownloadPhase.FAILED -> "重试"
     }
 }
 
@@ -185,15 +184,13 @@ internal sealed interface MediaDownloadAvailability {
  * （选保存位置、开始写入），所以主按钮由这里单独推导，避免把文件专属
  * 流程塞进通用状态机。
  */
-internal enum class MediaFileAction(private val rawLabel: String) {
+internal enum class MediaFileAction(val label: String) {
     DOWNLOAD("下载"),
     CHOOSE_DESTINATION("另存为"),
     EXPORT("导出到所选位置"),
     RETRY("重试"),
     BLOCKED("不可下载");
 
-    /** 展示文案按当前语言求值（枚举常量只初始化一次，不能在构造时缓存译文）。 */
-    val label: String get() = tr(rawLabel)
     val enabled: Boolean get() = this != BLOCKED
 }
 
@@ -224,26 +221,26 @@ internal fun mediaFileAction(
 internal object MediaDownloadPrecheck {
     fun evaluate(payload: String?): MediaDownloadAvailability {
         val root = runCatching { JSONObject(payload.orEmpty()) }.getOrNull()
-            ?: return MediaDownloadAvailability.Unavailable(tr("消息内容无法解析，暂不能下载。"))
-        if (root.optBoolean("recalled")) return MediaDownloadAvailability.Unavailable(tr("消息已撤回，不能下载。"))
+            ?: return MediaDownloadAvailability.Unavailable("消息内容无法解析，暂不能下载。")
+        if (root.optBoolean("recalled")) return MediaDownloadAvailability.Unavailable("消息已撤回，不能下载。")
         val attached = root.optJSONObject("attachedFile")
-            ?: return MediaDownloadAvailability.Unavailable(tr("此消息没有可下载的文件。"))
+            ?: return MediaDownloadAvailability.Unavailable("此消息没有可下载的文件。")
         if (attached.optBoolean("uploading")) {
-            return MediaDownloadAvailability.Unavailable(tr("文件仍在上传，完成后才能下载。"))
+            return MediaDownloadAvailability.Unavailable("文件仍在上传，完成后才能下载。")
         }
         val bytes = when (val raw = attached.opt("byteCount")) {
             is Number -> raw.toLong()
             else -> null
         }
         if (bytes == null || bytes <= 0L) {
-            return MediaDownloadAvailability.Unavailable(tr("文件大小未知，暂不能下载。"))
+            return MediaDownloadAvailability.Unavailable("文件大小未知，暂不能下载。")
         }
         if (bytes > MessageFileReader.MAX_BYTES) {
-            return MediaDownloadAvailability.Unavailable(tr("文件超过 32MB，当前版本不能下载。"))
+            return MediaDownloadAvailability.Unavailable("文件超过 32MB，当前版本不能下载。")
         }
         val packet = attached.opt("protectedPacket") as? String
         if (packet.isNullOrEmpty()) {
-            return MediaDownloadAvailability.Unavailable(tr("文件尚未就绪，暂不能下载。"))
+            return MediaDownloadAvailability.Unavailable("文件尚未就绪，暂不能下载。")
         }
         return MediaDownloadAvailability.Ready
     }

@@ -15,14 +15,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import dev.agentwechat.litetalk.i18n.tr
 
 /** Authenticated, read-only protocol projections. Unknown business types stay explicitly unknown. */
-internal enum class ContactCategory(private val rawTitle: String) {
+internal enum class ContactCategory(val title: String) {
     ALL("全部"), DIRECT("联系人"), GROUP("群聊"), WECOM("企业微信"),
-    SERVICE("服务号"), OFFICIAL("公众号"), OTHER("其他／待识别");
-
-    val title: String get() = tr(rawTitle)
+    SERVICE("服务号"), OFFICIAL("公众号"), OTHER("其他／待识别")
 }
 
 internal data class ContactRow(val id: String, val profile: JSONObject? = null) {
@@ -86,7 +83,7 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
             val cached = withContext(Dispatchers.IO) { store?.let { it.labels() to it.labelsUpdatedAt() } } ?: return
             labels = cached.first; labelsCachedAt = cached.second
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { notice = tr("本机标签缓存无效，请联网刷新。") }
+        catch (_: Exception) { notice = "本机标签缓存无效，请联网刷新。" }
     }
     suspend fun cachedRoster(room: String): ContactDirectoryStore.CachedRoster? = withContext(Dispatchers.IO) { store?.members(room) }
 
@@ -103,13 +100,13 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
             val page = reply.getJSONObject("directory")
             val nextContacts = page.u32("contacts")
             val nextRooms = page.u32("rooms")
-            val hasMore = page.get("more") as? Boolean ?: error(tr("目录 more 字段无效"))
+            val hasMore = page.get("more") as? Boolean ?: error("目录 more 字段无效")
             val ids = page.getJSONArray("identities")
-            require(ids.length() <= 10_000) { tr("单页目录超过 10000 条上限") }
+            require(ids.length() <= 10_000) { "单页目录超过 10000 条上限" }
             val incoming = (0 until ids.length()).map { ids.getString(it).also(::validateID) }
-            require(!hasMore || (nextContacts to nextRooms) !in seenCursors) { tr("目录分页游标重复，已停止读取") }
+            require(!hasMore || (nextContacts to nextRooms) !in seenCursors) { "目录分页游标重复，已停止读取" }
             val existing = rows.associateBy { it.id }
-            require((inventory + incoming).size <= 10_000) { tr("通讯录超过 10000 条读取上限") }
+            require((inventory + incoming).size <= 10_000) { "通讯录超过 10000 条读取上限" }
             val all = (inventory + incoming + existing.keys).distinct().take(10_000)
             currentCoroutineContext().ensureActive()
             inventory.addAll(incoming)
@@ -138,24 +135,24 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
             attemptedNames.addAll(batch)
             val reply = request(JSONObject().put("action", "directory_names").put("peers", JSONArray(batch)), "directory_names")
             val values = reply.getJSONArray("directoryNames")
-            require(values.length() <= batch.size) { tr("联系人名称响应数量异常") }
+            require(values.length() <= batch.size) { "联系人名称响应数量异常" }
             val returned = mutableSetOf<String>()
             val profiles = (0 until values.length()).map { index ->
                 checkedProfile(values.getJSONObject(index)).also {
-                    require(it.getString("id") in batch && returned.add(it.getString("id"))) { tr("联系人名称响应账号不匹配") }
+                    require(it.getString("id") in batch && returned.add(it.getString("id"))) { "联系人名称响应账号不匹配" }
                 }
             }
             currentCoroutineContext().ensureActive()
             withContext(Dispatchers.IO) { store?.mergeProfiles(profiles, "directory_names") }
             profiles.forEach(::remember)
-            if (returned.size < batch.size) notice = tr("部分联系人未返回名称，保留账号标识，可稍后重试。")
+            if (returned.size < batch.size) notice = "部分联系人未返回名称，保留账号标识，可稍后重试。"
         }
     }
 
     suspend fun detail(id: String): JSONObject = wire.withLock {
         validateID(id)
         val profile = checkedProfile(request(JSONObject().put("action", "contact").put("peer", id), "contact").getJSONObject("contact"))
-        require(profile.getString("id") == id) { tr("联系人详情返回了其他账号") }
+        require(profile.getString("id") == id) { "联系人详情返回了其他账号" }
         currentCoroutineContext().ensureActive()
         withContext(Dispatchers.IO) { store?.mergeProfiles(listOf(profile), "contact_detail") }
         remember(profile)
@@ -165,13 +162,13 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
     /** Labels are inventory only; membership comes from authenticated profile.labelIds. */
     suspend fun readLabels() = operation {
         val values = request(JSONObject().put("action", "contact_labels"), "contact_labels").getJSONArray("labels")
-        require(values.length() <= 4096) { tr("标签数量超过 4096 上限") }
+        require(values.length() <= 4096) { "标签数量超过 4096 上限" }
         val seen = mutableSetOf<Long>()
         val parsed = (0 until values.length()).map {
             val row = values.getJSONObject(it)
             val id = row.u32("id")
             val name = row.getString("name")
-            require(id > 0 && seen.add(id) && name.toByteArray().size in 1..512 && name.none { it.isISOControl() }) { tr("标签资料无效或重复") }
+            require(id > 0 && seen.add(id) && name.toByteArray().size in 1..512 && name.none { it.isISOControl() }) { "标签资料无效或重复" }
             ContactLabel(id, name)
         }
         currentCoroutineContext().ensureActive()
@@ -186,21 +183,21 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
      */
     suspend fun readOpenIM() = operation {
         val values = request(JSONObject().put("action", "sync_openim_contacts"), "openim_contacts").getJSONArray("directoryNames")
-        require(values.length() <= 10_000) { tr("企业微信联系人超过读取上限") }
+        require(values.length() <= 10_000) { "企业微信联系人超过读取上限" }
         val seen = mutableSetOf<String>()
         val parsed = (0 until values.length()).map {
             checkedProfile(values.getJSONObject(it)).also { row ->
                 val id = row.getString("id")
-                require(id.endsWith("@openim") && seen.add(id)) { tr("企业微信响应账号无效或重复") }
+                require(id.endsWith("@openim") && seen.add(id)) { "企业微信响应账号无效或重复" }
             }
         }
         val merged = rows.associateBy { it.id }.toMutableMap()
         parsed.forEach { merged[it.getString("id")] = ContactRow(it.getString("id"), it) }
-        require(merged.size <= 10_000) { tr("通讯录超过 10000 条读取上限") }
+        require(merged.size <= 10_000) { "通讯录超过 10000 条读取上限" }
         currentCoroutineContext().ensureActive()
         withContext(Dispatchers.IO) { store?.mergeProfiles(parsed, "openim_partial") }
         rows = merged.values.toList()
-        notice = tr("企业微信读取返回 {0} 条资料；协议未提供完整性标志，本页不代表完整企业通讯录。", parsed.size)
+        notice = "企业微信读取返回 ${parsed.size} 条资料；协议未提供完整性标志，本页不代表完整企业通讯录。"
     }
 
     fun membersOfLabel(id: Long): List<ContactRow> = rows.filter { row ->
@@ -215,19 +212,19 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
     /** Read-only roster requires exact room identity; partial rosters never prove complete membership. */
     suspend fun roster(room: String): ContactRoster = wire.withLock {
         validateID(room)
-        require(room.endsWith("@chatroom")) { tr("此群类型暂不支持群成员读取") }
+        require(room.endsWith("@chatroom")) { "此群类型暂不支持群成员读取" }
         val data = request(JSONObject().put("action", "roster").put("room", room), "roster").getJSONObject("roster")
-        require(data.getString("room") == room) { tr("群成员返回了其他群聊") }
+        require(data.getString("room") == room) { "群成员返回了其他群聊" }
         val version = data.u32("version")
-        val complete = data.get("complete") as? Boolean ?: error(tr("群成员完整性字段无效"))
+        val complete = data.get("complete") as? Boolean ?: error("群成员完整性字段无效")
         val values = data.getJSONArray("members")
-        require(values.length() <= 10_000) { tr("群成员超过 10000 人读取上限") }
+        require(values.length() <= 10_000) { "群成员超过 10000 人读取上限" }
         val seen = mutableSetOf<String>()
         val members = (0 until values.length()).map {
             val value = checkedProfile(values.getJSONObject(it))
             val id = value.getString("id")
             val role = value.text("role")
-            require(seen.add(id) && (role == null || role == "owner" || role == "admin")) { tr("群成员重复或角色无效") }
+            require(seen.add(id) && (role == null || role == "owner" || role == "admin")) { "群成员重复或角色无效" }
             ContactMember(id, value.getString("displayName"), value.text("nickname"), role)
         }
         currentCoroutineContext().ensureActive()
@@ -239,16 +236,16 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
     /** Avatar requires host approval; decode bounded verified pixels only, never fetch raw URLs. */
     suspend fun avatar(id: String): Bitmap = wire.withLock {
         val data = request(JSONObject().put("action", "avatar_preview").put("peer", id), "avatar_preview").getJSONObject("avatar")
-        require(data.getString("peer") == id && data.isNull("room")) { tr("头像响应账号不匹配") }
+        require(data.getString("peer") == id && data.isNull("room")) { "头像响应账号不匹配" }
         val encoded = data.getString("pixels")
-        require(encoded.length <= 180_000) { tr("头像超过大小上限") }
+        require(encoded.length <= 180_000) { "头像超过大小上限" }
         val bytes = Base64.decode(encoded, Base64.DEFAULT)
-        require(bytes.size in 1..131_072) { tr("头像超过大小上限") }
+        require(bytes.size in 1..131_072) { "头像超过大小上限" }
         withContext(Dispatchers.Default) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            require(bounds.outWidth in 1..256 && bounds.outHeight in 1..256) { tr("头像尺寸无效") }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: error(tr("无法解码头像"))
+            require(bounds.outWidth in 1..256 && bounds.outHeight in 1..256) { "头像尺寸无效" }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: error("无法解码头像")
         }
     }
 
@@ -257,7 +254,7 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
         loading = true; notice = null
         try { wire.withLock { block() } }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (failure: Exception) { notice = failure.message ?: tr("读取通讯录失败，请重试") }
+        catch (failure: Exception) { notice = failure.message ?: "读取通讯录失败，请重试" }
         finally { loading = false }
     }
 
@@ -267,31 +264,31 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
         currentCoroutineContext().ensureActive()
         val error = reply.text("error")
         if (error != null) throw IllegalStateException(readError(error))
-        require(reply.optString("kind") == expected) { tr("通讯录响应类型异常：{0}", reply.optString("kind")) }
+        require(reply.optString("kind") == expected) { "通讯录响应类型异常：${reply.optString("kind")}" }
         return reply
     }
 
     private fun remember(profile: JSONObject) { rows = rows.map { if (it.id == profile.getString("id")) ContactRow(it.id, profile) else it } }
     private fun checkedProfile(profile: JSONObject): JSONObject {
         validateID(profile.getString("id"))
-        require(profile.getString("displayName").toByteArray().size in 1..512) { tr("联系人显示名称无效") }
+        require(profile.getString("displayName").toByteArray().size in 1..512) { "联系人显示名称无效" }
         return profile
     }
 
     private fun JSONObject.u32(key: String): Long {
         val raw = get(key)
-        require(raw is Number && raw.toDouble() == raw.toLong().toDouble() && raw.toLong() in 0..4_294_967_295L) { tr("目录游标无效") }
+        require(raw is Number && raw.toDouble() == raw.toLong().toDouble() && raw.toLong() in 0..4_294_967_295L) { "目录游标无效" }
         return raw.toLong()
     }
     private fun validateID(id: String) {
-        require(id.toByteArray().size in 1..512 && id.none { it.isWhitespace() || it.isISOControl() }) { tr("联系人账号标识无效") }
+        require(id.toByteArray().size in 1..512 && id.none { it.isWhitespace() || it.isISOControl() }) { "联系人账号标识无效" }
     }
 }
 
 internal fun readError(code: String): String = when (code) {
-    "cancelled", "invalid_state", "terminal" -> tr("连接已变化或已断开，请返回后重新连接。({0})", code)
-    "busy", "transport_unavailable" -> tr("通讯录服务暂时繁忙，请稍后重试。({0})", code)
-    "not_approved", "approval_required" -> tr("当前连接未获准读取此资料。({0})", code)
-    "media_unavailable" -> tr("暂时没有可读取的头像。({0})", code)
-    else -> tr("读取失败：{0}", code)
+    "cancelled", "invalid_state", "terminal" -> "连接已变化或已断开，请返回后重新连接。($code)"
+    "busy", "transport_unavailable" -> "通讯录服务暂时繁忙，请稍后重试。($code)"
+    "not_approved", "approval_required" -> "当前连接未获准读取此资料。($code)"
+    "media_unavailable" -> "暂时没有可读取的头像。($code)"
+    else -> "读取失败：$code"
 }

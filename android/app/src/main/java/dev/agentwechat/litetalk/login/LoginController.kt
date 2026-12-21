@@ -9,7 +9,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.agentwechat.litetalk.native.RustSession
-import dev.agentwechat.litetalk.workspace.AccountLogoutJournal
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -28,7 +27,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
-import dev.agentwechat.litetalk.i18n.tr
 
 internal sealed interface LoginState {
     data object Idle : LoginState
@@ -157,7 +155,7 @@ internal class LoginController(context: Context) {
                 if (generation == ticket && state != LoginState.Expired) state = failure.state
             } catch (_: Exception) {
                 if (generation == ticket && state != LoginState.Expired) {
-                    state = LoginState.Failed(tr("无法完成扫码登录，请检查网络后重新获取二维码。"))
+                    state = LoginState.Failed("无法完成扫码登录，请检查网络后重新获取二维码。")
                 }
             } finally {
                 countdown?.cancel()
@@ -185,19 +183,16 @@ internal class LoginController(context: Context) {
                 val reply = checked(boundedCall(pending, request("accept_discovered").put("account", account), 30_000))
                 require(reply.getString("kind") == "connected" && reply.getString("account") == account)
                 withContext(Dispatchers.IO) { saveBinding(account, requireNotNull(pending.profile), true) }
-                // The QR flow re-approved this account: the earlier logout record no longer
-                // blocks restoration and nothing from that intent is ever submitted again.
-                withContext(Dispatchers.IO) { AccountLogoutJournal.open(app, account).clearAfterReapproval() }
                 ensureActive()
                 if (generation == ticket) state = LoginState.Accepted(account)
             } catch (_: TimeoutCancellationException) {
-                if (generation == ticket) state = LoginState.Failed(tr("确认未完成，请重新扫码核对本机授权状态。"))
+                if (generation == ticket) state = LoginState.Failed("确认未完成，请重新扫码核对本机授权状态。")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: LoginFailure) {
                 if (generation == ticket) state = failure.state
             } catch (_: Exception) {
-                if (generation == ticket) state = LoginState.Failed(tr("无法保存账号，请重新扫码。"))
+                if (generation == ticket) state = LoginState.Failed("无法保存账号，请重新扫码。")
             } finally {
                 if (owner === pending) owner = null
                 withContext(NonCancellable + Dispatchers.IO) { pending.close() }
@@ -249,13 +244,7 @@ internal class LoginController(context: Context) {
         val preferences = app.getSharedPreferences("discovered_routes", Context.MODE_PRIVATE)
         val key = "account.${account.lowercase(java.util.Locale.ROOT)}"
         if (!accepted && preferences.contains(key)) {
-            // A logged-out account keeps its binding until it is removed; a fresh QR
-            // approval of that same account is the way back in, so only a live
-            // (record-free) enrollment refuses to be paired twice.
-            val signedOut = runCatching { AccountLogoutJournal.open(app, account).load() != null }.getOrDefault(false)
-            if (!signedOut) {
-                throw LoginFailure(LoginState.Failed(tr("此账号已有本机授权记录，请返回已保存账号恢复连接。")))
-            }
+            throw LoginFailure(LoginState.Failed("此账号已有本机授权记录，请返回已保存账号恢复连接。"))
         }
         val binding = JSONObject().put("version", 1).put("account", account)
             .put("pairedProfile", profile).put("accepted", accepted)
@@ -270,9 +259,9 @@ internal class LoginController(context: Context) {
             val state = when (reply.optString("error")) {
                 "expired" -> LoginState.Expired
                 "cancelled" -> LoginState.Cancelled(false)
-                "rejected" -> LoginState.Failed(tr("微信已拒绝此次扫码授权，可以重新获取二维码。"))
-                "account_mismatch" -> LoginState.Failed(tr("账号校验未通过，请重新扫码。"))
-                else -> LoginState.Failed(tr("登录暂时不可用，请检查网络和本机安全存储后重试。"))
+                "rejected" -> LoginState.Failed("微信已拒绝此次扫码授权，可以重新获取二维码。")
+                "account_mismatch" -> LoginState.Failed("账号校验未通过，请重新扫码。")
+                else -> LoginState.Failed("登录暂时不可用，请检查网络和本机安全存储后重试。")
             }
             throw LoginFailure(state)
         }

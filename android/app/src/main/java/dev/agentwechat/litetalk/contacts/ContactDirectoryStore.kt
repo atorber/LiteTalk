@@ -6,7 +6,6 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONObject
 import java.security.MessageDigest
-import dev.agentwechat.litetalk.i18n.tr
 
 /** Account-isolated presentation cache; never evidence for canMessage or current membership.
  * Sources: directory_complete is authoritative only for the ordinary directory inventory;
@@ -73,8 +72,8 @@ internal class ContactDirectoryStore(context: Context, account: String) : AutoCl
         db.beginTransaction()
         try {
             val old = members(roster.room)
-            require(old == null || roster.version >= old.roster.version) { tr("群成员版本回退") }
-            db.rawQuery("SELECT COUNT(*) FROM rosters", null).use { require(it.moveToFirst() && (old != null || it.getInt(0) < 64)) { tr("群缓存超过64个上限") } }
+            require(old == null || roster.version >= old.roster.version) { "群成员版本回退" }
+            db.rawQuery("SELECT COUNT(*) FROM rosters", null).use { require(it.moveToFirst() && (old != null || it.getInt(0) < 64)) { "群缓存超过64个上限" } }
             if (roster.complete) db.delete("members", "room=?", arrayOf(roster.room))
             else db.execSQL("UPDATE members SET role=NULL WHERE room=?", arrayOf(roster.room))
             roster.members.forEach { member -> db.insertWithOnConflict("members", null, ContentValues().apply {
@@ -145,7 +144,7 @@ internal class ContactDirectoryStore(context: Context, account: String) : AutoCl
         db.insertWithOnConflict("metadata", null, ContentValues().apply { put("key", key); put("value", time) }, SQLiteDatabase.CONFLICT_REPLACE)
     }
     private fun enforceLimit(db: SQLiteDatabase) {
-        db.rawQuery("SELECT COUNT(*) FROM peers", null).use { require(it.moveToFirst() && it.getLong(0) <= 10_000) { tr("通讯录缓存超过 10000 条上限") } }
+        db.rawQuery("SELECT COUNT(*) FROM peers", null).use { require(it.moveToFirst() && it.getLong(0) <= 10_000) { "通讯录缓存超过 10000 条上限" } }
     }
     private fun validID(id: String) { require(id.toByteArray().size in 1..512 && id.none { it.isISOControl() || it.isWhitespace() }) }
     private fun projection(input: JSONObject): JSONObject {

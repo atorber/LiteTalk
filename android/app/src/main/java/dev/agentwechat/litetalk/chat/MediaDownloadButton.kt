@@ -25,7 +25,6 @@ import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.accentContentColor
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 统一的媒体下载按钮（图片 / 语音 / 文件共用一套状态）。
@@ -40,7 +39,7 @@ internal fun MediaDownloadButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     onCancel: (() -> Unit)? = null,
-    cancelLabel: String = tr("取消"),
+    cancelLabel: String = "取消",
     enabled: Boolean = true,
     label: String? = null,
 ) {
@@ -97,7 +96,7 @@ internal fun MediaDownloadButton(
             if (progress == null) {
                 LinearProgressIndicator(
                     modifier = Modifier.fillMaxWidth().semantics {
-                        contentDescription = tr("下载进度（未知）")
+                        contentDescription = "下载进度（未知）"
                     },
                     color = colors.accent,
                     trackColor = colors.separator,
@@ -106,7 +105,7 @@ internal fun MediaDownloadButton(
                 LinearProgressIndicator(
                     progress = { progress },
                     modifier = Modifier.fillMaxWidth().semantics {
-                        contentDescription = tr("下载进度 {0}%", (progress * 100).toInt())
+                        contentDescription = "下载进度 ${(progress * 100).toInt()}%"
                     },
                     color = colors.accent,
                     trackColor = colors.separator,

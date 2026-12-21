@@ -29,10 +29,7 @@ import java.util.concurrent.atomic.AtomicLong
  * from its cancellation handler, retain the Transfer through JNI completion,
  * and check cancellation again before exposing a file/preview. Cancel is scoped
  * to this transfer and observed at Rust checkpoints; close does not join it.
- * Moments media is exposed through [fetchMomentsInto] only as the legacy synchronous
- * prepare-and-run wrapper: Rust resolves the source from the authenticated post snapshot,
- * so the control carries no URLs or keys. Channels video is exposed through
- * [fetchChannelsInto]; stickers and media sending remain outside this ABI.
+ * Moments prepared jobs, Channels, stickers and media sending are not exposed.
  */
 internal object MediaNative {
     init { System.loadLibrary("xiaomei") }
@@ -90,35 +87,6 @@ internal object MediaNative {
     ): ByteArray?
 
     /** Pure local admission. Preserve return bits with .toULong(). */
-
-    /**
-     * Cloud favorite asset into the caller's private empty file. control is
-     * {generation, account, selection}; the reply is a verifiedFile receipt or a
-     * problem envelope (favorite_expired / favorite_temporary / media_unavailable).
-     */
-    @JvmStatic external fun fetchFavoriteInto(
-        session: Long, control: ByteArray, fd: Int, transfer: Long
-    ): ByteArray?
-
-    /**
-     * Moments media into the caller's private empty file. control is
-     * {account, generation, post, version, index, preview, comment_index?,
-     * comment_kind?}; the reply is a verifiedFile receipt with momentsMediaKind
-     * (image / video / sticker) or a problem envelope. Preview jobs are bounded
-     * JPEG stills, so a tile never receives a full-size original.
-     */
-    @JvmStatic external fun fetchMomentsInto(
-        session: Long, control: ByteArray, fd: Int, transfer: Long
-    ): ByteArray?
-
-    /**
-     * 视频号视频：control = {thread, server_id, packet}；回执是 verifiedFile 或 problem。
-     * 签名地址与解密密钥只在 Rust 侧，控制面不携带 URL。
-     */
-    @JvmStatic external fun fetchChannelsInto(
-        session: Long, control: ByteArray, fd: Int, transfer: Long
-    ): ByteArray?
-
     @JvmStatic external fun offer(control: ByteArray, original: Boolean): Long
 
     /** Pure local eligibility check for forwarding a saved media record. */

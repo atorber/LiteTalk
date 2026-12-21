@@ -35,7 +35,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -50,7 +49,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import org.json.JSONObject
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -58,12 +56,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.agentwechat.litetalk.BuildConfig
 import dev.agentwechat.litetalk.contacts.ContactsScreen
 import dev.agentwechat.litetalk.favorites.CloudFavoritesScreen
-import dev.agentwechat.litetalk.favorites.local.LocalFavoritesScreen
-import dev.agentwechat.litetalk.moments.MomentsPublishTransport
+import dev.agentwechat.litetalk.moments.MomentsScreen
 import dev.agentwechat.litetalk.native.XmNative
-import dev.agentwechat.litetalk.notify.ReceiveService
-import dev.agentwechat.litetalk.piliplus.PiliPlusTab
 import dev.agentwechat.litetalk.pyui.LocalPyAvatarLoader
+import dev.agentwechat.litetalk.pyui.PyEmptyState
 import dev.agentwechat.litetalk.pyui.PyGroupedCard
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyPrimaryButton
@@ -74,22 +70,14 @@ import dev.agentwechat.litetalk.settings.SettingsScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import dev.agentwechat.litetalk.i18n.tr
 
-/**
- * 底部五栏：与 iOS `workspaceTabs` 的顺序和文案一致（微信 / 通讯录 / 发现 / PiliPlus / 我）。
- * 消息栏显示未静音未读总数或免打扰圆点；发现栏显示朋友圈互动未读数。
- * 文案用 getter 读取，切换界面语言后标签栏会随整树重组更新。
- */
-private enum class WorkspaceTab(private val rawLabel: String, val icon: ImageVector) {
-    Messages("微信", PyIcons.messages),
+/** 底部五栏：与 iOS `workspaceTabs` 的顺序和文案一致；消息栏显示未静音未读总数或免打扰圆点。 */
+private enum class WorkspaceTab(val label: String, val icon: ImageVector) {
+    Messages("消息", PyIcons.messages),
     Contacts("通讯录", PyIcons.contacts),
-    Discover("发现", PyIcons.safari),
-    PiliPlus("PiliPlus", PyIcons.liveTv),
-    Me("我", PyIcons.person),
-    ;
-
-    val label: String get() = tr(rawLabel)
+    Moments("朋友圈", PyIcons.momentsAperture),
+    Favorites("收藏", PyIcons.favorites),
+    Settings("设置", PyIcons.settings),
 }
 
 /**
@@ -103,37 +91,25 @@ internal fun WorkspaceShell(
     saved: SavedAccount,
     modifier: Modifier = Modifier,
     onSwitchAccount: () -> Unit = {},
-    /** 从通知点进来要打开的会话；打开后由 [onThreadHandled] 清掉，避免重复打开。 */
-    pendingThread: String? = null,
-    onThreadHandled: () -> Unit = {},
-    /** 当前账号退出或被移除后由账号页调用，宿主据此结束工作区。 */
-    onLoggedOut: () -> Unit = {},
-    /** 账号页刷新了当前账号的路由，宿主保存新路由供下次连接使用。 */
-    onRouteRefreshed: (SavedAccount) -> Unit = {},
 ) {
     val context = LocalContext.current
     val controller = remember(saved.account) { InboxController(context, saved) }
-    val shellScope = rememberCoroutineScope()
-    // 互动收件箱提到壳层：台账在进入工作区时就解码，朋友圈页顶栏与标签都能直接读未读数。
-    val interactions = remember(saved.account, controller, shellScope) {
-        controller.momentsInteractions(shellScope)
-    }
-    LaunchedEffect(interactions) { interactions.start() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var active by remember { mutableStateOf(false) }
-    val keyguard = context.getSystemService(KeyguardManager::class.java)
-    // 界面可见性与前后台收信分开：后台收信开启且前台服务在跑时，离开界面仍保持同步，
-    // 新消息改由系统通知提醒；服务被停掉时立即回到普通前后台行为。
-    fun updateForeground() {
-        val visible = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !keyguard.isKeyguardLocked
-        // 前台与否由控制器统一决定：可见、或后台收信请求已发出、或前台服务仍在运行，都保持同步。
-        active = controller.onAppVisibilityChanged(visible)
-    }
-    LaunchedEffect(ReceiveService.running, ReceiveService.stoppedByUser, controller) { updateForeground() }
     DisposableEffect(controller, lifecycle) {
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        fun updateForeground() {
+            active = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !keyguard.isKeyguardLocked
+            controller.setForeground(active)
+        }
         val observer = LifecycleEventObserver { _, _ -> updateForeground() }
         val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) = updateForeground()
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                    active = false
+                    controller.setForeground(false)
+                } else updateForeground()
+            }
         }
         ContextCompat.registerReceiver(
             context, receiver,
@@ -155,12 +131,6 @@ internal fun WorkspaceShell(
     }
 
     var tab by remember(saved.account) { mutableStateOf(WorkspaceTab.Messages) }
-    LaunchedEffect(pendingThread) {
-        val thread = pendingThread?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        controller.openThread(thread)
-        tab = WorkspaceTab.Messages
-        onThreadHandled()
-    }
     var unreadJumpTick by remember(saved.account) { mutableStateOf(0) }
     val state = controller.state
     val colors = PyTheme.colors
@@ -197,8 +167,6 @@ internal fun WorkspaceShell(
                     selected = tab,
                     messagesUnreadCount = unmutedUnreadTotal,
                     messagesMutedDot = unmutedUnreadTotal == 0 && hasMutedUnread,
-                    // 与 iOS 一致：发现栏角标是朋友圈互动收件箱的未读数。
-                    discoverUnreadCount = interactions.unreadCount,
                     onSelect = { next ->
                         if (next != tab) {
                             tab = next
@@ -233,95 +201,75 @@ internal fun WorkspaceShell(
                             controller.openThread(id)
                             tab = WorkspaceTab.Messages
                         },
-                        friendRows = { controller.friendRequestRows() },
-                        forgetFriendRequest = { serverID -> controller.forgetFriendRequest(serverID) },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
-                // 发现页：朋友圈 / 扫一扫 / 搜一搜 / 公众号与服务号（小程序待 p2-miniprogram 交付后补入）。
-                WorkspaceTab.Discover -> key(saved.account, controller.connectionLease) {
-                    val connected = state is InboxState.Connected
-                    DiscoverTab(
-                        account = saved.account,
-                        call = controller::featureCall,
-                        connected = connected,
-                        interactions = interactions,
-                        publish = object : MomentsPublishTransport {
-                            override suspend fun publish(intent: JSONObject, media: List<ByteArray>): JSONObject? =
-                                controller.publishMoment(intent, media)
-                        },
-                        // 媒体通道跟随连接：未连接时不提供下载入口，页面会提示媒体未接入。
-                        media = if (connected) controller.momentsMediaTransport() else null,
-                        modifier = Modifier.fillMaxSize(),
+                WorkspaceTab.Moments -> if (state is InboxState.Connected) {
+                    key(saved.account, controller.connectionLease) {
+                        MomentsScreen(
+                            account = saved.account,
+                            call = controller::featureCall,
+                            onBack = null, // 标签根页面：不显示返回、不注册返回
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                } else {
+                    LockedTab(
+                        icon = PyIcons.moments,
+                        // 已授权但连接只是被系统暂停时，不能再说“需要授权连接”。
+                        title = if (state is InboxState.Paused) "连接已暂停" else "朋友圈需要授权连接",
+                        description = if (state is InboxState.Paused) "回到消息标签点『立即恢复』即可继续。" else "连接当前账号后，才能查看朋友圈。",
                     )
                 }
-                WorkspaceTab.PiliPlus -> PiliPlusTab(modifier = Modifier.fillMaxSize())
-                WorkspaceTab.Me -> key(saved.account, controller.connectionLease) {
-                    val connected = state is InboxState.Connected
-                    MeTab(
-                        account = saved.account,
-                        call = controller::featureCall,
-                        connected = connected,
-                        // 安卓端没有 iOS 的 cloudFavoritesHint 推送位，角标恒为空。
-                        favoritesHint = false,
-                        favorites = {
-                            if (connected) {
-                                CloudFavoritesScreen(
-                                    account = saved.account,
-                                    call = controller::featureCall,
-                                    onBack = null, // 我页内的二级页面：返回由我页自己的返回键处理
-                                    uploadNote = { request -> controller.uploadFavoriteNote(request) },
-                                    readAsset = { record, asset, onProgress -> controller.readFavoriteAsset(record, asset, onProgress) },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            } else {
-                                WorkspaceLockedTab(
-                                    icon = PyIcons.favorites,
-                                    // 已授权但连接只是被系统暂停时，不能再说“需要授权账号”。
-                                    title = if (state is InboxState.Paused) tr("连接已暂停") else tr("收藏需要授权账号"),
-                                    description = if (state is InboxState.Paused) tr("回到消息标签点『立即恢复』即可继续。") else tr("连接当前账号后，才能查看云收藏。"),
-                                )
-                            }
-                        },
-                        localFavorites = { back ->
-                            LocalFavoritesScreen(
-                                account = saved.account,
-                                call = controller::featureCall,
-                                uploadNote = { request -> controller.uploadFavoriteNote(request) },
-                                onBack = back,
-                                modifier = Modifier.fillMaxSize(),
+                WorkspaceTab.Favorites -> if (state is InboxState.Connected) {
+                    key(saved.account, controller.connectionLease) {
+                        CloudFavoritesScreen(
+                            account = saved.account,
+                            call = controller::featureCall,
+                            onBack = null, // 标签根页面：不显示返回、不注册返回
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                } else {
+                    LockedTab(
+                        icon = PyIcons.favorites,
+                        // 已授权但连接只是被系统暂停时，不能再说“需要授权账号”。
+                        title = if (state is InboxState.Paused) "连接已暂停" else "收藏需要授权账号",
+                        description = if (state is InboxState.Paused) "回到消息标签点『立即恢复』即可继续。" else "连接当前账号后，才能查看云收藏。",
+                    )
+                }
+                WorkspaceTab.Settings -> SettingsScreen(
+                    onBack = null, // 标签根页面：不显示返回、不注册返回
+                    modifier = Modifier.fillMaxSize(),
+                    onSelectAccount = { onSwitchAccount() },
+                    // 自动下载阈值按账号存；多账号时必须显式给出当前账号，否则设置页会隐藏该分组。
+                    account = saved.account,
+                    // 开发者自检放进设置页自身滚动流末尾，且仅 Debug 包展示，避免钉死在底部或嵌套滚动。
+                    footer = if (BuildConfig.DEBUG) {
+                        {
+                            DeveloperSelfCheck(
+                                modifier = Modifier.fillMaxWidth(),
+                                edgePadding = 0.dp,
                             )
-                        },
-                        settings = {
-                            SettingsScreen(
-                                onBack = null, // 我页内的二级页面：返回由我页自己的返回键处理
-                                modifier = Modifier.fillMaxSize(),
-                                onSelectAccount = { onSwitchAccount() },
-                                // 自动下载阈值按账号存；多账号时必须显式给出当前账号，否则设置页会隐藏该分组。
-                                account = saved.account,
-                                // 只有当前账号的前台连接可以向微信提交退出；本机操作不需要连接。
-                                controller = controller,
-                                onLoggedOut = onLoggedOut,
-                                onRouteRefreshed = onRouteRefreshed,
-                                // 开发者自检放进设置页自身滚动流末尾，且仅 Debug 包展示，避免钉死在底部或嵌套滚动。
-                                footer = if (BuildConfig.DEBUG) {
-                                    {
-                                        DeveloperSelfCheck(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            edgePadding = 0.dp,
-                                        )
-                                    }
-                                } else {
-                                    null
-                                },
-                            )
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
+                        }
+                    } else {
+                        null
+                    },
+                )
             }
         }
     }
+    }
+}
+
+@Composable
+private fun LockedTab(icon: ImageVector, title: String, description: String) {
+    // PyEmptyState 自带左右留白与上下间距，这里只负责居中。
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+    ) {
+        PyEmptyState(icon = icon, title = title, description = description)
     }
 }
 
@@ -330,7 +278,6 @@ private fun WorkspaceBottomBar(
     selected: WorkspaceTab,
     messagesUnreadCount: Int,
     messagesMutedDot: Boolean,
-    discoverUnreadCount: Int,
     onSelect: (WorkspaceTab) -> Unit,
 ) {
     val colors = PyTheme.colors
@@ -345,14 +292,10 @@ private fun WorkspaceBottomBar(
                     selected = selected == tab,
                     onClick = { onSelect(tab) },
                     icon = {
-                        val messagesBadge = tab == WorkspaceTab.Messages && (messagesUnreadCount > 0 || messagesMutedDot)
-                        val discoverBadge = tab == WorkspaceTab.Discover && discoverUnreadCount > 0
-                        if (messagesBadge || discoverBadge) {
+                        if (tab == WorkspaceTab.Messages && (messagesUnreadCount > 0 || messagesMutedDot)) {
                             BadgedBox(
                                 badge = {
-                                    if (tab == WorkspaceTab.Discover) {
-                                        PyUnreadBadge(count = discoverUnreadCount)
-                                    } else if (messagesUnreadCount > 0) {
+                                    if (messagesUnreadCount > 0) {
                                         PyUnreadBadge(count = messagesUnreadCount)
                                     } else {
                                         PyUnreadBadge(count = 1, muted = true)
@@ -420,9 +363,9 @@ internal fun DeveloperSelfCheck(
                 .padding(horizontal = edgePadding, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(tr("开发者自检"), style = type.headline, color = colors.primaryText)
+            Text("开发者自检", style = type.headline, color = colors.primaryText)
             Spacer(Modifier.weight(1f))
-            Text(if (expanded) tr("收起") else tr("展开"), style = type.caption, color = colors.accent)
+            Text(if (expanded) "收起" else "展开", style = type.caption, color = colors.accent)
         }
         if (expanded) {
             Column(
@@ -436,23 +379,23 @@ internal fun DeveloperSelfCheck(
             ) {
                 PyGroupedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(tr("原生层"), style = type.headline, color = colors.primaryText)
+                        Text("原生层", style = type.headline, color = colors.primaryText)
                         Text(
-                            tr("库：libxiaomei.so（libxiaomei_protocol_bridge.a 静态链接）"),
+                            "库：libxiaomei.so（libxiaomei_protocol_bridge.a 静态链接）",
                             style = type.footnote,
                             color = colors.primaryText,
                         )
                         Text(
-                            tr("构建目标：{0}", XmNative.runCatching { buildTarget() }.getOrDefault("未加载")),
+                            "构建目标：${XmNative.runCatching { buildTarget() }.getOrDefault("未加载")}",
                             style = type.footnote,
                             color = colors.primaryText,
                         )
-                        Text(tr("包名：{0}", BuildConfig.APPLICATION_ID), style = type.footnote, color = colors.primaryText)
+                        Text("包名：${BuildConfig.APPLICATION_ID}", style = type.footnote, color = colors.primaryText)
                     }
                 }
 
                 PyPrimaryButton(
-                    text = if (state is NativeCheckState.Running) tr("自检中…") else tr("运行原生自检"),
+                    text = if (state is NativeCheckState.Running) "自检中…" else "运行原生自检",
                     onClick = {
                         state = NativeCheckState.Running
                         scope.launch {
@@ -474,27 +417,27 @@ internal fun DeveloperSelfCheck(
 
                 PyGroupedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(tr("结果"), style = type.headline, color = colors.primaryText)
+                        Text("结果", style = type.headline, color = colors.primaryText)
                         when (val current = state) {
-                            NativeCheckState.Idle -> Text(tr("尚未运行。"), style = type.footnote, color = colors.primaryText)
+                            NativeCheckState.Idle -> Text("尚未运行。", style = type.footnote, color = colors.primaryText)
                             NativeCheckState.Running -> Text(
-                                tr("正在调用 xm_loopback_check 与 xm_demo_picture…"),
+                                "正在调用 xm_loopback_check 与 xm_demo_picture…",
                                 style = type.footnote,
                                 color = colors.primaryText,
                             )
                             is NativeCheckState.Failed -> Text(
-                                tr("失败：{0}", current.message),
+                                "失败：${current.message}",
                                 style = type.footnote,
                                 color = colors.destructive,
                             )
                             is NativeCheckState.Done -> {
                                 Text(
-                                    tr("xm_loopback_check = {0}（1 表示通过）", current.loopback),
+                                    "xm_loopback_check = ${current.loopback}（1 表示通过）",
                                     style = type.footnote,
                                     color = colors.primaryText,
                                 )
                                 Text(
-                                    tr("xm_demo_picture = {0} 字节", current.pictureBytes),
+                                    "xm_demo_picture = ${current.pictureBytes} 字节",
                                     style = type.footnote,
                                     color = colors.primaryText,
                                 )
