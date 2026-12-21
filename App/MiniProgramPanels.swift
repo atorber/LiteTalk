@@ -587,9 +587,14 @@ struct MiniProgramDirectoryPanel: View {
     @State private var usernameInput = ""
     @State private var pagePathInput = ""
     @State private var activeLaunch: MiniProgramLaunchInfo?
-    private var starredStore = MiniProgramDesktopStarredStore.shared
+    private let starredStore = MiniProgramDesktopStarredStore.shared
 
     private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
+
+    init(workspace: NativeWorkspace? = nil, focusSearchOnAppear: Bool = false) {
+        self.workspace = workspace
+        self.focusSearchOnAppear = focusSearchOnAppear
+    }
 
     private var adaptiveGroupBg: Color {
         #if canImport(UIKit)
