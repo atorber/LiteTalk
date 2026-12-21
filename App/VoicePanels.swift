@@ -11,9 +11,9 @@ final class VoiceDictationController {
     var errorMessage: String?
     var selectedLocaleIdentifier = "zh-CN"
 
-    @ObservationIgnored private var audioEngine: AVAudioEngine?
-    @ObservationIgnored private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    @ObservationIgnored private var recognitionTask: SFSpeechRecognitionTask?
+    @ObservationIgnored nonisolated(unsafe) private var audioEngine: AVAudioEngine?
+    @ObservationIgnored nonisolated(unsafe) private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    @ObservationIgnored nonisolated(unsafe) private var recognitionTask: SFSpeechRecognitionTask?
     @ObservationIgnored private var sessionToken = UUID()
 
     deinit {

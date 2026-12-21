@@ -1414,7 +1414,7 @@ final class PiliDownloadManager {
         return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
     }
 
-    nonisolated private static let chunkDownloader = PiliBackgroundFileDownloader()
+    private static let chunkDownloader = PiliBackgroundFileDownloader()
 
     private func downloadFile(
         from rawURL: String,

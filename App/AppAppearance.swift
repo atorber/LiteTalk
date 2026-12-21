@@ -682,7 +682,7 @@ final class HearingAidController {
     var statusNotice: String?
     var permissionDenied = false
 
-    nonisolated private let bridge = HearingAidAudioBridge()
+    @ObservationIgnored private let bridge = HearingAidAudioBridge()
     @ObservationIgnored private var isStarting = false
     @ObservationIgnored private var sessionToken = UUID()
 

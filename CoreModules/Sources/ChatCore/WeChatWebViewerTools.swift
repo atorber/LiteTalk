@@ -512,8 +512,8 @@ public final class WeChatWebSpeechReader: NSObject, AVSpeechSynthesizerDelegate 
     @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
     @ObservationIgnored private var remainingUtterances = 0
     @ObservationIgnored private var audioPlayer: AVPlayer?
-    @ObservationIgnored private var playerEndObserver: NSObjectProtocol?
-    @ObservationIgnored private var playerFailObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var playerEndObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var playerFailObserver: NSObjectProtocol?
     @ObservationIgnored private var activeToggleID = UUID()
 
     public override init() {

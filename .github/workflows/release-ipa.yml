@@ -82,8 +82,9 @@ jobs:
           rustup target add aarch64-apple-ios --toolchain "$RUST_PIN"
           rustup run "$RUST_PIN" rustc --version
 
-      - name: Cache Cargo Registry & Git Dependencies
-        uses: actions/cache@v4
+      - name: Restore Cargo Registry & Git Dependencies Cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index
@@ -99,21 +100,43 @@ jobs:
           set -euo pipefail
           chmod +x build-protocol.sh bundle-authorized-profile.sh Tools/ios-lan-transport.py
           DERIVED="$RUNNER_TEMP/DerivedData"
-          rm -rf "$DERIVED"
-          xcodebuild build \
+          LOG_FILE="$RUNNER_TEMP/xcodebuild.log"
+          rm -rf "$DERIVED" "$LOG_FILE"
+          set +e
+          xcodebuild \
             -project XiaoeMei.xcodeproj \
             -scheme XiaoeMei \
             -configuration Release \
-            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$DERIVED" \
             ENABLE_USER_SCRIPT_SANDBOXING=NO \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            DEVELOPMENT_TEAM="" \
-            PROVISIONING_PROFILE_SPECIFIER=""
+            build 2>&1 | tee "$LOG_FILE"
+          XC_STATUS="${PIPESTATUS[0]}"
+          set -e
+          if [[ "$XC_STATUS" -ne 0 ]]; then
+            {
+              grep -E '(: error:|fatal error:|Undefined symbol|clang: error:|ValidateEmbeddedBinary|\*\* BUILD FAILED \*\*)' "$LOG_FILE" | tail -n 25 || true
+              echo "--- tail of xcodebuild.log ---"
+              tail -n 15 "$LOG_FILE" || true
+            } | while IFS= read -r line; do
+              [[ -z "$line" ]] && continue
+              clean="${line//%/%%}"
+              clean="${clean//$'\r'/}"
+              echo "::error::$clean"
+            done
+            exit "$XC_STATUS"
+          fi
+
+      - name: Save Cargo Registry & Git Dependencies Cache
+        if: ${{ always() && steps.cargo-cache.outputs.cache-matched-key != steps.cargo-cache.outputs.cache-primary-key }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Package Unsigned IPA & Compute SHA-256
         id: package

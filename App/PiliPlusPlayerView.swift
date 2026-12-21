@@ -290,7 +290,7 @@ final class PiliPlusPlayerController {
         let duration: Double
     }
 
-    @ObservationIgnored private var _player: AVPlayer?
+    @ObservationIgnored nonisolated(unsafe) private var _player: AVPlayer?
     var player: AVPlayer {
         if let existing = _player { return existing }
         let created = AVPlayer()
@@ -362,10 +362,10 @@ final class PiliPlusPlayerController {
     private(set) var allDanmaku: [PiliDanmakuItem] = []
     private var nextDanmakuIndex = 0
     private var trackBusyUntil: [Date] = Array(repeating: .distantPast, count: 8)
-    @ObservationIgnored private var timeObserver: Any?
-    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
-    @ObservationIgnored private var controlObservation: NSKeyValueObservation?
-    @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var timeObserver: Any?
+    @ObservationIgnored nonisolated(unsafe) private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored nonisolated(unsafe) private var controlObservation: NSKeyValueObservation?
+    @ObservationIgnored nonisolated(unsafe) private var endObserver: NSObjectProtocol?
     private var isScrubbing = false
 
     deinit {

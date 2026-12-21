@@ -305,7 +305,7 @@ final class BackgroundAudioKeepAlive {
     private var player: AVAudioPlayer?
     private var sessionOwned = false
     private var observersInstalled = false
-    private var observerTokens: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
     private var resumeTask: Task<Void, Never>?
 
     deinit {
