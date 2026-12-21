@@ -698,7 +698,7 @@ private fun MomentsAuthorPanel(
 
 /** 分组卡片里的一行操作：accent 文字 + 可选图标 + 右侧 chevron；禁用时变灰。 */
 @Composable
-private fun MomentActionRow(
+internal fun MomentActionRow(
     title: String,
     onClick: () -> Unit,
     enabled: Boolean = true,

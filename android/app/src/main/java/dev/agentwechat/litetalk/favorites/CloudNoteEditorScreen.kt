@@ -117,7 +117,7 @@ internal fun CloudNoteEditorScreen(
             contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            notice?.let { msg -> item { PyNotice(content = msg, action = PyNoticeAction("知道了") { notice = null }, modifier = Modifier.fillMaxWidth()) } }
+            notice?.let { msg -> item { PyNotice(content = msg, action = PyNoticeAction("知道了", onClick = { notice = null }), modifier = Modifier.fillMaxWidth()) } }
 
             item {
                 Row(

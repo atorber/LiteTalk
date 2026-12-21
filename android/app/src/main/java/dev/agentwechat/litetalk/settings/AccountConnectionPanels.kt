@@ -123,7 +123,7 @@ internal fun AccountConnectionScreen(
         val savedRoute = runCatching { RouteStore.accepted(context).firstOrNull { it.account == account } }.getOrNull()
         if (savedRoute != null) {
             val mask = withContext(Dispatchers.IO) {
-                runCatching { UploadPushNative.directRouteCoverage(savedRoute.route) }.getOrDefault(0)
+                runCatching { UploadPushNative.directRouteCoverage(savedRoute.profile) }.getOrDefault(0)
             }
             coverageText = formatRouteCoverage(mask)
         } else {
@@ -151,16 +151,16 @@ internal fun AccountConnectionScreen(
             contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            notice?.let { msg -> item { PyNotice(content = msg, action = PyNoticeAction("知道了") { notice = null }, modifier = Modifier.fillMaxWidth()) } }
+            notice?.let { msg -> item { PyNotice(content = msg, action = PyNoticeAction("知道了", onClick = { notice = null }), modifier = Modifier.fillMaxWidth()) } }
             pendingUncertainOp?.let { op ->
                 item {
                     PyNotice(
                         content = "上一次向微信提交退出登录结果未确认（操作号 ${op.take(8)}…）。请先在手机微信确认设备状态，切勿盲目重复提交。",
                         tone = PyNoticeTone.Warning,
-                        action = PyNoticeAction("已确认") {
+                        action = PyNoticeAction("已确认", onClick = {
                             LogoutUncertainJournal.clear(context, account)
                             pendingUncertainOp = null
-                        },
+                        }),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -234,7 +234,7 @@ internal fun AccountConnectionScreen(
                                             notice = "未找到该账号的直连路由配置。"
                                         } else {
                                             val raw = withContext(Dispatchers.IO) {
-                                                runCatching { UploadPushNative.probeDirectRoutes(saved.route) }.getOrNull()
+                                                runCatching { UploadPushNative.probeDirectRoutes(saved.profile) }.getOrNull()
                                             }
                                             if (raw != null) {
                                                 val json = runCatching { JSONObject(String(raw, Charsets.UTF_8)) }.getOrNull()
@@ -265,7 +265,7 @@ internal fun AccountConnectionScreen(
                                             notice = "未找到可刷新的路由。"
                                         } else {
                                             val raw = withContext(Dispatchers.IO) {
-                                                runCatching { UploadPushNative.refreshDirectProfile(saved.route) }.getOrNull()
+                                                runCatching { UploadPushNative.refreshDirectProfile(saved.profile) }.getOrNull()
                                             }
                                             val env = raw?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() }
                                             val refreshedB64 = env?.optString("profile").orEmpty()

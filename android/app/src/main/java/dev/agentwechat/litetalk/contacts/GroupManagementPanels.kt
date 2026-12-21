@@ -96,7 +96,7 @@ internal fun CreateGroupScreen(
             contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            notice?.let { msg -> item { PyNotice(content = msg, action = PyNoticeAction("知道了") { notice = null }, modifier = Modifier.fillMaxWidth()) } }
+            notice?.let { msg -> item { PyNotice(content = msg, action = PyNoticeAction("知道了", onClick = { notice = null }), modifier = Modifier.fillMaxWidth()) } }
             item {
                 PyGroupedCard {
                     Column(
@@ -358,7 +358,7 @@ internal fun GroupManagementScreen(
                 contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                notice?.let { msg -> item { PyNotice(content = msg, action = PyNoticeAction("知道了") { notice = null }, modifier = Modifier.fillMaxWidth()) } }
+                notice?.let { msg -> item { PyNotice(content = msg, action = PyNoticeAction("知道了", onClick = { notice = null }), modifier = Modifier.fillMaxWidth()) } }
 
                 item {
                     PySectionHeader("群成员（${members.size}）")

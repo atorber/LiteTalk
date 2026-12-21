@@ -79,6 +79,12 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Mood
+import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Widgets
 
 /**
  * iOS SF Symbol 在 Material Icons 里的对应图标。
@@ -321,4 +327,34 @@ internal object PyIcons {
 
     /** 待办清单 */
     val checklist: ImageVector = Icons.Filled.Checklist
+
+/** 二维码扫码入口 */
+    val qrcode: ImageVector = Icons.Filled.QrCodeScanner
+
+    /** 文章 */
+    val article: ImageVector = Icons.Filled.Article
+
+    /** 小组件 */
+    val widgets: ImageVector = Icons.Filled.Widgets
+
+    /** 雷达加朋友 */
+    val radar: ImageVector = Icons.Filled.Radar
+
+    /** 个人 */
+    val personCircle: ImageVector = Icons.Filled.AccountCircle
+
+    /** 隐私与安全 */
+    val shield: ImageVector = Icons.Filled.Shield
+
+    /** 在线设备 */
+    val devices: ImageVector = Icons.Filled.Devices
+
+    /** 状态 */
+    val mood: ImageVector = Icons.Filled.Mood
+
+    /** 表情商店 */
+    val sticker: ImageVector = Icons.Filled.EmojiEmotions
+
+    /** 个人中心 */
+    val person: ImageVector = Icons.Filled.Person
 }

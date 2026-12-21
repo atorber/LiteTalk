@@ -1,5 +1,7 @@
 package dev.agentwechat.litetalk.chat
 
+import java.security.MessageDigest
+
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager

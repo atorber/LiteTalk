@@ -357,7 +357,7 @@ internal class MessageStore(
         finally { db.endTransaction() }
     }
 
-    private class Helper(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 2) {
+    private class Helper(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 4) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE state(account TEXT PRIMARY KEY,cursor TEXT NOT NULL)")
             db.execSQL("CREATE TABLE messages(account TEXT NOT NULL,thread TEXT NOT NULL,id TEXT NOT NULL,service_id TEXT NOT NULL,stamp INTEGER NOT NULL,body TEXT NOT NULL,payload TEXT NOT NULL,recalled INTEGER NOT NULL,unread INTEGER NOT NULL,quote_id TEXT NOT NULL,PRIMARY KEY(account,thread,id))")
@@ -373,12 +373,16 @@ internal class MessageStore(
             db.execSQL("CREATE INDEX sync_journal_account ON sync_journal(account,sequence)")
             db.execSQL("CREATE TABLE drafts(account TEXT NOT NULL,thread TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,thread))")
             db.execSQL("CREATE TABLE outbox(account TEXT NOT NULL,operation_id TEXT NOT NULL,thread TEXT NOT NULL,client_id INTEGER NOT NULL,created_at INTEGER NOT NULL,payload TEXT NOT NULL,phase TEXT NOT NULL,receipt TEXT,PRIMARY KEY(account,operation_id),UNIQUE(account,client_id))")
+            db.execSQL("CREATE TABLE moments_interactions(account TEXT PRIMARY KEY,value BLOB NOT NULL)")
+            db.execSQL("CREATE TABLE friend_requests(account TEXT NOT NULL,server_id TEXT NOT NULL,peer TEXT NOT NULL,stamp INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(account,server_id))")
             createKnownPeers(db)
         }
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            check(oldVersion == 1 && newVersion == 2) { "Unsupported inbox schema upgrade" }
+            check(oldVersion >= 1 && newVersion == 4) { "Unsupported inbox schema upgrade" }
             // SQLiteOpenHelper wraps schema migration in a transaction; no existing table is replaced.
-            createKnownPeers(db)
+            if (oldVersion < 2) createKnownPeers(db)
+            if (oldVersion < 3) db.execSQL("CREATE TABLE IF NOT EXISTS moments_interactions(account TEXT PRIMARY KEY,value BLOB NOT NULL)")
+            if (oldVersion < 4) db.execSQL("CREATE TABLE IF NOT EXISTS friend_requests(account TEXT NOT NULL,server_id TEXT NOT NULL,peer TEXT NOT NULL,stamp INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(account,server_id))")
         }
         private fun createKnownPeers(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE known_peers(account TEXT NOT NULL,thread TEXT NOT NULL,PRIMARY KEY(account,thread))")

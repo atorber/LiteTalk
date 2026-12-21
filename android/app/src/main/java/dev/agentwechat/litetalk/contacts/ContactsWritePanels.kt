@@ -98,7 +98,7 @@ internal fun FriendDiscoveryScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             notice?.let { msg ->
-                item { PyNotice(content = msg, action = PyNoticeAction("知道了") { notice = null }, modifier = Modifier.fillMaxWidth()) }
+                item { PyNotice(content = msg, action = PyNoticeAction("知道了", onClick = { notice = null }), modifier = Modifier.fillMaxWidth()) }
             }
             item {
                 PyGroupedCard {
@@ -264,7 +264,7 @@ internal fun IncomingFriendsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             notice?.let { msg ->
-                item { PyNotice(content = msg, action = PyNoticeAction("知道了") { notice = null }, modifier = Modifier.fillMaxWidth()) }
+                item { PyNotice(content = msg, action = PyNoticeAction("知道了", onClick = { notice = null }), modifier = Modifier.fillMaxWidth()) }
             }
             if (items.isEmpty()) {
                 item {
@@ -490,7 +490,7 @@ internal fun ContactManageDialog(
         },
     ) {
         if (notice != null) {
-            PyNotice(content = notice!!, action = PyNoticeAction("知道了") { notice = null }, modifier = Modifier.fillMaxWidth())
+            PyNotice(content = notice!!, action = PyNoticeAction("知道了", onClick = { notice = null }), modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
         }
         if (loading) {

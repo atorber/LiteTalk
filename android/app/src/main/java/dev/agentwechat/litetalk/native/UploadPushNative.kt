@@ -9,7 +9,7 @@ package dev.agentwechat.litetalk.native
  */
 internal object UploadPushNative {
     init {
-        XmNative.ensureLoaded()
+        System.loadLibrary("xiaomei")
     }
 
     @JvmStatic external fun sendPicture(session: Long, control: ByteArray, jpeg: ByteArray): ByteArray?

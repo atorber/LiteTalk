@@ -510,11 +510,11 @@ private fun PiliVideoDetailScreen(
             }
 
             if (showDanmaku && danmaku.isNotEmpty()) {
-                val sample = danmaku[danmakuCursor % danmaku.size]
+                val sample = danmaku[(danmakuCursor % danmaku.size).toInt()]
                 Text(
                     text = sample.text,
                     style = type.footnote,
-                    color = Color(0xFF000000 or (sample.colorInt and 0xFFFFFF)).let {
+                    color = Color(0xFF000000.toInt() or (sample.colorInt and 0xFFFFFF)).let {
                         if (sample.colorInt == 0) Color.White else it
                     },
                     maxLines = 1,
