@@ -1,6 +1,6 @@
 # Android / iOS 功能对齐与验收清单
 
-> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」，界面语言见「31. 界面语言（跟随系统 / 简体中文 / English，宿主单测）」，朋友圈分享链接与合并转发记录条目见「32. 朋友圈分享链接与合并转发记录条目（请求/UI 层）」，朋友圈媒体浏览见「33. 朋友圈媒体浏览（九宫格 / 查看器 / 相册保存，请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
+> 2026-12-20：已合并 origin/dev2ios 解决 PR #2。合并带来的新增 iOS 功能面见文末「15. 合并 dev2ios 后的增量缺口」，随后第一批消息动作适配见「16. 首批消息动作适配」，第二批群管理与联系人写适配见「17. 第二批群管理与联系人写操作」，朋友圈互动写适配见「18. 朋友圈互动写入」，朋友圈发表见「20. 朋友圈发表（发表台账 + JNI 发布通道）」，聊天媒体发送见「21. 聊天媒体发送（图片 / 视频 / 文件 / 语音）」，好友请求与建群见「22. 好友请求、新的朋友与建群（请求/UI 层）」，表情库见「23. 表情库、表情发送与表情制作（请求/UI 层）」。云收藏管理与云笔记见「24. 云收藏标签目录、批量写入、附件导出与云笔记（请求/UI 层）」。语音通话与群通话见「25. 语音通话、来电横幅与群通话（请求/UI 层）」。私密会话见「26. 私密会话（协议 + 界面层）」，通知提醒与后台收信见「27. 通知提醒与后台收信（请求/UI 层）」，支付卡片动作见「28. 红包 / 转账 / 群收款卡片动作（请求/UI 层）」，网页查看器见「29. 微信网页查看器（GetA8Key + WebView，请求/UI 层）」，账号退出记录 / 路由刷新与诊断见「30. 账号退出记录、路由刷新与诊断（请求/UI 层）」，界面语言见「31. 界面语言（跟随系统 / 简体中文 / English，宿主单测）」，朋友圈分享链接与合并转发记录条目见「32. 朋友圈分享链接与合并转发记录条目（请求/UI 层）」，朋友圈媒体浏览见「33. 朋友圈媒体浏览（九宫格 / 查看器 / 相册保存，请求/UI 层）」，dev2ios 功能面（五栏、发现/我、PiliPlus、公众号、个人资料、扫码、搜一搜、小程序）见「34. dev2ios 功能面（五栏、发现 / 我、PiliPlus、公众号、个人资料、扫码、搜一搜、小程序，请求/UI 层）」。第 1–14 节保留 12-19 基线，已实现状态按后续各批更新。
 
 基线日期：2026-12-19。目标：路线 A，Android 手机独立直连微信，与仓库 iOS 产品功能对齐。本文件是源码盘点与验收计划，**不是功能完成声明**。2026-12-19 本轮由主代理实际执行构建与设备测试：assembleDebug + assembleDebugAndroidTest 成功，当前 androidTest 源码树 33 套 348 项 instrument 真机通过（含早期基础10项），rust/ 下 cargo test --workspace 536 项通过。只读联系人/云收藏/朋友圈、卡片文字、SQLite草稿、keyset历史/搜索、外观/账号设置、静态图片和voice读取UI已接入；转发、聊天另存收藏与「正在输入」只到请求构造与状态层；真实网络媒体、在线发信/转发/收藏写入/朋友圈内容尚未验收。
 
@@ -300,15 +300,15 @@ README 明确指出 iOS 的云收藏写入、朋友圈发表/删除、红包/转
 
 | 增量领域 | iOS / 共享 Rust 新实现（合并后） | Android 现状 |
 | --- | --- | --- |
-| 小程序 / 小游戏运行时 | `ios/CoreModules/Sources/ChatCore` 下 MiniProgram* + MiniGame* 69 文件 42,093 行，另有 MiniProgramBuiltIns 内建小程序 55 文件；新 crate `rust/crates/wechat-ext-miniprogram`；`session_ffi_miniprogram.rs`、`miniprogram_card.rs`；`ios/App/MiniProgramPanels.swift` 2,298 行 | 未接入：0 命中；8 个 `mini_program_*` action 未包装（launch / asset / bridge / search / usage / attr 等） |
-| PiliPlus 页签 | `ios/App/PiliPlus*.swift` 17 文件 28,763 行（API、Protobuf/gRPC、播放器、PGC、动态、设置、分享） | 未接入 |
+| 小程序 / 小游戏运行时 | `ios/CoreModules/Sources/ChatCore` 下 MiniProgram* + MiniGame* 69 文件 42,093 行，另有 MiniProgramBuiltIns 内建小程序 55 文件；新 crate `rust/crates/wechat-ext-miniprogram`；`session_ffi_miniprogram.rs`、`miniprogram_card.rs`；`ios/App/MiniProgramPanels.swift` 2,298 行 | 部分（M23）：`miniprogram/` 已接 usage / search / launch + progress 的目录面板；asset / bridge / attr / send_mini_program_card 只有构造器；wxapp 运行时与图标未接，见第 34 节 |
+| PiliPlus 页签 | `ios/App/PiliPlus*.swift` 17 文件 28,763 行（API、Protobuf/gRPC、播放器、PGC、动态、设置、分享） | 部分（M23）：推荐/热门/排行/直播/番剧/搜索/视频详情/弹幕/评论直连 bilibili，写操作未接，见第 34 节 |
 | 视频号、看一看、听一听、微信状态、位置共享 | TextStatusAndTingPanels.swift 7,340 行、FinderAndUtilitiesPanels.swift 5,223 行、TopStoryPanel.swift 1,901 行、VideoStreaming.swift 446 行、LocationAndTrackRoomPanels.swift 512 行；`video_stream.rs`、`session_ffi_video.rs` | 未接入（只有消息卡片文字投影） |
-| 公众号 / 服务号 hub、文章阅读与搜索 | OfficialAccountsAndSearchPanels.swift 4,495 行、OfficialAccountsHub.swift 519 行；ChatCore 的 OfficialArticleReader.swift、WeChatWebViewerTools.swift | 未接入 |
+| 公众号 / 服务号 hub、文章阅读与搜索 | OfficialAccountsAndSearchPanels.swift 4,495 行、OfficialAccountsHub.swift 519 行；ChatCore 的 OfficialArticleReader.swift、WeChatWebViewerTools.swift | 部分（M23）：公众号列表/订阅号流/搜索/资料页/关注，文章走 WeChatWebScreen，见第 34 节 |
 | 通讯录增强 | ContactsHome.swift 556 行、ContactLabelsUI.swift 442 行、DirectoryToolsPanel.swift 1,446 行；新 Rust `directory_tools` / `edit_directory` action | 未接入（Android 仅有只读目录） |
-| 个人资料 / 在线设备 / 扫码 | ProfileAndOnlineDevicesPanels.swift 2,531 行、QRScannerAndPersonalQR.swift 1,984 行 | 未接入 |
+| 个人资料 / 在线设备 / 扫码 | ProfileAndOnlineDevicesPanels.swift 2,531 行、QRScannerAndPersonalQR.swift 1,984 行 | 部分（M23）：个人资料/隐私/在线设备/我的二维码/电脑登录确认与九类扫码结果页，见第 34 节 |
 | 翻译与 OCR | MessageTranslateAndOCR.swift 601 行；wechat-ext-compat 的 msg_translate.rs、voice_trans.rs | 未接入（只有纯文本消息） |
 | 云笔记 / 云收藏媒体 | CloudNoteEditor.swift 1,173 行、CloudFavoriteMedia.swift 418 行；favorite_assets.rs、favorite_chat.rs、favorite_notes.rs、favorite_tags.rs；`cloud_favorite_catalog` action | 未接入（Android 云收藏只有分页只读与文字新建） |
-| 发现页 / 工具 / 功能桥 | DiscoverAndMeTabs.swift 421 行、MobileFeaturesBridge.swift 1,927 行 | 未接入；20 个新 Request 中 cloud_favorite_catalog、moment_notices_read、mobile_feature、red_packet、renew_rejected、reject_incoming_friend、reply_incoming_friend、send_mini_program_card、take_typing_pushes、call_diagnostics 等 0 引用 |
+| 发现页 / 工具 / 功能桥 | DiscoverAndMeTabs.swift 421 行、MobileFeaturesBridge.swift 1,927 行 | 部分（M23）：五栏（消息/通讯录/发现/PiliPlus/我）+ 发现/我两页 + global_web_search 面板，见第 34 节 |
 | 系统扩展 | `ios/Extensions/XiaoeMeiShareExtension`、`XiaoeMeiWidgetExtension`（分享扩展与小组件） | 无 Android 等价入口 |
 
 另外，dev2ios 与上游 4.8.0 同步带来的通话路由 / voipmt 群呼、撤回后重新编辑、联系人资料回填等仍属第 7、10 节已记的既有缺口（Android 的支付仍未接入，通话、私密会话、后台通知已分别在 25、26、27 节部分适配；表情与媒体发送已在第 21、23 节部分适配，群管理与联系人写操作已在第 17 节部分适配）。Android 的出站 typing 已按新契约接线（thread_id；返回 typing_status）；入站 typing 的 `take_typing_pushes` 在合并中用空 shim 保持编译，没有实际推送来源。
@@ -599,3 +599,19 @@ N01–N03 的验收框保持未勾选，待真机总验收阶段复验。
 **测试与证据**：宿主 [MomentsMediaTest.kt](../../android/app/src/test/java/dev/agentwechat/litetalk/moments/MomentsMediaTest.kt) 11 项，`:app:testDebugUnitTest` 12 个文件 90 项通过；2026-12-21 `:app:assembleDebug` + `:app:assembleDebugAndroidTest` BUILD SUCCESSFUL（含 native 桥编译）；`i18n_translations.py --check` 通过（1888 条）；`check_feature_action_bindings.py` OK（21 带 account，37 不带 generation）。**没有任何设备运行或在线验收**：解码、下载与相册写入均未在真机验证。
 
 **未覆盖**：WXGF/GIF/WebP/ISAAC64 原件与 GIF 动图、视频号视频/直播、小程序/轻应用卡片目标（P04），朋友圈 SQLite 本机留存（P02）；P03 / P04 的验收框保持未勾选，待真机总验收阶段复验。
+
+## 34. 2026-12-21 dev2ios 功能面（五栏、发现 / 我、PiliPlus、公众号、个人资料、扫码、搜一搜、小程序，请求/UI 层）
+
+本批对齐合并 dev2ios 带来的首批新增功能面，并把工作区改回 iOS 的五栏。按用户要求本阶段不跑真机：只经过编译与宿主单元测试，没有相机取景、网络请求或 WebView 的设备验证。
+
+- **五栏与发现 / 我**：`workspace/WorkspaceShell.kt` 的标签改为 消息 / 通讯录 / 发现 / PiliPlus / 我（发现角标 = 朋友圈互动未读）；`workspace/DiscoverTab.kt` 的发现根页列 朋友圈、扫一扫、搜一搜、公众号与服务号、小程序；`workspace/MeTab.kt` 的「我」有 `get_own_profile` 表头（头像 / 昵称 / 微信号）与 我的二维码、个人信息、朋友权限与隐私、已登录设备、收藏、设置。`workspace/QrResultPage.kt` 对九类扫码结果分别给动作：支付（副设备提示 + 复制 + 打开官方微信）、电脑登录确认、个人名片 / 群与公众号（`web_a8key` 场景 4 + `discover_friend`，gh_ 打开公众号）、微信链接 / 网页（`WeChatWebScreen`）、小程序、聊天迁移（仅说明）、纯文本（复制）。
+- **扫码**：`scanner/QrScannerScreen.kt` 用 camera2 + zxing core 3.5.3 取帧解码（AndroidManifest 加 CAMERA 与非必需 camera feature）；`scanner/QrScanResult.kt` 移植 iOS `QRKind.classify` 的九类分类。
+- **搜一搜**：`search/GlobalSearchPanel.kt` 走 `global_web_search` 分页，落地页 / 热搜与搜索历史、文章与网页结果行；文章、链接交给 `WeChatWebScreen`。
+- **公众号 / 服务号**：`official/OfficialAccountsPanel.kt` / `OfficialAccountDetail.kt` 走 `biz_profile_v2`、`biz_search`、`biz_follow`、`directory` / `directory_names`，列表 / 订阅号流 / 搜索 / 资料页 / 关注切换；文章用 `WeChatWebScreen` 打开。收听音频、图条、`biz_menu_click` 未做。
+- **个人资料**：`profile/ProfilePanel.kt`（`get_own_profile` / `mod_own_profile` / `mod_pat_suffix` / `upload_hd_head_img`，PickVisualMedia 选头像）、`PrivacyPanel.kt`、`OnlineDevicesPanel.kt`（`get_online_info` / `ext_device_action`）、`PersonalQrPanel.kt`（`personal_qrcode`）、`DesktopLoginConfirmPanel.kt`（`ext_device_login_confirm`）。
+- **PiliPlus**：`piliplus/PiliPlusTab.kt` 直连 api.bilibili.com（`HttpURLConnection`，WBI 签名 + cookie 导入），推荐 / 热门 / 排行 / 直播 / 番剧 / 搜索 / 视频详情（`VideoView`）/ 弹幕 / 评论；全部写操作（点赞、投币、收藏、发评）未接。
+- **小程序**：`miniprogram/MiniProgramDirectoryPanel.kt` 走 `miniprogram_usage_list`、`miniprogram_search`、`miniprogram_launch`、`miniprogram_launch_progress`；启动成功后的 `openableUrl`（仅 http/https）交给网页查看器。`MiniProgramRequests` / `MiniProgramReplies` / `MiniProgramState` 还覆盖 `miniprogram_asset`、`miniprogram_bridge`、`miniprogram_attr_lookup`、`miniprogram_attr_batch`、`send_mini_program_card` 的构造与解析（仅构造器，UI 未接）；`wxapp://` 运行时、JSBridge、图标下载与星标 / 历史编辑未接。
+
+**测试与证据**：`:app:testDebugUnitTest` 40 个文件 501 项通过（official 8 文件 133、piliplus 7 文件 78、profile 2 文件 67、miniprogram 4 文件 76、scanner 3 文件 24、search 3 文件 29、workspace 3 文件 20 等）；`:app:compileDebugKotlin`、`:app:compileDebugUnitTestKotlin`、`:app:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL（2026-12-21）；`i18n_translations.py --check` 通过（2321 条）；`check_feature_action_bindings.py` 未变（21 with account, 37 without generation）；`git diff --check` 干净。
+
+**未覆盖**：视频号 / 看一看 / 听一听 / 微信状态 / 位置共享、通讯录增强（群聊目录、标签、directory_tools）、翻译与 OCR、朋友圈本机留存、视频与媒体缓存 / 发送中心、视频通话与画中画等仍为「未接入」；小程序运行时与 PiliPlus 写操作、扫码结果页的「直接打开小程序」入口（无 QR 场景启动入口）未接。本节各验收框保持未勾选，待 p-final 真机总验收。

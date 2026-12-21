@@ -12,7 +12,7 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only), M21 Moments share links and forwarded record entries (host tests only), M22 Moments media browsing (grid, viewer, album save; host tests only)
+## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring and message actions, M6 group-management and contact-write dialogs, M7 Moments interaction writes, M8 Moments interaction inbox, M9 Moments publishing, M10 media sending, M11 friend requests and group creation, M12 sticker library, M13 cloud favorite management and cloud notes, M14 voice and group calls (request/UI level), M15 private conversations (protocol + UI level), M16 notification alerts and background receive (request/UI level), M17 payment cards, red-packet claims, transfers and group collection detail (request/UI level), M18 in-app WeChat web viewer (GetA8Key + WebView, request/UI level), M19 account logout journal, route refresh and diagnostics (request/UI level), M20 interface language (system / Simplified Chinese / English, host tests only), M21 Moments share links and forwarded record entries (host tests only), M22 Moments media browsing (grid, viewer, album save; host tests only), M23 dev2ios surfaces: five workspace tabs, Discover and Me, PiliPlus, official accounts, profile, QR scanner, search and mini programs (host tests only)
 
 Updated 2026-12-21. Android independently connects through the shared Rust core.
 It now has a SQLite message timeline and cursor, text outbox and controlled durable
@@ -46,7 +46,7 @@ fed by sync pages, and group creation from selected contacts (see PARITY
 section 22).
 
 Per the current instruction to defer hardware testing until every feature is
-aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 / M19 / M20 / M21 / M22 are checked by host tests only: no device run and no
+aligned, the M7-M14, M16 and M17 tests are only compiled so far and M18 / M19 / M20 / M21 / M22 / M23 are checked by host tests only: no device run and no
 online Moments, media, friend/group, sticker, favorite or notification delivery is
 claimed. M15 and M16 have host evidence: the M15 codec opens the Swift test
 vectors in 「:app:testDebugUnitTest」 and the Swift side opens what Android sealed,
@@ -155,7 +155,7 @@ Compiled-only suites added since (not counted in the 397):
 | PrivateThreadDestructionTest | 2 |
 | payments/PaymentRequestsTest | 20 |
 
-Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests; M20 (2026-12-21): "test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest" ; M21 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest" — 6 and "test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest" — 9 tests; M22 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentsMediaTest" — 11 tests.
+Host-only suites (run without a device with ":app:testDebugUnitTest", passed 2026-12-21): "test/java/dev/agentwechat/litetalk/privatechat/PrivateMessageCodecInteropTest" — 2 tests; "test/java/dev/agentwechat/litetalk/notify/MessageAlertsTest" — 12 tests; M18 (2026-12-21): "test/java/dev/agentwechat/litetalk/web/WebPolicyTest" — 5, "test/java/dev/agentwechat/litetalk/web/WebA8KeyRequestsTest" — 6 and "test/java/dev/agentwechat/litetalk/web/WebNavigationTest" — 6 tests; M19 (2026-12-21): "test/java/dev/agentwechat/litetalk/workspace/RouteBindingsTest" — 7, "test/java/dev/agentwechat/litetalk/workspace/AccountLogoutJournalTest" — 9 and "test/java/dev/agentwechat/litetalk/settings/AccountOperationsTest" — 8 tests; M20 (2026-12-21): "test/java/dev/agentwechat/litetalk/i18n/AppLanguageTest" ; M21 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentShareLinkTest" — 6 and "test/java/dev/agentwechat/litetalk/chat/ForwardedRecordsTest" — 9 tests; M22 (2026-12-21): "test/java/dev/agentwechat/litetalk/moments/MomentsMediaTest" — 11 tests; M23 (2026-12-21): official 8 files / 133 tests, piliplus 7 / 78, profile 2 / 67, miniprogram 4 / 76, scanner 3 / 24, search 3 / 29 and "test/java/dev/agentwechat/litetalk/workspace/QrResultRoutingTest" — 4 tests.
 
 Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
@@ -973,6 +973,59 @@ generation). Nothing here was run on a device: decoding, download and album
 writes are unverified on hardware. Still open: WXGF/GIF/WebP/ISAAC64 originals
 (P03), Channels video/live and mini-program card targets (P04), and the SQLite
 local retention (P02).
+## M23 — dev2ios surfaces: five workspace tabs, Discover and Me, PiliPlus, official accounts, profile, QR scanner, search and mini programs (host tests only)
+
+The merged dev2ios branch added roughly 148k lines of iOS features. This
+milestone ports the first tranche to Android at request/UI level and reshapes
+the workspace to the iOS five-tab layout.
+
+- `workspace/WorkspaceShell.kt` now has five tabs (Messages / Contacts /
+  Discover / PiliPlus / Me), with the Moments-interaction badge on Discover.
+  `workspace/DiscoverTab.kt` lists Moments (publish and media transports passed
+  through), Scanner, Search, Official accounts and mini programs; the nine QR
+  result kinds land on `workspace/QrResultPage.kt` (payment text, desktop-login
+  confirmation, personal contact / group-or-biz via `web_a8key` + `discover_friend`,
+  WeChat link / URL via `WeChatWebScreen`, mini program, migration, plain text).
+  `workspace/MeTab.kt` hosts the `get_own_profile` header, personal QR, profile
+  settings, privacy, online devices, favorites and settings.
+- `scanner/` — `QrScannerScreen` with camera2 + zxing `core` 3.5.3 (CAMERA
+  permission, non-required camera feature) and the iOS `QRKind.classify`
+  nine-class classifier (`QrScanResult`).
+- `search/` — `GlobalSearchPanel`: `global_web_search` paging, landing chips,
+  recent queries and article / web result rows.
+- `official/` — `OfficialAccountsPanel` / `OfficialAccountDetail`: business
+  account list, feed, search, profile pager and follow toggle; article taps open
+  `WeChatWebScreen`.
+- `profile/` — `ProfilePanel` (own profile read/edit, avatar upload via
+  PickVisualMedia), `PrivacyPanel`, `OnlineDevicesPanel`,
+  `PersonalQrPanel` (`personal_qrcode`) and `DesktopLoginConfirmPanel`
+  (`ext_device_login_confirm`).
+- `piliplus/` — `PiliPlusTab`: recommendations, popular, ranking, live, bangumi,
+  hot search, search, video detail with `VideoView`, danmaku and comments by
+  calling api.bilibili.com directly (`HttpURLConnection`, WBI signing and
+  cookie import kept from iOS); `PiliPlusSettings`, `PiliPlusVideoScreen`.
+- `miniprogram/` — `MiniProgramDirectoryPanel`: usage list (recent/starred),
+  search with paging / suggestions / history, launch + progress polling and
+  `openableUrl` → in-app web; `MiniProgramRequests` / `Replies` / `State`
+  cover `miniprogram_usage_list`, `miniprogram_search`, `miniprogram_launch`,
+  `miniprogram_launch_progress`, `miniprogram_asset`, `miniprogram_bridge`,
+  `miniprogram_attr_lookup`, `miniprogram_attr_batch` and
+  `send_mini_program_card` (request builders only for the latter four).
+
+Tests: host-only `:app:testDebugUnitTest` 40 files / 501 tests, 0 failures
+(2026-12-21): official 8 files / 133, piliplus 7 / 78, profile 2 / 67,
+miniprogram 4 / 76, scanner 3 / 24, search 3 / 29 and the new
+`workspace/QrResultRoutingTest` 4. `:app:compileDebugKotlin`,
+`:app:compileDebugUnitTestKotlin` and `:app:compileDebugAndroidTestKotlin` BUILD
+SUCCESSFUL; `i18n_translations.py --check` passes (2321 entries);
+`check_feature_action_bindings.py` unchanged (21 with account, 37 without
+generation). Nothing here was run on a device: camera scanning, zxing decoding,
+network calls, WebView and every write path are unverified on hardware.
+
+Still open from the dev2ios surface: Channels, TopStory, Ting, text status, card
+wallet, emoji store, services, radar, group directory, contact labels, chat
+migration, translation and OCR, location sharing; the PiliPlus and mini-program
+runtimes, the mini-program QR launch entry and the mini-program card send UI.
 ## Roadmap
 
 1. **M1 — session foundation:** QR/Keystore/native session paths have historical
@@ -1063,6 +1116,12 @@ local retention (P02).
     `xm_session_fetch_moments_into`; hardware decoding/download/album writes,
     WXGF/GIF/WebP originals, Channels and mini-program card targets, and local
     retention remain open.
+23. **M23 - dev2ios surfaces (five tabs, Discover and Me, PiliPlus, official
+    accounts, profile, QR scanner, search, mini programs; host tests only):**
+    request/UI level without a device run; scanners, network, WebView and writes
+    are unverified on hardware, and Channels / TopStory / Ting / text status /
+    card wallet / emoji store / services / radar / chat migration / translation
+    and OCR / location remain open.
 ## Feasibility background
 
 `docs/android/FEASIBILITY.md` holds the pre-change assessment: which parts are
