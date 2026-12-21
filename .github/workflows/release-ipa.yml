@@ -1,0 +1,222 @@
+name: Build and Release Unsigned IPA
+
+on:
+  push:
+    branches:
+      - dev2ios
+      - main
+    tags:
+      - 'v*'
+    paths-ignore:
+      - 'README*.md'
+      - 'docs/**'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Custom release tag (defaults to v<MARKETING_VERSION>-build.<CURRENT_PROJECT_VERSION>)'
+        required: false
+        type: string
+      publish_release:
+        description: 'Publish unsigned IPA to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-ipa-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build-release-ipa:
+    name: Build Unsigned IPA & Publish Release
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read Version Metadata & Pin Rust Toolchain
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          MARKETING_VERSION="$(sed -nE 's/^[[:space:]]*MARKETING_VERSION[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' App.xcconfig | head -n 1)"
+          BUILD_NUMBER="$(sed -nE 's/^[[:space:]]*CURRENT_PROJECT_VERSION[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' App.xcconfig | head -n 1)"
+          RUST_PIN="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)".*$/\1/p' rust-toolchain.toml | head -n 1)"
+
+          if [[ -z "$MARKETING_VERSION" || -z "$BUILD_NUMBER" || -z "$RUST_PIN" ]]; then
+            echo "error: Failed to parse MARKETING_VERSION ($MARKETING_VERSION), BUILD_NUMBER ($BUILD_NUMBER), or RUST_PIN ($RUST_PIN)" >&2
+            exit 1
+          fi
+
+          INPUT_TAG="${{ inputs.release_tag }}"
+          if [[ -n "$INPUT_TAG" ]]; then
+            RELEASE_TAG="$INPUT_TAG"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF#refs/tags/}"
+          else
+            RELEASE_TAG="v${MARKETING_VERSION}-build.${BUILD_NUMBER}"
+          fi
+
+          IPA_NAME="LiteTalk-${MARKETING_VERSION}-build${BUILD_NUMBER}-unsigned.ipa"
+          RELEASE_TITLE="LiteTalk ${MARKETING_VERSION} · Build ${BUILD_NUMBER}"
+
+          {
+            echo "marketing_version=$MARKETING_VERSION"
+            echo "build_number=$BUILD_NUMBER"
+            echo "rust_pin=$RUST_PIN"
+            echo "release_tag=$RELEASE_TAG"
+            echo "ipa_name=$IPA_NAME"
+            echo "release_title=$RELEASE_TITLE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved LiteTalk $MARKETING_VERSION (Build $BUILD_NUMBER), Tag=$RELEASE_TAG, Rust=$RUST_PIN"
+          xcodebuild -version
+
+      - name: Install Pinned Rust Toolchain & iOS Target
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUST_PIN="${{ steps.meta.outputs.rust_pin }}"
+          rustup toolchain install "$RUST_PIN" --profile minimal --target aarch64-apple-ios
+          rustup target add aarch64-apple-ios --toolchain "$RUST_PIN"
+          rustup run "$RUST_PIN" rustc --version
+
+      - name: Cache Cargo Registry & Git Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-ios-${{ steps.meta.outputs.rust_pin }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-ios-${{ steps.meta.outputs.rust_pin }}-
+
+      - name: Build Unsigned Release App Bundle (arm64 iOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x build-protocol.sh bundle-authorized-profile.sh Tools/ios-lan-transport.py
+          DERIVED="$RUNNER_TEMP/DerivedData"
+          rm -rf "$DERIVED"
+          xcodebuild build \
+            -project XiaoeMei.xcodeproj \
+            -scheme XiaoeMei \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER=""
+
+      - name: Package Unsigned IPA & Compute SHA-256
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/XiaoeMei.app"
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "error: Built XiaoeMei.app not found at $APP_PATH" >&2
+            exit 1
+          fi
+
+          STAGE="$RUNNER_TEMP/ipa_stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP_PATH" "$STAGE/Payload/XiaoeMei.app"
+          find "$STAGE/Payload/XiaoeMei.app" -name "embedded.mobileprovision" -delete || true
+
+          IPA_NAME="${{ steps.meta.outputs.ipa_name }}"
+          IPA_PATH="$RUNNER_TEMP/$IPA_NAME"
+          rm -f "$IPA_PATH"
+          (
+            cd "$STAGE"
+            ditto -c -k --sequesterRsrc --keepParent Payload "$IPA_PATH"
+          )
+
+          SHA256="$(shasum -a 256 "$IPA_PATH" | awk '{print $1}')"
+          SIZE_BYTES="$(stat -f%z "$IPA_PATH")"
+          echo "Packaged $IPA_NAME ($SIZE_BYTES bytes) SHA-256=$SHA256"
+
+          {
+            echo "ipa_path=$IPA_PATH"
+            echo "sha256=$SHA256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload Unsigned IPA Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.ipa_name }}
+          path: ${{ steps.package.outputs.ipa_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish or Update GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_NUMBER="${{ steps.meta.outputs.build_number }}"
+          TAG="${{ steps.meta.outputs.release_tag }}"
+          TITLE="${{ steps.meta.outputs.release_title }}"
+          IPA_PATH="${{ steps.package.outputs.ipa_path }}"
+          SHA256="${{ steps.package.outputs.sha256 }}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          CUSTOM_NOTES=".github/release-notes/build-${BUILD_NUMBER}.md"
+
+          if [[ -f "$CUSTOM_NOTES" ]]; then
+            cat "$CUSTOM_NOTES" > "$NOTES_FILE"
+            printf '\n' >> "$NOTES_FILE"
+          else
+            PREV_TAG="$(git tag --list 'v*' --sort=-creatordate | grep -Fxv "$TAG" | head -n 1 || true)"
+            {
+              echo "## 第 ${BUILD_NUMBER} 版 / Build ${BUILD_NUMBER}"
+              echo ""
+              if [[ -n "$PREV_TAG" ]]; then
+                git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'- %s (`%h`)' || true
+              else
+                git log -n 10 --no-merges --pretty=format:'- %s (`%h`)' || true
+              fi
+              echo ""
+              echo ""
+            } > "$NOTES_FILE"
+          fi
+
+          cat >> "$NOTES_FILE" <<EOF
+          ## 安装 / Installation
+
+          这是未签名 IPA，适用于 arm64、iOS 17.0 或更高版本。包内不含设备描述文件或账号授权配置。需使用自己的 Apple 签名和设备描述文件重新签名后安装；不能直接安装，也不是 TestFlight 版本。
+
+          This unsigned IPA targets arm64 on iOS 17.0 or later. It contains no provisioning profile or account configuration. Sign it with your own signing identity and provisioning profile before installing. It is not a TestFlight build.
+
+          SHA-256: \`${SHA256}\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA_PATH" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --prerelease
+          else
+            gh release create "$TAG" "$IPA_PATH" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease
+          fi
