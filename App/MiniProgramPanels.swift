@@ -1022,7 +1022,6 @@ struct MiniProgramDirectoryPanel: View {
         .background(adaptiveCardBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    @ViewBuilder
     private func refreshResumeHint() {
         resumeHint = workspace.flatMap { MiniProgramResumeHint.pending(account: $0.account) }
     }
