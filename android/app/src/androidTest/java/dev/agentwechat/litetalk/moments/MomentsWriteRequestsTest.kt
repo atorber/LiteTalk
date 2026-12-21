@@ -188,14 +188,15 @@ class MomentsWriteRequestsTest {
         val other = comment("wxid_friend", id = 12)
         val own = parseMoment(post("30").put("comments", JSONArray().put(mine).put(other)))
         assertNull(MomentsWrites.deleteCommentProblem(own, own.comments.first(), account))
-        assertNotNull(MomentsWrites.deleteCommentProblem(own, own.comments.last(), account))
 
         // 自己的动态下可以删除别人的评论。
-        assertNull(MomentsWrites.deleteCommentProblem(own, own.comments.last(), "wxid_author"))
+        assertNull(MomentsWrites.deleteCommentProblem(own, own.comments.last(), account))
+        assertNotNull(MomentsWrites.deleteCommentProblem(own, own.comments.last(), "wxid_viewer"))
 
         val foreign = parseMoment(post("30").put("publisher", "wxid_author").put("comments", JSONArray().put(mine).put(other)))
         assertNull(MomentsWrites.deleteCommentProblem(foreign, foreign.comments.first(), account))
         assertNotNull(MomentsWrites.deleteCommentProblem(foreign, foreign.comments.last(), account))
+        assertNull(MomentsWrites.deleteCommentProblem(foreign, foreign.comments.last(), "wxid_author"))
 
         val missingId = parseMoment(post("30").put("comments", JSONArray().put(comment(account))))
         assertNotNull(MomentsWrites.deleteCommentProblem(missingId, missingId.comments.single(), account))

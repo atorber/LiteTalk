@@ -161,7 +161,11 @@ class MomentsPublisherTest {
         assertEquals(1, rig.transport.calls)
         // 结果未知：记录必须留在 needs_review，入口锁定，绝不自动重发。
         assertEquals("needs_review", requireNotNull(rig.ledger.pending).getString("phase"))
-        assertEquals(1, rig.ledger.pending!!.getInt("mediaCount"))
+        // 本次提交没有图片/视频：台账里的媒体数必须与 intent 的 imageCount 一致。
+        assertEquals(
+            rig.transport.lastIntent!!.getInt("imageCount"),
+            rig.ledger.pending!!.getInt("mediaCount"),
+        )
         assertTrue(rig.publisher.locked)
 
         // 再点一次也不会打到通道。

@@ -22,7 +22,7 @@ class PrivateEnvelopeAndWavTest {
             row("m1", file(PrivateMessageCodec.filename(first))),
             row("m2", file(PrivateMessageCodec.filename(second))),
             row("m3", file("notes.bin")),
-            row("m4", file("11111111-1111-4111-8111-111111111112.xmepriv")),
+            row("m4", file("11111111-1111-4111-8111-11111111111A.xmepriv")),
             row("m5", "not json"),
             row("m6", JSONObject().put("attachedImage", JSONObject().put("name", PrivateMessageCodec.filename(first))).toString()),
             row("m7", file("")),
@@ -39,7 +39,8 @@ class PrivateEnvelopeAndWavTest {
     @Test fun outOfPlaceUuidInAPrivateNameIsRejected() {
         val id = UUID.fromString("33333333-3333-4333-8333-333333333333")
         assertEquals(id, PrivateMessageCodec.idFor(PrivateMessageCodec.filename(id)))
-        assertNull(PrivateMessageCodec.idFor("33333333-3333-4333-8333-333333333334.xmepriv"))
+        assertEquals(UUID.fromString("33333333-3333-4333-8333-333333333334"), PrivateMessageCodec.idFor("33333333-3333-4333-8333-333333333334.xmepriv"))
+        assertNull(PrivateMessageCodec.idFor("33333333-3333-4333-8333-33333333333A.xmepriv"))
         assertNull(PrivateMessageCodec.idFor("33333333-3333-4333-8333-33333333333.xmepriv"))
     }
 

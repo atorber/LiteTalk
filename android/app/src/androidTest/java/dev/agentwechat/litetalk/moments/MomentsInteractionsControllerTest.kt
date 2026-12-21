@@ -212,7 +212,7 @@ class MomentsInteractionsControllerTest {
         stale.sync()
         val frozen = MomentsInteractionsModel.State(
             stale.state.syncKey, stale.state.interactions, stale.state.unreadIds, 500, emptySet())
-        store.commitMomentsLedger(null, MomentsInteractionsModel.encode(frozen))
+        store.commitMomentsLedger(store.loadMomentsLedger(), MomentsInteractionsModel.encode(frozen))
         val controller = controller()
         controller.start()
         controller.markAllRead()

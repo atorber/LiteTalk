@@ -636,7 +636,7 @@ class FavoriteManagementTest {
         assertEquals("报告.pdf", assetOf(kind = "file", format = "pdf", title = "报告").suggestedName)
         // 与 FavoriteAssetReader.sanitizeName 一致的清洗顺序：去掉首尾空白与首尾点，并截到 120 字符。
         assertEquals("a.jpg", assetOf(kind = "image", title = "  a  ").suggestedName)
-        assertEquals("_a.jpg", assetOf(kind = "image", title = ".a.").suggestedName)
+        assertEquals("a.jpg", assetOf(kind = "image", title = ".a.").suggestedName)
         assertEquals("a".repeat(120) + ".jpg", assetOf(kind = "image", title = "a".repeat(200)).suggestedName)
     }
 

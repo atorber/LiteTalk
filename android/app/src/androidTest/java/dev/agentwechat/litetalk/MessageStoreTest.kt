@@ -289,7 +289,7 @@ class MessageStoreTest {
         upgraded.rememberPeers(listOf("new-peer"))
         assertTrue(upgraded.canMessage("new-peer"))
         SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(2, it.version)
+            assertEquals(4, it.version)
         }
     }
 

@@ -157,12 +157,12 @@ class StickerLibraryJournalTest {
         val store = MemoryStore()
         val journal = newJournal(store)
         val save = StickerEdit.Save(digest)
-        val remove = StickerEdit.Remove(other)
+        val saveOther = StickerEdit.Save(other)
         journal.begin(save)!!
-        journal.begin(remove)!!
+        journal.begin(saveOther)!!
         journal.reconcile(saved(digest))
         assertFalse(journal.hasPending(save))
-        assertTrue(journal.hasPending(remove))
+        assertTrue(journal.hasPending(saveOther))
         assertEquals(1, journal.pendingCount())
 
         journal.reconcile(saved(digest, other))

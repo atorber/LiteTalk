@@ -137,9 +137,10 @@ internal class PrivatePair(val local: PrivateCard, val remote: PrivateCard) {
             (if (isFirst) remote.json() else local.json()) + "]").toByteArray(UTF_8)
     )
 
-    /** 指纹：摘要前 16 字节，大写十六进制，两两一组空格分隔。 */
-    val fingerprint: String =
-        digest.take(16).joinToString(" ") { String.format(Locale.ROOT, "%02X", it) }
+    /** 指纹：摘要前 16 字节，大写十六进制，每四个字符一组空格分隔（与 iOS Pair.fingerprint 一致）。 */
+    val fingerprint: String = digest.take(16)
+        .joinToString("") { String.format(Locale.ROOT, "%02X", it) }
+        .chunked(4).joinToString(" ")
 
     init {
         if (local.account == remote.account) throw PrivateCodecException(tr("配对双方账号相同。"))
@@ -274,7 +275,7 @@ internal object PrivateMessageCodec {
         } catch (failure: IllegalArgumentException) {
             return null
         }
-        return if (id.toString().lowercase(Locale.ROOT) == stem.lowercase(Locale.ROOT)) id else null
+        return if (id.toString() == stem) id else null
     }
 
     fun isPrivateFileName(name: String): Boolean = idFor(name) != null

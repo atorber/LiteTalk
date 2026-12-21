@@ -283,7 +283,8 @@ internal object FavoriteTagIndex {
                 require(array.length() <= 12) { tr("标签索引标签数量无效") }
                 List(array.length()) { array.getString(it) }.also { list -> require(list.all { it.toByteArray().size <= 80 }) { tr("标签索引标签无效") } }
             }
-            require(id in 1..FAVORITE_U32_MAX && result.put(id, tags) == null) { tr("标签索引条目无效") }
+            require(id in 1..FAVORITE_U32_MAX && !result.containsKey(id)) { tr("标签索引条目无效") }
+            result[id] = tags
         }
         return result
     }

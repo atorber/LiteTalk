@@ -77,7 +77,7 @@ internal class StickerLibraryJournal(
         for (index in 0 until reviewedArray.length()) {
             val row = reviewedArray.optJSONObject(index) ?: return reject()
             val operation = row.optString("operation")
-            if (!StickerLibrary.validOperation(operation) || !operations.add(operation)) return reject()
+            if (!StickerLibrary.validOperation(operation) || reviewed.containsKey(operation)) return reject()
             val edit = row.optJSONObject("edit")?.let { StickerEdit.fromJson(it) } ?: return reject()
             if (edit is StickerEdit.Pack) return reject()
             val record = records[edit.key] ?: return reject()

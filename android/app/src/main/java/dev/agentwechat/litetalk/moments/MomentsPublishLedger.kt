@@ -139,6 +139,7 @@ internal class MomentsPublishLedger(
 
     /** 清空未决记录（仅 accepted 或用户已核对后显式解锁时调用）。 */
     fun clear(): Boolean {
+        if (!usable) return false
         if (pending == null) return true
         if (!persist(clockSeconds, null)) return false
         pending = null

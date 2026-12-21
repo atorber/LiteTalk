@@ -133,7 +133,7 @@ internal object MomentsInteractionsModel {
     internal fun merge(state: State, reply: SyncReply, owner: String): State {
         val existing = state.interactions.associateBy { it.id }
         val fresh = reply.interactions.filter { it.id !in existing }
-        val merged = (fresh.sortedByDescending { it.createdAt } + state.interactions).take(MAX_INTERACTIONS)
+        val merged = (fresh + state.interactions).sortedByDescending { it.createdAt }.take(MAX_INTERACTIONS)
         val unread = merged.filter {
             it.id in state.unreadIds ||
                 (it.fromUsername != owner && it.createdAt > state.readThrough && it.id !in state.unreadIds)

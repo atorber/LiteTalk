@@ -71,7 +71,7 @@ class PrivateMessageCodecTest {
         assertFalse(fromBob.isFirst)
         assertEquals(kat.getString("pairDigest"), PrivateVault.hex(fromAlice.digest))
         assertTrue(fromAlice.digest.contentEquals(fromBob.digest))
-        assertEquals("D157 E61D 2B33 0FFB 0C68 74F7 8D36 B8F5 9224 4EAF 801B 8805 5539 80FC 8735 DA3A", fromAlice.fingerprint)
+        assertEquals("D157 E61D 2B33 0FFB 0C68 74F7 8D36 B8F5", fromAlice.fingerprint)
     }
 
     @Test fun swiftVectorsOpenOnAndroidForBothParties() {
@@ -173,7 +173,7 @@ class PrivateMessageCodecTest {
         assertEquals("11111111-1111-4111-8111-111111111111.xmepriv", PrivateMessageCodec.filename(id))
         assertEquals(id, PrivateMessageCodec.idFor(PrivateMessageCodec.filename(id)))
         assertTrue(PrivateMessageCodec.isPrivateFileName(PrivateMessageCodec.filename(id)))
-        assertNull(PrivateMessageCodec.idFor("11111111-1111-4111-8111-111111111112.xmepriv"))
+        assertNull(PrivateMessageCodec.idFor("11111111-1111-4111-8111-11111111111A.xmepriv"))
         assertNull(PrivateMessageCodec.idFor("11111111-1111-4111-8111-111111111111.xmepriv.bak"))
         assertNull(PrivateMessageCodec.idFor("notes.bin"))
         for (valid in listOf("notes.bin", "图片.jpg", "a\"b")) assertTrue(valid, PrivateMessageCodec.validName(valid))

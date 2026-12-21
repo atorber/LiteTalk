@@ -106,8 +106,9 @@ class PrivateVaultTest {
         // 同一条密文重复入库是幂等的。
         assertTrue(vault.retain(own, id, outgoing = true, date = 99))
         assertEquals(1, vault.records().size)
-        val incoming = sealed(pairing, outgoing = false)
-        assertTrue(vault.retain(incoming, UUID.randomUUID(), outgoing = false, date = 30))
+        val incomingID = UUID.randomUUID()
+        val incoming = sealed(pairing, outgoing = false, id = incomingID)
+        assertTrue(vault.retain(incoming, incomingID, outgoing = false, date = 30))
         assertEquals(listOf(30L, 20L), vault.records().map { it.date })
         // 其他配对的密文（配对摘要不同）与空密文不入库。
         val stranger = PrivateKeys.generate()

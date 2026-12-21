@@ -63,7 +63,7 @@ class CallRequestsTest {
         assertEquals("b".repeat(32), receipt.inviteResult!!.optString("id"))
         assertEquals("joined", receipt.roster!!.optString("peerProgress"))
         assertEquals(CallTerminalReceipt("exit", "confirmed"), receipt.terminalReceipt)
-        assertEquals("peer_declined", receipt.peerOutcome)
+        assertEquals(CallPhase.PEER_DECLINED, receipt.peerOutcome)
     }
 
     @Test
@@ -153,11 +153,11 @@ class CallRequestsTest {
     @Test
     fun invitationSummaryText() {
         val text = CallRequests.invitationSummaryText(
-            JSONObject().put("submitted", 2).put("rejected", 1).put("unknown", 1).put("verificationRequired", 0),
+            JSONObject().put("submitted", 2).put("rejected", 1).put("unknown", 1).put("verificationRequired", false),
         )
         assertNotNull(text)
         val verified = CallRequests.invitationSummaryText(
-            JSONObject().put("submitted", 1).put("rejected", 0).put("unknown", 0).put("verificationRequired", 1),
+            JSONObject().put("submitted", 1).put("rejected", 0).put("unknown", 0).put("verificationRequired", true),
         )
         assertTrue(verified!!.contains("验证"))
     }

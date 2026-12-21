@@ -18,7 +18,7 @@ class CallNoticesTest {
         id: String,
         kind: String,
         caller: String? = "peer",
-        expiresAt: Long = 1000,
+        expiresAt: Long = 530,
         extra: JSONObject.() -> Unit = {},
     ): JSONObject {
         val value = JSONObject().put("id", id).put("kind", kind).put("expiresAt", expiresAt)
@@ -30,7 +30,10 @@ class CallNoticesTest {
     @Test
     fun voiceNoticeTakesOverWhenIdle() {
         val notices = CallNotices()
-        val ringtone = notices.apply(JSONArray().put(event("a".repeat(64), "voice")), nowSeconds = 500)
+        val ringtone = notices.apply(
+            JSONArray().put(event("a".repeat(64), "voice") { put("canDecline", true) }),
+            nowSeconds = 500,
+        )
         assertNotNull(ringtone)
         assertEquals("a".repeat(64), notices.state().active!!.id)
         assertTrue(notices.state().active!!.canAnswer)

@@ -16,8 +16,8 @@ import org.junit.Test
  */
 class MomentsPublishLedgerTest {
     private val account = "wxid_me"
-    private val operation = "11111111-2222-3333-4444-555555555555"
-    private val otherOperation = "22222222-2222-3333-4444-555555555555"
+    private val operation = "11111111-2222-3333-4444-55555555aaaa"
+    private val otherOperation = "22222222-2222-3333-4444-55555555bbbb"
 
     /** 与 PreferencesMomentsPublishJournal 同语义：read 也强制 128 KiB 上限。 */
     private class MemoryJournal : MomentsPublishJournal {

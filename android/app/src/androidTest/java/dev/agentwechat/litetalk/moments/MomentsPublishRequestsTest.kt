@@ -107,7 +107,8 @@ class MomentsPublishRequestsTest {
     @Test
     fun intentRejectsNonCanonicalOperationOutOfRangeClockAndUnknownMediaKind() {
         rejects { MomentsPublish.intent(account, "not-a-uuid", createdAt, "friends", "正文", "none", 0) }
-        rejects { MomentsPublish.intent(account, operation.uppercase(), createdAt, "friends", "正文", "none", 0) }
+        rejects { MomentsPublish.intent(account, "ABCDEFAB-1234-4ABC-8DEF-ABCDEFABCDEF", createdAt, "friends", "正文", "none", 0) }
+        rejects { MomentsPublish.intent(account, "abcdefab-1234-4abc-8def-ABCDEFABCDEF", createdAt, "friends", "正文", "none", 0) }
         rejects { MomentsPublish.intent(account, operation, 0L, "friends", "正文", "none", 0) }
         rejects { MomentsPublish.intent(account, operation, 0xffff_ffffL + 1, "friends", "正文", "none", 0) }
         rejects { MomentsPublish.intent(account, operation, createdAt, "friends", "正文", "audio", 0) }

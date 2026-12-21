@@ -68,6 +68,11 @@ class CallActionLedgerTest {
         val ledger = ledger(MemoryJournal())
         ledger.reserve("d".repeat(64), trackOutcome = true)
         ledger.recordTerminal("d".repeat(64), CallTerminalReceipt("end", "confirmed"))
+        assertTrue(ledger.hasUnconfirmed())
+        ledger.recordTerminal("d".repeat(64), CallTerminalReceipt("exit", "confirmed"))
+        // 终态回执只记录结果，不清除 outcome（与 iOS CallDeclineJournal 一致）。
+        assertTrue(ledger.hasUnconfirmed())
+        ledger.record("d".repeat(64), "settled")
         assertFalse(ledger.hasUnconfirmed())
     }
 }

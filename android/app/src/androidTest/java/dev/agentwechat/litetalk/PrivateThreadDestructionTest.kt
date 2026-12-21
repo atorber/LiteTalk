@@ -45,8 +45,10 @@ class PrivateThreadDestructionTest {
     @Test fun destroyThreadMessagesAlsoDropsRecallsAndOutboxOfThatThread() {
         val db = store()
         db.applyPage(page(1, row("one")))
-        db.applyPage(page(2, JSONObject()).put("recalls", JSONArray().put(JSONObject()
-            .put("threadID", "peer").put("serverOrLocalID", "one"))))
+        db.applyPage(JSONObject().put("cursor", JSONArray().put(2)).put("hasMore", false)
+            .put("messages", JSONArray())
+            .put("recalls", JSONArray().put(JSONObject()
+                .put("threadID", "peer").put("serverOrLocalID", "one"))))
         assertEquals("消息已撤回", db.message("peer", "one")!!.getString("body"))
         assertEquals(1, db.destroyThreadMessages("peer", 100))
         assertNull(db.message("peer", "one"))

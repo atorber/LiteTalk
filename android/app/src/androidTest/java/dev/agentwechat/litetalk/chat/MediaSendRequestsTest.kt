@@ -139,7 +139,9 @@ class MediaSendRequestsTest {
     fun pictureBytesRequireJpegMagicAndLimit() {
         assertNull(MediaSendRequests.pictureBytesReason(jpeg))
         assertEquals("图片需为 JPEG 格式。", MediaSendRequests.pictureBytesReason(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)))
-        assertEquals("图片超过 4 MiB 上限。", MediaSendRequests.pictureBytesReason(ByteArray(MediaSendRequests.MAX_PICTURE_BYTES + 1) { 0xFF.toByte() }))
+        val oversized = ByteArray(MediaSendRequests.MAX_PICTURE_BYTES + 1) { 0xFF.toByte() }
+        oversized[0] = 0xFF.toByte(); oversized[1] = 0xD8.toByte(); oversized[2] = 0xFF.toByte()
+        assertEquals("图片超过 4 MiB 上限。", MediaSendRequests.pictureBytesReason(oversized))
     }
 
     @Test
@@ -155,7 +157,7 @@ class MediaSendRequestsTest {
     fun voiceBytesRejectOddShortAndOversize() {
         assertNull(MediaSendRequests.voiceBytesReason(ByteArray(6_400)))
         assertEquals("录音数据损坏。", MediaSendRequests.voiceBytesReason(ByteArray(6_401)))
-        assertEquals("语音太短，至少 0.2 秒。", MediaSendRequests.voiceBytesReason(ByteArray(6_399)))
+        assertEquals("语音太短，至少 0.2 秒。", MediaSendRequests.voiceBytesReason(ByteArray(6_398)))
         assertEquals("语音超过 60 秒上限。", MediaSendRequests.voiceBytesReason(ByteArray(MediaSendRequests.MAX_VOICE_BYTES + 2)))
     }
 
@@ -176,7 +178,7 @@ class MediaSendRequestsTest {
     fun receiptJsonParsesAcceptedServerId() {
         val receipt = MediaSendRequests.receiptJson("{\"kind\":\"accepted\",\"serverID\":42}".toByteArray())
         assertEquals("accepted", receipt?.optString("kind"))
-        assertEquals(42, receipt?.optLong("serverID"))
+        assertEquals(42L, receipt?.optLong("serverID"))
         assertNull(MediaSendRequests.receiptJson(null))
     }
 

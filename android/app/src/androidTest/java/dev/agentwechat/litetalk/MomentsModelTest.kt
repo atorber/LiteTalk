@@ -131,6 +131,27 @@ class MomentsModelTest {
     }
 
     @Test fun deletedPostFlagsAndReadErrorsHaveDifferentWireShapes() {
+        val cachedDeleted = detail(post("7").put("remote_deleted", true)).put("momentDeleted", true)
+        checkMomentsReply(cachedDeleted, account, "moments_detail")
+        assertTrue(parseMoment(cachedDeleted.getJSONObject("momentPost")).deleted)
+        assertTrue(parseMoment(post("7").put("delete_accepted", true)).deleted)
+
+        // Deleted own posts can have no momentPost at all; the caller handles momentDeleted
+        // before normal detail validation, retaining the already-read display content.
+        val missing = JSONObject().put("kind", "moments_error").put("account", account)
+            .put("momentDeleted", true)
+            .put("momentsReadError", JSONObject().put("reason", "post_deleted").put("code", JSONObject.NULL))
+        assertFalse(missing.has("momentPost"))
+        assertTrue(rejects { checkMomentsReply(missing, account, "moments_detail") }.message.orEmpty().contains("删除"))
+
+        val rejected = JSONObject().put("kind", "moments_error").put("account", account)
+            .put("momentsReadError", JSONObject().put("reason", "service_rejected").put("code", -2))
+        assertTrue(rejects { checkMomentsReply(rejected, account, "moments_snapshot") }.message.orEmpty().contains("-2"))
+        assertTrue(rejects {
+            checkMomentsReply(JSONObject("""{"kind":"error","error":"invalid_page"}"""), account, "moments_snapshot")
+        }.message.orEmpty().contains("游标"))
+    }
+
     @Test fun writeFieldsCarryCommentIdentifiersVersionAndLikeState() {
         val comment = JSONObject("""{"id":-123,"id2":"18446744073709551615","username":"wxid_commenter","nickname":"小明","content":"回复正文","created_at":1700000001,"reply_username":"wxid_author","reply_comment_id":7,"reply_comment_id2":"9"}""")
         val parsed = parseMoment(post("1").put("liked", true).put("comments", JSONArray().put(comment)))
@@ -161,28 +182,6 @@ class MomentsModelTest {
         rejects { parseMoment(post("1").put("version", "a".repeat(63))) }
         rejects { parseMoment(post("1").also { it.remove("version") }) }
     }
-
-        val cachedDeleted = detail(post("7").put("remote_deleted", true)).put("momentDeleted", true)
-        checkMomentsReply(cachedDeleted, account, "moments_detail")
-        assertTrue(parseMoment(cachedDeleted.getJSONObject("momentPost")).deleted)
-        assertTrue(parseMoment(post("7").put("delete_accepted", true)).deleted)
-
-        // Deleted own posts can have no momentPost at all; the caller handles momentDeleted
-        // before normal detail validation, retaining the already-read display content.
-        val missing = JSONObject().put("kind", "moments_error").put("account", account)
-            .put("momentDeleted", true)
-            .put("momentsReadError", JSONObject().put("reason", "post_deleted").put("code", JSONObject.NULL))
-        assertFalse(missing.has("momentPost"))
-        assertTrue(rejects { checkMomentsReply(missing, account, "moments_detail") }.message.orEmpty().contains("删除"))
-
-        val rejected = JSONObject().put("kind", "moments_error").put("account", account)
-            .put("momentsReadError", JSONObject().put("reason", "service_rejected").put("code", -2))
-        assertTrue(rejects { checkMomentsReply(rejected, account, "moments_snapshot") }.message.orEmpty().contains("-2"))
-        assertTrue(rejects {
-            checkMomentsReply(JSONObject("""{"kind":"error","error":"invalid_page"}"""), account, "moments_snapshot")
-        }.message.orEmpty().contains("游标"))
-    }
-
     @Test fun authorPageChecksAccountAuthorAndExactUnsignedCursor() {
         val fixture = authorPage("18446744073709551615", post("18446744073709551615"))
         val page = MomentsAuthorPage.parse(fixture, account, "wxid_author")

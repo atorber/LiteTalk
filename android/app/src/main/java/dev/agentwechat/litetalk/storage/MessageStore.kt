@@ -436,7 +436,7 @@ internal class MessageStore(
         finally { db.endTransaction() }
     }
 
-    private class Helper(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 3) {
+    private class Helper(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 4) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE state(account TEXT PRIMARY KEY,cursor TEXT NOT NULL)")
             db.execSQL("CREATE TABLE messages(account TEXT NOT NULL,thread TEXT NOT NULL,id TEXT NOT NULL,service_id TEXT NOT NULL,stamp INTEGER NOT NULL,body TEXT NOT NULL,payload TEXT NOT NULL,recalled INTEGER NOT NULL,unread INTEGER NOT NULL,quote_id TEXT NOT NULL,PRIMARY KEY(account,thread,id))")
