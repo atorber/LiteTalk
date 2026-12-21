@@ -223,6 +223,7 @@ class MomentsInteractionsControllerTest {
 
         host.syncReply = reply(key("k2"), row("future", 5_000))
         val ahead = controller { 1_000L }
+        ahead.start()
         ahead.sync()
         ahead.markAllRead()
         assertTrue(host.notices.isEmpty())
