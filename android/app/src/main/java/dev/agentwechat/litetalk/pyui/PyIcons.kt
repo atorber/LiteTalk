@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LocalOffer
@@ -357,4 +358,7 @@ internal object PyIcons {
 
     /** 个人中心 */
     val person: ImageVector = Icons.Filled.Person
+
+    /** 信息 / 诊断 */
+    val info: ImageVector = Icons.Filled.Info
 }

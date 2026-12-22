@@ -62,6 +62,30 @@ internal data class BiliUserProfile(
     val coins: Double,
 )
 
+internal data class BiliDynamicItem(
+    val id: String,
+    val author: String,
+    val timeLabel: String,
+    val text: String,
+    val bvid: String,
+    val videoTitle: String,
+)
+
+internal data class BiliPmSessionItem(
+    val talkerId: Long,
+    val title: String,
+    val lastPreview: String,
+    val unreadCount: Int,
+)
+
+internal data class PiliSettingsSnapshot(
+    val defaultQuality: Int,
+    val danmakuEnabled: Boolean,
+    val danmakuOpacity: Float,
+    val danmakuFontScale: Float,
+    val autoPlay: Boolean,
+)
+
 /**
  * Pure-Kotlin Bilibili Web API client with WBI signing, XML danmaku parsing,
  * QR login (`passport.bilibili.com`), and per-WeChat-account cookie persistence.
@@ -82,6 +106,30 @@ internal class PiliPlusApi(
         set(value) {
             prefs.edit().putString(KEY_COOKIE, value).apply()
         }
+
+    fun importCookieOrSessData(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        cookieHeader = if (trimmed.contains('=')) trimmed else "SESSDATA=$trimmed"
+    }
+
+    fun readSettings(): PiliSettingsSnapshot = PiliSettingsSnapshot(
+        defaultQuality = prefs.getInt(KEY_DEFAULT_QUALITY, 64),
+        danmakuEnabled = prefs.getBoolean(KEY_DANMAKU_ENABLED, true),
+        danmakuOpacity = prefs.getFloat(KEY_DANMAKU_OPACITY, 0.88f).coerceIn(0.25f, 1.0f),
+        danmakuFontScale = prefs.getFloat(KEY_DANMAKU_SCALE, 1.0f).coerceIn(0.75f, 1.4f),
+        autoPlay = prefs.getBoolean(KEY_AUTO_PLAY, true),
+    )
+
+    fun saveSettings(next: PiliSettingsSnapshot) {
+        prefs.edit()
+            .putInt(KEY_DEFAULT_QUALITY, next.defaultQuality)
+            .putBoolean(KEY_DANMAKU_ENABLED, next.danmakuEnabled)
+            .putFloat(KEY_DANMAKU_OPACITY, next.danmakuOpacity.coerceIn(0.25f, 1.0f))
+            .putFloat(KEY_DANMAKU_SCALE, next.danmakuFontScale.coerceIn(0.75f, 1.4f))
+            .putBoolean(KEY_AUTO_PLAY, next.autoPlay)
+            .apply()
+    }
 
     fun clearSession() {
         prefs.edit().remove(KEY_COOKIE).apply()
@@ -209,11 +257,12 @@ internal class PiliPlusApi(
 
     suspend fun fetchPlayableMp4Url(bvid: String, cid: Long): String? = withContext(Dispatchers.IO) {
         if (bvid.isBlank() || cid <= 0L) return@withContext null
+        val qn = readSettings().defaultQuality.toString()
         val signed = signWbiParams(
             mapOf(
                 "bvid" to bvid,
                 "cid" to cid.toString(),
-                "qn" to "64",
+                "qn" to qn,
                 "fnval" to "1",
                 "platform" to "html5",
             ),
@@ -224,6 +273,66 @@ internal class PiliPlusApi(
             return@withContext durl.optJSONObject(0)?.optString("url")?.takeIf { it.isNotBlank() }
         }
         null
+    }
+
+    suspend fun fetchDynamicFeed(): List<BiliDynamicItem> = withContext(Dispatchers.IO) {
+        val json = getJson("https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?type=all&page=1")
+        val items = json.optJSONObject("data")?.optJSONArray("items") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until items.length()) {
+                val obj = items.optJSONObject(i) ?: continue
+                val modules = obj.optJSONObject("modules") ?: continue
+                val authorObj = modules.optJSONObject("module_author")
+                val dynObj = modules.optJSONObject("module_dynamic")
+                val descText = dynObj?.optJSONObject("desc")?.optString("text").orEmpty()
+                val archive = dynObj?.optJSONObject("major")?.optJSONObject("archive")
+                val bvid = archive?.optString("bvid").orEmpty()
+                val videoTitle = archive?.optString("title").orEmpty()
+                val author = authorObj?.optString("name").orEmpty().ifBlank { "UP 主" }
+                val timeLabel = authorObj?.optString("pub_time").orEmpty()
+                if (descText.isBlank() && videoTitle.isBlank()) continue
+                add(
+                    BiliDynamicItem(
+                        id = obj.optString("id_str", i.toString()),
+                        author = author,
+                        timeLabel = timeLabel,
+                        text = descText,
+                        bvid = bvid,
+                        videoTitle = videoTitle,
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun fetchPrivateMessages(): List<BiliPmSessionItem> = withContext(Dispatchers.IO) {
+        val json = getJson(
+            "https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions?session_type=1&group_fold=1&unfollow_fold=0&sort_rule=2",
+        )
+        val list = json.optJSONObject("data")?.optJSONArray("session_list") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until list.length()) {
+                val obj = list.optJSONObject(i) ?: continue
+                val talkerId = obj.optLong("talker_id", 0L)
+                val unread = obj.optInt("unread_count", 0)
+                val lastMsg = obj.optJSONObject("last_msg")
+                val rawContent = lastMsg?.optString("content").orEmpty()
+                val preview = runCatching {
+                    val c = JSONObject(rawContent)
+                    c.optString("content").ifBlank { c.optString("title") }.ifBlank { rawContent }
+                }.getOrDefault(rawContent).ifBlank { "[私信消息]" }
+                val accountInfo = obj.optJSONObject("account_info")
+                val title = accountInfo?.optString("name").orEmpty().ifBlank { "用户 $talkerId" }
+                add(
+                    BiliPmSessionItem(
+                        talkerId = talkerId,
+                        title = title,
+                        lastPreview = preview,
+                        unreadCount = unread,
+                    ),
+                )
+            }
+        }
     }
 
     suspend fun fetchDanmaku(cid: Long): List<BiliDanmakuItem> = withContext(Dispatchers.IO) {
@@ -437,6 +546,11 @@ internal class PiliPlusApi(
 
     companion object {
         private const val KEY_COOKIE = "bili_cookie"
+        private const val KEY_DEFAULT_QUALITY = "pili_default_quality"
+        private const val KEY_DANMAKU_ENABLED = "pili_danmaku_enabled"
+        private const val KEY_DANMAKU_OPACITY = "pili_danmaku_opacity"
+        private const val KEY_DANMAKU_SCALE = "pili_danmaku_scale"
+        private const val KEY_AUTO_PLAY = "pili_auto_play"
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
         private val WBI_MIXIN_KEY_ENC_TAB = intArrayOf(

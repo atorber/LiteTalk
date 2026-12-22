@@ -89,6 +89,7 @@ internal fun InboxScreen(
     onOpenPrivateChat: ((peerId: String, peerTitle: String) -> Unit)? = null,
     onOpenWebUrl: ((url: String, title: String?, isGroup: Boolean) -> Unit)? = null,
     onOpenMiniProgram: ((appId: String, pagePath: String?, title: String?, webUrl: String?, peerId: String) -> Unit)? = null,
+    onOpenScanner: (() -> Unit)? = null,
 ) {
     var searching by remember(saved.account) { mutableStateOf(false) }
     var unreadOnly by rememberSaveable(saved.account) { mutableStateOf(false) }
@@ -319,6 +320,15 @@ internal fun InboxScreen(
                         contentDescription = "搜索",
                         tint = colors.accent,
                     )
+                }
+                if (onOpenScanner != null) {
+                    IconButton(onClick = onOpenScanner) {
+                        Icon(
+                            imageVector = PyIcons.qrScanner,
+                            contentDescription = "扫一扫",
+                            tint = colors.accent,
+                        )
+                    }
                 }
                 if (state is InboxState.Connected) {
                     IconButton(onClick = { controller.restore() }) {

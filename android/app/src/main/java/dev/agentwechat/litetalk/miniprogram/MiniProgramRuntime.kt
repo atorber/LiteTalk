@@ -173,6 +173,41 @@ internal object MiniProgramRuntime {
         }
     }
 
+    fun parseAttrLookup(reply: JSONObject): MiniProgramDirectoryItem? {
+        val obj = reply.optJSONObject("attr")
+            ?: reply.optJSONObject("miniProgramAttr")
+            ?: reply.optJSONObject("item")
+            ?: reply.optJSONObject("data")
+            ?: reply
+        val appId = obj.optString("appId").ifBlank { obj.optString("app_id") }
+        val username = obj.optString("username")
+        if (appId.isBlank() && username.isBlank()) return null
+        return MiniProgramDirectoryItem(
+            appId = appId,
+            username = username,
+            nickname = obj.optString("nickname")
+                .ifBlank { obj.optString("title") }
+                .ifBlank { appId.ifBlank { username } },
+            description = obj.optString("signature").ifBlank { obj.optString("description") },
+            iconUrl = obj.optString("iconUrl").ifBlank { obj.optString("brandIconUrl") },
+        )
+    }
+
+    fun parseAttrBatch(reply: JSONObject): Map<String, MiniProgramDirectoryItem> {
+        val arr = reply.optJSONArray("items")
+            ?: reply.optJSONArray("attrs")
+            ?: reply.optJSONObject("data")?.optJSONArray("items")
+            ?: return emptyMap()
+        val out = LinkedHashMap<String, MiniProgramDirectoryItem>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val parsed = parseAttrLookup(obj) ?: continue
+            if (parsed.appId.isNotBlank()) out[parsed.appId] = parsed
+            if (parsed.username.isNotBlank()) out[parsed.username] = parsed
+        }
+        return out
+    }
+
     fun guessMimeType(path: String): String {
         val lower = path.substringBefore('?').lowercase()
         return when {
@@ -193,7 +228,7 @@ internal object MiniProgramRuntime {
 
     /**
      * Injected before MiniProgram scripts execute so `window.__xmNativeBridge`
-     * routes `wx.*` API invocations back to Kotlin -> Rust `miniprogram_bridge`.
+     * routes `wx.*` API invocations back to Kotlin (native JSAPI + page stack) -> Rust `miniprogram_bridge`.
      */
     const val BRIDGE_BOOTSTRAP_JS: String = """
         (function() {
@@ -227,6 +262,11 @@ internal object MiniProgramRuntime {
                         reject(String(err));
                     }
                 });
+            };
+            window.__xmOnRouteChange = function(route, depth) {
+                try {
+                    window.dispatchEvent(new CustomEvent('xm:route', { detail: { route: route, depth: depth } }));
+                } catch (e) {}
             };
         })();
     """

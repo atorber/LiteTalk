@@ -106,6 +106,15 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
             }
         }
 
+    internal suspend fun takeConferenceVideo(generation: Long, callId: String): CallNative.ConferenceVideoGrid? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val raw = CallNative.takeConferenceVideo(handle, generation, callId.toByteArray(Charsets.UTF_8))
+                if (raw == 0L) null else CallNative.ConferenceVideoGrid(raw)
+            }
+        }
+
     internal fun suspendForCallPip(generation: Long, callId: String): Boolean = lifetime.read {
         if (closed.get() || handle == 0L) return@read false
         CallNative.suspendForCallPip(handle, generation, callId.toByteArray(Charsets.UTF_8))

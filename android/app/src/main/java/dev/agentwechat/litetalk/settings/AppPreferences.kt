@@ -23,9 +23,35 @@ internal enum class AppLanguage(val value: String, val title: String) {
     SYSTEM("system", "跟随系统"), ZH_HANS("zh-Hans", "简体中文"), EN("en", "English");
 }
 
+internal enum class ChatWallpaper(
+    val value: String,
+    val title: String,
+    val lightHex: Long,
+    val darkHex: Long,
+) {
+    DEFAULT("default", "默认浅灰", 0xFFEDEDEDL, 0xFF111111L),
+    MINT("mint", "青翠淡绿", 0xFFE9F4ECL, 0xFF101D15L),
+    SKY("sky", "晴空薄雾", 0xFFEBF2F9L, 0xFF101822L),
+    SAND("sand", "暖沙米色", 0xFFF5F0E6L, 0xFF1E1A14L),
+    SLATE("slate", "静谧夜空", 0xFFE6E9F0L, 0xFF13151CL);
+}
+
+internal enum class ChatBubbleStyle(
+    val value: String,
+    val title: String,
+    val cornerDp: Int,
+) {
+    CLASSIC("classic", "经典圆角", 12),
+    ROUNDED("rounded", "饱满气泡", 18),
+    COMPACT("compact", "简约方角", 6);
+}
+
 internal data class PreferenceSnapshot(
     val appearance: AppAppearance,
     val textSize: AppTextSize,
+    val wallpaper: ChatWallpaper = ChatWallpaper.DEFAULT,
+    val bubbleStyle: ChatBubbleStyle = ChatBubbleStyle.CLASSIC,
+    val floatingWindowEnabled: Boolean = true,
 )
 
 /** Non-secret display preferences. Never writes account routes or credential storage. */
@@ -33,12 +59,19 @@ internal class AppPreferences(context: Context) {
     private val storage = context.applicationContext.getSharedPreferences("app_preferences_v1", Context.MODE_PRIVATE)
 
     fun snapshot() = PreferenceSnapshot(
-        AppAppearance.entries.firstOrNull { it.value == stringValue("appearance") } ?: AppAppearance.SYSTEM,
-        AppTextSize.entries.firstOrNull { it.value == stringValue("text_size") } ?: AppTextSize.SYSTEM,
+        appearance = AppAppearance.entries.firstOrNull { it.value == stringValue("appearance") } ?: AppAppearance.SYSTEM,
+        textSize = AppTextSize.entries.firstOrNull { it.value == stringValue("text_size") } ?: AppTextSize.SYSTEM,
+        wallpaper = ChatWallpaper.entries.firstOrNull { it.value == stringValue("chat_wallpaper") } ?: ChatWallpaper.DEFAULT,
+        bubbleStyle = ChatBubbleStyle.entries.firstOrNull { it.value == stringValue("chat_bubble_style") } ?: ChatBubbleStyle.CLASSIC,
+        floatingWindowEnabled = boolValue("floating_window_enabled", true),
     )
 
     fun setAppearance(value: AppAppearance) { storage.edit().putString("appearance", value.value).apply() }
     fun setTextSize(value: AppTextSize) { storage.edit().putString("text_size", value.value).apply() }
+    fun setChatWallpaper(value: ChatWallpaper) { storage.edit().putString("chat_wallpaper", value.value).apply() }
+    fun setChatBubbleStyle(value: ChatBubbleStyle) { storage.edit().putString("chat_bubble_style", value.value).apply() }
+    fun floatingWindowEnabled(): Boolean = boolValue("floating_window_enabled", true)
+    fun setFloatingWindowEnabled(value: Boolean) { storage.edit().putBoolean("floating_window_enabled", value).apply() }
     fun alias(account: String): String = stringValue("alias.$account").orEmpty()
 
     // Older or malformed entries must not crash a screen; retain their original values.

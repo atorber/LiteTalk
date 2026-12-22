@@ -118,6 +118,16 @@ internal fun AccountConnectionScreen(
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var confirmingAction by remember { mutableStateOf<String?>(null) } // "forget" | "wechat_logout"
+    var showOnlineDevices by remember { mutableStateOf(false) }
+
+    if (showOnlineDevices && callFeature != null) {
+        OnlineDevicesScreen(
+            featureCall = callFeature,
+            onBack = { showOnlineDevices = false },
+            modifier = modifier,
+        )
+        return
+    }
 
     LaunchedEffect(account) {
         val savedRoute = runCatching { RouteStore.accepted(context).firstOrNull { it.account == account } }.getOrNull()
@@ -290,6 +300,27 @@ internal fun AccountConnectionScreen(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                    }
+                }
+            }
+
+            item {
+                PySectionHeader("多端在线设备")
+                PyGroupedCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = callFeature != null) { showOnlineDevices = true }
+                            .padding(horizontal = PyDim.pagePadding, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(PyIcons.devices, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("查看与管理在线设备", style = type.body, color = colors.primaryText)
+                            Text("支持远程锁定、手机通知静音及强制下线其他终端", style = type.caption, color = colors.secondaryText)
+                        }
+                        Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
                     }
                 }
             }

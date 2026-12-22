@@ -38,6 +38,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.chat.ChatMediaPreparer
+import dev.agentwechat.litetalk.chat.LocationPickerDialog
+import dev.agentwechat.litetalk.chat.PickedLocation
 import dev.agentwechat.litetalk.pyui.PyDialog
 import dev.agentwechat.litetalk.pyui.PyDialogSize
 import dev.agentwechat.litetalk.pyui.PyDim
@@ -129,6 +131,8 @@ internal fun MomentsComposerScreen(
     var content by remember { mutableStateOf("") }
     var visibility by remember { mutableStateOf(MomentVisibility.PUBLIC) }
     var locationName by remember { mutableStateOf("") }
+    var pickedLocation by remember { mutableStateOf<PickedLocation?>(null) }
+    var showLocationPicker by remember { mutableStateOf(false) }
     val imageUris = remember { mutableStateListOf<Uri>() }
     var videoUri by remember { mutableStateOf<Uri?>(null) }
     var publishing by remember { mutableStateOf(false) }
@@ -222,11 +226,33 @@ internal fun MomentsComposerScreen(
                         }
                         OutlinedTextField(
                             value = locationName,
-                            onValueChange = { locationName = it.take(64) },
+                            onValueChange = {
+                                locationName = it.take(64)
+                                pickedLocation = pickedLocation?.copy(name = locationName)
+                            },
                             label = { Text("所在位置（可选）") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            PySecondaryButton(
+                                text = if (pickedLocation != null) "修改定位坐标" else "地图选点 / 获取定位",
+                                enabled = !publishing,
+                                onClick = { showLocationPicker = true },
+                                modifier = Modifier.weight(1f),
+                            )
+                            pickedLocation?.let { loc ->
+                                Text(
+                                    text = "${String.format(java.util.Locale.US, "%.4f, %.4f", loc.latitude, loc.longitude)}",
+                                    style = type.caption,
+                                    color = colors.secondaryText,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -280,8 +306,8 @@ internal fun MomentsComposerScreen(
                                         "location",
                                         JSONObject()
                                             .put("poiName", locationName.trim())
-                                            .put("latitude", 0.0)
-                                            .put("longitude", 0.0),
+                                            .put("latitude", pickedLocation?.latitude ?: 0.0)
+                                            .put("longitude", pickedLocation?.longitude ?: 0.0),
                                     )
                                 }
 
@@ -312,6 +338,18 @@ internal fun MomentsComposerScreen(
                 Spacer(Modifier.height(24.dp))
             }
         }
+    }
+
+    if (showLocationPicker) {
+        LocationPickerDialog(
+            initialLocation = pickedLocation,
+            onDismiss = { showLocationPicker = false },
+            onConfirm = { loc ->
+                pickedLocation = loc
+                locationName = loc.name
+                showLocationPicker = false
+            },
+        )
     }
 }
 

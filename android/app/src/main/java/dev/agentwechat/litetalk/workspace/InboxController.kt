@@ -542,17 +542,107 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (targets.isEmpty()) return
         directoryLoad = scope.launch {
             try {
+                // 优先用 conversation_contacts 一次性补齐当前会话列表的联系人资料与偏好
+                runCatching {
+                    val ccReply = featureCall(
+                        request("conversation_contacts").put("peers", JSONArray(targets.take(100))),
+                    )
+                    val ccRows = ccReply.optJSONArray("conversationContacts")
+                    if (ccRows != null && ccRows.length() > 0) {
+                        val profiles = buildList {
+                            for (i in 0 until ccRows.length()) {
+                                val obj = ccRows.optJSONObject(i) ?: continue
+                                if (obj.optString("id").isNotBlank() && obj.optString("displayName").isNotBlank()) {
+                                    add(obj)
+                                }
+                            }
+                        }
+                        if (profiles.isNotEmpty()) mergeDirectoryProfiles(profiles)
+                    }
+                }
                 loadDirectoryBatches(
                     threads = targets,
                     own = saved.account,
                     call = { peers -> featureCall(request("directory_names").put("peers", JSONArray(peers))) },
                     merge = { profiles -> mergeDirectoryProfiles(profiles) },
                 )
+                // 增量同步联系人变更 (contact_changes + contact_change_lookup)
+                syncContactChanges()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 // 一批失败即停：列表保持现状，不重试。
             }
+        }
+    }
+
+    /**
+     * 增量联系人同步（`contact_changes` + `contact_change_lookup`）：
+     * 持久化 `contact_cursor`，把新增或变更的联系人资料合并进 `ContactDirectoryStore`。
+     */
+    suspend fun syncContactChanges(continuation: Boolean = false) {
+        if (disposed || !foreground || state !is InboxState.Connected) return
+        val storedCursor = workspacePreferences.readContactCursor()
+        val msgCursor = withContext(Dispatchers.IO) { store.cursor() }
+        val msgCursorArr = JSONArray().apply { msgCursor.forEach { put(it.toInt() and 0xFF) } }
+        val reply = runCatching {
+            featureCall(
+                request("contact_changes")
+                    .put("contact_cursor", storedCursor)
+                    .put("message_cursor", msgCursorArr)
+                    .put("continuation", continuation),
+            )
+        }.getOrNull() ?: return
+        if (reply.optString("kind") != "contact_changes") return
+        val changes = reply.optJSONObject("contactChanges")
+            ?: reply.optJSONObject("changes")
+            ?: reply
+        val nextCursor = changes.optString("contactCursor")
+            .ifBlank { changes.optString("contact_cursor") }
+            .ifBlank { changes.optString("cursor") }
+        if (nextCursor.isNotBlank() && nextCursor != storedCursor) {
+            workspacePreferences.writeContactCursor(nextCursor)
+        }
+        val changedPeers = linkedSetOf<String>()
+        val directProfiles = mutableListOf<JSONObject>()
+        val updatedArr = changes.optJSONArray("updated")
+            ?: changes.optJSONArray("contacts")
+            ?: changes.optJSONArray("profiles")
+            ?: JSONArray()
+        for (i in 0 until updatedArr.length()) {
+            val item = updatedArr.opt(i)
+            when (item) {
+                is JSONObject -> {
+                    val id = item.optString("id").ifBlank { item.optString("peer") }
+                    if (id.isNotBlank() && item.optString("displayName").isNotBlank()) {
+                        directProfiles.add(item)
+                    } else if (id.isNotBlank()) {
+                        changedPeers.add(id)
+                    }
+                }
+                is String -> if (item.isNotBlank()) changedPeers.add(item)
+            }
+        }
+        val peersArr = changes.optJSONArray("peers") ?: changes.optJSONArray("changedPeers")
+        if (peersArr != null) {
+            for (i in 0 until peersArr.length()) {
+                val p = peersArr.optString(i)
+                if (p.isNotBlank()) changedPeers.add(p)
+            }
+        }
+        for (peer in changedPeers.take(24)) {
+            val obs = runCatching {
+                featureCall(request("contact_change_lookup").put("peer", peer))
+            }.getOrNull() ?: continue
+            val prof = obs.optJSONObject("contact")
+                ?: obs.optJSONObject("observation")?.optJSONObject("contact")
+                ?: obs.optJSONObject("profile")
+            if (prof != null && prof.optString("id").isNotBlank() && prof.optString("displayName").isNotBlank()) {
+                directProfiles.add(prof)
+            }
+        }
+        if (directProfiles.isNotEmpty()) {
+            mergeDirectoryProfiles(directProfiles)
         }
     }
 
@@ -866,6 +956,13 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         return session.takeCallVideo(lease, callId)
     }
 
+    internal suspend fun takeConferenceVideo(callId: String): CallNative.ConferenceVideoGrid? {
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (lease == 0L) return null
+        return session.takeConferenceVideo(lease, callId)
+    }
+
     internal fun suspendForCallPip(callId: String): Boolean {
         val session = owner ?: return false
         val lease = nativeGeneration
@@ -1131,8 +1228,12 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         }
     }
 
-    /** 保存或编辑云笔记（Batch 3，`xm_session_favorite_upload`）。 */
-    suspend fun uploadFavoriteNote(plan: JSONObject, operation: String): JSONObject {
+    /** 保存或编辑云笔记（支持纯文本与图片/视频/文件/语音富媒体附件，`xm_session_favorite_upload`）。 */
+    suspend fun uploadFavoriteNote(
+        plan: JSONObject,
+        operation: String,
+        stagedFiles: List<File> = emptyList(),
+    ): JSONObject {
         val session = owner ?: error("连接尚未就绪")
         val lease = nativeGeneration
         check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
@@ -1141,8 +1242,25 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             .put("generation", lease)
             .put("operation", operation)
             .put("plan", plan)
-        return MediaNative.Transfer().use { token ->
-            wire.withLock { session.favoriteUpload(control, null, token) }
+        val pfds = mutableListOf<android.os.ParcelFileDescriptor>()
+        return try {
+            val fds = if (stagedFiles.isEmpty()) {
+                null
+            } else {
+                IntArray(stagedFiles.size) { idx ->
+                    val pfd = android.os.ParcelFileDescriptor.open(
+                        stagedFiles[idx],
+                        android.os.ParcelFileDescriptor.MODE_READ_ONLY,
+                    )
+                    pfds.add(pfd)
+                    pfd.fd
+                }
+            }
+            MediaNative.Transfer().use { token ->
+                wire.withLock { session.favoriteUpload(control, fds, token) }
+            }
+        } finally {
+            pfds.forEach { runCatching { it.close() } }
         }
     }
 
@@ -1220,6 +1338,61 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             control = control,
             kind = MediaNative.FAVORITE,
             cacheCategory = "favorites",
+            cacheKey = cacheKey,
+        )?.first
+    }
+
+    /** 拉取视频号封面像素字节（`channels_cover` 动作）。 */
+    suspend fun fetchChannelsCover(
+        threadId: String,
+        serverId: String,
+        packetBase64: String,
+    ): ByteArray? {
+        if (threadId.isBlank() || serverId.isBlank() || packetBase64.isBlank()) return null
+        val reply = runCatching {
+            featureCall(
+                JSONObject()
+                    .put("action", "channels_cover")
+                    .put(
+                        "media",
+                        JSONObject()
+                            .put("thread", threadId)
+                            .put("server_id", serverId)
+                            .put("packet", packetBase64),
+                    ),
+            )
+        }.getOrNull() ?: return null
+        val pixels = reply.optJSONObject("channelsCover")?.optString("pixels").orEmpty()
+        if (pixels.isBlank()) return null
+        return runCatching { Base64.decode(pixels, Base64.DEFAULT) }.getOrNull()
+    }
+
+    /** 下载视频号媒体文件到本地账号隔离缓存（`xm_session_fetch_channels_into`）。 */
+    suspend fun fetchChannelsMedia(
+        threadId: String,
+        serverId: String,
+        packetBase64: String,
+    ): File? {
+        if (threadId.isBlank() || serverId.isBlank() || packetBase64.isBlank()) return null
+        val cacheKey = "${threadId.hashCode()}_${serverId}"
+        val cached = withContext(Dispatchers.IO) { mediaCache.findFileWithAnyExt("channels", cacheKey) }
+        if (cached != null) return cached
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (disposed || !foreground || state !is InboxState.Connected || lease == 0L) return null
+        val control = JSONObject()
+            .put("generation", lease)
+            .put("account", saved.account)
+            .put("thread", threadId)
+            .put("server_id", serverId)
+            .put("packet", packetBase64)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        return fetchIntoAccountCache(
+            session = session,
+            control = control,
+            kind = MediaNative.CHANNELS,
+            cacheCategory = "channels",
             cacheKey = cacheKey,
         )?.first
     }

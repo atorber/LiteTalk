@@ -53,9 +53,14 @@ import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyInlineTopBar
 import dev.agentwechat.litetalk.pyui.PyLargeTitle
 import dev.agentwechat.litetalk.pyui.PyRowDivider
+import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Color
 import dev.agentwechat.litetalk.AppPrivacyHost
 import dev.agentwechat.litetalk.pyui.PySectionHeader
 import dev.agentwechat.litetalk.pyui.PySegmentedControl
+import dev.agentwechat.litetalk.pyui.PySwitch
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.workspace.RouteStore
 import dev.agentwechat.litetalk.workspace.SavedAccount
@@ -152,17 +157,25 @@ internal fun SettingsScreen(
                     modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
                 )
                 PyRowDivider()
+                val isDark = value.appearance == AppAppearance.DARK ||
+                    (value.appearance == AppAppearance.SYSTEM && isSystemInDarkTheme())
+                val previewCanvas = if (value.wallpaper == ChatWallpaper.DEFAULT) {
+                    colors.chatCanvas
+                } else {
+                    Color(if (isDark) value.wallpaper.darkHex else value.wallpaper.lightHex)
+                }
+                val bubbleCorner = value.bubbleStyle.cornerDp.dp
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(colors.chatCanvas)
+                        .background(previewCanvas)
                         .padding(horizontal = PyDim.pagePadding, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.Start)
-                            .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 14.dp, bottomEnd = 14.dp, bottomStart = 14.dp))
+                            .clip(RoundedCornerShape(topStart = 4.dp, topEnd = bubbleCorner, bottomEnd = bubbleCorner, bottomStart = bubbleCorner))
                             .background(colors.incomingBubble)
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
@@ -171,12 +184,77 @@ internal fun SettingsScreen(
                     Box(
                         modifier = Modifier
                             .align(Alignment.End)
-                            .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 4.dp, bottomEnd = 14.dp, bottomStart = 14.dp))
+                            .clip(RoundedCornerShape(topStart = bubbleCorner, topEnd = 4.dp, bottomEnd = bubbleCorner, bottomStart = bubbleCorner))
                             .background(colors.outgoingBubble)
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text("好呀，到时候见！", style = type.body, color = colors.onOutgoingBubble)
                     }
+                }
+            }
+            SettingsSection("聊天壁纸与气泡样式", footer = "壁纸与气泡圆角实时应用于所有单聊和群聊页面。") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PyDim.pagePadding, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    ChatWallpaper.entries.forEach { preset ->
+                        val selected = value.wallpaper == preset
+                        val swatchColor = Color(if (isDark) preset.darkHex else preset.lightHex)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.clickable { preferences.setChatWallpaper(preset) },
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(swatchColor)
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) colors.accent else colors.separator,
+                                        shape = CircleShape,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (selected) {
+                                    Icon(PyIcons.check, contentDescription = preset.title, tint = colors.accent, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                            Text(
+                                text = preset.title.take(4),
+                                style = type.caption2,
+                                color = if (selected) colors.accent else colors.secondaryText,
+                            )
+                        }
+                    }
+                }
+                PyRowDivider()
+                PySegmentedControl(
+                    options = ChatBubbleStyle.entries.map { it.title },
+                    selectedIndex = ChatBubbleStyle.entries.indexOf(value.bubbleStyle).coerceAtLeast(0),
+                    onSelect = { preferences.setChatBubbleStyle(ChatBubbleStyle.entries[it]) },
+                    modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
+                )
+                PyRowDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { preferences.setFloatingWindowEnabled(!value.floatingWindowEnabled) }
+                        .padding(horizontal = PyDim.pagePadding, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("多任务全局浮窗", style = type.body, color = colors.primaryText)
+                        Text("浏览网页、小程序或文章时可最小化为悬浮胶囊快速切回", style = type.caption, color = colors.secondaryText)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    PySwitch(
+                        checked = value.floatingWindowEnabled,
+                        onCheckedChange = { preferences.setFloatingWindowEnabled(it) },
+                    )
                 }
             }
             SettingsSection("账号与授权", footer = "本机保存状态不代表账号当前在线。可在账号连接页面查看连接结果。") {

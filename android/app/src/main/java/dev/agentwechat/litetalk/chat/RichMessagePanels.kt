@@ -1,7 +1,11 @@
 package dev.agentwechat.litetalk.chat
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
+import dev.agentwechat.litetalk.discover.decodeQrFromBitmap
+import dev.agentwechat.litetalk.native.MediaReader
+import java.io.ByteArrayOutputStream
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -319,11 +323,13 @@ internal fun ForwardedRecordDialog(
 }
 
 /**
- * 消息翻译 / 语音转文字面板：通过 `mobile_feature` 调用 Rust `translate_text` / `voice_transcribe`。
+ * 消息翻译 / 语音转文字 / 图片文字识别(OCR)面板：
+ * 通过 `mobile_feature` 调用 Rust `translate_text` / `voice_transcribe` / `ocr_image`，
+ * 图片 OCR 同时内置本地 ZXing 码文识别兜底。
  */
 @Composable
 internal fun MessageTranslateOcrDialog(
-    mode: String, // "translate" | "voice_to_text"
+    mode: String, // "translate" | "voice_to_text" | "image_ocr"
     sourceText: String,
     threadID: String,
     serverID: String?,
@@ -331,6 +337,7 @@ internal fun MessageTranslateOcrDialog(
     onDismiss: () -> Unit,
     voiceRow: ChatRow? = null,
     ownAccount: String = "",
+    readMedia: (suspend (ChatRow) -> MediaReader.Result)? = null,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -340,10 +347,87 @@ internal fun MessageTranslateOcrDialog(
     var errorText by remember { mutableStateOf<String?>(null) }
 
     val isVoice = mode == "voice_to_text"
+    val isOcr = mode == "image_ocr"
 
     LaunchedEffect(mode, sourceText, serverID) {
         loading = true
         errorText = null
+        if (isOcr) {
+            val row = voiceRow
+            val reader = readMedia
+            if (row == null || reader == null) {
+                errorText = "图片会话未就绪，无法读取图片进行识别。"
+                loading = false
+                return@LaunchedEffect
+            }
+            val (jpegB64, localQr) = runCatching {
+                reader(row).use { media ->
+                    val bmp = (media as? MediaReader.Image)?.bitmap ?: return@use null to null
+                    val qr = withContext(Dispatchers.Default) { decodeQrFromBitmap(bmp) }
+                    val b64 = withContext(Dispatchers.Default) {
+                        val out = ByteArrayOutputStream()
+                        if (bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)) {
+                            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                        } else null
+                    }
+                    b64 to qr
+                }
+            }.getOrDefault(null to null)
+
+            if (jpegB64 == null) {
+                errorText = "图片读取失败，请稍后重试。"
+                loading = false
+                return@LaunchedEffect
+            }
+
+            val remoteOcr = runCatching {
+                callFeature(
+                    JSONObject()
+                        .put("action", "mobile_feature")
+                        .put("feature", "ocr_image")
+                        .put(
+                            "params",
+                            JSONObject()
+                                .put("image_base64", jpegB64)
+                                .put("thread", threadID)
+                                .put("server_id", serverID.orEmpty()),
+                        ),
+                )
+            }.getOrNull()
+
+            val inner = remoteOcr?.optJSONObject("result") ?: remoteOcr?.optJSONObject("data") ?: remoteOcr
+            val lines = buildList {
+                val direct = inner?.optString("text")
+                    ?.ifBlank { inner.optString("ocrText") }
+                    ?.ifBlank { inner.optString("recognizedText") }
+                    .orEmpty()
+                if (direct.isNotBlank()) add(direct)
+                val blocks = inner?.optJSONArray("lines") ?: inner?.optJSONArray("blocks")
+                if (blocks != null) {
+                    for (i in 0 until blocks.length()) {
+                        val item = blocks.opt(i)
+                        val line = when (item) {
+                            is String -> item
+                            is JSONObject -> item.optString("text")
+                            else -> ""
+                        }
+                        if (line.isNotBlank()) add(line)
+                    }
+                }
+                if (!localQr.isNullOrBlank()) {
+                    add("【二维码/条码内容】\n$localQr")
+                }
+            }.distinct()
+
+            if (lines.isNotEmpty()) {
+                resultText = lines.joinToString("\n\n")
+            } else {
+                errorText = "未在图片中识别到文字或二维码内容。"
+            }
+            loading = false
+            return@LaunchedEffect
+        }
+
         val isRoom = threadID.endsWith("@chatroom") || threadID.endsWith("@im.chatroom")
         val feature: String
         val params: JSONObject
@@ -410,7 +494,11 @@ internal fun MessageTranslateOcrDialog(
 
     PyDialog(
         onDismiss = onDismiss,
-        title = if (isVoice) "语音转文字" else "消息翻译",
+        title = when {
+            isVoice -> "语音转文字"
+            isOcr -> "提取图中文字 (OCR)"
+            else -> "消息翻译"
+        },
         size = PyDialogSize.Md,
         actions = {
             if (!resultText.isNullOrBlank()) {
@@ -424,7 +512,7 @@ internal fun MessageTranslateOcrDialog(
             TextButton(onClick = onDismiss) { Text("关闭") }
         },
     ) {
-        if (sourceText.isNotBlank() && !isVoice) {
+        if (sourceText.isNotBlank() && !isVoice && !isOcr) {
             Text("原文", style = type.caption, color = colors.secondaryText)
             Spacer(Modifier.height(4.dp))
             Text(sourceText, style = type.subheadline, color = colors.secondaryText)
@@ -437,7 +525,11 @@ internal fun MessageTranslateOcrDialog(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     Text(
-                        if (isVoice) "正在转换语音文字…" else "正在翻译…",
+                        when {
+                            isVoice -> "正在转换语音文字…"
+                            isOcr -> "正在识别图片文字与二维码…"
+                            else -> "正在翻译…"
+                        },
                         style = type.footnote,
                         color = colors.secondaryText,
                     )

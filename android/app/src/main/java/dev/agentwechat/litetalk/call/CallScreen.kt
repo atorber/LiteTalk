@@ -8,6 +8,7 @@ import android.view.SurfaceView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +23,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -159,18 +162,28 @@ private fun FullScreenCallView(
                 }
             }
             Text(
-                text = if (active.isVideo) "视频通话" else "语音通话",
+                text = when {
+                    active.isConference && active.isVideo -> "群视频会议"
+                    active.isConference -> "群语音会议"
+                    active.isVideo -> "视频通话"
+                    else -> "语音通话"
+                },
                 style = PyTheme.type.footnote,
                 color = Color.White.copy(alpha = 0.85f),
             )
-            if (active.isVideo && active.isCameraEnabled) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SmallGlassAction(
-                    icon = PyIcons.cameraSwitch,
-                    contentDescription = "切换摄像头",
-                    onClick = { controller.switchCamera() },
+                    icon = PyIcons.info,
+                    contentDescription = "通话诊断",
+                    onClick = { controller.queryCallDiagnostics() },
                 )
-            } else {
-                Spacer(modifier = Modifier.size(38.dp))
+                if (active.isVideo && active.isCameraEnabled) {
+                    SmallGlassAction(
+                        icon = PyIcons.cameraSwitch,
+                        contentDescription = "切换摄像头",
+                        onClick = { controller.switchCamera() },
+                    )
+                }
             }
         }
 
@@ -241,6 +254,14 @@ private fun FullScreenCallView(
                         color = Color(0xFFFFB74D),
                     )
                 }
+                if (!active.diagnosticsSummary.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = active.diagnosticsSummary,
+                        style = PyTheme.type.caption,
+                        color = Color(0xFF90CAF9),
+                    )
+                }
             }
         } else {
             // Subtle floating name + duration over active video
@@ -260,6 +281,13 @@ private fun FullScreenCallView(
                     style = PyTheme.type.footnote,
                     color = Color.White.copy(alpha = 0.85f),
                 )
+                if (!active.diagnosticsSummary.isNullOrBlank()) {
+                    Text(
+                        text = active.diagnosticsSummary,
+                        style = PyTheme.type.caption,
+                        color = Color(0xFF90CAF9),
+                    )
+                }
             }
         }
 
@@ -272,6 +300,60 @@ private fun FullScreenCallView(
                 .padding(horizontal = 24.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            if (active.isConference && active.participants.isNotEmpty() && active.phase != CallPhase.Ended) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(active.participants, key = { "${it.ticket}:${it.identity}" }) { participant ->
+                        val watching = participant.ticket > 0 && active.watchingTicket == participant.ticket
+                        Column(
+                            modifier = Modifier
+                                .width(72.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (watching) Color(0xFF07C160).copy(alpha = 0.35f)
+                                    else Color.White.copy(alpha = 0.14f),
+                                )
+                                .border(
+                                    width = if (watching) 1.5.dp else 0.5.dp,
+                                    color = if (watching) Color(0xFF07C160) else Color.White.copy(alpha = 0.2f),
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                .clickable(enabled = participant.ticket > 0) {
+                                    controller.selectConferenceWatchTarget(participant.ticket)
+                                }
+                                .padding(vertical = 8.dp, horizontal = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.22f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = participant.displayName.take(1).uppercase(),
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = participant.displayName,
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
             when (active.phase) {
                 CallPhase.Incoming -> {
                     Row(

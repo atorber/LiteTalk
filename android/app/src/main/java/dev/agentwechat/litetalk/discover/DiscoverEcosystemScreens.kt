@@ -1,15 +1,25 @@
 package dev.agentwechat.litetalk.discover
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.AudioAttributes
-import android.media.MediaPlayer
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.location.LocationManager
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import android.widget.MediaController
 import android.widget.VideoView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +43,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,9 +55,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.URL
+import kotlin.math.sqrt
 import dev.agentwechat.litetalk.miniprogram.MiniProgramDirectoryScreen
 import dev.agentwechat.litetalk.miniprogram.MiniProgramLaunchParams
 import dev.agentwechat.litetalk.pyui.PyAvatar
@@ -62,6 +82,8 @@ import dev.agentwechat.litetalk.pyui.PySearchField
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PySectionHeader
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.settings.OnlineDevicesScreen
+import dev.agentwechat.litetalk.settings.OwnProfileEditDialog
 import dev.agentwechat.litetalk.webview.OfficialAccountsScreen
 import dev.agentwechat.litetalk.webview.WeChatWebScene
 import kotlinx.coroutines.launch
@@ -84,6 +106,7 @@ private enum class MeSubRoute {
     TextStatus,
     WeRun,
     CardPack,
+    OnlineDevices,
     Favorites,
     Settings,
 }
@@ -111,8 +134,11 @@ internal fun DiscoverTabScreen(
     onOpenWebUrl: (url: String, title: String?, scene: WeChatWebScene) -> Unit,
     onLaunchMiniProgram: (MiniProgramLaunchParams) -> Unit,
     onOpenMigration: () -> Unit,
+    onOpenScanner: () -> Unit = {},
 ) {
     var route by remember { mutableStateOf(DiscoverSubRoute.Hub) }
+    var showNearbyDialog by remember { mutableStateOf(false) }
+    var showShakeDialog by remember { mutableStateOf(false) }
 
     when (route) {
         DiscoverSubRoute.Hub -> {
@@ -141,6 +167,14 @@ internal fun DiscoverTabScreen(
                     }
                     item {
                         PyGroupedCard {
+                            HubEntryRow(
+                                icon = PyIcons.qrScanner,
+                                tint = colors.tintBlue,
+                                title = "扫一扫",
+                                subtitle = "实时相机扫码、相册识码与链接解析",
+                                onClick = onOpenScanner,
+                            )
+                            PyRowDivider()
                             HubEntryRow(
                                 icon = PyIcons.finder,
                                 tint = colors.tintOrange,
@@ -196,6 +230,25 @@ internal fun DiscoverTabScreen(
                     item {
                         PyGroupedCard {
                             HubEntryRow(
+                                icon = PyIcons.location,
+                                tint = colors.tintBlue,
+                                title = "附近的人",
+                                subtitle = "基于定位查看附近动态与朋友",
+                                onClick = { showNearbyDialog = true },
+                            )
+                            PyRowDivider()
+                            HubEntryRow(
+                                icon = PyIcons.radar,
+                                tint = colors.tintTeal,
+                                title = "摇一摇",
+                                subtitle = "晃动手机匹配同刻在线用户",
+                                onClick = { showShakeDialog = true },
+                            )
+                        }
+                    }
+                    item {
+                        PyGroupedCard {
+                            HubEntryRow(
                                 icon = PyIcons.migration,
                                 tint = colors.tintBlue,
                                 title = "从手机导入聊天记录",
@@ -245,6 +298,191 @@ internal fun DiscoverTabScreen(
             onBack = { route = DiscoverSubRoute.Hub },
         )
     }
+
+    if (showNearbyDialog) {
+        NearbyPeopleDialog(
+            featureCall = featureCall,
+            onDismiss = { showNearbyDialog = false },
+        )
+    }
+    if (showShakeDialog) {
+        ShakeDiscoverDialog(
+            featureCall = featureCall,
+            onDismiss = { showShakeDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun NearbyPeopleDialog(
+    featureCall: suspend (JSONObject) -> JSONObject,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    var loading by remember { mutableStateOf(false) }
+    var coordsLabel by remember { mutableStateOf("正在读取位置…") }
+    var people by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var status by remember { mutableStateOf<String?>(null) }
+
+    fun queryNearby() {
+        scope.launch {
+            loading = true
+            status = null
+            val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+            var lat = 0.0
+            var lon = 0.0
+            if (hasPerm) {
+                val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+                val loc = runCatching {
+                    lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                        ?: lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                }.getOrNull()
+                if (loc != null) {
+                    lat = loc.latitude
+                    lon = loc.longitude
+                }
+            }
+            coordsLabel = if (lat != 0.0 || lon != 0.0) {
+                String.format("当前位置：%.4f, %.4f", lat, lon)
+            } else {
+                "未授予定位权限或暂无最近坐标（使用默认区域查询）"
+            }
+            runCatching {
+                callMobileFeature(
+                    featureCall,
+                    "lbs_find_nearby",
+                    JSONObject().put("latitude", lat).put("longitude", lon),
+                )
+            }.onSuccess { reply ->
+                val data = reply.optJSONObject("data") ?: reply
+                val arr = data.optJSONArray("contacts") ?: data.optJSONArray("items") ?: JSONArray()
+                people = buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val name = obj.optString("nickname").ifBlank { obj.optString("username") }
+                        val dist = obj.optString("distance").ifBlank { obj.optString("signature") }
+                        if (name.isNotBlank()) add(name to dist)
+                    }
+                }
+                if (people.isEmpty()) status = "附近暂无公开可见的联系人"
+            }.onFailure {
+                status = it.message ?: "附近的人暂不可用"
+            }
+            loading = false
+        }
+    }
+
+    LaunchedEffect(Unit) { queryNearby() }
+
+    PyDialog(onDismiss = onDismiss, title = "附近的人", closeLabel = "关闭") {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(coordsLabel, style = type.caption, color = colors.secondaryText)
+            if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = colors.accent)
+            status?.let { Text(it, style = type.footnote, color = colors.secondaryText) }
+            people.take(8).forEachIndexed { idx, (name, detail) ->
+                if (idx > 0) PyRowDivider()
+                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                    Text(name, style = type.body, color = colors.primaryText)
+                    if (detail.isNotBlank()) {
+                        Text(detail, style = type.caption, color = colors.tertiaryText)
+                    }
+                }
+            }
+            PyPrimaryButton(text = "重新扫描附近", onClick = { queryNearby() }, modifier = Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@Composable
+private fun ShakeDiscoverDialog(
+    featureCall: suspend (JSONObject) -> JSONObject,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    var shaking by remember { mutableStateOf(false) }
+    var shakeCount by remember { mutableIntStateOf(0) }
+    var resultText by remember { mutableStateOf("晃动手机或点击下方按钮触发摇一摇") }
+
+    fun triggerShake() {
+        if (shaking) return
+        shakeCount++
+        shaking = true
+        resultText = "正在匹配同一时刻摇动手机的人…"
+        scope.launch {
+            runCatching {
+                callMobileFeature(featureCall, "shake_match", JSONObject().put("seq", shakeCount))
+            }.onSuccess { reply ->
+                val data = reply.optJSONObject("data") ?: reply
+                val name = data.optString("nickname").ifBlank { data.optString("title") }
+                resultText = if (name.isNotBlank()) {
+                    "摇到：$name"
+                } else {
+                    "本次未匹配到同一时刻摇一摇的用户，再试一次"
+                }
+            }.onFailure {
+                resultText = it.message ?: "摇一摇匹配失败"
+            }
+            shaking = false
+        }
+    }
+
+    DisposableEffect(context) {
+        val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val accel = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val listener = object : SensorEventListener {
+            private var lastShakeMs = 0L
+            override fun onSensorChanged(event: SensorEvent) {
+                val x = event.values[0]
+                val y = event.values[1]
+                val z = event.values[2]
+                val gForce = sqrt((x * x + y * y + z * z).toDouble()) / SensorManager.GRAVITY_EARTH
+                val now = System.currentTimeMillis()
+                if (gForce > 2.2 && now - lastShakeMs > 1500L) {
+                    lastShakeMs = now
+                    triggerShake()
+                }
+            }
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+        if (accel != null) {
+            sm.registerListener(listener, accel, SensorManager.SENSOR_DELAY_UI)
+        }
+        onDispose {
+            sm?.unregisterListener(listener)
+        }
+    }
+
+    PyDialog(onDismiss = onDismiss, title = "摇一摇", closeLabel = "关闭") {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                imageVector = PyIcons.radar,
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(48.dp),
+            )
+            Text(resultText, style = type.footnote, color = colors.secondaryText)
+            if (shaking) CircularProgressIndicator(color = colors.accent, modifier = Modifier.size(28.dp))
+            PyPrimaryButton(
+                text = if (shaking) "匹配中…" else "立即摇一摇",
+                onClick = { triggerShake() },
+                enabled = !shaking,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
 }
 
 /**
@@ -267,14 +505,25 @@ internal fun MeTabScreen(
     var profileNickname by remember(accountId) { mutableStateOf(accountDisplayName) }
     var profileAlias by remember(accountId) { mutableStateOf(accountId) }
     var profileSignature by remember(accountId) { mutableStateOf("") }
+    var showEditProfileDialog by remember { mutableStateOf(false) }
     var showQrDialog by remember { mutableStateOf(false) }
     var qrImageBase64 by remember { mutableStateOf<String?>(null) }
     var qrLoading by remember { mutableStateOf(false) }
     var qrError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(accountId) {
+        runCatching {
+            val nickReply = featureCall(JSONObject().put("action", "own_account_nickname"))
+            val exactNick = nickReply.optString("nickname")
+                .ifBlank { nickReply.optJSONObject("account")?.optString("nickname").orEmpty() }
+            if (exactNick.isNotBlank()) profileNickname = exactNick
+        }
         val reply = runCatching { callMobileFeature(featureCall, "get_own_profile") }.getOrNull()
-        val data = reply?.optJSONObject("data") ?: reply?.optJSONObject("profile") ?: reply
+        val data = reply?.optJSONObject("ownProfile")
+            ?: reply?.optJSONObject("data")?.optJSONObject("ownProfile")
+            ?: reply?.optJSONObject("data")
+            ?: reply?.optJSONObject("profile")
+            ?: reply
         if (data != null) {
             val nick = data.optString("nickname").ifBlank { data.optString("nickName") }
             if (nick.isNotBlank()) profileNickname = nick
@@ -366,10 +615,20 @@ internal fun MeTabScreen(
                                     }
                                 }
                                 Icon(
+                                    imageVector = PyIcons.edit,
+                                    contentDescription = "编辑资料",
+                                    tint = colors.accent,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clickable { showEditProfileDialog = true },
+                                )
+                                Icon(
                                     imageVector = PyIcons.qrCode,
                                     contentDescription = "我的二维码",
                                     tint = colors.secondaryText,
-                                    modifier = Modifier.size(22.dp),
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clickable { loadQrCode() },
                                 )
                             }
                             PyRowDivider()
@@ -379,6 +638,14 @@ internal fun MeTabScreen(
                                 title = "微信状态",
                                 subtitle = "发布当前状态与历史记录",
                                 onClick = { route = MeSubRoute.TextStatus },
+                            )
+                            PyRowDivider()
+                            HubEntryRow(
+                                icon = PyIcons.devices,
+                                tint = colors.tintBlue,
+                                title = "多端在线设备",
+                                subtitle = "查看已登录桌面端/平板、锁定或远程下线",
+                                onClick = { route = MeSubRoute.OnlineDevices },
                             )
                         }
                     }
@@ -454,6 +721,10 @@ internal fun MeTabScreen(
             featureCall = featureCall,
             onBack = { route = MeSubRoute.Hub },
         )
+        MeSubRoute.OnlineDevices -> OnlineDevicesScreen(
+            featureCall = featureCall,
+            onBack = { route = MeSubRoute.Hub },
+        )
         MeSubRoute.Favorites -> {
             Column(modifier = Modifier.fillMaxSize().background(PyTheme.colors.groupedBackground)) {
                 PyInlineTopBar(title = "收藏", onBack = { route = MeSubRoute.Hub })
@@ -470,6 +741,21 @@ internal fun MeTabScreen(
                 }
             }
         }
+    }
+
+    if (showEditProfileDialog) {
+        OwnProfileEditDialog(
+            accountId = accountId,
+            initialNickname = profileNickname,
+            initialSignature = profileSignature,
+            featureCall = featureCall,
+            onSaved = { newNick, newSig ->
+                profileNickname = newNick
+                profileSignature = newSig
+                showEditProfileDialog = false
+            },
+            onDismiss = { showEditProfileDialog = false },
+        )
     }
 
     if (showQrDialog) {
@@ -586,6 +872,7 @@ private data class FinderFeedItem(
     val author: String,
     val title: String,
     val videoUrl: String,
+    val coverUrl: String,
     val likeCount: Int,
 )
 
@@ -654,12 +941,51 @@ internal fun FinderScreen(
             Text(it, style = type.footnote, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp))
         }
 
+        var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+        var isPaused by remember { mutableStateOf(false) }
+        var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+        var seekHudText by remember { mutableStateOf<String?>(null) }
+
         if (playingItem != null && playingItem!!.videoUrl.isNotBlank()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(220.dp)
-                    .background(Color.Black),
+                    .height(230.dp)
+                    .background(Color.Black)
+                    .pointerInput(playingItem?.id) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                val vv = videoViewRef ?: return@detectTapGestures
+                                if (vv.isPlaying) {
+                                    vv.pause()
+                                    isPaused = true
+                                } else {
+                                    vv.start()
+                                    isPaused = false
+                                }
+                            },
+                        )
+                    }
+                    .pointerInput(playingItem?.id) {
+                        var deltaMs = 0
+                        detectHorizontalDragGestures(
+                            onDragStart = { deltaMs = 0 },
+                            onHorizontalDrag = { _, dragAmount ->
+                                deltaMs += (dragAmount * 120).toInt()
+                                val sec = deltaMs / 1000
+                                seekHudText = if (sec >= 0) "快进 +${sec}s" else "快退 ${sec}s"
+                            },
+                            onDragEnd = {
+                                val vv = videoViewRef
+                                if (vv != null && deltaMs != 0) {
+                                    val target = (vv.currentPosition + deltaMs).coerceAtLeast(0)
+                                    runCatching { vv.seekTo(target) }
+                                }
+                                seekHudText = null
+                            },
+                            onDragCancel = { seekHudText = null },
+                        )
+                    },
             ) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -667,17 +993,69 @@ internal fun FinderScreen(
                         VideoView(ctx).apply {
                             setMediaController(MediaController(ctx).also { it.setAnchorView(this) })
                             setVideoURI(Uri.parse(playingItem!!.videoUrl))
-                            setOnPreparedListener { start() }
+                            setOnPreparedListener { mp ->
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                    runCatching {
+                                        mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed)
+                                    }
+                                }
+                                isPaused = false
+                                start()
+                            }
+                            videoViewRef = this
                         }
                     },
                     update = { vv ->
+                        videoViewRef = vv
                         val url = playingItem?.videoUrl ?: return@AndroidView
                         if (vv.tag != url) {
                             vv.tag = url
                             vv.setVideoURI(Uri.parse(url))
+                            isPaused = false
                             vv.start()
                         }
                     },
+                )
+                if (isPaused) {
+                    Icon(
+                        imageVector = PyIcons.play,
+                        contentDescription = "已暂停",
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(52.dp),
+                    )
+                }
+                seekHudText?.let { hud ->
+                    Text(
+                        text = hud,
+                        style = type.headline,
+                        color = Color.White,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.65f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+                Text(
+                    text = "${playbackSpeed}x",
+                    style = type.caption,
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .clickable {
+                            playbackSpeed = when (playbackSpeed) {
+                                1.0f -> 1.5f
+                                1.5f -> 2.0f
+                                else -> 1.0f
+                            }
+                            feedback = "已切换倍速：${playbackSpeed}x（双击暂停/播放，左右滑快进退）"
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             }
         }
@@ -776,8 +1154,9 @@ private fun parseFinderItems(reply: JSONObject): List<FinderFeedItem> {
             val author = obj.optString("nickname").ifBlank { obj.optString("author") }
             val title = obj.optString("description").ifBlank { obj.optString("title") }
             val videoUrl = obj.optString("videoUrl").ifBlank { obj.optString("url") }
+            val coverUrl = obj.optString("coverUrl").ifBlank { obj.optString("thumbUrl") }
             val likes = obj.optInt("likeCount", 0)
-            add(FinderFeedItem(id = id, author = author, title = title, videoUrl = videoUrl, likeCount = likes))
+            add(FinderFeedItem(id = id, author = author, title = title, videoUrl = videoUrl, coverUrl = coverUrl, likeCount = likes))
         }
     }
 }
@@ -798,6 +1177,7 @@ internal fun TingScreen(
     featureCall: suspend (JSONObject) -> JSONObject,
     onBack: () -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -805,53 +1185,27 @@ internal fun TingScreen(
     var query by remember { mutableStateOf("") }
     var tracks by remember { mutableStateOf<List<TingTrackItem>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
-    var nowPlaying by remember { mutableStateOf<TingTrackItem?>(null) }
-    var isPlaying by remember { mutableStateOf(false) }
-    var playerError by remember { mutableStateOf<String?>(null) }
-    val playerRef = remember { mutableStateOf<MediaPlayer?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching { playerRef.value?.release() }
-            playerRef.value = null
-        }
-    }
+    var localError by remember { mutableStateOf<String?>(null) }
 
     fun playTrack(track: TingTrackItem) {
         if (track.streamUrl.isBlank()) {
-            playerError = "当前条目无可用音频流"
+            localError = "当前条目无可用音频流"
             return
         }
-        playerError = null
-        runCatching { playerRef.value?.release() }
-        val mp = MediaPlayer().apply {
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .build(),
-            )
-            setDataSource(track.streamUrl)
-            setOnPreparedListener {
-                start()
-                isPlaying = true
-            }
-            setOnCompletionListener { isPlaying = false }
-            setOnErrorListener { _, _, _ ->
-                isPlaying = false
-                playerError = "音频播放失败"
-                true
-            }
-            prepareAsync()
-        }
-        playerRef.value = mp
-        nowPlaying = track
+        localError = null
+        TingPlaybackService.play(
+            context = context,
+            trackId = track.id,
+            title = track.title.ifBlank { "听一听" },
+            author = track.author.ifBlank { "小而美音频" },
+            url = track.streamUrl,
+        )
     }
 
     fun loadTracks(search: String = "") {
         scope.launch {
             loading = true
-            playerError = null
+            localError = null
             val params = JSONObject().apply {
                 if (search.isBlank()) {
                     put("op", "discover")
@@ -878,12 +1232,17 @@ internal fun TingScreen(
                         }
                     }
                 }
-                .onFailure { playerError = it.message }
+                .onFailure { localError = it.message }
             loading = false
         }
     }
 
     LaunchedEffect(Unit) { loadTracks() }
+
+    val activeTitle = TingPlaybackState.title
+    val activeAuthor = TingPlaybackState.author
+    val isPlaying = TingPlaybackState.isPlaying
+    val displayError = localError ?: TingPlaybackState.error
 
     Column(
         modifier = Modifier
@@ -901,20 +1260,26 @@ internal fun TingScreen(
             )
         }
         if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = colors.accent)
-        playerError?.let {
+        displayError?.let {
             Text(it, style = type.footnote, color = colors.destructive, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp))
         }
 
-        nowPlaying?.let { track ->
+        if (activeTitle.isNotBlank()) {
             PyGroupedCard(modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(track.title.ifBlank { "正在播放" }, style = type.headline, color = colors.primaryText, maxLines = 1)
-                        Text(track.author.ifBlank { "听一听" }, style = type.caption, color = colors.secondaryText, maxLines = 1)
+                        Text(activeTitle, style = type.headline, color = colors.primaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            text = "${activeAuthor.ifBlank { "听一听" }} · 后台播放中",
+                            style = type.caption,
+                            color = colors.secondaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     Icon(
                         imageVector = if (isPlaying) PyIcons.pause else PyIcons.play,
@@ -922,16 +1287,15 @@ internal fun TingScreen(
                         tint = colors.accent,
                         modifier = Modifier
                             .size(28.dp)
-                            .clickable {
-                                val mp = playerRef.value ?: return@clickable
-                                if (mp.isPlaying) {
-                                    mp.pause()
-                                    isPlaying = false
-                                } else {
-                                    mp.start()
-                                    isPlaying = true
-                                }
-                            },
+                            .clickable { TingPlaybackService.toggle(context) },
+                    )
+                    Icon(
+                        imageVector = PyIcons.close,
+                        contentDescription = "停止后台播放",
+                        tint = colors.tertiaryText,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clickable { TingPlaybackService.stop(context) },
                     )
                 }
             }

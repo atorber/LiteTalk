@@ -1,13 +1,19 @@
 package dev.agentwechat.litetalk.miniprogram
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.ui.graphics.Color
+import org.json.JSONArray
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -107,7 +113,46 @@ internal fun MiniProgramDirectoryScreen(
                 if (reply.optString("kind") == "problem") {
                     errorMessage = reply.optString("code", "加载失败")
                 } else {
-                    recentItems = MiniProgramRuntime.parseUsageList(reply)
+                    val baseItems = MiniProgramRuntime.parseUsageList(reply)
+                    recentItems = baseItems
+                    if (baseItems.isNotEmpty()) {
+                        val batchReq = JSONArray()
+                        baseItems.take(20).forEach { entry ->
+                            batchReq.put(
+                                JSONObject().apply {
+                                    if (entry.appId.isNotBlank()) put("app_id", entry.appId)
+                                    if (entry.username.isNotBlank()) put("username", entry.username)
+                                },
+                            )
+                        }
+                        runCatching {
+                            featureCall(
+                                JSONObject().apply {
+                                    put("action", "miniprogram_attr_batch")
+                                    put("items", batchReq)
+                                    put("cache_dir", cacheDir)
+                                },
+                            )
+                        }.onSuccess { attrReply ->
+                            val attrMap = MiniProgramRuntime.parseAttrBatch(attrReply)
+                            if (attrMap.isNotEmpty()) {
+                                recentItems = baseItems.map { item ->
+                                    val hydrated = attrMap[item.appId] ?: attrMap[item.username]
+                                    if (hydrated != null) {
+                                        item.copy(
+                                            appId = hydrated.appId.ifBlank { item.appId },
+                                            username = hydrated.username.ifBlank { item.username },
+                                            nickname = hydrated.nickname.ifBlank { item.nickname },
+                                            description = hydrated.description.ifBlank { item.description },
+                                            iconUrl = hydrated.iconUrl.ifBlank { item.iconUrl },
+                                        )
+                                    } else {
+                                        item
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }.onFailure {
                 errorMessage = it.message ?: "无法获取最近使用的小程序"
@@ -150,14 +195,29 @@ internal fun MiniProgramDirectoryScreen(
         val raw = manualInput.trim()
         if (raw.isEmpty()) return
         val isUsername = raw.startsWith("gh_") || raw.endsWith("@app")
-        onLaunch(
-            MiniProgramLaunchParams(
-                appId = if (isUsername) "" else raw,
-                username = if (isUsername) raw else null,
-                title = raw,
-                scene = 1001,
-            ),
-        )
+        scope.launch {
+            loading = true
+            val resolved = runCatching {
+                featureCall(
+                    JSONObject().apply {
+                        put("action", "miniprogram_attr_lookup")
+                        if (isUsername) put("username", raw) else put("app_id", raw)
+                        put("cache_dir", cacheDir)
+                    },
+                )
+            }.getOrNull()?.let { MiniProgramRuntime.parseAttrLookup(it) }
+            loading = false
+            onLaunch(
+                MiniProgramLaunchParams(
+                    appId = resolved?.appId?.ifBlank { if (isUsername) "" else raw } ?: if (isUsername) "" else raw,
+                    username = resolved?.username?.ifBlank { if (isUsername) raw else null } ?: if (isUsername) raw else null,
+                    title = resolved?.nickname?.ifBlank { raw } ?: raw,
+                    description = resolved?.description?.ifBlank { null },
+                    iconUrl = resolved?.iconUrl?.ifBlank { null },
+                    scene = 1001,
+                ),
+            )
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -401,8 +461,17 @@ internal fun MiniProgramHostScreen(
     var errorMessage by remember(params) { mutableStateOf<String?>(null) }
     var relaunchNonce by remember(params) { mutableStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var dynamicTitle by remember(params) { mutableStateOf<String?>(null) }
+    var pageStack by remember(params) { mutableStateOf<List<String>>(emptyList()) }
+    var toastText by remember(params) { mutableStateOf<String?>(null) }
 
     val cacheDir = remember(context) { MiniProgramRuntime.cacheDirPath(context) }
+    val mpStoragePrefs = remember(context, params.appId) {
+        context.applicationContext.getSharedPreferences(
+            "mp_storage_${params.appId.ifBlank { params.username ?: "default" }.hashCode()}",
+            Context.MODE_PRIVATE,
+        )
+    }
 
     LaunchedEffect(params, relaunchNonce) {
         session = null
@@ -458,6 +527,15 @@ internal fun MiniProgramHostScreen(
         }
         launchProgress = 1f
         session = launched
+        dynamicTitle = launched.title
+        pageStack = listOf(params.pagePath?.takeIf { it.isNotBlank() } ?: launched.entryPath)
+    }
+
+    LaunchedEffect(toastText) {
+        if (toastText != null) {
+            delay(2000)
+            toastText = null
+        }
     }
 
     DisposableEffect(Unit) {
@@ -474,11 +552,21 @@ internal fun MiniProgramHostScreen(
             .statusBarsPadding(),
     ) {
         PyInlineTopBar(
-            title = session?.title ?: params.title ?: params.appId,
-            subtitle = session?.let { "v${it.version} · ${it.appId}" },
+            title = dynamicTitle ?: session?.title ?: params.title ?: params.appId,
+            subtitle = session?.let {
+                val depthInfo = if (pageStack.size > 1) " · 第${pageStack.size}页" else ""
+                "v${it.version} · ${it.appId}$depthInfo"
+            },
             onBack = {
                 val wv = webViewRef
-                if (wv != null && wv.canGoBack()) {
+                if (pageStack.size > 1) {
+                    val popped = pageStack.dropLast(1)
+                    pageStack = popped
+                    val target = popped.last()
+                    val quoted = JSONObject.quote(target)
+                    wv?.evaluateJavascript("window.__xmOnRouteChange && window.__xmOnRouteChange($quoted, ${popped.size});", null)
+                    if (wv != null && wv.canGoBack()) wv.goBack()
+                } else if (wv != null && wv.canGoBack()) {
                     wv.goBack()
                 } else {
                     onClose()
@@ -593,7 +681,138 @@ internal fun MiniProgramHostScreen(
                                         val parsedParams = runCatching {
                                             JSONObject(paramsJson.ifBlank { "{}" })
                                         }.getOrElse { JSONObject() }
-                                        val reply = runCatching {
+
+                                        val localHandled: JSONObject? = when (method) {
+                                            "getSystemInfo", "getSystemInfoSync" -> {
+                                                val dm = ctx.resources.displayMetrics
+                                                JSONObject().apply {
+                                                    put("brand", Build.BRAND)
+                                                    put("model", Build.MODEL)
+                                                    put("system", "Android ${Build.VERSION.RELEASE}")
+                                                    put("platform", "android")
+                                                    put("pixelRatio", dm.density.toDouble())
+                                                    put("screenWidth", (dm.widthPixels / dm.density).toInt())
+                                                    put("screenHeight", (dm.heightPixels / dm.density).toInt())
+                                                    put("windowWidth", (dm.widthPixels / dm.density).toInt())
+                                                    put("windowHeight", (dm.heightPixels / dm.density).toInt())
+                                                    put("language", java.util.Locale.getDefault().toLanguageTag())
+                                                    put("SDKVersion", "3.4.0")
+                                                }
+                                            }
+                                            "setNavigationBarTitle" -> {
+                                                val title = parsedParams.optString("title")
+                                                if (title.isNotBlank()) {
+                                                    post { dynamicTitle = title }
+                                                }
+                                                JSONObject().put("errMsg", "setNavigationBarTitle:ok")
+                                            }
+                                            "showToast" -> {
+                                                val msg = parsedParams.optString("title")
+                                                if (msg.isNotBlank()) {
+                                                    post { toastText = msg }
+                                                }
+                                                JSONObject().put("errMsg", "showToast:ok")
+                                            }
+                                            "hideToast" -> {
+                                                post { toastText = null }
+                                                JSONObject().put("errMsg", "hideToast:ok")
+                                            }
+                                            "navigateTo" -> {
+                                                val url = parsedParams.optString("url")
+                                                if (url.isNotBlank()) {
+                                                    post {
+                                                        pageStack = (pageStack + url).takeLast(10)
+                                                        evaluateJavascript(
+                                                            "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(url)}, ${pageStack.size});",
+                                                            null,
+                                                        )
+                                                    }
+                                                }
+                                                JSONObject().put("errMsg", "navigateTo:ok")
+                                            }
+                                            "redirectTo" -> {
+                                                val url = parsedParams.optString("url")
+                                                if (url.isNotBlank()) {
+                                                    post {
+                                                        pageStack = pageStack.dropLast(1) + url
+                                                        evaluateJavascript(
+                                                            "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(url)}, ${pageStack.size});",
+                                                            null,
+                                                        )
+                                                    }
+                                                }
+                                                JSONObject().put("errMsg", "redirectTo:ok")
+                                            }
+                                            "reLaunch", "switchTab" -> {
+                                                val url = parsedParams.optString("url")
+                                                if (url.isNotBlank()) {
+                                                    post {
+                                                        pageStack = listOf(url)
+                                                        evaluateJavascript(
+                                                            "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(url)}, 1);",
+                                                            null,
+                                                        )
+                                                    }
+                                                }
+                                                JSONObject().put("errMsg", "$method:ok")
+                                            }
+                                            "navigateBack" -> {
+                                                val delta = parsedParams.optInt("delta", 1).coerceAtLeast(1)
+                                                post {
+                                                    val remaining = if (pageStack.size > delta) {
+                                                        pageStack.dropLast(delta)
+                                                    } else {
+                                                        pageStack.take(1)
+                                                    }
+                                                    pageStack = remaining
+                                                    val top = remaining.lastOrNull().orEmpty()
+                                                    evaluateJavascript(
+                                                        "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(top)}, ${remaining.size});",
+                                                        null,
+                                                    )
+                                                }
+                                                JSONObject().put("errMsg", "navigateBack:ok")
+                                            }
+                                            "setStorage", "setStorageSync" -> {
+                                                val key = parsedParams.optString("key")
+                                                val data = parsedParams.opt("data")?.toString().orEmpty()
+                                                if (key.isNotBlank()) {
+                                                    mpStoragePrefs.edit().putString(key, data).apply()
+                                                }
+                                                JSONObject().put("errMsg", "$method:ok")
+                                            }
+                                            "getStorage", "getStorageSync" -> {
+                                                val key = parsedParams.optString("key")
+                                                val value = if (key.isNotBlank()) mpStoragePrefs.getString(key, null) else null
+                                                JSONObject().put("data", value ?: JSONObject.NULL).put("errMsg", "$method:ok")
+                                            }
+                                            "removeStorage", "removeStorageSync" -> {
+                                                val key = parsedParams.optString("key")
+                                                if (key.isNotBlank()) mpStoragePrefs.edit().remove(key).apply()
+                                                JSONObject().put("errMsg", "$method:ok")
+                                            }
+                                            "clearStorage", "clearStorageSync" -> {
+                                                mpStoragePrefs.edit().clear().apply()
+                                                JSONObject().put("errMsg", "$method:ok")
+                                            }
+                                            "setClipboardData" -> {
+                                                val data = parsedParams.optString("data")
+                                                post {
+                                                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("miniprogram", data))
+                                                    toastText = "内容已复制"
+                                                }
+                                                JSONObject().put("errMsg", "setClipboardData:ok")
+                                            }
+                                            "getClipboardData" -> {
+                                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                val text = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                                JSONObject().put("data", text).put("errMsg", "getClipboardData:ok")
+                                            }
+                                            else -> null
+                                        }
+
+                                        val reply = localHandled ?: runCatching {
                                             forwardedCall(
                                                 JSONObject().apply {
                                                     put("action", "miniprogram_bridge")
@@ -688,6 +907,24 @@ internal fun MiniProgramHostScreen(
                             loadUrl("${MiniProgramRuntime.VIRTUAL_ORIGIN}${activeSession.entryPath}")
                         }
                     },
+                )
+            }
+        }
+        toastText?.let { msg ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = msg,
+                    style = type.footnote,
+                    color = Color.White,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
         }

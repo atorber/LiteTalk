@@ -1,7 +1,9 @@
 package dev.agentwechat.litetalk
 
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -67,16 +69,79 @@ internal object AppPrivacyHost {
     @Volatile var applySecureFlag: (Boolean) -> Unit = {}
 }
 
+/** 从系统分享面板（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`）接收到的待发送内容。 */
+internal data class PendingExternalShare(
+    val text: String?,
+    val uris: List<Uri>,
+    val mimeType: String?,
+)
+
 /** 登录入口；有已保存账号时直接进入五栏 [WorkspaceShell]（原生的开发者自检已移到设置标签）。 */
 class MainActivity : ComponentActivity() {
+    private var pendingShareState by mutableStateOf<PendingExternalShare?>(null)
+    private var pendingOpenThreadState by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyPrivacyFlag(AppPreferences(this).appSwitcherPrivacy())
         AppPrivacyHost.applySecureFlag = { enabled -> runOnUiThread { applyPrivacyFlag(enabled) } }
+        consumeIncomingIntent(intent)
         enableEdgeToEdge()
         setContent {
             PyTheme {
-                HomeScreen()
+                HomeScreen(
+                    pendingShare = pendingShareState,
+                    onClearPendingShare = { pendingShareState = null },
+                    pendingOpenThreadId = pendingOpenThreadState,
+                    onClearPendingOpenThread = { pendingOpenThreadState = null },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeIncomingIntent(intent)
+    }
+
+    private fun consumeIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val threadId = intent.getStringExtra(EXTRA_OPEN_THREAD_ID)?.takeIf { it.isNotBlank() }
+        if (threadId != null) {
+            pendingOpenThreadState = threadId
+            intent.removeExtra(EXTRA_OPEN_THREAD_ID)
+        }
+        val action = intent.action
+        if (action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE) {
+            val mime = intent.type
+            val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+                ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)?.takeIf { it.isNotBlank() }
+            val uris = buildList<Uri> {
+                if (action == Intent.ACTION_SEND) {
+                    val single: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (single != null) add(single)
+                } else {
+                    val multiple: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (multiple != null) addAll(multiple)
+                }
+            }
+            if (text != null || uris.isNotEmpty()) {
+                pendingShareState = PendingExternalShare(
+                    text = text,
+                    uris = uris,
+                    mimeType = mime,
+                )
             }
         }
     }
@@ -118,10 +183,18 @@ class MainActivity : ComponentActivity() {
             enterPictureInPictureMode(params)
         }.getOrDefault(false)
     }
+    companion object {
+        const val EXTRA_OPEN_THREAD_ID = "dev.agentwechat.litetalk.EXTRA_OPEN_THREAD_ID"
+    }
 }
 
 @Composable
-private fun HomeScreen() {
+private fun HomeScreen(
+    pendingShare: PendingExternalShare? = null,
+    onClearPendingShare: () -> Unit = {},
+    pendingOpenThreadId: String? = null,
+    onClearPendingOpenThread: () -> Unit = {},
+) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var selected by remember { mutableStateOf<SavedAccount?>(null) }
@@ -139,6 +212,10 @@ private fun HomeScreen() {
             saved = current,
             modifier = Modifier.fillMaxSize(),
             onSwitchAccount = { chooser = true },
+            pendingShare = pendingShare,
+            onClearPendingShare = onClearPendingShare,
+            pendingOpenThreadId = pendingOpenThreadId,
+            onClearPendingOpenThread = onClearPendingOpenThread,
         )
         return
     }

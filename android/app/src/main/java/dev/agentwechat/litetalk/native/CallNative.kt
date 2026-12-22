@@ -183,6 +183,52 @@ internal object CallNative {
         }
     }
 
+    /** Multi-party conference receive-only video roster (`XMConferenceVideo`). */
+    class ConferenceVideoGrid internal constructor(handle: Long) : AutoCloseable {
+        private val raw = AtomicLong(handle)
+        val isOpen: Boolean get() = raw.get() != 0L
+
+        fun tracks(): IntArray {
+            val h = raw.get()
+            if (h == 0L) return IntArray(0)
+            return conferenceVideoTracks(h) ?: IntArray(0)
+        }
+
+        fun setWatching(ticket: Int): Boolean {
+            val h = raw.get()
+            return h != 0L && conferenceVideoSetWatching(h, ticket)
+        }
+
+        fun identity(ticket: Int): String {
+            val h = raw.get()
+            if (h == 0L) return ""
+            val bytes = conferenceVideoIdentity(h, ticket) ?: return ""
+            return String(bytes, Charsets.UTF_8)
+        }
+
+        fun videoPort(ticket: Int): VideoPort? {
+            val h = raw.get()
+            if (h == 0L) return null
+            val port = conferenceVideoPort(h, ticket)
+            return if (port == 0L) null else VideoPort(port)
+        }
+
+        fun isFailed(): Boolean {
+            val h = raw.get()
+            return h == 0L || conferenceVideoFailed(h)
+        }
+
+        override fun close() {
+            val h = raw.getAndSet(0L)
+            if (h != 0L) conferenceVideoFree(h)
+        }
+    }
+
+    fun openAudioPreview(): AudioPort? {
+        val raw = createAudioPreview()
+        return if (raw == 0L) null else AudioPort(raw)
+    }
+
     @JvmStatic external fun sessionCallForwarded(handle: Long, request: ByteArray): ByteArray?
     @JvmStatic external fun suspendForCallPip(session: Long, generation: Long, callId: ByteArray): Boolean
 
@@ -219,4 +265,14 @@ internal object CallNative {
     @JvmStatic external fun videoStreamFormat(stream: Long): Int
     @JvmStatic external fun videoStreamRead(stream: Long, offset: Long, length: Int): ByteArray?
     @JvmStatic external fun videoStreamFree(stream: Long)
+
+    @JvmStatic external fun createAudioPreview(): Long
+
+    @JvmStatic external fun takeConferenceVideo(session: Long, generation: Long, callId: ByteArray): Long
+    @JvmStatic external fun conferenceVideoTracks(grid: Long): IntArray?
+    @JvmStatic external fun conferenceVideoSetWatching(grid: Long, ticket: Int): Boolean
+    @JvmStatic external fun conferenceVideoIdentity(grid: Long, ticket: Int): ByteArray?
+    @JvmStatic external fun conferenceVideoPort(grid: Long, ticket: Int): Long
+    @JvmStatic external fun conferenceVideoFailed(grid: Long): Boolean
+    @JvmStatic external fun conferenceVideoFree(grid: Long)
 }

@@ -1,8 +1,11 @@
 package dev.agentwechat.litetalk.piliplus
 
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.net.Uri
 import android.widget.MediaController
 import android.widget.VideoView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,10 +27,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,8 +74,10 @@ internal data class WeChatShareTarget(
 private enum class PiliFeedSection(val label: String) {
     Recommend("推荐"),
     Popular("热门"),
+    Dynamic("动态"),
     Bangumi("番剧"),
     Live("直播"),
+    Messages("私信"),
     Search("搜索"),
     Mine("我的"),
 }
@@ -106,12 +116,15 @@ internal fun PiliPlusTabScreen(
 
     var section by remember { mutableStateOf(PiliFeedSection.Recommend) }
     var items by remember { mutableStateOf<List<BiliVideoItem>>(emptyList()) }
+    var dynamicItems by remember { mutableStateOf<List<BiliDynamicItem>>(emptyList()) }
+    var pmSessions by remember { mutableStateOf<List<BiliPmSessionItem>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var profile by remember { mutableStateOf<BiliUserProfile?>(null) }
     var qrSession by remember { mutableStateOf<BiliQrSession?>(null) }
     var qrStatus by remember { mutableStateOf<String?>(null) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
 
     fun loadCurrentSection() {
         scope.launch {
@@ -121,8 +134,16 @@ internal fun PiliPlusTabScreen(
                 when (section) {
                     PiliFeedSection.Recommend -> api.fetchRecommend()
                     PiliFeedSection.Popular -> api.fetchPopular(1)
+                    PiliFeedSection.Dynamic -> {
+                        dynamicItems = api.fetchDynamicFeed()
+                        emptyList()
+                    }
                     PiliFeedSection.Bangumi -> api.fetchBangumiTimeline()
                     PiliFeedSection.Live -> api.fetchLiveRecommend()
+                    PiliFeedSection.Messages -> {
+                        pmSessions = api.fetchPrivateMessages()
+                        emptyList()
+                    }
                     PiliFeedSection.Search -> {
                         if (searchQuery.trim().isEmpty()) emptyList() else api.searchVideos(searchQuery.trim())
                     }
@@ -132,7 +153,7 @@ internal fun PiliPlusTabScreen(
                     }
                 }
             }.onSuccess { fetched ->
-                if (section != PiliFeedSection.Mine) {
+                if (section != PiliFeedSection.Mine && section != PiliFeedSection.Dynamic && section != PiliFeedSection.Messages) {
                     items = fetched
                 }
             }.onFailure {
@@ -156,19 +177,35 @@ internal fun PiliPlusTabScreen(
         PyLargeTitle(
             title = "PiliPlus",
             actions = {
-                Box(
-                    modifier = Modifier
-                        .size(PyDim.minTouch)
-                        .clip(RoundedCornerShape(50))
-                        .clickable { loadCurrentSection() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = PyIcons.refresh,
-                        contentDescription = "刷新",
-                        tint = colors.accent,
-                        modifier = Modifier.size(20.dp),
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(PyDim.minTouch)
+                            .clip(RoundedCornerShape(50))
+                            .clickable { showSettingsDialog = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PyIcons.settings,
+                            contentDescription = "PiliPlus 设置",
+                            tint = colors.accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(PyDim.minTouch)
+                            .clip(RoundedCornerShape(50))
+                            .clickable { loadCurrentSection() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PyIcons.refresh,
+                            contentDescription = "刷新",
+                            tint = colors.accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             },
         )
@@ -209,7 +246,128 @@ internal fun PiliPlusTabScreen(
             )
         }
 
-        if (section == PiliFeedSection.Mine) {
+        if (section == PiliFeedSection.Dynamic) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (dynamicItems.isEmpty() && !loading) {
+                    item {
+                        PyGroupedCard {
+                            PyEmptyState(
+                                icon = PyIcons.moments,
+                                title = "暂无关注动态",
+                                description = "登录 B 站账号后可同步关注 UP 主的最新图文与视频动态。",
+                            )
+                        }
+                    }
+                } else {
+                    items(dynamicItems.size) { index ->
+                        val dyn = dynamicItems[index]
+                        PyGroupedCard {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = dyn.bvid.isNotBlank()) {
+                                        selectedVideo = BiliVideoItem(
+                                            bvid = dyn.bvid,
+                                            aid = 0L,
+                                            cid = 0L,
+                                            title = dyn.videoTitle.ifBlank { dyn.text },
+                                            author = dyn.author,
+                                            coverUrl = "",
+                                            durationSec = 0,
+                                            viewCount = 0L,
+                                            danmakuCount = 0L,
+                                            description = dyn.text,
+                                        )
+                                    }
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(dyn.author, style = type.footnote, color = colors.accent)
+                                    Text(dyn.timeLabel, style = type.caption, color = colors.tertiaryText)
+                                }
+                                if (dyn.text.isNotBlank()) {
+                                    Text(dyn.text, style = type.body, color = colors.primaryText, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (dyn.videoTitle.isNotBlank()) {
+                                    Text(
+                                        text = "视频：${dyn.videoTitle} (${dyn.bvid})",
+                                        style = type.footnote,
+                                        color = colors.tintBlue,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (section == PiliFeedSection.Messages) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (pmSessions.isEmpty() && !loading) {
+                    item {
+                        PyGroupedCard {
+                            PyEmptyState(
+                                icon = PyIcons.messages,
+                                title = "暂无 B 站私信会话",
+                                description = "登录 B 站账号后可查看私信列表，点击条目可在内置浏览器回复。",
+                            )
+                        }
+                    }
+                } else {
+                    item {
+                        PyGroupedCard {
+                            pmSessions.forEachIndexed { idx, pm ->
+                                if (idx > 0) PyRowDivider()
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            onOpenInWebView(
+                                                "https://message.bilibili.com/#/whisper/mid${pm.talkerId}",
+                                                "私信 · ${pm.title}",
+                                            )
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Text(pm.title, style = type.headline, color = colors.primaryText, maxLines = 1)
+                                        Text(
+                                            text = pm.lastPreview,
+                                            style = type.footnote,
+                                            color = colors.secondaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (pm.unreadCount > 0) {
+                                        Text(
+                                            text = "${pm.unreadCount} 未读",
+                                            style = type.caption,
+                                            color = colors.destructive,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (section == PiliFeedSection.Mine) {
             PiliMineSection(
                 api = api,
                 profile = profile,
@@ -245,6 +403,19 @@ internal fun PiliPlusTabScreen(
                     }
                 },
                 onOpenQrInBrowser = { url -> onOpenInWebView(url, "哔哩哔哩扫码登录") },
+                onImportCookie = { raw ->
+                    api.importCookieOrSessData(raw)
+                    qrStatus = "已保存 Cookie / SESSDATA，正在校验登录态…"
+                    scope.launch {
+                        profile = runCatching { api.fetchUserProfile() }.getOrNull()
+                        qrStatus = if (profile?.isLoggedIn == true) {
+                            "已登录：${profile?.username}"
+                        } else {
+                            "Cookie 无效或已过期"
+                        }
+                    }
+                },
+                onOpenSettings = { showSettingsDialog = true },
                 onLogout = {
                     api.clearSession()
                     profile = BiliUserProfile(false, 0, "", 0, 0.0)
@@ -331,6 +502,16 @@ internal fun PiliPlusTabScreen(
                 }
             }
         }
+        if (showSettingsDialog) {
+            PiliSettingsDialog(
+                api = api,
+                onDismiss = { showSettingsDialog = false },
+                onClearedLogin = {
+                    profile = BiliUserProfile(false, 0, "", 0, 0.0)
+                    qrStatus = "已清除 B 站登录态"
+                },
+            )
+        }
     }
 }
 
@@ -342,10 +523,13 @@ private fun PiliMineSection(
     qrStatus: String?,
     onStartQrLogin: () -> Unit,
     onOpenQrInBrowser: (String) -> Unit,
+    onImportCookie: (String) -> Unit,
+    onOpenSettings: () -> Unit,
     onLogout: () -> Unit,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
+    var cookieInput by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -367,13 +551,29 @@ private fun PiliMineSection(
                     } else {
                         Text("未登录 B 站账号", style = type.headline, color = colors.primaryText)
                         Text(
-                            text = "登录后可同步个人推荐、高清画质与弹幕互动，Cookie 仅保存在当前微信账号空间内。",
+                            text = "登录后可同步个人推荐、动态、私信、高清画质与弹幕互动，Cookie 仅保存在当前微信账号空间内。",
                             style = type.footnote,
                             color = colors.secondaryText,
                         )
                         PyPrimaryButton(
                             text = "生成扫码登录链接",
                             onClick = onStartQrLogin,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = cookieInput,
+                            onValueChange = { cookieInput = it },
+                            label = { Text("或粘贴 SESSDATA / Cookie 登录") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        PySecondaryButton(
+                            text = "保存 Cookie 登录",
+                            onClick = {
+                                onImportCookie(cookieInput)
+                                cookieInput = ""
+                            },
+                            enabled = cookieInput.trim().isNotEmpty(),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -389,6 +589,104 @@ private fun PiliMineSection(
                     }
                 }
             }
+        }
+        item {
+            PySectionHeader("播放与弹幕设置")
+            PyGroupedCard {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    PySecondaryButton(
+                        text = "打开 PiliPlus 播放器与弹幕设置",
+                        onClick = onOpenSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PiliSettingsDialog(
+    api: PiliPlusApi,
+    onDismiss: () -> Unit,
+    onClearedLogin: () -> Unit,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    var snapshot by remember { mutableStateOf(api.readSettings()) }
+    val qualities = listOf(32 to "480P", 64 to "720P", 80 to "1080P")
+
+    fun update(next: PiliSettingsSnapshot) {
+        snapshot = next
+        api.saveSettings(next)
+    }
+
+    PyDialog(onDismiss = onDismiss, title = "PiliPlus 播放与弹幕设置", closeLabel = "完成") {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("默认清晰度", style = type.footnote, color = colors.secondaryText)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                qualities.forEach { (qn, label) ->
+                    PyFilterPill(
+                        label = label,
+                        selected = snapshot.defaultQuality == qn,
+                        onClick = { update(snapshot.copy(defaultQuality = qn)) },
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("默认开启弹幕", style = type.body, color = colors.primaryText)
+                Switch(
+                    checked = snapshot.danmakuEnabled,
+                    onCheckedChange = { update(snapshot.copy(danmakuEnabled = it)) },
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("打开视频自动播放", style = type.body, color = colors.primaryText)
+                Switch(
+                    checked = snapshot.autoPlay,
+                    onCheckedChange = { update(snapshot.copy(autoPlay = it)) },
+                )
+            }
+            Column {
+                Text(
+                    text = "弹幕透明度：${(snapshot.danmakuOpacity * 100).toInt()}%",
+                    style = type.caption,
+                    color = colors.secondaryText,
+                )
+                Slider(
+                    value = snapshot.danmakuOpacity,
+                    onValueChange = { update(snapshot.copy(danmakuOpacity = it)) },
+                    valueRange = 0.25f..1.0f,
+                )
+            }
+            Column {
+                Text(
+                    text = "弹幕字号倍率：${String.format("%.1fx", snapshot.danmakuFontScale)}",
+                    style = type.caption,
+                    color = colors.secondaryText,
+                )
+                Slider(
+                    value = snapshot.danmakuFontScale,
+                    onValueChange = { update(snapshot.copy(danmakuFontScale = it)) },
+                    valueRange = 0.75f..1.4f,
+                )
+            }
+            PySecondaryButton(
+                text = "清除本地 B 站 Cookie 登录态",
+                onClick = {
+                    api.clearSession()
+                    onClearedLogin()
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }
@@ -406,13 +704,15 @@ private fun PiliVideoDetailScreen(
     val colors = PyTheme.colors
     val type = PyTheme.type
 
+    val settingsSnapshot = remember(api) { api.readSettings() }
     var detail by remember(initialItem.bvid) { mutableStateOf(initialItem) }
     var streamUrl by remember(initialItem.bvid) { mutableStateOf<String?>(null) }
     var danmaku by remember(initialItem.bvid) { mutableStateOf<List<BiliDanmakuItem>>(emptyList()) }
     var comments by remember(initialItem.bvid) { mutableStateOf<List<BiliCommentItem>>(emptyList()) }
-    var showDanmaku by remember { mutableStateOf(true) }
+    var showDanmaku by remember { mutableStateOf(settingsSnapshot.danmakuEnabled) }
     var isExpandedPlayer by remember { mutableStateOf(false) }
-    var danmakuCursor by remember { mutableIntStateOf(0) }
+    var playbackSec by remember(initialItem.bvid) { mutableFloatStateOf(0f) }
+    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var loading by remember(initialItem.bvid) { mutableStateOf(true) }
     var showShareDialog by remember { mutableStateOf(false) }
     var shareFeedback by remember { mutableStateOf<String?>(null) }
@@ -434,11 +734,16 @@ private fun PiliVideoDetailScreen(
         loading = false
     }
 
-    LaunchedEffect(danmaku, showDanmaku) {
+    LaunchedEffect(danmaku, showDanmaku, streamUrl) {
         if (!showDanmaku || danmaku.isEmpty()) return@LaunchedEffect
         while (true) {
-            delay(2500)
-            danmakuCursor = (danmakuCursor + 1) % danmaku.size
+            delay(50)
+            val vv = videoViewRef
+            playbackSec = if (vv != null && vv.isPlaying) {
+                vv.currentPosition / 1000f
+            } else {
+                playbackSec + 0.05f
+            }
         }
     }
 
@@ -493,9 +798,13 @@ private fun PiliVideoDetailScreen(
                                 )
                                 setMediaController(MediaController(ctx).also { it.setAnchorView(this) })
                                 setVideoURI(Uri.parse(streamUrl), headers)
-                                setOnPreparedListener { start() }
+                                setOnPreparedListener {
+                                    if (settingsSnapshot.autoPlay) start()
+                                }
+                                videoViewRef = this
                             }
                         },
+                        update = { vv -> videoViewRef = vv },
                     )
                 }
                 else -> {
@@ -510,22 +819,45 @@ private fun PiliVideoDetailScreen(
             }
 
             if (showDanmaku && danmaku.isNotEmpty()) {
-                val sample = danmaku[(danmakuCursor % danmaku.size).toInt()]
-                Text(
-                    text = sample.text,
-                    style = type.footnote,
-                    color = Color(0xFF000000.toInt() or (sample.colorInt and 0xFFFFFF)).let {
-                        if (sample.colorInt == 0) Color.White else it
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.45f))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+                val opacityAlpha = (settingsSnapshot.danmakuOpacity * 255f).toInt().coerceIn(60, 255)
+                val fontScale = settingsSnapshot.danmakuFontScale
+                val fillPaint = remember {
+                    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        typeface = Typeface.DEFAULT_BOLD
+                    }
+                }
+                val strokePaint = remember {
+                    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        typeface = Typeface.DEFAULT_BOLD
+                        style = Paint.Style.STROKE
+                        strokeWidth = 3f
+                    }
+                }
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val windowSec = 6.5f
+                    val laneCount = if (isExpandedPlayer) 7 else 5
+                    val textPx = 34f * fontScale
+                    fillPaint.textSize = textPx
+                    strokePaint.textSize = textPx
+                    val laneHeight = (size.height * 0.78f) / laneCount
+                    val activeList = danmaku.filter { item ->
+                        val age = playbackSec - item.timeSec
+                        age in 0f..windowSec
+                    }.take(36)
+
+                    activeList.forEachIndexed { idx, item ->
+                        val progress = ((playbackSec - item.timeSec) / windowSec).coerceIn(0f, 1f)
+                        val textWidth = fillPaint.measureText(item.text)
+                        val x = size.width - progress * (size.width + textWidth + 40f)
+                        val lane = (idx + item.text.hashCode().and(0x7FFFFFFF)) % laneCount
+                        val y = (lane + 1) * laneHeight
+                        val rgb = if (item.colorInt == 0) 0xFFFFFF else (item.colorInt and 0xFFFFFF)
+                        fillPaint.color = (opacityAlpha shl 24) or rgb
+                        strokePaint.color = (opacityAlpha shl 24) or 0x000000
+                        drawContext.canvas.nativeCanvas.drawText(item.text, x, y, strokePaint)
+                        drawContext.canvas.nativeCanvas.drawText(item.text, x, y, fillPaint)
+                    }
+                }
             }
         }
 

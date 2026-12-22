@@ -114,7 +114,7 @@ internal fun CloudFavoritesScreen(
     call: suspend (JSONObject) -> JSONObject,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
-    uploadNotePlan: (suspend (plan: JSONObject, operation: String) -> JSONObject)? = null,
+    uploadNotePlan: (suspend (plan: JSONObject, operation: String, stagedFiles: List<File>) -> JSONObject)? = null,
     fetchAsset: FavoriteAssetFetcher? = null,
 ) {
     val scope = rememberCoroutineScope()

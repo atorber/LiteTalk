@@ -82,6 +82,13 @@ internal class WorkspacePreferences(context: Context, account: String) {
         store.edit().putStringSet("$scope.manual_unread", threads.toSet()).apply()
     }
 
+    fun readContactCursor(): String =
+        store.getString("$scope.contact_cursor", "").orEmpty()
+
+    fun writeContactCursor(cursor: String) {
+        store.edit().putString("$scope.contact_cursor", cursor).apply()
+    }
+
     private companion object {
         const val FILE = "app_preferences_v1"
 

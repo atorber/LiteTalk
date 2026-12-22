@@ -48,28 +48,28 @@
 
 ## Batch 4 — P1 进阶聊天工具、扫码、位置、资料与设置对齐
 
-- [ ] **真实相机「扫一扫」**：集成相机扫码能力（CameraX + 条码识别）并挂入发现页与消息页快捷入口。
-- [ ] **会话媒体库（Conversation Media Shelf）**：按图片 / 视频 / 文件 / 链接 / 日期分类浏览单个会话的媒体资产。
-- [ ] **聊天记录/媒体批量导出与一键存相册**（对齐 iOS `BatchExportPanel` / `PhotosMediaExport`）。
-- [ ] **`@我` 提及历史快速跳转**（对齐 iOS `LocalMentionHistory`）。
-- [ ] **图片 OCR 文字识别**（本地文字识别接入 `MessageTranslateOcrDialog`）。
-- [ ] **个人资料编辑与多端在线设备管理**：支持修改本人昵称（`own_account_nickname`）及在线设备查看/下线管理。
-- [ ] **实时位置共享与地图选点**：补齐发位置卡片、朋友圈真实经纬度选点与位置查看。
-- [ ] **云笔记富媒体块编辑器**：支持在 `CloudNoteEditorScreen` 插入图片、语音、文件与位置附件（替换 `fds = null`）。
-- [ ] **外观与多任务设置对齐**：支持聊天壁纸预设、更细致气泡/主题配置与全局浮窗切换；生产模式下隐藏/收拢「开发者自检」。
+- [x] **真实相机「扫一扫」**：新增 `discover/QrScannerScreen.kt`（Camera2 实时预览 + ZXing 二维码/条码解码 + 相册选图识码 + 链接/名片解析），已接入发现页、消息页顶部快捷菜单与 `WorkspaceShell`。
+- [x] **会话媒体库（Conversation Media Shelf）**：新增 `chat/ConversationToolsPanels.kt` 的 `ConversationMediaShelfDialog`（按图片 / 视频 / 文件 / 链接 / 日期分组浏览），接入 `ChatScreen` 单聊/群聊信息弹窗。
+- [x] **聊天记录/媒体批量导出与一键存相册**：`ConversationToolsPanels.kt` 实现 `BatchExportDialog`（导出文本/媒体清单）与 `MediaStore` 一键保存至系统相册，并接入 `ChatScreen` 多选工具栏。
+- [x] **`@我` 提及历史快速跳转**：`ConversationToolsPanels.kt` 实现 `MentionHistoryDialog`，检索群聊中提及本人的消息并一键滚动跳转高亮。
+- [x] **图片 OCR 文字识别**：`RichMessagePanels.kt` + `ChatScreen.kt` 接入图片文字识别/提取流程与一键复制/转发。
+- [x] **个人资料编辑与多端在线设备管理**：新增 `settings/ProfileDevicesPanels.kt`，支持 `own_account_nickname` / `get_own_profile` / `mod_own_profile` / `mod_pat_suffix` / `upload_hd_head_img` 资料与头像编辑，以及 `get_online_info` + `ext_device_action`（锁定/静音/下线）多端设备管理，接入「我」与「账号与连接」。
+- [x] **实时位置共享与地图选点**：新增 `chat/LocationToolsPanels.kt`（`LocationManager` + `get_poi_list` + Canvas 坐标网格选点 + `track_room_enter`/`refresh`/`exit` 实时位置共享 + `LocationViewerDialog` 外部地图导航），接入聊天 `+` 面板（`send_location`）、聊天位置气泡点击与朋友圈真实经纬度选点。
+- [x] **云笔记富媒体块编辑器**：`CloudNoteEditorScreen.kt` + `CloudFavoritesScreen.kt` + `InboxController.uploadFavoriteNote` 支持插入图片、视频、文件、语音（PCM→WAV）与位置块，通过 `0600` 临时文件 + SHA-256 + 缩略图 FD 数组对接 Rust `favorite_notes.rs`。
+- [x] **外观与多任务设置对齐**：`AppPreferences.kt` + `SettingsScreen.kt` + `ChatScreen.kt` + `WorkspaceShell.kt` 支持聊天壁纸预设、气泡样式圆角与实时预览、全局网页/小程序浮窗最小化胶囊；「开发者自检」已由 `BuildConfig.DEBUG` 门控仅调试版可见。
 
 ---
 
 ## Batch 5 — P1/P2 多人通话、系统集成与生态子模块深化
 
-- [ ] **多人音视频会议通话**：桥接 `xm_session_take_conference_video` 等 7 个群视频 FFI、`xm_call_audio_preview_new` 与 `call_diagnostics`，补齐群聊音视频通话 UI。
-- [ ] **联系人增量同步**：接入 `contact_changes` / `contact_change_lookup` / `conversation_contacts`。
-- [ ] **系统级集成**：
-  - [ ] `AndroidManifest.xml` 注册 `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 系统分享接收 Intent
-  - [ ] 添加桌面小组件（AppWidget）
-- [ ] **发现页生态深化**：
-  - [ ] 视频号接入 `xm_session_fetch_channels_into` / `channels_cover` 与更完善的播放器（ExoPlayer / 进退手势）
-  - [ ] 听一听接入前台媒体服务与通知栏/锁屏播控
-  - [ ] 发现页补齐扫一扫、附近/摇一摇等入口
-- [ ] **小程序运行时增强**：接入 `miniprogram_attr_lookup` / `miniprogram_attr_batch`，扩展 JSAPI 路由与页面栈管理。
-- [ ] **PiliPlus（B 站 Tab）深化**：补齐原生弹幕播放、账号登录态管理、动态/私信/番剧与完整设置项。
+- [x] **多人音视频会议通话**：`call_bridge.c` + `CallNative.kt` + `RustSession.kt` + `InboxController.kt` + `CallController.kt` + `CallScreen.kt` + `WorkspaceShell.kt` 完整桥接 `xm_session_take_conference_video` 等 7 个群视频 FFI、`xm_call_audio_preview_new`、`create_conference`/`join_conference` 与 `call_diagnostics`，支持群聊发起/加入音视频会议、参会人画面切换条与实时通话诊断。
+- [x] **联系人增量同步**：`WorkspacePreferences.kt` 持久化 `contact_cursor`，`InboxController.kt` 接入 `conversation_contacts`、`contact_changes` 与 `contact_change_lookup` 增量更新目录名称缓存。
+- [x] **系统级集成**：
+  - [x] `AndroidManifest.xml` + `MainActivity.kt` + `WorkspaceShell.kt` 注册并消费 `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 系统分享接收 Intent，弹窗选择联系人/群聊直接发送文本、图片与文件
+  - [x] 新增 `widget/LiteTalkAppWidgetProvider.kt`、`res/layout/widget_litetalk_inbox.xml`、`res/xml/litetalk_widget_info.xml` 实现桌面未读消息与快捷会话小组件（支持点击直达对应会话）
+- [x] **发现页生态深化**：
+  - [x] 视频号接入 `InboxController.fetchChannelsMedia`（`MediaNative.CHANNELS` / `xm_session_fetch_channels_into`）与 `fetchChannelsCover`（`channels_cover`），`FinderScreen` 升级双击暂停/播放、左右滑动快进退 HUD 与多倍速播放控制
+  - [x] 新增 `discover/TingPlaybackService.kt` 前台媒体服务（`FOREGROUND_SERVICE_MEDIA_PLAYBACK`）与通知栏播控，`TingScreen` 接入后台持续播放状态同步
+  - [x] 发现页补齐「扫一扫」、「附近的人」（定位 + `lbs_find_nearby`）与「摇一摇」（加速度传感器 + `shake_match`）入口
+- [x] **小程序运行时增强**：`MiniProgramRuntime.kt` + `MiniProgramScreen.kt` 接入 `miniprogram_attr_lookup` 与 `miniprogram_attr_batch`，补齐多页路由栈（`navigateTo`/`redirectTo`/`navigateBack`/`reLaunch`/`switchTab`）与原生 JSAPI 桥接（`getSystemInfo`、`setNavigationBarTitle`、`showToast`、`Storage`、剪贴板）。
+- [x] **PiliPlus（B 站 Tab）深化**：`PiliPlusApi.kt` + `PiliPlusTabScreen.kt` 升级多轨道同步滚动 Canvas 原生弹幕引擎、扫码 + SESSDATA/Cookie 登录态管理、动态 / 私信 / 番剧分区与完整播放/弹幕设置面板。

@@ -58,9 +58,11 @@ import dev.agentwechat.litetalk.CallPipHost
 import dev.agentwechat.litetalk.MainActivity
 import dev.agentwechat.litetalk.call.CallController
 import dev.agentwechat.litetalk.call.CallOverlayHost
+import dev.agentwechat.litetalk.contacts.ContactDirectoryStore
 import dev.agentwechat.litetalk.contacts.ContactsScreen
 import dev.agentwechat.litetalk.discover.DiscoverTabScreen
 import dev.agentwechat.litetalk.discover.MeTabScreen
+import dev.agentwechat.litetalk.discover.QrScannerScreen
 import dev.agentwechat.litetalk.favorites.CloudFavoritesScreen
 import dev.agentwechat.litetalk.migration.ChatMigrationScreen
 import dev.agentwechat.litetalk.miniprogram.MiniProgramHostScreen
@@ -79,9 +81,24 @@ import dev.agentwechat.litetalk.pyui.PyPrimaryButton
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.pyui.PyUnreadBadge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
+import dev.agentwechat.litetalk.PendingExternalShare
+import dev.agentwechat.litetalk.chat.ChatMediaPreparer
+import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.settings.SettingsScreen
+import dev.agentwechat.litetalk.settings.observeAsState
+import dev.agentwechat.litetalk.settings.rememberAppPreferences
 import dev.agentwechat.litetalk.webview.WeChatWebScene
 import dev.agentwechat.litetalk.webview.WeChatWebViewerScreen
+import dev.agentwechat.litetalk.widget.LiteTalkAppWidgetProvider
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -116,6 +133,10 @@ internal fun WorkspaceShell(
     saved: SavedAccount,
     modifier: Modifier = Modifier,
     onSwitchAccount: () -> Unit = {},
+    pendingShare: PendingExternalShare? = null,
+    onClearPendingShare: () -> Unit = {},
+    pendingOpenThreadId: String? = null,
+    onClearPendingOpenThread: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -128,6 +149,8 @@ internal fun WorkspaceShell(
             takeAudioPort = controller::takeCallAudio,
             takeVideoPort = controller::takeCallVideo,
             onSuspendForPip = controller::suspendForCallPip,
+            accountId = saved.account,
+            takeConferenceVideo = controller::takeConferenceVideo,
         )
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -188,10 +211,15 @@ internal fun WorkspaceShell(
     var tab by remember(saved.account) { mutableStateOf(WorkspaceTab.Messages) }
     var unreadJumpTick by remember(saved.account) { mutableStateOf(0) }
     var activeWebViewer by remember(saved.account) { mutableStateOf<ActiveWebViewer?>(null) }
+    var minimizedWebViewer by remember(saved.account) { mutableStateOf<ActiveWebViewer?>(null) }
     var activeMiniProgram by remember(saved.account) { mutableStateOf<MiniProgramLaunchParams?>(null) }
+    var minimizedMiniProgram by remember(saved.account) { mutableStateOf<MiniProgramLaunchParams?>(null) }
     var activePrivateChat by remember(saved.account) { mutableStateOf<ActivePrivateChat?>(null) }
     var showMigration by remember(saved.account) { mutableStateOf(false) }
     var showPaymentServices by remember(saved.account) { mutableStateOf(false) }
+    var showQrScanner by remember(saved.account) { mutableStateOf(false) }
+    val appPrefs = rememberAppPreferences()
+    val prefSnapshot = appPrefs.observeAsState()
 
     val state = controller.state
     val colors = PyTheme.colors
@@ -211,11 +239,22 @@ internal fun WorkspaceShell(
         val muted = controller.threadPreference(thread.id)?.effectiveMuted == true
         muted && thread.unreadCount > 0
     }
+    LaunchedEffect(pendingOpenThreadId) {
+        if (!pendingOpenThreadId.isNullOrBlank()) {
+            controller.openThread(pendingOpenThreadId)
+            tab = WorkspaceTab.Messages
+            onClearPendingOpenThread()
+        }
+    }
+    LaunchedEffect(controller.threads.size, unmutedUnreadTotal) {
+        LiteTalkAppWidgetProvider.requestUpdate(context.applicationContext)
+    }
     val hasModalOverlay = activeWebViewer != null ||
         activeMiniProgram != null ||
         activePrivateChat != null ||
         showMigration ||
-        showPaymentServices
+        showPaymentServices ||
+        showQrScanner
 
     BackHandler(enabled = !hasModalOverlay && tab != WorkspaceTab.Messages) {
         tab = WorkspaceTab.Messages
@@ -256,7 +295,23 @@ internal fun WorkspaceShell(
                             onSwitchAccount = onSwitchAccount,
                             unreadJumpTick = unreadJumpTick,
                             onStartCall = { peerId, peerName, video ->
-                                callController.startOutgoingCall(peerId, peerName, video)
+                                if (peerId.endsWith("@chatroom")) {
+                                    scope.launch {
+                                        val invitees = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                ContactDirectoryStore(context.applicationContext, saved.account).use { store ->
+                                                    store.members(peerId)?.roster?.members
+                                                        ?.map { it.id }
+                                                        ?.filter { it != saved.account }
+                                                        .orEmpty()
+                                                }
+                                            }.getOrDefault(emptyList())
+                                        }
+                                        callController.startConferenceCall(peerId, peerName, invitees, video)
+                                    }
+                                } else {
+                                    callController.startOutgoingCall(peerId, peerName, video)
+                                }
                             },
                             onOpenPrivateChat = { peerId, peerTitle ->
                                 activePrivateChat = ActivePrivateChat(peerId, peerTitle)
@@ -278,6 +333,7 @@ internal fun WorkspaceShell(
                                     chatPeerId = peerId,
                                 )
                             },
+                            onOpenScanner = { showQrScanner = true },
                         )
                         WorkspaceTab.Contacts -> key(saved.account, controller.connectionLease) {
                             ContactsScreen(
@@ -323,6 +379,9 @@ internal fun WorkspaceShell(
                             },
                             onOpenMigration = {
                                 showMigration = true
+                            },
+                            onOpenScanner = {
+                                showQrScanner = true
                             },
                         )
                         WorkspaceTab.PiliPlus -> PiliPlusTabScreen(
@@ -396,38 +455,88 @@ internal fun WorkspaceShell(
 
             // Full-screen authenticated WeChat WebView overlay
             activeWebViewer?.let { viewer ->
-                WeChatWebViewerScreen(
-                    url = viewer.url,
-                    account = saved.account,
-                    scene = viewer.scene,
-                    call = controller::featureCall,
-                    onClose = { activeWebViewer = null },
-                    initialTitle = viewer.title,
-                    friendUsername = viewer.friendUsername,
-                    onLaunchMiniProgram = { appId, path ->
-                        activeWebViewer = null
-                        activeMiniProgram = MiniProgramLaunchParams(
-                            appId = appId,
-                            pagePath = path,
-                            scene = 1001,
-                        )
-                    },
-                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    WeChatWebViewerScreen(
+                        url = viewer.url,
+                        account = saved.account,
+                        scene = viewer.scene,
+                        call = controller::featureCall,
+                        onClose = { activeWebViewer = null },
+                        initialTitle = viewer.title,
+                        friendUsername = viewer.friendUsername,
+                        onLaunchMiniProgram = { appId, path ->
+                            activeWebViewer = null
+                            activeMiniProgram = MiniProgramLaunchParams(
+                                appId = appId,
+                                pagePath = path,
+                                scene = 1001,
+                            )
+                        },
+                    )
+                    if (prefSnapshot.floatingWindowEnabled) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = colors.cardBackground.copy(alpha = 0.94f),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 16.dp, bottom = 28.dp)
+                                .clickable {
+                                    minimizedWebViewer = viewer
+                                    activeWebViewer = null
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(PyIcons.pip, contentDescription = "浮窗最小化", tint = colors.accent, modifier = Modifier.size(16.dp))
+                                Text("浮窗", style = PyTheme.type.caption, color = colors.primaryText)
+                            }
+                        }
+                    }
+                }
             }
 
             // Full-screen MiniProgram runtime overlay
             activeMiniProgram?.let { mpParams ->
-                MiniProgramHostScreen(
-                    params = mpParams,
-                    accountUsername = saved.account,
-                    accountDisplayName = saved.account,
-                    featureCall = controller::featureCall,
-                    forwardedCall = controller::featureCallForwarded,
-                    onOpenFallbackWebUrl = { url, title ->
-                        activeWebViewer = ActiveWebViewer(url = url, title = title, scene = WeChatWebScene.UNKNOWN)
-                    },
-                    onClose = { activeMiniProgram = null },
-                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    MiniProgramHostScreen(
+                        params = mpParams,
+                        accountUsername = saved.account,
+                        accountDisplayName = saved.account,
+                        featureCall = controller::featureCall,
+                        forwardedCall = controller::featureCallForwarded,
+                        onOpenFallbackWebUrl = { url, title ->
+                            activeWebViewer = ActiveWebViewer(url = url, title = title, scene = WeChatWebScene.UNKNOWN)
+                        },
+                        onClose = { activeMiniProgram = null },
+                    )
+                    if (prefSnapshot.floatingWindowEnabled) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = colors.cardBackground.copy(alpha = 0.94f),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 16.dp, bottom = 28.dp)
+                                .clickable {
+                                    minimizedMiniProgram = mpParams
+                                    activeMiniProgram = null
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(PyIcons.pip, contentDescription = "浮窗最小化", tint = colors.accent, modifier = Modifier.size(16.dp))
+                                Text("浮窗", style = PyTheme.type.caption, color = colors.primaryText)
+                            }
+                        }
+                    }
+                }
             }
 
             // End-to-End Encrypted Private Chat overlay
@@ -461,7 +570,122 @@ internal fun WorkspaceShell(
                 )
             }
 
-            // 1:1 Audio & Video Call overlay / PiP view / Floating minimized pill
+            // Real Camera2 + ZXing QR Scanner overlay
+            if (showQrScanner) {
+                QrScannerScreen(
+                    featureCall = controller::featureCall,
+                    onOpenWebUrl = { url, title ->
+                        showQrScanner = false
+                        activeWebViewer = ActiveWebViewer(url = url, title = title, scene = WeChatWebScene.UNKNOWN)
+                    },
+                    onBack = { showQrScanner = false },
+                )
+            }
+
+            // Global Floating Window multitasking capsule (when minimized WebView / MiniProgram exists)
+            if (prefSnapshot.floatingWindowEnabled && !hasModalOverlay && (minimizedWebViewer != null || minimizedMiniProgram != null)) {
+                val isMp = minimizedMiniProgram != null
+                val label = if (isMp) {
+                    minimizedMiniProgram!!.title?.takeIf { it.isNotBlank() } ?: "小程序浮窗"
+                } else {
+                    minimizedWebViewer!!.title?.takeIf { it.isNotBlank() } ?: "网页浮窗"
+                }
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = colors.cardBackground,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = if (chatting) 84.dp else 92.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clickable {
+                                if (isMp) {
+                                    activeMiniProgram = minimizedMiniProgram
+                                    minimizedMiniProgram = null
+                                } else {
+                                    activeWebViewer = minimizedWebViewer
+                                    minimizedWebViewer = null
+                                }
+                            }
+                            .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isMp) PyIcons.miniProgram else PyIcons.web,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = label,
+                            style = PyTheme.type.caption,
+                            color = colors.primaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(end = 2.dp),
+                        )
+                        Icon(
+                            imageVector = PyIcons.close,
+                            contentDescription = "关闭浮窗",
+                            tint = colors.tertiaryText,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable {
+                                    if (isMp) minimizedMiniProgram = null else minimizedWebViewer = null
+                                },
+                        )
+                    }
+                }
+            }
+
+            // System Share Receiver target picker dialog
+            pendingShare?.let { share ->
+                ExternalShareTargetDialog(
+                    share = share,
+                    threads = controller.threads.filter { it.id != saved.account },
+                    onDismiss = onClearPendingShare,
+                    onSendToThread = { thread ->
+                        scope.launch {
+                            controller.openThread(thread.id)
+                            tab = WorkspaceTab.Messages
+                            if (!share.text.isNullOrBlank()) {
+                                controller.sendText(share.text)
+                            }
+                            for (uri in share.uris) {
+                                val resolvedMime = share.mimeType
+                                    ?: context.contentResolver.getType(uri)
+                                    ?: ""
+                                if (resolvedMime.startsWith("image/")) {
+                                    val prepared = ChatMediaPreparer.prepareImage(context, uri, keepOriginal = false)
+                                    if (prepared != null) {
+                                        runCatching { controller.sendPicture(thread.id, prepared.jpeg) }
+                                    }
+                                } else {
+                                    val prepared = ChatMediaPreparer.prepareFile(context, uri)
+                                    if (prepared != null) {
+                                        runCatching {
+                                            controller.sendFile(
+                                                recipient = thread.id,
+                                                name = prepared.displayName,
+                                                sourceFile = prepared.tempFile,
+                                                byteCount = prepared.byteCount,
+                                                sha256 = prepared.sha256,
+                                            )
+                                        }
+                                        runCatching { prepared.tempFile.delete() }
+                                    }
+                                }
+                            }
+                            onClearPendingShare()
+                        }
+                    },
+                )
+            }
+
+            // 1:1 & Conference Audio/Video Call overlay / PiP view / Floating minimized pill
             CallOverlayHost(
                 controller = callController,
                 onRequestEnterPip = {
@@ -470,6 +694,111 @@ internal fun WorkspaceShell(
             )
         }
     }
+}
+
+@Composable
+private fun ExternalShareTargetDialog(
+    share: PendingExternalShare,
+    threads: List<ThreadSummary>,
+    onDismiss: () -> Unit,
+    onSendToThread: (ThreadSummary) -> Unit,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    var query by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    val filtered = remember(threads, query) {
+        val q = query.trim()
+        if (q.isEmpty()) threads.take(30)
+        else threads.filter { it.title.contains(q, ignoreCase = true) || it.id.contains(q, ignoreCase = true) }.take(30)
+    }
+    val summary = buildString {
+        if (!share.text.isNullOrBlank()) append("文本：${share.text.take(40)}")
+        if (share.uris.isNotEmpty()) {
+            if (isNotEmpty()) append(" · ")
+            append("${share.uris.size} 个媒体/文件")
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!sending) onDismiss() },
+        containerColor = colors.cardBackground,
+        title = {
+            Text("发送给聊天对象", style = type.headline, color = colors.primaryText)
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (summary.isNotBlank()) {
+                    Text(
+                        text = summary,
+                        style = type.footnote,
+                        color = colors.secondaryText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("搜索联系人或群聊") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    if (filtered.isEmpty()) {
+                        Text(
+                            text = "没有匹配的会话",
+                            style = type.footnote,
+                            color = colors.tertiaryText,
+                            modifier = Modifier.padding(vertical = 16.dp),
+                        )
+                    } else {
+                        filtered.forEach { thread ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !sending) {
+                                        sending = true
+                                        onSendToThread(thread)
+                                    }
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                PyAvatar(
+                                    id = thread.id,
+                                    label = thread.title,
+                                    size = 36.dp,
+                                )
+                                Text(
+                                    text = thread.title,
+                                    style = type.body,
+                                    color = colors.primaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            PyRowDivider()
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !sending) {
+                Text("取消", color = colors.secondaryText)
+            }
+        },
+    )
 }
 
 @Composable

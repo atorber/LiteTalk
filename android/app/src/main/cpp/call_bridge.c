@@ -38,6 +38,20 @@ extern uint32_t xm_call_audio_capture_generation(const XMCallAudioPort *port);
 extern uint8_t xm_call_audio_set_muted(const XMCallAudioPort *port, uint8_t muted);
 extern void xm_call_audio_stop(const XMCallAudioPort *port);
 extern void xm_call_audio_free(XMCallAudioPort *port);
+extern XMCallAudioPort *xm_call_audio_preview_new(void);
+
+// --- Conference multi-party video roster (receive-only tracks) ---
+typedef struct XMConferenceVideo XMConferenceVideo;
+extern XMConferenceVideo *xm_session_take_conference_video(const XMNativeSession *session,
+                                                           uint64_t generation,
+                                                           const uint8_t *id, size_t len);
+extern size_t xm_conference_video_tracks(const XMConferenceVideo *grid, uint32_t *out, size_t capacity);
+extern uint8_t xm_conference_video_set_watching(const XMConferenceVideo *grid, uint32_t ticket);
+extern size_t xm_conference_video_identity(const XMConferenceVideo *grid, uint32_t ticket,
+                                           uint8_t *out, size_t capacity);
+extern XMCallVideoPort *xm_conference_video_port(const XMConferenceVideo *grid, uint32_t ticket);
+extern uint8_t xm_conference_video_failed(const XMConferenceVideo *grid);
+extern void xm_conference_video_free(XMConferenceVideo *grid);
 
 // --- Real-time call video port (Annex-B H.264/HEVC frames) ---
 typedef struct XMCallVideoPort XMCallVideoPort;
@@ -427,4 +441,90 @@ CALL_JNI(void, videoStreamFree)(JNIEnv *env, jclass clazz, jlong stream) {
   (void)env;
   (void)clazz;
   if (stream != 0) xm_video_stream_free((XMVideoStream *)(intptr_t)stream);
+}
+
+// --- Audio loopback preview ---
+
+CALL_JNI(jlong, createAudioPreview)(JNIEnv *env, jclass clazz) {
+  (void)env;
+  (void)clazz;
+  XMCallAudioPort *port = xm_call_audio_preview_new();
+  return (jlong)(intptr_t)port;
+}
+
+// --- Conference video roster ---
+
+CALL_JNI(jlong, takeConferenceVideo)(JNIEnv *env, jclass clazz,
+                                     jlong session, jlong generation, jbyteArray callId) {
+  (void)clazz;
+  if (session == 0 || callId == NULL) return 0;
+  jsize len = (*env)->GetArrayLength(env, callId);
+  if (len <= 0 || len > 512) return 0;
+  uint8_t buf[512];
+  (*env)->GetByteArrayRegion(env, callId, 0, len, (jbyte *)buf);
+  if ((*env)->ExceptionCheck(env)) return 0;
+  XMConferenceVideo *grid = xm_session_take_conference_video(
+      (const XMNativeSession *)(intptr_t)session, (uint64_t)generation, buf, (size_t)len);
+  return (jlong)(intptr_t)grid;
+}
+
+CALL_JNI(jintArray, conferenceVideoTracks)(JNIEnv *env, jclass clazz, jlong grid) {
+  (void)clazz;
+  if (grid == 0) return NULL;
+  uint32_t tickets[32];
+  size_t count = xm_conference_video_tracks(
+      (const XMConferenceVideo *)(intptr_t)grid, tickets, 32);
+  if (count > 32) count = 32;
+  jintArray out = (*env)->NewIntArray(env, (jsize)count);
+  if (out == NULL) return NULL;
+  if (count > 0) {
+    (*env)->SetIntArrayRegion(env, out, 0, (jsize)count, (const jint *)tickets);
+  }
+  return out;
+}
+
+CALL_JNI(jboolean, conferenceVideoSetWatching)(JNIEnv *env, jclass clazz,
+                                               jlong grid, jint ticket) {
+  (void)env;
+  (void)clazz;
+  if (grid == 0) return JNI_FALSE;
+  uint8_t ok = xm_conference_video_set_watching(
+      (const XMConferenceVideo *)(intptr_t)grid, (uint32_t)ticket);
+  return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+CALL_JNI(jbyteArray, conferenceVideoIdentity)(JNIEnv *env, jclass clazz,
+                                              jlong grid, jint ticket) {
+  (void)clazz;
+  if (grid == 0) return NULL;
+  uint8_t buf[512];
+  size_t len = xm_conference_video_identity(
+      (const XMConferenceVideo *)(intptr_t)grid, (uint32_t)ticket, buf, sizeof(buf));
+  if (len == 0 || len > sizeof(buf)) return NULL;
+  jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
+  if (out == NULL) return NULL;
+  (*env)->SetByteArrayRegion(env, out, 0, (jsize)len, (const jbyte *)buf);
+  return out;
+}
+
+CALL_JNI(jlong, conferenceVideoPort)(JNIEnv *env, jclass clazz, jlong grid, jint ticket) {
+  (void)env;
+  (void)clazz;
+  if (grid == 0) return 0;
+  XMCallVideoPort *port = xm_conference_video_port(
+      (const XMConferenceVideo *)(intptr_t)grid, (uint32_t)ticket);
+  return (jlong)(intptr_t)port;
+}
+
+CALL_JNI(jboolean, conferenceVideoFailed)(JNIEnv *env, jclass clazz, jlong grid) {
+  (void)env;
+  (void)clazz;
+  if (grid == 0) return JNI_TRUE;
+  return xm_conference_video_failed((const XMConferenceVideo *)(intptr_t)grid) ? JNI_TRUE : JNI_FALSE;
+}
+
+CALL_JNI(void, conferenceVideoFree)(JNIEnv *env, jclass clazz, jlong grid) {
+  (void)env;
+  (void)clazz;
+  if (grid != 0) xm_conference_video_free((XMConferenceVideo *)(intptr_t)grid);
 }

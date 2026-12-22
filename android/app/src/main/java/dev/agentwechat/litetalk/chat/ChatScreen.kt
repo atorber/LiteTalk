@@ -101,8 +101,13 @@ import dev.agentwechat.litetalk.pyui.PySearchField
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PySwitch
 import dev.agentwechat.litetalk.pyui.PyTheme
+import androidx.compose.foundation.isSystemInDarkTheme
 import dev.agentwechat.litetalk.pyui.accentContentColor
 import dev.agentwechat.litetalk.pyui.tokenWhite
+import dev.agentwechat.litetalk.settings.AppAppearance
+import dev.agentwechat.litetalk.settings.ChatWallpaper
+import dev.agentwechat.litetalk.settings.observeAsState
+import dev.agentwechat.litetalk.settings.rememberAppPreferences
 import dev.agentwechat.litetalk.workspace.conversationPeerFamily
 import org.json.JSONArray
 import org.json.JSONObject
@@ -177,9 +182,14 @@ internal fun ChatScreen(
     var forwardedRow by remember(threadId) { mutableStateOf<ChatRow?>(null) }
     var translateRow by remember(threadId) { mutableStateOf<Pair<String, ChatRow>?>(null) }
     var showSingleChatInfo by remember(threadId) { mutableStateOf(false) }
+    var showMediaShelf by remember(threadId) { mutableStateOf(false) }
+    var showMentionHistory by remember(threadId) { mutableStateOf(false) }
     var fullscreenText by remember(threadId) { mutableStateOf<String?>(null) }
     var expandedCardResult by remember(threadId) { mutableStateOf<Pair<String, String>?>(null) }
     var cardFriendCandidate by remember(threadId) { mutableStateOf<CardFriendCandidate?>(null) }
+    val mentionHistory = remember(messages, actionHost?.account) {
+        extractMentionHistory(messages, actionHost?.account.orEmpty())
+    }
     // Never retain a row snapshot: sync may redact or replace its media projection.
     var previewID by remember(threadId, mediaLease) { mutableStateOf<String?>(null) }
     val previewRow = messages.firstOrNull { it.id == previewID }?.takeIf(::hasPreviewAttachment)
@@ -248,6 +258,7 @@ internal fun ChatScreen(
             onDismiss = { translateRow = null },
             voiceRow = trans.second,
             ownAccount = actionHost.account,
+            readMedia = readMedia,
         )
     }
     // The controller owns the draft and clears it only after outbox enqueue succeeds.
@@ -440,7 +451,19 @@ internal fun ChatScreen(
         }
     }
 
-    Column(modifier.fillMaxSize().background(colors.chatCanvas).imePadding()) {
+    var viewingLocation by remember(threadId) { mutableStateOf<PickedLocation?>(null) }
+    val appPrefs = rememberAppPreferences()
+    val prefSnapshot = appPrefs.observeAsState()
+    val isDarkTheme = prefSnapshot.appearance == AppAppearance.DARK ||
+        (prefSnapshot.appearance == AppAppearance.SYSTEM && isSystemInDarkTheme())
+    val resolvedChatCanvas = if (prefSnapshot.wallpaper == ChatWallpaper.DEFAULT) {
+        colors.chatCanvas
+    } else {
+        Color(if (isDarkTheme) prefSnapshot.wallpaper.darkHex else prefSnapshot.wallpaper.lightHex)
+    }
+    val bubbleCornerDp = prefSnapshot.bubbleStyle.cornerDp.dp
+
+    Column(modifier.fillMaxSize().background(resolvedChatCanvas).imePadding()) {
         // PyInlineTopBar 自带左右 4dp 与 44dp 返回点击区；多选操作栏移到底部替代输入框。
         if (selecting) {
             PyInlineTopBar(
@@ -547,6 +570,22 @@ internal fun ChatScreen(
                                 contentDescription = "聊天详情",
                                 tint = colors.accent,
                                 modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    if (isGroupThread) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable { showMediaShelf = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = PyIcons.image,
+                                contentDescription = "会话媒体与导出",
+                                tint = colors.accent,
+                                modifier = Modifier.size(19.dp),
                             )
                         }
                     }
@@ -686,6 +725,7 @@ internal fun ChatScreen(
                                         selected = selected,
                                         isClusterStart = isClusterStart,
                                         isClusterEnd = isClusterEnd,
+                                        bubbleCorner = bubbleCornerDp,
                                         mediaInteractive = (isMedia && readMedia != null && mediaLease != 0L) ||
                                             (isFile && readFile != null && mediaLease != 0L),
                                         onQuoteClick = if (canJumpQuote && quoteTargetID != null) {
@@ -711,9 +751,22 @@ internal fun ChatScreen(
                                                     fileID = message.id
                                                 }
                                                 !selecting -> {
+                                                    val payloadObj = message.payloadObject()
+                                                    val locObj = payloadObj.optJSONObject("attachedLocation")
                                                     val pay = extractPaymentCardTarget(threadId, message)
-                                                    val hasForward = message.payloadObject().optJSONObject("attachedForward") != null
+                                                    val hasForward = payloadObj.optJSONObject("attachedForward") != null
                                                     when {
+                                                        locObj != null -> {
+                                                            viewingLocation = PickedLocation(
+                                                                name = locObj.optString("label")
+                                                                    .ifBlank { locObj.optString("name") }
+                                                                    .ifBlank { locObj.optString("poiName", "位置信息") },
+                                                                address = locObj.optString("address")
+                                                                    .ifBlank { locObj.optString("poiname") },
+                                                                latitude = locObj.optDouble("latitude", locObj.optDouble("x", 0.0)),
+                                                                longitude = locObj.optDouble("longitude", locObj.optDouble("y", 0.0)),
+                                                            )
+                                                        }
                                                         pay != null && actionHost != null -> activePaymentTarget = pay
                                                         hasForward && actionHost != null -> forwardedRow = message
                                                         else -> handleRichCardTap(
@@ -773,6 +826,27 @@ internal fun ChatScreen(
                             )
                         }
                     }
+                }
+            }
+            if (mentionHistory.isNotEmpty() && !selecting) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 14.dp, bottom = 6.dp)
+                        .shadow(3.dp, RoundedCornerShape(percent = 50))
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(colors.cardBackground)
+                        .border(0.5.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(percent = 50))
+                        .clickable { showMentionHistory = true }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "@我 (${mentionHistory.size})",
+                        style = PyTheme.type.footnote.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.accent,
+                    )
                 }
             }
             if (!nearLatest && messages.isNotEmpty() && !selecting) {
@@ -1007,6 +1081,16 @@ internal fun ChatScreen(
                             },
                         ),
                     )
+                    payload.optJSONObject("attachedImage") != null && readMedia != null && mediaLease != 0L -> add(
+                        MessageActionMenuItem(
+                            label = "提取图中文字 (OCR)",
+                            icon = PyIcons.translate,
+                            onClick = {
+                                translateRow = "image_ocr" to sheetRow
+                                sheetRowID = null
+                            },
+                        ),
+                    )
                     sheetRow.body.isNotBlank() && isPlainTextMessage(sheetRow) -> {
                         add(
                             MessageActionMenuItem(
@@ -1226,12 +1310,49 @@ internal fun ChatScreen(
                 showSingleChatInfo = false
                 quotedJumpID = targetId
             },
-            onOpenLatestMedia = { mediaRowId ->
+            onOpenLatestMedia = {
                 showSingleChatInfo = false
+                showMediaShelf = true
+            },
+            onDismiss = { showSingleChatInfo = false },
+        )
+    }
+
+    if (showMediaShelf) {
+        ConversationMediaShelfDialog(
+            threadTitle = threadTitle,
+            messages = messages,
+            readMedia = readMedia,
+            canReadMedia = readMedia != null && mediaLease != 0L,
+            onOpenMedia = { mediaRowId ->
+                showMediaShelf = false
                 fileID = null
                 previewID = mediaRowId
             },
-            onDismiss = { showSingleChatInfo = false },
+            onOpenFile = { fileRowId ->
+                showMediaShelf = false
+                previewID = null
+                fileID = fileRowId
+            },
+            onOpenUrl = onOpenWebUrl,
+            onJumpToMessage = { targetId ->
+                showMediaShelf = false
+                quotedJumpID = targetId
+            },
+            onDismiss = { showMediaShelf = false },
+        )
+    }
+
+    if (showMentionHistory) {
+        MentionHistoryDialog(
+            mentions = mentionHistory,
+            senderNames = senderNames,
+            fallbackTitle = threadTitle,
+            onJumpToMessage = { targetId ->
+                showMentionHistory = false
+                quotedJumpID = targetId
+            },
+            onDismiss = { showMentionHistory = false },
         )
     }
 
@@ -1284,6 +1405,14 @@ internal fun ChatScreen(
                 notice = msg
             },
             onDismiss = { cardFriendCandidate = null },
+        )
+    }
+
+    viewingLocation?.let { loc ->
+        LocationViewerDialog(
+            location = loc,
+            onDismiss = { viewingLocation = null },
+            onNotice = { notice = it },
         )
     }
 }
@@ -1508,6 +1637,7 @@ private fun MessageBubble(
     selected: Boolean = false,
     isClusterStart: Boolean = true,
     isClusterEnd: Boolean = true,
+    bubbleCorner: androidx.compose.ui.unit.Dp = PyDim.bubbleCorner,
     mediaInteractive: Boolean = false,
     onQuoteClick: (() -> Unit)? = null,
     swipeToQuoteEnabled: Boolean = false,
@@ -1522,18 +1652,18 @@ private fun MessageBubble(
     val ink = if (message.outgoing) colors.onOutgoingBubble else colors.onIncomingBubble
     val shape = when {
         isClusterStart && message.outgoing -> RoundedCornerShape(
-            topStart = PyDim.bubbleCorner,
+            topStart = bubbleCorner,
             topEnd = 4.dp,
-            bottomEnd = PyDim.bubbleCorner,
-            bottomStart = PyDim.bubbleCorner,
+            bottomEnd = bubbleCorner,
+            bottomStart = bubbleCorner,
         )
         isClusterStart && !message.outgoing -> RoundedCornerShape(
             topStart = 4.dp,
-            topEnd = PyDim.bubbleCorner,
-            bottomEnd = PyDim.bubbleCorner,
-            bottomStart = PyDim.bubbleCorner,
+            topEnd = bubbleCorner,
+            bottomEnd = bubbleCorner,
+            bottomStart = bubbleCorner,
         )
-        else -> RoundedCornerShape(PyDim.bubbleCorner)
+        else -> RoundedCornerShape(bubbleCorner)
     }
     val density = LocalDensity.current
     val swipeThresholdPx = with(density) { 48.dp.toPx() }
@@ -2082,7 +2212,7 @@ private fun SingleChatInfoDialog(
     onToggleMute: (() -> Unit)?,
     canOpenMedia: Boolean,
     onJumpToMessage: (String) -> Unit,
-    onOpenLatestMedia: (String) -> Unit,
+    onOpenLatestMedia: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = PyTheme.colors
@@ -2219,9 +2349,7 @@ private fun SingleChatInfoDialog(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(PyDim.smallCorner))
                         .background(colors.groupedBackground)
-                        .clickable(enabled = canOpenMedia && mediaRows.isNotEmpty()) {
-                            mediaRows.lastOrNull()?.let { onOpenLatestMedia(it.id) }
-                        }
+                        .clickable { onOpenLatestMedia() }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -2237,7 +2365,7 @@ private fun SingleChatInfoDialog(
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = "会话图片与视频（${mediaRows.size}）",
+                            text = "会话媒体与导出（${mediaRows.size}）",
                             style = type.subheadline,
                             color = colors.primaryText,
                         )

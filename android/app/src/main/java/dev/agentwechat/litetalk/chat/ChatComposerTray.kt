@@ -117,6 +117,7 @@ internal fun ChatComposerTray(
     var showContactCardDialog by remember { mutableStateOf(false) }
     var showGroupNoteDialog by remember { mutableStateOf(false) }
     var showPatDialog by remember { mutableStateOf(false) }
+    var showLocationDialog by remember { mutableStateOf(false) }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
@@ -303,6 +304,7 @@ internal fun ChatComposerTray(
                         add(TrayAction("video", "视频", PyIcons.video))
                         if (richHost.sendOriginalVideo != null) add(TrayAction("original_video", "原画视频", PyIcons.finder))
                         add(TrayAction("file", "文件", PyIcons.attachFile))
+                        add(TrayAction("location", "位置", PyIcons.location))
                         add(TrayAction("link", "链接卡片", PyIcons.link))
                         add(TrayAction("music", "音乐卡片", PyIcons.music))
                         add(TrayAction("contact", "联系人名片", PyIcons.contacts))
@@ -344,6 +346,7 @@ internal fun ChatComposerTray(
                                                 videoPicker.launch("video/*")
                                             }
                                             "file" -> filePicker.launch(arrayOf("*/*"))
+                                            "location" -> showLocationDialog = true
                                             "link" -> showLinkDialog = true
                                             "music" -> showMusicDialog = true
                                             "contact" -> showContactCardDialog = true
@@ -554,6 +557,42 @@ internal fun ChatComposerTray(
                         onNotice(describeUploadReply(reply, "拍一拍"))
                     } catch (_: Throwable) {
                         onNotice("拍一拍发送失败。")
+                    }
+                }
+            },
+        )
+    }
+
+    if (showLocationDialog) {
+        LocationPickerDialog(
+            callFeature = richHost.callFeature,
+            recipientForLiveShare = threadID,
+            onDismiss = { showLocationDialog = false },
+            onConfirm = { picked ->
+                showLocationDialog = false
+                scope.launch {
+                    busyLabel = "正在发送位置…"
+                    try {
+                        val params = JSONObject()
+                            .put("recipient", threadID)
+                            .put("latitude", picked.latitude)
+                            .put("longitude", picked.longitude)
+                            .put("scale", 15)
+                            .put("name", picked.name)
+                            .put("address", picked.address)
+                            .put("operation_id", java.util.UUID.randomUUID().toString())
+                        if (!picked.poiId.isNullOrBlank()) params.put("poi_id", picked.poiId)
+                        val reply = richHost.callFeature(
+                            JSONObject()
+                                .put("action", "mobile_feature")
+                                .put("feature", "send_location")
+                                .put("params", params),
+                        )
+                        onNotice(describeUploadReply(reply, "位置「${picked.name}」"))
+                    } catch (_: Throwable) {
+                        onNotice("位置发送失败。")
+                    } finally {
+                        busyLabel = null
                     }
                 }
             },
