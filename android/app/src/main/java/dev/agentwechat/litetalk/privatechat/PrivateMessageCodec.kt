@@ -41,6 +41,29 @@ internal object PrivateMessageCodec {
     private val MAGIC = byteArrayOf(0x58, 0x4D, 0x45, 0x50, 0x01)
     private val RANDOM = SecureRandom()
 
+    /**
+     * iOS 用 `JSONEncoder(outputFormatting: [.sortedKeys, .withoutEscapingSlashes])` 生成名片与信封头，
+     * 而 Android 的 `JSONObject.quote` 会把 `/` 写成 `\/`。base64 里约一半的公钥/密钥含 `/`，于是配对摘要
+     * （HPKE info 的一部分）和信封头字节与 iOS 不一致，跨端无法互相打开私密消息。
+     * 这里按 Swift 的规则生成字符串字面量：只转义 JSON 必需字符，不转义 `/`。
+     */
+    private fun jsonString(value: String): String = buildString {
+        append('"')
+        for (character in value) {
+            when (character) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (character < ' ') append(String.format("\\u%04x", character.code)) else append(character)
+            }
+        }
+        append('"')
+    }
+
     // NIST P-256 curve prime & b for compressed-point decompression.
     private val P256_P = BigInteger("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF", 16)
     private val P256_A = BigInteger("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFC", 16)
@@ -70,9 +93,9 @@ internal object PrivateMessageCodec {
     ) {
         fun canonicalJson(): String = buildString {
             append('{')
-            append("\"account\":").append(JSONObject.quote(account)).append(',')
-            append("\"peer\":").append(JSONObject.quote(peer)).append(',')
-            append("\"publicKey\":").append(JSONObject.quote(Base64.encodeToString(publicKeyCompressed, Base64.NO_WRAP))).append(',')
+            append("\"account\":").append(jsonString(account)).append(',')
+            append("\"peer\":").append(jsonString(peer)).append(',')
+            append("\"publicKey\":").append(jsonString(Base64.encodeToString(publicKeyCompressed, Base64.NO_WRAP))).append(',')
             append("\"version\":").append(version)
             append('}')
         }
@@ -205,7 +228,7 @@ internal object PrivateMessageCodec {
     fun seal(content: Content, id: UUID, pair: Pair, localPrivateKey: PrivateKey): ByteArray {
         require(content.bytes.size in 1..MAX_PAYLOAD) { "内容体积超出私密消息上限" }
         require(validName(content.name)) { "文件名不合法" }
-        val metaJson = "{\"kind\":${JSONObject.quote(content.kind.wire)},\"name\":${JSONObject.quote(content.name)}}"
+        val metaJson = "{\"kind\":${jsonString(content.kind.wire)},\"name\":${jsonString(content.name)}}"
             .toByteArray(Charsets.UTF_8)
         require(metaJson.size <= 2048)
         val plain = u32be(metaJson.size) + metaJson + content.bytes
@@ -231,13 +254,13 @@ internal object PrivateMessageCodec {
         val headerJson = buildString {
             append('{')
             append("\"fromFirst\":").append(pair.isFirst).append(',')
-            append("\"id\":").append(JSONObject.quote(id.toString().uppercase())).append(',')
+            append("\"id\":").append(jsonString(id.toString().uppercase())).append(',')
             append("\"length\":").append(plain.size).append(',')
-            append("\"ownEncapsulation\":").append(JSONObject.quote(Base64.encodeToString(ownEnc, Base64.NO_WRAP))).append(',')
-            append("\"ownKey\":").append(JSONObject.quote(Base64.encodeToString(ownSealedKey, Base64.NO_WRAP))).append(',')
-            append("\"pair\":").append(JSONObject.quote(Base64.encodeToString(pair.digest, Base64.NO_WRAP))).append(',')
-            append("\"remoteEncapsulation\":").append(JSONObject.quote(Base64.encodeToString(remoteEnc, Base64.NO_WRAP))).append(',')
-            append("\"remoteKey\":").append(JSONObject.quote(Base64.encodeToString(remoteSealedKey, Base64.NO_WRAP)))
+            append("\"ownEncapsulation\":").append(jsonString(Base64.encodeToString(ownEnc, Base64.NO_WRAP))).append(',')
+            append("\"ownKey\":").append(jsonString(Base64.encodeToString(ownSealedKey, Base64.NO_WRAP))).append(',')
+            append("\"pair\":").append(jsonString(Base64.encodeToString(pair.digest, Base64.NO_WRAP))).append(',')
+            append("\"remoteEncapsulation\":").append(jsonString(Base64.encodeToString(remoteEnc, Base64.NO_WRAP))).append(',')
+            append("\"remoteKey\":").append(jsonString(Base64.encodeToString(remoteSealedKey, Base64.NO_WRAP)))
             append('}')
         }.toByteArray(Charsets.UTF_8)
 
