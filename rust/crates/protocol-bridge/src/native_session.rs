@@ -3736,7 +3736,7 @@ impl NativeSession {
         self.attempted_send.insert(intent.client_id);
         if let Some(foreground) = foreground {
             if let Some(outcome) = foreground
-                .send_sticker_with_quote(intent.recipient, &client_id, gif, quote)
+                .send_sticker_with_quote(intent.recipient, &client_id, gif, quote.clone())
                 .await
             {
                 return outcome;
@@ -13659,6 +13659,7 @@ mod tests {
             outgoing: false,
             group_sender: None,
             message_type: 1,
+            partial_text: None,
         };
         let approval = Arc::new(AtomicBool::new(true));
         let rt = runtime();

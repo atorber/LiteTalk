@@ -863,6 +863,19 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var foregroundChatSoundPacer = ForegroundChatSoundPacer()
     @ObservationIgnored var foregroundCallSoundPacer = ForegroundCallSoundPacer()
     @ObservationIgnored var foregroundRinging: (cue: ForegroundCallNotices.Ringtone, task: Task<Void, Never>)?
+    var activeCallRingtone: ActiveCallRingtoneInfo?
+    @ObservationIgnored var cachedMyRingBack: RingBackItemPayload?
+    @ObservationIgnored var cachedFriendRingBacks: [String: RingBackItemPayload] = [:]
+    @ObservationIgnored var resolvedFinderRingPaths: [String: String] = [:]
+    @ObservationIgnored var ringBackCacheLoadedAccount: String?
+    @ObservationIgnored var ringBackRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var outgoingRingbackTask: Task<Void, Never>?
+    @ObservationIgnored var activeRingPlayer: AVPlayer?
+    @ObservationIgnored var activeRingFallbackPlayer: AVAudioPlayer?
+    @ObservationIgnored var activeRingEndObserver: NSObjectProtocol?
+    @ObservationIgnored var activeRingTimeObserver: Any?
+    @ObservationIgnored var activeRingStatusObserver: NSKeyValueObservation?
+    @ObservationIgnored var activeRingSessionOwned = false
     @ObservationIgnored lazy var backgroundAudioKeepAlive: BackgroundAudioKeepAlive = {
         let controller = BackgroundAudioKeepAlive()
         controller.onResumeCheck = { [weak self] in self?.refreshBackgroundAudioKeepAlive() }
@@ -1680,6 +1693,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         explicitLoginUntil = nil
         phase = .connected
         reportInterruptedCallIfNeeded()
+        #if os(iOS)
+        scheduleRingBackCacheRefresh()
+        #endif
         mediaSessionBudget = 64 * MediaDownloadPolicy.mib
         setupMediaMonitor()
     }
@@ -2904,6 +2920,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard inbox === store, store.snapshot.account == account,
               !account.isEmpty, momentsFeed.account == account else { return }
         let checkpoint = store.snapshot
+        momentsFeed.reconcileRemoteFeedRead(through: checkpoint.momentFeedReadThrough)
         guard checkpoint.momentReadThrough != nil || checkpoint.momentReadReset != nil else { return }
         var current = momentsFeed.interactionsState
         guard current.reconcileRead(through: checkpoint.momentReadThrough, reset: checkpoint.momentReadReset) else { return }
@@ -2950,7 +2967,13 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             return
         }
         momentsFeed.interactionsState = current
-        if let feed = reply.moments { momentsFeed.snapshot = momentsFeed.retainingHistory(feed) }
+        if let feed = reply.moments {
+            momentsFeed.snapshot = momentsFeed.retainingHistory(feed)
+            for post in feed.posts where post.publisher != owner {
+                momentsFeed.noteFriendFeedPost(createdAt: post.createdAt, author: post.publisher)
+            }
+        }
+        momentsFeed.reconcileRemoteFeedRead(through: inbox.snapshot.momentFeedReadThrough)
         link.updatePushCursor(inbox.snapshot.cursor, generation: generation)
         momentsFeed.lastMomentsSyncError = nil
         if let updatedMoments = reply.moments {

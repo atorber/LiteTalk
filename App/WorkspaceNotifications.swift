@@ -4,6 +4,7 @@ import CoreGraphics
 import Foundation
 import Network
 #if os(iOS)
+import AudioToolbox
 import AVFoundation
 import AVKit
 import ImageIO
@@ -124,6 +125,222 @@ extension NativeWorkspace {
     }
 
     #if os(iOS)
+    private struct PersistedRingBackCache: Codable {
+        var my: RingBackItemPayload?
+        var friends: [String: RingBackItemPayload]
+    }
+
+    private var ringBackCacheDefaultsKey: String { "xm.ringback.cache.v1.\(account)" }
+
+    func loadPersistedRingBackCacheIfNeeded() {
+        guard ringBackCacheLoadedAccount != account else { return }
+        ringBackCacheLoadedAccount = account
+        guard let data = UserDefaults.standard.data(forKey: ringBackCacheDefaultsKey),
+              let decoded = try? JSONDecoder().decode(PersistedRingBackCache.self, from: data) else {
+            return
+        }
+        cachedMyRingBack = decoded.my
+        cachedFriendRingBacks = decoded.friends
+    }
+
+    private func persistRingBackCache() {
+        let snapshot = PersistedRingBackCache(my: cachedMyRingBack, friends: cachedFriendRingBacks)
+        if let data = try? JSONEncoder().encode(snapshot) {
+            UserDefaults.standard.set(data, forKey: ringBackCacheDefaultsKey)
+        }
+    }
+
+    func updateRingBackCache(myRing: RingBackItemPayload?, friendRings: [RingBackItemPayload]?) {
+        loadPersistedRingBackCacheIfNeeded()
+        cachedMyRingBack = myRing
+        if let friendRings {
+            var next: [String: RingBackItemPayload] = [:]
+            for item in friendRings {
+                if let uname = item.friendUsername?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !uname.isEmpty {
+                    next[uname.lowercased()] = item
+                }
+            }
+            cachedFriendRingBacks = next
+        }
+        persistRingBackCache()
+    }
+
+    func scheduleRingBackCacheRefresh() {
+        loadPersistedRingBackCacheIfNeeded()
+        ringBackRefreshTask?.cancel()
+        let generation = receptionGeneration
+        ringBackRefreshTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
+            guard let self, !Task.isCancelled, self.phase == .connected,
+                  self.receptionGeneration == generation else { return }
+            async let myRes = self.callMobileFeature("ringback_action", params: ["op": "my"])
+            var allFriends: [RingBackItemPayload] = []
+            var nextSeq: UInt64 = 0
+            for page in 0..<4 {
+                guard !Task.isCancelled, self.phase == .connected,
+                      self.receptionGeneration == generation else { return }
+                var params: [String: Any] = ["op": "friends"]
+                if page > 0 && nextSeq > 0 {
+                    params["cli_min_seq"] = nextSeq
+                }
+                guard case .success(let frReply) = await self.callMobileFeature("ringback_action", params: params),
+                      let rb = frReply.ringBack else { break }
+                allFriends.append(contentsOf: rb.items)
+                guard rb.hasMore == true, let seq = rb.nextSeq, seq > 0, !rb.items.isEmpty else { break }
+                nextSeq = seq
+            }
+            let myReply = await myRes
+            guard !Task.isCancelled, self.phase == .connected,
+                  self.receptionGeneration == generation else { return }
+            let myItem: RingBackItemPayload? = if case .success(let r) = myReply {
+                r.ringBack?.items.first
+            } else {
+                self.cachedMyRingBack
+            }
+            self.updateRingBackCache(myRing: myItem, friendRings: allFriends.isEmpty ? nil : allFriends)
+        }
+    }
+
+    func resolveCachedIncomingRingBack(for caller: String, isGroup: Bool) -> (item: RingBackItemPayload, isExclusive: Bool)? {
+        loadPersistedRingBackCacheIfNeeded()
+        if !isGroup {
+            let key = caller.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty, let friendItem = cachedFriendRingBacks[key], friendItem.isInvalid != true {
+                return (friendItem, true)
+            }
+        }
+        if let myItem = cachedMyRingBack, myItem.isInvalid != true {
+            return (myItem, false)
+        }
+        return nil
+    }
+
+    private func resolvePlayableRingURL(for item: RingBackItemPayload) async -> URL? {
+        if let audioStr = item.audioUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !audioStr.isEmpty,
+           let url = URL(string: audioStr) {
+            return url
+        }
+        if item.ringType == 2, !item.ringId.isEmpty {
+            if let cachedPath = resolvedFinderRingPaths[item.ringId],
+               FileManager.default.fileExists(atPath: cachedPath) {
+                return URL(fileURLWithPath: cachedPath)
+            }
+            guard phase == .connected else { return nil }
+            var params: [String: Any] = [
+                "op": "resolve_finder",
+                "ring_id": item.ringId,
+                "ring_type": 2,
+            ]
+            if let nonce = item.finderNonceId, !nonce.isEmpty {
+                params["finder_nonce_id"] = nonce
+            }
+            if let finderUser = item.finderUsername, !finderUser.isEmpty {
+                params["username"] = finderUser
+            }
+            if case .success(let reply) = await callMobileFeature("ringback_action", params: params) {
+                if let path = reply.finderVideo?.localPath, !path.isEmpty,
+                   FileManager.default.fileExists(atPath: path) {
+                    resolvedFinderRingPaths[item.ringId] = path
+                    return URL(fileURLWithPath: path)
+                }
+                if let remote = reply.ringBack?.items.first?.audioUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !remote.isEmpty,
+                   let url = URL(string: remote) {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+
+    private func teardownRingPlayers(deactivateSession: Bool) {
+        if let observer = activeRingTimeObserver {
+            activeRingPlayer?.removeTimeObserver(observer)
+            activeRingTimeObserver = nil
+        }
+        if let endObserver = activeRingEndObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            activeRingEndObserver = nil
+        }
+        activeRingStatusObserver?.invalidate()
+        activeRingStatusObserver = nil
+        activeRingPlayer?.pause()
+        activeRingPlayer = nil
+        activeRingFallbackPlayer?.stop()
+        activeRingFallbackPlayer = nil
+        if deactivateSession && activeRingSessionOwned && voiceDisplay == nil {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        activeRingSessionOwned = false
+    }
+
+    private func startLoopedRingPlayer(
+        url: URL,
+        startTs: UInt32,
+        endTs: UInt32,
+        outgoing: Bool,
+        speakerEnabled: Bool,
+        onFailed: @escaping @MainActor () -> Void
+    ) {
+        teardownRingPlayers(deactivateSession: false)
+        let session = AVAudioSession.sharedInstance()
+        do {
+            if outgoing {
+                var options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
+                if speakerEnabled { options.insert(.defaultToSpeaker) }
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+                try session.setActive(true)
+                try session.overrideOutputAudioPort(speakerEnabled ? .speaker : .none)
+            } else {
+                try session.setCategory(.soloAmbient, mode: .default)
+                try session.setActive(true)
+            }
+            activeRingSessionOwned = true
+        } catch {
+            // Fall through and let AVPlayer attempt playback or trigger failure fallback
+        }
+
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
+        let startCMTime = CMTime(seconds: Double(startTs), preferredTimescale: 600)
+        if startTs > 0 {
+            player.seek(to: startCMTime)
+        }
+        activeRingEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak player] _ in
+            guard let player else { return }
+            player.seek(to: startCMTime)
+            player.play()
+        }
+        if endTs > startTs {
+            let endSeconds = Double(endTs)
+            activeRingTimeObserver = player.addPeriodicTimeObserver(
+                forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+                queue: .main
+            ) { [weak player] current in
+                guard let player else { return }
+                if current.seconds >= endSeconds {
+                    player.seek(to: startCMTime)
+                    player.play()
+                }
+            }
+        }
+        activeRingStatusObserver = item.observe(\.status, options: [.new]) { item, _ in
+            if item.status == .failed {
+                Task { @MainActor in
+                    onFailed()
+                }
+            }
+        }
+        activeRingPlayer = player
+        player.play()
+    }
+
     private func permitsForegroundRinging(_ ringtone: ForegroundCallNotices.Ringtone) -> Bool {
         appInForeground && phase == .connected && UIApplication.shared.applicationState == .active &&
             UIApplication.shared.isProtectedDataAvailable && voiceDisplay == nil && decliningCall == nil &&
@@ -132,15 +349,100 @@ extension NativeWorkspace {
 
     private func startForegroundRinging(_ ringtone: ForegroundCallNotices.Ringtone) {
         guard foregroundRinging == nil, permitsForegroundRinging(ringtone),
-              let sound = ForegroundNoticeSound.incomingCall, foregroundCallSoundPacer.take(ringtone) else { return }
+              foregroundCallSoundPacer.take(ringtone) else { return }
         let generation = receptionGeneration
+        let isGroup = ringtone.key.kind == .group
+        let cachedMatch = resolveCachedIncomingRingBack(for: ringtone.thread, isGroup: isGroup)
+
         foregroundRinging = (ringtone, Task { @MainActor [weak self] in
-            defer { if !Task.isCancelled { self?.foregroundRinging = nil } }
+            guard let self else { return }
+            defer {
+                self.teardownRingPlayers(deactivateSession: self.voiceDisplay == nil)
+                if self.outgoingRingbackTask == nil {
+                    self.activeCallRingtone = nil
+                }
+                if !Task.isCancelled {
+                    self.foregroundRinging = nil
+                }
+            }
+
+            var resolvedItem = cachedMatch?.item
+            var isExclusive = cachedMatch?.isExclusive ?? false
+            var playableURL: URL?
+
+            if let item = resolvedItem {
+                playableURL = await self.resolvePlayableRingURL(for: item)
+            }
+
+            if playableURL == nil && !isGroup && !Task.isCancelled &&
+                self.receptionGeneration == generation &&
+                self.permitsForegroundRinging(ringtone) {
+                if case .success(let res) = await self.callMobileFeature("ringback_action", params: [
+                    "op": "friend",
+                    "username": ringtone.thread,
+                    "is_sender": false,
+                ]),
+                   let liveItem = res.ringBack?.items.first(where: { $0.isInvalid != true }) {
+                    resolvedItem = liveItem
+                    isExclusive = liveItem.isExclusive ?? (liveItem.friendUsername != nil)
+                    if isExclusive {
+                        self.cachedFriendRingBacks[ringtone.thread.lowercased()] = liveItem
+                    } else {
+                        self.cachedMyRingBack = liveItem
+                    }
+                    self.persistRingBackCache()
+                    playableURL = await self.resolvePlayableRingURL(for: liveItem)
+                }
+            }
+
+            guard !Task.isCancelled, self.receptionGeneration == generation,
+                  self.callNotices.presentedRingtone == ringtone,
+                  self.permitsForegroundRinging(ringtone),
+                  .now < ringtone.deadline else { return }
+
+            var customPlaying = false
+            var customFailed = false
+            if let url = playableURL, let item = resolvedItem {
+                self.activeCallRingtone = ActiveCallRingtoneInfo(
+                    title: item.title,
+                    author: item.author,
+                    coverUrl: item.coverUrl,
+                    isExclusive: isExclusive,
+                    isOutgoingPeerRing: false
+                )
+                self.startLoopedRingPlayer(
+                    url: url,
+                    startTs: item.startTs ?? 0,
+                    endTs: item.endTs ?? 0,
+                    outgoing: false,
+                    speakerEnabled: false
+                ) {
+                    customFailed = true
+                }
+                customPlaying = true
+            }
+
+            if customPlaying {
+                while !Task.isCancelled && !customFailed {
+                    guard self.receptionGeneration == generation,
+                          self.callNotices.presentedRingtone == ringtone,
+                          self.permitsForegroundRinging(ringtone),
+                          .now < ringtone.deadline else { return }
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                    do { try await Task.sleep(for: .milliseconds(3500)) } catch { return }
+                }
+                if customFailed {
+                    self.teardownRingPlayers(deactivateSession: false)
+                    self.activeCallRingtone = nil
+                }
+            }
+
+            guard let sound = ForegroundNoticeSound.incomingCall else { return }
             var cadence = ForegroundCallRingCadence(ringtone)
             while !Task.isCancelled {
-                guard self?.receptionGeneration == generation,
-                      cadence.takePulse(presented: self?.callNotices.presentedRingtone,
-                                        allowed: self?.permitsForegroundRinging(ringtone) == true, at: .now)
+                guard self.receptionGeneration == generation,
+                      cadence.takePulse(presented: self.callNotices.presentedRingtone,
+                                        allowed: self.permitsForegroundRinging(ringtone), at: .now)
                 else { return }
                 sound.playRingPulse()
                 do { try await Task.sleep(until: cadence.nextPulse, clock: .continuous) } catch { return }
@@ -148,9 +450,135 @@ extension NativeWorkspace {
         })
     }
 
-    func stopForegroundRinging() {
+    func stopForegroundRinging(deactivateSession: Bool = true) {
         foregroundRinging?.task.cancel()
         foregroundRinging = nil
+        if outgoingRingbackTask == nil {
+            activeCallRingtone = nil
+            teardownRingPlayers(deactivateSession: deactivateSession)
+        }
+    }
+
+    func startOutgoingRingback(callID: String, peer: String?, speakerEnabled: Bool) {
+        stopOutgoingRingback(deactivateSession: false)
+        let generation = receptionGeneration
+        let wavURL = Bundle.main.url(forResource: "AgentWechatSoftRing", withExtension: "wav")
+
+        func configureOutgoingSession(speaker: Bool) {
+            let session = AVAudioSession.sharedInstance()
+            var options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
+            if speaker { options.insert(.defaultToSpeaker) }
+            try? session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+            try? session.setActive(true)
+            try? session.overrideOutputAudioPort(speaker ? .speaker : .none)
+            activeRingSessionOwned = true
+        }
+
+        func playFallbackDialPulse() {
+            guard let wavURL else { return }
+            let speaker = voiceDisplay?.speakerEnabled ?? speakerEnabled
+            configureOutgoingSession(speaker: speaker)
+            if activeRingFallbackPlayer == nil {
+                activeRingFallbackPlayer = try? AVAudioPlayer(contentsOf: wavURL)
+                activeRingFallbackPlayer?.volume = 0.55
+            }
+            activeRingFallbackPlayer?.currentTime = 0
+            activeRingFallbackPlayer?.play()
+        }
+
+        outgoingRingbackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.teardownRingPlayers(deactivateSession: false)
+                if self.foregroundRinging == nil {
+                    self.activeCallRingtone = nil
+                }
+                if !Task.isCancelled {
+                    self.outgoingRingbackTask = nil
+                }
+            }
+
+            playFallbackDialPulse()
+
+            var peerItem: RingBackItemPayload?
+            var peerURL: URL?
+            if let peer, !peer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               self.phase == .connected {
+                if case .success(let res) = await self.callMobileFeature("ringback_action", params: [
+                    "op": "friend",
+                    "username": peer,
+                    "is_sender": true,
+                ]),
+                   let item = res.ringBack?.items.first(where: { $0.isInvalid != true }) {
+                    peerItem = item
+                    peerURL = await self.resolvePlayableRingURL(for: item)
+                }
+            }
+
+            guard !Task.isCancelled,
+                  self.receptionGeneration == generation,
+                  let current = self.voiceDisplay,
+                  current.id == callID,
+                  current.phase == .connecting || current.phase == .ringing else { return }
+
+            var customFailed = false
+            if let url = peerURL, let item = peerItem {
+                self.activeRingFallbackPlayer?.stop()
+                self.activeRingFallbackPlayer = nil
+                self.activeCallRingtone = ActiveCallRingtoneInfo(
+                    title: item.title,
+                    author: item.author,
+                    coverUrl: item.coverUrl,
+                    isExclusive: item.isExclusive ?? (item.friendUsername != nil),
+                    isOutgoingPeerRing: true
+                )
+                self.startLoopedRingPlayer(
+                    url: url,
+                    startTs: item.startTs ?? 0,
+                    endTs: item.endTs ?? 0,
+                    outgoing: true,
+                    speakerEnabled: current.speakerEnabled
+                ) {
+                    customFailed = true
+                }
+                while !Task.isCancelled && !customFailed {
+                    guard self.receptionGeneration == generation,
+                          let active = self.voiceDisplay,
+                          active.id == callID,
+                          active.phase == .connecting || active.phase == .ringing else { return }
+                    do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                }
+                if customFailed {
+                    self.teardownRingPlayers(deactivateSession: false)
+                    self.activeCallRingtone = nil
+                }
+            }
+
+            while !Task.isCancelled {
+                guard self.receptionGeneration == generation,
+                      let active = self.voiceDisplay,
+                      active.id == callID,
+                      active.phase == .connecting || active.phase == .ringing else { return }
+                if self.activeRingFallbackPlayer?.isPlaying != true {
+                    playFallbackDialPulse()
+                }
+                do { try await Task.sleep(for: .milliseconds(2800)) } catch { return }
+            }
+        }
+    }
+
+    func updateOutgoingRingbackRoute(speakerEnabled: Bool) {
+        guard outgoingRingbackTask != nil || activeRingSessionOwned else { return }
+        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(speakerEnabled ? .speaker : .none)
+    }
+
+    func stopOutgoingRingback(deactivateSession: Bool = false) {
+        outgoingRingbackTask?.cancel()
+        outgoingRingbackTask = nil
+        if foregroundRinging == nil {
+            activeCallRingtone = nil
+            teardownRingPlayers(deactivateSession: deactivateSession)
+        }
     }
 
     private func playForegroundChatSoundIfAllowed(_ notice: ForegroundChatNotice) -> Bool {

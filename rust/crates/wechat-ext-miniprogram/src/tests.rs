@@ -3414,3 +3414,251 @@ fn wxapkg_rejects_overlapping_entry_memory_bomb_and_header_table_overlap() {
     assert!(MiniProgramPackage::from_plain_wxapkg(&bad_info_len, "wx_short_table").is_err());
 }
 
+#[test]
+fn parses_widget_list_separated_plugins_for_page_apps() {
+    let mut meta = crate::MiniProgramMetadata::default();
+    crate::protocol::apply_attr_kv(
+        &mut meta,
+        "WxaAppVersionInfo",
+        r#"{
+            "AppVersion": 100,
+            "VersionMD5": "mainmd5",
+            "widget_list": [
+                {
+                    "package_type": 12,
+                    "wxapkg_md5": "m12",
+                    "separated_plugin_list": [
+                        {"provider": "wxfa43a4a7041a84de", "inner_version": 7, "md5": "weui_md5"}
+                    ]
+                }
+            ],
+            "module_list": [
+                {
+                    "name": "__APP__",
+                    "md5": "appmd5",
+                    "widget_list": [
+                        {
+                            "package_type": 13,
+                            "wxapkg_md5": "m13",
+                            "separated_plugin_list": [
+                                {"provider": "wx0354ba48aadc0ab2", "inner_version": 3, "md5": "kbone_md5"}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#,
+    );
+    assert!(meta.has_separated_plugins);
+    assert!(meta.plugins.iter().any(|p| p.provider == "wxfa43a4a7041a84de" && p.inner_version == 7 && p.md5 == "weui_md5"));
+    assert!(meta.plugins.iter().any(|p| p.provider == "wx0354ba48aadc0ab2" && p.inner_version == 3 && p.md5 == "kbone_md5"));
+}
+
+#[test]
+fn extended_lib_weui_merges_routes_and_orders_view_scripts_before_page() {
+    let mut main_pkg = MiniProgramPackage {
+        app_id: "wxc026e7662ec26a3a".to_string(),
+        files: Default::default(),
+        config: crate::wxapkg::AppConfig {
+            entry_page_path: Some("pages/index/index.html".to_string()),
+            pages: vec!["pages/index/index".to_string()],
+            ..Default::default()
+        },
+    };
+    main_pkg
+        .files
+        .insert("/app-wxss.js".to_string(), b"/*main wxss*/".to_vec());
+    main_pkg
+        .files
+        .insert("/common.app.js".to_string(), b"/*main common*/".to_vec());
+    main_pkg
+        .files
+        .insert("/webview.app.js".to_string(), b"/*main webview*/".to_vec());
+
+    let mut weui_files = std::collections::BTreeMap::new();
+    weui_files.insert(
+        "/__extended__/wxfa43a4a7041a84de/plugin.json".to_string(),
+        br#"{"main":"index.js"}"#.to_vec(),
+    );
+    weui_files.insert(
+        "/__extended__/wxfa43a4a7041a84de/app-service.js".to_string(),
+        b"/*weui svc*/".to_vec(),
+    );
+    weui_files.insert(
+        "/__extended__/wxfa43a4a7041a84de/app-wxss.js".to_string(),
+        b"/*weui wxss*/".to_vec(),
+    );
+    weui_files.insert(
+        "/__extended__/wxfa43a4a7041a84de/common.app.js".to_string(),
+        b"/*weui common*/".to_vec(),
+    );
+    weui_files.insert(
+        "/__extended__/wxfa43a4a7041a84de/webview.app.js".to_string(),
+        b"/*weui webview*/".to_vec(),
+    );
+    weui_files.insert(
+        "/__extended__/wxfa43a4a7041a84de/page-frame.js".to_string(),
+        b"/*weui pf*/".to_vec(),
+    );
+    let weui_pkg = MiniProgramPackage {
+        app_id: "wxfa43a4a7041a84de".to_string(),
+        files: weui_files,
+        config: Default::default(),
+    };
+    main_pkg.merge_plugin("wxfa43a4a7041a84de", weui_pkg);
+
+    let mut ordinary_files = std::collections::BTreeMap::new();
+    ordinary_files.insert("/appservice.js".to_string(), b"/*ord svc*/".to_vec());
+    ordinary_files.insert("/pageframe.js".to_string(), b"/*ord pf*/".to_vec());
+    let ordinary_pkg = MiniProgramPackage {
+        app_id: "wxplug123".to_string(),
+        files: ordinary_files,
+        config: Default::default(),
+    };
+    main_pkg.merge_plugin("wxplug123", ordinary_pkg);
+
+    assert!(main_pkg
+        .get_file("/__plugins__/wxfa43a4a7041a84de/plugin.json")
+        .is_some());
+
+    let launch = crate::MiniProgramLaunchContext {
+        app_id: "wxc026e7662ec26a3a".to_string(),
+        ..Default::default()
+    };
+    let wx_cfg = crate::build_official_wx_config_json(&main_pkg, &launch, None);
+    let plugs = wx_cfg["separatedPlugins"].as_array().unwrap();
+    let weui_entry = plugs
+        .iter()
+        .find(|p| p["plugin_id"] == "wxfa43a4a7041a84de")
+        .expect("weui separatedPlugins entry");
+    assert_eq!(weui_entry["prefix_path"], serde_json::json!(""));
+    let ord_entry = plugs
+        .iter()
+        .find(|p| p["plugin_id"] == "wxplug123")
+        .expect("ordinary separatedPlugins entry");
+    assert_eq!(ord_entry["prefix_path"], serde_json::json!("__plugins__/wxplug123"));
+
+    let host = crate::MiniProgramVirtualHost {
+        package: &main_pkg,
+        launch: &launch,
+        metadata: None,
+    };
+    assert_eq!(
+        host.read_asset("/__extended__/wxfa43a4a7041a84de/appservice.js")
+            .unwrap()
+            .1,
+        b"/*weui svc*/"
+    );
+    assert!(host
+        .read_asset("/__extended__/wxfa43a4a7041a84de/plugin.json")
+        .is_some());
+    assert_eq!(
+        host.read_asset("/pages/sub/__extended__/wxfa43a4a7041a84de/pageframe.js")
+            .unwrap()
+            .1,
+        b"/*weui pf*/"
+    );
+
+    let plan = crate::collect_dual_page_scripts(&main_pkg, "pages/index/index");
+    let scripts: Vec<&str> = plan["scripts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let weui_wxss_pos = scripts
+        .iter()
+        .position(|s| *s == "/__plugins__/wxfa43a4a7041a84de/app-wxss.js")
+        .expect("weui app-wxss.js present");
+    let weui_wv_pos = scripts
+        .iter()
+        .position(|s| *s == "/__plugins__/wxfa43a4a7041a84de/webview.app.js")
+        .expect("weui webview.app.js present");
+    let main_wxss_pos = scripts
+        .iter()
+        .position(|s| *s == "/app-wxss.js")
+        .expect("main app-wxss.js present");
+    let ord_pf_pos = scripts
+        .iter()
+        .position(|s| *s == "/__plugins__/wxplug123/pageframe.js")
+        .expect("ordinary plugin pageframe.js present");
+    assert!(weui_wxss_pos < main_wxss_pos);
+    assert!(weui_wv_pos < main_wxss_pos);
+    assert!(main_wxss_pos < ord_pf_pos);
+}
+
+#[test]
+fn extended_lib_split_package_fallback_synthesizes_service_and_view_entries() {
+    let mut main_pkg = MiniProgramPackage {
+        app_id: "wxc026e7662ec26a3a".to_string(),
+        files: Default::default(),
+        config: Default::default(),
+    };
+    let mut weui_files = std::collections::BTreeMap::new();
+    weui_files.insert("/common.app.js".to_string(), b"/*w_common*/".to_vec());
+    weui_files.insert("/appservice.app.js".to_string(), b"/*w_svc*/".to_vec());
+    weui_files.insert("/app-wxss.js".to_string(), b"/*w_wxss*/".to_vec());
+    weui_files.insert("/webview.app.js".to_string(), b"/*w_wv*/".to_vec());
+    main_pkg.merge_plugin(
+        "wxfa43a4a7041a84de",
+        MiniProgramPackage {
+            app_id: "wxfa43a4a7041a84de".to_string(),
+            files: weui_files,
+            config: Default::default(),
+        },
+    );
+    let launch = crate::MiniProgramLaunchContext {
+        app_id: "wxc026e7662ec26a3a".to_string(),
+        ..Default::default()
+    };
+    let host = crate::MiniProgramVirtualHost {
+        package: &main_pkg,
+        launch: &launch,
+        metadata: None,
+    };
+    let svc = String::from_utf8(
+        host.read_asset("/__extended__/wxfa43a4a7041a84de/appservice.js")
+            .expect("synthesized appservice.js")
+            .1,
+    )
+    .unwrap();
+    assert!(svc.contains("/*w_common*/"));
+    assert!(svc.contains("/*w_svc*/"));
+    assert!(svc.find("/*w_common*/").unwrap() < svc.find("/*w_svc*/").unwrap());
+
+    let pf = String::from_utf8(
+        host.read_asset("/__extended__/wxfa43a4a7041a84de/pageframe.js")
+            .expect("synthesized pageframe.js")
+            .1,
+    )
+    .unwrap();
+    assert!(pf.contains("/*w_wxss*/"));
+    assert!(pf.contains("/*w_common*/"));
+    assert!(pf.contains("/*w_wv*/"));
+}
+
+#[test]
+fn parses_client_js_ext_info_and_camelcase_separated_plugin_list() {
+    let mut meta = MiniProgramMetadata::default();
+    crate::protocol::apply_attr_kv(
+        &mut meta,
+        "WxaAppVersionInfo",
+        r#"{
+            "AppVersion": 42,
+            "VersionMD5": "hostmd5",
+            "separatedPluginList": [
+                {"pluginId": "wxfa43a4a7041a84de", "inner_version": 0, "md5": ""}
+            ],
+            "client_js_ext_info": "{\"call_plugin_info\":[{\"appId\":\"wxfa43a4a7041a84de\",\"inner_version\":9,\"md5\":\"weuimd5\",\"prefix_path\":\"\"}]}"
+        }"#,
+    );
+    assert!(meta.has_separated_plugins);
+    let weui = meta
+        .plugins
+        .iter()
+        .find(|p| p.provider == "wxfa43a4a7041a84de")
+        .expect("weui plugin entry");
+    assert_eq!(weui.inner_version, 9);
+    assert_eq!(weui.md5, "weuimd5");
+}
+

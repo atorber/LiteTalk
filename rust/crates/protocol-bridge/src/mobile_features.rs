@@ -984,6 +984,8 @@ pub(crate) enum MobileFeatureCommand {
         offset: u32,
         #[serde(default)]
         cli_min_seq: u64,
+        #[serde(default)]
+        is_sender: bool,
     },
     ChatRoomExtraAction {
         op: String,
@@ -2312,6 +2314,7 @@ impl NativeSession {
                 end_ts,
                 offset,
                 cli_min_seq,
+                is_sender,
             } => {
                 let is_resolve = op == "resolve_finder";
                 let reply = cat1_ext::ringback_action_guarded(
@@ -2327,6 +2330,7 @@ impl NativeSession {
                         end_ts,
                         offset,
                         cli_min_seq,
+                        is_sender,
                     },
                     guard,
                 )

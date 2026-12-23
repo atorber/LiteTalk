@@ -1408,6 +1408,7 @@ private struct ConversationComposerInputSection: View {
     let hasVoiceSendTask: Bool
     let typeSize: DynamicTypeSize
     let quoting: MessageKey?
+    let quotingPartialText: String?
     let mentioning: [String]
     let mentioningEveryone: Bool
     @Bindable var composerDraft: ComposerDraftState
@@ -1428,7 +1429,8 @@ private struct ConversationComposerInputSection: View {
     @State private var dictationPrefix = ""
 
     private var currentInput: ConversationComposerDraft {
-        .init(text: composerDraft.text, quote: quoting, mentions: mentioning, mentionEveryone: mentioningEveryone)
+        .init(text: composerDraft.text, quote: quoting, mentions: mentioning,
+              mentionEveryone: mentioningEveryone, quotePartialText: quotingPartialText)
     }
 
     var body: some View {
@@ -1731,6 +1733,8 @@ private struct ConversationScreen: View {
     @State private var notificationReader = UUID()
     @State private var isReadingForNotification = false
     @State private var quoting: MessageKey?
+    @State private var quotingPartialText: String?
+    @State private var partialQuoteSheetMessage: ChatMessage?
     @State private var mentioning: [String] = []
     @State private var mentioningEveryone = false
     @State private var chooseMembers = false
@@ -2126,7 +2130,8 @@ private struct ConversationScreen: View {
 
 
     private var composerDraftInput: ConversationComposerDraft {
-        .init(text: composerDraft.text, quote: quoting, mentions: mentioning, mentionEveryone: mentioningEveryone)
+        .init(text: composerDraft.text, quote: quoting, mentions: mentioning,
+              mentionEveryone: mentioningEveryone, quotePartialText: quotingPartialText)
     }
 
     private func restoreComposerDraft() {
@@ -2134,6 +2139,7 @@ private struct ConversationScreen: View {
         composerDraft.revision = saved?.revision
         composerDraft.text = saved?.input.text ?? ""
         quoting = saved?.input.quote
+        quotingPartialText = saved?.input.quotePartialText
         mentioning = saved?.input.mentions ?? []
         mentioningEveryone = saved?.input.mentionEveryone ?? false
         composerDraft.conflict = false
@@ -3043,13 +3049,20 @@ private struct ConversationScreen: View {
                     HStack(spacing: 8) {
                         Image(systemName: "quote.bubble").foregroundStyle(.tint)
                             .accessibilityHidden(true)
-                        Text(verbatim: WeChatEmojiDisplay.bundled.render(store.quoteOriginal(quoting)?.body ?? AppLanguage.text("原消息已不可引用")))
+                        let quoteLabel: String = {
+                            if let partial = quotingPartialText, !partial.isEmpty {
+                                return AppLanguage.text("引用部分内容：") + partial
+                            }
+                            return store.quoteOriginal(quoting)?.body ?? AppLanguage.text("原消息已不可引用")
+                        }()
+                        Text(verbatim: WeChatEmojiDisplay.bundled.render(quoteLabel))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                         Spacer(minLength: 6)
                         Button {
                             self.quoting = nil
+                            self.quotingPartialText = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
@@ -3126,6 +3139,7 @@ private struct ConversationScreen: View {
                             hasVoiceSendTask: voiceSendTask != nil,
                             typeSize: typeSize,
                             quoting: quoting,
+                            quotingPartialText: quotingPartialText,
                             mentioning: mentioning,
                             mentioningEveryone: mentioningEveryone,
                             composerDraft: composerDraft,
@@ -3465,17 +3479,22 @@ private struct ConversationScreen: View {
                 chatID: chat.id,
                 simulated: native == nil,
                 workspace: native,
-                quotePreview: quoting.flatMap { store.quoteOriginal($0)?.body }
+                quotePreview: quotingPartialText ?? quoting.flatMap { store.quoteOriginal($0)?.body }
             ) { sticker in
                 guard chooseSticker, canSend else { return }
                 let activeQuote = quoting
+                let activePartial = quotingPartialText
                 chooseSticker = false
                 Task {
                     let driver: any StickerSubmissionDriver
                     if let native { driver = native } else { driver = FixtureTextDriver() }
                     if await store.sendSticker(sticker, to: chat.id, confirmedRecipient: chat.id,
-                                               quoting: activeQuote, using: driver) {
-                        if let activeQuote, quoting == activeQuote { quoting = nil }
+                                               quoting: activeQuote, quotePartialText: activePartial,
+                                               using: driver) {
+                        if let activeQuote, quoting == activeQuote {
+                            quoting = nil
+                            quotingPartialText = nil
+                        }
                     } else {
                         stickerError = true
                     }
@@ -3505,10 +3524,20 @@ private struct ConversationScreen: View {
             VoiceComposePanel(
                 recipient: store.currentTitle(chat),
                 simulated: native == nil,
-                quotePreview: quoting.flatMap { store.quoteOriginal($0)?.body },
+                quotePreview: quotingPartialText ?? quoting.flatMap { store.quoteOriginal($0)?.body },
                 onRecordingChanged: { typingController?.onRecordingChanged($0) }
             ) { recording in
                 performSendVoiceRecording(recording)
+            }
+        }
+        .sheet(item: $partialQuoteSheetMessage) { targetMsg in
+            PartialQuotePickerSheet(
+                fullText: store.copyableChatText(targetMsg) ?? targetMsg.body
+            ) { selected in
+                guard canView, store.quoteOriginal(targetMsg.key) != nil else { return }
+                quoting = targetMsg.key
+                quotingPartialText = selected
+                composerFocused = true
             }
         }
         .sheet(item: $playingVoice) { selection in
@@ -3521,7 +3550,7 @@ private struct ConversationScreen: View {
         }
         .sheet(item: $attachmentReview, onDismiss: { reviewedComposerText = nil }) { media in
             let text = reviewedComposerText
-            let quotePreview = (text?.quote ?? quoting).flatMap { store.quoteOriginal($0)?.body }
+            let quotePreview = (text?.quotePartialText ?? quotingPartialText) ?? (text?.quote ?? quoting).flatMap { store.quoteOriginal($0)?.body }
             ConversationAttachmentReview(draft: media, recipient: store.currentTitle(chat), simulated: native == nil,
                                          text: text, quotePreview: quotePreview,
                                          textPermitted: text.map(permitsCombinedText) ?? false) { order in
@@ -3952,9 +3981,19 @@ private struct ConversationScreen: View {
             Button {
                 guard canView, store.quoteOriginal(message.key) != nil else { return }
                 quoting = message.key
+                quotingPartialText = nil
                 composerFocused = true
             } label: {
                 Label(AppLanguage.text("引用回复"), systemImage: "quote.bubble")
+            }
+            if let source = store.copyableChatText(message), source.count > 1 {
+                Button {
+                    guard canView, store.quoteOriginal(message.key) != nil else { return }
+                    composerFocused = false
+                    partialQuoteSheetMessage = message
+                } label: {
+                    Label(AppLanguage.text("引用部分文字"), systemImage: "selection.pin.in.out")
+                }
             }
         }
         if native != nil, canSend, let targetUserID = patTargetID(for: message) {
@@ -4492,7 +4531,7 @@ private struct ConversationScreen: View {
                 .padding(12)
                 .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
         } else if let record = message.callHistory {
-            callHistoryBubble(record)
+            callHistoryBubble(record, outgoing: message.outgoing)
         } else if let werunCard = message.applicationMessage?.weRunRankCard {
             Button {
                 showWeRunFromBiz = true
@@ -4742,23 +4781,14 @@ private struct ConversationScreen: View {
         }
     }
 
-    private func callHistoryBubble(_ record: CallHistorySummary) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: record.video == true ? "video.fill" :
-                    (record.missed == true ? "phone.down.fill" : "phone.fill"))
-                .font(.body.weight(.medium))
-                .foregroundStyle(record.missed == true ? Color.red : .primary)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(LocalizedStringKey(record.label)).font(.subheadline.weight(.semibold))
-                if let detail = record.detail {
-                    Text(verbatim: detail).font(.caption).foregroundStyle(.secondary)
-                } else if record.missed == true {
-                    Text("未接听").font(.caption).foregroundStyle(.red)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
+    private func callHistoryBubble(_ record: CallHistorySummary, outgoing: Bool) -> some View {
+        CallHistoryBubbleView(
+            record: record,
+            outgoing: outgoing,
+            chat: chat,
+            store: store,
+            native: native
+        )
     }
 
     private func isGroupableMedia(_ message: ChatMessage) -> Bool {
@@ -4890,6 +4920,7 @@ private struct ConversationScreen: View {
             onQuote: { target in
                 guard canSend, !target.isLocal else { return }
                 quoting = target.key
+                quotingPartialText = nil
                 composerFocused = true
             },
             onTapAvatar: {
@@ -5252,6 +5283,7 @@ private struct ConversationScreen: View {
     private func performSendVoiceRecording(_ recording: VoiceRecording) {
         guard recordingVoice, canSend, scenePhase == .active, voiceSendTask == nil else { return }
         let activeQuote = quoting
+        let activePartial = quotingPartialText
         typingController?.onMessageSent(sentText: false)
         recordingVoice = false
         voiceSendTask = Task {
@@ -5260,11 +5292,15 @@ private struct ConversationScreen: View {
             if let native { driver = native } else { driver = FixtureTextDriver() }
             let result = await store.sendVoiceRecording(recording, to: chat.id,
                                                         confirmedRecipient: chat.id,
-                                                        quoting: activeQuote, using: driver)
+                                                        quoting: activeQuote, quotePartialText: activePartial,
+                                                        using: driver)
             if canView { returnToLatest(messages, endingSearch: readingSearchTarget) }
             switch result {
             case .complete:
-                if let activeQuote, quoting == activeQuote { quoting = nil }
+                if let activeQuote, quoting == activeQuote {
+                    quoting = nil
+                    quotingPartialText = nil
+                }
             case .notStarted:
                 voiceStatus = "这次录音没有开始发送，请检查会话或连接状态。"
             case .stopped(let confirmed, let total, let uncertain):
@@ -5299,6 +5335,7 @@ private struct ConversationScreen: View {
         let groupCount: Int? = groupID != nil ? mediaGroupCount : nil
         let reviewed = text.map { AttachmentBatchText(input: $0, composerRevision: composerDraft.revision) }
         let mediaQuote = reviewed == nil ? quoting : nil
+        let mediaQuotePartial = mediaQuote != nil ? quotingPartialText : nil
         attachmentReview = nil
         typingController?.onMessageSent(sentText: text != nil)
         attachmentSendTask = Task {
@@ -5313,10 +5350,14 @@ private struct ConversationScreen: View {
                                                          confirmedRecipient: chat.id, using: driver, diskDriver: native,
                                                          text: reviewed, textDriver: driver, imageGroupID: groupID,
                                                          imageGroupCount: groupCount, mediaQuote: mediaQuote,
+                                                         mediaQuotePartialText: mediaQuotePartial,
                                                          didQueueText: {
                 clearSubmittedComposer()
             }, didQueueMediaQuote: {
-                if let mediaQuote, quoting == mediaQuote { quoting = nil }
+                if let mediaQuote, quoting == mediaQuote {
+                    quoting = nil
+                    quotingPartialText = nil
+                }
             }) {
                 guard canSend, scenePhase == .active else { return false }
                 if let native { return native.attachmentBatchScope(in: store, recipient: chat.id) == scope }
@@ -5472,7 +5513,9 @@ private struct ConversationScreen: View {
         case .compose(let body, let target, let ids, let everyone):
             guard restoredComposerDraft, !composerDraft.conflict, composerDraft.text == body, quoting == target,
                   mentioning == ids, mentioningEveryone == everyone else { invalid = true; return }
-            guard let saved = store.enqueueText(body, to: chat.id, quoting: target, mentioning: ids,
+            guard let saved = store.enqueueText(body, to: chat.id, quoting: target,
+                                                quotePartialText: quotingPartialText,
+                                                mentioning: ids,
                                                 mentionEveryone: everyone,
                                                 consuming: .editor(expectedRevision: composerDraft.revision)) else {
                 if store.savedComposerDraft(in: chat.id)?.revision != composerDraft.revision {
@@ -5497,6 +5540,7 @@ private struct ConversationScreen: View {
         composerDraft.notSaved = false
         composerDraft.text = ""
         quoting = nil
+        quotingPartialText = nil
         mentioning = []
         mentioningEveryone = false
     }
@@ -8544,14 +8588,15 @@ private struct QuotedContext: View {
             .buttonStyle(.plain)
             .accessibilityHint("定位到此会话中的原消息")
         case .embedded(let excerpt, let localID):
+            let chipTitle = excerpt.partialText != nil ? "引用部分内容" : "引用片段"
             if let localID {
                 Button { reveal(localID) } label: {
-                    chip("引用片段", text: excerpt.label, symbol: "quote.bubble", link: true)
+                    chip(chipTitle, text: excerpt.label, symbol: "quote.bubble", link: true)
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("定位到此会话中的原消息")
             } else {
-                chip("引用片段 · 原消息不在本机", text: excerpt.label, symbol: "quote.bubble", link: false)
+                chip("\(chipTitle) · 原消息不在本机", text: excerpt.label, symbol: "quote.bubble", link: false)
             }
         case .recalled:
             chip("引用", text: "原消息已撤回", symbol: "arrow.uturn.backward", link: false)
@@ -8585,6 +8630,149 @@ private struct QuotedContext: View {
         .frame(minHeight: link ? 44 : 34)
         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct PartialQuoteSelectableTextView: UIViewRepresentable {
+    let text: String
+    @Binding var selectedText: String
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        @Binding var selectedText: String
+        let fullText: String
+
+        init(fullText: String, selectedText: Binding<String>) {
+            self.fullText = fullText
+            self._selectedText = selectedText
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            let range = textView.selectedRange
+            guard range.length > 0, let swiftRange = Range(range, in: fullText) else {
+                if !selectedText.isEmpty { selectedText = "" }
+                return
+            }
+            let picked = String(fullText[swiftRange])
+            if picked != selectedText { selectedText = picked }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(fullText: text, selectedText: $selectedText)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = true
+        tv.backgroundColor = .clear
+        tv.font = .preferredFont(forTextStyle: .body)
+        tv.textColor = .label
+        tv.text = text
+        tv.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
+        tv.delegate = context.coordinator
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if uiView.text != text {
+            uiView.text = text
+        }
+    }
+}
+
+private struct PartialQuotePickerSheet: View {
+    let fullText: String
+    let onConfirm: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedText = ""
+
+    private var segments: [String] {
+        fullText
+            .components(separatedBy: CharacterSet(charactersIn: "\n。！？；!?;"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != fullText }
+    }
+
+    private var validSelection: String? {
+        guard !selectedText.isEmpty, selectedText != fullText, fullText.contains(selectedText) else {
+            return nil
+        }
+        return selectedText
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(AppLanguage.text("长按选择需要引用的文字片段，或轻点下方快捷分句："))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+
+                PartialQuoteSelectableTextView(text: fullText, selectedText: $selectedText)
+                    .frame(minHeight: 150, maxHeight: 280)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 16)
+
+                if !segments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(segments.prefix(12).enumerated()), id: \.offset) { _, seg in
+                                Button {
+                                    selectedText = seg
+                                } label: {
+                                    Text(seg)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(selectedText == seg ? Color.accentColor.opacity(0.18) : Color(.secondarySystemGroupedBackground),
+                                                    in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+
+                if let validSelection {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(AppLanguage.text("已选引用内容"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: validSelection)
+                            .font(.footnote)
+                            .lineLimit(3)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 16)
+                }
+
+                Spacer()
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle(AppLanguage.text("引用部分文字"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLanguage.text("取消")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AppLanguage.text("引用所选文字")) {
+                        guard let validSelection else { return }
+                        onConfirm(validSelection)
+                        dismiss()
+                    }
+                    .disabled(validSelection == nil)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -10457,5 +10645,110 @@ private struct WeRunRankCardBubbleView: View {
             .foregroundStyle(weRunGreen)
             .frame(width: 24, height: 24)
             .background(weRunGreen.opacity(0.14), in: Circle())
+    }
+}
+
+private struct CallHistoryBubbleView: View {
+    let record: CallHistorySummary
+    let outgoing: Bool
+    let chat: Chat
+    let store: DemoStore
+    let native: NativeWorkspace?
+
+    @State private var redialSelection: VoiceDialSelection?
+
+    private var iconName: String {
+        if record.video == true {
+            return (record.isMissedOrFailed && !outgoing) ? "video.slash.fill" : "video.fill"
+        }
+        if record.isMissedOrFailed && !outgoing {
+            return "phone.down.fill"
+        }
+        return outgoing ? "phone.arrow.up.right.fill" : "phone.fill"
+    }
+
+    private var iconColor: Color {
+        if record.missed == true && !outgoing {
+            return .red
+        }
+        if record.isMissedOrFailed {
+            return .orange
+        }
+        return .primary
+    }
+
+    private var statusText: String {
+        record.localizedStatus(outgoing: outgoing)
+    }
+
+    private var localizedLabel: String {
+        record.video.map {
+            $0 ? AppLanguage.text("视频通话") : AppLanguage.text("语音通话")
+        } ?? AppLanguage.text("语音/视频通话")
+    }
+
+    private var pillContent: some View {
+        HStack(spacing: 8) {
+            if !outgoing {
+                Image(systemName: iconName)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(iconColor)
+                    .accessibilityHidden(true)
+            }
+            Text(verbatim: statusText)
+                .font(.subheadline)
+                .foregroundStyle((record.missed == true && !outgoing) ? Color.red : .primary)
+            if !outgoing && record.missed == true {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+            }
+            if outgoing {
+                Image(systemName: iconName)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(iconColor)
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(localizedLabel)，\(statusText)")
+    }
+
+    var body: some View {
+        if !chat.group, let native {
+            Button {
+                if let selection = native.voiceDialSelection(for: chat, in: store) {
+                    redialSelection = selection
+                }
+            } label: {
+                pillContent
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .confirmationDialog(
+                AppLanguage.text("发起通话？"),
+                isPresented: Binding(
+                    get: { redialSelection != nil },
+                    set: { if !$0 { redialSelection = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: redialSelection
+            ) { selection in
+                Button(AppLanguage.text("语音通话")) {
+                    native.dialVoice(selection, for: chat, in: store)
+                    redialSelection = nil
+                }
+                Button(AppLanguage.text("视频通话")) {
+                    native.dialVoice(selection, for: chat, in: store, video: true)
+                    redialSelection = nil
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) {
+                    redialSelection = nil
+                }
+            }
+        } else {
+            pillContent
+        }
     }
 }

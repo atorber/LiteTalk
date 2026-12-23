@@ -536,6 +536,10 @@ final class MomentsFeedStore {
     var ownCoverLocalImage: UIImage?
     var ownCoverLoadedLease: UUID?
     var stickyFeedIds: Set<String> = []
+    var feedReadThrough: UInt32 = 0
+    var latestFriendPostTime: UInt32 = 0
+    var latestFriendAuthor: String? = nil
+    var hasUnreadFriendFeed: Bool { latestFriendPostTime > feedReadThrough }
     var collapseMarketingMoments: Bool = UserDefaults.standard.object(forKey: "xm.moments.collapseMarketingMoments") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(collapseMarketingMoments, forKey: "xm.moments.collapseMarketingMoments")
@@ -548,6 +552,40 @@ final class MomentsFeedStore {
 
     private static func stickyDefaultsKey(for account: String) -> String {
         "xm.moments.sticky.\(account)"
+    }
+
+    private static func feedReadThroughDefaultsKey(for account: String) -> String {
+        "xm.moments.feedReadThrough.\(account)"
+    }
+
+    func loadFeedReadThrough(for account: String) {
+        guard !account.isEmpty else {
+            feedReadThrough = 0
+            return
+        }
+        let raw = UserDefaults.standard.integer(forKey: Self.feedReadThroughDefaultsKey(for: account))
+        feedReadThrough = raw > 0 ? UInt32(clamping: raw) : 0
+    }
+
+    func noteFriendFeedPost(createdAt: UInt32, author: String) {
+        guard createdAt > 0, author != account else { return }
+        if createdAt > latestFriendPostTime {
+            latestFriendPostTime = createdAt
+            latestFriendAuthor = author
+        }
+    }
+
+    func markFeedRead(through: UInt32) {
+        guard through > feedReadThrough else { return }
+        feedReadThrough = through
+        if !account.isEmpty {
+            UserDefaults.standard.set(Int(through), forKey: Self.feedReadThroughDefaultsKey(for: account))
+        }
+    }
+
+    func reconcileRemoteFeedRead(through: UInt32?) {
+        guard let through, through > feedReadThrough else { return }
+        markFeedRead(through: through)
     }
 
     func loadStickyFeeds(for account: String) {
@@ -642,6 +680,9 @@ final class MomentsFeedStore {
         ownCoverLoadedLease = nil
         loadPersistedCovers(for: newAccount)
         loadStickyFeeds(for: newAccount)
+        loadFeedReadThrough(for: newAccount)
+        latestFriendPostTime = 0
+        latestFriendAuthor = nil
     }
 
     func retainingHistory(_ feed: MomentsSnapshot, removing: Set<String> = []) -> MomentsSnapshot {
@@ -2526,7 +2567,12 @@ struct MomentsPanel: View {
                                     hasMore: feed.canLoadMore, count: retained.posts.count)
             snapshot = retained
             if !silent { notice = nil }
-            if mode == "refresh" { feedStore.lastSilentRefreshAt = .now }
+            if mode == "refresh" {
+                feedStore.lastSilentRefreshAt = .now
+                let maxFriendTime = retained.posts.filter { $0.publisher != owner }.map(\.createdAt).max() ?? 0
+                let nowSec = UInt32(max(0, Date().timeIntervalSince1970))
+                feedStore.markFeedRead(through: max(maxFriendTime, nowSec))
+            }
             let currentIDs = Set(retained.posts.map(\.id))
             let vanishedOwnIDs = previousOwnIDs.subtracting(currentIDs)
             if !vanishedOwnIDs.isEmpty, let store = workspace.inbox {

@@ -4254,13 +4254,14 @@ public final class MiniProgramDualRuntimeCoordinator {
                 let isEmbedded = (event == "openEmbeddedMiniProgram")
                 let returnID = UUID()
                 let resolvedRefId = isAppIdValid ? targetAppId : normUser
+                let parentAppId = session.launchInfo.appId.isEmpty ? session.metadata.appId : session.launchInfo.appId
                 let childItem = MiniProgramRuntimeState.ChildLaunchItem(
                     launch: MiniProgramLaunchInfo(
                         appId: targetAppId,
                         username: normUser.isEmpty ? nil : normUser,
                         pagePath: params["path"] as? String,
                         scene: 1037,
-                        referrerInfo: MiniProgramReferrerInfo(appId: session.launchInfo.appId, extraData: extraMap),
+                        referrerInfo: MiniProgramReferrerInfo(appId: parentAppId, extraData: extraMap),
                         accountUsername: session.launchInfo.accountUsername,
                         accountDisplayName: session.launchInfo.accountDisplayName
                     ),
@@ -6140,6 +6141,12 @@ public final class MiniProgramDualRuntimeCoordinator {
                 reply(#"{"errMsg":"openBusinessView:fail invalid businessType"}"#)
                 return
             }
+            if Self.shouldFallbackOpenBusinessViewToNativePhone(businessType) {
+                // publicLib's FakeNativeGetPhone falls back to WAWebview's native getPhoneNumber
+                // JSAPI (LiteTalk's native phoneAuthPrompt flow) on any non-cancel failure.
+                reply(Self.openBusinessViewNativePhoneFallbackJSON)
+                return
+            }
             let res = await bridgeHandler(session.sessionId, "openBusinessView", rawParamsJSON)
             let obj = MiniProgramHostPermissions.object(res.resultJSON) ?? [:]
             let targetAppId = (obj["appId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6153,12 +6160,18 @@ public final class MiniProgramDualRuntimeCoordinator {
                state.childLaunch == nil, state.embeddedChildLaunch == nil {
                 let extraRaw = params["extraData"] as? [String: Any] ?? [:]
                 let extraMap = extraRaw.reduce(into: [String: String]()) { $0[$1.key] = "\($1.value)" }
-                let path = ((obj["pathAndQuery"] as? String)?.isEmpty == false ? (obj["pathAndQuery"] as? String) : (obj["path"] as? String))
+                var path = ((obj["pathAndQuery"] as? String)?.isEmpty == false ? (obj["pathAndQuery"] as? String) : (obj["path"] as? String))
+                if let currentPath = path, !currentPath.contains("?"),
+                   let qs = (params["queryString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !qs.isEmpty {
+                    path = currentPath + "?" + qs
+                }
+                let parentAppId = session.launchInfo.appId.isEmpty ? session.metadata.appId : session.launchInfo.appId
                 let child = MiniProgramLaunchInfo(
                     appId: targetAppId,
                     pagePath: path,
                     scene: 1037,
-                    referrerInfo: MiniProgramReferrerInfo(appId: session.launchInfo.appId, extraData: extraMap),
+                    referrerInfo: MiniProgramReferrerInfo(appId: parentAppId, extraData: extraMap),
                     accountUsername: session.launchInfo.accountUsername,
                     accountDisplayName: session.launchInfo.accountDisplayName
                 )
@@ -7419,6 +7432,12 @@ public final class MiniProgramDualRuntimeCoordinator {
             return false
         }
         return !path.split(separator: "/", omittingEmptySubsequences: false).contains("..")
+    }
+
+    static let openBusinessViewNativePhoneFallbackJSON = #"{"errMsg":"openBusinessView:fail fallback to nativeGetPhone"}"#
+
+    static func shouldFallbackOpenBusinessViewToNativePhone(_ businessType: String) -> Bool {
+        businessType == "weappGetPhoneNumber"
     }
 
     private static func isExpectedViewScriptSkip(_ path: String, loadedNormalizedPaths: Set<String>) -> Bool {

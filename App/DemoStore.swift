@@ -77,6 +77,8 @@ struct CallHistorySummary: Codable, Equatable {
 
     var video: Bool? = nil
     var missed: Bool? = nil
+    var outcome: String? = nil
+    var durationSeconds: UInt32? = nil
     // Transient, domain-separated hashes. Removed before storing the chat row.
     var fingerprints: [String]? = nil
 
@@ -88,6 +90,113 @@ struct CallHistorySummary: Codable, Equatable {
             !fingerprints.allSatisfy(AttachedFile.validDigest) { return false }
         return detail.map { safeCardText($0, max: 512) && $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) &&
             !$0.contains("<") && !$0.contains(">") } ?? true
+    }
+
+    static func formatDuration(_ seconds: UInt32) -> String {
+        let hrs = seconds / 3600
+        let mins = (seconds % 3600) / 60
+        let secs = seconds % 60
+        if hrs > 0 {
+            return String(format: "%02d:%02d:%02d", hrs, mins, secs)
+        }
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    var isMissedOrFailed: Bool {
+        if missed == true { return true }
+        switch outcome {
+        case "not_answered", "not_answered_by_peer", "busy", "busy_peer", "interrupted", "not_connected":
+            return true
+        case "connected", "ended":
+            return false
+        default:
+            if let d = detail {
+                return d.contains("未接听") || d.contains("通话中断") || d.contains("忙线") || d.contains("无应答")
+            }
+            return false
+        }
+    }
+
+    func localizedStatus(outgoing: Bool) -> String {
+        if let durationSeconds, durationSeconds > 0 {
+            return "\(AppLanguage.text("通话时长")) \(Self.formatDuration(durationSeconds))"
+        }
+        if let outcome {
+            switch outcome {
+            case "connected":
+                if let detail, !detail.isEmpty { return detail }
+                return AppLanguage.text("通话已结束")
+            case "canceled":
+                return AppLanguage.text("已取消")
+            case "canceled_by_peer":
+                return outgoing ? AppLanguage.text("对方已取消") : AppLanguage.text("对方已取消")
+            case "declined":
+                return AppLanguage.text("已拒绝")
+            case "declined_by_peer":
+                return AppLanguage.text("对方已拒绝")
+            case "busy":
+                return AppLanguage.text("忙线未接听")
+            case "busy_peer":
+                return AppLanguage.text("对方忙线中")
+            case "not_answered":
+                return AppLanguage.text("未接听")
+            case "not_answered_by_peer":
+                return AppLanguage.text("对方无应答")
+            case "answered_elsewhere":
+                return AppLanguage.text("已在其他设备接听")
+            case "declined_elsewhere":
+                return AppLanguage.text("已在其他设备拒绝")
+            case "unsupported_by_peer":
+                return AppLanguage.text("对方不支持")
+            case "interrupted":
+                return AppLanguage.text("通话中断")
+            case "not_connected":
+                return outgoing ? AppLanguage.text("暂未接通") : AppLanguage.text("未接听")
+            case "ended":
+                if let detail, !detail.isEmpty {
+                    let lower = detail.lowercased()
+                    if lower == "call ended" { return AppLanguage.text("通话已结束") }
+                    return detail
+                }
+                return AppLanguage.text("通话已结束")
+            default:
+                break
+            }
+        }
+        if let detail, !detail.isEmpty {
+            let lower = detail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch lower {
+            case "call canceled by other user", "canceled by other user":
+                return AppLanguage.text("对方已取消")
+            case "canceled", "cancelled":
+                return outgoing ? AppLanguage.text("已取消") : AppLanguage.text("对方已取消")
+            case "declined by other user", "call declined by other user":
+                return AppLanguage.text("对方已拒绝")
+            case "declined":
+                return outgoing ? AppLanguage.text("对方已拒绝") : AppLanguage.text("已拒绝")
+            case "not answered", "no answer":
+                return outgoing ? AppLanguage.text("对方无应答") : AppLanguage.text("未接听")
+            case "busy":
+                return outgoing ? AppLanguage.text("对方忙线中") : AppLanguage.text("忙线未接听")
+            case "call ended":
+                return AppLanguage.text("通话已结束")
+            case "answered on another device":
+                return AppLanguage.text("已在其他设备接听")
+            case "declined on another device":
+                return AppLanguage.text("已在其他设备拒绝")
+            default:
+                if lower.hasPrefix("duration ") {
+                    let rest = detail.dropFirst("Duration ".count)
+                    return "\(AppLanguage.text("通话时长")) \(rest)"
+                }
+                return detail
+            }
+        }
+        if missed == true {
+            return AppLanguage.text("未接听")
+        }
+        return video.map { $0 ? AppLanguage.text("视频通话") : AppLanguage.text("语音通话") }
+            ?? AppLanguage.text("语音/视频通话")
     }
 }
 
@@ -112,6 +221,9 @@ struct EmbeddedQuoteExcerpt: Codable, Equatable {
     let kind: Kind
     let text: String?
     let truncated: Bool
+    var partialText: String? = nil
+    var partialTruncatedBefore: Bool? = nil
+    var partialTruncatedAfter: Bool? = nil
     var image: AttachedPicture? = nil
     var sticker: AttachedSticker? = nil
     var link: LinkCard? = nil
@@ -126,18 +238,31 @@ struct EmbeddedQuoteExcerpt: Codable, Equatable {
                   (link.title?.utf8.count ?? 0) <= 1024, (link.summary?.utf8.count ?? 0) <= 1024,
                   (link.source?.utf8.count ?? 0) <= 256 else { return false }
         }
-        if text == nil { return kind != .text && !truncated }
-        guard let text, kind != .image, kind != .sticker, (1...1024).contains(text.utf8.count),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !text.contains("<"), !text.contains(">") else { return false }
-        return !text.unicodeScalars.contains { scalar in
-            let value = scalar.value
-            return (scalar.properties.generalCategory == .control && ![9, 10].contains(value)) ||
-                [0x061C, 0x200E, 0x200F].contains(value) || (0x202A...0x202E).contains(value) ||
-                (0x2066...0x2069).contains(value)
+        let validText: (String) -> Bool = { value in
+            (1...1024).contains(value.utf8.count) &&
+                !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !value.contains("<") && !value.contains(">") &&
+                !value.unicodeScalars.contains { scalar in
+                    let code = scalar.value
+                    return (scalar.properties.generalCategory == .control && ![9, 10].contains(code)) ||
+                        [0x061C, 0x200E, 0x200F].contains(code) || (0x202A...0x202E).contains(code) ||
+                        (0x2066...0x2069).contains(code)
+                }
         }
+        if let partialText, !validText(partialText) { return false }
+        if text == nil { return kind != .text && !truncated }
+        guard let text, kind != .image, kind != .sticker else { return false }
+        return validText(text)
     }
 
-    var label: String { text.map { $0 + (truncated ? "…" : "") } ?? kind.title }
+    var label: String {
+        if let partial = partialText, !partial.isEmpty {
+            let prefix = partialTruncatedBefore == true ? "…" : ""
+            let suffix = partialTruncatedAfter == true ? "…" : ""
+            return prefix + partial + suffix
+        }
+        return text.map { $0 + (truncated ? "…" : "") } ?? kind.title
+    }
     var mediaBytes: Int { image?.protectedPacket?.count ?? sticker?.packetBytes ?? 0 }
     var textBudget: Int { 64 + (text?.utf8.count ?? 0) }
     var linkBudget: Int {
@@ -642,6 +767,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
     private final class ExtrasBox: @unchecked Sendable {
         var delivery: TextDelivery? = nil
         var quoteServerID: String? = nil
+        var quotePartialText: String? = nil
         var embeddedQuote: EmbeddedQuoteExcerpt? = nil
         var mentionIDs: [String]? = nil
         var localMentionEveryone: Bool? = nil
@@ -678,6 +804,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
             let copy = ExtrasBox()
             copy.delivery = delivery
             copy.quoteServerID = quoteServerID
+            copy.quotePartialText = quotePartialText
             copy.embeddedQuote = embeddedQuote
             copy.mentionIDs = mentionIDs
             copy.localMentionEveryone = localMentionEveryone
@@ -715,6 +842,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         var isEmpty: Bool {
             if delivery != nil { return false }
             if quoteServerID != nil { return false }
+            if quotePartialText != nil { return false }
             if embeddedQuote != nil { return false }
             if mentionIDs != nil { return false }
             if localMentionEveryone != nil { return false }
@@ -752,6 +880,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         func isEqual(to other: ExtrasBox) -> Bool {
             if delivery != other.delivery { return false }
             if quoteServerID != other.quoteServerID { return false }
+            if quotePartialText != other.quotePartialText { return false }
             if embeddedQuote != other.embeddedQuote { return false }
             if mentionIDs != other.mentionIDs { return false }
             if localMentionEveryone != other.localMentionEveryone { return false }
@@ -814,6 +943,10 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
     var quoteServerID: String? {
         get { extras?.quoteServerID }
         set { mutateExtras(clearing: newValue == nil) { $0.quoteServerID = newValue } }
+    }
+    var quotePartialText: String? {
+        get { extras?.quotePartialText }
+        set { mutateExtras(clearing: newValue == nil) { $0.quotePartialText = newValue } }
     }
     var embeddedQuote: EmbeddedQuoteExcerpt? {
         get { extras?.embeddedQuote }
@@ -948,6 +1081,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         timestamp: TimeInterval,
         delivery: TextDelivery? = nil,
         quoteServerID: String? = nil,
+        quotePartialText: String? = nil,
         embeddedQuote: EmbeddedQuoteExcerpt? = nil,
         mentionIDs: [String]? = nil,
         localMentionEveryone: Bool? = nil,
@@ -988,6 +1122,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         let box = ExtrasBox()
         box.delivery = delivery
         box.quoteServerID = quoteServerID
+        box.quotePartialText = quotePartialText
         box.embeddedQuote = embeddedQuote
         box.mentionIDs = mentionIDs
         box.localMentionEveryone = localMentionEveryone
@@ -1040,7 +1175,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, threadID, body, outgoing, timestamp
-        case delivery, quoteServerID, embeddedQuote, mentionIDs, localMentionEveryone, groupSenderID
+        case delivery, quoteServerID, quotePartialText, embeddedQuote, mentionIDs, localMentionEveryone, groupSenderID
         case attachedImage, attachedFile, attachedVideo, attachedVoice, attachedSticker
         case localPicture, originalPhotoSource, imageGroupID, imageGroupCount
         case attachedLink, attachedForward, attachedContact, attachedLocation, attachedGroupNote
@@ -1065,6 +1200,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         }
         if let v = try container.decodeIfPresent(TextDelivery.self, forKey: .delivery) { target().delivery = v }
         if let v = try container.decodeIfPresent(String.self, forKey: .quoteServerID) { target().quoteServerID = v }
+        if let v = try container.decodeIfPresent(String.self, forKey: .quotePartialText) { target().quotePartialText = v }
         if let v = try container.decodeIfPresent(EmbeddedQuoteExcerpt.self, forKey: .embeddedQuote) { target().embeddedQuote = v }
         if let v = try container.decodeIfPresent([String].self, forKey: .mentionIDs) { target().mentionIDs = v }
         if let v = try container.decodeIfPresent(Bool.self, forKey: .localMentionEveryone) { target().localMentionEveryone = v }
@@ -1109,6 +1245,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         guard let e = extras else { return }
         try container.encodeIfPresent(e.delivery, forKey: .delivery)
         try container.encodeIfPresent(e.quoteServerID, forKey: .quoteServerID)
+        try container.encodeIfPresent(e.quotePartialText, forKey: .quotePartialText)
         try container.encodeIfPresent(e.embeddedQuote, forKey: .embeddedQuote)
         try container.encodeIfPresent(e.mentionIDs, forKey: .mentionIDs)
         try container.encodeIfPresent(e.localMentionEveryone, forKey: .localMentionEveryone)
@@ -1984,10 +2121,16 @@ struct CallTerminalReceipt: Codable, Equatable {
 struct VoiceCallReceipt: Decodable {
     enum Phase: String, Decodable {
         case connecting, ringing, ready, ending, ended, unconfirmed
+        case peerHungUp = "peer_hung_up"
+        case peerCancelled = "peer_cancelled"
+        case answeredElsewhere = "answered_elsewhere"
+        case declinedElsewhere = "declined_elsewhere"
+        case handledElsewhere = "handled_elsewhere"
         case notSubmitted = "not_submitted"
         case relayUnavailable = "relay_unavailable"
         case peerBusy = "peer_busy"
         case peerDeclined = "peer_declined"
+        case declined
         case noAnswer = "no_answer"
 
         var terminal: Bool {
@@ -2003,12 +2146,18 @@ struct VoiceCallReceipt: Decodable {
             case .ringing: AppLanguage.text("等待对方接听…")
             case .ready: AppLanguage.text("语音已连接")
             case .ending: AppLanguage.text("正在结束…")
-            case .ended: AppLanguage.text("通话已结束。")
+            case .ended: AppLanguage.text("通话已结束")
+            case .peerHungUp: AppLanguage.text("对方已挂断")
+            case .peerCancelled: AppLanguage.text("对方已取消")
+            case .answeredElsewhere: AppLanguage.text("已在其他设备接听")
+            case .declinedElsewhere: AppLanguage.text("已在其他设备拒绝")
+            case .handledElsewhere: AppLanguage.text("已在其他设备处理")
             case .notSubmitted: AppLanguage.text("未向微信提交本次通话请求。")
-            case .relayUnavailable: AppLanguage.text("语音连接失败，通话已结束。")
-            case .peerBusy: AppLanguage.text("对方正忙。")
-            case .peerDeclined: AppLanguage.text("对方已拒接。")
-            case .noAnswer: AppLanguage.text("对方未接听。")
+            case .relayUnavailable: AppLanguage.text("通话中断")
+            case .peerBusy: AppLanguage.text("对方忙线中")
+            case .peerDeclined: AppLanguage.text("对方已拒绝")
+            case .declined: AppLanguage.text("已拒绝")
+            case .noAnswer: AppLanguage.text("对方无应答")
             case .unconfirmed: AppLanguage.text("通话结果未确认，不会自动重试。")
             }
         }
@@ -2077,6 +2226,14 @@ struct GroupVoiceInviteResult: Decodable {
     let summary: GroupVoiceInvitationSummary?
 }
 
+struct ActiveCallRingtoneInfo: Equatable, Sendable {
+    let title: String
+    let author: String
+    let coverUrl: String?
+    let isExclusive: Bool
+    let isOutgoingPeerRing: Bool
+}
+
 struct VoiceCallDisplay {
     let id: String
     let name: String
@@ -2086,13 +2243,19 @@ struct VoiceCallDisplay {
     var conferenceGroup: String? = nil
     var conference: Bool { conferenceGroup != nil }
     var phase: VoiceCallReceipt.Phase = .connecting
+    var connectedAt: Date? = nil
     var endRequested = false
     var terminalReceipt: CallTerminalReceipt?
+    var switchedToVoiceOnly = false
+    var preConnectMuted = false
     var statusTitle: String {
         if phase == .ready && muted { return AppLanguage.text("已连接 · 麦克风静音") }
-        if conference && phase == .ringing { return AppLanguage.text("等待群成员加入…") }
-        if !conference, phase == .connecting || phase == .ringing, let progress = roster?.peerProgress {
-            return progress.title
+        if conference && (phase == .connecting || phase == .ringing) { return AppLanguage.text("等待群成员加入…") }
+        if !conference && outgoing && (phase == .connecting || phase == .ringing) {
+            return roster?.peerProgress?.title ?? AppLanguage.text("正在等待对方接受邀请…")
+        }
+        if !conference && !outgoing && (phase == .connecting || phase == .ringing) {
+            return AppLanguage.text("正在接听…")
         }
         return phase.title
     }
@@ -2334,7 +2497,7 @@ struct CallDeclineJournal {
 /// One authenticated type-51 packet, before per-page cutoff coalescing.
 /// Sending a notification still requires ConversationReadBoundary.valid.
 struct RemoteReadControl: Decodable, Sendable {
-    enum Opcode: Int, Codable, Sendable { case read = 1, entry = 2, exit = 5, moments = 7, markUnread = 13 }
+    enum Opcode: Int, Codable, Sendable { case read = 1, entry = 2, exit = 5, moments = 7, momentsFeed = 9, markUnread = 13 }
     enum Peer: String, Codable, Sendable { case ordinary, group, excluded, aggregate, classified }
     let receipt: String
     let op: Opcode
@@ -2344,7 +2507,7 @@ struct RemoteReadControl: Decodable, Sendable {
 
     func valid(for account: String) -> Bool {
         guard AttachedFile.validDigest(receipt) else { return false }
-        if op == .moments { return peer == nil && thread == nil }
+        if op == .moments || op == .momentsFeed { return peer == nil && thread == nil }
         guard let thread, peer != nil, time > 0, DirectoryCache.validID(thread),
               thread.lowercased() != account.lowercased() else { return false }
         return true
@@ -2405,6 +2568,7 @@ struct SyncPage: Decodable {
     var contactRemovals: Set<String>? = nil
     var groupDepartures: Set<String>? = nil
     var momentNoticesRead: UInt32? = nil
+    var momentFeedRead: UInt32? = nil
     var readCutoffs: [String: UInt32]? = nil
     var readControls: [RemoteReadControl]? = nil
     var callEvents: [ForegroundCallEvent]? = nil
@@ -2672,6 +2836,7 @@ struct ConversationComposerDraft: Codable, Equatable {
     let quote: MessageKey?
     let mentions: [String]
     let mentionEveryone: Bool
+    var quotePartialText: String? = nil
 
     var isEmpty: Bool { text.isEmpty && quote == nil && mentions.isEmpty && !mentionEveryone }
 
@@ -2680,6 +2845,9 @@ struct ConversationComposerDraft: Codable, Equatable {
               mentions.count <= 128, Set(mentions).count == mentions.count, mentions.allSatisfy(MentionScope.validID)
         else { return false }
         if let quote, quote.threadID != thread || !TextDelivery.validServerID(quote.serverOrLocalID) { return false }
+        if let partial = quotePartialText, !partial.isEmpty {
+            guard quote != nil, partial.utf8.count <= 4096, !partial.utf8.contains(0) else { return false }
+        }
         if !mentions.isEmpty || mentionEveryone {
             guard GroupCreationDraft.validRoom(thread), !mentionEveryone || mentions.isEmpty else { return false }
         }
@@ -2841,6 +3009,7 @@ struct InboxSnapshot: Codable, Equatable {
     var readCutoffs: [String: UInt32]?
     var momentReadThrough: UInt32?
     var momentReadReset: UUID?
+    var momentFeedReadThrough: UInt32?
     var readAttempts: [String: ConversationReadAttempt]?
     // One coalesced, definitely unsent operation per thread. Not a retry of
     // the last attempt. Reopening must re-authorize the foreground thread.
@@ -9149,6 +9318,7 @@ final class DemoStore {
         .init(cursor: cursor, hasMore: false, messages: page.messages, deferred: [],
               recalls: page.recalls, quoteBlockedThreads: page.quoteBlockedThreads,
               friendRequests: page.friendRequests, momentNoticesRead: page.momentNoticesRead,
+              momentFeedRead: page.momentFeedRead,
               readCutoffs: page.readCutoffs, readControls: page.readControls, paymentUpdates: page.paymentUpdates,
               recallOffsets: page.recallOffsets)
     }
@@ -9463,6 +9633,10 @@ final class DemoStore {
                             cutoffs[thread] = max(cutoffs[thread] ?? 0, control.time)
                         }
                     }
+                } else if control.op == .momentsFeed {
+                    let previous = state.momentFeedReadThrough ?? 0
+                    result = previous >= control.time ? .alreadyCovered : .applied
+                    state.momentFeedReadThrough = max(previous, control.time)
                 } else if control.time == 0 {
                     state.momentReadReset = UUID()
                     result = .applied
@@ -9481,6 +9655,9 @@ final class DemoStore {
             if let through = page.momentNoticesRead {
                 if through == 0 { state.momentReadReset = UUID() }
                 else { state.momentReadThrough = max(state.momentReadThrough ?? 0, through) }
+            }
+            if let feedThrough = page.momentFeedRead, feedThrough > 0 {
+                state.momentFeedReadThrough = max(state.momentFeedReadThrough ?? 0, feedThrough)
             }
             if let legacy = page.readCutoffs {
                 guard legacy.count <= 256, legacy.allSatisfy({
@@ -9640,7 +9817,7 @@ final class DemoStore {
             staged.handledUploadNotices = Array(((staged.handledUploadNotices ?? []) + newlyHandled)
                 .suffix(HandledUploadNotice.capacity))
         }
-        if page.readControls?.isEmpty == false || page.momentNoticesRead != nil || page.readCutoffs?.isEmpty == false {
+        if page.readControls?.isEmpty == false || page.momentNoticesRead != nil || page.momentFeedRead != nil || page.readCutoffs?.isEmpty == false {
             try applyReadControls(page, to: &staged, known: known, knownThreads: knownThreads,
                                   unread: &unreadKeys, recorded: recorded,
                                   replayingArchive: replayingArchive, annotate: annotateErrors)
@@ -11153,6 +11330,7 @@ final class DemoStore {
 
     func enqueueText(
         _ input: String, to recipient: String, quoting target: MessageKey? = nil,
+        quotePartialText: String? = nil,
         mentioning ids: [String] = [], mentionEveryone: Bool = false,
         consuming draft: ComposerDraftConsumption = .unchanged, now: Date = Date()
     ) -> MessageKey? {
@@ -11179,6 +11357,7 @@ final class DemoStore {
         record.requestDigest = record.digest(body: body, quote: target?.serverOrLocalID, mentions: ids, everyone: mentionEveryone)
         let row = ChatMessage(id: "local-" + operation, threadID: recipient, body: body, outgoing: true,
                               timestamp: time, delivery: record, quoteServerID: target?.serverOrLocalID,
+                              quotePartialText: quotePartialText,
                               mentionIDs: ids.isEmpty ? nil : ids, localMentionEveryone: mentionEveryone ? true : nil)
         // Queue and draft removal are one protected write. A failed write
         // must leave both the draft and the old outbox exactly as they were.
@@ -11574,13 +11753,16 @@ final class DemoStore {
         let original: QuoteOriginal?
         if let serverID = row.quoteServerID {
             let origin = MessageKey(threadID: row.threadID, serverOrLocalID: serverID)
-            guard let verified = quoteOriginal(origin) else {
+            guard var verified = quoteOriginal(origin) else {
                 _ = edit { state in
                     if let index = state.messages.firstIndex(where: { $0.key == key }) {
                         state.messages[index].delivery?.phase = .notSubmitted
                     }
                 }
                 return false
+            }
+            if let partial = row.quotePartialText, !partial.isEmpty, verified.body.contains(partial) {
+                verified.partialText = partial
             }
             original = verified
         } else { original = nil }
@@ -11639,9 +11821,18 @@ final class DemoStore {
         return await settleSubmitted(key, expected: intent.delivery, outcome: result) != nil
     }
 
-    private func resolvedMediaQuote(_ quoting: MessageKey?, for recipient: String) -> (serverID: String, createdAt: UInt32)? {
+    private func resolvedMediaQuote(
+        _ quoting: MessageKey?, partialText: String? = nil, for recipient: String
+    ) -> (serverID: String, createdAt: UInt32, body: String, partialText: String?)? {
         guard let quoting, quoting.threadID == recipient, let original = quoteOriginal(quoting) else { return nil }
-        return (quoting.serverOrLocalID, original.sentAt)
+        let validPartial: String?
+        if let partial = partialText, !partial.isEmpty {
+            guard original.body.contains(partial), partial != original.body else { return nil }
+            validPartial = partial
+        } else {
+            validPartial = nil
+        }
+        return (quoting.serverOrLocalID, original.sentAt, original.body, validPartial)
     }
 
     /// In one atomic write, commit a non-replayable operation before the driver
@@ -11650,14 +11841,14 @@ final class DemoStore {
     @discardableResult
     func sendPicture(
         _ picture: OutgoingPicture, to recipient: String, confirmedRecipient: String,
-        quoting: MessageKey? = nil,
+        quoting: MessageKey? = nil, quotePartialText: String? = nil,
         using driver: any PictureSubmissionDriver, now: Date = Date()
     ) async -> Bool {
         guard picture.original == nil || (source == nil && picture.original?.staging.ready == true)
         else { return false }
-        let quoteTarget: (serverID: String, createdAt: UInt32)?
+        let quoteTarget: (serverID: String, createdAt: UInt32, body: String, partialText: String?)?
         if let quoting {
-            guard let resolved = resolvedMediaQuote(quoting, for: recipient) else { return false }
+            guard let resolved = resolvedMediaQuote(quoting, partialText: quotePartialText, for: recipient) else { return false }
             quoteTarget = resolved
         } else {
             quoteTarget = nil
@@ -11665,11 +11856,14 @@ final class DemoStore {
         return await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
                                media: .picture(picture.originalSource, fingerprint: source == nil ? picture.retryFingerprint : nil),
                                now: now, preview: .picture(picture),
-                               quoteServerID: quoteTarget?.serverID) { delivery in
+                               quoteServerID: quoteTarget?.serverID,
+                               quotePartialText: quoteTarget?.partialText) { delivery in
             await driver.submitPicture(.init(delivery: delivery, picture: picture,
                                              confirmedRecipient: confirmedRecipient,
                                              quoteServerID: quoteTarget?.serverID,
-                                             quoteCreatedAt: quoteTarget?.createdAt))
+                                             quoteCreatedAt: quoteTarget?.createdAt,
+                                             quoteBody: quoteTarget?.partialText != nil ? quoteTarget?.body : nil,
+                                             quotePartialText: quoteTarget?.partialText))
         }
     }
 
@@ -11710,6 +11904,7 @@ final class DemoStore {
                              diskDriver: (any DiskFileSubmissionDriver)?, text: AttachmentBatchText? = nil,
                              textDriver: (any TextSubmissionDriver)? = nil, imageGroupID: String? = nil,
                              imageGroupCount: Int? = nil, mediaQuote: MessageKey? = nil,
+                             mediaQuotePartialText: String? = nil,
                              didQueueText: () -> Void = {},
                              didQueueMediaQuote: () -> Void = {},
                              permits: @escaping () -> Bool) async -> AttachmentBatchResult {
@@ -11718,9 +11913,9 @@ final class DemoStore {
         if let text {
             guard textDriver?.account == driver.account, text.input.valid(for: thread) else { return .notStarted }
         }
-        let firstMediaQuote: (serverID: String, createdAt: UInt32)?
+        let firstMediaQuote: (serverID: String, createdAt: UInt32, body: String, partialText: String?)?
         if text == nil, let mediaQuote {
-            guard let resolved = resolvedMediaQuote(mediaQuote, for: thread) else { return .notStarted }
+            guard let resolved = resolvedMediaQuote(mediaQuote, partialText: mediaQuotePartialText, for: thread) else { return .notStarted }
             firstMediaQuote = resolved
         } else {
             firstMediaQuote = nil
@@ -11758,6 +11953,7 @@ final class DemoStore {
             guard self.attachmentDrafts[thread]?.id == revision else { return false }
             if let text {
                 guard let queued = self.enqueueText(text.input.text, to: thread, quoting: text.input.quote,
+                                                    quotePartialText: text.input.quotePartialText,
                                                     mentioning: text.input.mentions, mentionEveryone: text.input.mentionEveryone,
                                                     consuming: .editor(expectedRevision: text.composerRevision)) else { return false }
                 textKey = queued
@@ -11800,7 +11996,7 @@ final class DemoStore {
                                        disk: (any DiskFileSubmissionDriver)? = nil,
                                        imageGroupID: String? = nil,
                                        imageGroupCount: Int? = nil,
-                                       firstMediaQuote: (serverID: String, createdAt: UInt32)? = nil,
+                                       firstMediaQuote: (serverID: String, createdAt: UInt32, body: String, partialText: String?)? = nil,
                                        didQueueMediaQuote: () -> Void = {},
                                        leadingText: (() async -> MediaSendResult)? = nil,
                                        permits: () -> Bool, claim: () -> Bool = { true }) async -> AttachmentBatchResult {
@@ -11835,7 +12031,7 @@ final class DemoStore {
             }
             let itemGroupID: String?
             let itemGroupCount: Int?
-            let itemQuote: (serverID: String, createdAt: UInt32)?
+            let itemQuote: (serverID: String, createdAt: UInt32, body: String, partialText: String?)?
             switch item {
             case .picture, .video:
                 itemGroupID = imageGroupID
@@ -11852,7 +12048,8 @@ final class DemoStore {
                                                  media: media, now: .now, preview: preview,
                                                  imageGroupID: itemGroupID,
                                                  imageGroupCount: itemGroupCount,
-                                                 quoteServerID: itemQuote?.serverID) { delivery in
+                                                 quoteServerID: itemQuote?.serverID,
+                                                 quotePartialText: itemQuote?.partialText) { delivery in
                 guard permits(), !Task.isCancelled else { return .notSubmitted }
                 switch item {
                 case .picture(let payload):
@@ -11862,7 +12059,9 @@ final class DemoStore {
                                                           imageGroupID: itemGroupID,
                                                           imageGroupCount: itemGroupCount,
                                                           quoteServerID: itemQuote?.serverID,
-                                                          quoteCreatedAt: itemQuote?.createdAt))
+                                                          quoteCreatedAt: itemQuote?.createdAt,
+                                                          quoteBody: itemQuote?.partialText != nil ? itemQuote?.body : nil,
+                                                          quotePartialText: itemQuote?.partialText))
                 case .video(let payload):
                     guard let video, video.account == account else { return .notSubmitted }
                     return await video.submitVideo(.init(delivery: delivery, video: payload.payload,
@@ -11870,7 +12069,9 @@ final class DemoStore {
                                                          imageGroupID: itemGroupID,
                                                          imageGroupCount: itemGroupCount,
                                                          quoteServerID: itemQuote?.serverID,
-                                                         quoteCreatedAt: itemQuote?.createdAt))
+                                                         quoteCreatedAt: itemQuote?.createdAt,
+                                                         quoteBody: itemQuote?.partialText != nil ? itemQuote?.body : nil,
+                                                         quotePartialText: itemQuote?.partialText))
                 case .file(.ordinary(let payload)):
                     guard let file, file.account == account else { return .notSubmitted }
                     return await file.submitFile(.init(delivery: delivery, file: payload, confirmedRecipient: confirmed))
@@ -11976,24 +12177,27 @@ final class DemoStore {
     @MainActor
     @discardableResult
     func sendVideo(_ video: OutgoingVideo, to recipient: String, confirmedRecipient: String,
-                   quoting: MessageKey? = nil,
+                   quoting: MessageKey? = nil, quotePartialText: String? = nil,
                    using driver: any VideoSubmissionDriver, now: Date = Date()) async -> Bool {
         guard video.summary.isValid, video.original == nil || (source == nil && video.original?.staging.ready == true)
         else { return false }
-        let quoteTarget: (serverID: String, createdAt: UInt32)?
+        let quoteTarget: (serverID: String, createdAt: UInt32, body: String, partialText: String?)?
         if let quoting {
-            guard let resolved = resolvedMediaQuote(quoting, for: recipient) else { return false }
+            guard let resolved = resolvedMediaQuote(quoting, partialText: quotePartialText, for: recipient) else { return false }
             quoteTarget = resolved
         } else {
             quoteTarget = nil
         }
         return await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
                         media: .video(video.summary, fingerprint: video.retryFingerprint), now: now,
-                        preview: .video(video), quoteServerID: quoteTarget?.serverID) { delivery in
+                        preview: .video(video), quoteServerID: quoteTarget?.serverID,
+                        quotePartialText: quoteTarget?.partialText) { delivery in
             await driver.submitVideo(.init(delivery: delivery, video: video,
                                            confirmedRecipient: confirmedRecipient,
                                            quoteServerID: quoteTarget?.serverID,
-                                           quoteCreatedAt: quoteTarget?.createdAt))
+                                           quoteCreatedAt: quoteTarget?.createdAt,
+                                           quoteBody: quoteTarget?.partialText != nil ? quoteTarget?.body : nil,
+                                           quotePartialText: quoteTarget?.partialText))
         }
     }
 
@@ -12017,22 +12221,25 @@ final class DemoStore {
     @MainActor
     @discardableResult
     func sendVoice(_ note: OutgoingVoice, to recipient: String, confirmedRecipient: String,
-                   quoting: MessageKey? = nil,
+                   quoting: MessageKey? = nil, quotePartialText: String? = nil,
                    using driver: any VoiceSubmissionDriver, now: Date = Date()) async -> Bool {
-        let quoteTarget: (serverID: String, createdAt: UInt32)?
+        let quoteTarget: (serverID: String, createdAt: UInt32, body: String, partialText: String?)?
         if let quoting {
-            guard let resolved = resolvedMediaQuote(quoting, for: recipient) else { return false }
+            guard let resolved = resolvedMediaQuote(quoting, partialText: quotePartialText, for: recipient) else { return false }
             quoteTarget = resolved
         } else {
             quoteTarget = nil
         }
         return await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
                         media: .voice(note.durationMS), now: now, preview: .voice(note),
-                        quoteServerID: quoteTarget?.serverID) { delivery in
+                        quoteServerID: quoteTarget?.serverID,
+                        quotePartialText: quoteTarget?.partialText) { delivery in
             await driver.submitVoice(.init(delivery: delivery, voice: note,
                                            confirmedRecipient: confirmedRecipient,
                                            quoteServerID: quoteTarget?.serverID,
-                                           quoteCreatedAt: quoteTarget?.createdAt))
+                                           quoteCreatedAt: quoteTarget?.createdAt,
+                                           quoteBody: quoteTarget?.partialText != nil ? quoteTarget?.body : nil,
+                                           quotePartialText: quoteTarget?.partialText))
         }
     }
 
@@ -12156,16 +12363,16 @@ final class DemoStore {
     /// as submitting. Stops and restarts never replay a voice recording.
     @MainActor
     func sendVoiceRecording(_ recording: VoiceRecording, to recipient: String, confirmedRecipient: String,
-                            quoting: MessageKey? = nil,
+                            quoting: MessageKey? = nil, quotePartialText: String? = nil,
                             using driver: any VoiceSubmissionDriver, now: Date = Date()) async -> VoiceRecordingResult {
         await performVoiceRecording(recording, to: recipient, confirmedRecipient: confirmedRecipient,
-                                    quoting: quoting,
+                                    quoting: quoting, quotePartialText: quotePartialText,
                                     using: driver, now: now, permitted: { true }, reviewed: nil)
     }
 
     @MainActor
     private func performVoiceRecording(_ recording: VoiceRecording, to recipient: String, confirmedRecipient: String,
-                                       quoting: MessageKey? = nil,
+                                       quoting: MessageKey? = nil, quotePartialText: String? = nil,
                                        using driver: any VoiceSubmissionDriver, now: Date, permitted: () -> Bool,
                                        reviewed: (batch: UUID, fingerprint: String)?) async -> VoiceRecordingResult {
         let time = now.timeIntervalSince1970.rounded(.down)
@@ -12175,9 +12382,9 @@ final class DemoStore {
               let notes = try? recording.notes(), (1...VoiceRecording.maxParts).contains(notes.count),
               canReserveSendSlots(notes.count)
         else { return .notStarted }
-        let quoteTarget: (serverID: String, createdAt: UInt32)?
+        let quoteTarget: (serverID: String, createdAt: UInt32, body: String, partialText: String?)?
         if let quoting {
-            guard reviewed == nil, let resolved = resolvedMediaQuote(quoting, for: recipient) else { return .notStarted }
+            guard reviewed == nil, let resolved = resolvedMediaQuote(quoting, partialText: quotePartialText, for: recipient) else { return .notStarted }
             quoteTarget = resolved
         } else {
             quoteTarget = nil
@@ -12203,12 +12410,14 @@ final class DemoStore {
             let part = total > 1 ? VoicePart(sequence: sequence, index: index + 1, count: total) : nil
             rows.append(.init(id: "local-" + operation, threadID: recipient, body: "语音", outgoing: true,
                               timestamp: time, delivery: delivery, quoteServerID: index == 0 ? quoteTarget?.serverID : nil,
+                              quotePartialText: index == 0 ? quoteTarget?.partialText : nil,
                               attachedVoice: .init(durationMS: note.durationMS, protectedPacket: nil, localPart: part)))
         }
         guard edit({ $0.messages.append(contentsOf: rows) }) else { return .notStarted }
         let epoch = voiceRetryEpoch
         let result = await dispatchVoiceRows(rows, notes: notes, to: recipient, confirmed: 0, total: total,
                                               quoteCreatedAt: quoteTarget?.createdAt,
+                                              quoteBody: quoteTarget?.partialText != nil ? quoteTarget?.body : nil,
                                               permitted: permitted, using: driver, reviewed: reviewed != nil)
         if let recoveryAudio { rememberRetryAudio(recoveryAudio, batch: sequence, epoch: epoch, after: result) }
         return result
@@ -12216,7 +12425,7 @@ final class DemoStore {
 
     @MainActor
     private func dispatchVoiceRows(_ rows: [ChatMessage], notes: [OutgoingVoice], to recipient: String, confirmed prior: Int,
-                                   total: Int, quoteCreatedAt: UInt32? = nil,
+                                   total: Int, quoteCreatedAt: UInt32? = nil, quoteBody: String? = nil,
                                    permitted: () -> Bool, using driver: any VoiceSubmissionDriver,
                                    reviewed: Bool) async -> VoiceRecordingResult {
         var confirmed = prior
@@ -12238,7 +12447,9 @@ final class DemoStore {
             var result = await driver.submitVoice(.init(delivery: delivery, voice: note,
                                                        confirmedRecipient: recipient, part: row.attachedVoice?.localPart,
                                                        quoteServerID: row.quoteServerID,
-                                                       quoteCreatedAt: row.quoteServerID != nil ? quoteCreatedAt : nil))
+                                                       quoteCreatedAt: row.quoteServerID != nil ? quoteCreatedAt : nil,
+                                                       quoteBody: row.quoteServerID != nil ? quoteBody : nil,
+                                                       quotePartialText: row.quoteServerID != nil ? row.quotePartialText : nil))
             if reviewed, case .simulated = result { result = .needsReview }
             let phase = await settleSubmitted(key, expected: delivery, outcome: result)
             activeText.remove(key)
@@ -12258,22 +12469,25 @@ final class DemoStore {
     @MainActor
     @discardableResult
     func sendSticker(_ sticker: OutgoingSticker, to recipient: String, confirmedRecipient: String,
-                     quoting: MessageKey? = nil,
+                     quoting: MessageKey? = nil, quotePartialText: String? = nil,
                      using driver: any StickerSubmissionDriver, now: Date = Date()) async -> Bool {
-        let quoteTarget: (serverID: String, createdAt: UInt32)?
+        let quoteTarget: (serverID: String, createdAt: UInt32, body: String, partialText: String?)?
         if let quoting {
-            guard let resolved = resolvedMediaQuote(quoting, for: recipient) else { return false }
+            guard let resolved = resolvedMediaQuote(quoting, partialText: quotePartialText, for: recipient) else { return false }
             quoteTarget = resolved
         } else {
             quoteTarget = nil
         }
         return await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
                         media: .sticker(sticker.id), now: now, preview: .sticker(sticker),
-                        quoteServerID: quoteTarget?.serverID) { delivery in
+                        quoteServerID: quoteTarget?.serverID,
+                        quotePartialText: quoteTarget?.partialText) { delivery in
             await driver.submitSticker(.init(delivery: delivery, sticker: sticker,
                                              confirmedRecipient: confirmedRecipient,
                                              quoteServerID: quoteTarget?.serverID,
-                                             quoteCreatedAt: quoteTarget?.createdAt))
+                                             quoteCreatedAt: quoteTarget?.createdAt,
+                                             quoteBody: quoteTarget?.partialText != nil ? quoteTarget?.body : nil,
+                                             quotePartialText: quoteTarget?.partialText))
         }
     }
 
@@ -12330,11 +12544,12 @@ final class DemoStore {
     @MainActor
     private func sendMedia(to recipient: String, confirmed: String, account: String,
                            media: LocalMedia, now: Date, preview: SentMediaSource? = nil,
-                           quoteServerID: String? = nil,
+                           quoteServerID: String? = nil, quotePartialText: String? = nil,
                            submit: (TextDelivery) async -> TextSubmissionOutcome) async -> Bool {
         if case .recorded = await performMediaSend(to: recipient, confirmed: confirmed, account: account,
                                                   media: media, now: now, preview: preview,
-                                                  quoteServerID: quoteServerID, submit: submit) { return true }
+                                                  quoteServerID: quoteServerID,
+                                                  quotePartialText: quotePartialText, submit: submit) { return true }
         return false
     }
 
@@ -12347,6 +12562,7 @@ final class DemoStore {
                                   imageGroupID: String? = nil,
                                   imageGroupCount: Int? = nil,
                                   quoteServerID: String? = nil,
+                                  quotePartialText: String? = nil,
                                   forward: (ForwardBatchStamp,String)? = nil,
                                   submit: (TextDelivery) async -> TextSubmissionOutcome) async -> MediaSendResult {
         let time = now.timeIntervalSince1970.rounded(.down)
@@ -12397,6 +12613,7 @@ final class DemoStore {
             if source == nil, reviewed == nil { record.manualPictureFingerprint = fingerprint }
             row = .init(id: id, threadID: recipient, body: "图片", outgoing: true,
                         timestamp: time, delivery: record, quoteServerID: quoteServerID,
+                        quotePartialText: quotePartialText,
                         localPicture: true, originalPhotoSource: original,
                         imageGroupID: imageGroupID, imageGroupCount: imageGroupCount)
         case .file(let summary, let manualDigest):
@@ -12407,15 +12624,18 @@ final class DemoStore {
             if source == nil, reviewed == nil { record.manualVideoFingerprint = fingerprint }
             row = .init(id: id, threadID: recipient, body: "视频", outgoing: true,
                         timestamp: time, delivery: record, quoteServerID: quoteServerID,
+                        quotePartialText: quotePartialText,
                         attachedVideo: summary,
                         imageGroupID: imageGroupID, imageGroupCount: imageGroupCount)
         case .voice(let duration):
             row = .init(id: id, threadID: recipient, body: "语音", outgoing: true,
                         timestamp: time, delivery: record, quoteServerID: quoteServerID,
+                        quotePartialText: quotePartialText,
                         attachedVoice: .init(durationMS: duration, protectedPacket: nil))
         case .sticker(let digest):
             row = .init(id: id, threadID: recipient, body: "表情", outgoing: true,
                         timestamp: time, delivery: record, quoteServerID: quoteServerID,
+                        quotePartialText: quotePartialText,
                         attachedSticker: .init(digest: digest, protectedPacket: nil))
         case .link(let card):
             row = .init(id: id, threadID: recipient, body: "链接卡片", outgoing: true,

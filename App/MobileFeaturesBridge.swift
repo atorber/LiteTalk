@@ -494,6 +494,9 @@ struct GlobalSearchResultPayload: Codable, Sendable, Identifiable, Equatable {
     var indexValue: UInt64? = nil
     var indexDayRate: String? = nil
     var indexSeries: [UInt64]? = nil
+    var indexTimestamps: [UInt64]? = nil
+    var indexDateLabel: String? = nil
+    var indexRateSign: Int? = nil
 }
 
 struct WebSearchPayload: Codable, Sendable {
@@ -1045,6 +1048,7 @@ struct RingBackItemPayload: Codable, Sendable, Identifiable, Equatable, Hashable
     var seq: UInt64? = nil
     var isInvalid: Bool? = nil
     var finderUsername: String? = nil
+    var isExclusive: Bool? = nil
 }
 
 struct RingBackReplyPayload: Codable, Sendable {

@@ -2903,66 +2903,169 @@ pub async fn fetch_plugin_package_cached(
         return Ok(pkg);
     }
 
-    let url_and_md5: Option<(String, Option<String>)> = match rpc_get_wxa_cdn_download_url(
-        rpc,
-        CdnDownloadUrlReqSpec {
-            app_id: provider.to_string(),
-            app_version: plugin.inner_version,
-            version_md5: expected_md5.map(str::to_string),
-            package_type: 6,
-            module_name: Some("__PLUGINCODE__".to_string()),
-            scene: launch.scene,
-        },
-    )
-    .await
-    {
-        Ok(res) if res.ret == 0 && !res.url.is_empty() => {
-            Some((res.url, expected_md5.map(str::to_string)))
-        }
-        Ok(res) if res.ret != 0 => anyhow::bail!("platform denied plugin delivery"),
-        _ => {
+    async fn resolve_plugin_url(
+        rpc: &ExtensionRpcSession,
+        launch: &MiniProgramLaunchContext,
+        plugin: &WxaPluginInfo,
+        provider: &str,
+        version: u32,
+        expected_md5: Option<&str>,
+    ) -> Result<(String, Option<String>, u32)> {
+        let is_ext = crate::runtime::is_extended_lib_provider(provider);
+        let candidates: Vec<(u32, Option<&str>)> = if is_ext {
+            vec![
+                (6, Some("__PLUGINCODE__")),
+                (16, Some("__PLUGINCODE__")),
+                (0, None),
+            ]
+        } else {
+            vec![(6, Some("__PLUGINCODE__"))]
+        };
+        let profiles: [DownloadRequestProfile; 2] = [
+            DownloadRequestProfile {
+                client_version: None,
+                device_type: None,
+                session_key_mode: SessionKeyMode::Zero,
+                outer_client_version: None,
+                outer_scene: Some(0),
+                request_source_scene: Some(launch.scene),
+            },
+            DownloadRequestProfile {
+                client_version: Some(WXA_IOS_CLIENT_VERSION),
+                device_type: Some("iPhone iOS18.0".into()),
+                session_key_mode: SessionKeyMode::Account,
+                outer_client_version: Some(WXA_IOS_CLIENT_VERSION as u32),
+                outer_scene: Some(launch.scene),
+                request_source_scene: Some(launch.scene),
+            },
+        ];
+
+        let mut last_err: Option<anyhow::Error> = None;
+        for (package_type, module_name) in candidates {
+            if version > 0 {
+                if let Ok(res) = rpc_get_wxa_cdn_download_url(
+                    rpc,
+                    CdnDownloadUrlReqSpec {
+                        app_id: provider.to_string(),
+                        app_version: version,
+                        version_md5: expected_md5.map(str::to_string),
+                        package_type,
+                        module_name: module_name.map(str::to_string),
+                        scene: launch.scene,
+                    },
+                )
+                .await
+                {
+                    if res.ret == 0 && !res.url.is_empty() {
+                        return Ok((res.url, expected_md5.map(str::to_string), version));
+                    }
+                }
+            }
             let specs = vec![DownloadUrlReqSpec {
                 app_id: provider.to_string(),
-                module_name: Some("__PLUGINCODE__".to_string()),
-                app_version: plugin.inner_version,
-                package_type: 6,
+                module_name: module_name.map(str::to_string),
+                app_version: version,
+                package_type,
                 version_type: 0,
-                need_latest_version: plugin.inner_version == 0,
+                need_latest_version: version == 0,
                 supported_encrypt_version: None,
                 username: None,
                 need_zstd: false,
                 include_uin: false,
                 use_real_session_key: false,
             }];
-            let profile = DownloadRequestProfile {
-                request_source_scene: Some(launch.scene),
-                ..Default::default()
-            };
-            let items = rpc_batch_get_download_urls_with_profile(rpc, &specs, profile).await?;
-            items
-                .into_iter()
-                .find(|item| game_plugins::matching_download(plugin, item))
-                .map(|item| {
-                    let md5 = expected_md5
-                        .map(str::to_string)
-                        .or_else(|| (!item.md5.is_empty()).then_some(item.md5));
-                    (item.url, md5)
-                })
+            for profile in profiles.iter().cloned() {
+                match rpc_batch_get_download_urls_with_profile(rpc, &specs, profile).await {
+                    Ok(items) => {
+                        if let Some(found) = items
+                            .into_iter()
+                            .find(|item| game_plugins::matching_download(plugin, item))
+                            .map(|item| {
+                                let md5 = expected_md5
+                                    .map(str::to_string)
+                                    .or_else(|| (!item.md5.is_empty()).then_some(item.md5));
+                                let resolved_ver = if version > 0 {
+                                    version
+                                } else {
+                                    item.app_version
+                                };
+                                (item.url, md5, resolved_ver)
+                            })
+                        {
+                            return Ok(found);
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
         }
-    };
+        Err(last_err
+            .unwrap_or_else(|| anyhow::anyhow!("no download url for plugin {provider} v{version}")))
+    }
 
-    let (url, dl_md5) = url_and_md5.ok_or_else(|| {
-        anyhow::anyhow!(
-            "no download url for plugin {provider} v{}",
-            plugin.inner_version
-        )
-    })?;
+    let mut effective_plugin = plugin.clone();
+    let (url, dl_md5, mut save_version) = match resolve_plugin_url(
+        rpc,
+        launch,
+        &effective_plugin,
+        provider,
+        plugin.inner_version,
+        expected_md5,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(first_err) if plugin.inner_version == 0 => {
+            if let Ok(synced) = rpc_wxa_attr_sync(rpc, None, Some(provider), launch.scene).await {
+                if synced.app_version > 0 {
+                    effective_plugin.inner_version = synced.app_version;
+                    if let Some(pkg) = cached_plugin_package(&effective_plugin, cache) {
+                        return Ok(pkg);
+                    }
+                    let synced_md5 = (!synced.version_md5.is_empty())
+                        .then_some(synced.version_md5.as_str())
+                        .or_else(|| {
+                            (!synced.without_lib_md5.is_empty())
+                                .then_some(synced.without_lib_md5.as_str())
+                        })
+                        .or_else(|| {
+                            synced
+                                .widgets
+                                .iter()
+                                .find(|w| !w.md5.is_empty())
+                                .map(|w| w.md5.as_str())
+                        })
+                        .or(expected_md5);
+                    resolve_plugin_url(
+                        rpc,
+                        launch,
+                        &effective_plugin,
+                        provider,
+                        synced.app_version,
+                        synced_md5,
+                    )
+                    .await?
+                } else {
+                    return Err(first_err);
+                }
+            } else {
+                return Err(first_err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    if save_version == 0 {
+        save_version = effective_plugin.inner_version;
+    }
+
     let raw = download_wxapkg_from_cdn(&url, dl_md5.as_deref()).await?;
     let package = MiniProgramPackage::from_raw_wxapkg(&raw, provider)?;
-    if plugin.inner_version > 0 {
+    if save_version > 0 {
         if let Some(c) = cache {
             let _ =
-                c.save_package_bytes(provider, plugin.inner_version, Some("__PLUGINCODE__"), &raw);
+                c.save_package_bytes(provider, save_version, Some("__PLUGINCODE__"), &raw);
         }
     }
     Ok(package)

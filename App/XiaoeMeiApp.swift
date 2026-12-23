@@ -717,6 +717,8 @@ private struct RootView: View {
     @State private var groupVoiceInviteRoute: GroupVoiceInviteRoute?
     @State private var rosterRoute: CallRosterRoute?
     @State private var videoPresentation = VideoCallPresentation()
+    @State private var voiceMinimizedCallID: String?
+    @State private var incomingMinimizedCallID: String?
     @State private var messageNoticeRoute: MessageNoticeRoute?
     @State private var quickReplyRoute: QuickReplyRoute?
     @State private var deepLinkRouter = XiaoeMeiDeepLinkRouter.shared
@@ -776,7 +778,7 @@ private struct RootView: View {
     }
 
     private var presentedVideoID: String? {
-        guard let native, let call = native.voiceDisplay, call.video, call.phase == .ready,
+        guard let native, let call = native.voiceDisplay, call.video, !call.switchedToVoiceOnly, call.phase == .ready,
               scenePhase == .active || native.pictureInPictureCallID == call.id ||
                 native.backgroundPictureInPictureCallID == call.id else { return nil }
         return call.id
@@ -784,6 +786,29 @@ private struct RootView: View {
 
     private var videoLayout: VideoCallPresentation.Mode {
         videoPresentation.layout(for: presentedVideoID)
+    }
+
+    private var showsFullscreenVoiceCall: Bool {
+        guard scenePhase == .active, let call = native?.voiceDisplay,
+              presentedVideoID == nil else { return false }
+        return voiceMinimizedCallID != call.id
+    }
+
+    private var showsFloatingVoicePill: Bool {
+        guard scenePhase == .active, let call = native?.voiceDisplay,
+              presentedVideoID == nil else { return false }
+        return voiceMinimizedCallID == call.id
+    }
+
+    private var showsFullscreenIncomingCall: Bool {
+        guard scenePhase == .active, let native,
+              native.voiceDisplay == nil,
+              let notice = native.incomingCallNotice else { return false }
+        return incomingMinimizedCallID != notice.id
+    }
+
+    private var hidesBackgroundWorkspace: Bool {
+        videoLayout == .fullscreen || showsFullscreenVoiceCall || showsFullscreenIncomingCall
     }
 
     private var rosterCallID: String? {
@@ -794,16 +819,20 @@ private struct RootView: View {
 
     var body: some View {
         workspaceTabs
-            .allowsHitTesting(videoLayout != .fullscreen)
-            .accessibilityHidden(videoLayout == .fullscreen)
+            .allowsHitTesting(!hidesBackgroundWorkspace)
+            .accessibilityHidden(hidesBackgroundWorkspace)
             .overlay(alignment: .top) {
                 ForcePushBannerOverlay { peer in
                     openPeerConversation(peer)
                 }
             }
             .overlay(alignment: .bottomTrailing) { videoPresentationOverlay }
+            .overlay { fullscreenVoiceAndIncomingOverlay }
             .onChange(of: presentedVideoID, initial: true) { _, current in
                 videoPresentation.observe(current)
+                if let current, voiceMinimizedCallID != current {
+                    videoPresentation.select(.fullscreen, for: current, currentID: current)
+                }
             }
             .sheet(item: $groupVoiceInviteRoute) { route in
                 if let native, let inbox = native.inbox, ObjectIdentifier(inbox) == route.inbox,
@@ -1065,6 +1094,57 @@ private struct RootView: View {
     }
 
     @ViewBuilder
+    private var fullscreenVoiceAndIncomingOverlay: some View {
+        if let native {
+            if showsFullscreenVoiceCall, let call = native.voiceDisplay {
+                WeChatVoiceCallView(
+                    native: native,
+                    call: call,
+                    minimize: { voiceMinimizedCallID = call.id },
+                    roster: rosterCallID == call.id ? { openCallRoster(call.id) } : nil,
+                    invite: native.groupVoiceInviteChat != nil ? { inviteToActiveGroup(call, native: native) } : nil
+                )
+                .transition(.opacity)
+                .zIndex(50)
+            } else if showsFloatingVoicePill, let call = native.voiceDisplay {
+                WeChatFloatingVoicePill(call: call) {
+                    voiceMinimizedCallID = nil
+                }
+                .zIndex(45)
+            } else if showsFullscreenIncomingCall, let notice = native.incomingCallNotice {
+                WeChatIncomingCallView(
+                    native: native,
+                    notice: notice,
+                    callerName: native.incomingCallName(notice),
+                    minimize: { incomingMinimizedCallID = notice.id },
+                    onAnswer: { answerIncomingDirectly(notice, native: native, preferVoiceOnly: false) },
+                    onAnswerVoiceOnly: { answerIncomingDirectly(notice, native: native, preferVoiceOnly: true) },
+                    onDecline: {
+                        Task { await native.declineIncomingCall(notice) }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(55)
+            }
+        }
+    }
+
+    private func answerIncomingDirectly(_ notice: ForegroundCallNotices.Notice, native: NativeWorkspace, preferVoiceOnly: Bool) {
+        if native.callMicAllowed {
+            native.answerIncomingVoice(notice, preferVoiceOnly: preferVoiceOnly)
+            return
+        }
+        Task {
+            await native.prepareCallMicrophone()
+            if native.callMicAllowed {
+                native.answerIncomingVoice(notice, preferVoiceOnly: preferVoiceOnly)
+            } else {
+                native.callActionNotice = AppLanguage.text("请先在系统设置允许使用麦克风。")
+            }
+        }
+    }
+
+    @ViewBuilder
     private var videoPresentationOverlay: some View {
         if let native, let call = native.voiceDisplay, call.id == presentedVideoID {
             switch videoLayout {
@@ -1117,7 +1197,11 @@ private struct RootView: View {
                 DiscoverTabView(store: inbox, native: workspace)
             }
             .tabItem { Label("发现", systemImage: "safari") }
-            .badge(native?.momentsFeed.interactionsState.unreadIds.count ?? 0)
+            .badge(
+                (native?.momentsFeed.interactionsState.unreadIds.count ?? 0) > 0
+                    ? Text("\(native?.momentsFeed.interactionsState.unreadIds.count ?? 0)")
+                    : (native?.momentsFeed.hasUnreadFriendFeed == true ? Text("•") : nil)
+            )
             .tag(WorkspaceTab.discover)
 
             PiliPlusTabView(store: liveInbox ?? store, workspace: native)
@@ -1151,42 +1235,49 @@ private struct RootView: View {
             if let native {
                 VStack(spacing: 4) {
                     if let display = native.voiceDisplay {
-                        if display.id == presentedVideoID, videoLayout == .docked, display.conference {
-                            ConferenceVideoStage(receiver: native.callVideoReceiver, playing: native.callHasPicture,
-                                rotated: native.callVideoRotated, choices: native.conferenceVideoChoices,
-                                selected: native.conferenceVideoFocus, unavailable: native.conferenceVideoUnavailable,
-                                select: native.focusConferenceVideo, camera: native.callCameraStatus,
-                                preview: native.callCameraPreview, toggleCamera: native.toggleCallCamera,
-                                onSwitchCamera: native.switchCallCamera)
-                            .overlay(alignment: .topLeading) { inlineVideoControls(display.id) }
-                        } else if display.id == presentedVideoID, videoLayout == .docked {
-                            LiveVideoStage(receiver: native.callVideoReceiver,
-                                           playing: native.callHasPicture, rotated: native.callVideoRotated,
-                                           camera: native.callCameraStatus, preview: native.callCameraPreview,
-                                           toggleCamera: native.toggleCallCamera,
-                                           onSwitchCamera: native.switchCallCamera)
-                            .overlay(alignment: .topLeading) { inlineVideoControls(display.id) }
+                        if display.id == presentedVideoID, videoLayout == .docked {
+                            if display.conference {
+                                ConferenceVideoStage(receiver: native.callVideoReceiver, playing: native.callHasPicture,
+                                    rotated: native.callVideoRotated, choices: native.conferenceVideoChoices,
+                                    selected: native.conferenceVideoFocus, unavailable: native.conferenceVideoUnavailable,
+                                    select: native.focusConferenceVideo, camera: native.callCameraStatus,
+                                    preview: native.callCameraPreview, toggleCamera: native.toggleCallCamera,
+                                    onSwitchCamera: native.switchCallCamera)
+                                .overlay(alignment: .topLeading) { inlineVideoControls(display.id) }
+                            } else {
+                                LiveVideoStage(receiver: native.callVideoReceiver,
+                                               playing: native.callHasPicture, rotated: native.callVideoRotated,
+                                               camera: native.callCameraStatus, preview: native.callCameraPreview,
+                                               toggleCamera: native.toggleCallCamera,
+                                               onSwitchCamera: native.switchCallCamera)
+                                .overlay(alignment: .topLeading) { inlineVideoControls(display.id) }
+                            }
+                            LiveVoiceBar(call: display, mute: native.toggleVoiceMute, end: native.endIncomingVoice,
+                                playback: { native.toggleCallPlayback(for: display.id) },
+                                roster: rosterCallID == display.id ? { openCallRoster(display.id) } : nil,
+                                invite: native.groupVoiceInviteChat == nil ? nil : {
+                                    inviteToActiveGroup(display, native: native)
+                                },
+                                speaker: { native.toggleCallSpeaker(for: display.id) })
                         }
-                        LiveVoiceBar(call: display, mute: native.toggleVoiceMute, end: native.endIncomingVoice,
-                            playback: { native.toggleCallPlayback(for: display.id) },
-                            roster: rosterCallID == display.id ? { openCallRoster(display.id) } : nil,
-                            invite: native.groupVoiceInviteChat == nil ? nil : {
-                                inviteToActiveGroup(display, native: native)
+                    } else if let notice = native.incomingCallNotice, incomingMinimizedCallID == notice.id {
+                        IncomingCallBanner(
+                            name: native.incomingCallName(notice),
+                            video: notice.video,
+                            ringtoneTitle: native.activeCallRingtone.map {
+                                $0.author.isEmpty ? $0.title : "\($0.title) - \($0.author)"
                             },
-                            speaker: { native.toggleCallSpeaker(for: display.id) })
-                    } else if let notice = native.incomingCallNotice {
-                        IncomingCallBanner(name: native.incomingCallName(notice), video: notice.video,
-                            answer: notice.canAnswer && native.voiceAnswerConfigured && native.callMicAllowed &&
+                            expand: { incomingMinimizedCallID = nil },
+                            answer: notice.canAnswer && native.voiceAnswerConfigured &&
                                 native.decliningCall == nil ? {
-                                    callConfirmation = .init(notice: notice, answer: true)
-                                    confirmCallAction = true
+                                    answerIncomingDirectly(notice, native: native, preferVoiceOnly: false)
                                 } : nil,
                             decline: notice.canDecline && native.decliningCall == nil ? {
-                                callConfirmation = .init(notice: notice, answer: false)
-                                confirmCallAction = true
-                            } : nil) {
-                                native.hideIncomingCallNotice(notice.id)
-                            }
+                                Task { await native.declineIncomingCall(notice) }
+                            } : nil
+                        ) {
+                            native.hideIncomingCallNotice(notice.id)
+                        }
                     } else if let notice = native.incomingConference {
                         let chat = native.conferenceChat(notice)
                         let name = chat.flatMap { item in native.inbox?.currentTitle(item) }
@@ -1306,6 +1397,10 @@ private struct RootView: View {
         }
         .onChange(of: native?.voiceDisplay?.id) { _, id in
             if groupVoiceInviteRoute?.id != id { groupVoiceInviteRoute = nil }
+            if voiceMinimizedCallID != id { voiceMinimizedCallID = nil }
+        }
+        .onChange(of: native?.incomingCallNotice?.id) { _, id in
+            if incomingMinimizedCallID != id { incomingMinimizedCallID = nil }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { event in
             guard let raw = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }

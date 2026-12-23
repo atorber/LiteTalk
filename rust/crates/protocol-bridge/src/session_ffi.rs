@@ -468,6 +468,8 @@ struct QuoteInput {
     group_sender: Option<String>,
     #[serde(default)]
     message_type: Option<u32>,
+    #[serde(default)]
+    partial_text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -487,16 +489,29 @@ struct PictureInput {
     quote_server_id: Option<String>,
     #[serde(default)]
     quote_created_at: Option<u32>,
+    #[serde(default)]
+    quote_body: Option<String>,
+    #[serde(default)]
+    quote_partial_text: Option<String>,
 }
 
 fn resolve_media_quote(
     server_id: Option<&str>,
     created_at: Option<u32>,
+    quote_body: Option<&str>,
+    quote_partial_text: Option<&str>,
 ) -> Option<wechat_protocol::media_send::MediaQuote> {
     let raw_id = server_id?.trim();
     let parsed_id = raw_id.parse::<u64>().ok()?;
     let ts = created_at?;
-    wechat_protocol::media_send::MediaQuote::new(parsed_id, ts).ok()
+    let mut mq = wechat_protocol::media_send::MediaQuote::new(parsed_id, ts).ok()?;
+    if let (Some(full), Some(selected)) = (quote_body, quote_partial_text) {
+        if !selected.is_empty() {
+            let partial = crate::text_send::build_partial_quote(full, selected)?;
+            mq = mq.with_partial_text(partial).ok()?;
+        }
+    }
+    Some(mq)
 }
 
 #[derive(Deserialize)]
@@ -656,6 +671,10 @@ struct VideoSubmissionInput {
     quote_server_id: Option<String>,
     #[serde(default)]
     quote_created_at: Option<u32>,
+    #[serde(default)]
+    quote_body: Option<String>,
+    #[serde(default)]
+    quote_partial_text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1945,6 +1964,8 @@ impl XMNativeSession {
         let media_quote = resolve_media_quote(
             input.quote_server_id.as_deref(),
             input.quote_created_at,
+            input.quote_body.as_deref(),
+            input.quote_partial_text.as_deref(),
         );
         delivery_result(self.runtime.block_on(
             session.submit_picture_with_options_and_quote(
@@ -2279,6 +2300,8 @@ impl XMNativeSession {
         let media_quote = resolve_media_quote(
             input.quote_server_id.as_deref(),
             input.quote_created_at,
+            input.quote_body.as_deref(),
+            input.quote_partial_text.as_deref(),
         );
         delivery_result(self.runtime.block_on(
             session.submit_video_with_options_and_quote(
@@ -2338,6 +2361,8 @@ impl XMNativeSession {
         let media_quote = resolve_media_quote(
             video.quote_server_id.as_deref(),
             video.quote_created_at,
+            video.quote_body.as_deref(),
+            video.quote_partial_text.as_deref(),
         );
         delivery_result(self.runtime.block_on(
             session.submit_video_with_options_and_quote(
@@ -2376,6 +2401,8 @@ impl XMNativeSession {
         let media_quote = resolve_media_quote(
             input.quote_server_id.as_deref(),
             input.quote_created_at,
+            input.quote_body.as_deref(),
+            input.quote_partial_text.as_deref(),
         );
         delivery_result(self.runtime.block_on(session.submit_voice_with_quote(
             intent,
@@ -2449,6 +2476,8 @@ impl XMNativeSession {
         let media_quote = resolve_media_quote(
             input.quote_server_id.as_deref(),
             input.quote_created_at,
+            input.quote_body.as_deref(),
+            input.quote_partial_text.as_deref(),
         );
         delivery_result(self.runtime.block_on(session.submit_sticker_with_quote(
             intent,
@@ -5910,6 +5939,7 @@ impl XMNativeSession {
                         outgoing: original.outgoing,
                         group_sender: original.group_sender.as_deref(),
                         message_type: original.message_type.filter(|&t| t > 0).unwrap_or(1),
+                        partial_text: original.partial_text.as_deref(),
                     };
                     if mention_everyone {
                         self.runtime.block_on(session.submit_quote_with_everyone(
@@ -9957,6 +9987,45 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn resolve_media_quote_validates_optional_partial_text() {
+    let base = resolve_media_quote(Some("12345"), Some(1_700_000_000), None, None)
+        .expect("base media quote");
+    assert_eq!(base.server_id(), 12345);
+    assert_eq!(base.created_at(), 1_700_000_000);
+    assert!(base.partial_text().is_none());
+
+    let partial = resolve_media_quote(
+        Some("12345"),
+        Some(1_700_000_000),
+        Some("hello world from wechat"),
+        Some("world"),
+    )
+    .expect("partial media quote");
+    assert_eq!(
+        partial
+            .partial_text()
+            .and_then(|p| p.resolve("hello world from wechat"))
+            .map(|r| r.text),
+        Some("world")
+    );
+
+    assert!(resolve_media_quote(
+        Some("12345"),
+        Some(1_700_000_000),
+        Some("hello world"),
+        Some("not present"),
+    )
+    .is_none());
+    assert!(resolve_media_quote(
+        Some("12345"),
+        Some(1_700_000_000),
+        Some("hello world"),
+        Some("hello world"),
+    )
+    .is_none());
 }
 
 #[path = "session_ffi_miniprogram.rs"]

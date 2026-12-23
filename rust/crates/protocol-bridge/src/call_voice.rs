@@ -6,7 +6,7 @@
 use crate::guarded_client::NativeClientGuardedExt;
 use crate::{
     call_audio::{self, CallAudioMedia, CaptureFrame, XMCallAudioPort},
-    call_notifications::{ConferenceOffer, DeclineOffer},
+    call_notifications::{ConferenceOffer, DeclineOffer, IncomingOffer},
     call_signaling::app_authority,
     call_video::{self, XMCallVideoPort},
 };
@@ -30,9 +30,9 @@ use wechat_calls::{
     },
     session::{
         independent_video_parameters, independent_voice_parameters, CallLiveSyncInterrupted,
-        CallRpcNotSubmitted, IncomingPhase, NativeIncomingSession, NativePersonalSession,
-        NegotiatedMedia, PersonalPhase, PersonalTransport, RemoteExitReason, RemoteTermination,
-        SyncProgress, TaskIds, UnsupportedCallMedia,
+        CallRpcNotSubmitted, IncomingPhase, LocalStopReason, NativeIncomingSession,
+        NativePersonalSession, NegotiatedMedia, PersonalPhase, PersonalTransport,
+        RemoteExitReason, RemoteTermination, SyncProgress, TaskIds, UnsupportedCallMedia,
     },
 };
 use wechat_protocol::{
@@ -52,6 +52,7 @@ use wechat_protocol::{
 
 mod conference;
 pub(crate) mod conference_video;
+mod legacy;
 
 type RelayCandidate = (usize, usize, SocketAddr);
 
@@ -227,6 +228,11 @@ pub(crate) enum Phase {
     Ready,
     Ending,
     Ended,
+    PeerHungUp,
+    PeerCancelled,
+    AnsweredElsewhere,
+    DeclinedElsewhere,
+    HandledElsewhere,
     NotSubmitted,
     PeerBusy,
     PeerDeclined,
@@ -241,6 +247,11 @@ impl Phase {
         matches!(
             self,
             Self::Ended
+                | Self::PeerHungUp
+                | Self::PeerCancelled
+                | Self::AnsweredElsewhere
+                | Self::DeclinedElsewhere
+                | Self::HandledElsewhere
                 | Self::NotSubmitted
                 | Self::RelayUnavailable
                 | Self::Unconfirmed
@@ -442,7 +453,14 @@ impl Shared {
         let outcome = remote_result(cause);
         if matches!(
             outcome,
-            Phase::PeerBusy | Phase::PeerDeclined | Phase::NoAnswer
+            Phase::PeerBusy
+                | Phase::PeerDeclined
+                | Phase::NoAnswer
+                | Phase::PeerHungUp
+                | Phase::PeerCancelled
+                | Phase::AnsweredElsewhere
+                | Phase::DeclinedElsewhere
+                | Phase::HandledElsewhere
         ) {
             if let Ok(mut record) = self.peer_outcome.lock() {
                 if record.is_none() {
@@ -534,10 +552,10 @@ impl Shared {
     }
 }
 
-const RING_WAIT: u8 = 0;
-const RING_ANSWER: u8 = 1;
-const RING_REJECT: u8 = 2;
-const RING_TIMEOUT: u8 = 3;
+pub(super) const RING_WAIT: u8 = 0;
+pub(super) const RING_ANSWER: u8 = 1;
+pub(super) const RING_REJECT: u8 = 2;
+pub(super) const RING_TIMEOUT: u8 = 3;
 // Bound the handoff of the winning action, not the answerable window.
 const RING_HANDOFF_GRACE: Duration = Duration::from_secs(5);
 
@@ -689,7 +707,12 @@ impl VoiceCall {
         }
         match self.phase() {
             Phase::Declined => DeclineOutcome::Declined,
-            Phase::Ended => DeclineOutcome::Ended,
+            Phase::Ended
+            | Phase::PeerHungUp
+            | Phase::PeerCancelled
+            | Phase::AnsweredElsewhere
+            | Phase::DeclinedElsewhere
+            | Phase::HandledElsewhere => DeclineOutcome::Ended,
             _ if self.worker.is_finished()
                 && self.terminal_receipt().is_none_or(|receipt| {
                     receipt.action != TerminalAction::Reject
@@ -780,7 +803,16 @@ impl VoiceCall {
         self.shared.audio.lock().ok()?.take()
     }
     pub(crate) fn prepared_offer_ended(&self) -> bool {
-        self.ringing.is_some() && self.shared.phase() == Phase::Ended
+        self.ringing.is_some()
+            && matches!(
+                self.shared.phase(),
+                Phase::Ended
+                    | Phase::PeerHungUp
+                    | Phase::PeerCancelled
+                    | Phase::AnsweredElsewhere
+                    | Phase::DeclinedElsewhere
+                    | Phase::HandledElsewhere
+            )
     }
 
     pub(crate) fn ringing_busy(&self) -> bool {
@@ -947,8 +979,8 @@ pub(crate) fn start(
     prepare: bool,
 ) -> Result<VoiceCall> {
     ensure!(
-        matches!(offer.invite.room_type, Some(1 | 2))
-            && offer.invite.caller_username.as_deref() == Some(caller.as_str())
+        matches!(offer.offer.room_type(), Some(1 | 2))
+            && offer.offer.caller_username() == Some(caller.as_str())
     );
     let deadline = offer.deadline;
     let active = offer.current.clone();
@@ -1103,16 +1135,19 @@ fn spawn(
     let ringing = match &intent {
         Start::Incoming {
             decision: Some(decision),
+            offer,
             ..
         } => {
-            // Warming a ringing call must not renew credentials in the background.
-            require_phone_call_policy(&state, CallHostRoute::AppAuth)?;
+            if matches!(offer.offer, IncomingOffer::ILink(_)) {
+                // Warming a ringing call must not renew credentials in the background.
+                require_phone_call_policy(&state, CallHostRoute::AppAuth)?;
+            }
             Some(decision.clone())
         }
         _ => None,
     };
     let video = match &intent {
-        Start::Incoming { offer, .. } => offer.invite.room_type == Some(1),
+        Start::Incoming { offer, .. } => offer.offer.room_type() == Some(1),
         Start::Outgoing { video, .. } => *video,
         Start::Conference(entry) => entry.video(),
     };
@@ -1522,13 +1557,14 @@ impl Control {
         auth: AppAuthority,
         tasks: TaskIds,
         no_answer: bool,
+        talk_success: bool,
     ) -> Result<()> {
-        // Match the source actor: server exit is not proof of heard audio.
+        // Match the source actor: server exit uses verified media_ready && !failure.
         match self {
             Self::Incoming(call) => match call.phase() {
-                IncomingPhase::Joined => call.exit(host, state, auth, tasks, false),
+                IncomingPhase::Joined => call.exit(host, state, auth, tasks, talk_success),
                 IncomingPhase::TerminalPending => {
-                    call.finish_remote(host, state, auth, tasks, false)
+                    call.finish_remote(host, state, auth, tasks, talk_success)
                 }
                 _ => anyhow::bail!("No confirmed incoming teardown"),
             },
@@ -1541,9 +1577,9 @@ impl Control {
                     wechat_calls::session::CancelReason::NoResponse,
                 ),
                 PersonalPhase::Ringing => call.cancel(host, state, auth, tasks),
-                PersonalPhase::Joined => call.exit(host, state, auth, tasks, false),
+                PersonalPhase::Joined => call.exit(host, state, auth, tasks, talk_success),
                 PersonalPhase::TerminalPending => {
-                    call.finish_remote(host, state, auth, tasks, false)
+                    call.finish_remote(host, state, auth, tasks, talk_success)
                 }
                 _ => anyhow::bail!("No confirmed outgoing teardown"),
             },
@@ -1617,8 +1653,19 @@ fn remote_result(action: RemoteTermination) -> Phase {
     match action {
         RemoteTermination::Exit(RemoteExitReason::PeerBusy) => Phase::PeerBusy,
         RemoteTermination::Exit(RemoteExitReason::PeerRejected) => Phase::PeerDeclined,
+        RemoteTermination::Exit(RemoteExitReason::LastPeerLeft) => Phase::PeerHungUp,
         RemoteTermination::NoResponseCancel => Phase::NoAnswer,
-        _ => Phase::Ended,
+        RemoteTermination::LocalStop(LocalStopReason::PeerLeftBeforeJoin) => Phase::PeerCancelled,
+        RemoteTermination::LocalStop(LocalStopReason::HandledElsewhere { sdk_end: 13 }) => {
+            Phase::AnsweredElsewhere
+        }
+        RemoteTermination::LocalStop(LocalStopReason::HandledElsewhere { sdk_end: 14 }) => {
+            Phase::DeclinedElsewhere
+        }
+        RemoteTermination::LocalStop(LocalStopReason::HandledElsewhere { .. }) => {
+            Phase::HandledElsewhere
+        }
+        RemoteTermination::LocalStop(LocalStopReason::SelfRemoved) => Phase::Ended,
     }
 }
 
@@ -1673,6 +1720,18 @@ fn voice_worker(
     rules: RelayRules,
 ) -> Result<Phase> {
     let (intent, call_route) = match intent {
+        Start::Incoming {
+            offer:
+                DeclineOffer {
+                    offer: IncomingOffer::Legacy { invite, .. },
+                    ..
+                },
+            caller,
+            decision,
+            ..
+        } => {
+            return legacy::run(owner, &client, state, invite, caller, decision, generation, rules);
+        }
         incoming @ Start::Incoming { .. } => (incoming, CallHostRoute::AppAuth),
         outgoing @ Start::Outgoing { .. } => (outgoing, CallHostRoute::Invite),
         Start::Conference(entry) => {
@@ -1690,7 +1749,7 @@ fn voice_worker(
         require_phone_call_policy(&state, call_route)?;
     }
     let video = match &intent {
-        Start::Incoming { offer, .. } => offer.invite.room_type == Some(1),
+        Start::Incoming { offer, .. } => offer.offer.room_type() == Some(1),
         Start::Outgoing { video, .. } => *video,
         Start::Conference(_) => unreachable!(),
     };
@@ -1736,6 +1795,9 @@ fn voice_worker(
             cache,
             decision,
         } => {
+            let IncomingOffer::ILink(invite) = offer.offer else {
+                unreachable!("Legacy offers handled above");
+            };
             let mut session = if let Some(app) = cache.get(authority) {
                 host.step.set(1);
                 NativeIncomingSession::from_authenticated(
@@ -1743,7 +1805,7 @@ fn voice_worker(
                     authority,
                     app,
                     parameters,
-                    &offer.invite,
+                    &invite,
                     &caller,
                 )?
             } else {
@@ -1754,7 +1816,7 @@ fn voice_worker(
                     tasks.next()?.host,
                     crypto::random::<32>()?,
                     parameters,
-                    &offer.invite,
+                    &invite,
                     &caller,
                 )
                 .context(DialStage("CALL-APP-AUTH"))?;
@@ -1789,7 +1851,7 @@ fn voice_worker(
                     match session.poll(&host, &mut state, authority, tasks.next()?) {
                         Ok(SyncProgress::Terminal(cause)) => {
                             owner.shared.observe_peer_termination(cause);
-                            return Ok(Phase::Ended);
+                            return Ok(remote_result(cause));
                         }
                         Ok(_) => thread::sleep(Duration::from_millis(80)),
                         Err(error)
@@ -1992,6 +2054,20 @@ fn voice_worker(
             .as_ref()
             .is_some_and(JoinHandle::<Result<()>>::is_finished)
         {
+            if owner.progressing() {
+                if let Ok(SyncProgress::Terminal(action)) =
+                    session.poll(&host, &mut state, authority, tasks.next()?)
+                {
+                    owner.shared.observe_peer_termination(action);
+                    terminal_action = match action {
+                        RemoteTermination::Exit(_) => Some(TerminalAction::Exit),
+                        RemoteTermination::NoResponseCancel => Some(TerminalAction::Cancel),
+                        RemoteTermination::LocalStop(_) => None,
+                    };
+                    terminal = Some(remote_result(action));
+                    break;
+                }
+            }
             failure = true;
             break;
         }
@@ -2119,12 +2195,14 @@ fn voice_worker(
             owner.shared.finish_terminal(intended, false);
             return Ok(Phase::Unconfirmed);
         }
+        let talk_success = owner.clocks.media_ready.load(Ordering::Acquire) && !failure;
         let result = session.finish(
             &host,
             &mut state,
             authority,
             tasks.next()?,
             terminal == Some(Phase::NoAnswer),
+            talk_success,
         );
         owner.shared.finish_terminal(intended, result.is_ok());
         if let Err(error) = result {
@@ -2518,6 +2596,48 @@ mod tests {
         }
         assert!(PeerProgress::from_status(Some(7)).is_none());
         assert!(PeerProgress::from_status(None).is_none());
+    }
+
+    #[test]
+    fn ios_call_remote_termination_maps_exact_outcomes() {
+        assert_eq!(
+            remote_result(RemoteTermination::Exit(RemoteExitReason::LastPeerLeft)),
+            Phase::PeerHungUp
+        );
+        assert_eq!(
+            remote_result(RemoteTermination::Exit(RemoteExitReason::PeerBusy)),
+            Phase::PeerBusy
+        );
+        assert_eq!(
+            remote_result(RemoteTermination::Exit(RemoteExitReason::PeerRejected)),
+            Phase::PeerDeclined
+        );
+        assert_eq!(
+            remote_result(RemoteTermination::NoResponseCancel),
+            Phase::NoAnswer
+        );
+        assert_eq!(
+            remote_result(RemoteTermination::LocalStop(LocalStopReason::PeerLeftBeforeJoin)),
+            Phase::PeerCancelled
+        );
+        assert_eq!(
+            remote_result(RemoteTermination::LocalStop(
+                LocalStopReason::HandledElsewhere { sdk_end: 13 }
+            )),
+            Phase::AnsweredElsewhere
+        );
+        assert_eq!(
+            remote_result(RemoteTermination::LocalStop(
+                LocalStopReason::HandledElsewhere { sdk_end: 14 }
+            )),
+            Phase::DeclinedElsewhere
+        );
+        assert_eq!(
+            remote_result(RemoteTermination::LocalStop(
+                LocalStopReason::HandledElsewhere { sdk_end: 15 }
+            )),
+            Phase::HandledElsewhere
+        );
     }
 
     #[test]

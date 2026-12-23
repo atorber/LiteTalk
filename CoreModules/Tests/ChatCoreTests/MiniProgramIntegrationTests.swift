@@ -559,6 +559,20 @@ final class MiniProgramIntegrationTests: XCTestCase {
         XCTAssertEqual(observed["pageLoaded"] as? Bool, true)
     }
 
+    func testWeappGetPhoneNumberOpenBusinessViewFallsBackToNativePhone() {
+        XCTAssertTrue(MiniProgramDualRuntimeCoordinator.shouldFallbackOpenBusinessViewToNativePhone("weappGetPhoneNumber"))
+        XCTAssertFalse(MiniProgramDualRuntimeCoordinator.shouldFallbackOpenBusinessViewToNativePhone("wxpayCouponUse"))
+        XCTAssertFalse(MiniProgramDualRuntimeCoordinator.shouldFallbackOpenBusinessViewToNativePhone(""))
+
+        let data = Data(MiniProgramDualRuntimeCoordinator.openBusinessViewNativePhoneFallbackJSON.utf8)
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let errMsg = obj?["errMsg"] as? String ?? ""
+        XCTAssertTrue(errMsg.hasPrefix("openBusinessView:fail"))
+        // WAServiceMainContext treats "openBusinessView:fail cancel" as user denial
+        // instead of falling back to WAWebview's native getPhoneNumber JSAPI.
+        XCTAssertNotEqual(errMsg, "openBusinessView:fail cancel")
+    }
+
     func testLazyCustomTabBarLoadsComponentBatch() async throws {
         // The custom tab is in the app entry, but its dependencies and the
         // selected page are all in separate chunks without common companions.

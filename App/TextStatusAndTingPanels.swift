@@ -6035,6 +6035,7 @@ struct RingBackHubPanel: View {
                 notice = AppLanguage.text("加载铃声失败：") + err.message
             }
         }
+        workspace.updateRingBackCache(myRing: myRing, friendRings: friendRings)
     }
 
     private func loadMyAndFriends() async {
@@ -6049,6 +6050,7 @@ struct RingBackHubPanel: View {
             friendsHasMore = frRes.ringBack?.hasMore ?? false
             friendsNextSeq = frRes.ringBack?.nextSeq ?? 0
         }
+        workspace.updateRingBackCache(myRing: myRing, friendRings: friendRings)
     }
 
     private func loadMoreFriends() async {
@@ -6154,6 +6156,7 @@ struct RingBackHubPanel: View {
         switch await workspace.callMobileFeature("ringback_action", params: params) {
         case .success:
             friendRings.removeAll { ($0.friendUsername ?? "").caseInsensitiveCompare(username) == .orderedSame }
+            workspace.updateRingBackCache(myRing: myRing, friendRings: friendRings)
             notice = AppLanguage.text("已恢复该好友为默认来电铃声")
         case .failure(let err):
             notice = AppLanguage.text("恢复失败：") + err.message

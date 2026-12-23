@@ -373,6 +373,19 @@ pub struct QuoteOriginal<'a> {
     pub outgoing: bool,
     pub group_sender: Option<&'a str>,
     pub message_type: u32,
+    pub partial_text: Option<&'a str>,
+}
+
+pub(crate) fn build_partial_quote(
+    full_text: &str,
+    selected: &str,
+) -> Option<wechat_protocol::quote_send::PartialQuoteText> {
+    if selected.is_empty() || selected == full_text {
+        return None;
+    }
+    let start = full_text.find(selected)?;
+    let end = start.checked_add(selected.len())?;
+    wechat_protocol::quote_send::PartialQuoteText::from_byte_range(full_text, start, end).ok()
 }
 
 impl QuoteOriginal<'_> {
@@ -397,6 +410,9 @@ impl QuoteOriginal<'_> {
             }
             (self.thread, self.thread)
         };
+        let partial_text = self
+            .partial_text
+            .and_then(|sel| build_partial_quote(self.body, sel));
         quote_xml(
             text.account,
             text.content,
@@ -412,6 +428,7 @@ impl QuoteOriginal<'_> {
                 content: self.body.into(),
                 created_at: self.sent_at,
                 msg_source: None,
+                partial_text,
             },
         )
         .ok()
@@ -514,6 +531,7 @@ mod tests {
             outgoing: false,
             group_sender: None,
             message_type: 1,
+            partial_text: None,
         };
         let xml = origin.build(&intent).unwrap();
         assert!(xml.contains("<svrid>22</svrid>") && xml.contains("<fromusr>peer</fromusr>"));
@@ -582,6 +600,7 @@ mod tests {
             outgoing: false,
             group_sender: Some("member_a"),
             message_type: 1,
+            partial_text: None,
         };
         let xml = original.build(&intent).unwrap();
         assert!(xml.contains("<fromusr>group@chatroom</fromusr>"));

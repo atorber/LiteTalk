@@ -502,6 +502,7 @@ impl MiniProgramPackage {
             let relative = match trimmed
                 .strip_prefix("__plugins__/")
                 .or_else(|| trimmed.strip_prefix("__plugin__/"))
+                .or_else(|| trimmed.strip_prefix("__extended__/"))
             {
                 Some(value) => match value.split_once('/') {
                     Some((actual, rest)) if actual == provider => rest,
