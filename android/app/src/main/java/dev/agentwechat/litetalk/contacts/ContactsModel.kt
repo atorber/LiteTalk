@@ -13,6 +13,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import dev.agentwechat.litetalk.workspace.DirectoryNamePeers
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -75,7 +76,11 @@ internal data class ContactRoster(val room: String, val version: Long, val compl
  * Directory is {kind:directory,directory:{contacts:u32,rooms:u32,more:bool,identities:[id]}};
  * names is {kind:directory_names,directoryNames:[profile]}, contact is {kind:contact,contact:profile}.
  */
-internal class ContactsModel(private val store: ContactDirectoryStore? = null, private val call: suspend (JSONObject) -> JSONObject) {
+internal class ContactsModel(
+    private val store: ContactDirectoryStore? = null,
+    private val account: String? = null,
+    private val call: suspend (JSONObject) -> JSONObject,
+) {
     var rows: List<ContactRow> by mutableStateOf(emptyList()); private set
     var loading by mutableStateOf(false); private set
     var more by mutableStateOf(true); private set
@@ -142,16 +147,20 @@ internal class ContactsModel(private val store: ContactDirectoryStore? = null, p
         }
     }
 
-    /** At most 12 names per gesture; at most 2 per wire request, OpenIM always alone. */
+    /**
+     * At most 12 names per gesture; at most 2 per wire request. Rust `valid_name_peers` also rejects
+     * built-in accounts and suffixes outside openim/kefu.openim/app/chatroom/im.chatroom/qy_g, and
+     * requires OpenIM/kefu/app peers to be sent alone. Ineligible ids are skipped instead of failing
+     * the whole batch with `invalid_page`.
+     */
     suspend fun readNames(ids: List<String>) = operation {
         val unique = ids.distinct()
         val fresh = unique.filter { it !in attemptedNames }
         if (fresh.isEmpty()) attemptedNames.clear()
-        val remaining = (if (fresh.isEmpty()) unique else fresh).take(12).toMutableList()
-        while (remaining.isNotEmpty()) {
-            val first = remaining.removeAt(0)
-            val batch = mutableListOf(first)
-            if (!first.endsWith("@openim") && remaining.firstOrNull()?.endsWith("@openim") == false) batch += remaining.removeAt(0)
+        val candidates = (if (fresh.isEmpty()) unique else fresh)
+            .filter { DirectoryNamePeers.eligible(it, account) }
+            .take(12)
+        for (batch in DirectoryNamePeers.batches(candidates, account)) {
             attemptedNames.addAll(batch)
             val reply = request(JSONObject().put("action", "directory_names").put("peers", JSONArray(batch)), "directory_names")
             val values = reply.getJSONArray("directoryNames")

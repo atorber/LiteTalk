@@ -542,13 +542,15 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (targets.isEmpty()) return
         directoryLoad = scope.launch {
             try {
-                // 优先用 conversation_contacts 一次性补齐当前会话列表的联系人资料与偏好
-                runCatching {
-                    val ccReply = featureCall(
-                        request("conversation_contacts").put("peers", JSONArray(targets.take(100))),
-                    )
-                    val ccRows = ccReply.optJSONArray("conversationContacts")
-                    if (ccRows != null && ccRows.length() > 0) {
+                // 优先用 conversation_contacts 补齐当前会话列表里商业号（gh_）的资料与偏好。
+                // Rust `valid_conversation_peers` 只接受 1..=2 个 business_candidate，不能把整张
+                // 会话表一次发过去（会得到 invalid_page）。任何一批失败就停止，保持现状。
+                for (batch in DirectoryNamePeers.conversationContactBatches(targets, saved.account)) {
+                    val ccReply = runCatching {
+                        featureCall(request("conversation_contacts").put("peers", JSONArray(batch)))
+                    }.getOrNull() ?: break
+                    val ccRows = ccReply.optJSONArray("conversationContacts") ?: break
+                    if (ccRows.length() > 0) {
                         val profiles = buildList {
                             for (i in 0 until ccRows.length()) {
                                 val obj = ccRows.optJSONObject(i) ?: continue
@@ -584,7 +586,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (disposed || !foreground || state !is InboxState.Connected) return
         val storedCursor = workspacePreferences.readContactCursor()
         val msgCursor = withContext(Dispatchers.IO) { store.cursor() }
-        val msgCursorArr = JSONArray().apply { msgCursor.forEach { put(it.toInt() and 0xFF) } }
+        val msgCursorArr = JSONArray().apply { for (index in 0 until msgCursor.length()) put(msgCursor.optInt(index) and 0xFF) }
         val reply = runCatching {
             featureCall(
                 request("contact_changes")
@@ -1170,7 +1172,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val activeMap = remoteTypingUntil.filterValues { it > now }.toMutableMap()
         val changedByExpiry = activeMap.size != remoteTypingUntil.size
         val reply = runCatching {
-            featureCall(JSONObject().put("action", "take_typing_pushes"))
+            featureCallForwarded(JSONObject().put("action", "take_typing_pushes"))
         }.getOrNull()
         var changedByPush = false
         if (reply != null && reply.optString("kind") == "typing_pushes") {
@@ -1848,7 +1850,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (disposed || !foreground || state !is InboxState.Connected) return
         scope.launch {
             try {
-                featureCall(request("send_typing").put("thread_id", thread).put("active", active).put("mode", "typing"))
+                featureCallForwarded(request("send_typing").put("thread_id", thread).put("active", active).put("mode", "typing"))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

@@ -40,6 +40,8 @@ extern void xm_call_audio_stop(const XMCallAudioPort *port);
 extern void xm_call_audio_free(XMCallAudioPort *port);
 extern XMCallAudioPort *xm_call_audio_preview_new(void);
 
+typedef struct XMCallVideoPort XMCallVideoPort;
+
 // --- Conference multi-party video roster (receive-only tracks) ---
 typedef struct XMConferenceVideo XMConferenceVideo;
 extern XMConferenceVideo *xm_session_take_conference_video(const XMNativeSession *session,
@@ -54,7 +56,6 @@ extern uint8_t xm_conference_video_failed(const XMConferenceVideo *grid);
 extern void xm_conference_video_free(XMConferenceVideo *grid);
 
 // --- Real-time call video port (Annex-B H.264/HEVC frames) ---
-typedef struct XMCallVideoPort XMCallVideoPort;
 typedef struct {
   uint8_t *bytes;
   size_t len;

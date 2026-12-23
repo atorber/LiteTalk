@@ -151,6 +151,7 @@ internal fun WorkspaceShell(
             onSuspendForPip = controller::suspendForCallPip,
             accountId = saved.account,
             takeConferenceVideo = controller::takeConferenceVideo,
+            forwardedCall = controller::featureCallForwarded,
         )
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -699,9 +700,9 @@ internal fun WorkspaceShell(
 @Composable
 private fun ExternalShareTargetDialog(
     share: PendingExternalShare,
-    threads: List<ThreadSummary>,
+    threads: List<Conversation>,
     onDismiss: () -> Unit,
-    onSendToThread: (ThreadSummary) -> Unit,
+    onSendToThread: (Conversation) -> Unit,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type

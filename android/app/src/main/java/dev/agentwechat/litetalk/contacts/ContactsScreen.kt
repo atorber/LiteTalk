@@ -99,7 +99,7 @@ internal fun ContactsScreen(
     val context = LocalContext.current
     val directoryStore = remember(account) { ContactDirectoryStore(context, account) }
     DisposableEffect(directoryStore) { onDispose { directoryStore.close() } }
-    val model = remember(account) { ContactsModel(directoryStore, call) }
+    val model = remember(account) { ContactsModel(directoryStore, account, call) }
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var category by remember { mutableStateOf(ContactCategory.ALL) }

@@ -67,6 +67,7 @@ internal class CallController(
     private val onSuspendForPip: (callId: String) -> Boolean,
     private val accountId: String = "",
     private val takeConferenceVideo: (suspend (callId: String) -> CallNative.ConferenceVideoGrid?)? = null,
+    private val forwardedCall: (suspend (JSONObject) -> JSONObject)? = null,
 ) : AutoCloseable {
     var session by mutableStateOf<ActiveCallSession?>(null)
         private set
@@ -296,7 +297,7 @@ internal class CallController(
     fun queryCallDiagnostics() {
         scope.launch {
             val reply = runCatching {
-                featureCall(JSONObject().put("action", "call_diagnostics"))
+                (forwardedCall ?: featureCall)(JSONObject().put("action", "call_diagnostics"))
             }.getOrNull() ?: return@launch
             val dropped = reply.optJSONObject("callDropped")
             val summary = if (dropped != null && dropped.length() > 0) {
@@ -589,8 +590,9 @@ internal class CallController(
                 mediaAttachCount++
             }
         }
-        if (active.isConference && active.isVideo && conferenceGrid == null && takeConferenceVideo != null) {
-            val grid = runCatching { takeConferenceVideo.invoke(active.id) }.getOrNull()
+        val conferenceVideoSource = takeConferenceVideo
+        if (active.isConference && active.isVideo && conferenceGrid == null && conferenceVideoSource != null) {
+            val grid = runCatching { conferenceVideoSource.invoke(active.id) }.getOrNull()
             if (grid != null) {
                 conferenceGrid = grid
                 mediaAttachCount++

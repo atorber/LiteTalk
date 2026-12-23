@@ -199,6 +199,8 @@ internal fun SettingsScreen(
                         .padding(horizontal = PyDim.pagePadding, vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
+                    val isDark = value.appearance == AppAppearance.DARK ||
+                        (value.appearance == AppAppearance.SYSTEM && isSystemInDarkTheme())
                     ChatWallpaper.entries.forEach { preset ->
                         val selected = value.wallpaper == preset
                         val swatchColor = Color(if (isDark) preset.darkHex else preset.lightHex)
