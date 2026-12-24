@@ -2,10 +2,19 @@
 
 English | [简体中文](README.zh-CN.md)
 
+> [!WARNING]
+> **Disclaimer & Risk Notice**
+>
+> - **Not affiliated with Tencent or WeChat:** LiteTalk is an independent open-source project and is not affiliated with, endorsed by, or authorized by Tencent or WeChat.
+> - **Account & Terms of Service risk:** Connecting to WeChat through an unofficial protocol implementation may violate WeChat's Terms of Service and carries the risk of security challenges, feature restrictions, or permanent account suspension. Use at your own risk and avoid using primary or critical accounts if you cannot accept this risk.
+> - **Intended use & anti-abuse boundary:** This project is provided strictly for personal use, interoperability, and technical learning or research. It must **not** be used for bulk spam, fraud, impersonation, unauthorized data scraping, automated account farming, commercialized unauthorized automation or cloud-control services, or any other gray/black-market or unlawful activities.
+> - **Sole user responsibility:** The authors and contributors assume no liability for any account restriction, data loss, damages, or legal consequences arising from the use, modification, or misuse of this software. Users and downstream integrators are solely responsible for complying with applicable laws and platform rules.
+
 ## Latest updates and impact
 
 | iOS build | Changes | What it means for you |
 | --- | --- | --- |
+| **145 (2026-12-24)** | **Upstream `agent-wechat` v4.14.0 sync** (HD 24fps 1-on-1 video uplink, legacy type-50 VoIP voice call support, Moments new-feed indicator & read sync, partial-text quoted replies for text/media), **WeChat Index (`wxindex`) search routes & JSON parsing fixes**, **Mini Program WeUI extended library (`wxfa43a4a7041a84de`) detection & split-package synthesis fixes**, plus **bilingual Disclaimer & Risk Notice**. | 1-on-1 video calls stream sharper 24fps video and incoming legacy voice calls connect properly; you can quote partial text from messages; WeChat Index trend cards parse reliably; Mini Programs depending on `weui-miniprogram` render with full components and styles. |
 | **144 (2026-12-21)** | **Full-repository memory-leak, Jetsam OOM & lifecycle hardening** (`BoundedRemoteImageFetcher` downsampling, `MusicArtworkCache` 32 MiB cap, Share Extension disk-backed `ImageIO` subsampling, Rust chunk-bounded HTTP/cache/migration reads & WebP `image::Limits`, PiliPlus background download `expirationHandler` pause protection, Mini Program `URLSession`/WebSocket teardown, `CallDeviceAudio`/`VoiceCapture`/`HearingAidController` `deinit` cleanup, and continuation/sleep-timer race fixes) plus **automated unsigned IPA GitHub Actions release workflow** and localization updates. | Long sessions, heavy media browsing, Share Sheet sharing, and background video caching no longer risk Jetsam OOM or background assertion kills; audio/network/file handles tear down cleanly without leaks. |
 | **143 (2026-12-18)** | **Call audio & CallKit fixes** (default unmute on connect, CallKit audio/answer lifecycle + opt-in default, `AVAudioEngine` configuration-change recovery, persistent acknowledgement of interrupted call notices), **Channels/Top Story streaming video playback** (on-the-fly prefix decryption + cache pruning), **Text Status composer/history & profile sync**, **service-push/invoice parsing**, and **Mini Program route fallback**. | Calls transmit your voice immediately upon connecting without CallKit audio conflicts; interrupted-call prompts no longer repeat on every launch; Channels and Top Story videos stream directly without waiting for full download. |
 | **142 (2026-12-18)** | Upstream 4.10.1; **HD image auto-download & background media recovery**, **Mark-as-Unread**, **New Friends + OpenIM (WeCom)**, **Red Packets / Transfers / Group Split Bill (AA)**, **LAN Chat History Import (macOS receiver protocol)**, **Moments/Ting/TopStory/Card IPA parity**, **Mini Program/Mini Game & built-in Mini Programs**, **full PiliPlus iOS port with Quick Share**, plus **Share & Widget Extensions** and crash fixes. | Photos load HD originals automatically and recover cleanly after returning from background; chats open directly at the latest message; mobile chat history can be imported over LAN; Bilibili browsing and one-tap video card sharing are available in the PiliPlus tab. |
@@ -15,6 +24,21 @@ English | [简体中文](README.zh-CN.md)
 | **111** | New icon, English and Simplified Chinese language options, and system-controlled message and incoming-call sounds. | Choose a language in **Settings → Language**. The Home Screen name follows the language assigned by iOS. Silent Mode controls sound, not banners or badges. |
 | **110** | Restored the server-scheduled heartbeat on an existing connection while iOS still allows background execution. | The connection can keep receiving message hints without short-link polling. The app does not reconnect in the background, and delivery is not guaranteed after iOS suspends it. |
 | **109** | Added a chat settings shortcut for switching modes and Face ID–authorized removal of local private chat data. | Removal deletes this device's private chat data and pairing credentials, then returns the chat to Standard mode. It does not remove the other person's copy. |
+
+### Build 145 (2026-12-24) Detailed Changelog
+
+- **Upstream Sync (`agent-wechat` v4.14.0) & Calls/VoIP:**
+  - Synced `rust/Cargo.lock`, `rust/Cargo.toml`, and protocol crates to upstream `agent-wechat` v4.14.0.
+  - Added HD 24fps 1-on-1 video call uplink (`CallVideoSender.swift`, `call_video.rs`), incoming legacy type-50 VoIP voice call support (`call_voice/legacy.rs`, `call_notifications.rs`, `call_signaling.rs`, `WorkspaceCalls.swift`, `CallFeatureUI.swift`), and improved call outcome parsing & friend-exclusive/custom ringtone playback.
+- **Chat Partial-Text Quoted Replies & Moments Feed Sync:**
+  - Added partial-text quoted replies for text and media messages (`ChatConversationUI.swift`, `message_projection.rs`, `text_send.rs`, `PictureModel.swift`, `StickerModel.swift`, `VideoModel.swift`, `VoiceModel.swift`).
+  - Ported Moments new-feed indicator and read-state sync (`MomentsPanel.swift`, `DiscoverAndMeTabs.swift`, `WorkspaceNotifications.swift`).
+- **WeChat Index (`wxindex`) Search & Native Trend UI:**
+  - Fixed WeChat Index search routes (`S1S_VERTICAL/22`, `VERTICAL/14`, and `H5ExtTransfer` `mmpcwebsearch`) and JSON parsing (ignoring search section count, supporting `subItems[0]` type `1058`, JSON-string arrays, and `group_wxindex`) in `ecosystem_ext.rs` and `OfficialAccountsAndSearchPanels.swift`.
+- **Mini Program WeUI Extended Library (`wxfa43a4a7041a84de`):**
+  - Fixed extended library detection, cached attribute refresh, dual-profile download, `client_js_ext_info` parsing, and split-package script synthesis (`wechat-ext-miniprogram`, `MiniProgramJSAPIRouter.swift`) so `weui-miniprogram` components and styles render cleanly.
+- **Documentation & Risk Notice:**
+  - Added a prominent bilingual Disclaimer & Risk Notice covering non-affiliation, account/ToS risks, anti-abuse boundaries, and sole user responsibility in `README.md` and `README.zh-CN.md`.
 
 ### Build 144 (2026-12-21) Detailed Changelog
 
