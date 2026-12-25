@@ -107,6 +107,9 @@ private enum class MeSubRoute {
     WeRun,
     CardPack,
     OnlineDevices,
+    ServicesHub,
+    EmojiStore,
+    LocalFavorites,
     Favorites,
     Settings,
 }
@@ -289,16 +292,17 @@ internal fun DiscoverTabScreen(
             featureCall = featureCall,
             onBack = { route = DiscoverSubRoute.Hub },
         )
-        DiscoverSubRoute.TopStory -> TopStoryScreen(
-            featureCall = featureCall,
-            onOpenWebUrl = { url, title -> onOpenWebUrl(url, title, WeChatWebScene.UNKNOWN) },
+        DiscoverSubRoute.TopStory -> dev.agentwechat.litetalk.topstory.TopStoryPanel(
+            account = ownAccount,
+            call = featureCall,
             onBack = { route = DiscoverSubRoute.Hub },
         )
-        DiscoverSubRoute.GlobalSearch -> GlobalSearchScreen(
-            featureCall = featureCall,
-            onOpenWebUrl = { url, title -> onOpenWebUrl(url, title, WeChatWebScene.UNKNOWN) },
-            onLaunchMiniProgram = onLaunchMiniProgram,
+        DiscoverSubRoute.GlobalSearch -> dev.agentwechat.litetalk.search.GlobalSearchPanel(
+            account = ownAccount,
+            call = featureCall,
             onBack = { route = DiscoverSubRoute.Hub },
+            onOpenArticle = { url, title -> onOpenWebUrl(url, title, WeChatWebScene.UNKNOWN) },
+            onOpenLink = { url -> onOpenWebUrl(url, null, WeChatWebScene.UNKNOWN) },
         )
         DiscoverSubRoute.MiniPrograms -> MiniProgramDirectoryScreen(
             featureCall = featureCall,
@@ -511,6 +515,7 @@ internal fun MeTabScreen(
     settingsContent: @Composable (onBack: () -> Unit) -> Unit,
     onOpenPaymentServices: () -> Unit,
     onOpenMigration: () -> Unit,
+    onStartCall: ((peerId: String, peerName: String, video: Boolean) -> Unit)? = null,
 ) {
     var route by remember { mutableStateOf(MeSubRoute.Hub) }
     val scope = rememberCoroutineScope()
@@ -675,6 +680,22 @@ internal fun MeTabScreen(
                             )
                             PyRowDivider()
                             HubEntryRow(
+                                icon = PyIcons.miniProgram,
+                                tint = colors.tintIndigo,
+                                title = "更多微信服务",
+                                subtitle = "红包封面、发票抬头、服务通知管理、关怀快捷通话",
+                                onClick = { route = MeSubRoute.ServicesHub },
+                            )
+                            PyRowDivider()
+                            HubEntryRow(
+                                icon = PyIcons.emoji,
+                                tint = colors.tintOrange,
+                                title = "表情商店",
+                                subtitle = "精选表情专辑、联想搜表情与本机表情包管理",
+                                onClick = { route = MeSubRoute.EmojiStore },
+                            )
+                            PyRowDivider()
+                            HubEntryRow(
                                 icon = PyIcons.thumbUp,
                                 tint = colors.tintOrange,
                                 title = "微信运动",
@@ -711,6 +732,14 @@ internal fun MeTabScreen(
                             )
                             PyRowDivider()
                             HubEntryRow(
+                                icon = PyIcons.note,
+                                tint = colors.tintTeal,
+                                title = "本机收藏与草稿",
+                                subtitle = "仅保存在本机的收藏、聊天记录归档与云笔记草稿发布",
+                                onClick = { route = MeSubRoute.LocalFavorites },
+                            )
+                            PyRowDivider()
+                            HubEntryRow(
                                 icon = PyIcons.settings,
                                 tint = colors.tintIndigo,
                                 title = "设置",
@@ -736,6 +765,22 @@ internal fun MeTabScreen(
         )
         MeSubRoute.OnlineDevices -> OnlineDevicesScreen(
             featureCall = featureCall,
+            onBack = { route = MeSubRoute.Hub },
+        )
+        MeSubRoute.ServicesHub -> dev.agentwechat.litetalk.services.MeServicesPanel(
+            account = accountId,
+            call = featureCall,
+            onBack = { route = MeSubRoute.Hub },
+            onStartCall = onStartCall,
+        )
+        MeSubRoute.EmojiStore -> dev.agentwechat.litetalk.emojistore.EmojiStorePanel(
+            account = accountId,
+            call = featureCall,
+            onBack = { route = MeSubRoute.Hub },
+        )
+        MeSubRoute.LocalFavorites -> dev.agentwechat.litetalk.favorites.local.LocalFavoritesScreen(
+            account = accountId,
+            call = featureCall,
             onBack = { route = MeSubRoute.Hub },
         )
         MeSubRoute.Favorites -> {

@@ -214,6 +214,7 @@ internal fun SelectionBottomBar(
     onForward: () -> Unit,
     onFavorite: () -> Unit,
     onCopy: () -> Unit,
+    onSaveLocal: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = PyTheme.colors
@@ -247,6 +248,15 @@ internal fun SelectionBottomBar(
             onClick = onCopy,
             modifier = Modifier.weight(1f),
         )
+        if (onSaveLocal != null) {
+            SelectionBarAction(
+                text = "存本机",
+                icon = PyIcons.note,
+                enabled = true,
+                onClick = onSaveLocal,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 

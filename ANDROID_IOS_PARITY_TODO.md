@@ -85,10 +85,20 @@
 - [x] **好友专属 / 自定义彩铃（RingBack）**：新增 `call/RingBackManager.kt` 并接入 `CallController.kt`（含 `close()` 释放），使用 `{"action":"mobile_feature","feature":"ringback_action","params":...}` 信封、`op = "my"` / `"friends"` 分页与 `cat1_ext.rs` camelCase 字段（`ringId` / `audioUrl` / `friendUsername` / `startTs` / `endTs`），支持账号隔离持久化缓存、好友专属彩铃优先匹配、`MediaPlayer` 区间循环播放与系统默认铃声降级，来电接听/取消/结束自动停铃（对齐 iOS `WorkspaceNotifications.swift`）。
 - [x] **朋友圈新动态提示与已读同步**：新增 `moments/MomentsFeedReadState.kt`（按账号持久化 `feedReadThrough`、`latestFriendPostTime`、`hasUnreadFriendFeed` 与 `reconcileRemoteFeedRead`），在 `DiscoverEcosystemScreens.kt`（补全 `ownAccount` / `LocalContext` 与 `loadForAccount`）朋友圈入口展示红点指示；在 `MomentsScreen.kt`（补全 `LocalContext`）加载到快照后记录好友动态并推进 `max(maxFriend, nowSec)` 已读边界；在 `InboxController.kt` 同步页中消费 `momentFeedRead` 对齐跨端已读，并在收到 `momentsPending` 时后台刷新检测新好友动态（对齐 iOS `MomentsPanel.swift` / `DiscoverAndMeTabs.swift` / `NativeWorkspace.swift`）。
 - [x] **微信指数（`wxindex`）与小程序 WeUI 扩展库复核**：确认 Rust 侧 `ecosystem_ext.rs` 与 `wechat-ext-miniprogram` 修复已共享；Android `GlobalSearchRows.kt` 已具备 `kind == "wxindex" || item.indexValue != null || item.indexSeries.isNotEmpty()` 识别与 `WxIndexResultCard` 渲染；小程序侧注记：iOS `MiniProgramJSAPIRouter.swift` 新增 `openBusinessView(businessType == "weappGetPhoneNumber")` 回退原生取号及 `parentAppId` 回退 `metadata.appId`，Android 轻量 `MiniProgramRuntime.kt` 暂未包含双运行时 `openBusinessView` / `openEmbeddedMiniProgram` 路由，后续按需补齐。
-- [x] **评估 `f46f011b` 精简模块（已完成盘点，暂不盲目回滚 1.6 万行）**：以下模块目前仅保留数据/请求/存储层，缺少与 iOS 对应的独立 UI 面板，后续按业务优先级决定恢复或收口：
+- [x] **评估 `f46f011b` 精简模块（已完成盘点，暂不盲目回滚 1.6 万行）**：以下模块目前仅保留数据/请求/存储层，缺少与 iOS 对应的独立 UI 面板，后续按业务优先级决定恢复或收口（已于 Batch 7 按需恢复并接线核心面板）：
   - `topstory/`（缺 `TopStoryPanel`、`TopStorySheets`，保留 12 个 Model/Requests/Store 文件）
   - `emojistore/` / `stickers/`（缺 `EmojiStorePanel`、`StickerHost`、`StickerPanels`，保留 9 个数据/日志/流程文件）
   - `search/`（缺 `GlobalSearchLanding`、`GlobalSearchPanel`，保留 `GlobalSearchModel/Controller/Rows`、`MessageSearchScreen`）
   - `services/`（缺 `CareQuickCallPanel`、`InvoiceTitlesPanel`、`MeServicesPanel`，保留 `RedPacketCoversPanel`、`SubscribeMsgPanel` 及数据层）
   - `moments/` / `favorites/`（缺 `MomentsInteractions*`、`MomentsMediaViews`、`MomentsRetention*`、`LocalFavoritesScreen`、`ChatRecordFavoriteDialog`、`FavoriteManagePanels`）
   - `privatechat/`（已删除 `PrivateConversation*`、`PrivateKeyStore`、`PrivateVault`，保留 `PrivateChatScreen` / `PrivateMessageCodec` / `PrivateMessageVault` 且已完成 Swift JSON 转义互通修复）
+
+---
+
+## Batch 7 — 二级 UI 面板恢复接线与小程序路由补齐
+
+- [x] **`services/` 服务中心面板恢复与接线**：恢复 `MeServicesPanel.kt`、`CareQuickCallPanel.kt`（支持直接触发 `CallController.startOutgoingCall`）与 `InvoiceTitlesPanel.kt`，协同既有 `RedPacketCoversPanel.kt`、`SubscribeMsgPanel.kt` 与 `CardAndWeRunPanel.kt`，通过「我 → 更多微信服务」接入 `DiscoverEcosystemScreens.kt` / `WorkspaceShell.kt`。
+- [x] **表情商店与本地表情桥接恢复接线**：恢复 `stickers/StickerHost.kt`（桥接至当前 `UploadPushNative`）与 `emojistore/EmojiStorePanel.kt`；接入「我 → 表情商店」，并在 `ChatComposerTray.kt` 的 `StickerPickerTray` 接入 `EmojiStoreLibrary` 已安装专辑与「商店」全屏弹窗入口。
+- [x] **本机收藏、聊天记录存本机与云端标签目录管理**：恢复 `favorites/local/LocalFavoritesScreen.kt`、`favorites/local/ChatRecordFavoriteDialog.kt` 与 `favorites/FavoriteManagePanels.kt`（移除已废弃的 `FavoriteCreator` 旧函数）；接入「我 → 本机收藏与草稿」、聊天多选底栏「存本机」，以及 `CloudFavoritesScreen.kt` 顶栏「标签目录管理」按钮。
+- [x] **看一看与搜一搜完整面板恢复接线**：恢复 `search/GlobalSearchLanding.kt`、`search/GlobalSearchPanel.kt`、`topstory/TopStorySheets.kt` 与 `topstory/TopStoryPanel.kt`，并在 `DiscoverEcosystemScreens.kt` 将 `DiscoverSubRoute.TopStory` / `DiscoverSubRoute.GlobalSearch` 切换至完整面板。
+- [x] **小程序子小程序栈、`referrerInfo` 与 `openBusinessView` 路由**：在 `MiniProgramRuntime.kt` 新增 `referrerAppId` / `referrerExtraData`（`referrerInfo`）及 Build 145 同款 `weappGetPhoneNumber` 回退逻辑；在 `MiniProgramScreen.kt` 维护最多 5 层 `launchStack`，实现 `navigateToMiniProgram`、`openEmbeddedMiniProgram`、`navigateBackMiniProgram`、`openBusinessView`（含 `queryString` 拼接）与返回手势逐层出栈。

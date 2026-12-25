@@ -52,13 +52,13 @@ ANDROID_IOS_PARITY_TODO.md Android vs iOS parity checklist (Batches 1–6)
 | Full & Partial-Text Quoted Replies (Text & Media) | Supported | Supported |
 | Rich Media, Per-Account Disk Cache, Markdown & LaTeX | Supported | Supported |
 | 1:1 VoIP Voice/Video (HD 24fps uplink, legacy type-50 incoming, RingBack, PiP) | Supported | Supported |
-| Multi-Party Group Conference Calls (`create_conference` / `join_conference`) | Not wired yet | Supported |
+| Multi-Party Group Conference Calls (`create_conference` / `join_conference`) | Supported | Supported |
 | Contacts, Groups, New Friends & WeCom (OpenIM) | Supported | Supported |
-| Moments (Timeline, Media, Post/Interact, Unread Dot & Read Sync) | Supported (includes Keychain-sealed archive & retention panels) | Supported (secondary interaction/retention UI pared down in `f46f011b`) |
-| Cloud Favorites & Structured Note Editing | Supported (includes standalone Local Favorites / Drafts UI) | Supported (cloud notes & media; standalone `LocalFavoritesScreen` pared down) |
-| Payments (Red Packet, Transfer, Group AA Receive/Query) | Supported | Supported |
-| Authenticated WebViewer (`GetA8Key`) & Ecosystem (Channels, Ting, Text Status, QR) | Supported | Supported (adds Nearby/Shake & foreground `TingPlaybackService`; some secondary panels are data-layer-only after `f46f011b`) |
-| Mini Programs (`wxapkg`, Base Lib, JSAPI) | Dual-runtime + experimental Mini Games + built-in Mini Programs | Lightweight multi-page WebView runtime (`openBusinessView` dual-runtime router not yet ported) |
+| Moments (Timeline, Media, Post/Interact, Unread Dot & Read Sync) | Supported (includes Keychain-sealed archive & retention panels) | Supported (unified `MomentsScreen` + interaction inbox) |
+| Cloud & Local Favorites, Tag Catalog & Structured Notes | Supported | Supported (`LocalFavoritesScreen`, `ChatRecordFavoriteDialog`, `FavoriteCatalogScreen`) |
+| Payments (Red Packet, Transfer, Group AA Receive/Query) & Services | Supported | Supported (`MeServicesPanel`, Red Packet Covers, Invoice Titles, Subscribe Messages, Care Quick Call) |
+| Authenticated WebViewer (`GetA8Key`) & Ecosystem (Channels, Ting, Top Story, Search, QR) | Supported | Supported (`TopStoryPanel`, `GlobalSearchPanel`, `EmojiStorePanel`, Nearby/Shake, `TingPlaybackService`) |
+| Mini Programs (`wxapkg`, Base Lib, JSAPI, Child Stack & `openBusinessView`) | Dual-runtime + experimental Mini Games + built-in Mini Programs | WebView runtime + child stack, `referrerInfo` & `openBusinessView` (`weappGetPhoneNumber` fallback) |
 | PiliPlus (Bilibili) Tab & Quick Share to WeChat | Supported | Supported (Canvas danmaku, login, PGC/dynamics/messages) |
 | Local Encrypted Private Chat, Share Extension & Home Screen Widgets | Supported (Keychain / Face ID, Share Sheet, WidgetKit) | Supported (Keystore / Biometric, `ACTION_SEND`, `AppWidget`) |
 
@@ -81,7 +81,7 @@ See [`ANDROID_IOS_PARITY_TODO.md`](ANDROID_IOS_PARITY_TODO.md) for the live pari
 
 ### Calls, Payments & History Migration
 
-- **VoIP Calls & RingBack:** 1:1 voice & video calls (`wechat-calls`) with HD 24fps 1:1 video uplink, legacy type-50 incoming VoIP voice call support, friend-exclusive/custom RingBack playback, audio interruption & headset recovery, opt-in background voice, and PiP video; Android additionally wires multi-party conference calls (`create_conference` / `join_conference`).
+- **VoIP Calls & RingBack:** 1:1 and multi-party group conference voice/video calls (`wechat-calls`, `create_conference` / `join_conference`) with HD 24fps 1:1 video uplink, legacy type-50 incoming VoIP voice call support, friend-exclusive/custom RingBack playback, audio interruption & headset recovery, opt-in background voice, and PiP video on both iOS and Android.
 - **Payments & Financial Notices:** Receiving, querying, and opening Red Packets (`tenpay`), querying/accepting/refunding Transfers, Group Split Bill (AA) detail querying (`newaaquerydetail`), claim/receipt/expiry status updates, red packet covers, receipt addresses CRUD/parsing, and invoice titles.
 - **LAN Chat History Migration:** Mac WeChat receiver-compatible LAN import from mobile WeChat (QR inspection, LAN transfer, and local SQLite conversation/message import).
 
@@ -122,7 +122,7 @@ See [`android/README.md`](android/README.md) for multi-ABI flags and hardware in
 
 ### Known Gaps & Partial Support
 
-- **Android vs iOS UI Parity:** Android shares the same `rust/` protocol core and covers core messaging, push sync, calls/conferences, RingBack, partial-text quotes, Moments/Favorites media, QR scanning, Ting foreground playback, location sharing, Mini Programs, PiliPlus, AppWidget, and system Share receiving. However, several standalone secondary panels pared down in commit `f46f011b` currently retain only their data/request/store layers on Android (`topstory/`, `emojistore/`, `stickers/`, `search/` landing, `services/` CareQuickCall/InvoiceTitles/MeServices, `LocalFavoritesScreen`, `MomentsInteractions*`/`MomentsRetention*`, `PrivateConversation*`), and iOS's dual-runtime Mini Program `openBusinessView` / `openEmbeddedMiniProgram` router is not yet ported to Android's lightweight `MiniProgramRuntime.kt` (see [`ANDROID_IOS_PARITY_TODO.md`](ANDROID_IOS_PARITY_TODO.md)).
+- **Android vs iOS UI Parity:** Android shares the same `rust/` protocol core and covers core messaging, push sync, 1:1 & group calls, RingBack, partial-text quotes, Moments/Favorites media, `LocalFavoritesScreen` + `ChatRecordFavoriteDialog`, `FavoriteCatalogScreen`, `MeServicesPanel` (Red Packet Covers, Invoice Titles, Subscribe Messages, Care Quick Call), `EmojiStorePanel`, `TopStoryPanel`, `GlobalSearchPanel`, QR scanning, Ting foreground playback, location sharing, Mini Programs (including child stack, `referrerInfo`, and `openBusinessView`), PiliPlus, AppWidget, and system Share receiving. Remaining iOS-only areas are Keychain-sealed Moments retention panels and the experimental WebGL Mini Game runtime / built-in Mini Programs (see [`ANDROID_IOS_PARITY_TODO.md`](ANDROID_IOS_PARITY_TODO.md)).
 - **Live-Account & Automated CI Coverage Across 200+ Reverse-Engineered CGIs:** Many iOS/macOS reverse-engineered CGIs (especially cloud writes in `cat1_ext`, `ecosystem_ext`, Moments edge cases, Favorites cloud writes, and OpenIM mutations) still lack automated integration tests and exhaustive verification across diverse live accounts and regions.
 - **Mini Program & Mini Game Compatibility:** Production Mini Programs using **Skyline** native rendering, complex async subpackages with dynamic external pageframe chunks (`loadJsFiles`), long-polling cloud functions, and heavy Unity/WebGL Mini Games still have host-API and rendering compatibility gaps compared to official WeChat.
 - **Chat History Migration Scope:** Currently implements one-way LAN import from mobile WeChat (acting as a macOS receiver); uncommon attachment/AppMsg record formats and edge-case transfer resume flows need broader live-device testing.
@@ -133,7 +133,6 @@ See [`android/README.md`](android/README.md) for multi-ABI flags and hardware in
 ### Unsupported Features
 
 - **Outgoing Financial Transactions & Wallet Management:** Initiating/sending Red Packets, Transfers, or Group Split Bills (AA), scanning merchant QR codes to pay, and managing WeChat Pay wallet balance, bank cards, or biometric/signing-protected Tenpay write flows.
-- **Multi-Party / Group VoIP Calls (iOS):** Group voice and video calls are currently wired on Android (`create_conference` / `join_conference`); iOS remains 1:1 calls only.
 - **Publishing Channels Videos & Hosting Live Streams:** Posting Channels feeds or broadcasting live video via Channels is not supported (Channels is read/interact only).
 - **Account Registration & Security Lifecycle:** Registering new WeChat accounts, changing passwords, unfreezing accounts, real-name verification, and high-risk security recovery flows.
 - **Always-On Background Push Notifications:** System-level locked-screen remote push notifications via Tencent APNs/PushKit when the app is terminated or suspended by iOS.

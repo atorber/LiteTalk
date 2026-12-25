@@ -301,6 +301,7 @@ internal fun ChatScreen(
     // 待发引用（网页端 PendingQuote）：发送成功后清空，取消时丢弃。
     var pendingQuote by remember(threadId) { mutableStateOf<QuoteTarget?>(null) }
     var partialQuoteRowID by remember(threadId) { mutableStateOf<String?>(null) }
+    var showChatRecordFavorite by remember(threadId) { mutableStateOf(false) }
     val composerFocus = remember(threadId) { FocusRequester() }
     LaunchedEffect(pendingQuote) {
         if (pendingQuote != null) {
@@ -900,6 +901,11 @@ internal fun ChatScreen(
                         selection = null
                     }
                 },
+                onSaveLocal = if (!actionHost?.account.isNullOrBlank() && selectedRows.isNotEmpty()) {
+                    { showChatRecordFavorite = true }
+                } else {
+                    null
+                },
             )
         } else {
             Column(Modifier.fillMaxWidth().background(colors.cardBackground)) {
@@ -1321,6 +1327,28 @@ internal fun ChatScreen(
                     partialQuoteRowID = null
                 },
             )
+        }
+    }
+
+    if (showChatRecordFavorite) {
+        val localAccount = actionHost?.account.orEmpty()
+        val chosenIds = selection?.ids?.toSet() ?: emptySet()
+        if (localAccount.isNotBlank() && chosenIds.isNotEmpty()) {
+            dev.agentwechat.litetalk.favorites.local.ChatRecordFavoriteDialog(
+                account = localAccount,
+                threadId = threadId,
+                threadTitle = threadTitle,
+                messages = messages,
+                selectedIds = chosenIds,
+                onDismiss = { showChatRecordFavorite = false },
+                onSaved = {
+                    showChatRecordFavorite = false
+                    selection = null
+                    notice = "已保存到本机收藏"
+                },
+            )
+        } else {
+            showChatRecordFavorite = false
         }
     }
 

@@ -52,13 +52,13 @@ ANDROID_IOS_PARITY_TODO.md Android vs iOS 对齐清单（Batch 1–6）
 | 完整与部分文字引用回复（文本与媒体） | 支持 | 支持 |
 | 富媒体、按账号隔离磁盘缓存、Markdown 与 LaTeX | 支持 | 支持 |
 | 1 对 1 音视频通话（24fps 高清上行、旧版 type-50 来电、彩铃、PiP） | 支持 | 支持 |
-| 多人/群组音视频会议通话（`create_conference` / `join_conference`） | 暂未接入 | 支持 |
+| 多人/群组音视频会议通话（`create_conference` / `join_conference`） | 支持 | 支持 |
 | 通讯录、群管理、新的朋友与企业微信（OpenIM） | 支持 | 支持 |
-| 朋友圈（时间线、媒体、发表/互动、红点与已读同步） | 支持（含钥匙串密封留存归档与面板） | 支持（部分互动/留存二级面板在 `f46f011b` 中精简） |
-| 云端收藏与结构化笔记编辑 | 支持（含独立本机收藏/草稿界面） | 支持（云端笔记与媒体；独立 `LocalFavoritesScreen` 已精简） |
-| 支付接收与查询（红包、转账、群收款 AA） | 支持 | 支持 |
-| 内置鉴权网页查看器（`GetA8Key`）与微信生态（视频号/听一听/状态/扫码） | 支持 | 支持（另含附近的人/摇一摇与前台 `TingPlaybackService`；部分二级面板仅留数据层） |
-| 小程序（`wxapkg`、基础库、JSAPI） | 双运行时 + 实验性小游戏 + 内置小程序 | 轻量多页 WebView 运行时（暂未移植 `openBusinessView` 双运行时路由） |
+| 朋友圈（时间线、媒体、发表/互动、红点与已读同步） | 支持（含钥匙串密封留存归档与面板） | 支持（统一 `MomentsScreen` + 互动收件箱） |
+| 云端/本机收藏、标签目录与结构化笔记编辑 | 支持 | 支持（`LocalFavoritesScreen`、`ChatRecordFavoriteDialog`、`FavoriteCatalogScreen`） |
+| 支付接收与查询（红包、转账、群收款 AA）与服务 | 支持 | 支持（`MeServicesPanel`、红包封面、发票抬头、服务通知、关怀通话） |
+| 内置鉴权网页查看器（`GetA8Key`）与微信生态（视频号/听一听/看一看/搜一搜/扫码） | 支持 | 支持（`TopStoryPanel`、`GlobalSearchPanel`、`EmojiStorePanel`、附近的人/摇一摇、`TingPlaybackService`） |
+| 小程序（`wxapkg`、基础库、JSAPI、子栈与 `openBusinessView`） | 双运行时 + 实验性小游戏 + 内置小程序 | WebView 运行时 + 子小程序栈、`referrerInfo` 与 `openBusinessView`（含 `weappGetPhoneNumber` 回退） |
 | PiliPlus（B 站）标签页与一键分享到微信 | 支持 | 支持（Canvas 弹幕、登录、番剧/动态/私信） |
 | 本机私密会话、系统分享扩展与桌面小组件 | 支持（Keychain / Face ID、分享扩展、WidgetKit） | 支持（Keystore / 生物识别、`ACTION_SEND`、`AppWidget`） |
 
@@ -81,7 +81,7 @@ ANDROID_IOS_PARITY_TODO.md Android vs iOS 对齐清单（Batch 1–6）
 
 ### 通话、支付与聊天记录迁移
 
-- **音视频通话与彩铃：** 基于 `wechat-calls` 的 1 对 1 语音与视频通话（含 1v1 高清 24fps 视频上行、旧版 type-50 语音来电支持、好友专属/自定义彩铃、音频中断与耳机切换恢复、可选后台语音通话、画中画 PiP）；Android 端另已接入多人音视频会议通话（`create_conference` / `join_conference`）。
+- **音视频通话与彩铃：** 基于 `wechat-calls` 的 1 对 1 及多人音视频会议通话（`create_conference` / `join_conference`，含 1v1 高清 24fps 视频上行、旧版 type-50 语音来电支持、好友专属/自定义彩铃、音频中断与耳机切换恢复、可选后台语音通话、画中画 PiP），iOS 与 Android 双端均已接入。
 - **支付与交易通知：** 红包接收、详情查询与 `tenpay` 拆红包；转账查询、确认收款与退还；群收款（AA）详情查询（`newaaquerydetail`）；领取/收款/过期状态更新；我的红包封面、收货地址增删改查与智能解析、发票抬头。
 - **局域网聊天记录导入：** 对齐 macOS 原生微信接收端协议，支持扫码解析、从手机微信局域网导入聊天记录并自动更新本地 SQLite 会话和消息。
 
@@ -122,7 +122,7 @@ ANDROID_IOS_PARITY_TODO.md Android vs iOS 对齐清单（Batch 1–6）
 
 ### 当前缺口与部分支持
 
-- **Android 与 iOS 界面差异：** Android 共享同一套 `rust/` 协议核心，已覆盖核心消息、推送同步、通话/会议、彩铃、部分引用回复、朋友圈/收藏媒体、扫码、听一听前台播控、位置共享、小程序、PiliPlus、桌面小组件与系统分享接收；但 `f46f011b` 精简的若干独立二级面板目前仅保留数据/请求/存储层（如 `topstory/`、`emojistore/`、`stickers/`、`search/` 落地页、`services/` 的 CareQuickCall/InvoiceTitles/MeServices、`LocalFavoritesScreen`、`MomentsInteractions*`/`MomentsRetention*`、`PrivateConversation*`），且 iOS 的双运行时小程序 `openBusinessView` / `openEmbeddedMiniProgram` 路由尚未移植到 Android 轻量 `MiniProgramRuntime.kt`（详见 [`ANDROID_IOS_PARITY_TODO.md`](ANDROID_IOS_PARITY_TODO.md)）。
+- **Android 与 iOS 界面差异：** Android 共享同一套 `rust/` 协议核心，已覆盖核心消息、推送同步、1v1 与多人会议通话、彩铃、部分引用回复、朋友圈/收藏媒体、`LocalFavoritesScreen` 与 `ChatRecordFavoriteDialog`、`FavoriteCatalogScreen`、`MeServicesPanel`（红包封面/发票抬头/服务通知/关怀一键通话）、`EmojiStorePanel`、`TopStoryPanel`、`GlobalSearchPanel`、扫码、听一听前台播控、位置共享、小程序（含子小程序栈、`referrerInfo` 与 `openBusinessView`）、PiliPlus、桌面小组件与系统分享接收。目前仅 iOS 独有的部分为钥匙串密封朋友圈留存面板与实验性 WebGL 小游戏运行时/内置小程序（详见 [`ANDROID_IOS_PARITY_TODO.md`](ANDROID_IOS_PARITY_TODO.md)）。
 - **200+ 双端逆向 CGI 的自动化测试与多账号实测覆盖：** 从 iOS 与 macOS 双端微信协议逆向出的大量 CGI（尤其是 `cat1_ext`、`ecosystem_ext` 云端写入、朋友圈发帖边界、收藏云端写入、OpenIM 变更操作等）仍缺乏完整的自动化集成测试以及跨账号类型/地区的全量实测。
 - **复杂小程序与重度小游戏兼容性：** 采用 **Skyline** 原生渲染的生产级小程序、复杂异步分包与动态外部插件脚本（`loadJsFiles`）、云函数长轮询以及重度 Unity/WebGL 小游戏，在宿主 API 与渲染边界上与官方微信仍有兼容性缺口。
 - **聊天记录迁移范围：** 目前已实现模拟 macOS 接收端从手机微信单向导入聊天记录；冷门附件/特殊 AppMsg 记录格式及异常断点续传场景仍需更多真机验证。
@@ -133,7 +133,6 @@ ANDROID_IOS_PARITY_TODO.md Android vs iOS 对齐清单（Batch 1–6）
 ### 未支持的功能
 
 - **主动资金转出与钱包/银行卡管理：** 不支持主动发红包、主动发起转账、发起群收款、商户扫码付款，以及微信支付钱包余额、银行卡管理或受生物认证/风控签名保护的 Tenpay 资金写操作。
-- **多人/群组 VoIP 音视频通话（iOS 端）：** Android 端已接入群聊会议通话（`create_conference` / `join_conference`），iOS 端目前仍仅支持 1 对 1 通话。
 - **视频号发布与开播：** 不支持发布视频号动态或发起视频号直播（仅支持浏览与互动）。
 - **账号注册与高敏安全管理：** 不支持新号注册、改密、解封、实名认证与高风险账号申诉找回。
 - **系统级锁屏常驻远程推送（APNs / PushKit）：** 不支持应用被系统终止或彻底挂起后的腾讯官方通道离线推送提醒。
