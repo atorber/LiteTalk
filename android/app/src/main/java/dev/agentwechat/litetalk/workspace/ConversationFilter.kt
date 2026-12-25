@@ -1,7 +1,6 @@
 package dev.agentwechat.litetalk.workspace
 
 import org.json.JSONArray
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 会话分类筛选：全部 / 单聊 / 群聊 / 公众号 / 服务号。
@@ -18,13 +17,11 @@ import dev.agentwechat.litetalk.i18n.tr
  * `businessKind == "other"` 一律不分类。这类会话在选中任一分类时隐藏，与网页端
  * client-ui（main.tsx:983-985 `if (!category || !categories.includes(category)) return false`）一致。
  */
-internal enum class ConversationCategory(val id: String, private val rawLabel: String) {
+internal enum class ConversationCategory(val id: String, val label: String) {
     DIRECT("dm", "单聊"),
     GROUP("group", "群聊"),
     OFFICIAL("official", "公众号"),
     SERVICE("service", "服务号");
-
-    val label: String get() = tr(rawLabel)
 
     companion object {
         /** 持久化用 id → 枚举；未知 id 一律忽略（向前兼容）。 */

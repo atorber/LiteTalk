@@ -1,6 +1,5 @@
 package dev.agentwechat.litetalk.workspace
 
-import dev.agentwechat.litetalk.i18n.tr
 import org.json.JSONObject
 import java.util.UUID
 
@@ -9,7 +8,6 @@ import java.util.UUID
  *
  * 全部是纯函数与不可变数据：不含协程、不含 Android 上下文、不发网络请求，因此可以直接在
  * androidTest 里做确定性测试（见 androidTest/.../workspace/ThreadPreferencesTest.kt）。
- * 唯一的外部读取是提示文案经过 [tr]：文案随当前界面语言变化（宿主单测未选择语言时恒为中文）。
  *
  * 协议依据（只读引用，本轮不改 rust/）：
  * - `OpenThreadPreferences { thread }` → `{kind:"threadPreferences", threadPreferences:{thread, version,
@@ -196,14 +194,13 @@ internal fun settleThreadPreference(
     }
 }
 
-// 展示文案：读取时按当前语言解析（const 会在类初始化时定死一种语言）。
-internal val AMBIGUOUS_NOTICE: String get() = tr("结果待确认，请勿重复操作。")
-internal val STALE_NOTICE: String get() = tr("状态已在别处变更，已更新为最新。")
-internal val REJECTED_NOTICE: String get() = tr("微信拒绝了这次修改。")
-internal val NOT_SUBMITTED_NOTICE: String get() = tr("修改未提交，请稍后重试。")
-internal val APPROVAL_NOTICE: String get() = tr("微信要求重新确认此设备。")
-internal val UNSUPPORTED_NOTICE: String get() = tr("该会话不支持置顶或免打扰。")
-internal val UNKNOWN_BASELINE_NOTICE: String get() = tr("正在读取该会话的偏好，请稍后再试。")
+internal const val AMBIGUOUS_NOTICE = "结果待确认，请勿重复操作。"
+internal const val STALE_NOTICE = "状态已在别处变更，已更新为最新。"
+internal const val REJECTED_NOTICE = "微信拒绝了这次修改。"
+internal const val NOT_SUBMITTED_NOTICE = "修改未提交，请稍后重试。"
+internal const val APPROVAL_NOTICE = "微信要求重新确认此设备。"
+internal const val UNSUPPORTED_NOTICE = "该会话不支持置顶或免打扰。"
+internal const val UNKNOWN_BASELINE_NOTICE = "正在读取该会话的偏好，请稍后再试。"
 
 /** 协议要求 operation 是规范小写 UUID（rust text_send.rs:88-100 的 `client_id` 校验）。 */
 internal fun newPreferenceOperation(): String = UUID.randomUUID().toString().lowercase()

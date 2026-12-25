@@ -7,7 +7,6 @@ import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * Blocking, app-private SQLite inbox. Call on Dispatchers.IO; returned JSON is detached.
@@ -95,19 +94,24 @@ internal class MessageStore(
                 val value = deferred.getJSONObject(i).toString()
                 db.execSQL("INSERT OR IGNORE INTO deferred(account,payload) VALUES(?,?)", arrayOf(account, value))
             }
-            // New-friend verifications arrive only inside sync pages. The opaque protected
-            // packet (<=32 KiB, enforced by Rust) stays in this app-private database so that
-            // accept / reject / reply can authorize exactly the received request later.
-            val friendRows = frozen.optJSONArray("friendRequests") ?: JSONArray()
-            for (i in 0 until friendRows.length()) {
-                val row = friendRows.getJSONObject(i)
-                val serverID = requiredID(row, "serverID")
-                val peer = requiredID(row, "peer")
-                val stamp = row.optLong("timestamp")
-                require(stamp >= 0) { "Invalid friend request timestamp" }
-                check(db.insertWithOnConflict("friend_requests", null,
-                    values("server_id" to serverID, "peer" to peer, "stamp" to stamp, "payload" to row.toString()),
-                    SQLiteDatabase.CONFLICT_REPLACE) != -1L) { "Friend request write failed" }
+            val friendRequests = frozen.optJSONArray("friendRequests") ?: JSONArray()
+            for (i in 0 until friendRequests.length()) {
+                val req = friendRequests.optJSONObject(i) ?: continue
+                val serverId = req.optString("serverID").ifBlank { req.optString("serverId") }
+                val peer = req.optString("peer")
+                if (serverId.isBlank() || peer.isBlank()) continue
+                val stamp = req.optLong("timestamp", 0L).coerceAtLeast(0L)
+                db.insertWithOnConflict(
+                    "friend_requests",
+                    null,
+                    values(
+                        "server_id" to serverId,
+                        "peer" to peer,
+                        "stamp" to stamp,
+                        "payload" to req.toString(),
+                    ),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
             }
             // Event consumers may lag behind sync. Preserve nonempty event pages before advancing;
             // routine empty polling pages only update the cursor and cannot grow the journal.
@@ -220,19 +224,22 @@ internal class MessageStore(
         "SELECT payload FROM deferred WHERE account=? ORDER BY rowid", arrayOf(account),
     ).use { rows -> buildList { while (rows.moveToNext()) add(JSONObject(rows.getString(0))) } }
 
-    /** New-friend verifications persisted from sync pages, newest first. Never exposed as history. */
+    /** Retained incoming friend verification envelopes, newest first. */
     @Synchronized fun friendRequests(limit: Int = 200): List<JSONObject> {
-        require(limit in 1..512)
+        require(limit in 1..500)
         return helper.readableDatabase.rawQuery(
             "SELECT payload FROM friend_requests WHERE account=? ORDER BY stamp DESC, server_id DESC LIMIT ?",
             arrayOf(account, limit.toString()),
         ).use { rows -> buildList { while (rows.moveToNext()) add(JSONObject(rows.getString(0))) } }
     }
 
-    /** Local only: drops one row once its verification reached a terminal outcome. */
     @Synchronized fun removeFriendRequest(serverID: String) {
-        require(serverID.isNotBlank())
-        helper.writableDatabase.delete("friend_requests", "account=? AND server_id=?", arrayOf(account, serverID))
+        if (serverID.isBlank()) return
+        helper.writableDatabase.delete(
+            "friend_requests",
+            "account=? AND server_id=?",
+            arrayOf(account, serverID),
+        )
     }
 
     /** Persist before requesting a send. A duplicate operation must describe exactly the same work. */
@@ -313,55 +320,7 @@ internal class MessageStore(
         }
     }
 
-    /**
-     * 销毁私密会话的本机副本：删除该会话 `stamp<=through` 的消息行、全部撤回标记，
-     * 以及同一水位之前入队的出站条目（在途条目由 Rust 侧自行收尾）。返回删除的消息行数。
-     */
-    @Synchronized fun destroyThreadMessages(threadID: String, through: Long): Int {
-        require(threadID.isNotBlank())
-        require(through >= 0)
-        return transaction { db ->
-            val removed = db.delete(
-                "messages", "account=? AND thread=? AND stamp<=?",
-                arrayOf(account, threadID, through.toString()),
-            )
-            db.delete("recalls", "account=? AND thread=?", arrayOf(account, threadID))
-            db.delete(
-                "outbox", "account=? AND thread=? AND created_at<=?",
-                arrayOf(account, threadID, through.toString()),
-            )
-            removed
-        }
-    }
-
     @Synchronized override fun close() = helper.close()
-
-    /**
-     * Moments interactions ledger: one opaque blob per account (interaction list, unread ids,
-     * read watermark and the moments sync key). The ledger advances only together with the
-     * inbox sync cursor, in one SQLite transaction, so a crashed merge cannot half-apply.
-     * Blob size is capped at 2 MiB; callers keep the list trimmed to <=300 entries.
-     */
-    @Synchronized fun loadMomentsLedger(): ByteArray? = helper.readableDatabase.rawQuery(
-        "SELECT value FROM moments_interactions WHERE account=?", arrayOf(account),
-    ).use { if (it.moveToFirst()) it.getBlob(0) else null }
-
-    /** Atomic ledger commit gated on the current moments sync key. */
-    /**
-     * Atomic ledger commit gated on the ledger blob the caller last read or wrote (optimistic
-     * concurrency): a stale caller never overwrites a newer ledger, it fails with a check error.
-     */
-    @Synchronized fun commitMomentsLedger(expectedPrior: ByteArray?, value: ByteArray) {
-        require(value.size <= 2 * 1024 * 1024) { "Moments ledger too large" }
-        transaction { db ->
-            val prior = db.rawQuery("SELECT value FROM moments_interactions WHERE account=?", arrayOf(account)).use { rows ->
-                if (rows.moveToFirst()) rows.getBlob(0) else null
-            }
-            check(prior.contentEquals(expectedPrior)) { "Stale moments ledger" }
-            db.insertWithOnConflict("moments_interactions", null,
-                values("value" to value), SQLiteDatabase.CONFLICT_REPLACE)
-        }
-    }
 
     private fun queryMessages(thread: String?, before: MessagePosition?, limit: Int, search: String?): MessagePage {
         require(limit in 1..500)
@@ -424,7 +383,6 @@ internal class MessageStore(
             is Long -> put(key, value)
             is Int -> put(key, value)
             is String -> put(key, value)
-            is ByteArray -> put(key, value)
             else -> error("Unsupported SQLite value")
         }
     }
@@ -453,8 +411,8 @@ internal class MessageStore(
             db.execSQL("CREATE TABLE drafts(account TEXT NOT NULL,thread TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,thread))")
             db.execSQL("CREATE TABLE outbox(account TEXT NOT NULL,operation_id TEXT NOT NULL,thread TEXT NOT NULL,client_id INTEGER NOT NULL,created_at INTEGER NOT NULL,payload TEXT NOT NULL,phase TEXT NOT NULL,receipt TEXT,PRIMARY KEY(account,operation_id),UNIQUE(account,client_id))")
             db.execSQL("CREATE TABLE moments_interactions(account TEXT PRIMARY KEY,value BLOB NOT NULL)")
-            createKnownPeers(db)
             db.execSQL("CREATE TABLE friend_requests(account TEXT NOT NULL,server_id TEXT NOT NULL,peer TEXT NOT NULL,stamp INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(account,server_id))")
+            createKnownPeers(db)
         }
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             check(oldVersion >= 1 && newVersion == 4) { "Unsupported inbox schema upgrade" }
@@ -496,7 +454,7 @@ internal class MessageStore(
         }
         fun redact(row: JSONObject): JSONObject = JSONObject().put("id", row.getString("id"))
             .put("threadID", row.getString("threadID")).put("timestamp", row.getLong("timestamp"))
-            .put("outgoing", row.getBoolean("outgoing")).put("body", tr("消息已撤回"))
+            .put("outgoing", row.getBoolean("outgoing")).put("body", "消息已撤回")
             .also { if (row.has("delivery")) it.put("delivery", row.getJSONObject("delivery")) }
     }
 }

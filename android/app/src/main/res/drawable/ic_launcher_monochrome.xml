@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1350"
+    android:viewportHeight="1350">
+    <!-- Monochrome silhouette for Android 13+ themed icons -->
+    <group
+        android:translateX="152.5"
+        android:translateY="150">
+        <!-- Primary bubble with carved-out L and accent dot -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M350,237 L608,237 Q727,237 727,356 L727,514 Q727,633 608,633 L436,633 L317,721 Q294,738 294,709 L294,621 Q231,591 231,514 L231,356 Q231,237 350,237 Z M391.5,352 A28.5,28.5 0 0 1 448.5,352 V474.5 H551 A28.5,28.5 0 0 1 551,531.5 H420 A28.5,28.5 0 0 1 391.5,503 Z M542,345 A28,28 0 1 0 542,401 A28,28 0 1 0 542,345 Z" />
+        <!-- Secondary reply bubble crescent -->
+        <path
+            android:fillAlpha="0.65"
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M750,455 A90,90 0 0 1 814,536 V644 A90,90 0 0 1 772,720 L772,800 Q772,821 753,809 L644,728 L539,734 A90,90 0 0 1 452,658 H608 Q750,658 750,514 Z" />
+    </group>
+</vector>

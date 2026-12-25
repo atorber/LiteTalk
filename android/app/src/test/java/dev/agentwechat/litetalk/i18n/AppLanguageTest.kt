@@ -1,22 +1,17 @@
 package dev.agentwechat.litetalk.i18n
 
 import java.io.File
-import dev.agentwechat.litetalk.chat.MediaFileAction
-import dev.agentwechat.litetalk.contacts.ContactCategory
-import dev.agentwechat.litetalk.contacts.FriendRequestOutcome
-import dev.agentwechat.litetalk.privatechat.PrivateKind
-import dev.agentwechat.litetalk.settings.AutoDownloadLimit
-import dev.agentwechat.litetalk.workspace.ConversationCategory
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 多语言宿主单测：默认中文、英文查表与回退、占位替换，以及「源码里出现的每个键都有英文」这条覆盖约束。
- *
- * 覆盖约束直接扫描 `src/main/java` 下的 `tr("…")` 字面量，而不是相信生成脚本，因此漏译会在单测里失败。
+ * 界面语言与英文表的宿主单测。宿主单测从不选择语言，因此默认恒为中文原文；
+ * 另有一条约束测试：src/main/java 下每个 `tr("…")` 字面量都必须在英文表里有译文
+ * （与 android/scripts/i18n_translations.py 的 --check 同一规则，避免新文案漏译）。
  */
 class AppLanguageTest {
     @After
@@ -27,6 +22,7 @@ class AppLanguageTest {
     @Test
     fun unselectedLocaleIsAlwaysChinese() {
         AppLocale.reset()
+        assertEquals(null, AppLocale.current())
         assertTrue(AppLocale.chinese())
         // 中文直接用源文，但占位替换与语言无关，仍然生效。
         assertEquals("已收藏 3 条消息", tr("已收藏 {0} 条消息", 3))
@@ -37,10 +33,13 @@ class AppLanguageTest {
     fun languageOfParsesStoredValuesAndFallsBackToSystem() {
         assertEquals(AppLanguage.SYSTEM, AppLanguage.of(null))
         assertEquals(AppLanguage.SYSTEM, AppLanguage.of("klingon"))
+        assertEquals(AppLanguage.SYSTEM, AppLanguage.of(""))
         assertEquals(AppLanguage.CHINESE, AppLanguage.of("zh"))
         assertEquals(AppLanguage.ENGLISH, AppLanguage.of("en"))
         assertEquals(AppLanguage.SYSTEM, AppLanguage.of("system"))
         assertEquals("跟随系统", AppLanguage.SYSTEM.title)
+        assertEquals("简体中文", AppLanguage.CHINESE.title)
+        assertEquals("English", AppLanguage.ENGLISH.title)
     }
 
     @Test
@@ -57,7 +56,7 @@ class AppLanguageTest {
         // 未收录的键回退到中文原文，不会变成空白。
         assertEquals("这段文字没有任何译文", tr("这段文字没有任何译文"))
         val translated = Translations.english.entries.firstOrNull { it.value != it.key }
-        assertTrue("英文表必须至少有一条译文", translated != null)
+        assertNotNull("英文表必须至少有一条译文", translated)
         if (translated != null) assertEquals(translated.value, tr(translated.key))
     }
 
@@ -96,35 +95,19 @@ class AppLanguageTest {
     }
 
     @Test
-    fun enumDisplayValuesFollowTheSelectedLanguage() {
-        // 枚举的展示参数经 rawTitle/rawLabel 在读取时翻译，源码扫描看不到这些键，单独断言。
-        AppLocale.select(AppLanguage.ENGLISH)
-        val shown = buildList {
-            AppLanguage.entries.forEach { add(it.title) }
-            MediaFileAction.entries.forEach { add(it.label) }
-            ContactCategory.entries.forEach { add(it.title) }
-            FriendRequestOutcome.entries.forEach { add(it.title) }
-            PrivateKind.entries.forEach { add(it.title) }
-            AutoDownloadLimit.entries.forEach { add(it.title) }
-            ConversationCategory.entries.forEach { add(it.label) }
-        }
-        val chinese = shown.filter { text -> text.any { it.code in 0x4E00..0x9FFF } }
-        assertTrue("英文下仍是中文的枚举文案：" + chinese.joinToString("；"), chinese.isEmpty())
-    }
-
-    @Test
-    fun everySourceKeyHasAnEnglishEntry() {
-        val keys = sourceKeys()
-        assertTrue("源码扫描没有找到 tr() 键（工作目录不对？）", keys.size > 1000)
-        val missing = keys.filterNot { Translations.english.containsKey(it) }
+    fun everySourceLiteralHasAnEnglishTranslation() {
+        val root = sourceRoot()
+        assertNotNull("找不到 src/main/java/dev/agentwechat/litetalk", root)
+        val keys = sourceKeys(root!!)
+        assertTrue("源码里应当有 tr(\"…\") 字面量", keys.isNotEmpty())
+        val missing = keys.filter { it !in Translations.english }
         assertTrue(
-            "缺少英文译文 ${missing.size} 条：" + missing.take(10).joinToString("；"),
+            "缺少英文译文（共 " + missing.size + " 条）：" + missing.take(10).joinToString("；"),
             missing.isEmpty(),
         )
     }
 
-    private fun sourceKeys(): Set<String> {
-        val root = sourceRoot() ?: return emptySet()
+    private fun sourceKeys(root: File): Set<String> {
         val call = Regex("""(?<![A-Za-z0-9_])tr\(\s*"((?:[^"\\]|\\.)*)"""")
         val keys = LinkedHashSet<String>()
         root.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { file ->

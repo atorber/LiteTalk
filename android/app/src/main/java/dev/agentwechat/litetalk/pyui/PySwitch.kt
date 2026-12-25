@@ -26,7 +26,6 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
-import dev.agentwechat.litetalk.i18n.tr
 
 /** 开关配色：Default = accent；Destructive = 破坏性操作（client-ui `.ui-switch-destructive`）。 */
 internal enum class PySwitchTone { Default, Destructive }
@@ -38,11 +37,11 @@ private const val PySwitchUnknownAlpha = 0.65f
 private const val PySwitchDisabledAlpha = 0.45f
 
 private fun pySwitchStateText(unknown: Boolean, checked: Boolean, loading: Boolean): String = when {
-    unknown -> tr("未知")
-    checked && loading -> tr("已开启，加载中")
-    checked -> tr("已开启")
-    loading -> tr("已关闭，加载中")
-    else -> tr("已关闭")
+    unknown -> "未知"
+    checked && loading -> "已开启，加载中"
+    checked -> "已开启"
+    loading -> "已关闭，加载中"
+    else -> "已关闭"
 }
 
 /**

@@ -36,7 +36,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -44,18 +43,13 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.fragment.app.FragmentActivity
 import dev.agentwechat.litetalk.chat.ChatActionHost
+import dev.agentwechat.litetalk.chat.ChatRichSendHost
 import dev.agentwechat.litetalk.chat.ActionNotice
 import dev.agentwechat.litetalk.chat.ChatScreen
 import dev.agentwechat.litetalk.chat.ChatRow
-import dev.agentwechat.litetalk.calls.CallScreen
-import dev.agentwechat.litetalk.calls.IncomingCallBanner
-import dev.agentwechat.litetalk.calls.video.CallVideoHost
-import dev.agentwechat.litetalk.calls.video.VideoCallMode
-import dev.agentwechat.litetalk.calls.video.rememberCallVideoPresentation
+import dev.agentwechat.litetalk.contacts.GroupManagementScreen
 import dev.agentwechat.litetalk.native.MediaNative
-import dev.agentwechat.litetalk.privatechat.PrivateConversationScreen
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDialog
 import dev.agentwechat.litetalk.pyui.PyDialogSize
@@ -70,12 +64,7 @@ import dev.agentwechat.litetalk.pyui.PySearchField
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
 import dev.agentwechat.litetalk.search.MessageSearchScreen
-import dev.agentwechat.litetalk.web.WeChatWebScreen
-import dev.agentwechat.litetalk.web.WebScene
-import dev.agentwechat.litetalk.location.LocationPickerPanel
-import dev.agentwechat.litetalk.location.LiveLocationPanel
 import kotlinx.coroutines.CompletableDeferred
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * "消息"标签的内容：会话列表 → 消息搜索 → 聊天详情。
@@ -96,6 +85,11 @@ internal fun InboxScreen(
     modifier: Modifier = Modifier,
     onSwitchAccount: () -> Unit = {},
     unreadJumpTick: Int = 0,
+    onStartCall: ((peerId: String, peerName: String, video: Boolean) -> Unit)? = null,
+    onOpenPrivateChat: ((peerId: String, peerTitle: String) -> Unit)? = null,
+    onOpenWebUrl: ((url: String, title: String?, isGroup: Boolean) -> Unit)? = null,
+    onOpenMiniProgram: ((appId: String, pagePath: String?, title: String?, webUrl: String?, peerId: String) -> Unit)? = null,
+    onOpenScanner: (() -> Unit)? = null,
 ) {
     var searching by remember(saved.account) { mutableStateOf(false) }
     var unreadOnly by rememberSaveable(saved.account) { mutableStateOf(false) }
@@ -126,16 +120,11 @@ internal fun InboxScreen(
     // 长按消息的「转发」需要一个目标会话：弹宿主自己的选择框，用一次性 Deferred 把结果交回
     // ChatScreen 的协程（取消/离开页面时协程被取消，finally 里把弹框状态一起清掉）。
     var forwardRequest by remember(saved.account) { mutableStateOf<ForwardRequest?>(null) }
-    val paymentJournal = remember(saved.account) { controller.paymentJournal() }
-    var webTarget by remember(saved.account) { mutableStateOf<WebLinkTarget?>(null) }
-    var locationPicker by remember(saved.account) { mutableStateOf<String?>(null) }
-    var liveLocation by remember(saved.account) { mutableStateOf<String?>(null) }
     val actionHost = remember(saved.account, controller) {
         ChatActionHost(
             account = saved.account,
             call = { input -> controller.featureCall(input) },
             sendQuote = { body, quote -> controller.sendQuote(body, quote) },
-            sendQuoteMentions = { body, quote, ids, everyone -> controller.sendQuoteWithMentions(body, quote, ids, everyone) },
             chooseForwardTarget = { rows, text ->
                 val gate = CompletableDeferred<String?>()
                 forwardRequest = ForwardRequest(rows, text, gate)
@@ -151,12 +140,48 @@ internal fun InboxScreen(
                 }.getOrDefault(false)
             },
             sendTyping = controller::sendTyping,
-            loadContactChoices = { controller.contactCardChoices() },
         )
     }
-
-    // 表情面板宿主与台账：随账号与控制器存活，写操作复用同一份台账。
-    val stickerHost = remember(saved.account, controller) { controller.stickerHost() }
+    var managingGroupRoom by remember(saved.account) { mutableStateOf<String?>(null) }
+    val richHost = remember(saved.account, controller) {
+        ChatRichSendHost(
+            account = saved.account,
+            sendPicture = controller::sendPicture,
+            sendOriginalPicture = controller::sendOriginalPicture,
+            sendVideo = controller::sendVideo,
+            sendOriginalVideo = controller::sendOriginalVideo,
+            sendVoice = controller::sendVoice,
+            sendFile = controller::sendFile,
+            sendSticker = controller::sendSticker,
+            savePreparedSticker = controller::savePreparedSticker,
+            downloadStickerPack = controller::downloadStickerPack,
+            sendTextWithMentions = controller::sendTextWithMentions,
+            callFeature = controller::featureCall,
+            loadLibrarySticker = controller::loadLibrarySticker,
+            knownContacts = controller::knownPeers,
+            groupMembers = { controller.senderNames.entries.map { it.key to it.value } },
+            onOpenGroupManagement = { roomId -> managingGroupRoom = roomId },
+            onOpenWebUrl = onOpenWebUrl?.let { open -> { title, url -> open(url, title, false) } },
+        )
+    }
+    val managedRoom = managingGroupRoom
+    if (managedRoom != null) {
+        val roomTitle = controller.threads.firstOrNull { it.id == managedRoom }?.title ?: managedRoom
+        GroupManagementScreen(
+            ownAccount = saved.account,
+            roomID = managedRoom,
+            roomTitle = roomTitle,
+            allContacts = controller.knownPeers(),
+            callFeature = controller::featureCall,
+            onLeftGroup = {
+                managingGroupRoom = null
+                controller.closeThread()
+            },
+            onBack = { managingGroupRoom = null },
+            modifier = modifier,
+        )
+        return
+    }
 
     if (searching) {
         MessageSearchScreen(
@@ -179,39 +204,6 @@ internal fun InboxScreen(
     }
 
     if (selected != null) {
-        webTarget?.let { target ->
-            WeChatWebScreen(
-                initialURL = target.url,
-                account = saved.account,
-                call = { input -> controller.featureCall(input) },
-                onDismiss = { webTarget = null },
-                modifier = modifier,
-                initialTitle = target.title,
-                scene = target.scene,
-                peerID = target.peerID,
-            )
-            return
-        }
-        locationPicker?.let { recipient ->
-            LocationPickerPanel(
-                recipient = recipient,
-                call = { input -> controller.featureCall(input) },
-                onBack = { locationPicker = null },
-                modifier = modifier,
-                onSent = { locationPicker = null },
-            )
-            return
-        }
-        liveLocation?.let { chatName ->
-            LiveLocationPanel(
-                chatName = chatName,
-                account = saved.account,
-                call = { input -> controller.featureCall(input) },
-                onBack = { liveLocation = null },
-                modifier = modifier,
-            )
-            return
-        }
         Column(modifier.fillMaxSize()) {
             controller.notice?.let { noticeText ->
                 Row(
@@ -230,31 +222,19 @@ internal fun InboxScreen(
                     IconButton(onClick = controller::dismissNotice) {
                         Icon(
                             imageVector = PyIcons.close,
-                            contentDescription = tr("关闭提示"),
+                            contentDescription = "关闭提示",
                             tint = colors.destructive,
                             modifier = Modifier.size(16.dp),
                         )
                     }
                 }
             }
-            val activity = LocalContext.current as? FragmentActivity
-            if (controller.privateMode && activity != null) {
-                PrivateConversationScreen(
-                    account = saved.account,
-                    peer = selected,
-                    title = controller.threads.firstOrNull { it.id == selected }?.title ?: selected,
-                    activity = activity,
-                    host = controller.privateHost(),
-                    envelopes = { controller.privateEnvelopes() },
-                    connected = state is InboxState.Connected && active,
-                    onReturnToNormal = { controller.setPrivateMode(false) },
-                    onBack = controller::closeThread,
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
+            val threadTitle = controller.threads.firstOrNull { it.id == selected }?.title ?: selected
+            val isGroup = selected.endsWith("@chatroom") || selected.endsWith("@im.chatroom")
+            val selectedPref = controller.threadPreference(selected)
             ChatScreen(
                 threadId = selected,
-                title = controller.threads.firstOrNull { it.id == selected }?.title ?: selected,
+                title = threadTitle,
                 messages = controller.messages,
                 sending = controller.sending,
                 canSend = controller.canSend,
@@ -275,39 +255,31 @@ internal fun InboxScreen(
                 mediaLease = if (state is InboxState.Connected && active) controller.connectionLease else 0L,
                 actionHost = actionHost,
                 typingEnabled = active,
+                peerTyping = controller.remoteTypingUntil[selected]?.let { it > System.currentTimeMillis() } == true,
                 senderNames = controller.senderNames,
-                mediaSending = controller.mediaSending,
-                onSendPictures = { uris -> controller.sendPictureGroup(uris) },
-                onSendVideo = controller::sendVideo,
-                onSendFile = controller::sendFile,
-                onSendVoice = controller::sendVoice,
-                onSendComposerPlan = controller::sendComposerPlan,
-                onSendMentions = controller::sendTextWithMentions,
-                channelsTransport = controller.channelsPlaybackTransport(),
-                stickerHost = stickerHost,
-                stickerJournal = controller.stickerJournal(),
-                paymentHost = controller.paymentHost(),
-                paymentJournal = paymentJournal,
-                onStartCall = { video ->
-                    val peer = if (selected.endsWith("@chatroom") || selected.contains("@openim")) null else selected
-                    if (peer != null) {
-                        controller.callController.dial(peer, peer, controller.threads.firstOrNull { it.id == selected }?.title ?: peer, video)
+                onStartVoiceCall = onStartCall?.let { cb -> { cb(selected, threadTitle, false) } },
+                onStartVideoCall = onStartCall?.let { cb -> { cb(selected, threadTitle, true) } },
+                onOpenPrivateChat = onOpenPrivateChat?.let { cb -> { cb(selected, threadTitle) } },
+                onOpenWebUrl = onOpenWebUrl?.let { cb -> { url, title -> cb(url, title, isGroup) } },
+                onOpenMiniProgram = onOpenMiniProgram?.let { cb ->
+                    { appId, path, title, webUrl -> cb(appId, path, title, webUrl, selected) }
+                },
+                richHost = richHost,
+                isPinned = selectedPref?.effectivePinned == true,
+                isMuted = selectedPref?.effectiveMuted == true,
+                onTogglePin = if (selectedPref?.canPin != false) {
+                    {
+                        val cur = controller.threadPreference(selected)
+                        controller.setThreadPreference(selected, ThreadPreferenceKind.PIN, !(cur?.effectivePinned ?: false))
                     }
-                },
-                onPrivateMode = { controller.setPrivateMode(true) },
-                onSendLocation = { locationPicker = selected },
-                onShareLiveLocation = { liveLocation = selected },
-                onOpenLink = { url, title ->
-                    val chatroom = selected.endsWith("@chatroom")
-                    webTarget = WebLinkTarget(
-                        url = url,
-                        title = title,
-                        scene = if (chatroom) WebScene.GroupChat else WebScene.DirectChat,
-                        peerID = selected.takeUnless { chatroom },
-                    )
-                },
+                } else null,
+                onToggleMute = if (selectedPref?.canMute != false) {
+                    {
+                        val cur = controller.threadPreference(selected)
+                        controller.setThreadPreference(selected, ThreadPreferenceKind.MUTE, !(cur?.effectiveMuted ?: false))
+                    }
+                } else null,
             )
-            }
         }
         forwardRequest?.let { request ->
             ForwardTargetDialog(
@@ -321,95 +293,23 @@ internal fun InboxScreen(
     }
 
     val headerSubtitle = when (state) {
-        is InboxState.Connected -> if (state.loading) tr("同步中…") else null
-        is InboxState.Restoring -> tr("连接中…")
-        is InboxState.Paused -> tr("已暂停")
-        is InboxState.Failed -> tr("连接失败")
-        InboxState.Idle -> tr("准备中…")
+        is InboxState.Connected -> if (state.loading) "同步中…" else null
+        is InboxState.Restoring -> "连接中…"
+        is InboxState.Paused -> "已暂停"
+        is InboxState.Failed -> "连接失败"
+        InboxState.Idle -> "准备中…"
     }
 
     Column(modifier.fillMaxSize()) {
-        // 通话中：整屏通话界面盖住会话列表；挂断由控制器结束通话后才收起。
-        val calls = controller.callController
-        val call = calls.call
-        val nameOf: (String) -> String = { id -> controller.threads.firstOrNull { it.id == id }?.title ?: id }
-        if (call != null) {
-            val presentation = rememberCallVideoPresentation(call.id)
-            val video = calls.videoSession
-            val voice: @Composable () -> Unit = {
-                CallScreen(
-                    display = call,
-                    candidates = emptyList(),
-                    onHangup = { calls.end() },
-                    onToggleMute = { calls.toggleMute() },
-                    onToggleSpeaker = { calls.toggleSpeaker() },
-                    onInvite = { list -> calls.inviteMembers(list) },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-            if (video != null) {
-                CallVideoHost(
-                    session = video,
-                    display = call,
-                    presentation = presentation.value,
-                    onPresentationChange = { presentation.value = it },
-                    candidates = emptyList(),
-                    onHangup = { calls.end() },
-                    onToggleMute = { calls.toggleMute() },
-                    onToggleSpeaker = { calls.toggleSpeaker() },
-                    onInvite = { list -> calls.inviteMembers(list) },
-                    onReturnToChat = {
-                        presentation.value = presentation.value.select(VideoCallMode.DOCKED, call.id, call.id)
-                    },
-                    notice = calls.actionNotice,
-                    modifier = Modifier.fillMaxSize(),
-                    voiceContent = voice,
-                )
-            } else {
-                voice()
-            }
-            return
-        }
-        val notices = calls.noticeState
-        if (notices.active != null) {
-            val notice = notices.active!!
-            IncomingCallBanner(
-                notice = notice,
-                conference = null,
-                canAnswer = calls.canAnswer(notice),
-                canDecline = notice.canDecline && calls.declining == null,
-                onDecline = { calls.decline(notice) },
-                onAnswer = { calls.answer(notice, nameOf(notice.caller)) },
-                canJoin = false,
-                declining = calls.declining == notice.id,
-                onJoin = {},
-                modifier = Modifier.padding(horizontal = PyDim.pagePadding),
-            )
-        } else if (notices.conferences.isNotEmpty()) {
-            val conference = notices.conferences.first()
-            IncomingCallBanner(
-                notice = null,
-                conference = conference,
-                canAnswer = false,
-                canDecline = false,
-                onDecline = {},
-                onAnswer = {},
-                canJoin = calls.canJoin(conference),
-                declining = false,
-                onJoin = { calls.joinConference(conference, nameOf(conference.groupId)) },
-                modifier = Modifier.padding(horizontal = PyDim.pagePadding),
-            )
-        }
-        calls.actionNotice?.let { ActionNotice(text = it) }
         PyLargeTitle(
-            title = tr("消息"),
+            title = "消息",
             subtitle = headerSubtitle,
             actions = {
                 if (totalUnread > 0) {
                     IconButton(onClick = controller::markAllVisibleRead) {
                         Icon(
                             imageVector = PyIcons.doneAll,
-                            contentDescription = tr("全部标为已读"),
+                            contentDescription = "全部标为已读",
                             tint = colors.accent,
                         )
                     }
@@ -417,15 +317,24 @@ internal fun InboxScreen(
                 IconButton(onClick = { searching = true }) {
                     Icon(
                         imageVector = PyIcons.search,
-                        contentDescription = tr("搜索"),
+                        contentDescription = "搜索",
                         tint = colors.accent,
                     )
+                }
+                if (onOpenScanner != null) {
+                    IconButton(onClick = onOpenScanner) {
+                        Icon(
+                            imageVector = PyIcons.qrScanner,
+                            contentDescription = "扫一扫",
+                            tint = colors.accent,
+                        )
+                    }
                 }
                 if (state is InboxState.Connected) {
                     IconButton(onClick = { controller.restore() }) {
                         Icon(
                             imageVector = PyIcons.refresh,
-                            contentDescription = tr("刷新"),
+                            contentDescription = "刷新",
                             tint = colors.accent,
                         )
                     }
@@ -444,7 +353,7 @@ internal fun InboxScreen(
                 .clickable { searching = true }
                 .semantics {
                     role = Role.Button
-                    contentDescription = tr("搜索联系人、群聊、消息")
+                    contentDescription = "搜索联系人、群聊、消息"
                 }
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -457,7 +366,7 @@ internal fun InboxScreen(
                 modifier = Modifier.size(18.dp),
             )
             Text(
-                text = tr("搜索联系人、群聊、消息"),
+                text = "搜索联系人、群聊、消息",
                 style = type.body,
                 color = colors.secondaryText,
                 maxLines = 1,
@@ -476,7 +385,7 @@ internal fun InboxScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             PyFilterPill(
-                label = tr("全部"),
+                label = "全部",
                 selected = filter.isEmpty() && !unreadOnly,
                 onClick = {
                     unreadOnly = false
@@ -484,7 +393,7 @@ internal fun InboxScreen(
                 },
             )
             PyFilterPill(
-                label = tr("未读"),
+                label = "未读",
                 selected = unreadOnly,
                 badgeCount = totalUnread,
                 onClick = { unreadOnly = !unreadOnly },
@@ -511,12 +420,12 @@ internal fun InboxScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        tr("已暂停：切到后台时连接被关闭，返回应用后自动恢复。"),
+                        "已暂停：切到后台时连接被关闭，返回应用后自动恢复。",
                         style = type.body,
                         color = colors.secondaryText,
                     )
                     PySecondaryButton(
-                        text = tr("立即恢复"),
+                        text = "立即恢复",
                         onClick = { controller.resumeNow() },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -528,7 +437,7 @@ internal fun InboxScreen(
                     Text(state.message, style = type.body, color = colors.destructive)
                     if (state.retryable) {
                         PySecondaryButton(
-                            text = tr("重试"),
+                            text = "重试",
                             onClick = { controller.restore() },
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -544,7 +453,7 @@ internal fun InboxScreen(
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 PyEmptyState(
                                     icon = PyIcons.messages,
-                                    title = tr("暂无可显示的消息。"),
+                                    title = "暂无可显示的消息。",
                                 )
                             }
                         }
@@ -552,7 +461,7 @@ internal fun InboxScreen(
                         threads.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             PyEmptyState(
                                 icon = PyIcons.messages,
-                                title = if (unreadOnly) tr("暂无未读会话。") else tr("该分类下暂无会话。"),
+                                title = if (unreadOnly) "暂无未读会话。" else "该分类下暂无会话。",
                             )
                         }
                         else -> {
@@ -581,6 +490,8 @@ internal fun InboxScreen(
                                                     canMute = entry?.canMute ?: true,
                                                     draftPreview = controller.draftPreviews[thread.id],
                                                     onMarkRead = { controller.markThreadRead(thread.id) },
+                                                    onMarkUnread = { controller.markThreadUnread(thread.id) },
+                                                    onHideThread = { controller.hideThread(thread.id) },
                                                     onTogglePin = {
                                                         val current = controller.threadPreference(thread.id)
                                                         val next = !(current?.effectivePinned ?: false)
@@ -684,7 +595,7 @@ private fun ForwardTargetDialog(
     }
 
     PyDialog(
-        title = if (confirming == null) tr("转发到") else tr("确认转发"),
+        title = if (confirming == null) "转发到" else "确认转发",
         onDismiss = onCancel,
         size = PyDialogSize.Md,
         padded = false,
@@ -704,7 +615,7 @@ private fun ForwardTargetDialog(
                     PyAvatar(id = target.id, label = target.title, size = 40.dp)
                     Column(Modifier.weight(1f)) {
                         Text(target.title, style = type.headline, color = colors.primaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(tr("发送给此会话"), style = type.caption, color = colors.secondaryText)
+                        Text("发送给此会话", style = type.caption, color = colors.secondaryText)
                     }
                 }
                 Box(
@@ -727,12 +638,12 @@ private fun ForwardTargetDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     PySecondaryButton(
-                        text = tr("重选"),
+                        text = "重选",
                         onClick = { confirming = null },
                         modifier = Modifier.weight(1f),
                     )
                     PyPrimaryButton(
-                        text = tr("发送"),
+                        text = "发送",
                         onClick = { onPick(target.id) },
                         modifier = Modifier.weight(1f),
                     )
@@ -751,12 +662,12 @@ private fun ForwardTargetDialog(
                 PySearchField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = tr("搜索会话"),
+                    placeholder = "搜索会话",
                     modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
                 )
                 if (filtered.isEmpty()) {
                     Text(
-                        text = if (threads.isEmpty()) tr("暂无可转发的会话。") else tr("没有匹配的会话。"),
+                        text = if (threads.isEmpty()) "暂无可转发的会话。" else "没有匹配的会话。",
                         style = type.body,
                         color = colors.secondaryText,
                         modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 16.dp),
@@ -798,7 +709,7 @@ private fun ForwardTargetDialog(
                 }
                 Spacer(Modifier.height(4.dp))
                 PySecondaryButton(
-                    text = tr("取消"),
+                    text = "取消",
                     onClick = onCancel,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -850,18 +761,10 @@ private fun RefreshFailureRow(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = tr("重试"),
+                text = "重试",
                 style = type.footnote,
                 color = colors.accent,
             )
         }
     }
 }
-
-/** A chat link card opened in the in-app web viewer; the scene and peer ride along to the A8Key request. */
-private data class WebLinkTarget(
-    val url: String,
-    val title: String?,
-    val scene: WebScene,
-    val peerID: String?,
-)

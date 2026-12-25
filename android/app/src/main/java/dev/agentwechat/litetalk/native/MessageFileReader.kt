@@ -45,17 +45,25 @@ internal object MessageFileReader {
     internal const val PROGRESS_CEILING = 0.99f
     private val busy = AtomicBoolean(false)
     class Rejected(message: String) : Exception(message)
-    class Result internal constructor(val file: File, val safeName: String,
-        val bytes: Long, val sha256: String) : AutoCloseable {
+    class Result internal constructor(
+        val file: File,
+        val safeName: String,
+        val bytes: Long,
+        val sha256: String,
+        private val deleteOnClose: Boolean = true,
+        private val ownsBusy: Boolean = true,
+    ) : AutoCloseable {
         private val closed = AtomicBoolean(false)
         /** Idempotent best-effort deletion; no publication or external copy. */
         override fun close() {
             if (closed.compareAndSet(false, true)) {
-                file.delete()
-                busy.set(false)
+                if (deleteOnClose) file.delete()
+                if (ownsBusy) busy.set(false)
             }
         }
     }
+    internal fun cachedResult(file: File, safeName: String, bytes: Long, sha256: String = ""): Result =
+        Result(file, safeName, bytes, sha256, deleteOnClose = false, ownsBusy = false)
     internal data class Prepared(val control: ByteArray, val safeName: String, val bytes: Long)
 
     /**

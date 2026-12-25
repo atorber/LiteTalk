@@ -273,9 +273,9 @@ class MessageStoreTest {
         old.enqueue("old-operation", "peer", 17, 100, JSONObject().put("body", "old send"))
         old.markRead("peer", 100)
         old.close()
-        // Reconstruct the exact v1 layout: v2 only adds this independent table.
+        // Reconstruct the exact v1 layout: v2..v4 only add independent tables.
         SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).use {
-            it.execSQL("DROP TABLE known_peers")
+            for (table in listOf("known_peers", "moments_interactions", "friend_requests")) it.execSQL("DROP TABLE " + table)
             it.version = 1
         }
         val upgraded = store()

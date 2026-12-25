@@ -74,147 +74,284 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         }
     }
 
-    /**
-     * Binary submissions never travel through [call]: the control JSON is already final and the
-     * payload is passed to its own ABI. A null reply means the native side refused the call
-     * outright, which callers must treat as "not submitted" and never retry blindly.
-     *
-     * The deadline closes the session exactly like [call] with a timeout, so a hung upload can
-     * never keep the call lock forever. The session is unusable afterwards.
-     */
-    private suspend fun <T> native(timeoutMillis: Long, block: () -> T?): T? = coroutineScope {
-        require(timeoutMillis > 0) { "Timeout must be positive" }
-        val timedOut = AtomicBoolean(false)
-        val watchdog = launch(Dispatchers.IO) {
-            delay(timeoutMillis)
-            timedOut.set(true)
-            close()
-        }
-        try {
-            val reply = withContext(Dispatchers.IO) {
-                calls.lock()
-                try {
-                    lifetime.read {
-                        check(!closed.get()) { "Session closed" }
-                        block()
-                    }
-                } finally {
-                    calls.unlock()
-                }
+    /** Large-payload forwarded session call (e.g. MiniProgram assets / JSAPI bridge). */
+    suspend fun callForwarded(request: JSONObject): JSONObject {
+        val bytes = request.toString().toByteArray(Charsets.UTF_8)
+        require(bytes.size <= 4 * 1024 * 1024) { "Forwarded request too large" }
+        return withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = CallNative.sessionCallForwarded(handle, bytes)
+                    ?: error("Native forwarded call returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
             }
-            if (timedOut.get()) throw TimedOut()
-            reply
-        } catch (failure: Exception) {
-            if (failure is kotlinx.coroutines.CancellationException) throw failure
-            throw if (timedOut.get()) TimedOut() else failure
-        } finally {
-            watchdog.cancel()
         }
     }
 
-    /** request = {"generation": lease, "intent": {...}}; media = 0..9 JPEGs or [mp4, poster]. */
-    internal suspend fun publishMoment(
-        request: ByteArray, media: Array<ByteArray>, transfer: Long, timeoutMillis: Long = 180_000
-    ): ByteArray? = native(timeoutMillis) { XmNative.publishMoment(handle, request, media, transfer) }
+    internal suspend fun takeCallAudio(generation: Long, callId: String): CallNative.AudioPort? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val raw = CallNative.takeCallAudio(handle, generation, callId.toByteArray(Charsets.UTF_8))
+                if (raw == 0L) null else CallNative.AudioPort(raw)
+            }
+        }
 
-    internal suspend fun sendPicture(
-        request: ByteArray, jpeg: ByteArray, timeoutMillis: Long = 60_000
-    ): ByteArray? = native(timeoutMillis) { XmNative.sendPicture(handle, request, jpeg) }
+    internal suspend fun takeCallVideo(generation: Long, callId: String): CallNative.VideoPort? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val raw = CallNative.takeCallVideo(handle, generation, callId.toByteArray(Charsets.UTF_8))
+                if (raw == 0L) null else CallNative.VideoPort(raw)
+            }
+        }
 
-    internal suspend fun sendFile(
-        request: ByteArray, file: ByteArray, timeoutMillis: Long = 120_000
-    ): ByteArray? = native(timeoutMillis) { XmNative.sendFile(handle, request, file) }
+    internal suspend fun takeConferenceVideo(generation: Long, callId: String): CallNative.ConferenceVideoGrid? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val raw = CallNative.takeConferenceVideo(handle, generation, callId.toByteArray(Charsets.UTF_8))
+                if (raw == 0L) null else CallNative.ConferenceVideoGrid(raw)
+            }
+        }
+
+    internal fun suspendForCallPip(generation: Long, callId: String): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        CallNative.suspendForCallPip(handle, generation, callId.toByteArray(Charsets.UTF_8))
+    }
+
+    internal suspend fun takeMiniProgram(sessionId: String): CallNative.MiniProgramPackageHandle? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                if (handle == 0L) return@read null
+                val raw = CallNative.takeMiniProgram(handle, sessionId.toByteArray(Charsets.UTF_8))
+                if (raw == 0L) null else CallNative.MiniProgramPackageHandle(raw)
+            }
+        }
+
+    internal suspend fun restoreMiniProgram(
+        generation: Long,
+        pkg: CallNative.MiniProgramPackageHandle,
+    ): Int = withContext(Dispatchers.IO) {
+        lifetime.read {
+            if (closed.get() || handle == 0L) return@read 0
+            val pkgPtr = pkg.raw.get()
+            if (pkgPtr == 0L) return@read 2
+            CallNative.restoreMiniProgram(handle, generation, pkgPtr)
+        }
+    }
+
+    internal suspend fun openVideoStream(control: ByteArray): CallNative.VideoStreamHandle? =
+        withContext(Dispatchers.IO) {
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val raw = CallNative.videoStreamOpen(handle, control)
+                if (raw == 0L) null else CallNative.VideoStreamHandle(raw)
+            }
+        }
+
+    internal suspend fun sendPicture(control: JSONObject, jpeg: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.sendPicture(handle, bytes, jpeg)
+                    ?: error("Native picture send returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun sendOriginalPicture(
+        control: JSONObject,
+        jpeg: ByteArray,
+        sourceFd: Int,
+        journalFd: Int,
+        transfer: MediaNative.Transfer,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val reply = UploadPushNative.sendOriginalPicture(
+                handle, bytes, jpeg, sourceFd, journalFd, transfer.id,
+            ) ?: error("Native original picture send returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
+        }
+    }
 
     internal suspend fun sendVideo(
-        request: ByteArray, movie: ByteArray, poster: ByteArray, timeoutMillis: Long = 120_000
-    ): ByteArray? = native(timeoutMillis) { XmNative.sendVideo(handle, request, movie, poster) }
-
-    internal suspend fun sendVoice(
-        request: ByteArray, pcm: ByteArray, timeoutMillis: Long = 60_000
-    ): ByteArray? = native(timeoutMillis) { XmNative.sendVoice(handle, request, pcm) }
-
-    internal suspend fun sendSticker(
-        request: ByteArray, gif: ByteArray, timeoutMillis: Long = 60_000
-    ): ByteArray? = native(timeoutMillis) { XmNative.sendSticker(handle, request, gif) }
-
-    /** 表情原图读取结果：bytes 为 null 表示失败，status 是 Rust 的 ReadError 码（0 = 成功）。 */
-    internal class StickerAsset(val bytes: ByteArray?, val status: Int)
-
-    /** 读取收藏表情或已添加表情包条目的原图（Asset control JSON）。 */
-    internal suspend fun librarySticker(control: ByteArray, timeoutMillis: Long = 60_000): StickerAsset =
-        native(timeoutMillis) {
-            val status = ByteArray(1)
-            StickerAsset(XmNative.librarySticker(handle, control, status), status[0].toInt() and 0xFF)
-        } ?: StickerAsset(null, 0)
-
-    /** 把制作好的 GIF 存进微信收藏；回执是 library 或 error 的 JSON。 */
-    internal suspend fun savePreparedSticker(
-        control: ByteArray, gif: ByteArray, timeoutMillis: Long = 120_000
-    ): ByteArray? = native(timeoutMillis) { XmNative.savePreparedSticker(handle, control, gif) }
-
-    /** 收藏附件下载：control = {generation, account, selection}；回执是 verifiedFile 或 problem。 */
-    internal suspend fun fetchFavoriteInto(
-        control: ByteArray, fd: Int, transfer: MediaNative.Transfer
-    ): ByteArray? = withContext(Dispatchers.IO) {
+        control: JSONObject,
+        movie: ByteArray,
+        poster: ByteArray,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
         lifetime.read {
             check(!closed.get()) { "Session closed" }
-            MediaNative.fetchFavoriteInto(handle, control, fd, transfer.id)
+            val reply = UploadPushNative.sendVideo(handle, bytes, movie, poster)
+                ?: error("Native video send returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
         }
     }
 
-    /**
-     * 朋友圈媒体下载：control = {account, generation, post, version, index, preview,
-     * comment_index?, comment_kind?}；回执是 verifiedFile（含 momentsMediaKind）或 problem。
-     * 源地址与密钥只存在于 Rust 侧已认证的动态快照里，控制面不携带 URL。
-     */
-    internal suspend fun fetchMomentsInto(
-        control: ByteArray, fd: Int, transfer: MediaNative.Transfer
-    ): ByteArray? = withContext(Dispatchers.IO) {
+    internal suspend fun sendOriginalVideo(
+        control: JSONObject,
+        movie: ByteArray,
+        poster: ByteArray,
+        sourceFd: Int,
+        journalFd: Int,
+        transfer: MediaNative.Transfer,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
         lifetime.read {
             check(!closed.get()) { "Session closed" }
-            MediaNative.fetchMomentsInto(handle, control, fd, transfer.id)
+            val reply = UploadPushNative.sendOriginalVideo(
+                handle, bytes, movie, poster, sourceFd, journalFd, transfer.id,
+            ) ?: error("Native original video send returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
         }
     }
 
-    /**
-     * 视频号视频下载：control = {thread, server_id, packet}；回执是 verifiedFile 或 problem。
-     * 上限 512 MiB，由 Rust 侧校验容器与字节数。
-     */
-    internal suspend fun fetchChannelsInto(
-        control: ByteArray, fd: Int, transfer: MediaNative.Transfer
-    ): ByteArray? = withContext(Dispatchers.IO) {
+    internal suspend fun sendVoice(control: JSONObject, pcm: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.sendVoice(handle, bytes, pcm)
+                    ?: error("Native voice send returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun sendFile(control: JSONObject, contents: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.sendFile(handle, bytes, contents)
+                    ?: error("Native file send returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun sendFileFromFd(
+        control: JSONObject,
+        sourceFd: Int,
+        journalFd: Int,
+        transfer: MediaNative.Transfer,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
         lifetime.read {
             check(!closed.get()) { "Session closed" }
-            MediaNative.fetchChannelsInto(handle, control, fd, transfer.id)
+            val reply = UploadPushNative.sendFileFromFd(
+                handle, bytes, sourceFd, journalFd, transfer.id,
+            ) ?: error("Native file fd send returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
         }
     }
 
-    /** 云笔记新建/编辑（favorite_notes::Request）；fds 为空表示纯文字笔记。 */
+    internal suspend fun sendSticker(control: JSONObject, gif: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.sendSticker(handle, bytes, gif)
+                    ?: error("Native sticker send returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun publishMoment(
+        control: JSONObject,
+        mediaBlobs: List<ByteArray>,
+        transfer: MediaNative.Transfer,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
+        val array = if (mediaBlobs.isEmpty()) null else mediaBlobs.toTypedArray()
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val reply = UploadPushNative.publishMoment(handle, bytes, array, transfer.id)
+                ?: error("Native moment publish returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
+        }
+    }
+
     internal suspend fun favoriteUpload(
-        request: ByteArray, fds: IntArray?, transfer: Long, timeoutMillis: Long = 180_000
-    ): ByteArray? = native(timeoutMillis) { XmNative.favoriteUpload(handle, request, fds, transfer) }
-
-    /**
-     * 取当前前台通话的 PCM 端口；返回 0 表示这次通话没有可取端口（未接通、已结束或租约失效）。
-     * Rust 侧只用 try_lock 取会话状态，所以这里不持有调用锁；失败一律以 0 表达，调用方按未接通处理。
-     */
-    internal suspend fun takeCallAudio(generation: Long, id: String): Long = withContext(Dispatchers.IO) {
+        control: JSONObject,
+        fds: IntArray?,
+        transfer: MediaNative.Transfer,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val bytes = control.toString().toByteArray(Charsets.UTF_8)
         lifetime.read {
             check(!closed.get()) { "Session closed" }
-            XmNative.takeCallAudio(handle, generation, id.toByteArray(Charsets.UTF_8))
+            val reply = UploadPushNative.favoriteUpload(handle, bytes, fds, transfer.id)
+                ?: error("Native favorite upload returned no reply")
+            JSONObject(String(reply, Charsets.UTF_8))
         }
     }
 
-    /** 同一次通话的视频端口；0 表示不可用。语义与 [takeCallAudio] 相同。 */
-    internal suspend fun takeCallVideo(generation: Long, id: String): Long = withContext(Dispatchers.IO) {
+    internal suspend fun librarySticker(control: JSONObject): Pair<Int, ByteArray?> =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            val status = IntArray(1)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val data = UploadPushNative.librarySticker(handle, bytes, status)
+                status[0] to data
+            }
+        }
+
+    internal suspend fun savePreparedSticker(control: JSONObject, gif: ByteArray): JSONObject =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                val reply = UploadPushNative.savePreparedSticker(handle, bytes, gif)
+                    ?: error("Native save sticker returned no reply")
+                JSONObject(String(reply, Charsets.UTF_8))
+            }
+        }
+
+    internal suspend fun downloadStickerPack(control: JSONObject): ByteArray? =
+        withContext(Dispatchers.IO) {
+            val bytes = control.toString().toByteArray(Charsets.UTF_8)
+            lifetime.read {
+                check(!closed.get()) { "Session closed" }
+                UploadPushNative.downloadStickerPack(handle, bytes)
+            }
+        }
+
+    internal fun enterPassivePush(generation: Long, allowReconnect: Boolean): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        UploadPushNative.enterPassivePush(handle, generation, allowReconnect)
+    }
+
+    internal fun resumePassivePush(generation: Long): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        UploadPushNative.resumePassivePush(handle, generation)
+    }
+
+    internal fun takePushEvents(generation: Long): Long = lifetime.read {
+        if (closed.get() || handle == 0L) return@read 0L
+        UploadPushNative.takePushEvents(handle, generation)
+    }
+
+    internal fun setPushNetworkPath(generation: Long, path: Int): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        UploadPushNative.setPushNetworkPath(handle, generation, path)
+    }
+
+    internal fun setSceneParked(parked: Boolean): Boolean = lifetime.read {
+        if (closed.get() || handle == 0L) return@read false
+        UploadPushNative.setSceneParked(handle, parked)
+    }
+
+    internal fun drainPush() {
         lifetime.read {
-            check(!closed.get()) { "Session closed" }
-            XmNative.takeCallVideo(handle, generation, id.toByteArray(Charsets.UTF_8))
+            if (!closed.get() && handle != 0L) UploadPushNative.drainPush(handle)
         }
     }
 
     /**
-    * A blocking JNI call cannot be interrupted by coroutine cancellation, so
+     * A blocking JNI call cannot be interrupted by coroutine cancellation, so
      * the deadline closes the session, which revokes the in-flight native call.
      * The session is unusable afterwards.
      */
@@ -301,40 +438,6 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
                 created?.close()
                 throw failure
             }
-        }
-
-        /**
-         * Re-resolves the bootstrap addresses of a stored route without opening a session.
-         * Returns the refreshed profile, or null when the host answered a problem (offline,
-         * busy or an invalid profile); the caller keeps the previous route in that case.
-         */
-        suspend fun refreshRoute(route: ByteArray): ByteArray? = withContext(Dispatchers.IO) {
-            require(route.isNotEmpty() && route.size <= 16 * 1024)
-            val bytes = XmNative.refreshDirectProfile(route) ?: return@withContext null
-            val envelope = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
-                ?: return@withContext null
-            if (envelope.optString("kind") != "direct_profile") return@withContext null
-            val profile = runCatching { Base64.decode(envelope.getString("profile"), Base64.DEFAULT) }.getOrNull()
-            profile?.takeIf { it.isNotEmpty() && it.size <= 16 * 1024 }
-        }
-
-        /** XM_DIRECT_ROUTE_* bits of a stored route, 0 when it cannot be decoded. */
-        suspend fun routeCoverage(route: ByteArray): Int = withContext(Dispatchers.IO) {
-            if (route.isEmpty() || route.size > 16 * 1024) 0 else XmNative.directRouteCoverage(route)
-        }
-
-        /** True when [route] still describes the same enrollment as the [vault] binding. */
-        suspend fun routesMatch(route: ByteArray, vault: ByteArray): Boolean = withContext(Dispatchers.IO) {
-            route.isNotEmpty() && vault.isNotEmpty() && XmNative.directProfilesMatch(route, vault)
-        }
-
-        /**
-         * One short and one long bootstrap connect-and-close probe; never logs in.
-         * The Rust probe bounds each connect itself, so this only awaits the reply.
-         */
-        suspend fun probeRoutes(route: ByteArray): JSONObject? = withContext(Dispatchers.IO) {
-            if (route.isEmpty() || route.size > 16 * 1024) return@withContext null
-            XmNative.probeDirectRoutes(route)?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() }
         }
     }
 }

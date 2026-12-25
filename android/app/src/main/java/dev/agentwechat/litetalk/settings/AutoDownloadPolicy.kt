@@ -1,7 +1,5 @@
 package dev.agentwechat.litetalk.settings
 
-import dev.agentwechat.litetalk.i18n.tr
-
 /**
  * 账号级自动下载阈值（纯 Kotlin，无 Compose / Android 依赖）。
  *
@@ -16,15 +14,13 @@ internal const val AUTO_DOWNLOAD_MB = 1024L * 1024L
 internal const val AUTO_DOWNLOAD_MAX_BYTES = 512L * AUTO_DOWNLOAD_MB
 
 /** 设置页给的档位；`UNLIMITED` 即 512MB 上限，不是真正无限制。 */
-internal enum class AutoDownloadLimit(val bytes: Long, private val rawTitle: String) {
+internal enum class AutoDownloadLimit(val bytes: Long, val title: String) {
     OFF(0L, "关闭"),
     ONE_MB(1L * AUTO_DOWNLOAD_MB, "1MB"),
     FIVE_MB(5L * AUTO_DOWNLOAD_MB, "5MB"),
     TWENTY_MB(20L * AUTO_DOWNLOAD_MB, "20MB"),
     HUNDRED_MB(100L * AUTO_DOWNLOAD_MB, "100MB"),
     UNLIMITED(AUTO_DOWNLOAD_MAX_BYTES, "不限");
-
-    val title: String get() = tr(rawTitle)
 
     val enabled: Boolean get() = bytes > 0L
 

@@ -8,8 +8,7 @@ import dev.agentwechat.litetalk.favorites.CloudFavoritesPage
 import dev.agentwechat.litetalk.favorites.FavoritesReadState
 import dev.agentwechat.litetalk.favorites.validFavoriteCursor
 import dev.agentwechat.litetalk.favorites.FavoriteCreateJournal
-import dev.agentwechat.litetalk.favorites.FavoriteCreator
-import dev.agentwechat.litetalk.favorites.FavoriteTextDraft
+import dev.agentwechat.litetalk.favorites.FavoriteTextCreator
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
@@ -180,15 +179,19 @@ class CloudFavoritesModelTest {
 
     @Test fun createPersistsBeforeSendingExactSaveTextShapeAndConfirmsId() = runBlocking {
         val journal = Journal()
-        val creator = FavoriteCreator(account, journal)
+        val creator = FavoriteTextCreator(account, journal)
         creator.setForeground(true)
         var refreshed = false
-        creator.submit(this, FavoriteTextDraft("hello"), true, true, { request ->
+        creator.submit(this, "hello", true, true, { request ->
             assertEquals("submitting", journal.read()?.getString("phase"))
-            assertEquals(setOf("kind", "operation", "text"), request.keys().asSequence().toSet())
-            assertEquals("save_text", request.getString("kind"))
-            assertEquals("hello", request.getString("text"))
-            assertTrue(request.getString("operation").matches(Regex("[0-9a-f]{32}")))
+            assertEquals(setOf("action", "account", "command"), request.keys().asSequence().toSet())
+            assertEquals("cloud_favorite_write", request.getString("action"))
+            assertEquals(account, request.getString("account"))
+            val command = request.getJSONObject("command")
+            assertEquals(setOf("kind", "operation", "text"), command.keys().asSequence().toSet())
+            assertEquals("save_text", command.getString("kind"))
+            assertEquals("hello", command.getString("text"))
+            assertTrue(command.getString("operation").matches(Regex("[0-9a-f]{32}")))
             receipt("accepted", 4_294_967_295L).put("rawPacket", "must-not-retain")
         }, { refreshed = true })
         yield()
@@ -197,32 +200,32 @@ class CloudFavoritesModelTest {
         assertFalse(journal.stored.orEmpty().contains("rawPacket"))
         assertEquals(4_294_967_295L, journal.read()?.getJSONObject("receipt")?.getLong("id"))
         var repeated = false
-        creator.submit(this, FavoriteTextDraft("hello"), true, true, { repeated = true; receipt("accepted", 1) }, {})
+        creator.submit(this, "hello", true, true, { repeated = true; receipt("accepted", 1) }, {})
         yield()
         assertFalse(repeated)
     }
 
     @Test fun duplicateClickDoesNotResendAndUncertainRestartStaysBlocked() = runBlocking {
         val journal = Journal()
-        val creator = FavoriteCreator(account, journal)
+        val creator = FavoriteTextCreator(account, journal)
         creator.setForeground(true)
         var calls = 0
         val release = CompletableDeferred<Unit>()
-        creator.submit(this, FavoriteTextDraft("hello"), true, true, {
+        creator.submit(this, "hello", true, true, {
             calls++; withContext(NonCancellable) { release.await(); receipt("accepted", 1) }
         }, {})
         yield()
         val operation = creator.entry?.getString("operation")
-        creator.submit(this, FavoriteTextDraft("hello"), true, true, { calls++; receipt("accepted", 1) }, {})
+        creator.submit(this, "hello", true, true, { calls++; receipt("accepted", 1) }, {})
         assertEquals(1, calls)
         creator.setForeground(false)
         assertEquals("needs_review", creator.phase)
         release.complete(Unit)
         yield()
         assertEquals(operation, creator.entry?.getString("operation"))
-        val recovered = FavoriteCreator(account, journal)
+        val recovered = FavoriteTextCreator(account, journal)
         recovered.setForeground(true)
-        recovered.submit(this, FavoriteTextDraft("hello"), true, true, { calls++; receipt("accepted", 1) }, {})
+        recovered.submit(this, "hello", true, true, { calls++; receipt("accepted", 1) }, {})
         yield()
         assertEquals(1, calls)
         assertEquals("needs_review", recovered.phase)
@@ -232,25 +235,25 @@ class CloudFavoritesModelTest {
         for (response in listOf(JSONObject().put("kind", "error").put("error", "invalid_state"),
             receipt("unknown"), receipt("accepted"), receipt("accepted", 1).put("account", "other"))) {
             val journal = Journal()
-            val creator = FavoriteCreator(account, journal)
+            val creator = FavoriteTextCreator(account, journal)
             creator.setForeground(true)
-            creator.submit(this, FavoriteTextDraft("hello"), true, true, { response }, {})
+            creator.submit(this, "hello", true, true, { response }, {})
             yield()
             assertEquals("needs_review", creator.phase)
             journal.write(requireNotNull(creator.entry).put("phase", "submitting"))
-            assertEquals("needs_review", FavoriteCreator(account, journal).phase)
+            assertEquals("needs_review", FavoriteTextCreator(account, journal).phase)
         }
     }
 
     @Test fun onlyKnownNotSubmittedCanBeRetriedWithFreshOperation() = runBlocking {
-        val creator = FavoriteCreator(account, Journal())
+        val creator = FavoriteTextCreator(account, Journal())
         creator.setForeground(true)
         var calls = 0
-        creator.submit(this, FavoriteTextDraft("hello"), true, true, { calls++; receipt("not_submitted") }, {})
+        creator.submit(this, "hello", true, true, { calls++; receipt("not_submitted") }, {})
         yield()
         val previous = creator.entry?.getString("operation")
         assertEquals("not_submitted", creator.phase)
-        creator.submit(this, FavoriteTextDraft("hello"), true, true, { calls++; receipt("rejected") }, {})
+        creator.submit(this, "hello", true, true, { calls++; receipt("rejected") }, {})
         yield()
         assertNotEquals(previous, creator.entry?.getString("operation"))
         assertEquals("rejected", creator.phase)
@@ -258,28 +261,28 @@ class CloudFavoritesModelTest {
     }
 
     @Test fun offlineBackgroundUnreadyAndInvalidTextDoNotSubmit() = runBlocking {
-        val creator = FavoriteCreator(account, Journal())
+        val creator = FavoriteTextCreator(account, Journal())
         var calls = 0
         val call: suspend (JSONObject) -> JSONObject = { calls++; receipt("accepted", 1) }
-        creator.submit(this, FavoriteTextDraft("hello"), true, true, call, {})
+        creator.submit(this, "hello", true, true, call, {})
         creator.setForeground(true)
-        creator.submit(this, FavoriteTextDraft("hello"), false, true, call, {})
-        creator.submit(this, FavoriteTextDraft("hello"), true, false, call, {})
-        creator.submit(this, FavoriteTextDraft(" "), true, true, call, {})
-        creator.submit(this, FavoriteTextDraft("a".repeat(8193)), true, true, call, {})
+        creator.submit(this, "hello", false, true, call, {})
+        creator.submit(this, "hello", true, false, call, {})
+        creator.submit(this, " ", true, true, call, {})
+        creator.submit(this, "a".repeat(8193), true, true, call, {})
         yield()
         assertEquals(0, calls)
         assertNull(creator.entry)
     }
 
     @Test fun journalFailurePreventsCloudCall() = runBlocking {
-        val creator = FavoriteCreator(account, object : FavoriteCreateJournal {
+        val creator = FavoriteTextCreator(account, object : FavoriteCreateJournal {
             override fun read(): JSONObject? = null
             override fun write(value: JSONObject) { error("storage full") }
         })
         creator.setForeground(true)
         var called = false
-        creator.submit(this, FavoriteTextDraft("hello"), true, true, { called = true; receipt("accepted", 1) }, {})
+        creator.submit(this, "hello", true, true, { called = true; receipt("accepted", 1) }, {})
         yield()
         assertFalse(called)
         assertFalse(creator.canCreate)

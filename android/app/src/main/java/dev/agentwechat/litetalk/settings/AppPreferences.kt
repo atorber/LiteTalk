@@ -9,28 +9,49 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import dev.agentwechat.litetalk.i18n.AppLanguage
-import dev.agentwechat.litetalk.i18n.AppLocale
 import dev.agentwechat.litetalk.pyui.PyTheme
-import dev.agentwechat.litetalk.i18n.tr
 
-/** 标题在读取时按当前语言解析（枚举常量只初始化一次，不能缓存译文）。 */
-internal enum class AppAppearance(val value: String, private val label: String) {
+internal enum class AppAppearance(val value: String, val title: String) {
     SYSTEM("system", "跟随系统"), LIGHT("light", "浅色"), DARK("dark", "深色");
-
-    val title: String get() = tr(label)
 }
 
-internal enum class AppTextSize(val value: String, private val label: String, val multiplier: Float) {
+internal enum class AppTextSize(val value: String, val title: String, val multiplier: Float) {
     SYSTEM("system", "跟随系统", 1f), COMPACT("compact", "紧凑", 0.9f), LARGE("large", "大字", 1.15f);
+}
 
-    val title: String get() = tr(label)
+internal enum class AppLanguage(val value: String, val title: String) {
+    SYSTEM("system", "跟随系统"), ZH_HANS("zh-Hans", "简体中文"), EN("en", "English");
+}
+
+internal enum class ChatWallpaper(
+    val value: String,
+    val title: String,
+    val lightHex: Long,
+    val darkHex: Long,
+) {
+    DEFAULT("default", "默认浅灰", 0xFFEDEDEDL, 0xFF111111L),
+    MINT("mint", "青翠淡绿", 0xFFE9F4ECL, 0xFF101D15L),
+    SKY("sky", "晴空薄雾", 0xFFEBF2F9L, 0xFF101822L),
+    SAND("sand", "暖沙米色", 0xFFF5F0E6L, 0xFF1E1A14L),
+    SLATE("slate", "静谧夜空", 0xFFE6E9F0L, 0xFF13151CL);
+}
+
+internal enum class ChatBubbleStyle(
+    val value: String,
+    val title: String,
+    val cornerDp: Int,
+) {
+    CLASSIC("classic", "经典圆角", 12),
+    ROUNDED("rounded", "饱满气泡", 18),
+    COMPACT("compact", "简约方角", 6);
 }
 
 internal data class PreferenceSnapshot(
     val appearance: AppAppearance,
     val textSize: AppTextSize,
-    val language: AppLanguage,
+    val wallpaper: ChatWallpaper = ChatWallpaper.DEFAULT,
+    val bubbleStyle: ChatBubbleStyle = ChatBubbleStyle.CLASSIC,
+    val floatingWindowEnabled: Boolean = true,
 )
 
 /** Non-secret display preferences. Never writes account routes or credential storage. */
@@ -38,19 +59,19 @@ internal class AppPreferences(context: Context) {
     private val storage = context.applicationContext.getSharedPreferences("app_preferences_v1", Context.MODE_PRIVATE)
 
     fun snapshot() = PreferenceSnapshot(
-        AppAppearance.entries.firstOrNull { it.value == stringValue("appearance") } ?: AppAppearance.SYSTEM,
-        AppTextSize.entries.firstOrNull { it.value == stringValue("text_size") } ?: AppTextSize.SYSTEM,
-        language(),
+        appearance = AppAppearance.entries.firstOrNull { it.value == stringValue("appearance") } ?: AppAppearance.SYSTEM,
+        textSize = AppTextSize.entries.firstOrNull { it.value == stringValue("text_size") } ?: AppTextSize.SYSTEM,
+        wallpaper = ChatWallpaper.entries.firstOrNull { it.value == stringValue("chat_wallpaper") } ?: ChatWallpaper.DEFAULT,
+        bubbleStyle = ChatBubbleStyle.entries.firstOrNull { it.value == stringValue("chat_bubble_style") } ?: ChatBubbleStyle.CLASSIC,
+        floatingWindowEnabled = boolValue("floating_window_enabled", true),
     )
 
     fun setAppearance(value: AppAppearance) { storage.edit().putString("appearance", value.value).apply() }
     fun setTextSize(value: AppTextSize) { storage.edit().putString("text_size", value.value).apply() }
-    fun language(): AppLanguage = AppLanguage.of(stringValue("language"))
-    /** 写入偏好并立即切到该语言；之后每次进程启动都按这里的选择显示。 */
-    fun setLanguage(value: AppLanguage) {
-        storage.edit().putString("language", value.value).apply()
-        AppLocale.select(value)
-    }
+    fun setChatWallpaper(value: ChatWallpaper) { storage.edit().putString("chat_wallpaper", value.value).apply() }
+    fun setChatBubbleStyle(value: ChatBubbleStyle) { storage.edit().putString("chat_bubble_style", value.value).apply() }
+    fun floatingWindowEnabled(): Boolean = boolValue("floating_window_enabled", true)
+    fun setFloatingWindowEnabled(value: Boolean) { storage.edit().putBoolean("floating_window_enabled", value).apply() }
     fun alias(account: String): String = stringValue("alias.$account").orEmpty()
 
     // Older or malformed entries must not crash a screen; retain their original values.
@@ -84,15 +105,6 @@ internal class AppPreferences(context: Context) {
         storage.edit().putLong("auto_download_max_bytes.$account", AutoDownloadPolicy.clamp(bytes)).apply()
     }
 
-    /** "离开后继续接收消息"：按账号保存，默认关闭。 */
-    fun backgroundReceive(account: String): Boolean =
-        validAccount(account) && storage.getBoolean("background_receive.$account", false)
-
-    fun setBackgroundReceive(account: String, enabled: Boolean) {
-        if (!validAccount(account)) return
-        storage.edit().putBoolean("background_receive.$account", enabled).apply()
-    }
-
     // 账号来自 RouteStore 的 [A-Za-z0-9_.-]{1,128}；越界输入不写、只读默认值。
     private fun validAccount(account: String): Boolean =
         account.isNotEmpty() && account.length <= 128 && account.none { it == '\n' || it == '\u0000' }
@@ -102,6 +114,28 @@ internal class AppPreferences(context: Context) {
         if (storage.contains(key)) storage.getLong(key, 0L) else null
     } catch (_: ClassCastException) {
         null
+    }
+
+    fun notificationsEnabled(): Boolean = boolValue("notifications_enabled", true)
+    fun setNotificationsEnabled(value: Boolean) { storage.edit().putBoolean("notifications_enabled", value).apply() }
+
+    fun notificationsHidePreview(): Boolean = boolValue("notifications_hide_preview", false)
+    fun setNotificationsHidePreview(value: Boolean) { storage.edit().putBoolean("notifications_hide_preview", value).apply() }
+
+    fun backgroundSyncEnabled(): Boolean = boolValue("background_sync_enabled", false)
+    fun setBackgroundSyncEnabled(value: Boolean) { storage.edit().putBoolean("background_sync_enabled", value).apply() }
+
+    fun appSwitcherPrivacy(): Boolean = boolValue("app_switcher_privacy", false)
+    fun setAppSwitcherPrivacy(value: Boolean) { storage.edit().putBoolean("app_switcher_privacy", value).apply() }
+
+    fun appLanguage(): AppLanguage =
+        AppLanguage.entries.firstOrNull { it.value == stringValue("app_language") } ?: AppLanguage.SYSTEM
+    fun setAppLanguage(value: AppLanguage) { storage.edit().putString("app_language", value.value).apply() }
+
+    private fun boolValue(key: String, default: Boolean): Boolean = try {
+        if (storage.contains(key)) storage.getBoolean(key, default) else default
+    } catch (_: ClassCastException) {
+        default
     }
 
     fun observe(listener: SharedPreferences.OnSharedPreferenceChangeListener) = storage.registerOnSharedPreferenceChangeListener(listener)

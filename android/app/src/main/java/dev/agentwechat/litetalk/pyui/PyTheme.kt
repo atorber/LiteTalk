@@ -28,7 +28,6 @@ import dev.agentwechat.litetalk.settings.AppAppearance
 import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.observeAsState
 import dev.agentwechat.litetalk.settings.rememberAppPreferences
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * LiteTalk 安卓端的 iOS 视觉令牌（light / dark 两套）。
@@ -237,8 +236,8 @@ internal val PyColors.scrim: Color
 
 private val LocalPyColors = staticCompositionLocalOf<PyColors> {
     error(
-        tr("PyTheme.colors 只能在 PyTheme { ... } 内部读取：") +
-            tr("当前没有 PyColors 提供者，请把界面内容包进 dev.agentwechat.litetalk.pyui.PyTheme。"),
+        "PyTheme.colors 只能在 PyTheme { ... } 内部读取：" +
+            "当前没有 PyColors 提供者，请把界面内容包进 dev.agentwechat.litetalk.pyui.PyTheme。",
     )
 }
 

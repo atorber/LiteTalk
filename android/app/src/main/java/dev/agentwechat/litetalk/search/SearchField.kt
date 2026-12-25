@@ -28,7 +28,6 @@ import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyTheme
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 与 pyui 的 PySearchField 同款胶囊搜索框：同样的 PyTheme 色值、字号、图标与留白，
@@ -103,7 +102,7 @@ internal fun FocusableSearchField(
             ) {
                 Icon(
                     imageVector = PyIcons.close,
-                    contentDescription = tr("清除"),
+                    contentDescription = "清除",
                     tint = colors.secondaryText,
                     modifier = Modifier.size(16.dp),
                 )

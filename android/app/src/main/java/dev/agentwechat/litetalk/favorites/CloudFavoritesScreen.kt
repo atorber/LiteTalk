@@ -1,8 +1,14 @@
 package dev.agentwechat.litetalk.favorites
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,14 +55,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import dev.agentwechat.litetalk.chat.FavoriteTarget
-import dev.agentwechat.litetalk.native.FavoriteAssetReader
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -71,24 +81,22 @@ import dev.agentwechat.litetalk.pyui.PyPrimaryButton
 import dev.agentwechat.litetalk.pyui.PyRowDivider
 import dev.agentwechat.litetalk.pyui.PySearchField
 import dev.agentwechat.litetalk.pyui.PyTheme
-import dev.agentwechat.litetalk.web.WebPolicy
-import dev.agentwechat.litetalk.web.WebScene
-import dev.agentwechat.litetalk.web.WeChatWebScreen
+import dev.agentwechat.litetalk.pyui.accentContentColor
 import org.json.JSONArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * The injected caller owns the live session, its generation and serialized native access.
@@ -96,22 +104,30 @@ import dev.agentwechat.litetalk.i18n.tr
  * [onBack] is null when this page is a tab root: the root list then shows no back button and does
  * not intercept the system back key. The pushed states (收藏详情 / 新建文字收藏) always keep a back.
  */
+internal typealias FavoriteAssetFetcher =
+    suspend (id: Long, sequence: Long, revision: String, index: Int, thumbnail: Boolean) -> File?
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun CloudFavoritesScreen(
     account: String,
     call: suspend (JSONObject) -> JSONObject,
     onBack: (() -> Unit)? = null,
-    uploadNote: (suspend (JSONObject) -> JSONObject?)? = null,
-    readAsset: (suspend (JSONObject, FavoriteAsset, (Float) -> Unit) -> FavoriteAssetReader.Result)? = null,
     modifier: Modifier = Modifier,
+    uploadNotePlan: (suspend (plan: JSONObject, operation: String, stagedFiles: List<File>) -> JSONObject)? = null,
+    fetchAsset: FavoriteAssetFetcher? = null,
 ) {
     val scope = rememberCoroutineScope()
     val latestCall by rememberUpdatedState(call)
     val state = remember(account) { FavoritesReadState(account) }
     val context = LocalContext.current
-    val creator = remember(account) { FavoriteCreator(account, PreferencesFavoriteCreateJournal(context, account)) }
+    val creator = remember(account) { FavoriteTextCreator(account, PreferencesFavoriteCreateJournal(context, account)) }
     var creating by remember(account) { mutableStateOf(false) }
+    var editingCloudNote by remember(account) { mutableStateOf(false) }
+    var showCreateLinkDialog by remember(account) { mutableStateOf(false) }
+    var selectingBatch by remember(account) { mutableStateOf(false) }
+    var selectedIds by remember(account) { mutableStateOf<Set<Long>>(emptySet()) }
+    var showBatchTagsDialog by remember(account) { mutableStateOf(false) }
     var draft by remember(account) { mutableStateOf(if (creator.phase == "accepted") "" else creator.entry?.optJSONObject("payload")?.optString("text").orEmpty()) }
     var query by remember(account) { mutableStateOf("") }
     var tag by remember(account) { mutableStateOf("") }
@@ -123,22 +139,7 @@ internal fun CloudFavoritesScreen(
     var confirmingDelete by remember(account, state.selectedId) { mutableStateOf(false) }
     var editText by remember(account, state.selectedId) { mutableStateOf("") }
     var editTags by remember(account, state.selectedId) { mutableStateOf("") }
-    // 二级面板与管理动作的附加状态；随收藏编号切换重置。
-    var catalogOpen by remember(account) { mutableStateOf(false) }
-    var batchOpen by remember(account) { mutableStateOf(false) }
-    var linkOpen by remember(account) { mutableStateOf(false) }
-    var noteDraft by remember(account, state.selectedId) { mutableStateOf<FavoriteNoteDraft?>(null) }
-    var noteLoading by remember(account, state.selectedId) { mutableStateOf(false) }
-    var noteReadError by remember(account, state.selectedId) { mutableStateOf<String?>(null) }
-    var editingLink by remember(account, state.selectedId) { mutableStateOf(false) }
-    var editLinkTitle by remember(account, state.selectedId) { mutableStateOf("") }
-    var editLinkAddress by remember(account, state.selectedId) { mutableStateOf("") }
-    var pendingExport by remember(account, state.selectedId) { mutableStateOf<FavoriteAsset?>(null) }
-    var exporting by remember(account, state.selectedId) { mutableStateOf(false) }
-    var exportNotice by remember(account, state.selectedId) { mutableStateOf<String?>(null) }
-    var tagIndex by remember(account) { mutableStateOf<Map<Long, List<String>>>(emptyMap()) }
-    // 收藏详情里的网页链接在内置网页查看器中打开；随收藏编号切换关闭。
-    var webLink by remember(account, state.selectedId) { mutableStateOf<String?>(null) }
+    var previewingAsset by remember(account, state.selectedId) { mutableStateOf<FavoriteAssetPreviewRequest?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(state, creator, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -155,108 +156,75 @@ internal fun CloudFavoritesScreen(
         onDispose { lifecycle.removeObserver(observer); state.cancel(); creator.setForeground(false) }
     }
     LaunchedEffect(state) { state.loadPage(scope, { latestCall(it) }, reset = true) }
-    val resolver = context.contentResolver
-    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { destination ->
-        val asset = pendingExport
-        val reader = readAsset
-        val record = state.detail?.record
-        pendingExport = null
-        if (destination == null || asset == null || reader == null || record == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            exporting = true
-            exportNotice = null
-            var downloaded: FavoriteAssetReader.Result? = null
-            try {
-                val ready = reader(record, asset) { }
-                downloaded = ready
-                withContext(Dispatchers.IO) {
-                    val output = resolver.openOutputStream(destination, "w") ?: throw IllegalStateException(tr("无法写入所选位置"))
-                    output.use { stream -> ready.file.inputStream().use { input -> input.copyTo(stream, 64 * 1024) } }
-                }
-                exportNotice = tr("已导出 ") + asset.suggestedName + "（" + ready.bytes + tr(" 字节）。")
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                runCatching { android.provider.DocumentsContract.deleteDocument(resolver, destination) }
-                exportNotice = tr("导出失败：") + (error.message ?: tr("未知错误"))
-            } finally {
-                downloaded?.close()
-                exporting = false
-            }
-        }
-    }
-    // 标签索引补全：只为尚未带标签的未删行请求，每批最多 20 条；命中后参与筛选与搜索。
-    LaunchedEffect(state.rows.size, state.pages.size) {
-        val pendingRows = state.rows.values.filter { it.tags == null && !it.deleted }
-        for (chunk in pendingRows.chunked(FavoriteTagIndex.MAX_TARGETS)) {
-            try {
-                val reply = latestCall(FavoriteTagIndex.request(account, chunk.map { FavoriteTarget(it.id, it.sequence) }))
-                val parsed = FavoriteTagIndex.parse(reply, account)
-                val merged = tagIndex.toMutableMap()
-                parsed.forEach { (id, tags) -> if (tags != null) merged[id] = tags }
-                tagIndex = merged
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                break
-            }
-        }
-    }
-    fun startNoteEdit() {
-        val detail = state.detail ?: return
-        val reader = readAsset ?: run { noteReadError = tr("当前宿主未提供附件读取通道，无法编辑笔记。"); return }
-        val assets = runCatching { FavoriteAsset.parse(detail.record.optJSONObject("rich")) }.getOrDefault(emptyList())
-        val body = assets.firstOrNull { it.kind == "body" }
-        if (body == null) { noteReadError = tr("这条收藏没有可编辑的笔记正文。"); return }
-        val anchors = assets.filter { it.kind != "body" }.mapNotNull { it.anchor }.toSet()
-        noteLoading = true
-        noteReadError = null
-        scope.launch {
-            try {
-                val ready = reader(detail.record, body) { }
-                val html = try {
-                    withContext(Dispatchers.IO) { String(ready.file.readBytes(), Charsets.UTF_8) }
-                } finally {
-                    ready.close()
-                }
-                val blocks = FavoriteNoteReader.read(html, anchors)
-                if (blocks == null) {
-                    noteReadError = tr("笔记正文格式无法识别，只能只读查看。")
-                } else {
-                    noteDraft = FavoriteNoteDraft(
-                        FavoriteNoteRules.plainText(blocks),
-                        FavoriteNoteVersion.of(detail.record),
-                        FavoriteNoteRules.anchors(blocks),
-                    )
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                noteReadError = tr("读取笔记正文失败：") + (error.message ?: tr("未知错误"))
-            } finally {
-                noteLoading = false
-            }
-        }
-    }
     fun back() {
-        if (noteDraft != null) { noteDraft = null; return }
-        if (linkOpen) { linkOpen = false; return }
-        if (catalogOpen) { catalogOpen = false; return }
-        if (batchOpen) { batchOpen = false; return }
         if (creating) { creator.cancel(); creating = false; return }
+        if (selectingBatch) { selectingBatch = false; selectedIds = emptySet(); return }
         state.cancel()
         if (state.selectedId != null) state.closeDetail() else onBack?.invoke()
     }
-    // 标签根页面（列表）不拦截系统返回；只有推入的二级状态（详情 / 新建表单）才返回上一层。
-    if (onBack != null || creating || state.selectedId != null || noteDraft != null || linkOpen || catalogOpen || batchOpen) BackHandler(onBack = ::back)
+    if (editingCloudNote && uploadNotePlan != null) {
+        CloudNoteEditorScreen(
+            ownAccount = account,
+            uploadNotePlan = uploadNotePlan,
+            onSaved = {
+                editingCloudNote = false
+                state.refresh(scope) { latestCall(it) }
+            },
+            onBack = { editingCloudNote = false },
+            modifier = modifier,
+        )
+        return
+    }
+    if (showCreateLinkDialog) {
+        CloudFavoriteLinkDialog(
+            onDismiss = { showCreateLinkDialog = false },
+            onSubmit = { title, url ->
+                showCreateLinkDialog = false
+                val cmd = JSONObject()
+                    .put("kind", "save_link")
+                    .put("title", title)
+                    .put("address", url)
+                state.mutateList(scope, cmd, { latestCall(it) })
+            },
+        )
+    }
+    if (showBatchTagsDialog) {
+        CloudFavoriteBatchTagsDialog(
+            selectedCount = selectedIds.size,
+            onDismiss = { showBatchTagsDialog = false },
+            onSubmit = { tags ->
+                showBatchTagsDialog = false
+                val targets = JSONArray().also { array ->
+                    selectedIds.sorted().forEach { id ->
+                        val row = state.rows[id]
+                        if (row != null && !row.deleted) {
+                            array.put(JSONObject().put("id", row.id).put("sequence", row.sequence))
+                        }
+                    }
+                }
+                if (targets.length() > 0 && tags.isNotEmpty()) {
+                    val cmd = JSONObject()
+                        .put("kind", "add_tags_batch")
+                        .put("targets", targets)
+                        .put("tags", JSONArray(tags))
+                    state.mutateList(scope, cmd, { latestCall(it) }) {
+                        selectingBatch = false
+                        selectedIds = emptySet()
+                    }
+                }
+            },
+        )
+    }
+    // 标签根页面（列表）不拦截系统返回；只有推入的二级状态（详情 / 新建表单 / 批量选择）才返回上一层。
+    if (onBack != null || creating || selectingBatch || state.selectedId != null) BackHandler(onBack = ::back)
     if (confirmingDelete) {
         PyDialog(
             onDismiss = { if (!state.busy) confirmingDelete = false },
-            title = tr("删除此收藏？"),
+            title = "删除此收藏？",
             size = PyDialogSize.Sm,
             closeDisabled = state.busy,
             actions = {
-                TextButton(onClick = { confirmingDelete = false }, enabled = !state.busy) { Text(tr("取消")) }
+                TextButton(onClick = { confirmingDelete = false }, enabled = !state.busy) { Text("取消") }
                 TextButton(
                     onClick = {
                         confirmingDelete = false
@@ -269,71 +237,17 @@ internal fun CloudFavoritesScreen(
                         }
                     },
                     enabled = !state.busy,
-                ) { Text(tr("删除"), color = PyTheme.colors.destructive) }
+                ) { Text("删除", color = PyTheme.colors.destructive) }
             },
         ) {
             Text(
-                text = tr("将从云端删除「{0}」。此操作不可撤销。", state.detail?.title?.ifBlank { "收藏 ${state.selectedId}" }),
+                text = "将从云端删除「${state.detail?.title?.ifBlank { "收藏 ${state.selectedId}" }}」。此操作不可撤销。",
                 style = PyTheme.type.body,
                 color = PyTheme.colors.secondaryText,
             )
         }
     }
 
-    // 二级面板优先于列表与详情：任一面板打开时整页替换。
-    val openWebLink = webLink
-    if (openWebLink != null) {
-        WeChatWebScreen(
-            initialURL = openWebLink,
-            account = account,
-            call = { input -> latestCall(input) },
-            onDismiss = { webLink = null },
-            modifier = modifier,
-            scene = WebScene.Favorites,
-        )
-        return
-    }
-    val activeNote = noteDraft
-    if (activeNote != null && uploadNote != null) {
-        FavoriteNoteScreen(
-            creator = creator,
-            draft = activeNote,
-            online = favoritesOnline(context),
-            sessionReady = state.sessionReady,
-            upload = { request -> uploadNote(request) },
-            onClose = { noteDraft = null },
-            onSaved = { noteDraft = null; state.loadPage(scope, { latestCall(it) }, reset = true) },
-            modifier = modifier,
-        )
-        return
-    }
-    if (linkOpen) {
-        FavoriteLinkScreen(
-            creator = creator,
-            online = favoritesOnline(context),
-            sessionReady = state.sessionReady,
-            send = { payload -> latestCall(JSONObject().put("action", "cloud_favorite_write").put("command", payload)) },
-            onClose = { linkOpen = false },
-            onSaved = { linkOpen = false; state.loadPage(scope, { latestCall(it) }, reset = true) },
-            modifier = modifier,
-        )
-        return
-    }
-    if (catalogOpen) {
-        FavoriteCatalogScreen(account = account, call = { latestCall(it) }, onClose = { catalogOpen = false }, modifier = modifier)
-        return
-    }
-    if (batchOpen) {
-        FavoriteBatchScreen(
-            account = account,
-            call = { latestCall(it) },
-            rows = state.rows.values.toList(),
-            onClose = { batchOpen = false },
-            onDone = { batchOpen = false; state.loadPage(scope, { latestCall(it) }, reset = true) },
-            modifier = modifier,
-        )
-        return
-    }
     val colors = PyTheme.colors
     val type = PyTheme.type
     val selectedId = state.selectedId
@@ -347,15 +261,54 @@ internal fun CloudFavoritesScreen(
     Column(modifier.fillMaxSize()) {
         if (selectedId == null && !creating) {
             PyLargeTitle(
-                title = tr("收藏"),
+                title = "收藏",
                 actions = {
+                    if (uploadNotePlan != null) {
+                        IconButton(
+                            enabled = !state.busy && !creator.busy,
+                            onClick = { editingCloudNote = true },
+                        ) {
+                            Icon(
+                                imageVector = PyIcons.note,
+                                contentDescription = "新建云笔记",
+                                tint = if (!state.busy && !creator.busy) colors.accent else colors.tertiaryText,
+                            )
+                        }
+                    }
+                    IconButton(
+                        enabled = !state.busy && !creator.busy,
+                        onClick = { showCreateLinkDialog = true },
+                    ) {
+                        Icon(
+                            imageVector = PyIcons.link,
+                            contentDescription = "收藏链接",
+                            tint = if (!state.busy && !creator.busy) colors.accent else colors.tertiaryText,
+                        )
+                    }
+                    IconButton(
+                        enabled = !state.busy && !creator.busy && state.rows.values.any { !it.deleted },
+                        onClick = {
+                            selectingBatch = !selectingBatch
+                            if (!selectingBatch) selectedIds = emptySet()
+                        },
+                    ) {
+                        Icon(
+                            imageVector = PyIcons.tag,
+                            contentDescription = if (selectingBatch) "退出批量标签" else "批量标签",
+                            tint = when {
+                                selectingBatch -> colors.accent
+                                !state.busy && !creator.busy && state.rows.values.any { !it.deleted } -> colors.accent
+                                else -> colors.tertiaryText
+                            },
+                        )
+                    }
                     IconButton(
                         enabled = !state.busy && !creator.busy,
                         onClick = { creating = !creating },
                     ) {
                         Icon(
                             imageVector = PyIcons.add,
-                            contentDescription = tr("新建文字收藏"),
+                            contentDescription = "新建文字收藏",
                             tint = if (!state.busy && !creator.busy) colors.accent else colors.tertiaryText,
                         )
                     }
@@ -365,14 +318,14 @@ internal fun CloudFavoritesScreen(
                     ) {
                         Icon(
                             imageVector = PyIcons.refresh,
-                            contentDescription = tr("刷新"),
+                            contentDescription = "刷新",
                             tint = if (!state.busy) colors.accent else colors.tertiaryText,
                         )
                     }
                 },
             )
         } else {
-            PyInlineTopBar(title = if (selectedId != null) tr("收藏详情") else tr("新建文字收藏"), onBack = ::back)
+            PyInlineTopBar(title = if (selectedId != null) "收藏详情" else "新建文字收藏", onBack = ::back)
         }
         state.error?.let { message ->
             if (state.failedMode == "more") {
@@ -400,7 +353,7 @@ internal fun CloudFavoritesScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 CircularProgressIndicator(Modifier.size(20.dp))
-                Text(tr("正在读取…"), style = type.footnote, color = colors.secondaryText)
+                Text("正在读取…", style = type.footnote, color = colors.secondaryText)
             }
         }
         if (selectedId != null) {
@@ -412,7 +365,7 @@ internal fun CloudFavoritesScreen(
                 item {
                     PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
                         FavoriteActionRow(
-                            title = if (state.detail == null) tr("重试读取") else tr("重新读取详情"),
+                            title = if (state.detail == null) "重试读取" else "重新读取详情",
                             onClick = { state.loadDetail(scope, { latestCall(it) }, selectedId) },
                             enabled = !state.busy,
                             icon = PyIcons.refresh,
@@ -420,7 +373,7 @@ internal fun CloudFavoritesScreen(
                         if (state.detail != null) {
                             PyRowDivider()
                             FavoriteActionRow(
-                                title = if (showJson) tr("显示正文") else tr("完整 JSON"),
+                                title = if (showJson) "显示正文" else "完整 JSON",
                                 onClick = { showJson = !showJson },
                                 icon = PyIcons.file,
                             )
@@ -429,7 +382,7 @@ internal fun CloudFavoritesScreen(
                             val canEditTags = detail != null && !detail.deleted
                             PyRowDivider()
                             FavoriteActionRow(
-                                title = if (editingText) tr("收起修改文字") else tr("修改文字"),
+                                title = if (editingText) "收起修改文字" else "修改文字",
                                 onClick = {
                                     editText = detail?.body.orEmpty()
                                     editingText = !editingText
@@ -440,7 +393,7 @@ internal fun CloudFavoritesScreen(
                             )
                             PyRowDivider()
                             FavoriteActionRow(
-                                title = if (editingTags) tr("收起编辑标签") else tr("编辑标签"),
+                                title = if (editingTags) "收起编辑标签" else "编辑标签",
                                 onClick = {
                                     editTags = detail?.record?.optJSONArray("tags")
                                         ?.let { array -> List(array.length()) { array.getString(it) } }
@@ -453,44 +406,21 @@ internal fun CloudFavoritesScreen(
                             )
                             PyRowDivider()
                             FavoriteActionRow(
-                                title = tr("删除此收藏"),
+                                title = "删除此收藏",
                                 onClick = { confirmingDelete = true },
                                 enabled = detail != null && !detail.deleted && !state.busy,
                                 icon = PyIcons.delete,
                                 chevron = false,
                             )
-                            PyRowDivider()
-                            FavoriteActionRow(
-                                title = if (editingLink) tr("收起编辑链接") else tr("编辑链接"),
-                                onClick = {
-                                    val link = detail?.record?.optJSONObject("rich")?.optString("link").orEmpty()
-                                    editLinkTitle = detail?.title.orEmpty()
-                                    editLinkAddress = if (link == "null") "" else link
-                                    editingLink = !editingLink
-                                    editingText = false
-                                    editingTags = false
-                                },
-                                enabled = detail != null && !detail.deleted && detail.record.optBoolean("editableLink") && !state.busy,
-                                icon = if (editingLink) PyIcons.close else PyIcons.link,
-                            )
-                            if (detail != null && !detail.deleted && detail.record.optJSONObject("rich")?.optBoolean("editableNote") == true && uploadNote != null) {
-                                PyRowDivider()
-                                FavoriteActionRow(
-                                    title = if (noteLoading) tr("正在读取笔记正文…") else tr("编辑笔记"),
-                                    onClick = { startNoteEdit() },
-                                    enabled = !state.busy && !noteLoading,
-                                    icon = PyIcons.compose,
-                                )
-                            }
                         }
                         if (state.busy) {
                             PyRowDivider()
-                            FavoriteActionRow(title = tr("停止读取"), onClick = state::cancel, icon = PyIcons.close, chevron = false)
+                            FavoriteActionRow(title = "停止读取", onClick = state::cancel, icon = PyIcons.close, chevron = false)
                         }
                     }
                 }
                 item {
-                    Text(tr("编号 {0}", selectedId), style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                    Text("编号 $selectedId", style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
                 }
                 val detail = state.detail
                 if (detail != null) {
@@ -501,7 +431,7 @@ internal fun CloudFavoritesScreen(
                     } else {
                         item {
                             Text(
-                                if (detail.deleted) tr("云端详情显示此收藏已删除。") else detail.title.ifBlank { tr("收藏 {0}", selectedId) },
+                                if (detail.deleted) "云端详情显示此收藏已删除。" else detail.title.ifBlank { "收藏 $selectedId" },
                                 style = type.headline,
                                 color = colors.primaryText,
                                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -510,7 +440,7 @@ internal fun CloudFavoritesScreen(
                         item {
                             SelectionContainer {
                                 Text(
-                                    detail.body.ifBlank { if (detail.deleted) "" else tr("此类型没有可读正文，可查看完整 JSON。") },
+                                    detail.body.ifBlank { if (detail.deleted) "" else "此类型没有可读正文，可查看完整 JSON。" },
                                     style = type.body,
                                     color = colors.primaryText,
                                     modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -520,28 +450,58 @@ internal fun CloudFavoritesScreen(
                         item {
                             val tags = detail.record.optJSONArray("tags")
                             Text(
-                                if (tags == null) tr("标签：未读取或未知") else tr("标签：") + List(tags.length()) { tags.getString(it) }.joinToString("、").ifBlank { tr("无") },
+                                if (tags == null) "标签：未读取或未知" else "标签：" + List(tags.length()) { tags.getString(it) }.joinToString("、").ifBlank { "无" },
                                 style = type.subheadline,
                                 color = colors.secondaryText,
                                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
                             )
                         }
-                        detail.record.optJSONObject("rich")?.optString("link")?.takeIf { it.isNotBlank() && it != "null" }?.let { link ->
-                            item {
-                                SelectionContainer {
-                                    Text(tr("链接：{0}", link), style = type.subheadline, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                        detail.record.optJSONObject("rich")?.let { rich ->
+                            rich.optString("link").takeIf { it.isNotBlank() && it != "null" }?.let { link ->
+                                item {
+                                    SelectionContainer {
+                                        Text("链接：$link", style = type.subheadline, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
+                                    }
                                 }
-                                if (WebPolicy.isHttpUrl(link)) {
-                                    TextButton(
-                                        onClick = { webLink = link },
-                                        modifier = Modifier.padding(horizontal = PyDim.pagePadding),
-                                    ) { Text(tr("在应用内打开网页")) }
+                            }
+                            val revision = rich.optString("revision")
+                            val assets = rich.optJSONArray("assets")
+                            val sequence = detail.record.optLong("sequence", 0L)
+                            if (fetchAsset != null && revision.length == 64 && sequence > 0L && assets != null && assets.length() > 0) {
+                                val parsedAssets = List(assets.length()) { idx -> assets.optJSONObject(idx) }
+                                    .filterNotNull()
+                                    .filter { it.optString("kind") != "body" }
+                                if (parsedAssets.isNotEmpty()) {
+                                    item {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = PyDim.pagePadding, vertical = 4.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text("媒体与附件（${parsedAssets.size}）", style = type.subheadline, color = colors.primaryText)
+                                            parsedAssets.forEach { asset ->
+                                                val assetIndex = asset.optInt("index", -1)
+                                                if (assetIndex >= 0) {
+                                                    FavoriteAssetCard(
+                                                        favoriteId = detail.id,
+                                                        sequence = sequence,
+                                                        revision = revision,
+                                                        asset = asset,
+                                                        assetIndex = assetIndex,
+                                                        fetchAsset = fetchAsset,
+                                                        onPreview = { req -> previewingAsset = req },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                         item {
                             Text(
-                                tr("版本 {0} · 完整响应可通过「完整 JSON」查看并选择复制。", detail.record.getLong("sequence")),
+                                "版本 ${detail.record.getLong("sequence")} · 完整响应可通过「完整 JSON」查看并选择复制。",
                                 style = type.footnote,
                                 color = colors.secondaryText,
                                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -557,13 +517,13 @@ internal fun CloudFavoritesScreen(
                                         value = editText,
                                         onValueChange = { editText = it },
                                         modifier = Modifier.fillMaxWidth(),
-                                        label = { Text(tr("收藏文字（最多8192字节）")) },
+                                        label = { Text("收藏文字（最多8192字节）") },
                                         minLines = 3,
                                         maxLines = 8,
                                         enabled = !state.busy,
                                     )
                                     PyPrimaryButton(
-                                        text = tr("保存修改"),
+                                        text = "保存修改",
                                         enabled = !state.busy && validFavoriteText(editText) && editText != detail.body,
                                         onClick = {
                                             val command = JSONObject()
@@ -578,7 +538,7 @@ internal fun CloudFavoritesScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                     Text(
-                                        tr("修改会覆盖云端原文字，并以当前版本号 {0} 提交；版本冲突时微信会拒绝。", detail.record.getLong("sequence")),
+                                        "修改会覆盖云端原文字，并以当前版本号 ${detail.record.getLong("sequence")} 提交；版本冲突时微信会拒绝。",
                                         style = type.footnote,
                                         color = colors.secondaryText,
                                     )
@@ -595,12 +555,12 @@ internal fun CloudFavoritesScreen(
                                         value = editTags,
                                         onValueChange = { editTags = it },
                                         modifier = Modifier.fillMaxWidth(),
-                                        label = { Text(tr("标签（用中文逗号分隔，最多 12 个，每个最多 80 字节）")) },
+                                        label = { Text("标签（用中文逗号分隔，最多 12 个，每个最多 80 字节）") },
                                         maxLines = 3,
                                         enabled = !state.busy,
                                     )
                                     PyPrimaryButton(
-                                        text = tr("保存标签"),
+                                        text = "保存标签",
                                         enabled = !state.busy && validFavoriteTags(editTags),
                                         onClick = {
                                             val command = JSONObject()
@@ -615,102 +575,18 @@ internal fun CloudFavoritesScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                     Text(
-                                        tr("标签会整体替换云端标签；留空表示清空全部标签。"),
+                                        "标签会整体替换云端标签；留空表示清空全部标签。",
                                         style = type.footnote,
                                         color = colors.secondaryText,
                                     )
                                 }
                             }
                         }
-                    noteReadError?.let { message ->
-                        item {
-                            Text(message, style = type.footnote, color = colors.destructive, modifier = Modifier.padding(horizontal = PyDim.pagePadding))
-                        }
-                    }
-                    if (editingLink && !detail.deleted) {
-                        item {
-                            Column(
-                                Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                OutlinedTextField(
-                                    value = editLinkTitle,
-                                    onValueChange = { editLinkTitle = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    label = { Text(tr("标题")) },
-                                    enabled = !state.busy,
-                                )
-                                OutlinedTextField(
-                                    value = editLinkAddress,
-                                    onValueChange = { editLinkAddress = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    label = { Text(tr("链接地址（需含 ://）")) },
-                                    enabled = !state.busy,
-                                )
-                                PyPrimaryButton(
-                                    text = tr("保存链接"),
-                                    enabled = !state.busy && FavoriteWrites.linkProblem(editLinkTitle, editLinkAddress) == null,
-                                    onClick = {
-                                        val command = FavoriteWrites.editLink(
-                                            account,
-                                            newFavoriteOperation(),
-                                            detail.id,
-                                            detail.record.getLong("sequence"),
-                                            editLinkTitle.trim(),
-                                            editLinkAddress.trim(),
-                                        ).getJSONObject("command")
-                                        state.mutate(scope, command, { latestCall(it) }) { editingLink = false }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Text(tr("链接会整体替换云端标题与地址。"), style = type.footnote, color = colors.secondaryText)
-                            }
-                        }
-                    }
-                    val assets = runCatching { FavoriteAsset.parse(detail.record.optJSONObject("rich")) }.getOrDefault(emptyList())
-                        .filter { it.exportable }
-                    if (assets.isNotEmpty() || exportNotice != null || exporting) {
-                        item {
-                            Column(Modifier.padding(horizontal = PyDim.pagePadding)) {
-                                if (assets.isNotEmpty()) {
-                                    PyGroupedCard {
-                                        assets.forEachIndexed { index, asset ->
-                                            if (index > 0) PyRowDivider()
-                                            FavoriteActionRow(
-                                                title = asset.title.ifBlank { tr("附件") } + " · " + asset.bytes + tr(" 字节"),
-                                                onClick = {
-                                                    if (readAsset == null) {
-                                                        exportNotice = tr("当前宿主未提供附件读取通道。")
-                                                    } else if (!exporting) {
-                                                        pendingExport = asset
-                                                        exportLauncher.launch(asset.suggestedName)
-                                                    }
-                                                },
-                                                enabled = !exporting,
-                                                icon = PyIcons.download,
-                                            )
-                                        }
-                                    }
-                                }
-                                if (exporting) Text(tr("正在下载并导出…"), style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 4.dp))
-                                exportNotice?.let { Text(it, style = type.footnote, color = colors.secondaryText, modifier = Modifier.padding(vertical = 4.dp)) }
-                            }
-                        }
-                    }
                     }
                 }
             }
         } else {
-            val indexed = state.rows.values.map { row ->
-                val tags = row.tags ?: tagIndex[row.id]
-                if (row.tags == null && tags != null) {
-                    val raw = JSONObject(row.raw.toString()).put("tagIndexed", true).put("tags", JSONArray(tags))
-                    runCatching { CloudFavorite(raw) }.getOrDefault(row)
-                } else {
-                    row
-                }
-            }
-            val visible = indexed.filter { it.matches(query, selectedType, tag) }
+            val visible = state.rows.values.filter { it.matches(query, selectedType, tag) }
                 .sortedWith(compareByDescending<CloudFavorite> { it.date ?: it.updated }.thenByDescending { it.id })
             PullToRefreshBox(
                 isRefreshing = state.refreshing,
@@ -725,7 +601,7 @@ internal fun CloudFavoritesScreen(
                     if (state.busy) {
                         item {
                             PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp)) {
-                                FavoriteActionRow(title = tr("停止读取"), onClick = state::cancel, icon = PyIcons.close, chevron = false)
+                                FavoriteActionRow(title = "停止读取", onClick = state::cancel, icon = PyIcons.close, chevron = false)
                             }
                         }
                     }
@@ -733,11 +609,11 @@ internal fun CloudFavoritesScreen(
                         item {
                             Text(
                                 when (phase) {
-                                    "accepted" -> tr("云端已确认保存，编号 {0}。", creator.entry?.optJSONObject("receipt")?.optLong("id"))
-                                    "rejected" -> tr("微信明确拒绝了保存请求。")
-                                    "not_submitted", "prepared" -> tr("已知尚未提交；可检查文字后手动保存。")
-                                    "submitting" -> tr("正在提交，请等待确认。")
-                                    else -> tr("保存结果待核对：请在微信检查，禁止自动或手动重发此操作。")
+                                    "accepted" -> "云端已确认保存，编号 ${creator.entry?.optJSONObject("receipt")?.optLong("id")}。"
+                                    "rejected" -> "微信明确拒绝了保存请求。"
+                                    "not_submitted", "prepared" -> "已知尚未提交；可检查文字后手动保存。"
+                                    "submitting" -> "正在提交，请等待确认。"
+                                    else -> "保存结果待核对：请在微信检查，禁止自动或手动重发此操作。"
                                 },
                                 style = type.footnote,
                                 color = colors.secondaryText,
@@ -756,9 +632,9 @@ internal fun CloudFavoritesScreen(
                                 Modifier.fillMaxWidth().padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), label = { Text(tr("收藏文字（最多8192字节）")) }, minLines = 3, maxLines = 6, enabled = creator.canCreate)
+                                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), label = { Text("收藏文字（最多8192字节）") }, minLines = 3, maxLines = 6, enabled = creator.canCreate)
                                 PyPrimaryButton(
-                                    text = tr("保存到云端"),
+                                    text = "保存到云端",
                                     enabled = creator.canCreate && !state.busy && validFavoriteText(draft),
                                     onClick = {
                                         val online = try {
@@ -766,33 +642,14 @@ internal fun CloudFavoritesScreen(
                                             connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
                                                 ?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) } == true
                                         } catch (_: SecurityException) { false }
-                                        creator.submit(
-                                            scope,
-                                            FavoriteTextDraft(draft),
-                                            favoritesOnline(context),
-                                            state.sessionReady,
-                                            { payload -> latestCall(JSONObject().put("action", "cloud_favorite_write").put("command", payload)) },
-                                        ) {
+                                        creator.submit(scope, draft, online, state.sessionReady, { latestCall(it) }) {
                                             creating = false; draft = ""
                                             state.loadPage(scope, { latestCall(it) }, reset = true)
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                Text(tr("只有点击保存才会提交；中断或无法确认的请求保留日志，不会重发。"), style = type.footnote, color = colors.secondaryText)
-                            }
-                        }
-                    }
-                    item {
-                        PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding)) {
-                            FavoriteActionRow(title = tr("标签目录"), onClick = { catalogOpen = true }, enabled = !state.busy, icon = PyIcons.tag)
-                            PyRowDivider()
-                            FavoriteActionRow(title = tr("批量管理（删除 / 追加标签）"), onClick = { batchOpen = true }, enabled = !state.busy && state.rows.isNotEmpty(), icon = PyIcons.select)
-                            PyRowDivider()
-                            FavoriteActionRow(title = tr("新建链接收藏"), onClick = { linkOpen = true }, enabled = creator.canCreate, icon = PyIcons.link)
-                            if (uploadNote != null) {
-                                PyRowDivider()
-                                FavoriteActionRow(title = tr("新建云笔记"), onClick = { noteDraft = FavoriteNoteDraft("", null) }, enabled = creator.canCreate, icon = PyIcons.compose)
+                                Text("只有点击保存才会提交；中断或无法确认的请求保留日志，不会重发。", style = type.footnote, color = colors.secondaryText)
                             }
                         }
                     }
@@ -800,7 +657,7 @@ internal fun CloudFavoritesScreen(
                         PySearchField(
                             value = query,
                             onValueChange = { query = it },
-                            placeholder = tr("搜索标题、摘要、类型或标签"),
+                            placeholder = "搜索标题、摘要、类型或标签",
                             modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
                         )
                     }
@@ -817,7 +674,7 @@ internal fun CloudFavoritesScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Text(
-                                    text = tr("标签：{0}", tag),
+                                    text = "标签：$tag",
                                     style = type.footnote,
                                     color = colors.accent,
                                     maxLines = 1,
@@ -825,7 +682,7 @@ internal fun CloudFavoritesScreen(
                                 )
                                 Icon(
                                     imageVector = PyIcons.close,
-                                    contentDescription = tr("清除标签筛选"),
+                                    contentDescription = "清除标签筛选",
                                     tint = colors.accent,
                                     modifier = Modifier.size(14.dp),
                                 )
@@ -839,7 +696,7 @@ internal fun CloudFavoritesScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             PyFilterPill(
-                                label = tr("全部类型"),
+                                label = "全部类型",
                                 selected = selectedType == null,
                                 onClick = { selectedType = null },
                                 role = androidx.compose.ui.semantics.Role.RadioButton,
@@ -860,33 +717,80 @@ internal fun CloudFavoritesScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                tr("已读 {0} 页 · 当前 {1} 条 · 匹配 {2} 条", state.pages.size, state.rows.values.count { !it.deleted }, visible.size),
+                                "已读 ${state.pages.size} 页 · 当前 ${state.rows.values.count { !it.deleted }} 条 · 匹配 ${visible.size} 条",
                                 style = type.footnote,
                                 color = colors.secondaryText,
                             )
-                            Text(tr("筛选仅覆盖已读取页；继续加载可扩展范围。日期未知时按更新时间排列。"), style = type.footnote, color = colors.secondaryText)
+                            Text("筛选仅覆盖已读取页；继续加载可扩展范围。日期未知时按更新时间排列。", style = type.footnote, color = colors.secondaryText)
+                        }
+                    }
+                    if (selectingBatch) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = PyDim.pagePadding, vertical = 4.dp)
+                                    .clip(RoundedCornerShape(PyDim.cardCorner))
+                                    .background(colors.cardBackground)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "已选 ${selectedIds.size} 条",
+                                    style = type.footnote,
+                                    color = colors.primaryText,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = {
+                                        val allIds = visible.map { it.id }.toSet()
+                                        selectedIds = if (selectedIds.containsAll(allIds)) emptySet() else allIds
+                                    },
+                                    enabled = visible.isNotEmpty(),
+                                ) {
+                                    Text(if (visible.isNotEmpty() && selectedIds.containsAll(visible.map { it.id })) "取消全选" else "全选")
+                                }
+                                TextButton(
+                                    onClick = { showBatchTagsDialog = true },
+                                    enabled = selectedIds.isNotEmpty() && !state.busy,
+                                ) {
+                                    Text("批量标签")
+                                }
+                                TextButton(onClick = { selectingBatch = false; selectedIds = emptySet() }) {
+                                    Text("取消")
+                                }
+                            }
                         }
                     }
                     if (visible.isEmpty()) item {
-                        PyEmptyState(icon = PyIcons.favorites, title = if (state.busy) tr("正在读取收藏…") else tr("当前读取范围内没有匹配收藏。"))
+                        PyEmptyState(icon = PyIcons.favorites, title = if (state.busy) "正在读取收藏…" else "当前读取范围内没有匹配收藏。")
                     }
                     itemsIndexed(visible, key = { _, row -> row.id }) { index, row ->
+                        val isPicked = selectingBatch && row.id in selectedIds
                         FavoriteCardRow(
                             title = row.title.ifBlank { row.typeTitle },
                             preview = row.preview,
                             meta = "${row.typeTitle} · ${favoriteDate(row.date ?: row.updated)}",
                             typeIcon = favoriteTypeIcon(row.type),
                             rawTags = row.tags?.takeIf { it.isNotEmpty() },
-                            onTagClick = { clicked -> tag = if (tag == clicked) "" else clicked },
+                            onTagClick = { clicked -> if (!selectingBatch) tag = if (tag == clicked) "" else clicked },
                             isFirst = index == 0,
                             isLast = index == visible.lastIndex,
+                            selected = isPicked,
                             modifier = Modifier.padding(horizontal = PyDim.pagePadding),
-                            onClick = { if (!state.busy) state.loadDetail(scope, { latestCall(it) }, row.id) },
+                            onClick = {
+                                if (selectingBatch) {
+                                    selectedIds = if (row.id in selectedIds) selectedIds - row.id else selectedIds + row.id
+                                } else if (!state.busy) {
+                                    state.loadDetail(scope, { latestCall(it) }, row.id)
+                                }
+                            },
                         )
                     }
                     item {
                         if (state.loadingMore) {
-                            FavoritesLoadingRow(tr("正在加载更多…"), Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp))
+                            FavoritesLoadingRow("正在加载更多…", Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp))
                         }
                         if (state.failedMode == "more" && !state.busy) {
                             state.error?.let { message ->
@@ -899,7 +803,7 @@ internal fun CloudFavoritesScreen(
                         }
                         PyGroupedCard(Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp)) {
                             FavoriteActionRow(
-                                title = tr("从头刷新"),
+                                title = "从头刷新",
                                 onClick = { state.loadPage(scope, { latestCall(it) }, reset = true) },
                                 enabled = !state.busy,
                                 icon = PyIcons.refresh,
@@ -907,7 +811,7 @@ internal fun CloudFavoritesScreen(
                             PyRowDivider()
                             // 手动按钮保留为兜底：与自动加载共用 busy/游标保护，不会重复触发。
                             FavoriteActionRow(
-                                title = tr("加载下一页"),
+                                title = "加载下一页",
                                 onClick = { state.loadPage(scope, { latestCall(it) }) },
                                 enabled = !state.busy && state.more && !state.blocked,
                                 icon = PyIcons.download,
@@ -915,7 +819,7 @@ internal fun CloudFavoritesScreen(
                             if (state.pages.isNotEmpty()) {
                                 PyRowDivider()
                                 FavoriteActionRow(
-                                    title = if (showJson) tr("收起页 JSON") else tr("完整页 JSON"),
+                                    title = if (showJson) "收起页 JSON" else "完整页 JSON",
                                     onClick = { showJson = !showJson },
                                     icon = PyIcons.file,
                                 )
@@ -923,7 +827,7 @@ internal fun CloudFavoritesScreen(
                         }
                         if (!state.more && state.pages.isNotEmpty()) {
                             Text(
-                                tr("已读取本轮全部页面。"),
+                                "已读取本轮全部页面。",
                                 style = type.footnote,
                                 color = colors.secondaryText,
                                 modifier = Modifier.padding(horizontal = PyDim.pagePadding),
@@ -933,7 +837,7 @@ internal fun CloudFavoritesScreen(
                     if (showJson) state.pages.forEachIndexed { index, page ->
                         item {
                             Column(Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(tr("第 {0} 页", index + 1), style = type.footnote, color = colors.secondaryText)
+                                Text("第 ${index + 1} 页", style = type.footnote, color = colors.secondaryText)
                                 SelectionContainer { Text(page.toString(2), style = type.footnote, color = colors.primaryText) }
                             }
                         }
@@ -942,6 +846,265 @@ internal fun CloudFavoritesScreen(
             }
         }
     }
+    previewingAsset?.let { req ->
+        if (fetchAsset != null) {
+            FavoriteAssetViewerDialog(
+                request = req,
+                fetchAsset = fetchAsset,
+                onDismiss = { previewingAsset = null },
+            )
+        }
+    }
+}
+
+private data class FavoriteAssetPreviewRequest(
+    val favoriteId: Long,
+    val sequence: Long,
+    val revision: String,
+    val index: Int,
+    val kind: String,
+    val title: String,
+)
+
+@Composable
+private fun FavoriteAssetCard(
+    favoriteId: Long,
+    sequence: Long,
+    revision: String,
+    asset: JSONObject,
+    assetIndex: Int,
+    fetchAsset: FavoriteAssetFetcher,
+    onPreview: (FavoriteAssetPreviewRequest) -> Unit,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    val kind = asset.optString("kind")
+    val title = asset.optString("title").ifBlank {
+        when (kind) {
+            "image" -> "收藏图片"
+            "video", "channels" -> "收藏视频"
+            "cover" -> "视频号封面"
+            else -> "收藏文件"
+        }
+    }
+    val hasThumb = asset.optBoolean("thumbnail", false)
+    val sizeBytes = asset.optLong("size", 0L)
+    var thumbBitmap by remember(favoriteId, sequence, assetIndex) { mutableStateOf<Bitmap?>(null) }
+    var fileStatus by remember(favoriteId, sequence, assetIndex) { mutableStateOf<String?>(null) }
+    var downloadingFile by remember(favoriteId, sequence, assetIndex) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(favoriteId, sequence, revision, assetIndex, hasThumb) {
+        if (!hasThumb) return@LaunchedEffect
+        val file = runCatching { fetchAsset(favoriteId, sequence, revision, assetIndex, true) }.getOrNull()
+        if (file != null) {
+            thumbBitmap = withContext(Dispatchers.IO) {
+                runCatching { BitmapFactory.decodeFile(file.path) }.getOrNull()
+            }
+        }
+    }
+
+    PyGroupedCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    if (kind == "file") {
+                        if (downloadingFile) return@clickable
+                        downloadingFile = true
+                        fileStatus = "正在下载…"
+                        scope.launch {
+                            val downloaded = runCatching {
+                                fetchAsset(favoriteId, sequence, revision, assetIndex, false)
+                            }.getOrNull()
+                            downloadingFile = false
+                            fileStatus = if (downloaded != null) {
+                                "已缓存到本机（${formatFavoriteBytes(downloaded.length())}）"
+                            } else {
+                                "下载失败，请稍后重试"
+                            }
+                        }
+                    } else {
+                        onPreview(
+                            FavoriteAssetPreviewRequest(
+                                favoriteId = favoriteId,
+                                sequence = sequence,
+                                revision = revision,
+                                index = assetIndex,
+                                kind = kind,
+                                title = title,
+                            ),
+                        )
+                    }
+                }
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (thumbBitmap != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(180.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.groupedBackground),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = thumbBitmap!!.asImageBitmap(),
+                        contentDescription = title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (kind == "video" || kind == "channels") {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(PyIcons.play, contentDescription = "播放视频", tint = Color.White)
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = when (kind) {
+                        "image" -> PyIcons.image
+                        "video", "channels" -> PyIcons.video
+                        else -> PyIcons.file
+                    },
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, style = type.body, color = colors.primaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val subtitle = fileStatus ?: buildString {
+                        if (sizeBytes > 0L) append(formatFavoriteBytes(sizeBytes))
+                        if (isNotEmpty()) append(" · ")
+                        append(
+                            when (kind) {
+                                "image" -> "点击查看原图"
+                                "video", "channels" -> "点击下载并播放"
+                                "cover" -> "点击查看封面"
+                                else -> "点击下载到本机缓存"
+                            },
+                        )
+                    }
+                    Text(subtitle, style = type.caption, color = colors.secondaryText)
+                }
+                if (downloadingFile) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FavoriteAssetViewerDialog(
+    request: FavoriteAssetPreviewRequest,
+    fetchAsset: FavoriteAssetFetcher,
+    onDismiss: () -> Unit,
+) {
+    var file by remember(request) { mutableStateOf<File?>(null) }
+    var bitmap by remember(request) { mutableStateOf<Bitmap?>(null) }
+    var loading by remember(request) { mutableStateOf(true) }
+    var failed by remember(request) { mutableStateOf(false) }
+
+    LaunchedEffect(request) {
+        loading = true
+        failed = false
+        val isCoverOnly = request.kind == "cover"
+        val loaded = runCatching {
+            fetchAsset(request.favoriteId, request.sequence, request.revision, request.index, isCoverOnly)
+        }.getOrNull() ?: if (!isCoverOnly) {
+            runCatching {
+                fetchAsset(request.favoriteId, request.sequence, request.revision, request.index, true)
+            }.getOrNull()
+        } else null
+        if (loaded == null) {
+            failed = true
+        } else {
+            file = loaded
+            if (request.kind != "video" && request.kind != "channels") {
+                bitmap = withContext(Dispatchers.IO) {
+                    runCatching { BitmapFactory.decodeFile(loaded.path) }.getOrNull()
+                }
+                if (bitmap == null) failed = true
+            }
+        }
+        loading = false
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                loading -> CircularProgressIndicator(color = Color.White)
+                failed -> Text("附件加载失败，请稍后重试。", color = Color.White, style = PyTheme.type.body)
+                (request.kind == "video" || request.kind == "channels") && file != null -> {
+                    val mediaFile = file!!
+                    AndroidView(
+                        factory = { ctx ->
+                            VideoView(ctx).apply {
+                                val controller = MediaController(ctx)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setVideoURI(Uri.fromFile(mediaFile))
+                                setOnPreparedListener { mp ->
+                                    mp.isLooping = true
+                                    start()
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                bitmap != null -> {
+                    Image(
+                        bitmap = bitmap!!.asImageBitmap(),
+                        contentDescription = request.title,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable(onClick = onDismiss),
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f)),
+            ) {
+                Icon(PyIcons.close, contentDescription = "关闭预览", tint = Color.White)
+            }
+        }
+    }
+}
+
+private fun formatFavoriteBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> "${bytes / 1024L} KB"
+    else -> "$bytes B"
 }
 
 /** 分组卡片里的一行操作：accent 文字 + 可选图标 + 右侧 chevron；禁用时变灰。 */
@@ -990,6 +1153,7 @@ private fun FavoriteCardRow(
     onTagClick: (String) -> Unit,
     isFirst: Boolean,
     isLast: Boolean,
+    selected: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -1001,7 +1165,8 @@ private fun FavoriteCardRow(
         bottomStart = if (isLast) PyDim.cardCorner else 0.dp,
         bottomEnd = if (isLast) PyDim.cardCorner else 0.dp,
     )
-    Column(modifier.fillMaxWidth().clip(shape).background(colors.cardBackground)) {
+    val rowBg = if (selected) colors.accent.copy(alpha = 0.08f) else colors.cardBackground
+    Column(modifier.fillMaxWidth().clip(shape).background(rowBg)) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -1014,13 +1179,13 @@ private fun FavoriteCardRow(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(RoundedCornerShape(9.dp))
-                    .background(colors.accent.copy(alpha = 0.12f)),
+                    .background(if (selected) colors.accent else colors.accent.copy(alpha = 0.12f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = typeIcon,
+                    imageVector = if (selected) PyIcons.check else typeIcon,
                     contentDescription = null,
-                    tint = colors.accent,
+                    tint = if (selected) colors.accentContentColor() else colors.accent,
                     modifier = Modifier.size(20.dp),
                 )
             }
@@ -1072,7 +1237,7 @@ private fun favoriteTypeIcon(type: Int): ImageVector = when (type) {
     else -> PyIcons.favorites
 }
 
-private fun favoriteDate(seconds: Long): String = if (seconds > 0) DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(seconds * 1000)) else tr("日期未知")
+private fun favoriteDate(seconds: Long): String = if (seconds > 0) DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(seconds * 1000)) else "日期未知"
 
 /** 列表尾部是否进入预取范围；判定本体是纯函数 [isNearListEnd]，这里只负责从 Compose 读出可见项。 */
 private fun LazyListState.nearListEnd(): Boolean {
@@ -1093,7 +1258,7 @@ private fun FavoritesErrorRow(message: String, onRetry: () -> Unit, modifier: Mo
         Icon(PyIcons.warning, contentDescription = null, tint = colors.destructive, modifier = Modifier.size(18.dp))
         Text(message, style = type.footnote, color = colors.destructive, modifier = Modifier.weight(1f))
         Text(
-            text = tr("重试"),
+            text = "重试",
             style = type.footnote,
             color = colors.accent,
             modifier = Modifier
@@ -1143,6 +1308,7 @@ internal class FavoritesReadState(private val account: String) {
     private var foreground = true
     /** 写入完成后要重新读取详情的编号与调用器；[run] 收尾时 busy 已清零，此时才能真正重读。 */
     private var reloadId: Long? = null
+    private var reloadListAfterWrite: Boolean = false
     private var reloadCall: (suspend (JSONObject) -> JSONObject)? = null
     /** 写入的结果要跨过随后自动重读详情的那一次 [run]，否则会被重读开头的清空抹掉。 */
     private var pendingNotice: String? = null
@@ -1158,10 +1324,11 @@ internal class FavoritesReadState(private val account: String) {
         job?.cancel()
         job = null
         reloadId = null
+        reloadListAfterWrite = false
         reloadCall = null
         pendingNotice = null
         pendingError = null
-        if (busy) notice = tr("已停止读取；尚未完成的响应不会应用。可重试当前页。")
+        if (busy) notice = "已停止读取；尚未完成的响应不会应用。可重试当前页。"
         busy = false; refreshing = false; loadingMore = false
     }
 
@@ -1187,7 +1354,7 @@ internal class FavoritesReadState(private val account: String) {
             catch (failure: Exception) {
                 if (token == requestToken) {
                     sessionReady = false
-                    error = failure.message ?: tr("收藏读取失败，请重试。")
+                    error = failure.message ?: "收藏读取失败，请重试。"
                     failedMode = mode
                 }
             }
@@ -1196,10 +1363,16 @@ internal class FavoritesReadState(private val account: String) {
                     busy = false; refreshing = false; loadingMore = false; job = null
                     // 写入（无论结果）之后都必须让用户看到服务端的真实状态：版本号、标签与删除标记。
                     val pendingId = reloadId
+                    val pendingList = reloadListAfterWrite
                     val pendingCall = reloadCall
                     reloadId = null
+                    reloadListAfterWrite = false
                     reloadCall = null
-                    if (pendingId != null && pendingCall != null) loadDetail(scope, pendingCall, pendingId)
+                    if (pendingId != null && pendingCall != null) {
+                        loadDetail(scope, pendingCall, pendingId)
+                    } else if (pendingList && pendingCall != null) {
+                        refresh(scope, pendingCall)
+                    }
                 }
             }
         }
@@ -1221,7 +1394,7 @@ internal class FavoritesReadState(private val account: String) {
             more = inventory.more
             blocked = inventory.blocked
             nextCursor = inventory.cursor
-            if (blocked) error = tr("续页已停止：游标未前进、重复或已达 500 页读取上限。可从头刷新。")
+            if (blocked) error = "续页已停止：游标未前进、重复或已达 500 页读取上限。可从头刷新。"
         }
     }
 
@@ -1244,7 +1417,7 @@ internal class FavoritesReadState(private val account: String) {
                 more = inventory.more
                 blocked = inventory.blocked
                 nextCursor = inventory.cursor
-                if (blocked) error = tr("续页已停止：游标未前进、重复或已达 500 页读取上限。可从头刷新。")
+                if (blocked) error = "续页已停止：游标未前进、重复或已达 500 页读取上限。可从头刷新。"
             } else {
                 // 保留旧游标与续页状态：已加载的尾部仍然可以继续滚动到达。
                 inventory.overlay(page.changes)
@@ -1316,17 +1489,17 @@ internal class FavoritesReadState(private val account: String) {
                 val reply = call(JSONObject().put("action", "cloud_favorite_write").put("account", account).put("command", command))
                 coroutineContext.ensureActive()
                 require(reply.optString("kind") == "cloud_favorite_write" && reply.optString("account") == account) {
-                    tr("收藏写入回执无效，请下拉刷新后核对。")
+                    "收藏写入回执无效，请下拉刷新后核对。"
                 }
                 val result = reply.getJSONObject("cloudFavoriteWrite")
                 require(result.isNull("deleteResults") && result.isNull("tagResults") && result.isNull("inlineSaveIssue"))
                 val outcome = result.getString("outcome")
                 require(outcome in listOf("accepted", "rejected", "not_submitted", "needs_review"))
                 val text = when (outcome) {
-                    "accepted" -> tr("云端已确认保存。")
-                    "rejected" -> tr("微信明确拒绝了本次修改，请刷新后核对。")
-                    "not_submitted" -> tr("已知尚未提交：内容未变化、版本已过期或已被删除，请刷新后重试。")
-                    else -> tr("结果待核对：请在微信检查，禁止重发此操作。")
+                    "accepted" -> "云端已确认保存。"
+                    "rejected" -> "微信明确拒绝了本次修改，请刷新后核对。"
+                    "not_submitted" -> "已知尚未提交：内容未变化、版本已过期或已被删除，请刷新后重试。"
+                    else -> "结果待核对：请在微信检查，禁止重发此操作。"
                 }
                 notice = text
                 pendingNotice = text
@@ -1335,7 +1508,47 @@ internal class FavoritesReadState(private val account: String) {
                 throw cancelled
             } catch (failure: Exception) {
                 // 回执不合法同样属于「结果未知」：记录原因并仍然重读，绝不自动重发。
-                pendingError = failure.message ?: tr("收藏写入失败，请刷新后核对。")
+                pendingError = failure.message ?: "收藏写入失败，请刷新后核对。"
+                throw failure
+            }
+        }
+    }
+
+    /** 列表级写入（如收藏网页链接 `save_link`、批量打标签 `add_tags_batch`），完成后自动刷新第一页。 */
+    fun mutateList(
+        scope: CoroutineScope,
+        command: JSONObject,
+        call: suspend (JSONObject) -> JSONObject,
+        onDone: (() -> Unit)? = null,
+    ) {
+        if (busy || !foreground) return
+        command.put("operation", UUID.randomUUID().toString().replace("-", ""))
+        reloadCall = call
+        reloadId = null
+        reloadListAfterWrite = true
+        run(scope, "refresh") {
+            try {
+                val reply = call(JSONObject().put("action", "cloud_favorite_write").put("account", account).put("command", command))
+                coroutineContext.ensureActive()
+                require(reply.optString("kind") == "cloud_favorite_write" && reply.optString("account") == account) {
+                    "收藏写入回执无效，请下拉刷新后核对。"
+                }
+                val result = reply.getJSONObject("cloudFavoriteWrite")
+                val outcome = result.getString("outcome")
+                require(outcome in listOf("accepted", "rejected", "not_submitted", "needs_review"))
+                val text = when (outcome) {
+                    "accepted" -> "云端已确认保存。"
+                    "rejected" -> "微信明确拒绝了本次操作，请刷新后核对。"
+                    "not_submitted" -> "已知尚未提交：目标可能已变化或版本已过期，请刷新后重试。"
+                    else -> "结果待核对：请在微信检查，禁止重发此操作。"
+                }
+                notice = text
+                pendingNotice = text
+                onDone?.invoke()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                pendingError = failure.message ?: "收藏写入失败，请刷新后核对。"
                 throw failure
             }
         }

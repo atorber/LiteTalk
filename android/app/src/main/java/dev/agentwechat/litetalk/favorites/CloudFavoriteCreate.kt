@@ -13,7 +13,6 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
-import dev.agentwechat.litetalk.i18n.tr
 
 internal interface FavoriteCreateJournal {
     fun read(): JSONObject?
@@ -30,62 +29,15 @@ internal class PreferencesFavoriteCreateJournal(context: Context, account: Strin
     }
     override fun write(value: JSONObject) {
         require(value.toString().toByteArray().size <= 64 * 1024)
-        check(prefs.edit().putString("journal", value.toString()).commit()) { tr("无法持久保存提交日志，已禁止提交。") }
+        check(prefs.edit().putString("journal", value.toString()).commit()) { "无法持久保存提交日志，已禁止提交。" }
     }
 }
 
 internal fun validFavoriteText(text: String): Boolean = text.isNotBlank() && text.toByteArray().size <= 8192 &&
     text.none { it.isISOControl() && it !in "\t\n\r" }
 
-/**
- * One explicit user save. [payload] is what goes on the wire: a cloud_favorite_write command
- * for text and links, and the whole favorite_notes::Request for notes.
- */
-internal sealed interface FavoriteDraft {
-    val kind: String
-    val fingerprint: String
-    fun problem(): String?
-    fun payload(account: String, operation: String): JSONObject
-}
-
-internal data class FavoriteTextDraft(val text: String) : FavoriteDraft {
-    override val kind = "save_text"
-    override val fingerprint: String get() = text
-    override fun problem(): String? = if (validFavoriteText(text)) null else tr("请输入 1–8192 字节的有效文字。")
-    override fun payload(account: String, operation: String): JSONObject =
-        JSONObject().put("kind", "save_text").put("operation", operation).put("text", text)
-}
-
-internal data class FavoriteLinkDraft(val title: String, val address: String) : FavoriteDraft {
-    override val kind = "save_link"
-    override val fingerprint: String get() = title.trim() + "\n" + address.trim()
-    override fun problem(): String? = FavoriteWrites.linkProblem(title, address)
-    override fun payload(account: String, operation: String): JSONObject =
-        JSONObject().put("kind", "save_link").put("operation", operation)
-            .put("title", title.trim()).put("address", address.trim())
-}
-
-/** A note keeps the media anchors it already had; new media is not attachable in this revision. */
-internal data class FavoriteNoteDraft(
-    val text: String,
-    val version: FavoriteNoteVersion?,
-    val keptAnchors: List<String> = emptyList(),
-) : FavoriteDraft {
-    override val kind = "note"
-    override val fingerprint: String get() =
-        (version?.revision ?: "new") + "\n" + text + "\n" + keptAnchors.joinToString(",")
-    override fun problem(): String? = FavoriteNoteRules.blocksProblem(FavoriteNoteRules.blocks(text, keptAnchors))
-    override fun payload(account: String, operation: String): JSONObject =
-        if (version == null) FavoriteNoteRequests.create(account, operation, FavoriteNoteRules.blocks(text, keptAnchors))
-        else FavoriteNoteRequests.edit(account, operation, version, FavoriteNoteRules.blocks(text, keptAnchors))
-}
-
-/**
- * A durable single-flight journal for every cloud favorite create (text, link, note).
- * Recovery and uncertainty never trigger a write request: a needs_review entry stays locked
- * until the user confirms the cloud state.
- */
-internal class FavoriteCreator(private val account: String, private val journal: FavoriteCreateJournal) {
+/** A durable single-flight journal. Recovery and uncertainty never trigger a write request. */
+internal class FavoriteTextCreator(private val account: String, private val journal: FavoriteCreateJournal) {
     var entry by mutableStateOf<JSONObject?>(null); private set
     var busy by mutableStateOf(false); private set
     var error by mutableStateOf<String?>(null); private set
@@ -98,49 +50,27 @@ internal class FavoriteCreator(private val account: String, private val journal:
 
     init {
         try {
-            entry = journal.read()?.also { validate(it) }
+            entry = journal.read()?.also {
+                require(it.getString("account") == account)
+                require(it.getString("operation").matches(Regex("[0-9a-f]{32}")))
+                require(it.getJSONObject("payload").getString("operation") == it.getString("operation"))
+                require(it.getJSONObject("payload").getString("kind") == "save_text")
+                require(validFavoriteText(it.getJSONObject("payload").getString("text")))
+                require(it.getString("phase") in listOf("prepared", "submitting", "needs_review", "accepted", "rejected", "not_submitted"))
+            }
             if (phase == "submitting") persist("needs_review")
         } catch (_: Exception) {
             failedJournal = true
-            error = tr("提交日志无法读取，已禁止再次保存以避免重复。")
+            error = "提交日志无法读取，已禁止再次保存以避免重复。"
         }
     }
 
-    private fun validate(entry: JSONObject) {
-        require(entry.getString("account") == account)
-        val operation = entry.getString("operation")
-        require(validFavoriteOperation(operation))
-        val payload = entry.getJSONObject("payload")
-        require(payload.getString("operation") == operation)
-        when (entry.getString("kind")) {
-            "save_text" -> {
-                require(payload.getString("kind") == "save_text")
-                require(validFavoriteText(payload.getString("text")))
-            }
-            "save_link" -> {
-                require(payload.getString("kind") == "save_link")
-                require(FavoriteWrites.linkProblem(payload.getString("title"), payload.getString("address")) == null)
-            }
-            "note" -> {
-                require(payload.getString("account") == account)
-                val plan = payload.getJSONObject("plan")
-                require(FavoriteNoteRules.blocksProblem(FavoriteNoteRequests.parseBlocks(plan.getJSONArray("blocks"))) == null)
-                when (plan.getString("kind")) {
-                    "create" -> require(!plan.has("version"))
-                    "edit" -> require(FavoriteNoteVersion.parse(plan.getJSONObject("version"))?.valid == true)
-                    else -> throw IllegalArgumentException(tr("未知笔记计划"))
-                }
-            }
-            else -> throw IllegalArgumentException(tr("未知收藏草稿类型"))
-        }
-        require(entry.getString("phase") in PHASES)
-    }
-
-    private fun persist(phase: String, receipt: FavoriteWriteReceipt? = null) {
+    private fun persist(phase: String, receipt: JSONObject? = null) {
         val next = JSONObject(requireNotNull(entry).toString()).put("phase", phase)
-        if (receipt != null) {
-            val retained = JSONObject().put("outcome", receipt.outcome)
-            receipt.id?.let { retained.put("id", it) }
+        receipt?.let {
+            val source = it.getJSONObject("cloudFavoriteWrite")
+            val retained = JSONObject().put("outcome", source.getString("outcome"))
+            if (!source.isNull("id")) retained.put("id", source.getLong("id"))
             next.put("receipt", retained)
         }
         journal.write(next)
@@ -157,62 +87,55 @@ internal class FavoriteCreator(private val account: String, private val journal:
         job?.cancel(); job = null
         if (busy) {
             try { persist("needs_review") }
-            catch (_: Exception) { failedJournal = true; error = tr("提交状态无法保存；请核对云端，禁止重复保存。") }
+            catch (_: Exception) { failedJournal = true; error = "提交状态无法保存；请核对云端，禁止重复保存。" }
         }
         busy = false
     }
 
-    fun submit(
-        scope: CoroutineScope,
-        draft: FavoriteDraft,
-        online: Boolean,
-        sessionReady: Boolean,
-        send: suspend (JSONObject) -> JSONObject?,
-        onAccepted: () -> Unit,
-    ) {
+    fun submit(scope: CoroutineScope, text: String, online: Boolean, sessionReady: Boolean,
+               call: suspend (JSONObject) -> JSONObject, onAccepted: () -> Unit) {
         if (!foreground || !online || !sessionReady || !canCreate) {
-            error = tr("当前无法保存：请保持前台、联网并先成功读取云端收藏；待核对操作不能重发。")
+            error = "当前无法保存：请保持前台、联网并先成功读取云端收藏；待核对操作不能重发。"
             return
         }
-        val problem = draft.problem()
-        if (problem != null) { error = problem; return }
-        if (phase in listOf("accepted", "rejected") && entry?.optString("fingerprint") == draft.fingerprint) {
-            error = tr("这份内容已有明确结果，不能重试原操作；请修改内容后再创建新收藏。")
+        if (!validFavoriteText(text)) { error = "请输入 1–8192 字节的有效文字。"; return }
+        if (phase in listOf("accepted", "rejected") && entry?.optJSONObject("payload")?.optString("text") == text) {
+            error = "此文字已有明确结果，不能重试原操作；请修改文字后再创建新收藏。"
             return
         }
         val requestEpoch = ++epoch
-        val body = try {
+        try {
             // Each explicit new attempt gets a new token; old uncertain attempts cannot reach here.
             val operation = UUID.randomUUID().toString().replace("-", "")
-            val payload = draft.payload(account, operation)
-            entry = JSONObject().put("account", account).put("operation", operation).put("kind", draft.kind)
-                .put("fingerprint", draft.fingerprint).put("payload", payload).put("phase", "prepared")
+            entry = JSONObject().put("account", account).put("operation", operation)
+                .put("payload", JSONObject().put("kind", "save_text").put("operation", operation).put("text", text))
+                .put("phase", "prepared")
             journal.write(requireNotNull(entry))
             persist("submitting") // Must reach durable storage before the host may send anything.
-            JSONObject(requireNotNull(entry).getJSONObject("payload").toString())
         } catch (_: Exception) {
-            failedJournal = true; error = tr("提交日志写入失败，未调用云端；请保留现场检查。"); return
+            failedJournal = true; error = "提交日志写入失败，未调用云端；请保留现场检查。"; return
         }
         busy = true; error = null
+        val command = JSONObject(requireNotNull(entry).getJSONObject("payload").toString())
         job = scope.launch {
             try {
-                val reply = send(body)
+                val reply = call(JSONObject().put("action", "cloud_favorite_write").put("account", account).put("command", command))
                 coroutineContext.ensureActive()
                 if (epoch != requestEpoch) return@launch
-                if (reply == null) { review(); return@launch }
-                val receipt = FavoriteWriteReceipt.parse(reply, account)
-                if (draft.kind != "note") {
-                    require(receipt.deleteResults.isEmpty() && receipt.tagResults.isEmpty())
-                    if (receipt.outcome == "accepted" || receipt.outcome == "not_submitted") {
-                        require(receipt.inlineSaveIssue == null && receipt.saveRejectionCode == null)
-                    }
-                    if (receipt.outcome == "accepted") require(receipt.id != null)
-                    if (receipt.outcome == "rejected" || receipt.outcome == "not_submitted") require(receipt.id == null)
+                require(reply.optString("kind") == "cloud_favorite_write" && reply.optString("account") == account)
+                val result = reply.getJSONObject("cloudFavoriteWrite")
+                require(result.isNull("deleteResults") && result.isNull("tagResults") && result.isNull("noteSaveIssue"))
+                val phase = result.getString("outcome")
+                require(phase in listOf("accepted", "rejected", "not_submitted", "needs_review"))
+                if (phase in listOf("accepted", "not_submitted")) {
+                    require(result.isNull("inlineSaveIssue") && result.isNull("saveRejectionCode"))
                 }
-                persist(receipt.outcome, receipt)
-                if (receipt.accepted) {
+                if (phase == "accepted") require(result.get("id").let { it is Number && it !is Double && it !is Float && it.toLong() in 1L..0xffff_ffffL })
+                if (phase in listOf("rejected", "not_submitted")) require(result.isNull("id"))
+                persist(phase, reply)
+                if (phase == "accepted") {
                     // Read refresh failure must never downgrade a confirmed write to uncertainty.
-                    try { onAccepted() } catch (_: Exception) { error = tr("保存已确认；列表刷新失败，请手动刷新。") }
+                    try { onAccepted() } catch (_: Exception) { error = "保存已确认；列表刷新失败，请手动刷新。" }
                 }
             } catch (cancelled: CancellationException) {
                 if (epoch == requestEpoch) review()
@@ -228,10 +151,6 @@ internal class FavoriteCreator(private val account: String, private val journal:
     private fun review() {
         try { persist("needs_review") }
         catch (_: Exception) { failedJournal = true }
-        error = tr("未取得可确认回执，请在云端核对；此操作禁止再次提交。")
-    }
-
-    private companion object {
-        val PHASES = listOf("prepared", "submitting", "needs_review", "accepted", "rejected", "not_submitted")
+        error = "未取得可确认回执，请在云端核对；此操作禁止再次提交。"
     }
 }

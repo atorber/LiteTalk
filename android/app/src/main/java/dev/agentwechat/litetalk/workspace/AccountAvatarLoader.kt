@@ -9,12 +9,12 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.setValue
 import dev.agentwechat.litetalk.pyui.PyAvatarLoader
+import dev.agentwechat.litetalk.security.sha256Hex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 private const val AVATAR_MAX_BYTES = 131_072
@@ -23,11 +23,6 @@ private const val AVATAR_MAX_AGE_MS = 7L * 24L * 3_600_000L // 7 天
 private const val AVATAR_UNAVAILABLE_COOLDOWN_MS = 15L * 60_000L // 15 分钟
 private const val AVATAR_TRANSIENT_COOLDOWN_MS = 15_000L // 15 秒
 private const val AVATAR_MEMORY_BUDGET_BYTES = 16 * 1024 * 1024 // 16 MiB
-
-private fun sha256Hex(value: String): String =
-    MessageDigest.getInstance("SHA-256")
-        .digest(value.toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
 
 private fun hasForbiddenAvatarChar(id: String): Boolean =
     id.any { it.isWhitespace() || it.isISOControl() || it == ':' || it == '/' || it == '\\' || it == '?' || it == '#' }

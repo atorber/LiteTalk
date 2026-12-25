@@ -1,7 +1,7 @@
 package dev.agentwechat.litetalk
 
 import android.app.Application
-import dev.agentwechat.litetalk.mediacache.MediaCacheAndroid
+import dev.agentwechat.litetalk.notifications.NotificationCenter
 import dev.agentwechat.litetalk.security.AndroidKeystoreVault
 
 /**
@@ -13,15 +13,6 @@ class LiteTalkApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         AndroidKeystoreVault.install(this)
-    }
-
-    override fun onLowMemory() {
-        super.onLowMemory()
-        MediaCacheAndroid.onLowMemory()
-    }
-
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        MediaCacheAndroid.onTrimMemory(level)
+        NotificationCenter.ensureChannels(this)
     }
 }

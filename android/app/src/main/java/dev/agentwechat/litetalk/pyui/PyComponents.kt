@@ -58,7 +58,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 通用 iOS 风格组件。
@@ -148,7 +147,7 @@ internal fun PyInlineTopBar(
             ) {
                 Icon(
                     imageVector = PyIcons.back,
-                    contentDescription = tr("返回"),
+                    contentDescription = "返回",
                     tint = colors.accent,
                     modifier = Modifier.size(19.dp),
                 )
@@ -286,7 +285,7 @@ internal fun PyUnreadBadge(
                 .size(8.dp)
                 .clip(CircleShape)
                 .background(colors.tertiaryText)
-                .semantics { contentDescription = tr("{0} 条未读（免打扰）", count) },
+                .semantics { contentDescription = "$count 条未读（免打扰）" },
         )
         return
     }
@@ -299,7 +298,7 @@ internal fun PyUnreadBadge(
             .clip(RoundedCornerShape(percent = 50))
             .background(colors.destructive)
             .padding(horizontal = 6.dp, vertical = 2.dp)
-            .semantics { contentDescription = tr("{0} 条未读", count) },
+            .semantics { contentDescription = "$count 条未读" },
     )
 }
 
@@ -490,7 +489,7 @@ internal fun PySearchField(
             ) {
                 Icon(
                     imageVector = PyIcons.close,
-                    contentDescription = tr("清除"),
+                    contentDescription = "清除",
                     tint = colors.secondaryText,
                     modifier = Modifier.size(16.dp),
                 )

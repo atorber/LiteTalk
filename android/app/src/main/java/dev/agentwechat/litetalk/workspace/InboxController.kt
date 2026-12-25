@@ -1,10 +1,10 @@
 package dev.agentwechat.litetalk.workspace
 
 import android.content.Context
-import android.Manifest
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.net.Uri
+import android.graphics.BitmapFactory
+import android.os.ParcelFileDescriptor
+import android.system.Os
 import android.util.Base64
 import android.util.Log
 import androidx.compose.runtime.getValue
@@ -13,43 +13,23 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.agentwechat.litetalk.chat.ChatRow
 import dev.agentwechat.litetalk.chat.ChatRequests
-import dev.agentwechat.litetalk.chat.ContactCardChoice
 import dev.agentwechat.litetalk.chat.QuoteTarget
 import dev.agentwechat.litetalk.chat.hasFileAttachment
 import dev.agentwechat.litetalk.chat.hasPreviewAttachment
 import dev.agentwechat.litetalk.chat.isCanonicalServerID
-import dev.agentwechat.litetalk.chat.isMemberIdentity
-import dev.agentwechat.litetalk.chat.isPrivateFileEnvelope
-import dev.agentwechat.litetalk.chat.ChatOutgoingMedia
-import dev.agentwechat.litetalk.chat.MediaReady
-import dev.agentwechat.litetalk.chat.MediaSendControl
-import dev.agentwechat.litetalk.chat.MediaSendRequests
 import dev.agentwechat.litetalk.chat.MediaViewerItems
-import dev.agentwechat.litetalk.composer.ComposerBatchResult
-import dev.agentwechat.litetalk.composer.ComposerSendPlan
-import dev.agentwechat.litetalk.composer.ComposerSendStep
-import dev.agentwechat.litetalk.composer.ComposerStepKind
-import dev.agentwechat.litetalk.composer.runComposerBatch
 import dev.agentwechat.litetalk.login.installationID
-import dev.agentwechat.litetalk.moments.MomentsMedia
-import dev.agentwechat.litetalk.moments.MomentsInteractionsController
-import dev.agentwechat.litetalk.moments.MomentsInteractionsHost
-import dev.agentwechat.litetalk.moments.MomentsMediaTransport
-import dev.agentwechat.litetalk.moments.MomentsPublish
+import dev.agentwechat.litetalk.native.CallNative
 import dev.agentwechat.litetalk.native.RustSession
 import dev.agentwechat.litetalk.native.XmNative
 import dev.agentwechat.litetalk.native.MediaReader
-import dev.agentwechat.litetalk.native.MomentsMediaReader
 import dev.agentwechat.litetalk.native.MediaNative
-import dev.agentwechat.litetalk.channels.ChannelsPlaybackReader
-import dev.agentwechat.litetalk.channels.ChannelsPlaybackTransport
 import dev.agentwechat.litetalk.native.MessageFileReader
-import dev.agentwechat.litetalk.native.FavoriteAssetReader
-import dev.agentwechat.litetalk.favorites.FavoriteAsset
-import dev.agentwechat.litetalk.favorites.FavoriteNoteRequests
+import dev.agentwechat.litetalk.storage.AccountMediaCache
 import dev.agentwechat.litetalk.storage.MessageStore
 import dev.agentwechat.litetalk.contacts.ContactDirectoryStore
-import dev.agentwechat.litetalk.contacts.ContactCategory
+import dev.agentwechat.litetalk.contacts.IncomingFriendItem
+import dev.agentwechat.litetalk.notifications.NotificationCenter
 import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.AutoDownloadPolicy
 import kotlinx.coroutines.*
@@ -57,53 +37,18 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.agentwechat.litetalk.chat.ChatMediaPreparer
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-import dev.agentwechat.litetalk.stickers.StickerHost
-import dev.agentwechat.litetalk.stickers.StickerLibrary
-import dev.agentwechat.litetalk.stickers.StickerLibraryReplies
-import dev.agentwechat.litetalk.stickers.StickerLibraryReply
-import dev.agentwechat.litetalk.stickers.StickerLibraryJournal
-import dev.agentwechat.litetalk.stickers.StickerMedia
-import dev.agentwechat.litetalk.stickers.PreferencesStickerJournal
-import dev.agentwechat.litetalk.calls.CallActionLedger
-import dev.agentwechat.litetalk.calls.CallController
-import dev.agentwechat.litetalk.calls.CallHost
-import dev.agentwechat.litetalk.calls.PreferencesCallActionJournal
-import dev.agentwechat.litetalk.payments.PaymentHost
-import dev.agentwechat.litetalk.payments.PaymentJournal
-import dev.agentwechat.litetalk.moments.MomentsInteractionsModel
-import dev.agentwechat.litetalk.moments.interactionSummary
-import dev.agentwechat.litetalk.notify.AlertDecision
-import dev.agentwechat.litetalk.notify.AlertEntry
-import dev.agentwechat.litetalk.notify.AlertKey
-import dev.agentwechat.litetalk.notify.AlertSkip
-import dev.agentwechat.litetalk.notify.MessageAlerts
-import dev.agentwechat.litetalk.notify.MessageNotifier
-import dev.agentwechat.litetalk.notify.ReceiveService
-import dev.agentwechat.litetalk.privatechat.PrivateConversationHost
-import dev.agentwechat.litetalk.privatechat.PrivateEnvelopeRow
-import dev.agentwechat.litetalk.privatechat.PrivateVault
-import dev.agentwechat.litetalk.privatechat.privateEnvelopeRows
-import dev.agentwechat.litetalk.i18n.tr
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 internal sealed interface AvatarWireOutcome {
     class Pixels(val bytes: ByteArray) : AvatarWireOutcome
     data object Unavailable : AvatarWireOutcome
     data object Transient : AvatarWireOutcome
-}
-/** 媒体提交结果：分组发送只在 ACCEPTED 时继续下一张（半组宁可停，也不猜）。 */
-internal enum class MediaSendOutcome {
-    ACCEPTED, REJECTED, NOT_SUBMITTED, NEEDS_REVIEW, SKIPPED, INVALID;
-
-    companion object {
-        fun forPhase(phase: String) = when (phase) {
-            "accepted" -> ACCEPTED
-            "rejected" -> REJECTED
-            "not_submitted" -> NOT_SUBMITTED
-            else -> NEEDS_REVIEW
-        }
-    }
 }
 
 internal sealed interface InboxState {
@@ -133,6 +78,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     private val app = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val store = MessageStore(app, saved.account)
+    private val mediaCache = AccountMediaCache(app, saved.account)
     private val wire = Mutex()
     private val avatarSerial = Mutex()
     private val priorityCalls = AtomicInteger(0)
@@ -158,10 +104,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     private var messagesRevision = 0L
     var state: InboxState by mutableStateOf(InboxState.Idle)
         private set
-    /** The saved account this controller belongs to. */
-    val account: String get() = saved.account
-    /** True while a foreground session can carry account-level requests (logout, forget). */
-    val liveSession: Boolean get() = foreground && state is InboxState.Connected && nativeGeneration != 0L
     var threads: List<Conversation> by mutableStateOf(emptyList())
         private set
     var selectedThread: String? by mutableStateOf(null)
@@ -172,80 +114,24 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         private set
     var sending by mutableStateOf(false)
         private set
-
-    /** 媒体发送独立于文字发送的忙碌位：附件大文件耗时，不该锁住文字通道。 */
-    var mediaSending by mutableStateOf(false)
-        private set
-    /** 界面是否可见；不可见时（后台收信开启）新消息改发系统通知。随可见的壳层一起创建，默认可见。 */
-    var appVisible by mutableStateOf(true)
-        private set
-    // 本轮接收（自 restore 起）可提醒的入站行：追平后才判定一次，判过的键不再提醒。
-    private val alertCandidates = ArrayList<AlertEntry>()
-    private val alertedKeys = HashSet<AlertKey>()
-    private var alertStartMillis = 0L
-    private var lastMomentsSyncMillis = 0L
-    private var interactionsRef: MomentsInteractionsController? = null
-
-    /** 当前会话处于私密模式（本机标记）时为 true；私密会话页替代普通聊天页，信封只能在那里解密。 */
-    var privateMode by mutableStateOf(false)
-        private set
     var canSend by mutableStateOf(false)
         private set
     var notice: String? by mutableStateOf(null)
         private set
-
-    /** 通话台账（每账号一份 SharedPreferences）：提交前预约，回执不明一律记未确认。 */
-    private val callLedger: CallActionLedger by lazy {
-        CallActionLedger(PreferencesCallActionJournal(app, saved.account))
-    }
-    private var callControllerRef: CallController? = null
-
-    /** 通话控制器：首个读取它的界面创建，pause/dispose 时释放音频端口与在途轮询。 */
-    internal val callController: CallController
-        get() = callControllerRef ?: CallController(
-            host = object : CallHost {
-                override val account: String get() = saved.account
-                override val connected: Boolean
-                    get() = foreground && state is InboxState.Connected && nativeGeneration != 0L
-                override val recordPermissionGranted: Boolean
-                    get() = app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                        PackageManager.PERMISSION_GRANTED
-
-                override suspend fun call(input: JSONObject): JSONObject? = runCatching {
-                    featureCall(input)
-                }.getOrElse { failure ->
-                    if (failure is CancellationException) throw failure
-                    null
-                }
-
-                override suspend fun takeAudio(id: String): Long = runCatching {
-                    withNativeLease { session, lease -> session.takeCallAudio(lease, id) }
-                }.getOrElse { failure ->
-                    if (failure is CancellationException) throw failure
-                    0L
-                } ?: 0L
-
-                override suspend fun takeVideo(id: String): Long = runCatching {
-                    withNativeLease { session, lease -> session.takeCallVideo(lease, id) }
-                }.getOrElse { failure ->
-                    if (failure is CancellationException) throw failure
-                    0L
-                } ?: 0L
-            },
-            ledger = callLedger,
-            scope = scope,
-            audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager,
-            appContext = app.applicationContext,
-        ).also {
-            callControllerRef = it
-            it.acknowledgeInterrupted()
-        }
     /** 各会话未发送草稿快照（供会话列表展示 `[草稿]` 前缀）。 */
     var draftPreviews: Map<String, String> by mutableStateOf(emptyMap())
         private set
     /** 当前会话内群成员发送者 ID → 缓存显示名称映射（无网络请求）。 */
     var senderNames: Map<String, String> by mutableStateOf(emptyMap())
         private set
+    /** 待处理的入站好友申请（从 SQLite `friend_requests` 投影）。 */
+    var incomingFriends: List<IncomingFriendItem> by mutableStateOf(emptyList())
+        private set
+    /** 对方正在输入中的会话 ID -> 到期时间戳（ms，默认 10s TTL）。 */
+    var remoteTypingUntil: Map<String, Long> by mutableStateOf(emptyMap())
+        private set
+    /** 同步页发现 `callEvents` 时的回调（由 WorkspaceShell 绑定到 CallController）。 */
+    var onCallEvents: ((JSONArray) -> Unit)? = null
     /** 分类筛选（空 = 全部）；持久化在 [WorkspacePreferences]，只过滤显示，不改任何数据。 */
     var filter by mutableStateOf(emptySet<ConversationCategory>())
         private set
@@ -263,6 +149,8 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         private set
     private val workspacePreferences = WorkspacePreferences(app, saved.account)
     private val preferenceEntries = mutableStateMapOf<String, ThreadPreferenceEntry>()
+    private var hiddenThreads: Set<String> = emptySet()
+    private var manualUnreadThreads: Set<String> = emptySet()
     // open_thread_preferences 会占用服务端唯一的 proof 槽（thread_preferences.rs:162-215），
     // 所以「open → edit」必须整体串行，读取偏好也要排在它后面。
     private val preferenceWire = Mutex()
@@ -285,6 +173,8 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     init {
         preferenceEntries.putAll(workspacePreferences.readPreferences())
         filter = workspacePreferences.readFilter()
+        hiddenThreads = workspacePreferences.readHiddenThreads()
+        manualUnreadThreads = workspacePreferences.readManualUnread()
         persistenceScope.launch {
             try {
                 for (signal in draftWrites) persistDraftSnapshots()
@@ -319,7 +209,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 // Keep this thread pending for the next edit/wakeup or the final drain.
                 // A failed thread must not terminate persistence for the other chats.
                 withContext(Dispatchers.Main.immediate) {
-                    if (!disposed) notice = tr("草稿暂未保存到本机，请保留当前输入；后续编辑时会重试。")
+                    if (!disposed) notice = "草稿暂未保存到本机，请保留当前输入；后续编辑时会重试。"
                 }
             }
         }
@@ -331,29 +221,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (!value) pause() else restore()
     }
 
-    /**
-     * 界面可见性，独立于前后台，返回此刻是否保持前台同步。后台收信开启且已连接时，界面不可见
-     * 就请求前台服务并保持同步，新消息改发系统通知；回到界面时停掉服务，恢复应用内提醒。
-     * 用户在常驻通知上停止过之后，这次离开界面不再自动重启；回到界面即解除。
-     */
-    fun onAppVisibilityChanged(value: Boolean): Boolean {
-        if (disposed) return false
-        appVisible = value
-        if (value) {
-            ReceiveService.resumeStopped()
-            ReceiveService.stop(app)
-        }
-        val keep = !value && wantsBackgroundReceive()
-        if (keep) ReceiveService.start(app, saved.account)
-        val active = value || keep || ReceiveService.running
-        setForeground(active)
-        return active
-    }
-
-    private fun wantsBackgroundReceive(): Boolean =
-        AppPreferences(app).backgroundReceive(saved.account) && MessageNotifier.allowed(app) &&
-            !ReceiveService.stoppedByUser && state is InboxState.Connected
-
     fun restore() {
         val keepList = keepListOnFailure
         keepListOnFailure = false
@@ -362,28 +229,11 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (operation?.isActive == true) return
         retire()
         val ticket = generation
-        alertCandidates.clear()
-        alertedKeys.clear()
-        alertStartMillis = System.currentTimeMillis()
         state = InboxState.Restoring(saved.account)
         operation = scope.launch {
             var session: RustSession? = null
             try {
                 publishLocal()
-                // A logout record (settled or not) is a durable local sign-out: the
-                // enrollment only comes back after the QR flow re-approves this account.
-                val journal = withContext(Dispatchers.IO) {
-                    runCatching { AccountLogoutJournal.open(app, saved.account).load() }
-                }
-                val blocked = journal.getOrNull()
-                if (blocked != null || journal.isFailure) {
-                    state = InboxState.Failed(
-                        saved.account,
-                        (blocked?.title ?: tr("本机退出记录无法读取。")) + tr(" 请重新扫码确认本机授权后再连接。"),
-                        false,
-                    )
-                    return@launch
-                }
                 val installation = withContext(Dispatchers.IO) { installationID(app) }
                 session = RustSession.reopen(saved.profile, saved.vault, installation)
                 ensureActive()
@@ -395,56 +245,135 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 nativeGeneration = session.setForeground(true)
                 check(nativeGeneration != 0L) { "Foreground permission unavailable" }
                 connectionLease++
+                // 启动前台长连推送通道（失败时静默降级为短连接 foreground_sync / sync 轮询）。
+                var pushStarted = runCatching {
+                    val pushReply = wire.withLock {
+                        session.call(
+                            request("start_push")
+                                .put("generation", nativeGeneration)
+                                .put("cursor", cursor),
+                            15_000,
+                        )
+                    }
+                    pushReply.optString("kind") != "error"
+                }.getOrDefault(false)
+                var useForegroundSync = true
+                var lastHeartbeatAt = System.currentTimeMillis()
                 var transport: String? = null
                 while (isActive && foreground && generation == ticket) {
                     var more = true
                     var pages = 0
                     while (more && pages++ < 50) {
-                        var callEvents: JSONArray? = null
+                        var syncedIncoming: JSONArray? = null
+                        var syncedCallEvents: JSONArray? = null
+                        var hadPriorCursor = false
                         wire.withLock {
                             val before = withContext(Dispatchers.IO) { store.cursor() }
-                            val reply = checked(session, request("sync").put("cursor", before), 30_000)
+                            hadPriorCursor = before.length() > 0
+                            val reply = if (useForegroundSync) {
+                                val fgReply = session.call(
+                                    request("foreground_sync")
+                                        .put("generation", nativeGeneration)
+                                        .put("cursor", before)
+                                        .put("recover_short", false),
+                                    30_000,
+                                )
+                                if (fgReply.optString("kind") == "error" &&
+                                    fgReply.optString("error") in setOf("invalid_state", "invalid_request")
+                                ) {
+                                    useForegroundSync = false
+                                    checked(session, request("sync").put("cursor", before), 30_000)
+                                } else if (fgReply.optString("kind") == "error") {
+                                    // Reuse checked error classification
+                                    checked(session, request("sync").put("cursor", before), 30_000)
+                                } else {
+                                    fgReply
+                                }
+                            } else {
+                                checked(session, request("sync").put("cursor", before), 30_000)
+                            }
                             require(reply.optString("kind") == "page")
                             val page = reply.getJSONObject("page")
                             withContext(Dispatchers.IO) { store.applyPage(page, before) }
-                            collectAlertCandidates(page)
-                            callEvents = page.optJSONArray("callEvents")
+                            if (hadPriorCursor) {
+                                syncedIncoming = page.optJSONArray("messages")
+                                syncedCallEvents = page.optJSONArray("callEvents")
+                            }
                             transport = reply.optString("syncTransport").ifEmpty { null }
                             more = page.optBoolean("hasMore")
                         }
                         ensureActive()
                         if (generation != ticket) return@launch
-                        // 来电横幅只在页面游标提交之后才对界面可见（与 iOS 同一顺序）。
-                        callEvents?.let { callController.applyCallEvents(it) }
                         state = InboxState.Connected(saved.account, threads, more, transport)
                         publishLocal()
-                        if (!more) {
-                            // 追平后才提醒（与 iOS 相同）：仍在追历史消息时这一批静默。
-                            deliverAlerts()
-                            syncMomentsInBackground()
+                        syncedIncoming?.let { rows ->
+                            unhideThreadsForIncoming(rows)
+                            clearRemoteTypingForIncoming(rows)
+                            notifySyncedIncomingMessages(rows)
+                        }
+                        syncedCallEvents?.takeIf { it.length() > 0 }?.let { events ->
+                            onCallEvents?.invoke(events)
                         }
                         if (!preferencesLoaded) {
                             preferencesLoaded = true
                             loadThreadPreferences(onlyUnknown = false)
                         }
                     }
+                    pollRemoteTyping()
                     if (more) {
-                        notice = tr("仍有消息待同步，正在继续追平…")
+                        notice = "仍有消息待同步，正在继续追平…"
                         delay(250)
                     } else {
                         state = InboxState.Connected(saved.account, threads, false, transport)
                         val pulled = refreshRequested
                         refreshRequested = false
                         refreshing = false
-                        // 进入列表时一轮、下拉刷新后再一轮；同一轮恢复的静默同步
-                        // （约每 3 秒一次）不重复批量，避免重试风暴。
                         loadDirectoryMetadata(force = pulled)
                         if (pulled) loadThreadPreferences(onlyUnknown = true)
-                        // 界面可见时约 3 秒一轮；后台收信时放慢到 15 秒，靠前台服务与唤醒锁持续运行。
-                        val interval = if (appVisible) SYNC_INTERVAL_MS else BACKGROUND_SYNC_INTERVAL_MS
-                        if (withTimeoutOrNull(interval) { refreshRequests.receive() } != null) {
+                        // 事件驱动等待：长连推送就绪时 400ms 检查推送事件 + 25s 前台心跳；否则按 SYNC_INTERVAL_MS 兜底追平。
+                        val waitCapMs = if (pushStarted) PUSH_IDLE_SYNC_MS else SYNC_INTERVAL_MS
+                        val deadline = System.currentTimeMillis() + waitCapMs
+                        var wokeByRefresh = false
+                        var wokeByPush = false
+                        while (isActive && foreground && generation == ticket) {
+                            val remaining = deadline - System.currentTimeMillis()
+                            if (remaining <= 0L) break
+                            val slice = remaining.coerceAtMost(PUSH_POLL_SLICE_MS)
+                            if (withTimeoutOrNull(slice) { refreshRequests.receive() } != null) {
+                                wokeByRefresh = true
+                                break
+                            }
+                            if (pushStarted) {
+                                val events = runCatching { session.takePushEvents(nativeGeneration) }.getOrDefault(0L)
+                                if (events != 0L) {
+                                    runCatching { session.drainPush() }
+                                    wokeByPush = true
+                                    break
+                                }
+                                val now = System.currentTimeMillis()
+                                if (now - lastHeartbeatAt >= FOREGROUND_HEARTBEAT_MS) {
+                                    lastHeartbeatAt = now
+                                    val hbOk = runCatching {
+                                        wire.withLock {
+                                            val cur = withContext(Dispatchers.IO) { store.cursor() }
+                                            val hb = session.call(
+                                                request("foreground_heartbeat")
+                                                    .put("generation", nativeGeneration)
+                                                    .put("cursor", cur),
+                                                15_000,
+                                            )
+                                            hb.optString("kind") != "error"
+                                        }
+                                    }.getOrDefault(false)
+                                    if (!hbOk) pushStarted = false
+                                }
+                            }
+                        }
+                        if (wokeByRefresh) {
                             refreshing = true
                             refreshRequested = true
+                        } else if (wokeByPush) {
+                            pollRemoteTyping()
                         }
                     }
                 }
@@ -454,7 +383,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 if (generation == ticket) {
                     canSend = false
                     refreshing = false
-                    ReceiveService.stop(app)
                     val text = failureText(failure)
                     if (keepList && threads.isNotEmpty()) {
                         // 下拉刷新失败：保留旧列表，只给出可重试的错误行。
@@ -527,7 +455,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         try {
             preferenceWire.withLock {
                 val snapshot = readThreadPreference(attempt.thread)
-                    ?: throw InboxFailure(tr("读取会话偏好失败，请稍后重试。"), true)
+                    ?: throw InboxFailure("读取会话偏好失败，请稍后重试。", true)
                 confirmed = base.withSnapshot(snapshot)
                 if (!confirmed.supports(attempt.kind)) {
                     preferenceNotice = UNSUPPORTED_NOTICE
@@ -540,7 +468,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 )
                 val reply = featureCall(request("edit_thread_preference").put("intent", bound.toIntent(saved.account)))
                 val outcome = parseThreadPreferenceOutcome(reply)
-                    ?: throw InboxFailure(tr("修改结果无法识别，请勿重复操作。"), false)
+                    ?: throw InboxFailure("修改结果无法识别，请勿重复操作。", false)
                 val settlement = settleThreadPreference(confirmed, bound, outcome)
                 confirmed = settlement.entry
                 preferenceNotice = settlement.notice
@@ -614,17 +542,109 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (targets.isEmpty()) return
         directoryLoad = scope.launch {
             try {
+                // 优先用 conversation_contacts 补齐当前会话列表里商业号（gh_）的资料与偏好。
+                // Rust `valid_conversation_peers` 只接受 1..=2 个 business_candidate，不能把整张
+                // 会话表一次发过去（会得到 invalid_page）。任何一批失败就停止，保持现状。
+                for (batch in DirectoryNamePeers.conversationContactBatches(targets, saved.account)) {
+                    val ccReply = runCatching {
+                        featureCall(request("conversation_contacts").put("peers", JSONArray(batch)))
+                    }.getOrNull() ?: break
+                    val ccRows = ccReply.optJSONArray("conversationContacts") ?: break
+                    if (ccRows.length() > 0) {
+                        val profiles = buildList {
+                            for (i in 0 until ccRows.length()) {
+                                val obj = ccRows.optJSONObject(i) ?: continue
+                                if (obj.optString("id").isNotBlank() && obj.optString("displayName").isNotBlank()) {
+                                    add(obj)
+                                }
+                            }
+                        }
+                        if (profiles.isNotEmpty()) mergeDirectoryProfiles(profiles)
+                    }
+                }
                 loadDirectoryBatches(
                     threads = targets,
                     own = saved.account,
                     call = { peers -> featureCall(request("directory_names").put("peers", JSONArray(peers))) },
                     merge = { profiles -> mergeDirectoryProfiles(profiles) },
                 )
+                // 增量同步联系人变更 (contact_changes + contact_change_lookup)
+                syncContactChanges()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 // 一批失败即停：列表保持现状，不重试。
             }
+        }
+    }
+
+    /**
+     * 增量联系人同步（`contact_changes` + `contact_change_lookup`）：
+     * 持久化 `contact_cursor`，把新增或变更的联系人资料合并进 `ContactDirectoryStore`。
+     */
+    suspend fun syncContactChanges(continuation: Boolean = false) {
+        if (disposed || !foreground || state !is InboxState.Connected) return
+        val storedCursor = workspacePreferences.readContactCursor()
+        val msgCursor = withContext(Dispatchers.IO) { store.cursor() }
+        val msgCursorArr = JSONArray().apply { for (index in 0 until msgCursor.length()) put(msgCursor.optInt(index) and 0xFF) }
+        val reply = runCatching {
+            featureCall(
+                request("contact_changes")
+                    .put("contact_cursor", storedCursor)
+                    .put("message_cursor", msgCursorArr)
+                    .put("continuation", continuation),
+            )
+        }.getOrNull() ?: return
+        if (reply.optString("kind") != "contact_changes") return
+        val changes = reply.optJSONObject("contactChanges")
+            ?: reply.optJSONObject("changes")
+            ?: reply
+        val nextCursor = changes.optString("contactCursor")
+            .ifBlank { changes.optString("contact_cursor") }
+            .ifBlank { changes.optString("cursor") }
+        if (nextCursor.isNotBlank() && nextCursor != storedCursor) {
+            workspacePreferences.writeContactCursor(nextCursor)
+        }
+        val changedPeers = linkedSetOf<String>()
+        val directProfiles = mutableListOf<JSONObject>()
+        val updatedArr = changes.optJSONArray("updated")
+            ?: changes.optJSONArray("contacts")
+            ?: changes.optJSONArray("profiles")
+            ?: JSONArray()
+        for (i in 0 until updatedArr.length()) {
+            val item = updatedArr.opt(i)
+            when (item) {
+                is JSONObject -> {
+                    val id = item.optString("id").ifBlank { item.optString("peer") }
+                    if (id.isNotBlank() && item.optString("displayName").isNotBlank()) {
+                        directProfiles.add(item)
+                    } else if (id.isNotBlank()) {
+                        changedPeers.add(id)
+                    }
+                }
+                is String -> if (item.isNotBlank()) changedPeers.add(item)
+            }
+        }
+        val peersArr = changes.optJSONArray("peers") ?: changes.optJSONArray("changedPeers")
+        if (peersArr != null) {
+            for (i in 0 until peersArr.length()) {
+                val p = peersArr.optString(i)
+                if (p.isNotBlank()) changedPeers.add(p)
+            }
+        }
+        for (peer in changedPeers.take(24)) {
+            val obs = runCatching {
+                featureCall(request("contact_change_lookup").put("peer", peer))
+            }.getOrNull() ?: continue
+            val prof = obs.optJSONObject("contact")
+                ?: obs.optJSONObject("observation")?.optJSONObject("contact")
+                ?: obs.optJSONObject("profile")
+            if (prof != null && prof.optString("id").isNotBlank() && prof.optString("displayName").isNotBlank()) {
+                directProfiles.add(prof)
+            }
+        }
+        if (directProfiles.isNotEmpty()) {
+            mergeDirectoryProfiles(directProfiles)
         }
     }
 
@@ -640,10 +660,55 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         republishVisible()
     }
 
-    /** 置顶优先（组内稳定）+ 分类筛选；只影响显示，不改任何本机或服务端数据。 */
+    /** 隐藏会话（仅本机不显示，不删消息；收到新消息时自动重新出现）。 */
+    fun hideThread(threadId: String) {
+        if (disposed || threadId.isBlank()) return
+        if (threadId !in hiddenThreads) {
+            hiddenThreads = hiddenThreads + threadId
+            workspacePreferences.writeHiddenThreads(hiddenThreads)
+            if (selectedThread == threadId) closeThread()
+            republishVisible()
+        }
+    }
+
+    /** 本机标为未读（角标至少显示 1，打开会话或标为已读时清除）。 */
+    fun markThreadUnread(threadId: String) {
+        if (disposed || threadId.isBlank()) return
+        if (threadId !in manualUnreadThreads) {
+            manualUnreadThreads = manualUnreadThreads + threadId
+            workspacePreferences.writeManualUnread(manualUnreadThreads)
+            scope.launch { publishLocal() }
+        }
+    }
+
+    private fun clearManualUnread(threadIds: Collection<String>) {
+        if (manualUnreadThreads.isEmpty() || threadIds.isEmpty()) return
+        val remaining = manualUnreadThreads - threadIds.toSet()
+        if (remaining.size != manualUnreadThreads.size) {
+            manualUnreadThreads = remaining
+            workspacePreferences.writeManualUnread(manualUnreadThreads)
+        }
+    }
+
+    private fun unhideThreadsForIncoming(rows: JSONArray) {
+        if (hiddenThreads.isEmpty()) return
+        val incomingThreads = mutableSetOf<String>()
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            val tid = row.optString("threadID")
+            if (tid.isNotBlank() && tid in hiddenThreads) incomingThreads += tid
+        }
+        if (incomingThreads.isNotEmpty()) {
+            hiddenThreads = hiddenThreads - incomingThreads
+            workspacePreferences.writeHiddenThreads(hiddenThreads)
+            republishVisible()
+        }
+    }
+
+    /** 置顶优先（组内稳定）+ 隐藏过滤 + 分类筛选；只影响显示，不改任何本机或服务端数据。 */
     private fun republishVisible() {
         val pinned = preferenceEntries.filterValues { it.effectivePinned }.keys
-        visibleThreads = orderThreads(threads, pinned)
+        visibleThreads = orderThreads(threads.filterNot { it.id in hiddenThreads }, pinned)
             .filteredBy(filter) { conversationCategory(it.id, businessKinds[it.id]) }
     }
 
@@ -658,7 +723,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
 
     fun openThread(id: String, target: String? = null) {
         val selection = ++selectionRevision
-        MessageNotifier.cancelMessage(app, id)
         prefetchJob?.cancel(); prefetchJob = null
         scope.launch {
             if (!withContext(Dispatchers.IO) { store.canMessage(id) } && threads.none { it.id == id }) return@launch
@@ -672,6 +736,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             draft = draftCache[id] ?: savedDraft
             selectedThread = id
             notice = null
+            clearManualUnread(listOf(id))
             if (target != null) {
                 val found = withContext(Dispatchers.IO) {
                     var before: MessageStore.MessagePosition? = null
@@ -696,7 +761,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                     hasOlder = withContext(Dispatchers.IO) { store.messages(id, found, 1).rows.isNotEmpty() }
                     if (selection != selectionRevision) return@launch
                     targetMessageID = target
-                } else notice = tr("目标消息已不在本机，或超出最近 1000 条定位范围。")
+                } else notice = "目标消息已不在本机，或超出最近 1000 条定位范围。"
             }
             publishLocal()
             if (selection == selectionRevision && selectedThread == id) {
@@ -720,9 +785,9 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             } ?: return@launch
             if (selection != selectionRevision || selectedThread != thread) return@launch
             if (entry.phase !in setOf("not_submitted", "rejected")) return@launch
-            if (draft.isNotEmpty()) { notice = tr("请先保存或清空当前草稿，再恢复这条文字。"); return@launch }
+            if (draft.isNotEmpty()) { notice = "请先保存或清空当前草稿，再恢复这条文字。"; return@launch }
             updateDraft(entry.payload.optString("body"))
-            notice = tr("文字已恢复为草稿；发送前请确认接收方和内容。")
+            notice = "文字已恢复为草稿；发送前请确认接收方和内容。"
         }
     }
     fun loadOlder() {
@@ -748,9 +813,14 @@ internal class InboxController(context: Context, private val saved: SavedAccount
      */
     fun markThreadRead(threadId: String) {
         if (disposed) return
-        val thread = threads.firstOrNull { it.id == threadId } ?: return
-        val cutoff = if (thread.timestamp >= 10_000_000_000L) thread.timestamp / 1_000L else thread.timestamp
-        if (cutoff !in 1L..0xffff_ffffL) return
+        val wasManualUnread = threadId in manualUnreadThreads
+        if (wasManualUnread) clearManualUnread(listOf(threadId))
+        val thread = threads.firstOrNull { it.id == threadId }
+        val cutoff = thread?.let { if (it.timestamp >= 10_000_000_000L) it.timestamp / 1_000L else it.timestamp } ?: 0L
+        if (cutoff !in 1L..0xffff_ffffL) {
+            if (wasManualUnread) scope.launch { publishLocal() }
+            return
+        }
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { store.markRead(threadId, cutoff) }
@@ -790,16 +860,20 @@ internal class InboxController(context: Context, private val saved: SavedAccount
      */
     fun markAllVisibleRead() {
         if (disposed) return
+        val manualCleared = visibleThreads.map { it.id }.filter { it in manualUnreadThreads }
+        if (manualCleared.isNotEmpty()) clearManualUnread(manualCleared)
         val targets = visibleThreads.mapNotNull { thread ->
             if (thread.unreadCount <= 0) return@mapNotNull null
             val cutoff = if (thread.timestamp >= 10_000_000_000L) thread.timestamp / 1_000L else thread.timestamp
             if (cutoff in 1L..0xffff_ffffL) thread.id to cutoff else null
         }
-        if (targets.isEmpty()) return
+        if (targets.isEmpty() && manualCleared.isEmpty()) return
         scope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    targets.forEach { (id, cutoff) -> store.markRead(id, cutoff) }
+                if (targets.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        targets.forEach { (id, cutoff) -> store.markRead(id, cutoff) }
+                    }
                 }
                 publishLocal()
             } catch (cancelled: CancellationException) {
@@ -838,16 +912,16 @@ internal class InboxController(context: Context, private val saved: SavedAccount
      */
     suspend fun featureCall(input: JSONObject): JSONObject {
         val ticket = generation
-        val session = owner ?: error(tr("连接尚未就绪"))
+        val session = owner ?: error("连接尚未就绪")
         val lease = nativeGeneration
-        check(foreground && state is InboxState.Connected && lease != 0L) { tr("连接尚未就绪") }
+        check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
         priorityCalls.incrementAndGet()
         return try {
             wire.withLock {
-                check(ticket == generation && foreground && owner === session) { tr("连接已切换") }
+                check(ticket == generation && foreground && owner === session) { "连接已切换" }
                 val bound = bindFeatureRequest(input, saved.account, lease)
                 val reply = checked(session, bound, 30_000)
-                check(ticket == generation && foreground && owner === session) { tr("连接已切换") }
+                check(ticket == generation && foreground && owner === session) { "连接已切换" }
                 if (input.optString("action") == "directory" && reply.optString("kind") == "directory") {
                     val ids = reply.getJSONObject("directory").getJSONArray("identities")
                     val peers = List(ids.length()) { ids.getString(it) }
@@ -860,362 +934,598 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         }
     }
 
-    /**
-     * Account-level logout on the live session. Rust bounds the exchange at 35 s and
-     * then shuts the session down, so this waits longer than a normal feature call;
-     * the journal must already hold the `submitting` intent before this is invoked.
-     */
-    suspend fun logoutCall(input: JSONObject): JSONObject {
+    /** Large-payload forwarded call for MiniProgram assets and JSAPI bridge. */
+    suspend fun featureCallForwarded(input: JSONObject): JSONObject {
         val ticket = generation
-        val session = owner ?: error(tr("连接尚未就绪"))
+        val session = owner ?: error("连接尚未就绪")
         val lease = nativeGeneration
-        check(foreground && state is InboxState.Connected && lease != 0L) { tr("连接尚未就绪") }
-        return try {
-            wire.withLock {
-                check(ticket == generation && foreground && owner === session) { tr("连接已切换") }
-                checked(session, bindFeatureRequest(input, saved.account, lease), 50_000)
-            }
-        } finally {
-            // The host closes the session after a logout; nothing else may reuse it.
-            if (owner === session) retire()
-        }
+        check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
+        val bound = bindFeatureRequest(input, saved.account, lease)
+        return session.callForwarded(bound)
     }
 
-    /**
-    * Native-only submissions (media sends, Moments publish) bypass [featureCall]: they carry
-    * their own control JSON, so they need the live session plus the foreground lease instead.
-    *
-    * Returns null when there is no foreground connection or it changed while waiting for the
-    * wire; callers must treat null as "not submitted" and never retry blindly. [block] runs
-    * while the wire is held, so it must not call back into [featureCall] or this function.
-    */
-    internal suspend fun <T> withNativeLease(block: suspend (RustSession, Long) -> T): T? {
-        if (disposed) return null
-        val ticket = generation
+    internal suspend fun takeCallAudio(callId: String): CallNative.AudioPort? {
         val session = owner ?: return null
         val lease = nativeGeneration
-        if (!foreground || lease == 0L || state !is InboxState.Connected) return null
+        if (lease == 0L) return null
+        return session.takeCallAudio(lease, callId)
+    }
+
+    internal suspend fun takeCallVideo(callId: String): CallNative.VideoPort? {
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (lease == 0L) return null
+        return session.takeCallVideo(lease, callId)
+    }
+
+    internal suspend fun takeConferenceVideo(callId: String): CallNative.ConferenceVideoGrid? {
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (lease == 0L) return null
+        return session.takeConferenceVideo(lease, callId)
+    }
+
+    internal fun suspendForCallPip(callId: String): Boolean {
+        val session = owner ?: return false
+        val lease = nativeGeneration
+        if (lease == 0L) return false
+        return session.suspendForCallPip(lease, callId)
+    }
+
+    internal suspend fun takeMiniProgram(sessionId: String): CallNative.MiniProgramPackageHandle? {
+        val session = owner ?: return null
+        return session.takeMiniProgram(sessionId)
+    }
+
+    internal suspend fun restoreMiniProgram(pkg: CallNative.MiniProgramPackageHandle): Int {
+        val session = owner ?: return 0
+        val lease = nativeGeneration
+        if (lease == 0L) return 0
+        return session.restoreMiniProgram(lease, pkg)
+    }
+
+    /** Send a rich web-share card (e.g. from PiliPlus video detail) into a WeChat thread. */
+    suspend fun sendShareCard(
+        threadId: String,
+        title: String,
+        description: String,
+        url: String,
+    ): Boolean {
+        val cleanTitle = title.trim().take(200)
+        val cleanUrl = url.trim()
+        if (threadId.isBlank() || cleanTitle.isEmpty() || cleanUrl.isEmpty()) return false
+        val nowSec = (System.currentTimeMillis() / 1000L).coerceAtLeast(1L)
+        val clientId = (System.nanoTime() and 0x7FFF_FFFFL).toInt().coerceAtLeast(1)
+        val request = JSONObject().apply {
+            put("action", "send_share")
+            put("operation", "share_${UUID.randomUUID().toString().replace("-", "").take(16)}")
+            put("recipient", threadId)
+            put("confirmed_recipient", threadId)
+            put("client_id", clientId)
+            put("created_at", nowSec)
+            put(
+                "card",
+                JSONObject().apply {
+                    put("title", cleanTitle)
+                    put("url", cleanUrl)
+                    val summary = description.trim().take(240)
+                    if (summary.isNotEmpty()) put("summary", summary)
+                },
+            )
+        }
+        val reply = runCatching { featureCall(request) }.getOrNull() ?: return false
+        return reply.optString("kind") != "problem"
+    }
+
+    /** 发送图片消息（Batch 1）。 */
+    suspend fun sendPicture(recipient: String, jpeg: ByteArray, quote: QuoteTarget? = null): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, quote)
+        return wire.withLock { session.sendPicture(control, jpeg) }
+    }
+
+    /** 发送原图消息（Batch 1）。 */
+    suspend fun sendOriginalPicture(
+        recipient: String,
+        jpeg: ByteArray,
+        sourceFile: File,
+        byteCount: Long,
+        sha256: String,
+        quote: QuoteTarget? = null,
+    ): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
         return wire.withLock {
-            if (ticket != generation || !foreground || owner !== session || nativeGeneration != lease) {
-                return@withLock null
-            }
-            block(session, lease)
+            ChatMediaPreparer.uploadOriginalPictureUsingSession(
+                app, session, saved.account, recipient, jpeg, sourceFile, byteCount, sha256, quote,
+            )
         }
     }
 
-    /**
-     * 朋友圈发表（P06）：一次同步 native 调用，control = {generation, intent}，媒体字节内联传入。
-     *
-     * 发表不进 outbox（未决记录由 MomentsPublishLedger 负责），这里只做三件事：拿前台租约 →
-     * 调一次 RustSession.publishMoment → 把原始回执交回，绝不重试或补发。
-     * 返回 null = 根本没有提交（会话/租约不可用）；拿不到回执或回执无法解码一律抛异常，
-     * 由调用方按「结果未知」锁定入口（可能已发表，不能当成未提交）。
-     */
-    internal suspend fun publishMoment(intent: JSONObject, media: List<ByteArray>): JSONObject? {
-        val reply = withNativeLease { session, lease ->
-            val control = MomentsPublish.envelope(lease, intent).toString().toByteArray(Charsets.UTF_8)
-            session.publishMoment(control, media.toTypedArray(), 0L)
-                ?: throw IllegalStateException(tr("发表未取得回执"))
-        } ?: return null
-        return JSONObject(String(reply, Charsets.UTF_8))
+    /** 发送视频消息（Batch 1）。 */
+    suspend fun sendVideo(
+        recipient: String,
+        movie: ByteArray,
+        poster: ByteArray,
+        durationSeconds: Int = 1,
+    ): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = ChatMediaPreparer.videoControl(saved.account, recipient, durationSeconds, null)
+        return wire.withLock { session.sendVideo(control, movie, poster) }
     }
 
-    /** 支付卡片详情面板的宿主；红包/转账/群收款 RPC 一律经 featureCall（宿主注入 account/generation）。 */
-    internal fun paymentHost(): PaymentHost = object : PaymentHost {
-        override val account: String get() = saved.account
-        override val connected: Boolean get() = state is InboxState.Connected
-        override fun isReading(threadID: String): Boolean = selectedThread == threadID
-    }
-
-    /** 红包「只拆一次」台账，按账号保存。 */
-    internal fun paymentJournal(): PaymentJournal = PaymentJournal(app, saved.account)
-
-    /**
-     * 云笔记提交（F05/F08）：control = {generation, account, operation, plan}；纯文字笔记没有附件，fds 传 null。
-     * 返回 null = 根本没有提交（会话/租约不可用）；拿不到回执一律抛异常，由调用方按「结果未知」锁定入口，绝不重试。
-     */
-    internal suspend fun uploadFavoriteNote(request: JSONObject): JSONObject? {
-        val reply = withNativeLease { session, lease ->
-            val control = FavoriteNoteRequests.bind(request, lease).toString().toByteArray(Charsets.UTF_8)
-            val transfer = XmNative.transferNew()
-            try {
-                session.favoriteUpload(control, null, transfer) ?: throw IllegalStateException(tr("笔记提交未取得回执"))
-            } finally {
-                XmNative.transferFree(transfer)
-            }
-        } ?: return null
-        return JSONObject(String(reply, Charsets.UTF_8))
-    }
-
-    /**
-     * 收藏附件读取（F04）：按当前租约构造 selection，下载到应用缓存目录并校验长度与摘要。
-     * 失败一律抛异常；调用方负责关闭返回的 Result（关闭时删除缓存文件）。
-     */
-    suspend fun readFavoriteAsset(record: JSONObject, asset: FavoriteAsset, onProgress: (Float) -> Unit): FavoriteAssetReader.Result {
-        val result = withNativeLease { session, lease ->
-            val control = FavoriteAsset.fetchControl(saved.account, lease, record, asset).toString().toByteArray(Charsets.UTF_8)
-            FavoriteAssetReader.read(session, control, saved.account, app.cacheDir, asset.suggestedName, asset.bytes, onProgress)
-        } ?: throw IllegalStateException(tr("当前无法读取收藏附件"))
-        return result
-    }
-
-    /**
-     * 朋友圈/评论媒体读取（P03/P04）：按当前租约构造 control（不含 URL），下载到应用缓存目录并校验
-     * 长度与摘要。失败一律抛异常（MomentsMedia.Rejected 带 iOS 同款文案）；调用方负责关闭返回的 Result。
-     */
-    suspend fun readMomentMedia(target: MomentsMedia.Target): MomentsMediaReader.Result =
-        withNativeLease { session, lease ->
-            MomentsMediaReader.read(session, MomentsMedia.control(saved.account, lease, target), app.cacheDir)
-        } ?: throw IllegalStateException(tr("当前无法读取朋友圈媒体"))
-
-    internal fun momentsMediaTransport(): MomentsMediaTransport = MomentsMediaTransport { readMomentMedia(it) }
-
-    /** 视频号视频（M02）：把 channelsPacket 交给 Rust 现解析并下载，长度与摘要校验在 ChannelsPlaybackReader 里完成。 */
-    suspend fun readChannelsVideo(control: ByteArray): ChannelsPlaybackReader.Result =
-        withNativeLease { session, lease -> ChannelsPlaybackReader.read(session, control, app.cacheDir) }
-            ?: throw IllegalStateException(tr("当前无法下载视频号视频"))
-
-    internal fun channelsPlaybackTransport(): ChannelsPlaybackTransport =
-        ChannelsPlaybackTransport { readChannelsVideo(it) }
-
-    /** 表情库写操作台账：每账号一份，随控制器存活；面板打开时复用这一份（已在首次创建时 load）。 */
-    private val stickerLedger: StickerLibraryJournal by lazy {
-        StickerLibraryJournal(saved.account, PreferencesStickerJournal(app, saved.account))
-            .also { it.load() }
-    }
-
-    internal fun stickerJournal(): StickerLibraryJournal = stickerLedger
-
-    /**
-     * 表情面板宿主。控制面走 [withNativeLease] + RustSession.call：sticker_library 不在
-     * featureCall 白名单里，generation 只能由这里按命令决定（仅 reconcile 带当前前台租约，
-     * 其余命令带 generation 会被 Rust 判 invalid_request）。
-     *
-     * 写操作从不重试；结果未知（超时 / 回执无法解析）一律交回面板，由面板按 needs_review 锁定。
-     */
-    internal fun stickerHost(): StickerHost = object : StickerHost {
-        override val account: String get() = saved.account
-
-        override val connected: Boolean
-            get() = foreground && state is InboxState.Connected && nativeGeneration != 0L
-
-        override suspend fun library(query: JSONObject, reconcile: Boolean): StickerLibraryReply {
-            val reply = runCatching {
-                withNativeLease { session, lease ->
-                    session.call(StickerLibrary.request(query, if (reconcile) lease else null), 60_000)
-                }
-            }.getOrElse { failure ->
-                if (failure is CancellationException) throw failure
-                return StickerLibraryReply.Failed(
-                    if (failure is RustSession.TimedOut) "timeout" else "unavailable",
-                )
-            } ?: return StickerLibraryReply.Failed("cancelled")
-            return StickerLibraryReplies.parse(reply)
-        }
-
-        override suspend fun asset(id: String, pack: String?): ByteArray? {
-            if (!StickerLibrary.validDigest(id)) return null
-            if (pack != null && !StickerLibrary.validPack(pack)) return null
-            val control = StickerLibrary.asset(id, pack).toString().toByteArray(Charsets.UTF_8)
-            if (control.size > StickerLibrary.MAX_CONTROL_BYTES) return null
-            val result = runCatching {
-                withNativeLease { session, _ -> session.librarySticker(control) }
-            }.getOrElse { failure ->
-                if (failure is CancellationException) throw failure
-                return null
-            } ?: return null
-            val bytes = result.bytes ?: return null
-            return if (StickerMedia.sizeReason(bytes) == null) bytes else null
-        }
-
-        override suspend fun canSend(bytes: ByteArray): Boolean =
-            withContext(Dispatchers.IO) { StickerMedia.canSend(bytes) }
-
-        override suspend fun send(bytes: ByteArray): Boolean {
-            val thread = selectedThread ?: return false
-            if (disposed || !foreground || !this@InboxController.canSend || mediaSending) return false
-            val reason = MediaSendRequests.stickerBytesReason(bytes) ?: StickerMedia.sizeReason(bytes)
-            if (reason != null) {
-                notice = reason
-                return false
-            }
-            val ticket = generation
-            mediaSending = true
-            notice = null
-            return try {
-                submitMediaOperation(
-                    thread = thread,
-                    body = tr("[表情]"),
-                    build = { operation, clientId, createdAt ->
-                        MediaSendRequests.stickerControl(operation, saved.account, thread, clientId, createdAt)
-                    },
-                    submit = { session, control -> session.sendSticker(control, bytes) },
-                ) == MediaSendOutcome.ACCEPTED
-            } finally {
-                mediaSending = false
-                if (ticket == generation) publishLocal()
-            }
-        }
-
-        override suspend fun make(source: ByteArray, edge: Int): ByteArray? =
-            withContext(Dispatchers.IO) { StickerMedia.make(source, edge) }
-
-        override suspend fun savePrepared(operation: String, id: String, gif: ByteArray): StickerLibraryReply {
-            if (!StickerLibrary.validOperation(operation) || !StickerLibrary.validDigest(id)) {
-                return StickerLibraryReply.Failed("invalid_request")
-            }
-            if (StickerMedia.sizeReason(gif) != null || gif.size > StickerMedia.MAX_GIF_BYTES) {
-                return StickerLibraryReply.Failed("invalid_request")
-            }
-            if (StickerMedia.digest(gif) != id) return StickerLibraryReply.Failed("invalid_request")
-            val control = StickerLibrary.preparedSave(operation, id).toString().toByteArray(Charsets.UTF_8)
-            val reply = runCatching {
-                withNativeLease { session, _ -> session.savePreparedSticker(control, gif) }
-            }.getOrElse { failure ->
-                if (failure is CancellationException) throw failure
-                return StickerLibraryReply.Failed(
-                    if (failure is RustSession.TimedOut) "timeout" else "unavailable",
-                )
-            } ?: return StickerLibraryReply.Failed("cancelled")
-            return runCatching { StickerLibraryReplies.parse(JSONObject(String(reply, Charsets.UTF_8))) }
-                .getOrElse { StickerLibraryReply.Failed("invalid_reply") }
+    /** 发送原画视频消息（`xm_session_send_original_video`）。 */
+    suspend fun sendOriginalVideo(
+        recipient: String,
+        movie: ByteArray,
+        poster: ByteArray,
+        durationSeconds: Int,
+        displayName: String,
+        sourceFile: File,
+        byteCount: Long,
+        sha256: String,
+    ): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        return wire.withLock {
+            ChatMediaPreparer.uploadOriginalVideoUsingSession(
+                app, session, saved.account, recipient, movie, poster,
+                durationSeconds, displayName, sourceFile, byteCount, sha256,
+            )
         }
     }
 
-    /**
-     * 朋友圈互动收件箱的宿主桥接。
-     *
-     * moments_sync 的 Rust 变体没有 account 字段（只有 generation），moment_notices_read 两者都有；
-     * 这里一律走 featureCall，由它按白名单注入，避免 deny_unknown_fields 整包拒绝。
-     * 台账读写另走 store（同一 SQLite 连接、串行）。
-     */
-    /** 私密会话页的宿主：密文以普通文件消息提交；原件按消息 ID 读回私有缓存；销毁只清本机记录。 */
-    internal fun privateHost(): PrivateConversationHost = object : PrivateConversationHost {
-        override suspend fun sendEncrypted(name: String, bytes: ByteArray): Boolean {
-            val thread = selectedThread ?: return false
-            if (disposed || !foreground || !canSend || mediaSending) return false
-            val ticket = generation
-            mediaSending = true
-            notice = null
-            val outcome = try {
-                submitMediaOperation(
-                    thread = thread,
-                    body = tr("[文件] ") + name,
-                    build = { operation, clientId, createdAt ->
-                        MediaSendRequests.fileControl(operation, saved.account, thread, clientId, createdAt, name)
-                    },
-                    submit = { session, control -> session.sendFile(control, bytes) },
-                )
-            } finally {
-                mediaSending = false
-                if (ticket == generation) publishLocal()
-            }
-            return outcome == MediaSendOutcome.ACCEPTED
-        }
+    /** 发送 16 kHz PCM 语音消息（Batch 1）。 */
+    suspend fun sendVoice(recipient: String, pcm16kMono: ByteArray): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, null)
+        return wire.withLock { session.sendVoice(control, pcm16kMono) }
+    }
 
-        override suspend fun download(messageID: String): ByteArray? {
-            val session = owner ?: return null
-            val thread = selectedThread ?: return null
-            if (!foreground || state !is InboxState.Connected) return null
-            val ticket = generation
-            priorityCalls.incrementAndGet()
-            val result = try {
-                wire.withLock {
-                    check(ticket == generation && owner === session && foreground && selectedThread == thread)
-                    val stored = withContext(Dispatchers.IO) { store.message(thread, messageID) } ?: return@withLock null
-                    check(privateEnvelopeName(stored) != null) { tr("只有私密信封可在私密会话页读取。") }
-                    readChecked(session, stored, null, ticket, thread)
-                }
-            } catch (failure: Throwable) {
-                if (failure is kotlinx.coroutines.CancellationException) throw failure
-                Log.d(TAG, "Private envelope download failed", failure)
-                null
-            } finally {
-                priorityCalls.decrementAndGet()
-            } ?: return null
-            return try {
-                withContext(Dispatchers.IO) { result.file.inputStream().use { stream -> stream.readBytes() } }
-            } finally {
-                result.close()
-            }
+    /** 发送文件消息（Batch 1）。 */
+    suspend fun sendFile(
+        recipient: String,
+        name: String,
+        sourceFile: File,
+        byteCount: Long,
+        sha256: String,
+    ): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        return wire.withLock {
+            ChatMediaPreparer.uploadFileUsingSession(
+                app, session, saved.account, recipient, name, sourceFile, byteCount, sha256,
+            )
         }
+    }
 
-        override suspend fun destroy(through: Long): Boolean {
-            val thread = selectedThread ?: return false
-            withContext(Dispatchers.IO) { store.destroyThreadMessages(thread, through) }
+    /** 发送表情消息（Batch 1）。 */
+    suspend fun sendSticker(recipient: String, gifBytes: ByteArray): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, null)
+        return wire.withLock { session.sendSticker(control, gifBytes) }
+    }
+
+    /** 将制作好的表情上传到云端「我的收藏」（`xm_session_save_prepared_sticker`）。 */
+    suspend fun savePreparedSticker(gifBytes: ByteArray): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = JSONObject()
+            .put("operation", ChatRequests.newOperation())
+            .put("id", ChatMediaPreparer.md5Hex(gifBytes))
+        return wire.withLock { session.savePreparedSticker(control, gifBytes) }
+    }
+
+    /** 下载表情商店整套专辑归档（`xm_session_download_sticker_pack`）。 */
+    suspend fun downloadStickerPack(packId: String): ByteArray? {
+        val session = owner ?: error("连接尚未就绪")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
+        val control = JSONObject()
+            .put("pack", packId)
+            .put("operation", ChatRequests.newOperation())
+            .put("resume", false)
+            .put("restore_only", false)
+        return wire.withLock { session.downloadStickerPack(control) }
+    }
+
+    /** 读取表情库原图字节（Batch 1）。 */
+    suspend fun loadLibrarySticker(control: JSONObject): Pair<Int, ByteArray?> {
+        val session = owner ?: return 1 to null
+        if (!foreground || state !is InboxState.Connected) return 1 to null
+        return wire.withLock { session.librarySticker(control) }
+    }
+
+    /** 判断某 1:1 会话的对方是否正在输入（10s TTL 内）。 */
+    fun isPeerTyping(threadId: String): Boolean {
+        val until = remoteTypingUntil[threadId] ?: return false
+        return until > System.currentTimeMillis()
+    }
+
+    /** 移除已处理（通过/拒绝）的好友申请并刷新列表。 */
+    fun dismissFriendRequest(serverId: String) {
+        if (disposed || serverId.isBlank()) return
+        scope.launch {
+            withContext(Dispatchers.IO) { store.removeFriendRequest(serverId) }
             publishLocal()
-            return true
         }
     }
 
-    /** 当前会话的已落库私密信封（文件名 `<uuid>.xmepriv`），供私密会话页在解锁后入库。 */
-    internal suspend fun privateEnvelopes(): List<PrivateEnvelopeRow> = privateEnvelopeRows(messages)
-
-    /** 切换当前会话的私密模式（仅本机标记，无服务端协议）；成功后刷新本地快照。 */
-    internal fun setPrivateMode(enabled: Boolean): Boolean {
-        val thread = selectedThread ?: return false
-        // 私密会话只对普通联系人开放：群聊、企业微信与商业号没有一对一的配对对象。
-        if (conversationPeerFamily(thread) != 4) return false
-        val vault = PrivateVault.forThread(app, saved.account, thread)
-        val changed = vault.setEnabled(enabled)
-        if (changed) scope.launch { publishLocal() }
-        return changed
+    private fun clearRemoteTypingForIncoming(rows: JSONArray) {
+        if (remoteTypingUntil.isEmpty()) return
+        val cleared = remoteTypingUntil.toMutableMap()
+        var changed = false
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            if (row.optBoolean("outgoing", false)) continue
+            val threadId = row.optString("threadID")
+            if (threadId.isNotBlank() && cleared.remove(threadId) != null) changed = true
+        }
+        if (changed) remoteTypingUntil = cleared
     }
 
-    internal fun momentsInteractions(scope: CoroutineScope): MomentsInteractionsController =
-        MomentsInteractionsController(
-            host = object : MomentsInteractionsHost {
-                override val account: String get() = saved.account
-                override val connected: Boolean
-                    get() = foreground && state is InboxState.Connected && nativeGeneration != 0L
-
-                override suspend fun momentsSync(key: ByteArray?): JSONObject? = runCatching {
-                    val command = JSONObject().put("action", "moments_sync")
-                    if (key != null && key.isNotEmpty()) {
-                        command.put("key", android.util.Base64.encodeToString(key, android.util.Base64.NO_WRAP))
+    private suspend fun pollRemoteTyping() {
+        val now = System.currentTimeMillis()
+        val activeMap = remoteTypingUntil.filterValues { it > now }.toMutableMap()
+        val changedByExpiry = activeMap.size != remoteTypingUntil.size
+        val reply = runCatching {
+            featureCallForwarded(JSONObject().put("action", "take_typing_pushes"))
+        }.getOrNull()
+        var changedByPush = false
+        if (reply != null && reply.optString("kind") == "typing_pushes") {
+            val pushes = reply.optJSONArray("typingPushes")
+            if (pushes != null) {
+                for (i in 0 until pushes.length()) {
+                    val push = pushes.optJSONObject(i) ?: continue
+                    val sender = push.optString("sender")
+                    if (sender.isBlank()) continue
+                    val status = push.optString("status").lowercase()
+                    if (status == "cancel" || status == "stopped" || status == "idle") {
+                        if (activeMap.remove(sender) != null) changedByPush = true
+                    } else {
+                        activeMap[sender] = now + 10_000L
+                        changedByPush = true
                     }
-                    featureCall(command)
-                }.getOrNull()
-
-                override suspend fun markNoticesRead(through: Long): JSONObject? = runCatching {
-                    featureCall(JSONObject().put("action", "moment_notices_read").put("through", through))
-                }.getOrNull()
-
-                override suspend fun <T> store(block: suspend (MessageStore) -> T): T? =
-                    withContext(Dispatchers.IO) { runCatching { block(store) }.getOrNull() }
-            },
-            scope = scope,
-            onFresh = ::deliverMomentsNotice,
-        ).also { interactionsRef = it }
-
-    /**
-     * 「分享名片」的本地候选：只列协议允许作为名片目标的 ordinary 联系人。
-     *
-     * 只读本机目录缓存，不发网络请求；群、企业微信、公众号与自己都被排除。
-     * 缓存为空时对话框会提示先到通讯录刷新，不会退回发送任意 id。
-     */
-    suspend fun contactCardChoices(): List<ContactCardChoice> = withContext(Dispatchers.IO) {
-        ContactDirectoryStore(app, saved.account).use { directory ->
-            directory.snapshot().rows.asSequence()
-                .filter { it.category == ContactCategory.DIRECT && it.id != saved.account }
-                .filter { isMemberIdentity(it.id) }
-                .map { ContactCardChoice(it.id, it.title) }
-                .distinctBy { it.username }
-                .sortedBy { it.name.lowercase() }
-                .toList()
+                }
+            }
+        }
+        if (changedByExpiry || changedByPush) {
+            remoteTypingUntil = activeMap
         }
     }
 
-    /** 「新的朋友」：本机由 sync 页落的 friendRequests 投影（最新在前，最多 200 条）。 */
-    internal suspend fun friendRequestRows(limit: Int = 200): List<JSONObject> = withContext(Dispatchers.IO) {
-        store.friendRequests(limit)
+    /** 发送带群 @ 提醒的文本消息（Batch 1）。 */
+    suspend fun sendTextWithMentions(
+        recipient: String,
+        body: String,
+        mentions: List<String>,
+        mentionAll: Boolean,
+        quote: QuoteTarget? = null,
+    ): JSONObject {
+        val req = JSONObject()
+            .put("action", "send_text")
+            .put("operation", ChatRequests.newOperation())
+            .put("recipient", recipient)
+            .put("confirmed_recipient", recipient)
+            .put("body", body)
+            .put("client_id", ChatRequests.newClientID())
+            .put("created_at", System.currentTimeMillis() / 1000L)
+            .put("mentions", JSONArray(mentions))
+            .put("mention_everyone", mentionAll)
+            .also { obj -> quote?.let { obj.put("quote", ChatRequests.quoteObject(it)) } }
+        return featureCall(req)
     }
 
-    /** 删除本机一条申请记录（不改微信上的好友关系）。 */
-    internal suspend fun forgetFriendRequest(serverID: String): Boolean = withContext(Dispatchers.IO) {
-        store.removeFriendRequest(serverID)
-        true
+    /** 发布朋友圈动态（Batch 2，`xm_session_publish_moment`）。 */
+    suspend fun publishMoment(intent: JSONObject, mediaBlobs: List<ByteArray>): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        val lease = nativeGeneration
+        check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
+        val control = JSONObject().put("generation", lease).put("intent", intent)
+        return MediaNative.Transfer().use { token ->
+            wire.withLock { session.publishMoment(control, mediaBlobs, token) }
+        }
     }
+
+    /** 保存或编辑云笔记（支持纯文本与图片/视频/文件/语音富媒体附件，`xm_session_favorite_upload`）。 */
+    suspend fun uploadFavoriteNote(
+        plan: JSONObject,
+        operation: String,
+        stagedFiles: List<File> = emptyList(),
+    ): JSONObject {
+        val session = owner ?: error("连接尚未就绪")
+        val lease = nativeGeneration
+        check(foreground && state is InboxState.Connected && lease != 0L) { "连接尚未就绪" }
+        val control = JSONObject()
+            .put("account", saved.account)
+            .put("generation", lease)
+            .put("operation", operation)
+            .put("plan", plan)
+        val pfds = mutableListOf<android.os.ParcelFileDescriptor>()
+        return try {
+            val fds = if (stagedFiles.isEmpty()) {
+                null
+            } else {
+                IntArray(stagedFiles.size) { idx ->
+                    val pfd = android.os.ParcelFileDescriptor.open(
+                        stagedFiles[idx],
+                        android.os.ParcelFileDescriptor.MODE_READ_ONLY,
+                    )
+                    pfds.add(pfd)
+                    pfd.fd
+                }
+            }
+            MediaNative.Transfer().use { token ->
+                wire.withLock { session.favoriteUpload(control, fds, token) }
+            }
+        } finally {
+            pfds.forEach { runCatching { it.close() } }
+        }
+    }
+
+    /** 下载朋友圈单条动态的图片/视频/评论媒体（`xm_session_fetch_moments_into` + 账号隔离磁盘缓存）。 */
+    suspend fun fetchMomentMedia(
+        postId: String,
+        version: String,
+        index: Int,
+        preview: Boolean,
+        commentIndex: Int? = null,
+        commentKind: String? = null,
+    ): Pair<File, String>? {
+        val cacheKey = "${postId}_${version.take(12)}_${index}_${if (preview) "p" else "o"}_${commentIndex ?: -1}_${commentKind.orEmpty()}"
+        val cached = withContext(Dispatchers.IO) { mediaCache.findFileWithAnyExt("moments", cacheKey) }
+        if (cached != null) {
+            val inferredKind = if (cached.extension.equals("mp4", ignoreCase = true) || cached.extension.equals("mov", ignoreCase = true)) "video" else "image"
+            return cached to inferredKind
+        }
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (disposed || !foreground || state !is InboxState.Connected || lease == 0L) return null
+        val control = JSONObject()
+            .put("account", saved.account)
+            .put("generation", lease)
+            .put("post", postId)
+            .put("version", version)
+            .put("index", index)
+            .put("preview", preview)
+            .also { obj ->
+                if (commentIndex != null) obj.put("comment_index", commentIndex)
+                if (!commentKind.isNullOrBlank()) obj.put("comment_kind", commentKind)
+            }
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        return fetchIntoAccountCache(
+            session = session,
+            control = control,
+            kind = MediaNative.MOMENTS,
+            cacheCategory = "moments",
+            cacheKey = cacheKey,
+        )
+    }
+
+    /** 下载云收藏单条附件的缩略图或原文件（`xm_session_fetch_favorite_into` + 账号隔离磁盘缓存）。 */
+    suspend fun fetchFavoriteMedia(
+        id: Long,
+        sequence: Long,
+        revision: String,
+        index: Int,
+        thumbnail: Boolean,
+    ): File? {
+        if (revision.length != 64 || id <= 0L || sequence <= 0L) return null
+        val cacheKey = "${id}_${sequence}_${revision.take(12)}_${index}_${if (thumbnail) "t" else "o"}"
+        val cached = withContext(Dispatchers.IO) { mediaCache.findFileWithAnyExt("favorites", cacheKey) }
+        if (cached != null) return cached
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (disposed || !foreground || state !is InboxState.Connected || lease == 0L) return null
+        val control = JSONObject()
+            .put("generation", lease)
+            .put("account", saved.account)
+            .put(
+                "selection",
+                JSONObject()
+                    .put("id", id)
+                    .put("sequence", sequence)
+                    .put("revision", revision)
+                    .put("index", index)
+                    .put("thumbnail", thumbnail),
+            )
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        return fetchIntoAccountCache(
+            session = session,
+            control = control,
+            kind = MediaNative.FAVORITE,
+            cacheCategory = "favorites",
+            cacheKey = cacheKey,
+        )?.first
+    }
+
+    /** 拉取视频号封面像素字节（`channels_cover` 动作）。 */
+    suspend fun fetchChannelsCover(
+        threadId: String,
+        serverId: String,
+        packetBase64: String,
+    ): ByteArray? {
+        if (threadId.isBlank() || serverId.isBlank() || packetBase64.isBlank()) return null
+        val reply = runCatching {
+            featureCall(
+                JSONObject()
+                    .put("action", "channels_cover")
+                    .put(
+                        "media",
+                        JSONObject()
+                            .put("thread", threadId)
+                            .put("server_id", serverId)
+                            .put("packet", packetBase64),
+                    ),
+            )
+        }.getOrNull() ?: return null
+        val pixels = reply.optJSONObject("channelsCover")?.optString("pixels").orEmpty()
+        if (pixels.isBlank()) return null
+        return runCatching { Base64.decode(pixels, Base64.DEFAULT) }.getOrNull()
+    }
+
+    /** 下载视频号媒体文件到本地账号隔离缓存（`xm_session_fetch_channels_into`）。 */
+    suspend fun fetchChannelsMedia(
+        threadId: String,
+        serverId: String,
+        packetBase64: String,
+    ): File? {
+        if (threadId.isBlank() || serverId.isBlank() || packetBase64.isBlank()) return null
+        val cacheKey = "${threadId.hashCode()}_${serverId}"
+        val cached = withContext(Dispatchers.IO) { mediaCache.findFileWithAnyExt("channels", cacheKey) }
+        if (cached != null) return cached
+        val session = owner ?: return null
+        val lease = nativeGeneration
+        if (disposed || !foreground || state !is InboxState.Connected || lease == 0L) return null
+        val control = JSONObject()
+            .put("generation", lease)
+            .put("account", saved.account)
+            .put("thread", threadId)
+            .put("server_id", serverId)
+            .put("packet", packetBase64)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        return fetchIntoAccountCache(
+            session = session,
+            control = control,
+            kind = MediaNative.CHANNELS,
+            cacheCategory = "channels",
+            cacheKey = cacheKey,
+        )?.first
+    }
+
+    private suspend fun fetchIntoAccountCache(
+        session: RustSession,
+        control: ByteArray,
+        kind: Int,
+        cacheCategory: String,
+        cacheKey: String,
+    ): Pair<File, String>? {
+        var staging: File? = null
+        return try {
+            withContext(Dispatchers.IO) {
+                currentCoroutineContext().ensureActive()
+                val root = app.cacheDir.canonicalFile
+                val temp = File.createTempFile("xm-media-", ".part", root).also { staging = it }
+                Os.chmod(temp.path, 0x180) // 0600
+                ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_WRITE).use { descriptor ->
+                    val transfer = MediaNative.Transfer()
+                    try {
+                        val receiptBytes = suspendCancellableCoroutine<ByteArray> { continuation ->
+                            continuation.invokeOnCancellation { transfer.cancel() }
+                            try {
+                                if (continuation.isActive) {
+                                    val reply = runBlocking {
+                                        session.fetchMediaInto(control, descriptor.fd, transfer, kind)
+                                    } ?: throw IllegalStateException("Media fetch rejected")
+                                    continuation.resume(reply)
+                                }
+                            } catch (failure: Throwable) {
+                                continuation.resumeWithException(failure)
+                            }
+                        }
+                        val reply = JSONObject(String(receiptBytes, Charsets.UTF_8))
+                        if (reply.optString("kind") != "verifiedFile") return@withContext null
+                        val verified = reply.optJSONObject("verifiedFile") ?: return@withContext null
+                        val byteCount = verified.optLong("byteCount", -1L)
+                        if (byteCount <= 0L || temp.length() != byteCount) return@withContext null
+                        val mediaKind = reply.optString("momentsMediaKind").ifBlank {
+                            sniffMediaExt(temp).let { if (it == "mp4") "video" else "image" }
+                        }
+                        val ext = if (mediaKind == "video") "mp4" else sniffMediaExt(temp)
+                        val persisted = mediaCache.putFile(cacheCategory, cacheKey, temp, ext) ?: return@withContext null
+                        persisted to mediaKind
+                    } finally {
+                        transfer.close()
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Log.w(TAG, "媒体下载失败($cacheCategory/$cacheKey)", failure)
+            null
+        } finally {
+            staging?.delete()
+        }
+    }
+
+    private fun sniffMediaExt(file: File): String {
+        val header = ByteArray(12)
+        val read = runCatching { file.inputStream().use { it.read(header) } }.getOrDefault(0)
+        if (read >= 8 && header[4] == 'f'.code.toByte() && header[5] == 't'.code.toByte() &&
+            header[6] == 'y'.code.toByte() && header[7] == 'p'.code.toByte()
+        ) return "mp4"
+        if (read >= 4 && header[0] == 0x89.toByte() && header[1] == 0x50.toByte() &&
+            header[2] == 0x4e.toByte() && header[3] == 0x47.toByte()
+        ) return "png"
+        if (read >= 3 && header[0] == 0x47.toByte() && header[1] == 0x49.toByte() && header[2] == 0x46.toByte()) return "gif"
+        if (read >= 12 && header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+            header[8] == 'W'.code.toByte() && header[9] == 'E'.code.toByte()
+        ) return "webp"
+        if (read >= 2 && header[0] == 0xff.toByte() && header[1] == 0xd8.toByte()) return "jpg"
+        return "bin"
+    }
+
+    /** 被动推送心跳（供 LiteTalkSyncService 后台保活触发）。 */
+    fun tickPassivePush() {
+        val session = owner ?: return
+        val lease = nativeGeneration
+        if (disposed || lease == 0L) return
+        val events = runCatching { session.takePushEvents(lease) }.getOrDefault(0L)
+        if (events == 0L) return
+        drainPassivePush()
+        if ((events and 0x04L) != 0L) {
+            if (state is InboxState.Connected) {
+                refresh()
+            } else if (foreground) {
+                restore()
+            }
+        }
+    }
+
+    /** 清空原生被动推送事件队列。 */
+    fun drainPassivePush() {
+        val session = owner ?: return
+        if (disposed) return
+        runCatching { session.drainPush() }
+    }
+
+    private fun notifySyncedIncomingMessages(rows: JSONArray) {
+        if (rows.length() == 0) return
+        // 同一同步页内按会话合并，避免突发多条消息连环轰炸通知栏。
+        val latestPerThread = LinkedHashMap<String, String>()
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            if (row.optBoolean("outgoing", false)) continue
+            val threadId = row.optString("threadID")
+            if (threadId.isBlank() || threadId == saved.account) continue
+            val preview = row.optString("body").replace('\n', ' ').trim().take(120)
+            latestPerThread[threadId] = preview
+        }
+        for ((threadId, preview) in latestPerThread) {
+            val title = threads.firstOrNull { it.id == threadId }?.title ?: threadId
+            val isMuted = preferenceEntries[threadId]?.effectiveMuted == true
+            val isActive = foreground && selectedThread == threadId
+            NotificationCenter.postMessageNotification(
+                context = app,
+                threadId = threadId,
+                senderTitle = title,
+                preview = preview,
+                isMuted = isMuted,
+                isActiveThread = isActive,
+            )
+        }
+    }
+
+    /** 列出已缓存会话作为联系人快捷列表。 */
+    fun knownPeers(): List<Pair<String, String>> =
+        threads.filter { it.id != saved.account }.map { it.id to it.title }
 
     private fun shouldYieldAvatar(): Boolean =
         sending ||
@@ -1295,25 +1605,58 @@ internal class InboxController(context: Context, private val saved: SavedAccount
 
     suspend fun readMedia(row: ChatRow): MediaReader.Result {
         val ticket = generation
-        val session = owner ?: error(tr("连接尚未就绪"))
-        val thread = selectedThread ?: error(tr("会话已关闭"))
-        check(foreground && state is InboxState.Connected) { tr("连接尚未就绪") }
+        val session = owner ?: error("连接尚未就绪")
+        val thread = selectedThread ?: error("会话已关闭")
+        check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
         priorityCalls.incrementAndGet()
         return try {
+            val stored = withContext(Dispatchers.IO) {
+                store.message(thread, row.id)
+            } ?: error("消息已不在本机")
+            val kind = mediaKindOf(stored)
+            val cacheKey = "${thread}_${row.id}"
+            // 先查账号隔离磁盘缓存，命中即免网络下载。
+            val cachedHit = withContext(Dispatchers.IO) {
+                when (kind) {
+                    MediaReader.Kind.IMAGE -> mediaCache.readBytes("chat_img", cacheKey)?.let { bytes ->
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { bmp ->
+                            MediaReader.cachedImage(bmp)
+                        }
+                    }
+                    MediaReader.Kind.VOICE -> mediaCache.readBytes("chat_voice", cacheKey)?.let { bytes ->
+                        runCatching {
+                            MediaReader.validateWave(bytes)
+                            MediaReader.cachedVoice(bytes)
+                        }.getOrNull()
+                    }
+                    MediaReader.Kind.VIDEO -> mediaCache.findFileWithAnyExt("chat_video", cacheKey)?.let { file ->
+                        val seconds = stored.optJSONObject("attachedVideo")?.optInt("seconds", 0)?.coerceAtLeast(0) ?: 0
+                        MediaReader.cachedVideo(file, seconds)
+                    }
+                }
+            }
+            if (cachedHit != null) return cachedHit
+
             wire.withLock {
                 check(ticket == generation && owner === session && foreground && selectedThread == thread)
-                // Resolve the current stored row: never trust a stale UI attachment after a recall.
-                val stored = withContext(Dispatchers.IO) {
-                    store.message(thread, row.id)
-                } ?: error(tr("消息已不在本机"))
                 currentCoroutineContext().ensureActive()
-                check(ticket == generation && owner === session && foreground && selectedThread == thread)
-                val kind = mediaKindOf(stored)
-                // 视频要先落成本机临时文件（[MediaReader.Video] 的 close 会删掉它），所以这里也要给缓存目录。
                 val result = MediaReader.read(session, stored, saved.account, kind, app.cacheDir)
                 try {
                     currentCoroutineContext().ensureActive()
                     check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                    // 后台写入账号隔离缓存，后续读取或预取命中直接复用。
+                    withContext(Dispatchers.IO) {
+                        when (result) {
+                            is MediaReader.Image -> {
+                                val out = ByteArrayOutputStream()
+                                if (result.bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)) {
+                                    mediaCache.writeBytes("chat_img", cacheKey, out.toByteArray())
+                                }
+                            }
+                            is MediaReader.Voice -> mediaCache.writeBytes("chat_voice", cacheKey, result.wave)
+                            is MediaReader.Video -> mediaCache.putFile("chat_video", cacheKey, result.file, result.file.extension.ifBlank { "mp4" })
+                        }
+                    }
                     result
                 } catch (failure: Throwable) { result.close(); throw failure }
             }
@@ -1323,14 +1666,20 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     }
 
     /**
-     * 缩略图（图片降采样 / 视频封面）：失败只返回 null，界面自己回退到图标占位；
-     * 取不到缩略图不是错误，不值得把整条消息标红。取消仍然照常向上抛。
+     * 缩略图（图片降采样 / 视频封面）：先查账号隔离缓存，未命中走网络并落盘缓存。
      */
     suspend fun readThumbnail(row: ChatRow): Bitmap? {
         val ticket = generation
         val session = owner ?: return null
         val thread = selectedThread ?: return null
         if (!foreground || state !is InboxState.Connected) return null
+        val cacheKey = "${thread}_${row.id}"
+        val cached = withContext(Dispatchers.IO) {
+            mediaCache.readBytes("chat_thumb", cacheKey)?.let { bytes ->
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }
+        }
+        if (cached != null) return cached
         priorityCalls.incrementAndGet()
         return try {
             wire.withLock {
@@ -1338,7 +1687,14 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) } ?: return@withLock null
                 currentCoroutineContext().ensureActive()
                 try {
-                    MediaReader.readThumbnail(session, stored, saved.account)
+                    MediaReader.readThumbnail(session, stored, saved.account)?.also { bmp ->
+                        withContext(Dispatchers.IO) {
+                            val out = ByteArrayOutputStream()
+                            if (bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)) {
+                                mediaCache.writeBytes("chat_thumb", cacheKey, out.toByteArray())
+                            }
+                        }
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -1444,59 +1800,46 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         onProgress: ((Float) -> Unit)?,
     ): MessageFileReader.Result {
         val ticket = generation
-        val session = owner ?: error(tr("连接尚未就绪"))
-        val thread = selectedThread ?: error(tr("会话已关闭"))
+        val session = owner ?: error("连接尚未就绪")
+        val thread = selectedThread ?: error("会话已关闭")
         check(foreground && state is InboxState.Connected)
         priorityCalls.incrementAndGet()
         return try {
+            val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) }
+                ?: error("消息已不在本机")
+            val prepared = MessageFileReader.prepare(stored, saved.account)
+            val cacheKey = "${thread}_${row.id}"
+            val cached = withContext(Dispatchers.IO) { mediaCache.findFileWithAnyExt("chat_file", cacheKey) }
+            if (cached != null && cached.length() == prepared.bytes) {
+                onProgress?.invoke(1f)
+                return MessageFileReader.cachedResult(cached, prepared.safeName, cached.length())
+            }
             wire.withLock {
                 check(ticket == generation && owner === session && foreground && selectedThread == thread)
-                val stored = withContext(Dispatchers.IO) { store.message(thread, row.id) }
-                    ?: error(tr("消息已不在本机"))
-                if (privateEnvelopeName(stored) != null) error(tr("私密信封只能在私密会话页解密查看。"))
-                readChecked(session, stored, onProgress, ticket, thread)
+                currentCoroutineContext().ensureActive()
+                val result = MessageFileReader.read(session, stored, saved.account, app.cacheDir, onProgress)
+                try {
+                    currentCoroutineContext().ensureActive()
+                    check(ticket == generation && owner === session && foreground && selectedThread == thread)
+                    withContext(Dispatchers.IO) {
+                        val ext = prepared.safeName.substringAfterLast('.', "bin").take(8)
+                        mediaCache.putFile("chat_file", cacheKey, result.file, ext)
+                    }
+                    result
+                } catch (failure: Throwable) { result.close(); throw failure }
             }
         } finally {
             priorityCalls.decrementAndGet()
         }
     }
 
-    /** 在已持有 wire 锁的前提下读取文件；前后都复验会话与前台票据。 */
-    private suspend fun readChecked(
-        session: RustSession,
-        stored: JSONObject,
-        onProgress: ((Float) -> Unit)?,
-        ticket: Long,
-        thread: String,
-    ): MessageFileReader.Result {
-        currentCoroutineContext().ensureActive()
-        check(ticket == generation && owner === session && foreground && selectedThread == thread)
-        val result = MessageFileReader.read(session, stored, saved.account, app.cacheDir, onProgress)
-        return try {
-            currentCoroutineContext().ensureActive()
-            check(ticket == generation && owner === session && foreground && selectedThread == thread)
-            result
-        } catch (failure: Throwable) { result.close(); throw failure }
-    }
-
-    /** 消息正文里的附件名若是私密信封（`<uuid>.xmepriv`）则返回它，否则 null。 */
-    private fun privateEnvelopeName(row: JSONObject): String? = row.optJSONObject("attachedFile")
-        ?.optString("name")?.takeIf { it.isNotEmpty() && isPrivateFileEnvelope(it) }
-
     fun sendText(body: String) = submitText(body, null)
-
-    /** 群聊 @ 提及：body 为 MentionRules.planSend 生成的带 U+2005 前缀的文字，mentions 为成员 ID 列表。 */
-    fun sendTextWithMentions(body: String, mentions: List<String>, everyone: Boolean) =
-        submitText(body, null, mentions, everyone)
 
     /**
      * 引用回复：与 [sendText] 共用同一条出站队列与回执规则（不重放、不猜回执），
      * 只在 `send_text` 请求体上多一个 `quote` 对象（`session_ffi.rs` 的 `QuoteInput`）。
      */
     fun sendQuote(body: String, quote: QuoteTarget) = submitText(body, quote)
-
-    fun sendQuoteWithMentions(body: String, quote: QuoteTarget, mentions: List<String>, everyone: Boolean) =
-        submitText(body, quote, mentions, everyone)
 
     /**
      * 1:1「正在输入」指示（`send_typing`，见 session_ffi.rs）：best-effort，绝不阻塞输入与发送。
@@ -1507,7 +1850,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (disposed || !foreground || state !is InboxState.Connected) return
         scope.launch {
             try {
-                featureCall(request("send_typing").put("thread_id", thread).put("active", active).put("mode", "typing"))
+                featureCallForwarded(request("send_typing").put("thread_id", thread).put("active", active).put("mode", "typing"))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -1516,27 +1859,27 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         }
     }
 
-    private fun submitText(body: String, quote: QuoteTarget?, mentions: List<String> = emptyList(), everyone: Boolean = false) {
+    private fun submitText(body: String, quote: QuoteTarget?) {
         val thread = selectedThread ?: return
         val session = owner ?: return
         if (!foreground || !canSend || sending) return
         if (quote != null && quote.threadID != thread) {
-            notice = tr("引用的消息不属于当前会话。")
+            notice = "引用的消息不属于当前会话。"
             return
         }
         if (body.isBlank() || body.toByteArray(Charsets.UTF_8).size > 4096 || '\u0000' in body) {
-            notice = tr("文字不能为空，且 UTF-8 长度不能超过 4096 字节。")
+            notice = "文字不能为空，且 UTF-8 长度不能超过 4096 字节。"
             return
         }
         val ticket = generation
         val operationID = UUID.randomUUID().toString()
         val clientID = XmNative.textClientId(operationID.toByteArray(Charsets.UTF_8))
-        if (clientID == 0L) { notice = tr("无法生成消息标识。"); return }
+        if (clientID == 0L) { notice = "无法生成消息标识。"; return }
         val createdAt = System.currentTimeMillis() / 1000
         val command = request("send_text").put("operation", operationID).put("account", saved.account)
             .put("recipient", thread).put("confirmed_recipient", thread).put("body", body)
             .put("client_id", clientID).put("created_at", createdAt)
-            .put("mentions", JSONArray(mentions)).put("mention_everyone", everyone)
+            .put("mentions", JSONArray()).put("mention_everyone", false)
         if (quote != null) command.put("quote", ChatRequests.quoteObject(quote))
         sending = true
         notice = null
@@ -1564,396 +1907,18 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                     val kind = reply.optString("kind")
                     val phase = if (kind in setOf("accepted", "rejected", "not_submitted")) kind else "needs_review"
                     withContext(NonCancellable + Dispatchers.IO) { store.settle(operationID, phase, reply) }
-                    if (phase == "needs_review" && ticket == generation) notice = tr("发送结果待确认，请勿重复发送。")
+                    if (phase == "needs_review" && ticket == generation) notice = "发送结果待确认，请勿重复发送。"
                 }
             } catch (failure: Exception) {
                 if (persisted) withContext(NonCancellable + Dispatchers.IO) {
                     store.settle(operationID, if (submitted) "needs_review" else "not_submitted")
                 }
-                if (ticket == generation) notice = if (submitted) tr("发送结果待确认，请勿重复发送。") else tr("消息尚未发送。")
+                if (ticket == generation) notice = if (submitted) "发送结果待确认，请勿重复发送。" else "消息尚未发送。"
                 if (failure is CancellationException) throw failure
             } finally {
                 sending = false
                 if (ticket == generation) publishLocal()
             }
-        }
-    }
-
-    // —— 多附件草稿（composer/）：与 sendText / submitMediaOperation 共用出站队列与回执规则。 ——
-
-    /**
-     * 把 [ComposerSendPlan] 逐项发送：文字先发，随后按草稿顺序发附件；
-     * 任一步非 accepted 立即停止（不重试、不跳步）。返回 [ComposerBatchResult]，
-     * 由 ChatScreen 把它交给 ComposerDraftState.applyBatchResult。
-     */
-    suspend fun sendComposerPlan(plan: ComposerSendPlan): ComposerBatchResult =
-        runComposerBatch(
-            plan = plan,
-            canContinue = { !disposed && foreground && state is InboxState.Connected && selectedThread == plan.recipient },
-            dispatch = { step -> dispatchComposerStep(plan.recipient, step) },
-        )
-
-    private suspend fun dispatchComposerStep(thread: String, step: ComposerSendStep): String? =
-        when (step.kind) {
-            ComposerStepKind.Text -> submitComposerText(thread, step)
-            ComposerStepKind.Picture -> {
-                val uri = Uri.parse(step.attachment?.uri ?: return "not_submitted")
-                when (val picture = ChatOutgoingMedia.preparePicture(app.contentResolver, uri)) {
-                    is MediaReady.Failed -> { notice = picture.reason; "not_submitted" }
-                    is MediaReady.Picture -> submitComposerMediaStep(thread, step) { session, control ->
-                        session.sendPicture(control, picture.jpeg)
-                    }
-                    else -> "not_submitted"
-                }
-            }
-            ComposerStepKind.File -> {
-                val uri = Uri.parse(step.attachment?.uri ?: return "not_submitted")
-                when (val attachment = ChatOutgoingMedia.prepareFile(app.contentResolver, uri)) {
-                    is MediaReady.Failed -> { notice = attachment.reason; "not_submitted" }
-                    is MediaReady.File -> submitComposerMediaStep(thread, step) { session, control ->
-                        session.sendFile(control, attachment.bytes)
-                    }
-                    else -> "not_submitted"
-                }
-            }
-            ComposerStepKind.Video -> {
-                val uri = Uri.parse(step.attachment?.uri ?: return "not_submitted")
-                when (val video = ChatOutgoingMedia.prepareVideo(app, uri)) {
-                    is MediaReady.Failed -> { notice = video.reason; "not_submitted" }
-                    is MediaReady.Video -> submitComposerMediaStep(thread, step) { session, control ->
-                        session.sendVideo(control, video.movie, video.poster)
-                    }
-                    else -> "not_submitted"
-                }
-            }
-        }
-
-    private suspend fun submitComposerText(thread: String, step: ComposerSendStep): String {
-        val session = owner ?: return "not_submitted"
-        val ticket = generation
-        var persisted = false
-        var submitted = false
-        try {
-            withContext(Dispatchers.IO) { store.enqueue(step.operationId, thread, step.clientId, step.createdAt, step.request) }
-            persisted = true
-            publishLocal()
-            return wire.withLock {
-                if (ticket != generation || !foreground || owner !== session ||
-                    !withContext(Dispatchers.IO) { store.canMessage(thread) }
-                ) {
-                    withContext(Dispatchers.IO) { store.settle(step.operationId, "not_submitted") }
-                    return@withLock "not_submitted"
-                }
-                if (!withContext(Dispatchers.IO) { store.begin(step.operationId) }) return@withLock "needs_review"
-                if (ticket != generation || !foreground || owner !== session) {
-                    withContext(NonCancellable + Dispatchers.IO) { store.settle(step.operationId, "not_submitted") }
-                    return@withLock "not_submitted"
-                }
-                submitted = true
-                val reply = session.call(step.request, 30_000)
-                val kind = reply.optString("kind")
-                val phase = if (kind in setOf("accepted", "rejected", "not_submitted")) kind else "needs_review"
-                withContext(NonCancellable + Dispatchers.IO) { store.settle(step.operationId, phase, reply) }
-                if (phase == "needs_review" && ticket == generation) notice = tr("发送结果待确认，请勿重复发送。")
-                phase
-            }
-        } catch (failure: Exception) {
-            if (persisted) withContext(NonCancellable + Dispatchers.IO) {
-                store.settle(step.operationId, if (submitted) "needs_review" else "not_submitted")
-            }
-            if (failure is CancellationException) throw failure
-            notice = if (submitted) tr("发送结果待确认，请勿重复发送。") else tr("消息尚未发送。")
-            return if (submitted) "needs_review" else "not_submitted"
-        }
-    }
-
-    private suspend fun submitComposerMediaStep(
-        thread: String,
-        step: ComposerSendStep,
-        submit: suspend (RustSession, ByteArray) -> ByteArray?,
-    ): String {
-        val controlBytes = step.request.toString().toByteArray(Charsets.UTF_8)
-        if (controlBytes.size > MediaSendRequests.MAX_CONTROL_BYTES) {
-            notice = tr("消息头过长，无法发送。")
-            return "not_submitted"
-        }
-        val payload = JSONObject(step.request.toString()).put("body", step.body)
-        var persisted = false
-        var submitted = false
-        try {
-            withContext(Dispatchers.IO) { store.enqueue(step.operationId, thread, step.clientId, step.createdAt, payload) }
-            persisted = true
-            publishLocal()
-            val outcome = withNativeLease { session, leaseTicket ->
-                if (leaseTicket != generation || !foreground || owner !== session ||
-                    !withContext(Dispatchers.IO) { store.canMessage(thread) }
-                ) {
-                    withContext(Dispatchers.IO) { store.settle(step.operationId, "not_submitted") }
-                    return@withNativeLease MediaSendOutcome.NOT_SUBMITTED
-                }
-                if (!withContext(Dispatchers.IO) { store.begin(step.operationId) }) {
-                    return@withNativeLease MediaSendOutcome.SKIPPED
-                }
-                submitted = true
-                val reply = submit(session, controlBytes)
-                val phase = MediaSendRequests.receiptPhase(reply)
-                val receipt = MediaSendRequests.receiptJson(reply)
-                withContext(NonCancellable + Dispatchers.IO) { store.settle(step.operationId, phase, receipt) }
-                MediaSendOutcome.forPhase(phase)
-            }
-            if (outcome == null) {
-                withContext(NonCancellable + Dispatchers.IO) { store.settle(step.operationId, "not_submitted") }
-                notice = tr("消息尚未发送。")
-                return "not_submitted"
-            }
-            return when (outcome) {
-                MediaSendOutcome.ACCEPTED -> "accepted"
-                MediaSendOutcome.REJECTED -> "rejected"
-                MediaSendOutcome.NEEDS_REVIEW -> { notice = tr("发送结果待确认，请勿重复发送。"); "needs_review" }
-                MediaSendOutcome.SKIPPED -> "needs_review"
-                else -> { notice = tr("消息尚未发送。"); "not_submitted" }
-            }
-        } catch (failure: Exception) {
-            if (persisted) withContext(NonCancellable + Dispatchers.IO) {
-                store.settle(step.operationId, if (submitted) "needs_review" else "not_submitted")
-            }
-            if (failure is CancellationException) throw failure
-            notice = if (submitted) tr("发送结果待确认，请勿重复发送。") else tr("消息尚未发送。")
-            return if (submitted) "needs_review" else "not_submitted"
-        }
-    }
-
-    // —— 出站媒体：与 submitText 同一条出站队列、同一套回执规则（不重放、不猜回执）。
-    // 差别只在载荷：控制 JSON + 二进制经 RustSession 的 send* 包装提交；
-    // 媒体字节绝不落 SQLite，outbox 气泡只存 body 元数据（"[图片]" 等）。
-
-    /** 单张图片（无分组字段）。 */
-    fun sendPicture(uri: Uri) = sendPictureGroup(listOf(uri))
-
-    /**
-     * 多图：N≥2 时整组共享 image_group_id/count，逐张顺序提交；
-     * 任一张非 accepted（拒绝/不确定/失败）即停——继续发会制造半组，重发会制造重复。
-     */
-    fun sendPictureGroup(uris: List<Uri>) {
-        val thread = selectedThread ?: return
-        if (uris.isEmpty() || disposed || !foreground || !canSend || mediaSending) return
-        val ticket = generation
-        scope.launch {
-            mediaSending = true
-            notice = null
-            try {
-                // 先把整组在本地准备好：任何一张不可读/压不动就整组不发。
-                val prepared = ArrayList<ByteArray>(uris.size)
-                for (uri in uris) {
-                    val picture = ChatOutgoingMedia.preparePicture(app.contentResolver, uri)
-                    if (picture is MediaReady.Failed) {
-                        if (ticket == generation) notice = picture.reason
-                        return@launch
-                    }
-                    if (picture !is MediaReady.Picture) return@launch
-                    prepared += picture.jpeg
-                }
-                val groupID = if (prepared.size >= 2) UUID.randomUUID().toString() else null
-                val total = prepared.size
-                for (jpeg in prepared) {
-                    val outcome = submitPictureItem(thread, jpeg, groupID, total)
-                    if (outcome != MediaSendOutcome.ACCEPTED) break
-                }
-            } finally {
-                mediaSending = false
-                if (ticket == generation) publishLocal()
-            }
-        }
-    }
-
-    private suspend fun submitPictureItem(
-        thread: String,
-        jpeg: ByteArray,
-        groupID: String?,
-        total: Int,
-    ): MediaSendOutcome {
-        when (val reason = MediaSendRequests.pictureBytesReason(jpeg)) {
-            null -> Unit
-            else -> {
-                notice = reason
-                return MediaSendOutcome.INVALID
-            }
-        }
-        return submitMediaOperation(
-            thread = thread,
-            body = tr("[图片]"),
-            build = { operation, clientId, createdAt ->
-                MediaSendRequests.pictureControl(
-                    operation, saved.account, thread, clientId, createdAt,
-                    groupID,
-                    if (groupID != null) total else null,
-                )
-            },
-            submit = { session, control -> session.sendPicture(control, jpeg) },
-        )
-    }
-
-    fun sendVideo(uri: Uri) {
-        val thread = selectedThread ?: return
-        if (disposed || !foreground || !canSend || mediaSending) return
-        val ticket = generation
-        scope.launch {
-            mediaSending = true
-            notice = null
-            try {
-                when (val video = ChatOutgoingMedia.prepareVideo(app, uri)) {
-                    is MediaReady.Failed -> if (ticket == generation) notice = video.reason
-                    is MediaReady.Video -> submitMediaOperation(
-                        thread = thread,
-                        body = tr("[视频]"),
-                        build = { operation, clientId, createdAt ->
-                            MediaSendRequests.videoControl(
-                                operation, saved.account, thread, clientId, createdAt, video.seconds)
-                        },
-                        submit = { session, control -> session.sendVideo(control, video.movie, video.poster) },
-                    )
-                    else -> Unit
-                }
-            } finally {
-                mediaSending = false
-                if (ticket == generation) publishLocal()
-            }
-        }
-    }
-
-    fun sendFile(uri: Uri) {
-        val thread = selectedThread ?: return
-        if (disposed || !foreground || !canSend || mediaSending) return
-        val ticket = generation
-        scope.launch {
-            mediaSending = true
-            notice = null
-            try {
-                when (val attachment = ChatOutgoingMedia.prepareFile(app.contentResolver, uri)) {
-                    is MediaReady.Failed -> if (ticket == generation) notice = attachment.reason
-                    is MediaReady.File -> submitMediaOperation(
-                        thread = thread,
-                        body = tr("[文件] ") + attachment.name,
-                        build = { operation, clientId, createdAt ->
-                            MediaSendRequests.fileControl(
-                                operation, saved.account, thread, clientId, createdAt, attachment.name)
-                        },
-                        submit = { session, control -> session.sendFile(control, attachment.bytes) },
-                    )
-                    else -> Unit
-                }
-            } finally {
-                mediaSending = false
-                if (ticket == generation) publishLocal()
-            }
-        }
-    }
-
-    fun sendVoice(pcm: ByteArray) {
-        val thread = selectedThread ?: return
-        if (disposed || !foreground || !canSend || mediaSending) return
-        when (val reason = MediaSendRequests.voiceBytesReason(pcm)) {
-            null -> Unit
-            else -> {
-                notice = reason
-                return
-            }
-        }
-        // 32000 字节/秒（16 kHz × s16le）；不足 1 秒按 1 秒展示。
-        val seconds = ((pcm.size + 31_999) / 32_000).coerceIn(1, MediaSendRequests.MAX_VOICE_MS / 1000)
-        val ticket = generation
-        scope.launch {
-            mediaSending = true
-            notice = null
-            try {
-                submitMediaOperation(
-                    thread = thread,
-                    body = tr("[语音] ") + seconds + "″",
-                    build = { operation, clientId, createdAt ->
-                        MediaSendRequests.voiceControl(operation, saved.account, thread, clientId, createdAt)
-                    },
-                    submit = { session, control -> session.sendVoice(control, pcm) },
-                )
-            } finally {
-                mediaSending = false
-                if (ticket == generation) publishLocal()
-            }
-        }
-    }
-
-    /**
-     * 媒体出站公共流水：enqueue（只存元数据）→ publishLocal → [withNativeLease] 拿前台会话
-     * → canMessage/begin → RustSession send* → settle。绝不重试；不确定一律 needs_review。
-     * 与 [submitText] 的区别只有：提交通道是 RustSession 包装而非 session.call，且载荷是二进制。
-     */
-    private suspend fun submitMediaOperation(
-        thread: String,
-        body: String,
-        build: (String, Long, Long) -> MediaSendControl,
-        submit: suspend (RustSession, ByteArray) -> ByteArray?,
-    ): MediaSendOutcome {
-        val ticket = generation
-        val operationID = UUID.randomUUID().toString()
-        val clientID = XmNative.textClientId(operationID.toByteArray(Charsets.UTF_8))
-        if (clientID == 0L) {
-            notice = tr("无法生成消息标识。")
-            return MediaSendOutcome.INVALID
-        }
-        val createdAt = System.currentTimeMillis() / 1000
-        val control = build(operationID, clientID, createdAt)
-        if (control !is MediaSendControl.Ok) {
-            notice = (control as MediaSendControl.Invalid).reason
-            return MediaSendOutcome.INVALID
-        }
-        val controlBytes = control.json.toString().toByteArray(Charsets.UTF_8)
-        if (controlBytes.size > MediaSendRequests.MAX_CONTROL_BYTES) {
-            notice = tr("消息头过长，无法发送。")
-            return MediaSendOutcome.INVALID
-        }
-        val payload = JSONObject(control.json.toString()).put("body", body)
-        var persisted = false
-        var submitted = false
-        try {
-            withContext(Dispatchers.IO) { store.enqueue(operationID, thread, clientID, createdAt, payload) }
-            persisted = true
-            publishLocal()
-            val outcome = withNativeLease { session, leaseTicket ->
-                if (leaseTicket != generation || !foreground || owner !== session ||
-                    !withContext(Dispatchers.IO) { store.canMessage(thread) }
-                ) {
-                    withContext(Dispatchers.IO) { store.settle(operationID, "not_submitted") }
-                    return@withNativeLease MediaSendOutcome.NOT_SUBMITTED
-                }
-                if (!withContext(Dispatchers.IO) { store.begin(operationID) }) {
-                    return@withNativeLease MediaSendOutcome.SKIPPED
-                }
-                submitted = true
-                // Never retry this call: a missing receipt may still mean delivery succeeded.
-                val reply = submit(session, controlBytes)
-                val phase = MediaSendRequests.receiptPhase(reply)
-                val receipt = MediaSendRequests.receiptJson(reply)
-                withContext(NonCancellable + Dispatchers.IO) { store.settle(operationID, phase, receipt) }
-                MediaSendOutcome.forPhase(phase)
-            }
-            if (outcome == null) {
-                // 无前台连接：已入队条目落为未提交，不盲目补发。
-                withContext(NonCancellable + Dispatchers.IO) { store.settle(operationID, "not_submitted") }
-                notice = tr("消息尚未发送。")
-                return MediaSendOutcome.NOT_SUBMITTED
-            }
-            when (outcome) {
-                MediaSendOutcome.NEEDS_REVIEW -> notice = tr("发送结果待确认，请勿重复发送。")
-                MediaSendOutcome.NOT_SUBMITTED -> notice = tr("消息尚未发送。")
-                else -> Unit
-            }
-            return outcome
-        } catch (failure: Exception) {
-            if (persisted) withContext(NonCancellable + Dispatchers.IO) {
-                store.settle(operationID, if (submitted) "needs_review" else "not_submitted")
-            }
-            notice = if (submitted) tr("发送结果待确认，请勿重复发送。") else tr("消息尚未发送。")
-            if (failure is CancellationException) throw failure
-            return if (submitted) MediaSendOutcome.NEEDS_REVIEW else MediaSendOutcome.NOT_SUBMITTED
         }
     }
 
@@ -1964,6 +1929,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val boundary = olderBoundary
         val more = hasOlder
         var kinds: Map<String, String> = emptyMap()
+        val manualUnreadSnapshot = manualUnreadThreads
         val local = withContext(Dispatchers.IO) {
             var windowFull = false
             var oldest: MessageStore.MessagePosition? = null
@@ -1979,6 +1945,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 summaries = store.conversations().map {
                     val latest = it.latest
                     val outgoing = latest.optBoolean("outgoing")
+                    val effectiveUnread = maxOf(it.unreadCount, if (it.threadID in manualUnreadSnapshot) 1 else 0)
                     val hasMention = if (it.unreadCount > 0 && !outgoing) {
                         val mentions = latest.optJSONArray("mentionIDs")
                         if (mentions != null) {
@@ -2004,7 +1971,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                         timestamp = latest.optLong("timestamp"),
                         outgoing = outgoing,
                         title = runCatching { directory.name(it.threadID) }.getOrNull() ?: it.threadID,
-                        unreadCount = it.unreadCount,
+                        unreadCount = effectiveUnread,
                         hasMention = hasMention,
                         latestSenderName = senderName,
                     )
@@ -2051,6 +2018,20 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 }
             }
             val page = thread?.let { store.messages(it) }
+            val storedFriendReqs = store.friendRequests().mapNotNull { obj ->
+                if (!obj.optBoolean("incoming", true)) return@mapNotNull null
+                val peer = obj.optString("peer")
+                val serverId = obj.optString("serverID").ifBlank { obj.optString("serverId") }
+                val packet = obj.optString("protectedPacket")
+                if (peer.isBlank() || serverId.isBlank() || packet.isBlank()) return@mapNotNull null
+                IncomingFriendItem(
+                    peer = peer,
+                    displayName = obj.optString("nickname").ifBlank { peer },
+                    greeting = obj.optString("greeting"),
+                    serverId = serverId,
+                    packet = packet,
+                )
+            }
             LocalSnapshot(
                 threads = summaries,
                 rows = rows,
@@ -2061,12 +2042,14 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 kinds = kinds,
                 drafts = storedDrafts,
                 senderNames = resolvedSenderNames,
+                friendRequests = storedFriendReqs,
             )
         }
         if (revision == messagesRevision && selection == selectionRevision && selectedThread == thread) {
             threads = local.threads
             messages = local.rows
             senderNames = local.senderNames
+            incomingFriends = local.friendRequests
             val mergedDrafts = local.drafts.toMutableMap()
             draftCache.forEach { (k, v) ->
                 if (v.isNotBlank()) mergedDrafts[k] = v else mergedDrafts.remove(k)
@@ -2076,7 +2059,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             hasOlder = local.more
             if (local.windowFull) notice = HISTORY_WINDOW_NOTICE
             canSend = local.allowed && foreground && owner != null && state is InboxState.Connected
-            privateMode = thread != null && PrivateVault.isEnabled(app, saved.account, thread)
             val connected = state as? InboxState.Connected
             if (connected != null) state = connected.copy(threads = local.threads)
             businessKinds = local.kinds
@@ -2099,6 +2081,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         val kinds: Map<String, String>,
         val drafts: Map<String, String>,
         val senderNames: Map<String, String>,
+        val friendRequests: List<IncomingFriendItem>,
     )
 
     fun pause() {
@@ -2108,95 +2091,13 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     fun dispose() {
         if (disposed) return
         disposed = true
-        ReceiveService.stop(app)
         retire()
         scope.cancel()
         draftWrites.close()
     }
-    /** 收集本轮接收里可提醒的入站行；判过一次的键不再提醒（与 iOS 的 known 集合一致）。 */
-    private fun collectAlertCandidates(page: JSONObject) {
-        val rows = page.optJSONArray("messages") ?: return
-        for (index in 0 until rows.length()) {
-            val row = rows.optJSONObject(index) ?: continue
-            val entry = MessageAlerts.candidate(row) ?: continue
-            if (entry.key in alertedKeys) continue
-            alertCandidates.add(entry)
-        }
-    }
-
-    /**
-     * 追平后判定一次（对应 iOS newestForegroundChatAlert）：界面可见时由应用内提示负责，
-     * 这里只在后台收信时发系统通知；被跳过的键不再重试，避免迟到的提醒。
-     */
-    private suspend fun deliverAlerts() {
-        val candidates = ArrayList(alertCandidates)
-        alertCandidates.clear()
-        if (candidates.isEmpty()) return
-        candidates.forEach { alertedKeys.add(it.key) }
-        while (alertedKeys.size > 512) alertedKeys.remove(alertedKeys.first())
-        if (appVisible || !MessageNotifier.allowed(app) || !AppPreferences(app).backgroundReceive(saved.account)) return
-        // 已读水位与会话可达性都是本机数据库读取，放到 IO 线程后再判定。
-        val (unread, unreachable) = withContext(Dispatchers.IO) {
-            val unread = HashSet<AlertKey>()
-            val unreachable = HashSet<AlertKey>()
-            for (entry in candidates) {
-                if (entry.timestampMillis > store.readCutoff(entry.key.threadID) * 1000L) unread.add(entry.key)
-                if (entry.key.threadID == saved.account || !store.canMessage(entry.key.threadID)) unreachable.add(entry.key)
-            }
-            unread to unreachable
-        }
-        val decision = MessageAlerts.decide(candidates, alertStartMillis, System.currentTimeMillis(), unread) { key ->
-            when {
-                preferenceEntries[key.threadID]?.muted == true -> AlertSkip.MUTED
-                selectedThread == key.threadID -> AlertSkip.READING
-                key in unreachable -> AlertSkip.UNAVAILABLE
-                else -> null
-            }
-        }
-        val key = (decision as? AlertDecision.Show)?.key ?: return
-        val (title, body) = MessageAlerts.messageText(
-            threads.firstOrNull { it.id == key.threadID }?.title, key.threadID, appName(),
-        )
-        MessageNotifier.notifyMessage(app, key.threadID, title, body)
-    }
-
-    private fun appName(): String = app.applicationInfo.loadLabel(app.packageManager).toString()
-
-    /** 后台期间每分钟同步一次朋友圈互动；新到的互动由 [deliverMomentsNotice] 提醒。 */
-    private fun syncMomentsInBackground() {
-        val now = System.currentTimeMillis()
-        if (appVisible || now - lastMomentsSyncMillis < 60_000L) return
-        lastMomentsSyncMillis = now
-        interactionsRef?.sync()
-    }
-
-    private fun deliverMomentsNotice(items: List<MomentsInteractionsModel.Interaction>) {
-        if (items.isEmpty() || appVisible || !MessageNotifier.allowed(app) ||
-            !AppPreferences(app).backgroundReceive(saved.account)
-        ) {
-            return
-        }
-        val first = items.first()
-        val author = threads.firstOrNull { it.id == first.fromUsername }?.title?.takeIf { it != first.fromUsername }
-            ?: first.fromNickname.ifBlank { first.fromUsername }
-        val summary = interactionSummary(first)
-        val title: String
-        val body: String
-        if (items.size == 1) {
-            title = author
-            body = if (first.kind == 2 && first.content.isNotEmpty()) summary + first.content else summary
-        } else {
-            title = tr("朋友圈新互动")
-            body = author + tr(" 等 ") + items.size + tr(" 条新互动消息")
-        }
-        MessageNotifier.notifyMoments(app, title, body)
-    }
-
     private fun retire() {
         generation++
         nativeGeneration = 0L
-        // 通话依赖前台租约与音频端口：租约一失效就不再继续（不发网络请求）。
-        callControllerRef?.cancel()
         canSend = false
         refreshing = false
         refreshRequested = false
@@ -2215,23 +2116,25 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         if (reply.optString("kind") != "error") return reply
         val code = reply.optString("error")
         throw when (code) {
-            "approval_required", "saved_device_approval_required" -> InboxFailure(tr("微信要求重新确认此设备。"), false)
-            "vault_missing", "vault_invalid", "saved_device_trust_rejected", "account_mismatch" -> InboxFailure(tr("本机授权不可用（{0}）。", code), false)
-            "vault_unavailable" -> InboxFailure(tr("请解锁设备后重试访问安全存储。"), true)
-            else -> InboxFailure(tr("连接暂时不可用（{0}）。", code), true)
+            "approval_required", "saved_device_approval_required" -> InboxFailure("微信要求重新确认此设备。", false)
+            "vault_missing", "vault_invalid", "saved_device_trust_rejected", "account_mismatch" -> InboxFailure("本机授权不可用（$code）。", false)
+            "vault_unavailable" -> InboxFailure("请解锁设备后重试访问安全存储。", true)
+            else -> InboxFailure("连接暂时不可用（$code）。", true)
         }
     }
     private fun failureText(failure: Exception) = when (failure) {
-        is RustSession.TimedOut -> tr("连接超时，请稍后重试。")
+        is RustSession.TimedOut -> "连接超时，请稍后重试。"
         is InboxFailure -> failure.detail
-        else -> tr("连接或本机消息存储暂时不可用，请重试。")
+        else -> "连接或本机消息存储暂时不可用，请重试。"
     }
 }
 
 private const val MESSAGE_WINDOW_LIMIT = 1000
-private val HISTORY_WINDOW_NOTICE: String get() = tr("当前最多显示最近 1000 条消息；更早记录请使用本机搜索查找。")
+private const val HISTORY_WINDOW_NOTICE = "当前最多显示最近 1000 条消息；更早记录请使用本机搜索查找。"
 private const val SYNC_INTERVAL_MS = 3_000L
-private const val BACKGROUND_SYNC_INTERVAL_MS = 15_000L
+private const val PUSH_IDLE_SYNC_MS = 15_000L
+private const val PUSH_POLL_SLICE_MS = 400L
+private const val FOREGROUND_HEARTBEAT_MS = 25_000L
 private const val PREFERENCE_LOAD_LIMIT = 60
 private const val PREFERENCE_LOAD_INTERVAL_MS = 150L
 private const val PREFETCH_SEEN_LIMIT = 512
@@ -2245,15 +2148,13 @@ private fun mediaKindOf(stored: JSONObject): MediaReader.Kind {
         stored.optJSONObject("attachedImage") != null -> MediaReader.Kind.IMAGE
         stored.optJSONObject("attachedVoice") != null -> MediaReader.Kind.VOICE
         video != null && MediaViewerItems.playableVideo(video) -> MediaReader.Kind.VIDEO
-        else -> error(tr("消息不含可预览的媒体"))
+        else -> error("消息不含可预览的媒体")
     }
 }
 /**
- * 自动下载预取暂不启用：安卓侧目前没有账号隔离的媒体磁盘缓存，[prefetchOne] 下载完的字节会
- * 立刻被 close() 释放（图片在内存 Bitmap 上，文件直接删除），预取只有流量成本、没有收益。
- * 等缓存层落地（读路径改为「先查缓存、命中就免下载」）再打开这个开关与设置页选项。
+ * 账号隔离媒体磁盘缓存（AccountMediaCache）已落地，开启有界自动下载预取。
  */
-private const val PREFETCH_ENABLED = false
+private const val PREFETCH_ENABLED = true
 private const val TAG = "InboxController"
 
 /** Rust `valid_name_peers` 现为 1..=2（与 iOS `WorkspaceDirectory.swift` 两两一批一致）。 */
@@ -2279,7 +2180,7 @@ internal suspend fun loadDirectoryBatches(
     batchSize: Int = DIRECTORY_NAME_BATCH_MAX,
     batchLimit: Int = DIRECTORY_NAME_BATCH_LIMIT,
 ): Int {
-    require(batchSize in 1..DIRECTORY_NAME_BATCH_MAX) { tr("directory_names 每批最多 {0} 个 peer", DIRECTORY_NAME_BATCH_MAX) }
+    require(batchSize in 1..DIRECTORY_NAME_BATCH_MAX) { "directory_names 每批最多 $DIRECTORY_NAME_BATCH_MAX 个 peer" }
     require(batchLimit >= 0)
     val targets = threads.filter { isThreadPreferenceTarget(it, own) }.distinct()
     var applied = 0
@@ -2383,30 +2284,29 @@ internal class ReadReceiptLedger {
 
 /**
  * Actions whose Rust `Request` variant declares an `account` field; every other variant rejects it
- * (`deny_unknown_fields`). Generated from the 114 variants of `enum Request` in
+ * (`deny_unknown_fields`). Generated from the 97 variants of `enum Request` in
  * rust/crates/protocol-bridge/src/session_ffi.rs, using the `serde(rename)` name where present
  * (`SyncOpenImContacts` → `sync_openim_contacts`, `SubmitFriend` → `send_friend_request`).
- * Regenerate whenever a variant gains or loses `account`/`generation`;
- * android/scripts/check_feature_action_bindings.py verifies these two sets against the enum.
+ * Regenerate whenever a variant gains or loses `account`/`generation`.
  */
 private val ACTIONS_WITH_ACCOUNT = setOf(
-    "accept_discovered", "answer_call", "cloud_favorite_catalog", "cloud_favorite_detail",
-    "cloud_favorite_tag_index", "cloud_favorite_write", "cloud_favorites_page", "create_conference",
-    "decline_call", "dial_voice_call", "directory_tools", "invite_conference_members", "join_conference",
-    "logout", "moment_notices_read", "red_packet", "renew_rejected", "send_mini_program_card",
-    "send_music_card", "send_share", "send_text",
+    "cloud_favorite_catalog", "cloud_favorite_detail", "cloud_favorite_tag_index", "cloud_favorite_write", "cloud_favorites_page",
+    "moment_notices_read", "directory_tools",
+    "accept_discovered", "logout", "renew_rejected", "red_packet", "decline_call", "answer_call",
+    "join_conference", "create_conference", "invite_conference_members", "dial_voice_call",
+    "send_share", "send_mini_program_card", "send_music_card", "send_text",
 )
 
 /** Actions whose Rust `Request` variant has no `generation` field; injecting one is rejected. */
 private val ACTIONS_WITHOUT_GENERATION = setOf(
-    "accept_discovered", "accept_incoming_friend", "begin", "begin_saved_device", "contact",
-    "create_chatroom", "discover_friend", "edit_group", "edit_thread_preference", "finish",
-    "forget", "forwarded", "image", "logout", "notify_conversation_read", "open_contact_privacy",
-    "open_contact_removal", "open_group_management", "open_remark", "open_thread_preferences",
-    "poll", "recall", "reject_incoming_friend", "remember", "renew_rejected",
-    "reply_incoming_friend", "resume", "resume_completed_file", "saved_status", "send_friend_request",
-    "send_music_card", "send_share", "send_text", "submit_contact_privacy", "submit_contact_removal",
-    "submit_remark", "sync",
+    "begin", "begin_saved_device", "poll", "finish", "accept_discovered", "saved_status", "remember",
+    "forget", "resume", "logout", "renew_rejected", "sync", "create_chatroom", "notify_conversation_read",
+    "open_thread_preferences", "edit_thread_preference", "open_group_management", "edit_group",
+    "open_contact_removal", "submit_contact_removal", "open_contact_privacy", "submit_contact_privacy",
+    "open_remark", "submit_remark", "contact", "image", "discover_friend", "send_friend_request",
+    "accept_incoming_friend", "reject_incoming_friend", "reply_incoming_friend",
+    "forwarded", "recall", "send_share", "send_music_card", "send_text",
+    "resume_completed_file",
 )
 
 /**

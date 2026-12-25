@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <!-- Deep emerald diagonal gradient matching iOS AppIcon (render-litetalk-icon.swift) -->
+    <path android:pathData="M0,0 H1024 V1024 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="925"
+                android:endY="985"
+                android:startX="40"
+                android:startY="40"
+                android:type="linear">
+                <item android:color="#FF0E453A" android:offset="0.0" />
+                <item android:color="#FF092A27" android:offset="0.5" />
+                <item android:color="#FF071E21" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Soft radial highlight in the upper-left quadrant -->
+    <path android:pathData="M0,0 H1024 V1024 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="310"
+                android:centerY="260"
+                android:gradientRadius="655"
+                android:type="radial">
+                <item android:color="#4737CEA5" android:offset="0.0" />
+                <item android:color="#0020AF90" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

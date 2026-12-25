@@ -54,7 +54,6 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
-import dev.agentwechat.litetalk.i18n.tr
 
 /**
  * 会话行，视觉层次对齐 iOS `ChatRow`（ios/App/XiaoeMeiApp.swift:1740）。
@@ -90,15 +89,20 @@ internal fun ConversationRow(
     onToggleMute: (() -> Unit)? = null,
     draftPreview: String? = null,
     onMarkRead: (() -> Unit)? = null,
+    onMarkUnread: (() -> Unit)? = null,
+    onHideThread: (() -> Unit)? = null,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
     val density = LocalDensity.current
     var menuOpen by remember(thread.id) { mutableStateOf(false) }
     val showMarkRead = thread.unreadCount > 0 && onMarkRead != null
-    val swipeActionsEnabled = (canPin && onTogglePin != null) || (canMute && onToggleMute != null) || showMarkRead
-    val actionWidthDp = 72.dp
-    val actionCount = (if (showMarkRead) 1 else 0) + 2
+    val showMarkUnread = thread.unreadCount == 0 && onMarkUnread != null
+    val showReadToggle = showMarkRead || showMarkUnread
+    val showHide = onHideThread != null
+    val swipeActionsEnabled = (canPin && onTogglePin != null) || (canMute && onToggleMute != null) || showReadToggle || showHide
+    val actionWidthDp = 68.dp
+    val actionCount = (if (showReadToggle) 1 else 0) + 2 + (if (showHide) 1 else 0)
     val maxRevealPx = with(density) { (actionWidthDp * actionCount).toPx() }
     var rawOffsetX by remember(thread.id) { mutableFloatStateOf(0f) }
     var dragging by remember(thread.id) { mutableStateOf(false) }
@@ -122,7 +126,7 @@ internal fun ConversationRow(
                     .matchParentSize(),
                 horizontalArrangement = Arrangement.End,
             ) {
-                if (showMarkRead) {
+                if (showReadToggle) {
                     Box(
                         modifier = Modifier
                             .width(actionWidthDp)
@@ -130,12 +134,12 @@ internal fun ConversationRow(
                             .background(colors.tintBlue)
                             .clickable {
                                 rawOffsetX = 0f
-                                onMarkRead?.invoke()
+                                if (showMarkRead) onMarkRead?.invoke() else onMarkUnread?.invoke()
                             },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = tr("标为已读"),
+                            text = if (showMarkRead) "标为已读" else "标为未读",
                             style = type.footnote,
                             color = colors.tokenWhite,
                             maxLines = 1,
@@ -154,7 +158,7 @@ internal fun ConversationRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (pinned) tr("取消置顶") else tr("置顶"),
+                        text = if (pinned) "取消置顶" else "置顶",
                         style = type.footnote,
                         color = colors.accentContentColor(),
                         maxLines = 1,
@@ -172,11 +176,31 @@ internal fun ConversationRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (muted) tr("提醒") else tr("免打扰"),
+                        text = if (muted) "提醒" else "免打扰",
                         style = type.footnote,
                         color = colors.tokenWhite,
                         maxLines = 1,
                     )
+                }
+                if (showHide) {
+                    Box(
+                        modifier = Modifier
+                            .width(actionWidthDp)
+                            .fillMaxHeight()
+                            .background(colors.destructive)
+                            .clickable {
+                                rawOffsetX = 0f
+                                onHideThread?.invoke()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "隐藏",
+                            style = type.footnote,
+                            color = colors.tokenWhite,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -255,15 +279,15 @@ internal fun ConversationRow(
                                             color = colors.destructive,
                                             fontWeight = FontWeight.Medium,
                                         ),
-                                    ) { append(tr("[有人@我] ")) }
+                                    ) { append("[有人@我] ") }
                                     if (senderPrefix != null) append("$senderPrefix：")
                                     append(thread.preview)
                                 }
                                 draftText.isNotEmpty() -> {
-                                    withStyle(SpanStyle(color = colors.destructive)) { append(tr("[草稿] ")) }
+                                    withStyle(SpanStyle(color = colors.destructive)) { append("[草稿] ") }
                                     append(draftText)
                                 }
-                                thread.outgoing -> append(tr("我：{0}", thread.preview))
+                                thread.outgoing -> append("我：${thread.preview}")
                                 senderPrefix != null -> append("$senderPrefix：${thread.preview}")
                                 else -> append(thread.preview)
                             }
@@ -282,7 +306,7 @@ internal fun ConversationRow(
                             if (muted) {
                                 Icon(
                                     imageVector = PyIcons.muted,
-                                    contentDescription = tr("消息免打扰"),
+                                    contentDescription = "消息免打扰",
                                     tint = colors.tertiaryText,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -290,7 +314,7 @@ internal fun ConversationRow(
                             if (pinned) {
                                 Icon(
                                     imageVector = PyIcons.pin,
-                                    contentDescription = tr("已置顶"),
+                                    contentDescription = "已置顶",
                                     tint = colors.tertiaryText,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -311,16 +335,25 @@ internal fun ConversationRow(
         ) {
             if (showMarkRead) {
                 DropdownMenuItem(
-                    text = { Text(tr("标为已读")) },
+                    text = { Text("标为已读") },
                     leadingIcon = { Icon(PyIcons.doneAll, contentDescription = null) },
                     onClick = {
                         menuOpen = false
                         onMarkRead?.invoke()
                     },
                 )
+            } else if (showMarkUnread) {
+                DropdownMenuItem(
+                    text = { Text("标为未读") },
+                    leadingIcon = { Icon(PyIcons.notifications, contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        onMarkUnread?.invoke()
+                    },
+                )
             }
             DropdownMenuItem(
-                text = { Text(if (pinned) tr("取消置顶该会话") else tr("置顶该会话")) },
+                text = { Text(if (pinned) "取消置顶该会话" else "置顶该会话") },
                 leadingIcon = { Icon(PyIcons.pin, contentDescription = null) },
                 enabled = canPin && onTogglePin != null,
                 onClick = {
@@ -329,7 +362,7 @@ internal fun ConversationRow(
                 },
             )
             DropdownMenuItem(
-                text = { Text(if (muted) tr("开启消息提醒") else tr("消息免打扰")) },
+                text = { Text(if (muted) "开启消息提醒" else "消息免打扰") },
                 leadingIcon = { Icon(PyIcons.muted, contentDescription = null) },
                 enabled = canMute && onToggleMute != null,
                 onClick = {
@@ -337,6 +370,16 @@ internal fun ConversationRow(
                     onToggleMute?.invoke()
                 },
             )
+            if (showHide) {
+                DropdownMenuItem(
+                    text = { Text("不显示该聊天", color = colors.destructive) },
+                    leadingIcon = { Icon(PyIcons.visibilityOff, contentDescription = null, tint = colors.destructive) },
+                    onClick = {
+                        menuOpen = false
+                        onHideThread?.invoke()
+                    },
+                )
+            }
         }
     }
 }
@@ -355,7 +398,7 @@ private fun formatConversationTime(seconds: Long): String {
     val yesterday = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
     val isYesterday = yesterday.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
         yesterday.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
-    if (isYesterday) return tr("昨天")
+    if (isYesterday) return "昨天"
     val diffDays = (now.timeInMillis - millis) / 86_400_000L
     if (diffDays in 0L..6L) {
         return SimpleDateFormat("EEE", Locale.getDefault()).format(Date(millis))
