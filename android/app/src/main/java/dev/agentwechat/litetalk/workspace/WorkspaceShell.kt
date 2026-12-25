@@ -351,6 +351,7 @@ internal fun WorkspaceShell(
                             )
                         }
                         WorkspaceTab.Discover -> DiscoverTabScreen(
+                            ownAccount = saved.account,
                             featureCall = controller::featureCall,
                             momentsContent = { onBack ->
                                 if (state is InboxState.Connected) {

@@ -12,8 +12,9 @@
 
 ## 最近更新与影响
 
-| iOS 构建号 | 更新内容 | 对使用的影响 |
+| 构建 / 日期 | 更新内容 | 对使用的影响 |
 | --- | --- | --- |
+| **Android 与双端仓库对齐（2026-12-25）** | 统一多端仓库结构（`ios/`、`android/`、`rust/`、`Fixtures/`、`docs/`、`server.mjs`）；**Android 完成 Batch 1–6 及 Build 145 对齐**（`agent-wechat` v4.14.0）：事件驱动推送同步、部分文字引用回复（文本与媒体出站 + 入站展示）、1v1 高清 720p@24fps 视频上行与多人音视频会议、账号隔离与好友专属彩铃（`RingBack`）区间播放、朋友圈新动态红点与 `momentFeedRead`/`momentsPending` 同步、朋友圈/收藏媒体查看与 128 MiB LRU 磁盘缓存、Camera2+ZXing 扫码、听一听前台媒体服务、附近的人/摇一摇、小程序轻量运行时、PiliPlus 标签页 Canvas 弹幕、桌面小组件与系统分享接收。 | iOS 与 Android 现在可从同一仓库构建并共享 `agent-wechat` v4.14.0 Rust 协议核心；Android 已覆盖核心聊天、通话、媒体、朋友圈、收藏、小程序与 PiliPlus 流程（剩余界面差异见 [`ANDROID_IOS_PARITY_TODO.md`](ANDROID_IOS_PARITY_TODO.md)）。 |
 | **145（2026-12-24）** | **同步上游 `agent-wechat` v4.14.0**（1v1 高清 24fps 视频通话上行、旧版 type-50 VoIP 语音来电支持、朋友圈新动态提示与已读同步、文本与媒体消息部分引用回复）、**微信指数（`wxindex`）搜索路由与 JSON 解析修复**、**小程序 WeUI 扩展库（`wxfa43a4a7041a84de`）识别/缓存刷新/双档下载与分包脚本合成修复**，以及**中英文风险提示与免责声明**。 | 1v1 视频通话画质更清晰（24fps），旧版语音来电可正常接听；聊天支持选取部分文字进行引用回复；微信指数趋势卡片解析更准确；依赖 `weui-miniprogram` 的小程序组件与样式恢复正常渲染。 |
 | **144（2026-12-21）** | **全仓内存泄露、Jetsam OOM 与句柄生命周期深度治理**（远程图片流式限长与 `ImageIO` 缩略图下采样、音乐封面 32 MiB 像素上限、分享扩展磁盘流式子采样防 120 MB Jetsam 强杀、Rust 响应体/迁移语音/`.wxapkg` 限长读取与 WebP `image::Limits`、PiliPlus 后台下载 `expirationHandler` 到期自动暂停、小程序 HTTP/WebSocket 会话销毁、通话/语音/助听音频管线 `deinit` 回收及续体/睡眠定时器竞态修复）、**多语种本地化词条更新**，以及 **GitHub Actions 无签名 IPA 自动构建发布流水线**。 | 长时间挂机、密集浏览大图、系统分享大图及后台缓存视频时不再触发内存暴涨或后台断言超时强杀；音视频、网络会话与文件句柄退出即释放。 |
 | **143（2026-12-18）** | **通话语音与 CallKit 修复**（接通后默认开麦、修复 CallKit 音频与来电接听生命周期并改为默认关闭、`AVAudioEngine` 配置变更自动恢复、修复异常通话提示每次启动重复弹出）、**视频号与看一看边下边播**（头部实时流解密与缓存清理）、**微信状态发布器/历史与个人资料同步**、**服务通知/发票解析优化**，以及**小程序缺失路由兜底回退**。 | 通话接通后立即正常传声，不再被 CallKit 冲突阻断；“本机通话结果未确认”提示不再每次重启重复弹出；视频号与看一看视频支持流式即点即播。 |
@@ -139,12 +140,24 @@
 
 <img src="ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="小而美图标：双聊天气泡和字母 L">
 
-**一款用 SwiftUI 开发、由 iPhone 直接连接微信的独立聊天客户端。** 不需要 Mac、Hub 或桌面服务常驻。本项目不是腾讯或微信的官方产品。
+**一款原生 iOS（SwiftUI）与 Android（Kotlin / Jetpack Compose）独立微信客户端，两端共享同一套 Rust 协议与媒体核心（`rust/`，已同步上游 `agent-wechat` v4.14.0）。** 不需要 Mac、Hub 或桌面服务常驻。本项目不是腾讯或微信的官方产品。
+
+## 仓库结构
+
+```text
+ios/                       SwiftUI iOS 应用、Xcode 工程、分享/小组件扩展与 Swift 测试
+android/                   Kotlin / Jetpack Compose Android 应用、Gradle 工程与 JNI 桥接
+rust/                      共享 Rust 协议与媒体核心（xiaomei-protocol-bridge 及扩展 crate）
+Fixtures/                  Rust 与 Android 测试共用的协议样例
+docs/                      架构文档与 Android 可行性/对齐说明
+server.mjs                 可选的本地 Node.js 预览服务（npm run dev）
+ANDROID_IOS_PARITY_TODO.md Android vs iOS 对齐清单（Batch 1–6）
+```
 
 ## 已支持的功能
 
 - **账号、登录与设备：** 使用另一台已登录微信的设备扫码登录（钥匙串保存授权）、可选局域网扫码确认、在线设备列表、跨端登录确认（`extdeviceloginconfirm*`）、个人资料修改（`profile_ext`）、扫一扫与个人二维码。
-- **核心消息与本地 SQLite 存储：** 单聊、群聊、公众号、服务通知、文件传输助手；SQLite 收件箱、待发与已读队列持久化；已读状态同步（`StatusNotify`，250ms 可见判定）、**标为未读**、消息撤回与撤回重新编辑、批量撤回、稍后提醒（`MsgRemind`）、输入状态提示、引用回复、拍一拍、进入会话直达最新消息及本地聊天记录搜索。
+- **核心消息与本地 SQLite 存储：** 单聊、群聊、公众号、服务通知、文件传输助手；SQLite 收件箱、待发与已读队列持久化；已读状态同步（`StatusNotify`，250ms 可见判定）、**标为未读**、消息撤回与撤回重新编辑、批量撤回、稍后提醒（`MsgRemind`）、输入状态提示、完整与部分文字引用回复（文本与媒体）、拍一拍、进入会话直达最新消息及本地聊天记录搜索。
 - **富媒体与卡片消息：** 图片清晰原图自动下载与后台返回媒体状态保留；WXGF/HEVC/GIF/WebP 解码；SILK 语音录制、播放、导出与语音转文字；视频与文件收发；收藏与商店表情、自制表情工具；位置与实时位置共享；消息翻译与语种检测；Markdown 与数学公式渲染；合并转发聊天记录预览与原件下载；音乐/听一听卡片、链接/文章卡片、小程序卡片、视频号卡片及多种 AppMsg/模板卡片。
 - **通讯录、群聊与企业微信（OpenIM）：** 搜索/添加/删除好友、新的朋友（查看、同意、拒绝、状态同步与通过后自动打招呼会话）、深度备注（描述、多电话、备注附图）、联系人标签、朋友权限（仅聊天/不让他看/不看他）、手机通讯录与雷达加朋友；完整群聊管理（群详情、公告、昵称、群二维码与撤销、入群审批、仅管理员改群名、群待办、特别关注、群接龙、面对面建群）；18 个 OpenIM 企业微信联系人与群聊 CGI。
 - **朋友圈：** 时间线与个人相册浏览、增量同步、钥匙串密封保护的本地 SQLite 留存归档（保留已删除动态）、1–9 图/视频/WXGF 解密播放、发表（纯文字/图片/视频/链接/文章/视频号/音乐/听一听/小程序）、点赞、评论、删除、分组标签、共同回忆、BGM 与相册封面。
@@ -152,13 +165,14 @@
 - **支付与交易通知：** 红包接收、详情查询与 `tenpay` 拆红包；转账查询、确认收款与退还；群收款（AA）详情查询（`newaaquerydetail`）；领取/收款/过期状态更新；我的红包封面、收货地址增删改查与智能解析、发票抬头。
 - **小程序、小游戏与内置小程序：** 26 个小程序 CGI、`wxapkg` 解包/解密/缓存、基础库与分包/外部插件解析、WebView 宿主运行时与 JSAPI 路由、`wx.cloud.callFunction`、RTMP/视频/选择器/存储/网络 API、最近使用持久化、诊断日志、实验性 WebGL 小游戏运行时（`UnityPlugin`/`qq-wxa-plugin`），以及内置中文小程序**寂静地球**与**更好生活指南**。
 - **微信生态模块：** 公众号聚合主页（`BizProfileV2`）与内置鉴权网页查看器（`GetA8Key`）、视频号（浏览/推荐流/搜索/点赞/评论/关注/收藏）、听一听（歌单/自建歌单/评论/星标/朋友推荐）、微信状态（查看/发布/点赞/统计）、看一看（Top Story）与搜一搜全局搜索、微信运动、只读卡包、微信来电铃声（`RingBack`）、订阅消息、群发助手与强提醒。
-- **音视频通话：** 基于 `wechat-calls` 的 1 对 1 语音与视频通话、音频中断与耳机切换恢复（恢复后默认静音）、可选后台语音通话、iOS 视频画中画（PiP）。
+- **音视频通话：** 基于 `wechat-calls` 的 1 对 1 语音与视频通话（含 1v1 高清 24fps 视频上行、旧版 type-50 语音来电支持、好友专属/自定义彩铃、音频中断与耳机切换恢复、可选后台语音通话、画中画 PiP）；Android 端另已接入多人音视频会议通话（`create_conference` / `join_conference`）。
 - **局域网聊天记录导入：** 对齐 macOS 原生微信接收端协议，支持扫码解析、从手机微信局域网导入聊天记录并自动更新本地 SQLite 会话和消息。
 - **PiliPlus 标签页与快捷分享：** 底部导航内置完整 SwiftUI 版 PiliPlus（首页、热门/排行、番剧 PGC、直播、专栏、动态、私信/系统通知、历史记录、收藏夹、稍后再看、离线缓存、弹幕列表/搜索、SponsorBlock 空降助手、全局搜索、登录与账号管理、完整设置项、默认横屏全屏播放），支持将视频卡片一键分享到微信联系人/群聊，并支持从最近会话中选择配置快速分享分组。
 - **本机私密会话、多语言与系统扩展：** 两台小而美设备间可选的端侧加密私密会话（支持 Face ID 销毁本机数据）、简体中文 / English / 跟随系统切换、`XiaoeMeiShareExtension`（系统分享面板扩展）与 `XiaoeMeiWidgetExtension`（桌面小组件）。
 
 ## 当前缺口与部分支持
 
+- **Android 与 iOS 界面差异：** Android 共享同一套 `rust/` 协议核心，已覆盖核心消息、推送同步、通话/会议、彩铃、部分引用回复、朋友圈/收藏媒体、扫码、听一听前台播控、位置共享、小程序、PiliPlus、桌面小组件与系统分享接收；但 `f46f011b` 精简的若干独立二级面板目前仅保留数据/请求/存储层（如 `topstory/`、`emojistore/`、`stickers/`、`search/` 落地页、`services/` 的 CareQuickCall/InvoiceTitles/MeServices、`LocalFavoritesScreen`、`MomentsInteractions*`/`MomentsRetention*`、`PrivateConversation*`），且 iOS 的双运行时小程序 `openBusinessView` / `openEmbeddedMiniProgram` 路由尚未移植到 Android 轻量 `MiniProgramRuntime.kt`（详见 [`ANDROID_IOS_PARITY_TODO.md`](ANDROID_IOS_PARITY_TODO.md)）。
 - **200+ 双端逆向 CGI 的自动化测试与多账号实测覆盖：** 从 iOS 与 macOS 双端微信协议逆向出的大量 CGI（尤其是 `cat1_ext`、`ecosystem_ext` 云端写入、朋友圈发帖边界、收藏云端写入、OpenIM 变更操作等）仍缺乏完整的自动化集成测试以及跨账号类型/地区的全量实测。
 - **复杂小程序与重度小游戏兼容性：** 采用 **Skyline** 原生渲染的生产级小程序、复杂异步分包与动态外部插件脚本（`loadJsFiles`）、云函数长轮询以及重度 Unity/WebGL 小游戏，在宿主 API 与渲染边界上与官方微信仍有兼容性缺口。
 - **聊天记录迁移范围：** 目前已实现模拟 macOS 接收端从手机微信单向导入聊天记录；冷门附件/特殊 AppMsg 记录格式及异常断点续传场景仍需更多真机验证。
@@ -169,21 +183,34 @@
 ## 未支持的功能
 
 - **主动资金转出与钱包/银行卡管理：** 不支持主动发红包、主动发起转账、发起群收款、商户扫码付款，以及微信支付钱包余额、银行卡管理或受生物认证/风控签名保护的 Tenpay 资金写操作。
-- **多人/群组 VoIP 音视频通话：** 目前仅支持 1 对 1 通话，不支持群语音与群视频通话。
+- **多人/群组 VoIP 音视频通话（iOS 端）：** Android 端已接入群聊会议通话（`create_conference` / `join_conference`），iOS 端目前仍仅支持 1 对 1 通话。
 - **视频号发布与开播：** 不支持发布视频号动态或发起视频号直播（仅支持浏览与互动）。
 - **账号注册与高敏安全管理：** 不支持新号注册、改密、解封、实名认证与高风险账号申诉找回。
 - **系统级锁屏常驻远程推送（APNs / PushKit）：** 不支持应用被系统终止或彻底挂起后的腾讯官方通道离线推送提醒。
 - **从微信服务器直接补拉多年全量云端历史消息：** 未经手机/桌面端迁移时，无法直接从腾讯服务器自动回溯全部历史记录。
-- **双向备份还原与冷门 LBS 社交：** 不支持从小而美反向导出聊天记录备份到手机/PC 微信，不支持附近的人、摇一摇、漂流瓶等功能。
+- **双向备份还原与漂流瓶：** 不支持从小而美反向导出聊天记录备份到手机/PC 微信，不支持漂流瓶。（Android 端发现页已接入「附近的人」`lbs_find_nearby` 与「摇一摇」`shake_match`。）
 - **App Store / TestFlight 分发：** 仅提供源码构建与未签名 IPA，需使用个人或企业 Apple 证书重签名后安装。
 
-## 在 Mac 上构建
+## 构建方式
+
+### 在 Mac 上构建 iOS
 
 1. 安装 Xcode 和 Rustup，使用 [`rust-toolchain.toml`](rust-toolchain.toml) 指定的 Rust 版本，并添加 `aarch64-apple-ios` 目标。
 2. 打开 [`ios/XiaoeMei.xcodeproj`](ios/XiaoeMei.xcodeproj)，选中 **XiaoeMei** scheme，选择自己的签名团队和 iPhone。内部产品名和包标识保持不变，覆盖升级时保留本机数据。
 3. 在设备上构建。标准构建不需要打包账号凭据；只想离线预览或测试时，可用 **OfflineUI** 测试配置。
 
-开发架构说明与协议细节见 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)。
+### 构建 Android（Gradle / NDK / Rust）
+
+1. 安装 JDK 17、Android SDK（`compileSdk`/`targetSdk` 36）、NDK `28.2.13676358` 以及 Rust `1.93.1`（`rustup target add aarch64-linux-android`）。
+2. 在 `android/local.properties` 配置 `sdk.dir=/path/to/android-sdk`。
+3. 执行：
+   ```sh
+   cd android
+   ./gradlew assembleDebug          # arm64-v8a
+   ./gradlew testDebugUnitTest      # 主机单元测试
+   ```
+
+多 ABI 参数与真机插桩基线见 [`android/README.md`](android/README.md)，开发架构说明与协议细节见 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)。也可通过 `npm run dev`（`node server.mjs`）启动可选的本地预览服务。
 
 ## 致谢
 

@@ -195,13 +195,15 @@ internal fun ChatComposerTray(
                                 prepared.originalTempFile,
                                 prepared.originalByteCount,
                                 prepared.originalSha256,
+                                pendingQuote,
                             )
                         } finally {
                             prepared.originalTempFile.delete()
                         }
                     } else {
-                        richHost.sendVideo(threadID, prepared.movieBytes, prepared.posterJpeg, prepared.durationSeconds)
+                        richHost.sendVideo(threadID, prepared.movieBytes, prepared.posterJpeg, prepared.durationSeconds, pendingQuote)
                     }
+                    onClearQuote()
                     onNotice(describeUploadReply(reply, if (useOriginal) "原画视频" else "视频"))
                 }
             } catch (_: Throwable) {
@@ -264,7 +266,8 @@ internal fun ChatComposerTray(
                         val reply = richHost.savePreparedSticker.invoke(preparedGif)
                         onNotice(describeUploadReply(reply, "收藏表情"))
                     } else {
-                        val reply = richHost.sendSticker(threadID, preparedGif)
+                        val reply = richHost.sendSticker(threadID, preparedGif, pendingQuote)
+                        onClearQuote()
                         onNotice(describeUploadReply(reply, "自定义表情"))
                     }
                 }
@@ -402,7 +405,8 @@ internal fun ChatComposerTray(
                             scope.launch {
                                 busyLabel = "正在编码并发送语音…"
                                 try {
-                                    val reply = richHost.sendVoice(threadID, pcm)
+                                    val reply = richHost.sendVoice(threadID, pcm, pendingQuote)
+                                    onClearQuote()
                                     onNotice(describeUploadReply(reply, "语音消息"))
                                 } catch (_: Throwable) {
                                     onNotice("语音发送未确认，请稍后重试。")
@@ -422,7 +426,8 @@ internal fun ChatComposerTray(
                             scope.launch {
                                 busyLabel = "正在发送表情…"
                                 try {
-                                    val reply = richHost.sendSticker(threadID, bytes)
+                                    val reply = richHost.sendSticker(threadID, bytes, pendingQuote)
+                                    onClearQuote()
                                     onNotice(describeUploadReply(reply, "表情"))
                                 } catch (_: Throwable) {
                                     onNotice("表情发送失败。")

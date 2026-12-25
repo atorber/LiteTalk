@@ -12,8 +12,9 @@ English | [简体中文](README.zh-CN.md)
 
 ## Latest updates and impact
 
-| iOS build | Changes | What it means for you |
+| Build / Date | Changes | What it means for you |
 | --- | --- | --- |
+| **Android & Repo Alignment (2026-12-25)** | Unified monorepo (`ios/`, `android/`, `rust/`, `Fixtures/`, `docs/`, `server.mjs`); **Android Batches 1–6 parity with Build 145** (`agent-wechat` v4.14.0): event-driven push sync, partial-text quoted replies (outgoing text/media & incoming display), 1v1 720p@24fps HD video uplink & multi-party conference calls, persisted/friend-exclusive `RingBack` interval playback, Moments unread dot & `momentFeedRead`/`momentsPending` sync, Moments/Favorites media downloads & per-account 128 MiB LRU disk cache, Camera2+ZXing QR scanner, Ting foreground service, Nearby/Shake, Mini Program runtime, PiliPlus tab with Canvas danmaku, AppWidget & system Share receiver. | Both iOS and Android now build from the same checkout and share the `agent-wechat` v4.14.0 Rust core; Android covers core messaging, calls, media, Moments, Favorites, Mini Programs, and PiliPlus flows (see [`ANDROID_IOS_PARITY_TODO.md`](ANDROID_IOS_PARITY_TODO.md) for remaining UI gaps). |
 | **145 (2026-12-24)** | **Upstream `agent-wechat` v4.14.0 sync** (HD 24fps 1-on-1 video uplink, legacy type-50 VoIP voice call support, Moments new-feed indicator & read sync, partial-text quoted replies for text/media), **WeChat Index (`wxindex`) search routes & JSON parsing fixes**, **Mini Program WeUI extended library (`wxfa43a4a7041a84de`) detection & split-package synthesis fixes**, plus **bilingual Disclaimer & Risk Notice**. | 1-on-1 video calls stream sharper 24fps video and incoming legacy voice calls connect properly; you can quote partial text from messages; WeChat Index trend cards parse reliably; Mini Programs depending on `weui-miniprogram` render with full components and styles. |
 | **144 (2026-12-21)** | **Full-repository memory-leak, Jetsam OOM & lifecycle hardening** (`BoundedRemoteImageFetcher` downsampling, `MusicArtworkCache` 32 MiB cap, Share Extension disk-backed `ImageIO` subsampling, Rust chunk-bounded HTTP/cache/migration reads & WebP `image::Limits`, PiliPlus background download `expirationHandler` pause protection, Mini Program `URLSession`/WebSocket teardown, `CallDeviceAudio`/`VoiceCapture`/`HearingAidController` `deinit` cleanup, and continuation/sleep-timer race fixes) plus **automated unsigned IPA GitHub Actions release workflow** and localization updates. | Long sessions, heavy media browsing, Share Sheet sharing, and background video caching no longer risk Jetsam OOM or background assertion kills; audio/network/file handles tear down cleanly without leaks. |
 | **143 (2026-12-18)** | **Call audio & CallKit fixes** (default unmute on connect, CallKit audio/answer lifecycle + opt-in default, `AVAudioEngine` configuration-change recovery, persistent acknowledgement of interrupted call notices), **Channels/Top Story streaming video playback** (on-the-fly prefix decryption + cache pruning), **Text Status composer/history & profile sync**, **service-push/invoice parsing**, and **Mini Program route fallback**. | Calls transmit your voice immediately upon connecting without CallKit audio conflicts; interrupted-call prompts no longer repeat on every launch; Channels and Top Story videos stream directly without waiting for full download. |
@@ -141,12 +142,24 @@ English | [简体中文](README.zh-CN.md)
 
 <img src="ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="LiteTalk icon: an L in two overlapping chat bubbles">
 
-**An independent SwiftUI chat client for iPhone that connects directly to WeChat.** It does not require a Mac, Hub, or desktop service to stay online. LiteTalk is not affiliated with or endorsed by WeChat or Tencent.
+**An independent native iOS (SwiftUI) and Android (Kotlin / Jetpack Compose) chat client powered by a shared Rust protocol and media core (`rust/`, synced with `agent-wechat` v4.14.0).** It connects directly to WeChat without requiring a Mac, Hub, or desktop service to stay online. LiteTalk is not affiliated with or endorsed by WeChat or Tencent.
+
+## Repository Structure
+
+```text
+ios/                       SwiftUI iOS app, Xcode project, Share/Widget extensions, Swift tests
+android/                   Kotlin / Jetpack Compose Android app, Gradle project, JNI bridge
+rust/                      Shared Rust protocol & media core (xiaomei-protocol-bridge + ext crates)
+Fixtures/                  Shared protocol fixtures embedded by Rust and Android tests
+docs/                      Architecture notes and Android feasibility/parity documentation
+server.mjs                 Optional local Node.js preview server (npm run dev)
+ANDROID_IOS_PARITY_TODO.md Android vs iOS parity checklist (Batches 1–6)
+```
 
 ## Supported Features
 
 - **Account, Login & Devices:** Sign in by scanning a QR code from another logged-in WeChat device (Keychain-persisted authorization), optional LAN QR confirmation, online device list, cross-device login confirmation (`extdeviceloginconfirm*`), profile editing (`profile_ext`), QR scanner, and personal QR code.
-- **Core Messaging & Local SQLite Storage:** 1:1 chats, group chats, Official Accounts, Service Notifications, File Transfer Helper; SQLite inbox & pending outbox/read-sync persistence; read-status sync (`StatusNotify`, 250 ms visibility threshold), **Mark as Unread**, recall & recall re-edit, batch revoke, message reminders (`MsgRemind`), typing indicators, quoting, pat/tickle, jump-to-latest on open, and local history search.
+- **Core Messaging & Local SQLite Storage:** 1:1 chats, group chats, Official Accounts, Service Notifications, File Transfer Helper; SQLite inbox & pending outbox/read-sync persistence; read-status sync (`StatusNotify`, 250 ms visibility threshold), **Mark as Unread**, recall & recall re-edit, batch revoke, message reminders (`MsgRemind`), typing indicators, full & partial-text quoted replies (text & media), pat/tickle, jump-to-latest on open, and local history search.
 - **Media & Rich Message Cards:** Automatic HD original image download & background recovery; WXGF/HEVC/GIF/WebP image decoding; SILK voice recording, playback, export, and voice-to-text; video & file download/sending; custom & store stickers/emojis + Sticker Maker; location & real-time location sharing; message translation; Markdown & LaTeX rendering; forwarded chat history viewer; Music/Ting cards, link/article cards, Mini Program cards, Channels cards, and AppMsg/template cards.
 - **Contacts, Groups & WeCom (OpenIM):** Friend search, add/remove, New Friends (view/accept/reject/status sync/post-accept greeting), deep remarks (description, multiple phones, remark photos), contact labels, friend permissions (chat-only / hide Moments / don't see Moments), mobile contacts & radar search; full group management (details, announcements, nicknames, QR & revoke QR, invite approval, admin-only group name, group to-dos, special attention, group notes/接龙, facing chatroom); 18 WeCom/OpenIM CGIs for enterprise contacts & groups.
 - **Moments:** Timeline & personal album browsing, incremental sync, Keychain-sealed SQLite retained archive (including deleted posts), 1–9 image/video/WXGF decryption & playback, posting (text/images/video/links/articles/Channels/music/Ting/Mini Program), likes, comments, deletion, visibility labels, shared memories, BGM, and album cover.
@@ -154,13 +167,14 @@ English | [简体中文](README.zh-CN.md)
 - **Payments & Financial Notices:** Receiving, querying, and opening Red Packets (`tenpay`), querying/accepting/refunding Transfers, Group Split Bill (AA) detail querying (`newaaquerydetail`), claim/receipt/expiry status updates, red packet covers, receipt addresses CRUD/parsing, and invoice titles.
 - **Mini Programs, Mini Games & Built-ins:** 26 Mini Program CGIs, `wxapkg` unpacking/decryption/caching, public base library & subpackage/plugin resolution, WebView host runtime with JSAPI bridge, `wx.cloud.callFunction`, RTMP/video/picker/storage/network APIs, recent list persistence, diagnostic logs, experimental WebGL Mini Game runtime (`UnityPlugin` / `qq-wxa-plugin`), and built-in Mini Programs (**Silent Earth** & **HowToLiveBetter**).
 - **WeChat Ecosystem Modules:** Official Accounts hub (`BizProfileV2`) & built-in authenticated WebViewer (`GetA8Key`), Channels (browsing, recommendation feeds, search, likes, comments, follows, favorites), Ting audio hub (playlists, custom playlists, song comments, stars, friend recommendations), Text Status (view/publish/likes/stats), Top Story (看一看) & global search, WeRun, read-only CardPack, WeChat call RingBack, Subscribe Messages, MassSend, and ForcePush.
-- **VoIP Calls:** 1:1 voice & video calls (`wechat-calls`), audio interruption & headset recovery (muted on recovery), opt-in background voice, and iOS Picture-in-Picture (PiP) video.
+- **VoIP Calls:** 1:1 voice & video calls (`wechat-calls`) with HD 24fps 1:1 video uplink, legacy type-50 incoming VoIP voice call support, friend-exclusive/custom RingBack playback, audio interruption & headset recovery, opt-in background voice, and PiP video; Android additionally wires multi-party conference calls (`create_conference` / `join_conference`).
 - **LAN Chat History Migration:** Mac WeChat receiver-compatible LAN import from mobile WeChat (QR inspection, LAN transfer, and local SQLite conversation/message import).
 - **PiliPlus Tab & Quick Share:** Complete SwiftUI Bilibili client in the bottom tab (home, hot/rank, PGC/bangumi, live streams, articles, dynamics, private/system messages, history, favorites, watch later, offline cache, danmaku, SponsorBlock, search, login/account, settings, landscape fullscreen player) with one-tap sharing of video cards to WeChat contacts/groups and Quick Share groups selectable from recent chats.
 - **Local Private Chat, Languages & Extensions:** Optional device-bound encrypted 1:1 private chat between LiteTalk devices (`Settings` / chat settings, Face ID removal), English / Simplified Chinese switching (`Follow System / 简体中文 / English`), `XiaoeMeiShareExtension` (iOS Share Sheet), and `XiaoeMeiWidgetExtension` (iOS Widgets).
 
 ## Known Gaps & Partial Support
 
+- **Android vs iOS UI Parity:** Android shares the same `rust/` protocol core and covers core messaging, push sync, calls/conferences, RingBack, partial-text quotes, Moments/Favorites media, QR scanning, Ting foreground playback, location sharing, Mini Programs, PiliPlus, AppWidget, and system Share receiving. However, several standalone secondary panels pared down in commit `f46f011b` currently retain only their data/request/store layers on Android (`topstory/`, `emojistore/`, `stickers/`, `search/` landing, `services/` CareQuickCall/InvoiceTitles/MeServices, `LocalFavoritesScreen`, `MomentsInteractions*`/`MomentsRetention*`, `PrivateConversation*`), and iOS's dual-runtime Mini Program `openBusinessView` / `openEmbeddedMiniProgram` router is not yet ported to Android's lightweight `MiniProgramRuntime.kt` (see [`ANDROID_IOS_PARITY_TODO.md`](ANDROID_IOS_PARITY_TODO.md)).
 - **Live-Account & Automated CI Coverage Across 200+ Reverse-Engineered CGIs:** Many iOS/macOS reverse-engineered CGIs (especially cloud writes in `cat1_ext`, `ecosystem_ext`, Moments edge cases, Favorites cloud writes, and OpenIM mutations) still lack automated integration tests and exhaustive verification across diverse live accounts and regions.
 - **Mini Program & Mini Game Compatibility:** Production Mini Programs using **Skyline** native rendering, complex async subpackages with dynamic external pageframe chunks (`loadJsFiles`), long-polling cloud functions, and heavy Unity/WebGL Mini Games still have host-API and rendering compatibility gaps compared to official WeChat.
 - **Chat History Migration Scope:** Currently implements one-way LAN import from mobile WeChat (acting as a macOS receiver); uncommon attachment/AppMsg record formats and edge-case transfer resume flows need broader live-device testing.
@@ -171,21 +185,34 @@ English | [简体中文](README.zh-CN.md)
 ## Unsupported Features
 
 - **Outgoing Financial Transactions & Wallet Management:** Initiating/sending Red Packets, Transfers, or Group Split Bills (AA), scanning merchant QR codes to pay, and managing WeChat Pay wallet balance, bank cards, or biometric/signing-protected Tenpay write flows.
-- **Multi-Party / Group VoIP Calls:** Group voice and video calls are not supported (1:1 calls only).
+- **Multi-Party / Group VoIP Calls (iOS):** Group voice and video calls are currently wired on Android (`create_conference` / `join_conference`); iOS remains 1:1 calls only.
 - **Publishing Channels Videos & Hosting Live Streams:** Posting Channels feeds or broadcasting live video via Channels is not supported (Channels is read/interact only).
 - **Account Registration & Security Lifecycle:** Registering new WeChat accounts, changing passwords, unfreezing accounts, real-name verification, and high-risk security recovery flows.
 - **Always-On Background Push Notifications:** System-level locked-screen remote push notifications via Tencent APNs/PushKit when the app is terminated or suspended by iOS.
 - **Automatic Full Cloud History Backfill from Servers:** Downloading arbitrary years-old history directly from WeChat servers without using LAN Chat History Migration from another device.
-- **Bidirectional PC/Mac Chat Backup & Legacy LBS Features:** Exporting LiteTalk history back to mobile/desktop WeChat backups, Nearby People, Shake, and Drift Bottle.
+- **Bidirectional PC/Mac Chat Backup & Drift Bottle:** Exporting LiteTalk history back to mobile/desktop WeChat backups and Drift Bottle are unsupported. (Android includes Nearby People via `lbs_find_nearby` and Shake via `shake_match` in the Discover tab.)
 - **App Store / TestFlight Distribution:** Distributed only as source or unsigned IPA requiring your own Apple signing identity and provisioning profile.
 
-## Build on a Mac
+## Build
+
+### Build iOS on a Mac
 
 1. Install Xcode and Rustup; use the Rust version in [`rust-toolchain.toml`](rust-toolchain.toml) and add the `aarch64-apple-ios` target.
 2. Open [`ios/XiaoeMei.xcodeproj`](ios/XiaoeMei.xcodeproj), select the **XiaoeMei** scheme, and choose your development team and iPhone. The product and bundle identifier retain their internal names so that upgrades keep existing local data.
 3. Build and run on the device. A standard build needs no bundled account credentials. To try the app without signing into WeChat, use the **OfflineUI** test configuration.
 
-See [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for architecture notes, protocol extension crates, and offline tests. The Android port lives in [`android/`](android/README.md) and links the same Rust protocol core.
+### Build Android (Gradle / NDK / Rust)
+
+1. Install JDK 17, Android SDK (`compileSdk`/`targetSdk` 36), NDK `28.2.13676358`, and Rust `1.93.1` with `rustup target add aarch64-linux-android`.
+2. Create `android/local.properties` with `sdk.dir=/path/to/android-sdk`.
+3. Run:
+   ```sh
+   cd android
+   ./gradlew assembleDebug          # arm64-v8a
+   ./gradlew testDebugUnitTest      # host unit tests
+   ```
+
+See [`android/README.md`](android/README.md) for multi-ABI flags and hardware instrumentation notes, and [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for architecture notes, protocol extension crates, and offline tests. You can also run the optional local Node.js preview server with `npm run dev` (`node server.mjs`).
 
 ## Acknowledgments
 

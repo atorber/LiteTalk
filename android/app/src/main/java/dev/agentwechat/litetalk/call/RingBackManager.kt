@@ -6,7 +6,6 @@ import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -14,8 +13,9 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** `cat1_ext.rs` 的 RingBackItem（camelCase）中来电播放所需的字段。startTs/endTs 单位为秒（与 iOS 一致）。 */
 internal data class RingBackItem(
-    val id: String,
+    val ringId: String,
     val audioUrl: String,
     val friendUsername: String? = null,
     val startTs: Int = 0,
@@ -23,39 +23,48 @@ internal data class RingBackItem(
     val isInvalid: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
-        .put("id", id)
+        .put("ringId", ringId)
         .put("audioUrl", audioUrl)
         .put("startTs", startTs)
         .put("endTs", endTs)
         .put("isInvalid", isInvalid)
-        .apply {
-            if (!friendUsername.isNullOrBlank()) put("friendUsername", friendUsername)
-        }
+        .apply { if (!friendUsername.isNullOrBlank()) put("friendUsername", friendUsername) }
 
     companion object {
         fun fromJson(obj: JSONObject?): RingBackItem? {
             obj ?: return null
             val url = obj.optString("audioUrl")
-                .ifBlank { obj.optString("url") }
-                .ifBlank { obj.optString("musicUrl") }
-            if (url.isBlank()) return null
+            if (!(url.startsWith("https://") || url.startsWith("http://"))) return null
             return RingBackItem(
-                id = obj.optString("id").ifBlank { obj.optString("ringId") },
+                ringId = obj.optString("ringId"),
                 audioUrl = url,
-                friendUsername = obj.optString("friendUsername")
-                    .ifBlank { obj.optString("username") }
-                    .takeIf { it.isNotBlank() },
+                friendUsername = obj.optString("friendUsername").takeIf { it.isNotBlank() },
                 startTs = obj.optInt("startTs", 0).coerceAtLeast(0),
                 endTs = obj.optInt("endTs", 0).coerceAtLeast(0),
                 isInvalid = obj.optBoolean("isInvalid", false),
             )
         }
+
+        /** 拆 `{"kind":"mobileFeature","mobileFeature":{"ringBack":{items,hasMore,nextSeq}}}` 信封。 */
+        fun ringBackObject(reply: JSONObject?): JSONObject? {
+            reply ?: return null
+            if (reply.optString("kind") != "mobileFeature") return null
+            return reply.optJSONObject("mobileFeature")?.optJSONObject("ringBack")
+        }
+
+        fun parseItems(ringBack: JSONObject): List<RingBackItem> {
+            val items: JSONArray = ringBack.optJSONArray("items") ?: return emptyList()
+            return buildList {
+                for (i in 0 until items.length()) fromJson(items.optJSONObject(i))?.let(this::add)
+            }
+        }
     }
 }
 
 /**
- * Manages persisted per-account RingBack (彩铃) cache, friend-exclusive ringtone matching,
- * and incoming/outgoing interval playback (aligned with iOS `WorkspaceNotifications.swift`).
+ * 按账号持久化的彩铃缓存 + 好友专属彩铃匹配 + 来电区间循环播放
+ * （对齐 iOS `WorkspaceNotifications.swift` 的 `PersistedRingBackCache` / `scheduleRingBackCacheRefresh`）。
+ * 无可用彩铃或远端音频失败时回退系统默认来电铃声。
  */
 internal class RingBackManager(
     private val context: Context,
@@ -82,81 +91,73 @@ internal class RingBackManager(
     fun loadCacheIfNeeded() {
         if (cacheLoaded) return
         cacheLoaded = true
-        val raw = prefs.getString(cacheKey(), null) ?: return
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        val obj = prefs.getString(cacheKey(), null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
         myRingBack = RingBackItem.fromJson(obj.optJSONObject("my"))
         friendRingBacks.clear()
-        val friendsObj = obj.optJSONObject("friends") ?: return
-        friendsObj.keys().forEach { key ->
-            val item = RingBackItem.fromJson(friendsObj.optJSONObject(key))
-            if (item != null) {
-                friendRingBacks[key.trim().lowercase()] = item
-            }
+        val friends = obj.optJSONObject("friends") ?: return
+        friends.keys().forEach { key ->
+            RingBackItem.fromJson(friends.optJSONObject(key))?.let { friendRingBacks[key.trim().lowercase()] = it }
         }
     }
 
     @Synchronized
     private fun persistCache() {
-        val root = JSONObject()
+        val friends = JSONObject()
+        friendRingBacks.forEach { (k, v) -> friends.put(k, v.toJson()) }
+        val root = JSONObject().put("friends", friends)
         myRingBack?.let { root.put("my", it.toJson()) }
-        val friendsObj = JSONObject()
-        friendRingBacks.forEach { (k, v) -> friendsObj.put(k, v.toJson()) }
-        root.put("friends", friendsObj)
         prefs.edit().putString(cacheKey(), root.toString()).apply()
     }
 
+    /** 单聊优先好友专属彩铃，其次自己的彩铃；群聊只用自己的彩铃。 */
     @Synchronized
     fun resolveIncoming(caller: String, isGroup: Boolean): Pair<RingBackItem, Boolean>? {
         loadCacheIfNeeded()
-        if (!isGroup && caller.isNotBlank()) {
-            val exclusive = friendRingBacks[caller.trim().lowercase()]
-            if (exclusive != null && !exclusive.isInvalid) {
-                return exclusive to true
-            }
+        if (!isGroup) {
+            val key = caller.trim().lowercase()
+            friendRingBacks[key]?.takeIf { key.isNotEmpty() && !it.isInvalid }?.let { return it to true }
         }
-        val mine = myRingBack
-        if (mine != null && !mine.isInvalid) {
-            return mine to false
-        }
-        return null
+        return myRingBack?.takeIf { !it.isInvalid }?.let { it to false }
     }
 
+    private suspend fun ringBackAction(params: JSONObject): JSONObject? = runCatching {
+        featureCall(
+            JSONObject()
+                .put("action", "mobile_feature")
+                .put("feature", "ringback_action")
+                .put("params", params),
+        )
+    }.getOrNull()?.let(RingBackItem::ringBackObject)
+
+    /** `op=my` + 最多 4 页 `op=friends`（`cli_min_seq` 翻页），与 iOS 相同的 1.2s 延迟。 */
     fun scheduleCacheRefresh() {
         loadCacheIfNeeded()
         refreshJob?.cancel()
-        refreshJob = scope.launch(Dispatchers.IO) {
-            val myReply = runCatching {
-                featureCall(
-                    JSONObject()
-                        .put("action", "ringback_action")
-                        .put("op", "list_my")
-                        .put("is_sender", false),
-                )
-            }.getOrNull()
-            val friendsReply = runCatching {
-                featureCall(
-                    JSONObject()
-                        .put("action", "ringback_action")
-                        .put("op", "list_friends")
-                        .put("is_sender", false),
-                )
-            }.getOrNull()
-
-            val nextMy = extractItems(myReply).firstOrNull { !it.isInvalid }
-            val nextFriends = extractItems(friendsReply).filter { !it.isInvalid && !it.friendUsername.isNullOrBlank() }
-            if (nextMy != null || friendsReply != null) {
-                synchronized(this@RingBackManager) {
-                    if (myReply != null) myRingBack = nextMy
-                    if (friendsReply != null) {
-                        friendRingBacks.clear()
-                        nextFriends.forEach { item ->
-                            item.friendUsername?.trim()?.lowercase()?.let { key ->
-                                friendRingBacks[key] = item
-                            }
-                        }
+        refreshJob = scope.launch {
+            delay(1_200L)
+            val mine = ringBackAction(JSONObject().put("op", "my"))
+            val allFriends = mutableListOf<RingBackItem>()
+            var nextSeq = 0L
+            for (page in 0 until 4) {
+                val params = JSONObject().put("op", "friends")
+                if (page > 0 && nextSeq > 0L) params.put("cli_min_seq", nextSeq)
+                val rb = ringBackAction(params) ?: break
+                val items = RingBackItem.parseItems(rb)
+                allFriends += items
+                val seq = rb.optLong("nextSeq", 0L)
+                if (!rb.optBoolean("hasMore", false) || seq <= 0L || items.isEmpty()) break
+                nextSeq = seq
+            }
+            synchronized(this@RingBackManager) {
+                if (mine != null) myRingBack = RingBackItem.parseItems(mine).firstOrNull()
+                if (allFriends.isNotEmpty()) {
+                    friendRingBacks.clear()
+                    allFriends.forEach { item ->
+                        item.friendUsername?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                            ?.let { friendRingBacks[it] = item }
                     }
-                    persistCache()
                 }
+                persistCache()
             }
         }
     }
@@ -164,25 +165,18 @@ internal class RingBackManager(
     fun startIncomingRinging(caller: String, isGroup: Boolean) {
         stopRinging()
         val matched = resolveIncoming(caller, isGroup)?.first
-        if (matched != null && playRemoteInterval(matched)) {
-            return
-        }
-        playSystemRingtone()
+        if (matched == null || !playRemoteInterval(matched)) playSystemRingtone()
     }
 
     fun stopRinging() {
         loopJob?.cancel()
         loopJob = null
-        runCatching {
-            mediaPlayer?.stop()
-        }
-        runCatching {
-            mediaPlayer?.release()
+        mediaPlayer?.let { mp ->
+            runCatching { mp.stop() }
+            runCatching { mp.release() }
         }
         mediaPlayer = null
-        runCatching {
-            fallbackRingtone?.stop()
-        }
+        runCatching { fallbackRingtone?.stop() }
         fallbackRingtone = null
     }
 
@@ -192,72 +186,55 @@ internal class RingBackManager(
         stopRinging()
     }
 
-    private fun playRemoteInterval(item: RingBackItem): Boolean {
-        return runCatching {
-            val startMs = item.startTs * 1000
-            val endMs = if (item.endTs > item.startTs) item.endTs * 1000 else 0
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build(),
-                )
-                setDataSource(item.audioUrl)
-                isLooping = endMs <= 0
-                setOnPreparedListener { mp ->
-                    if (startMs > 0) {
-                        mp.seekTo(startMs)
-                    }
-                    mp.start()
-                    if (endMs > startMs) {
-                        loopJob?.cancel()
-                        loopJob = scope.launch(Dispatchers.Main) {
-                            while (isActive && mediaPlayer === mp) {
-                                delay(250L)
-                                val pos = runCatching { mp.currentPosition }.getOrDefault(0)
-                                if (pos >= endMs) {
-                                    runCatching { mp.seekTo(startMs) }
-                                }
-                            }
-                        }
+    private fun ringAttributes(content: Int): AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+        .setContentType(content)
+        .build()
+
+    private fun playRemoteInterval(item: RingBackItem): Boolean = runCatching {
+        val startMs = item.startTs * 1000
+        val endMs = if (item.endTs > item.startTs) item.endTs * 1000 else 0
+        val player = MediaPlayer()
+        mediaPlayer = player
+        player.setAudioAttributes(ringAttributes(AudioAttributes.CONTENT_TYPE_MUSIC))
+        player.setDataSource(item.audioUrl)
+        player.isLooping = endMs == 0
+        player.setOnPreparedListener { mp ->
+            if (mediaPlayer !== mp) return@setOnPreparedListener
+            if (startMs > 0) mp.seekTo(startMs)
+            mp.start()
+            if (endMs > 0) {
+                loopJob?.cancel()
+                loopJob = scope.launch {
+                    while (isActive && mediaPlayer === mp) {
+                        delay(250L)
+                        val pos = runCatching { mp.currentPosition }.getOrDefault(0)
+                        if (pos >= endMs) runCatching { mp.seekTo(startMs) }
                     }
                 }
-                setOnErrorListener { _, _, _ ->
-                    stopRinging()
-                    playSystemRingtone()
-                    true
-                }
-                prepareAsync()
             }
-            mediaPlayer = player
+        }
+        player.setOnErrorListener { mp, _, _ ->
+            if (mediaPlayer === mp) {
+                stopRinging()
+                playSystemRingtone()
+            }
             true
-        }.getOrDefault(false)
+        }
+        player.prepareAsync()
+        true
+    }.getOrElse {
+        stopRinging()
+        false
     }
 
     private fun playSystemRingtone() {
         runCatching {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE) ?: return
             val ringtone = RingtoneManager.getRingtone(context, uri) ?: return
-            ringtone.audioAttributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
+            ringtone.audioAttributes = ringAttributes(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             ringtone.play()
             fallbackRingtone = ringtone
-        }
-    }
-
-    private fun extractItems(reply: JSONObject?): List<RingBackItem> {
-        reply ?: return emptyList()
-        val ringBack = reply.optJSONObject("ringBack") ?: reply.optJSONObject("ring_back") ?: reply
-        val items: JSONArray = ringBack.optJSONArray("items")
-            ?: reply.optJSONArray("items")
-            ?: return emptyList()
-        return buildList {
-            for (i in 0 until items.length()) {
-                RingBackItem.fromJson(items.optJSONObject(i))?.let(this::add)
-            }
         }
     }
 }

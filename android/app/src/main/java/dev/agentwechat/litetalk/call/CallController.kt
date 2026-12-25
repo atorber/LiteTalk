@@ -292,7 +292,7 @@ internal class CallController(
                 videoEngine.stop()
                 videoEngine.attachRemoteSurface(pendingRemoteSurface)
                 videoEngine.attachLocalPreviewSurface(pendingLocalSurface)
-                videoEngine.start(port, enableCamera = session?.isCameraEnabled == true)
+                videoEngine.start(port, enableCamera = session?.isCameraEnabled == true, hd = false)
             }
         }
     }
@@ -608,7 +608,7 @@ internal class CallController(
                 videoAttached = true
                 videoEngine.attachRemoteSurface(pendingRemoteSurface)
                 videoEngine.attachLocalPreviewSurface(pendingLocalSurface)
-                videoEngine.start(vport, enableCamera = active.isCameraEnabled)
+                videoEngine.start(vport, enableCamera = active.isCameraEnabled, hd = !active.isConference)
                 mediaAttachCount++
             }
         }
@@ -633,7 +633,7 @@ internal class CallController(
                                 videoAttached = true
                                 videoEngine.attachRemoteSurface(pendingRemoteSurface)
                                 videoEngine.attachLocalPreviewSurface(pendingLocalSurface)
-                                videoEngine.start(port, enableCamera = current.isCameraEnabled)
+                                videoEngine.start(port, enableCamera = current.isCameraEnabled, hd = false)
                             }
                         }
                     }
@@ -695,6 +695,7 @@ internal class CallController(
 
     override fun close() {
         stopMediaAndJobs()
+        ringBackManager.close()
     }
 
     private fun generateCallId(): String {

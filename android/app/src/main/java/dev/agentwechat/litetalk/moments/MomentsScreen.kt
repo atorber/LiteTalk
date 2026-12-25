@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -107,6 +108,7 @@ internal fun MomentsScreen(
     fetchMedia: MomentMediaFetcher? = null,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val latestCall by rememberUpdatedState(call)
     val state = remember(account) { MomentsReadState(account) }
     var author by remember(account) { mutableStateOf<MomentsAuthorState?>(null) }
@@ -126,10 +128,20 @@ internal fun MomentsScreen(
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); state.cancel(); latestAuthor?.setActive(false) }
     }
-    LaunchedEffect(state) {
+    LaunchedEffect(account) {
         MomentsFeedReadState.loadForAccount(context, account)
+    }
+    LaunchedEffect(state) {
         state.loadFeed(scope, { latestCall(it) }, "refresh")
-        MomentsFeedReadState.markFeedRead(context, account, System.currentTimeMillis() / 1000L)
+    }
+    LaunchedEffect(state.snapshot) {
+        val snap = state.snapshot ?: return@LaunchedEffect
+        val maxFriend = snap.posts.filter { it.publisher != account }.maxOfOrNull { it.createdAt } ?: 0L
+        MomentsFeedReadState.markFeedRead(
+            context,
+            account,
+            maxOf(maxFriend, System.currentTimeMillis() / 1000L),
+        )
     }
     fun openAuthor(post: MomentPost) {
         state.cancel()
@@ -1325,6 +1337,11 @@ internal class MomentsReadState(private val account: String) {
             if (token != request) return@read
             checkMomentsReply(reply, account, "moments_snapshot")
             val incoming = MomentsSnapshot.parse(reply.getJSONObject("moments"), account)
+            incoming.posts.forEach { post ->
+                if (post.publisher != account) {
+                    MomentsFeedReadState.noteFriendFeedPost(account, post.createdAt, post.publisher)
+                }
+            }
             snapshot = incoming // Rust returns the full accumulated window, not a single page.
             needsRefresh = false
         }

@@ -32,6 +32,8 @@ internal class CallVideoEngine(
     private val running = AtomicBoolean(false)
     private val cameraEnabled = AtomicBoolean(false)
     private val frontCamera = AtomicBoolean(true)
+    /** 1v1 直连通话走 720p@24fps 高清上行；群会议保持 480p@15fps（对齐 iOS `hdDirect`）。 */
+    private val hdDirect = AtomicBoolean(true)
 
     @Volatile private var port: CallNative.VideoPort? = null
     @Volatile private var remoteSurface: Surface? = null
@@ -47,9 +49,10 @@ internal class CallVideoEngine(
     private var encoderDrainThread: Thread? = null
     private val encoderLock = Any()
 
-    fun start(videoPort: CallNative.VideoPort, enableCamera: Boolean) {
+    fun start(videoPort: CallNative.VideoPort, enableCamera: Boolean, hd: Boolean = true) {
         if (!running.compareAndSet(false, true)) return
         port = videoPort
+        hdDirect.set(hd)
         cameraEnabled.set(enableCamera)
         videoPort.setWatching(true)
         videoPort.requestKeyframe()
@@ -234,11 +237,15 @@ internal class CallVideoEngine(
             val handler = Handler(thread.looper)
             cameraHandler = handler
 
-            val codec = runCatching {
-                createAvcEncoder(width = 720, height = 1280, bitRate = 1_100_000, fps = 24)
-            }.getOrElse {
+            val codec = if (hdDirect.get()) {
                 runCatching {
-                    createAvcEncoder(width = 480, height = 640, bitRate = 700_000, fps = 24)
+                    createAvcEncoder(width = 720, height = 1280, bitRate = 1_100_000, fps = 24)
+                }.getOrNull() ?: runCatching {
+                    createAvcEncoder(width = 480, height = 640, bitRate = 450_000, fps = 15)
+                }.getOrNull()
+            } else {
+                runCatching {
+                    createAvcEncoder(width = 480, height = 640, bitRate = 450_000, fps = 15)
                 }.getOrNull()
             }
 

@@ -129,6 +129,7 @@ private suspend fun callMobileFeature(
  */
 @Composable
 internal fun DiscoverTabScreen(
+    ownAccount: String = "",
     featureCall: suspend (JSONObject) -> JSONObject,
     momentsContent: @Composable (onBack: () -> Unit) -> Unit,
     onOpenWebUrl: (url: String, title: String?, scene: WeChatWebScene) -> Unit,
@@ -136,6 +137,10 @@ internal fun DiscoverTabScreen(
     onOpenMigration: () -> Unit,
     onOpenScanner: () -> Unit = {},
 ) {
+    val context = LocalContext.current
+    LaunchedEffect(ownAccount) {
+        dev.agentwechat.litetalk.moments.MomentsFeedReadState.loadForAccount(context, ownAccount)
+    }
     var route by remember { mutableStateOf(DiscoverSubRoute.Hub) }
     var showNearbyDialog by remember { mutableStateOf(false) }
     var showShakeDialog by remember { mutableStateOf(false) }
